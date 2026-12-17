@@ -5,6 +5,7 @@
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
+#include "util/log.h"
 #include "util/unsupported.h"
 
 #include <llvm/ADT/DenseSet.h>
@@ -4110,10 +4111,12 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
 // promises more than its callee (willreturn, memory effects), which a pass
 // may delete.
 static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
+                                   const Instruction *&site, const CallInst *&nestedAllocation,
                                    bool checkedArithmetic = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
     return it->second;
+  site = nullptr;
   bool entry = audited.size() == 1;
   AttributeMask plain;
   plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
@@ -4134,6 +4137,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       return false;
   DominatorTree dt(f);
   for (Instruction &inst : instructions(f)) {
+    site = &inst;
     if (inst.hasPoisonGeneratingAnnotations() &&
         !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
         !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
@@ -4224,6 +4228,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
+      if (!entry && !nestedAllocation && ir::recurrentAllocation(c))
+        nestedAllocation = &c;
       if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
           recurrentArrayCall(c, false))
         break;
@@ -4242,7 +4248,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
                   .removeAttributes(c.getContext(), plain)
                   .hasAttributes())
             return false;
-        if (!recurrentRegisterInput(*callee, audited, checkedArithmetic))
+        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic))
           return false;
         break;
       }
@@ -6494,15 +6500,37 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
       RecurrentMemory plan;
-      if (recurrentRegisterInput(*f, audited) && recurrentMemory(*f, audited, false, plan))
+      const Instruction *site = nullptr;
+      const CallInst *nestedAllocation = nullptr;
+      auto admit = [&](bool checked) {
+        audited.clear();
+        nestedAllocation = nullptr;
+        bool registers = recurrentRegisterInput(*f, audited, site, nestedAllocation, checked);
+        if (registers && recurrentMemory(*f, audited, false, plan))
+          return true;
+        if (endOverflows || (checked && nestedAllocation)) {
+          auto &os = util::info() << "Recurrent " << (registers ? "memory" : "register")
+                                  << " audit refused";
+          if (!registers && site)
+            os << " " << site->getOpcodeName() << " at " << location(*site).display();
+          os << "\n";
+          if (nestedAllocation) {
+            auto &out = util::info() << "Allocation outside the entry function: "
+                                     << nestedAllocation->getCalledFunction()->getName()
+                                     << " in " << nestedAllocation->getFunction()->getName();
+            if (any_of(nestedAllocation->args(), [](Value *v) { return !isa<ConstantInt>(v); }))
+              out << " with nonconstant size";
+            out << "\n";
+          }
+        }
+        return false;
+      };
+      if (admit(false)) {
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
-      if (!endOverflows && !f->hasFnAttribute("vereda.recurrent.registers")) {
-        audited.clear();
-        if (recurrentRegisterInput(*f, audited, true) && recurrentMemory(*f, audited, false, plan))
-          f->addFnAttr("vereda.recurrent.checked");
-      }
+      } else if (!endOverflows && admit(true))
+        f->addFnAttr("vereda.recurrent.checked");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
