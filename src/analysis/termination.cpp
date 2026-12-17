@@ -356,10 +356,20 @@ static bool promoteInvariantCells(Function &f) {
       Address address;
       SmallVector<LoadInst *, 4> loads;
       SmallVector<StoreInst *, 4> stores;
+      SmallVector<StoreInst *, 2> partial;
     };
     SmallVector<Cell, 8> cells;
     SmallDenseMap<uint64_t, unsigned, 4> fixed;
     SmallVector<unsigned, 4> variable;
+    SmallVector<std::pair<uint64_t, StoreInst *>, 8> fixedStores;
+    auto fixedCell = [&](uint64_t pos) -> Cell & {
+      auto [it, inserted] = fixed.try_emplace(pos, cells.size());
+      if (inserted) {
+        APInt value(bits, pos);
+        cells.push_back({{a, value, KnownBits::makeConstant(value), {}}, {}, {}, {}});
+      }
+      return cells[it->second];
+    };
     SmallVector<Instruction *, 2> starts, ends;
     Type *type = nullptr;
     SmallVector<Address, 8> addresses{
@@ -416,34 +426,42 @@ static bool promoteInvariantCells(Function &f) {
             !(store && store->getPointerOperand() == ptr && store->isSimple()))
           return false;
         Type *access = load ? load->getType() : store->getValueOperand()->getType();
-        if ((type && type != access) || !access->isIntegerTy() ||
-            access->getIntegerBitWidth() % 8)
+        if (!access->isIntegerTy() || access->getIntegerBitWidth() % 8)
           return false;
-        type = access;
-        uint64_t bytes = type->getIntegerBitWidth() / 8;
+        // Loads and variable accesses determine the cell width. Classify
+        // fixed stores once that width is known, independent of use order.
+        if (load || !offset.isConstant()) {
+          if (type && type != access)
+            return false;
+          type = access;
+        }
+        uint64_t bytes = access->getIntegerBitWidth() / 8;
         if (bytes > size->getFixedValue())
           return false;
-        unsigned id = cells.size();
         if (offset.isConstant()) {
           uint64_t pos = offset.One.getZExtValue();
           if (pos % bytes || bytes > size->getFixedValue() - pos)
             return false;
-          id = fixed.try_emplace(pos, id).first->second;
-        } else {
-          if (!isPowerOf2_64(bytes) || Log2_64(bytes) > offset.countMinTrailingZeros())
-            return false;
-          for (unsigned other : variable) {
-            const Address &prior = cells[other].address;
-            if (address.constant == prior.constant && address.terms == prior.terms) {
-              id = other;
-              break;
-            }
+          if (load)
+            fixedCell(pos).loads.push_back(load);
+          else
+            fixedStores.emplace_back(pos, store);
+          continue;
+        }
+        unsigned id = cells.size();
+        if (!isPowerOf2_64(bytes) || Log2_64(bytes) > offset.countMinTrailingZeros())
+          return false;
+        for (unsigned other : variable) {
+          const Address &prior = cells[other].address;
+          if (address.constant == prior.constant && address.terms == prior.terms) {
+            id = other;
+            break;
           }
-          if (id == cells.size())
-            variable.push_back(id);
         }
         if (id == cells.size())
-          cells.push_back({address, {}, {}});
+          variable.push_back(id);
+        if (id == cells.size())
+          cells.push_back({address, {}, {}, {}});
         if (load)
           cells[id].loads.push_back(load);
         else
@@ -456,6 +474,22 @@ static bool promoteInvariantCells(Function &f) {
       Address address = addresses.pop_back_val();
       valid = collect(address);
     }
+    if (!valid || !type)
+      continue;
+    uint64_t width = type->getIntegerBitWidth() / 8;
+    for (auto [offset, store] : fixedStores) {
+      uint64_t bytes = store->getValueOperand()->getType()->getIntegerBitWidth() / 8;
+      uint64_t within = offset % width;
+      if (bytes > width - within) {
+        valid = false;
+        break;
+      }
+      Cell &cell = fixedCell(offset - within);
+      if (bytes == width)
+        cell.stores.push_back(store);
+      else
+        cell.partial.push_back(store);
+    }
     if (!valid)
       continue;
     for (Cell &cell : cells) {
@@ -465,7 +499,7 @@ static bool promoteInvariantCells(Function &f) {
       // Unbounded addresses still participate in the alias audit below.
       if (!offset.isConstant() &&
           (!address.invariant || offset.getMaxValue().isNegative() ||
-           offset.getMaxValue().ugt(size->getFixedValue() - type->getIntegerBitWidth() / 8)))
+           offset.getMaxValue().ugt(size->getFixedValue() - width)))
         continue;
       // Include reads too. An unredirected alias would see stale memory.
       auto overlaps = [&](unsigned id) {
@@ -479,7 +513,14 @@ static bool promoteInvariantCells(Function &f) {
       // Every read must follow a write in the same lifetime. Reject a
       // possible path from an end to a read, even across a loop backedge.
       if (cell.loads.empty() || !any_of(cell.stores, [&](StoreInst *store) {
-            return all_of(starts, [&](Instruction *s) { return dt.dominates(s, store); }) &&
+            // If the full store does not dominate a partial write, some path
+            // reaches that write without it. Every continuation to a load
+            // must therefore cross the full store, which dominates the load.
+            // Leave these unobservable partial writes on the original object.
+            return all_of(cell.partial, [&](StoreInst *part) {
+                     return dt.isReachableFromEntry(part->getParent()) && !dt.dominates(store, part);
+                   }) &&
+                   all_of(starts, [&](Instruction *s) { return dt.dominates(s, store); }) &&
                    all_of(cell.loads, [&](LoadInst *load) { return dt.dominates(store, load); });
           }) || any_of(ends, [&](Instruction *end) {
             return any_of(cell.loads, [&](LoadInst *load) {

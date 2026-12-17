@@ -1,5 +1,6 @@
 #include "analysis/writes.h"
 #include "analysis/global_pointer_slots.h"
+#include "analysis/guarded_range.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -37,6 +38,29 @@ struct LocalInteger {
   const AllocaInst *object;
   uint64_t low, high, size;
 };
+
+// Carry explicit branch bounds through modular index arithmetic. Query
+// each operand at its use, so a check of a previous load or loop iteration
+// cannot constrain an unrelated value. Ignore no-wrap and poison promises.
+static ConstantRange indexRange(const Value *v, const Instruction *use,
+                                DominatorTree &dt, unsigned depth = 0) {
+  auto range = guardedRange(v, use->getParent(), nullptr, dt);
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || depth >= 16)
+    return range;
+  if (isa<ZExtInst, SExtInst, TruncInst>(i))
+    return range.intersectWith(indexRange(i->getOperand(0), i, dt, depth + 1)
+                                   .castOp(Instruction::CastOps(i->getOpcode()), range.getBitWidth()));
+  if (auto *op = dyn_cast<BinaryOperator>(i))
+    if (auto *k = dyn_cast<ConstantInt>(op->getOperand(1))) {
+      unsigned code = op->getOpcode();
+      if (code == Instruction::Mul || code == Instruction::Add || code == Instruction::Sub ||
+          (code == Instruction::Shl && k->getValue().ult(range.getBitWidth())))
+        return range.intersectWith(indexRange(op->getOperand(0), op, dt, depth + 1)
+                                       .binaryOp(op->getOpcode(), ConstantRange(k->getValue())));
+    }
+  return range;
+}
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
@@ -77,8 +101,21 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
     return std::nullopt;
   KnownBits known = computeKnownBits(delta, dl, nullptr, nullptr, nullptr,
                                     /*UseInstrInfo=*/false);
+  if (known.hasConflict())
+    return std::nullopt;
   uint64_t low = known.getMinValue().getZExtValue();
   uint64_t high = known.getMaxValue().getZExtValue();
+  uint64_t available = i->getOpcode() == Instruction::Sub ? base->low : base->size - base->high;
+  if (high > available && i->getOpcode() != Instruction::Or) {
+    DominatorTree dt(*const_cast<Function *>(i->getFunction()));
+    auto range = indexRange(delta, i, dt);
+    if (range.isEmptySet())
+      return std::nullopt;
+    low = std::max(low, range.getUnsignedMin().getZExtValue());
+    high = std::min(high, range.getUnsignedMax().getZExtValue());
+    if (low > high)
+      return std::nullopt;
+  }
   if (i->getOpcode() == Instruction::Or) {
     // OR is addition only when every set bit is known zero in the address.
     // A fixed offset below the allocation's alignment determines its low bits;
@@ -305,23 +342,6 @@ bool writesNothing(StringRef name, unsigned args) {
 
 namespace {
 
-bool copiedInitialisation(const Value *root) {
-  SmallVector<const Value *, 8> work{root};
-  SmallPtrSet<const Value *, 16> seen;
-  while (!work.empty()) {
-    const Value *v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    if (isa<LoadInst, Argument, CallBase>(v))
-      return true;
-    if (isa<PHINode, SelectInst, CastInst, FreezeInst>(v))
-      for (const Value *op : cast<Instruction>(v)->operands())
-        if (!isa<BasicBlock>(op))
-          work.push_back(op);
-  }
-  return false;
-}
-
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
 // expressions built from literal/fresh scalars and SSA operations on them
@@ -414,22 +434,14 @@ struct Writes {
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
       result.directStoresOnly &= !inCallee;
       result.stores.push_back(s);
-      result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
-                           s->getValueOperand()->getType()->isFloatingPointTy();
-      result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
-                           a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
     }
     else if (auto *c = dyn_cast<CallBase>(&inst))
@@ -540,7 +552,6 @@ struct Writes {
             targets.push_back(g);
       }
       result.asmEffects = true;
-      result.asmExternal |= other;
       result.directStoresOnly = false;
       return;
     }
@@ -605,9 +616,6 @@ struct Writes {
     }
     if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
-      bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
-      result.scalarOnly &= !copy;
-      result.mayCopyInitialisation |= copy;
       targets.push_back(c.getArgOperand(0));
       return;
     }
@@ -973,14 +981,6 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  // Do this only after discovering all callees and call sites. In particular,
-  // a scalar first actual cannot hide a pointer-derived second actual.
-  Callers callers;
-  for (const CallBase *c : w.callSites)
-    callers[ir::calledFunction(*c)].push_back(c);
-  for (const StoreInst *s : w.result.stores)
-    w.result.mayStoreProvenance |=
-        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.externalEffects || w.result.usesMappedRoots ||
       !w.result.pointerRoots.empty() || !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
@@ -1096,7 +1096,10 @@ HeaderWrites headerWrites(const Loop &loop) {
       if (selfByteCopy(*s))
         return;
       stores.push_back(s);
-      writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
+      // Scalar stores still need a provenance proof after collecting all
+      // callers. A float bitcast from pointer bits can carry an edge too.
+      Type *type = s->getValueOperand()->getType();
+      writes.addsEdges |= !type->isIntegerTy() && !type->isFloatingPointTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
       writes.addsEdges = true;
@@ -1279,17 +1282,22 @@ HeaderWrites headerWrites(const Loop &loop) {
         !store->getPointerAddressSpace() &&
         (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
          allocation(store->getValueOperand()))) {
-      int64_t off;
-      auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(dest, off, dl));
-      if (g && !g->getAddressSpace() && !g->isDeclaration() && !g->isConstant() &&
-          g->getValueType()->isSized() && off >= 0) {
-        auto size = dl.getTypeAllocSize(g->getValueType());
-        if (!size.isScalable() && uint64_t(off) <= size.getFixedValue() &&
-            dl.getPointerSize() <= size.getFixedValue() - off) {
-          writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});
-          continue;
-        }
-      }
+      // A helper can assign the same pointer through several actual
+      // slots. Keep the complete set or fall back to ordinary roots.
+      auto before = writes.assignments.size();
+      if (resolve(dest, [&](const Value *base, uint64_t offset) {
+            auto *g = dyn_cast<GlobalVariable>(base);
+            if (!g || g->isDeclaration() || g->isConstant() || !g->getValueType()->isSized())
+              return false;
+            auto size = dl.getTypeAllocSize(g->getValueType());
+            if (size.isScalable() || offset > size.getFixedValue() ||
+                dl.getPointerSize() > size.getFixedValue() - offset)
+              return false;
+            writes.assignments.push_back({g, offset, store->getValueOperand()});
+            return true;
+          }))
+        continue;
+      writes.assignments.resize(before);
     }
     auto before = writes.ranges.size();
     if (store->isSimple() && ty->isIntegerTy() &&

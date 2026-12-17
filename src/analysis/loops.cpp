@@ -225,6 +225,42 @@ static ValueToSCEVMapTy finalValues(ScalarEvolution &se, const Loop *l, APInt co
   return state;
 }
 
+// SCEV builds no AddRec for a header phi whose back-edge value is an inner
+// loop's LCSSA phi. Evaluating that value at l's scope completes the inner
+// loops, with their own recurrences substituted; when it is the phi plus a
+// value invariant in l, or an AddRec of l once the recurrences already found
+// are substituted, the phi is the AddRec {start,+,step}. Repeating until
+// nothing changes solves triangular systems, which give polynomial
+// recurrences; others stay unknown.
+static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
+  ValueToSCEVMapTy found;
+  if (!l->getLoopPreheader() || !l->getLoopLatch())
+    return found;
+  for (const Loop *sub : *l)
+    for (auto &[phi, e] : recurrences(se, sub))
+      found[phi] = e;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (PHINode &phi : l->getHeader()->phis()) {
+      auto *u = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
+      if (!phi.getType()->isIntegerTy() || !u || u->getValue() != &phi || found.contains(&phi))
+        continue;
+      const SCEV *next = se.getSCEVAtScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+      next = SCEVParameterRewriter::rewrite(
+          se.getSCEVAtScope(SCEVParameterRewriter::rewrite(next, se, found), l), se, found);
+      const SCEV *step = se.getMinusSCEV(next, u);
+      auto invariant = [&](const SCEV *e) { return se.isLoopInvariant(e, l); };
+      auto *ar = dyn_cast<SCEVAddRecExpr>(step);
+      if (!invariant(step) && !(ar && ar->getLoop() == l && all_of(ar->operands(), invariant)))
+        continue;
+      const SCEV *start = se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader()));
+      found[&phi] = se.getAddRecExpr(start, step, l, SCEV::FlagAnyWrap);
+      changed = true;
+    }
+  }
+  return found;
+}
+
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
@@ -347,6 +383,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  sum.recurrences = recurrences(se, l);
   // Only skip the representative walk when no instruction can observe
   // intermediate states. Require a finite exact count for every subloop.
   if (auto *n = dyn_cast<SCEVConstant>(sum.trips);
@@ -370,7 +407,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // the body may observe it except this wrapping add/subtract. Calls and
   // writes would invalidate congruence of the scanned sequences.
   for (PHINode &phi : header->phis()) {
-    if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)))
+    if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)) ||
+        sum.recurrences.contains(&phi))
       continue;
     auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
     if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() ||

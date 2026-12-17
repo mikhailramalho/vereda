@@ -4071,8 +4071,9 @@ static bool checkedCycleCandidate(Module &m) {
       continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
-    for (Loop *loop : loops)
-      if (!checkedProgress(*loop, dt))
+    for (Loop *loop : loops.getLoopsInPreorder())
+      if ((!loop->getParentLoop() || loop->getSubLoops().empty()) &&
+          !checkedProgress(*loop, dt))
         return true;
   }
   return false;
@@ -4292,7 +4293,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
           return false;
         break;
       }
-      if (callee->getAttributes().getRetAttrs().hasAttributes())
+      // A matching ABI extension of a narrow nondeterministic return
+      // leaves every value of its IR width available. Reject other promises.
+      AttributeSet returns = callee->getAttributes().getRetAttrs();
+      AttributeMask extensions;
+      extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
+      if (returns != c.getAttributes().getRetAttrs() ||
+          returns.removeAttributes(c.getContext(), extensions).hasAttributes())
         return false;
       for (unsigned i = 0; i < callee->arg_size(); ++i)
         if (callee->getAttributes().getParamAttrs(i).hasAttributes())
@@ -4317,8 +4324,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
-// header phi as it is (a `continue`), into nested loops. A cycle in the
-// new inner loop would escape the outer check. Join the back
+// header phi as it is (a `continue`), into nested loops. Keep all
+// backedges at the same recurrent header by joining the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -6238,6 +6245,18 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
   return !promoted.empty();
 }
 
+// Under no-overflow the walker checks Clang's sanitizer traps and handlers
+// and Rust's overflow panics. Conservatively count every Rust mangled name.
+bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
+}
+
 static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
@@ -6386,11 +6405,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine, bool restrictCalls) {
+                                       std::function<void(Module &)> beforeCombine, bool restrictCalls,
+                                       bool *inputHasOverflowChecks) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  if (inputHasOverflowChecks)
+    *inputHasOverflowChecks = hasOverflowChecks(*module);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
@@ -6494,7 +6516,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
                                       "pthread_cond_signal", "pthread_cond_broadcast",
                                       "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
-            is_contained<StringRef>({"realloc", "free", "alloca",
+            (name == "free" && !memtrack) ||
+            is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
                                      "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))

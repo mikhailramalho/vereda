@@ -144,6 +144,7 @@ struct FunctionInfo {
   DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
+  DenseMap<const Loop *, std::unique_ptr<analysis::HeaderWrites>> headerEffects;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
   DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
   std::optional<DenseSet<const DILocalVariable *>> pointerHolders;
@@ -210,6 +211,7 @@ struct Frame {
     Term entered;
     size_t claimsBefore;
     uint64_t cutsAtEntry;
+    size_t symbolsAtEntry;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -445,8 +447,9 @@ public:
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads) {
-      if (opts.property != Property::All && opts.property != Property::UnreachCall)
-        throw Unsupported("concurrency milestone supports assertion reachability only");
+      if (opts.property != Property::All && opts.property != Property::UnreachCall &&
+          opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
+        throw Unsupported("unsupported thread property");
       threadMain = &f;
       threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
@@ -977,12 +980,22 @@ public:
     return ty->isSized();
   }
 
+  void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
+    Term invalid;
+    if (opts.property == Property::ValidMemSafety) {
+      invalid = enc.fresh(Type::getInt1Ty(i.getContext()), "sc_invalid_access");
+      assertion(i, t.land(guard, invalid), "dereference failure: invalid shared access", "",
+                &threadMemoryAdmission, checks::Property::InvalidPointer);
+    }
+    threadMemoryAdmission.push_back({p, guard, trace.clock, n, write, invalid});
+  }
+
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
                     Term guard, memory::State &st) {
     if (!ty->isIntegerTy() && !ty->isFloatingPointTy() && !ty->isPointerTy())
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
-    threadMemoryAdmission.push_back({p, guard, trace.clock, n, write});
+    threadAccessCheck(i, p, n, write, guard);
     if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
@@ -1223,6 +1236,7 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
+      if (!trace.thread) mainThreadExits.push_back(guard);
       Term result = enc.value(c.getArgOperand(0));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
@@ -1528,23 +1542,77 @@ public:
                                                     t.ult(before.clock, e.clock))));
       }
     }
-    // Object membership, bounds and heap creation must hold in every admitted
-    // prefix. Unmodelled storage and lifetime cases refuse rather than prove.
+    // Worker construction order says nothing about allocation order. Resolve
+    // the predicates recorded at each instruction against the complete ledger.
+    // SC permits tied clocks for unrelated instructions. A release conflicts
+    // with all uses and other releases of the same allocation.
+    auto released = [&](Term p, Term guard, Term clock) {
+      Term dead = t.boolean(false);
+      for (const auto &f : threadFrees) {
+        if (clock == f.clock) continue;
+        Term match = t.land(f.guard, t.eq(p, f.pointer));
+        threadRequire(t.land(guard, match), t.lnot(t.eq(f.clock, clock)));
+        dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
+      }
+      return dead;
+    };
+    for (const auto &f : threadFrees) {
+      Term valid = mem.equal(f.pointer, mem.null());
+      for (const auto &heap : threadHeap) {
+        Term matches = t.land(heap.guard, t.eq(heap.pointer, f.pointer));
+        Term live = t.land(t.ult(heap.clock, f.clock),
+                           t.lnot(released(heap.pointer, t.land(f.guard, matches), f.clock)));
+        valid = t.lor(valid, t.land(matches, live));
+      }
+      t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
+    }
+    if (opts.property == Property::ValidMemSafety && !threadHeap.empty()) {
+      // No live heap suffices for memtrack. With a surviving allocation,
+      // per-thread snapshots cannot establish reachability through shared roots.
+      Term unresolved = t.boolean(false);
+      for (const auto &heap : threadHeap) {
+        for (size_t index : processExits) {
+          const auto &exit = events.events[index];
+          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.guard, exit.clock)));
+          unresolved = t.lor(unresolved, t.land(exit.guard, live));
+        }
+        for (Term ended : mainThreadExits)
+          unresolved = t.lor(unresolved, t.land(ended, heap.guard));
+      }
+      claim(checks::Property::Unwinding, ir::location(*threadMain->getEntryBlock().begin()),
+            "threaded memtrack requires shared heap reachability", "", 0,
+            unresolved, {threadMain, &threadHeap});
+    }
+    // Keep unsupported storage outside the encoding. For valid-memsafety,
+    // bounds and lifetime violations within that domain are property failures.
+    // Other properties still require proof of safe access for admission.
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
-      auto fits = [&](Term pointer) {
+      Term object = mem.object(access.pointer);
+      Term admitted = t.eq(object, mem.object(mem.null()));
+      auto include = [&](Term pointer, Term exists) {
+        Term matches = t.land(exists, t.eq(object, mem.object(pointer)));
+        if (t.isFalse(matches)) return;
         Term size = mem.size(mem.object(pointer));
         Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
-        return t.land(t.eq(mem.object(access.pointer), mem.object(pointer)),
-                      t.land(t.ule(n, size), t.ule(off, t.sub(size, n))));
+        Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
+        if (access.invalid) {
+          admitted = t.lor(admitted, matches);
+          Term dead = released(pointer, t.land(access.guard, matches), access.clock);
+          fits = t.land(fits, t.lnot(dead));
+        }
+        valid = t.lor(valid, t.land(matches, fits));
       };
       for (const GlobalVariable &g : threadMain->getParent()->globals())
         if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
             (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
-          valid = t.lor(valid, fits(mem.global(&g)));
+          include(mem.global(&g), t.boolean(true));
       for (const auto &heap : threadHeap)
-        valid = t.lor(valid, t.land(fits(heap.pointer),
-            t.land(heap.guard, t.ult(heap.clock, access.clock))));
+        include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+      if (access.invalid) {
+        t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
+        valid = admitted;
+      }
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
       for (Term handle : threadHandles) {
@@ -3068,8 +3136,8 @@ private:
     return true;
   }
 
-  // Back-edge count up to which a constant-count loop skips unreachable()
-  // during unrolling without --unwind, letting term folding end it instead.
+  // Small exact counts can skip feasibility queries without --unwind
+  // or use the shared extra iterations during incremental base walks.
   static constexpr uint64_t SmallConstantLoop = 64;
   static constexpr uint64_t MaxBoundedInsts = 16384;
 
@@ -3216,15 +3284,14 @@ private:
   }
 
   // Audit the entire reachable prefix from the entry, including every caller.
-  // Each top-level loop has its own snapshot in this frame. An inner loop
-  // could be entered again with different live-ins, so compare only outer
-  // visits, including any completed child iterations between them.
+  // Each top-level header keeps its own snapshots across completed child
+  // iterations. Nested leaves compare visits only within one activation.
   bool recurrentRegisters(Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
         (!stack.front()->hasFnAttribute("vereda.recurrent.registers") &&
          !(opts.checkedLassoCandidates &&
            stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
-        !stack.front()->arg_empty() || l->getParentLoop()) {
+        !stack.front()->arg_empty() || (l->getParentLoop() && !l->getSubLoops().empty())) {
       if (opts.checkedLassoIncomplete)
         *opts.checkedLassoIncomplete = true;
       return false;
@@ -3391,6 +3458,11 @@ private:
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
                       std::vector<Term> *equalities = nullptr) {
     Term reached = anyGuard(arrivals);
+    // A Frame spans all outer iterations. On each fresh entry discard both
+    // saved snapshots and diagnostic candidates. Only a backedge within
+    // this activation can close a cycle with the same SSA live-ins.
+    if (!iteration && l->getParentLoop())
+      frame.recurrent.erase(l);
     RecurrentState &state = frame.recurrent[l];
     // A resumed bound replays its cut header. That is the same visit,
     // not a nonempty cycle, and its snapshot and claim already exist.
@@ -3830,7 +3902,14 @@ private:
         } else
           enc.encode(*i);
       }
-      return t.land(valid, enc.value(c.witness->result));
+      Term result = enc.value(c.witness->result);
+      if (c.witness->negate)
+        result = t.lnot(result);
+      if (c.witness->guard) {
+        Term guard = enc.value(c.witness->guard);
+        result = t.lor(c.witness->guardValue ? t.lnot(guard) : guard, result);
+      }
+      return t.land(valid, result);
     }
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;
@@ -4757,15 +4836,17 @@ private:
     // is symbolic. Past the bound, unreachable() still runs in case folding
     // did not settle the exit condition.
     uint64_t knownBackedges = 0;
-    if (!unwind)
+    bool allowExact = incremental && !opts.induction && !closed && !pragma &&
+                      set == opts.loopBounds.end() && foldBudget;
+    if (!unwind || allowExact)
       if (auto *n = dyn_cast<SCEVConstant>(
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
     // A finite tail fitting the next scheduled window belongs to this step.
-    // maximum authorizes ordinary guarded execution, never an assumed exit.
+    // A maximum authorizes ordinary guarded execution, never an assumed exit.
     // Calls and nested cuts retain their ordinary checks and checkpoints.
-    // Candidate-collecting base walks keep their bound aligned with induction.
+    // Candidate-collecting bases cannot use this separate window.
     const SCEVConstant *finiteBackedges = nullptr;
     if (incremental && !opts.induction && !opts.candidates && !closed && !pragma &&
         set == opts.loopBounds.end())
@@ -4814,7 +4895,7 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0)
-        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
+        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
       if (i == 1 && awaitReads == 2) {
         // Retain the test after the representative release/reacquire, but
         // discard its failed continuation before creating any more events.
@@ -4865,15 +4946,25 @@ private:
         if (opts.induction)
           folded &= inner && i <= maxBackedges;
         // Keep every check and path guard, even when an assertion aborts.
-        // Finite rounds do not consume or depend on the folding allowance.
+        // Rounds inside the finite window do not use the folding allowance.
         // Include the final header test. This uses the driver's existing
         // next bound, not a separate loop-size or shared-work allowance.
         bool guarded = finiteBackedges && finiteWindow &&
                        finiteBackedges->getAPInt().uge(i) &&
                        finiteBackedges->getAPInt().ult(finiteWindow);
-        if (unwind && i >= unwind && folded && !guarded)
+        // A small exact count lets us spend the shared folding budget
+        // despite symbolic checks or a changed guard. Execute every round,
+        // including its checks, and cut normally if nested work exhausts it.
+        // A nested cut can become a suffix summary on resume at a larger
+        // bound. Keep its checkpoint. With fresh symbolic inputs each round
+        // the search space can grow with the count, so keep the normal
+        // bound schedule and give induction a chance to run.
+        bool exact = allowExact && pathCuts == cutsAtEntry &&
+                     t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
+                     knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
+        if (unwind && i >= unwind && (folded || exact) && !guarded)
           --foldBudget;
-        if (!awaitReads && ((unwind && i >= unwind && !folded && !guarded) ||
+        if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
@@ -5192,6 +5283,16 @@ private:
     if (!sum.element && !sum.fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
+    // With no store, no load or call (they have checks) and no exit but
+    // the header's, an iteration has nothing to walk: the loop is only its
+    // header's values after the last one. Its inner loops are not walked
+    // either: they need only end, after the count SCEV used for those values.
+    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
+                any_of(l->blocks(), [](BasicBlock *bb) {
+                  return any_of(*bb, [](Instruction &i) {
+                    return isa<LoadInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
+                  });
+                });
     SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
     for (Function *f : sum.nestedCallees)
       for (Loop *inner : info(*f).li)
@@ -5202,6 +5303,12 @@ private:
       // the representative index that can be reused at every element.
       if (is_contained(opts.abstractInner, sub->getHeader()))
         return false;
+      if (!walk) {
+        if (isa<SCEVCouldNotCompute>(loops.scev().getBackedgeTakenCount(sub)))
+          return false;
+        nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
+        continue;
+      }
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
@@ -5259,15 +5366,6 @@ private:
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
     if (const APInt *n = t.constant(trips); !sum.element && !sum.fold && n && n->ule(UnrolledChecks))
       return false;
-    // With no store, no call (every check is one) and no exit but the
-    // header's, an iteration has nothing to walk: the loop is only its
-    // header's values after the last one.
-    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
-                any_of(l->blocks(), [](BasicBlock *bb) {
-                  return any_of(*bb, [](Instruction &i) {
-                    return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
-                  });
-                });
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
@@ -5287,13 +5385,17 @@ private:
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
     }
+    ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
         return n == trips ? folded : t.bv(0, folded.width());
-      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
-                                      : Term();
+      return se.isSCEVable(v->getType())
+                 ? evaluate(frame, fi,
+                            SCEVParameterRewriter::rewrite(se.getSCEV(v), se, recurrences),
+                            l, n)
+                 : Term();
     };
     for (PHINode &phi : header->phis()) {
       if (walk)
@@ -5679,6 +5781,20 @@ private:
     }
   }
 
+  // The IR effect inventory is independent of the cut. Bind addresses
+  // and check their contents anew on every entry, including after failure.
+  const analysis::HeaderWrites &headerEffects(FunctionInfo &fi, Loop *l) {
+    auto &cached = fi.headerEffects[l];
+    if (!cached)
+      cached = std::make_unique<analysis::HeaderWrites>(analysis::headerWrites(*l));
+    return *cached;
+  }
+
+  memory::Memory::HeaderStore headerStore(const analysis::HeaderWrites::Assignment &store) {
+    Term slot = mem.advance(enc.value(store.base), t.bv(store.offset, mem.pointerBits()));
+    return {slot, isa<CallBase>(store.value) ? Term{} : enc.value(store.value)};
+  }
+
   // Preserve the prefix's SSA bindings and memory outside the complete
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
@@ -5687,7 +5803,7 @@ private:
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
-    auto writes = analysis::headerWrites(*l);
+    auto writes = headerEffects(fi, l);
     SmallVector<Term, 8> roots;
     SmallVector<std::pair<Term, ArrayRef<Prefix>>, 2> narrowed;
     for (const Value *root : writes.roots) {
@@ -5732,13 +5848,11 @@ private:
     }
     SmallVector<Term, 4> slots;
     SmallVector<memory::Memory::HeaderStore, 4> stores;
-    for (auto [base, offset, value] : writes.assignments) {
+    for (const auto &assignment : writes.assignments) {
       if (writes.external || writes.releases || opts.uninitCheck)
-        roots.push_back(enc.value(base));
-      else {
-        Term slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
-        stores.push_back({slot, isa<CallBase>(value) ? Term{} : enc.value(value)});
-      }
+        roots.push_back(enc.value(assignment.base));
+      else
+        stores.push_back(headerStore(assignment));
     }
     for (auto [base, offset, load] : writes.slots) {
       Term slot;
@@ -5837,6 +5951,17 @@ private:
     if (opts.induction && !requireLinkRank)
       return headerState(fi, l, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
+    // A complete set of whole-slot assignments bounds every intermediate
+    // read, even when a branch skips a store or stores precede the read.
+    SmallVector<memory::Memory::HeaderStore, 4> assignments;
+    if (requireLinkRank) {
+      const auto &effects = headerEffects(fi, l);
+      if (!effects.unknown && !effects.external && !effects.releases &&
+          !effects.implicitWrites && effects.roots.empty() && effects.slots.empty() &&
+          effects.ranges.empty())
+        for (const auto &assignment : effects.assignments)
+          assignments.push_back(headerStore(assignment));
+    }
     bool pointerPhi = false;
     struct LoadedSlot {
       Term pointer, value;
@@ -6016,7 +6141,18 @@ private:
             Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
-            linkSlots.push_back({slot, value, phi.getType()});
+            SmallVector<Term, 4> alternatives;
+            if (!assignments.empty() && !mem.possibleStores(slot, assignments, alternatives))
+              throw Unsupported("a pointer load without complete store alternatives");
+            if (alternatives.empty())
+              linkSlots.push_back({slot, value, phi.getType()});
+            else if (!mem.stablePointerSource(copy, slot, value, guard))
+              throw Unsupported("a pointer load with allocation-dependent provenance");
+            for (Term alternative : alternatives) {
+              if (rank)
+                graph.edge(p, alternative);
+              include(alternative, "stored pointer");
+            }
             if (rank)
               graph.edge(p, value);
             include(value, "loaded link");
@@ -6091,12 +6227,12 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    // Escaping storage still needs the concrete unwinding check. A fixed
-    // pointer assignment to an unexposed slot can use shared header havoc.
+    // Exposure alone cannot add writers when the complete effect set
+    // consists of assignments to fixed global slots and fresh storage.
     for (const Value *object : writes.objects) {
       if (auto *a = dyn_cast<AllocaInst>(object); a && !current(fi.li, a, l))
         throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (exposed(object))
+      if (assignments.empty() && exposed(object))
         throw Unsupported("a loop transition writing an exposed object");
     }
     HeaderRefinements facts;
@@ -6192,8 +6328,8 @@ private:
     }
     memory::State after = st;
     auto pre = headerState(fi, l, after, &facts);
-    // Validate complete link pointers against all shared header effects,
-    // including field aliases and calls, before using the certificate.
+    // Slots without a complete set of alternative values must survive
+    // shared header havoc unchanged, including field aliases and calls.
     for (const LoadedSlot &slot : linkSlots) {
       memory::State copy = after;
       if ((nullableLinks || requireLinkRank) &&
@@ -6384,26 +6520,29 @@ private:
           auto it = frame.iteration.find(ar->getLoop());
           n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
         }
-        if (ar->getNumOperands() > 3 || !n || (pointer && !ar->isAffine()))
+        if (!n || (pointer && !ar->isAffine()))
           return {};
         Term start = ops[0], step = ops[1];
         if (pointer)
           res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
         else {
           res = t.add(start, t.mul(step, enc.resize(n, w, false)));
-          if (ar->getNumOperands() == 3) {
-            // C(n,2) needs one more bit of n than its result: truncating n
-            // to w bits first loses the high bit after division by two.
-            // Divide the even factor before multiplying, so multiplication
-            // may wrap without changing the low w bits of the exact sum.
-            Term wide = enc.resize(n, w + 1, false);
-            Term prev = t.sub(wide, t.bv(1, w + 1));
-            Term two = t.bv(2, w + 1);
-            Term even = t.eq(t.urem(wide, two), t.bv(0, w + 1));
-            Term a = t.ite(even, t.udiv(wide, two), wide);
-            Term b = t.ite(even, prev, t.udiv(prev, two));
-            Term choose = enc.resize(t.mul(a, b), w, false);
-            res = t.add(res, t.mul(ops[2], choose));
+          // Operand j weighs C(n,j), as in ScalarEvolution's
+          // BinomialCoefficient: the product n(n-1)...(n-j+1) needs one more
+          // bit of n than its result for each factor 2 of j!; shift those
+          // out, then multiply by the inverse of j!'s odd part mod 2^w.
+          for (unsigned j = 2; j < ops.size(); ++j) {
+            APInt odd(w, 1);
+            unsigned twos = 0;
+            for (unsigned f = 2; f <= j; ++f) {
+              twos += countr_zero(f);
+              odd *= f >> countr_zero(f);
+            }
+            Term wide = enc.resize(n, w + twos, false), product = wide;
+            for (unsigned f = 1; f < j; ++f)
+              product = t.mul(product, t.sub(wide, t.bv(f, w + twos)));
+            Term choose = t.extract(product, w + twos - 1, twos);
+            res = t.add(res, t.mul(ops[j], t.mul(choose, t.bv(odd.multiplicativeInverse()))));
           }
         }
         break;
@@ -7307,13 +7446,25 @@ private:
           throw Unsupported("invalid verifier atomic marker signature");
         return atomicTransition(c, name == "__VERIFIER_atomic_begin", guard);
       }
+      if (name == "free" && callee->isDeclaration() && opts.property == Property::ValidMemSafety) {
+        if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
+            !c.getType()->isVoidTy() || mem.reuseFreed)
+          throw Unsupported("threaded free signature or address reuse");
+        Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
+        threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
+        trace.heapAliases = false;
+        assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
+                  &threadFrees, checks::Property::InvalidFree);
+        return t.land(guard, t.lnot(invalid));
+      }
       if ((name.starts_with("__VERIFIER_atomic_") && callee->isDeclaration()) ||
           name == "__VERIFIER_nondet_memory" ||
           is_contained<StringRef>({"realloc", "free", "alloca",
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc"}, name) &&
+          !is_contained<StringRef>({"malloc", "calloc", "__ubsan_handle_divrem_overflow_abort",
+                                   "__ubsan_handle_nonnull_arg"}, name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
           !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
@@ -7785,8 +7936,11 @@ private:
     // for the number of bytes the second argument says.
     if (name == "__vereda_check_access") {
       uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
-      accessChecks(c, guard, enc.value(c.getArgOperand(0)),
-                   Type::getIntNTy(c.getContext(), 8 * bytes), st);
+      Term p = enc.value(c.getArgOperand(0));
+      if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+        threadAccessCheck(c, p, bytes, false, guard);
+      else
+        accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
       return guard;
     }
     // A load or store through c's pointer argument follows (ir's
@@ -9738,7 +9892,8 @@ private:
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
   void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
-    if (!accessChecked())
+    if (!accessChecked() ||
+        (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
@@ -9855,6 +10010,8 @@ private:
   // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
+    if (threads && opts.property == Property::ValidMemSafety)
+      return; // Only the completed event ledger knows which allocations survive.
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     // An assumed iteration needs no leak hypothesis. In particular the
     // stronger check below must never constrain a back edge. A shared exit
@@ -11221,7 +11378,7 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
-  // Shared extra iterations for the pre-existing folding permission.
+  // Shared extra iterations for folded paths and small exact counts.
   unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
@@ -11292,9 +11449,12 @@ private:
   memory::State threadInitial;
   struct ThreadHeap { Term pointer, guard, clock; };
   std::vector<ThreadHeap> threadHeap;
+  struct ThreadFree { Term pointer, guard, clock, invalid; };
+  std::vector<ThreadFree> threadFrees;
+  std::vector<Term> mainThreadExits;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
-  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; };
+  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; Term invalid; };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
   std::vector<std::pair<Term, Term>> threadPointers;

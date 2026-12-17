@@ -1,6 +1,7 @@
 // RUN: -m32 --property termination --max-k-step 2
 // RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: repeated loop-header state
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // EXPECT-NOT: A linear ranking bounds every continuing iteration
 int main(void) {

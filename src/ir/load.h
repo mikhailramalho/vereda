@@ -70,7 +70,12 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    WitnessBits *bits = nullptr,
                                                    bool witnessLocals = false,
                                                    std::function<void(llvm::Module &)> beforeCombine = {},
-                                                   bool restrictCalls = false);
+                                                   bool restrictCalls = false,
+                                                   bool *inputHasOverflowChecks = nullptr);
+
+// Checks visible to the no-overflow property. The optional load output
+// records this result on the parsed module before any transformation.
+bool hasOverflowChecks(const llvm::Module &m);
 
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls
