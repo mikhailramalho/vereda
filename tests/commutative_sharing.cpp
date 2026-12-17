@@ -62,6 +62,25 @@ int main() {
     assert(!t.choice(t.advancePointer(nested, d), guard, yes, no));
   }
 
+  Term z = t.symbol("factor", bv32), zero = t.bv(0, 32);
+  Term product = t.mul(t.sub(x, y), z);
+  assert(t.mul(z, t.sub(y, x)) == t.sub(zero, product));
+  assert(t.sub(zero, t.mul(t.sub(y, x), z)) == product);
+  assert(t.mul(t.sub(y, x), x) != t.sub(zero, product));
+
+  // Check all four-bit inputs against a raw multiplier, including
+  // differences and products that wrap in signed or unsigned arithmetic.
+  auto small = (*solver)->mkBVSort(4);
+  Term u = t.symbol("u", small), v = t.symbol("v", small), w = t.symbol("w", small);
+  Term first = t.mul(w, t.sub(v, u));
+  Term reversed = t.mul(t.sub(u, v), w);
+  assert(reversed == t.sub(t.bv(0, 4), first));
+  auto raw = (*solver)->mkBVMul((*solver)->mkBVSub(t.solverTerm(u), t.solverTerm(v)),
+                                t.solverTerm(w));
+  assert((*solver)->checkSatAssuming(
+             {(*solver)->mkNot((*solver)->mkEqual(t.solverTerm(reversed), raw))}) ==
+         camada::CheckResult::UNSAT);
+
   // Commutative bitvector ops reuse the first-built node when operands swap.
   Term xyAdd = t.add(x, y);
   assert(t.add(y, x) == xyAdd);
