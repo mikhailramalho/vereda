@@ -811,6 +811,76 @@ public:
     return t.land(guard, valid);
   }
 
+  // A read-write lock state is 0 when free, the reader count while read
+  // locked, and 2^32 plus the owner while write locked. A thread may hold
+  // one lock of either kind, so a local certificate decides each unlock.
+  // POSIX leaves unspecified whether a reader waits for a blocked writer;
+  // readers here wait only for a holder.
+  Term rwlockCall(CallBase &c, StringRef name, Term guard) {
+    if (opts.deadlockCheck)
+      throw Unsupported("deadlock checking supports mutexes and joins only");
+    if (!is_contained<StringRef>({"pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
+                                  "pthread_rwlock_unlock"}, name) ||
+        c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
+        !c.getType()->isIntegerTy(32))
+      throw Unsupported("unsupported rwlock operation " + name.str());
+    Term p = enc.value(c.getArgOperand(0));
+    const GlobalVariable *global = nullptr;
+    for (const GlobalVariable &g : c.getModule()->globals())
+      if (mem.globalIfAny(&g) == p) global = &g;
+    if (!global || !global->hasInitializer() || !global->getInitializer()->isNullValue() ||
+        global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized() ||
+        !ir::globalMutex(*global, "pthread_rwlock_t"))
+      throw Unsupported("rwlock needs a default static initializer");
+    auto found = llvm::find_if(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
+    if (found == syncObjects.end()) {
+      for (const auto &event : events.events)
+        if (event.object == p)
+          throw Unsupported("raw synchronization storage access before first operation");
+      Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+      syncObjects.push_back({mem.object(p), identity, "pthread_rwlock_t", {},
+          mem.layout().getTypeAllocSize(global->getValueType()).getFixedValue()});
+      found = std::prev(syncObjects.end());
+    }
+    if (found->family != "pthread_rwlock_t")
+      throw Unsupported("overlapping synchronization object types");
+    Term identity = found->identity;
+    auto cert = llvm::find_if(rwlockCertificates, [&](const auto &r) {
+      return r.thread == trace.thread && r.identity == identity;
+    });
+    if (cert == rwlockCertificates.end()) {
+      rwlockCertificates.push_back({trace.thread, identity, t.boolean(false), t.boolean(false)});
+      cert = std::prev(rwlockCertificates.end());
+    }
+    enc.bind(&c, t.bv(0, 32));
+    size_t index = syncRead(identity, t.bv(0, 64), guard, trace.clock);
+    auto &e = events.events[index];
+    Term old = e.value;
+    e.kind = concurrency::Event::RMW;
+    e.readValue = old;
+    if (name == "pthread_rwlock_unlock") {
+      bool write = threadProves(guard, cert->write);
+      if (!write && !threadProves(guard, cert->read))
+        throw Unsupported("rwlock unlock needs a locally held lock");
+      // The owner's write lock excludes every other transition.
+      if (write) e.kind = concurrency::Event::Write;
+      e.value = write ? t.bv(0, 64) : t.sub(old, t.bv(1, 64));
+      Term &held = write ? cert->write : cert->read;
+      held = t.land(held, t.lnot(guard));
+      return guard;
+    }
+    // Relocking is undefined for a writer and unsupported for a reader.
+    synchronizationInvalid.push_back(t.land(guard, t.lor(cert->read, cert->write)));
+    bool write = name == "pthread_rwlock_wrlock";
+    Term writer = t.bv(uint64_t(1) << 32, 64);
+    // Only successful acquisitions are events, as for mutexes.
+    e.guard = t.land(guard, write ? t.eq(old, t.bv(0, 64)) : t.ult(old, writer));
+    e.value = write ? t.add(writer, t.bv(trace.thread, 64)) : t.add(old, t.bv(1, 64));
+    Term &held = write ? cert->write : cert->read;
+    held = t.lor(held, e.guard);
+    return e.guard;
+  }
+
   // Opaque POSIX objects use the same SC state namespace as mutexes.
   // Invalid uses are admission obligations, never assumptions of validity.
   Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -1297,6 +1367,8 @@ public:
     if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
                                  "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_mutex_destroy"}, name))
       return mutexCall(c, name, guard, st);
+    if (name.starts_with("pthread_rwlock_"))
+      return rwlockCall(c, name, guard);
     if (name == "pthread_create") {
       if (c.arg_size() != 4)
         throw Unsupported("invalid pthread_create signature");
@@ -1979,6 +2051,8 @@ public:
     // Keep unsupported storage outside the encoding. For valid-memsafety,
     // bounds and lifetime violations within that domain are property failures.
     // Other properties still require proof of safe access for admission.
+    std::vector<Term> heapInvalid;
+    auto &accessInvalid = threadHeap.empty() ? synchronizationInvalid : heapInvalid;
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
       Term object = mem.object(access.pointer);
@@ -2031,22 +2105,31 @@ public:
       }
       for (const auto &object : syncObjects)
         valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
-      synchronizationInvalid.push_back(t.land(access.guard, t.lnot(valid)));
+      accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
     for (auto [guard, pointer] : threadPointers)
-      synchronizationInvalid.push_back(t.land(guard,
+      accessInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
     if (opts.dataRaceCheck)
       checkDataRaces();
+    auto rejectInvalid = [&](Term invalid) {
+      if (t.isFalse(invalid)) return;
+      if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
+        throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+    };
+    // Heap accesses can share a symbolic address and allocation clock.
+    // Prove their admission conditions separately in the same solver so
+    // it need not search a disjunction of unrelated offsets. Start with
+    // pointer escapes and work back through the accesses producing them.
+    for (Term condition : llvm::reverse(heapInvalid))
+      rejectInvalid(condition);
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
       for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
-    if (!t.isFalse(invalid) && encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) !=
-                                camada::CheckResult::UNSAT)
-      throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+    rejectInvalid(invalid);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -12195,6 +12278,8 @@ private:
   std::vector<std::pair<Term, Term>> mutexObjects;
   struct MutexCertificate { unsigned thread; Term identity, held, initialized; };
   std::vector<MutexCertificate> mutexCertificates;
+  struct RwlockCertificate { unsigned thread; Term identity, read, write; };
+  std::vector<RwlockCertificate> rwlockCertificates;
   struct LockWait { unsigned thread; Term identity, guard; CallBase *call; };
   std::vector<LockWait> lockWaits;
   Term mainExited;

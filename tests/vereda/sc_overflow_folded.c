@@ -15,5 +15,6 @@ void *worker(void *arg) {
 int main(void) {
   pthread_t t;
   pthread_create(&t, 0, worker, 0);
-  return shared;
+  pthread_join(t, 0);
+  return shared - 2;
 }

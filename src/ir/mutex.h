@@ -1,4 +1,4 @@
-// Stage ir: recognize statically initialized POSIX mutex storage.
+// Stage ir: recognize statically initialized POSIX mutex and rwlock storage.
 #pragma once
 
 #include <llvm/ADT/SmallPtrSet.h>
@@ -9,13 +9,14 @@
 namespace vereda::ir {
 // A constant initializer can give a global an anonymous LLVM aggregate.
 // Follow aliases, qualifiers and wrappers occupying one whole object.
-inline bool globalMutex(const llvm::GlobalVariable &g) {
+inline bool globalMutex(const llvm::GlobalVariable &g,
+                        llvm::StringRef typedefName = "pthread_mutex_t") {
   using namespace llvm;
   Type *storage = g.getValueType();
   // A sole field at offset zero occupies the same opaque object. Never
   // admit adjacent fields, whose ordinary accesses need separate ranges.
   while (auto *wrapper = dyn_cast<StructType>(storage)) {
-    if (wrapper->hasName() && wrapper->getName().ends_with("pthread_mutex_t")) return true;
+    if (wrapper->hasName() && wrapper->getName().ends_with(typedefName)) return true;
     if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
       break;
     storage = wrapper->getElementType(0);
@@ -44,7 +45,7 @@ inline bool globalMutex(const llvm::GlobalVariable &g) {
     if (!derived) return false;
     switch (derived->getTag()) {
     case dwarf::DW_TAG_typedef:
-      mutex |= derived->getName() == "pthread_mutex_t";
+      mutex |= derived->getName() == typedefName;
       break;
     case dwarf::DW_TAG_const_type:
     case dwarf::DW_TAG_volatile_type:
