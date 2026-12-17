@@ -46,6 +46,11 @@ using vereda::Unsupported;
 
 namespace vereda::walker {
 
+bool hasThreads(const llvm::Module &module) {
+  const llvm::Function *spawn = module.getFunction("pthread_create");
+  return spawn && !spawn->use_empty();
+}
+
 namespace {
 
 // Test an interval on each possible value of a merged cell. Literal
@@ -392,8 +397,7 @@ public:
         trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
-    const Function *create = m.getFunction("pthread_create");
-    threads = create && !create->use_empty() && !opts.sequentialThreadPrefix;
+    threads = hasThreads(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -1499,7 +1503,7 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
-    concurrency::sequentiallyConsistent(t, events);
+    auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -1567,6 +1571,8 @@ public:
     if (!t.isFalse(invalid) && encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) !=
                                 camada::CheckResult::UNSAT)
       throw Unsupported("invalid shared storage, mutex ownership, initialization or atomic end");
+    if (opts.allSchedules)
+      *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
 
   // The arrivals already captured their roots and graph predicates. Build
@@ -4565,14 +4571,52 @@ private:
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })));
-    // A deterministic read-only fold covers every finite iteration, even
-    // when this header is a sequential induction cut. Keep ordinary scalar
-    // and writing summaries disabled in the induction step.
-    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+    // Keep the joint exit state of short finite loops, including memory
+    // that a scalar transition cannot havoc. SCEV only budgets the work.
+    // Every back edge must disappear under ordinary guarded execution.
+    if (opts.inductionHeader && !start &&
+        (exactNest || (!checkingInduction && !innerInvocation(l)))) {
+      uint64_t work = 0;
+      if (uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work)) {
+        if (selected) {
+          checkingInduction = true;
+          assumingIteration = false;
+        }
+        bool outer = std::exchange(exactNest, true);
+        size_t depth = callStack.size();
+        for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
+          if (i > limit)
+            throw Unsupported("finite induction loop still has a back edge");
+          if (selected)
+            candidates(l, fi, frame.arrivals[header], true, false);
+          region(frame, fi, l);
+          drive(frame, l, depth);
+        }
+        exactNest = outer;
+        return;
+      }
+    }
+    // A completed prefix feeds the selected header. A nested loop feeds
+    // the rest of its enclosing iteration. Leave later sequential loops
+    // to their own steps instead of replaying them at every selected exit.
+    // Only a read-only fold can replace the selected obligation itself.
+    bool writer = opts.induction && opts.summarise && !selected &&
+                  (!checkingInduction || innerInvocation(l));
+    // A constant written-prefix candidate already supplies the writer's
+    // pointwise value at its exit. Keep its ordinary transition so that
+    // candidate preservation is checked, rather than replacing it with a
+    // second array encoding of the same constant stores.
+    if (writer && !innerInvocation(l) && opts.candidates &&
+        any_of(opts.candidates->list, [&](const auto &c) {
+          auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore);
+          return c.header == header && store && isa<ConstantInt>(store->getValueOperand());
+        }))
+      writer = false;
+    if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
       const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
-      if (candidate && candidate->fold) {
+      if (candidate && ((!iterating && candidate->fold) || (writer && candidate->element))) {
         bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
         // The selected loop and its suffix are obligations. Leaving the
         // prefix's assumption mode active would assume the final assertion.
@@ -4675,8 +4719,8 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
-    if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
+    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
+        summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -5129,6 +5173,10 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // The dynamic frame proof refuses induction and transition walks.
+    // Refuse before evaluating indices or changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+      return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
       return false;
@@ -5150,6 +5198,10 @@ private:
         nested.push_back(inner);
     while (!nested.empty()) {
       Loop *sub = nested.pop_back_val();
+      // An abstract child supplies an arbitrary exit, not a function of
+      // the representative index that can be reused at every element.
+      if (is_contained(opts.abstractInner, sub->getHeader()))
+        return false;
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
@@ -6777,7 +6829,12 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      if (opts.induction && mem.hasHistory()) {
+      // Like a phi, a pointer select or freeze forwards the entire pointer
+      // term, including its history tag. Check the selected generation
+      // when it is observed, under the guard of that use.
+      bool forwardsPointer = inst.getType()->isPointerTy() &&
+                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
+      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split
@@ -11322,6 +11379,7 @@ private:
   DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
+  bool exactNest = false;
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;

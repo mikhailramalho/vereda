@@ -23,13 +23,13 @@ the memory read by the step.
 
 ## Measurements
 
-Release build with LLVM 23, ILP32, ten workers, 20 seconds per invocation
+Release build with LLVM 23, ILP32, 20 seconds per invocation
 and `--property termination --incremental-bmc --k-induction --max-k-step 6`.
-The comparison includes #1995 at d79cb5181 merged locally with 47e6c214d.
+The base is main at 47e6c214d, before #1995 landed.
 
 | Configuration | UNKNOWN | FALSE_TERMINATION |
 |---|---:|---:|
-| 47e6c214d | 9 | 0 |
+| Base | 9 | 0 |
 | With #1995 | 9 | 0 |
 | With #1995 and division | 9 | 0 |
 | With #1995 and both changes | 0 | 9 |
@@ -37,3 +37,5 @@ The comparison includes #1995 at d79cb5181 merged locally with 47e6c214d.
 All nine witnesses appeared at bound two. The other 85 elevator tasks
 expect termination and returned TRUE both with #1995 alone and with both
 changes added. The Vereda termination suite had 691 passes and 66 skips.
+
+Follow-up issues: none

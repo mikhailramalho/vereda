@@ -354,8 +354,8 @@
   {
     "name": "driver-base",
     "file": "src/driver/main.cpp",
-    "anchor": "                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall)",
-    "replacement": "                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall && r != 1)",
+    "anchor": "                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)",
+    "replacement": "                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall && r != 1)",
     "test": "tests/vereda/kinduction_scalar_false.c"
   },
   {
@@ -368,8 +368,8 @@
   {
     "name": "driver-live-step",
     "file": "src/driver/main.cpp",
-    "anchor": "      stepsHold = kInduction && depth != 0 && llvm::any_of(retired, [](bool done) { return !done; });",
-    "replacement": "      stepsHold = kInduction && depth != 0;",
+    "anchor": "      stepsHold = sequentialInduction && depth != 0 &&\n                  llvm::any_of(retired, [](bool done) { return !done; });",
+    "replacement": "      stepsHold = sequentialInduction && depth != 0;",
     "test": "tests/vereda/kinduction_sequential_drop_false.c"
   },
   {

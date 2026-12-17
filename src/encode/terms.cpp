@@ -1293,6 +1293,26 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
     }
+    // In modular arithmetic (x - y) * z = -((y - x) * z), even at
+    // signed minima. Reuse a multiplier already built in either order.
+    if (!ca && !cb) {
+      auto opposite = [this](const Ref &diff, const Ref &factor) -> Ref {
+        const Node *n = node(diff);
+        if (!n || n->op != Op::Sub)
+          return {};
+        Ref rev = memoFind({Op::Sub, n->b.id(), n->a.id(), nullptr, 0, 0});
+        if (!rev)
+          return {};
+        if (Ref r = memoFind({Op::Mul, rev.id(), factor.id(), nullptr, 0, 0}))
+          return r;
+        return memoFind({Op::Mul, factor.id(), rev.id(), nullptr, 0, 0});
+      };
+      Ref product = opposite(a, b);
+      if (!product)
+        product = opposite(b, a);
+      if (product)
+        return sub(bv(0, a.width()), product);
+    }
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
       return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }

@@ -21,6 +21,9 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
+// Whether the module needs the concurrent walk and its coverage checks.
+bool hasThreads(const llvm::Module &module);
+
 // Which failures count: every check, or only those of one SV-COMP
 // property. A failure that does not count ends its path, as the abort it is.
 enum class Property {
@@ -195,6 +198,8 @@ struct Options {
   // or zero if no later configured bound remains. A proven-finite tail may
   // finish in this step when its remaining header visits fit that window.
   std::function<unsigned(unsigned)> nextBound;
+  // Set only after the schedule encoding and semantic admission checks finish.
+  bool *allSchedules = nullptr;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
 };
