@@ -84,7 +84,31 @@ Ref Terms::bv(const APInt &v) {
 
 Ref Terms::boolean(bool b) { return bools[b]; }
 
+Ref Terms::floatingBits(Ref fp) {
+  // Preserve direct bitcasts and constant payloads. Camada already knows
+  // their exact bits and can return them without an extra solver assertion.
+  auto kind = fp.ref()->getKind();
+  if (kind == camada::SMTExprKind::BVToIEEEFP || kind == camada::SMTExprKind::FPConst)
+    return fromSolver(s.mkIEEEFPToBV(fp.ref()));
+  auto [it, fresh] = floating.try_emplace(fp.id());
+  if (fresh) {
+    auto &source = nativeBits.emplace_back(Term::NativeBits{fp.ref(), {}});
+    it->second = Ref(&deferred.emplace_back(Term::Deferred{&source, fp.width(), 0, {}}));
+  }
+  return it->second;
+}
+
 camada::SMTExprRef Terms::solverTerm(const Ref &e) {
+  if (auto *d = e.deferred()) {
+    if (!d->term) {
+      auto &bits = d->source->bits;
+      if (!bits)
+        bits = s.mkIEEEFPToBV(d->source->fp);
+      d->term = d->width == bits->getWidth() ? bits :
+                s.mkBVExtract(d->low + d->width - 1, d->low, bits);
+    }
+    return d->term;
+  }
   const Term::Constant *c = e.entry();
   if (!c)
     return e.ref();
@@ -194,6 +218,7 @@ void Terms::releaseWalkTables() {
   memoCount = 0;
   decltype(nodes)().swap(nodes);
   decltype(symbols)().swap(symbols);
+  decltype(floating)().swap(floating);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -392,7 +417,7 @@ bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
       return false;
     if (const Node *n = node(x)) {
       auto symbol = [](const Ref &v) {
-        return v && !v.entry() && v.isBV() &&
+        return v && !v.entry() && !v.deferred() && v.isBV() &&
                v.ref()->getKind() == camada::SMTExprKind::Symbol;
       };
       if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
@@ -536,7 +561,12 @@ Ref Terms::make(Node n) {
         return entries[b.idx].self;
     }
   }
-  Ref r(build(n));
+  Ref r;
+  if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
+    r = Ref(&deferred.emplace_back(Term::Deferred{
+        d->source, n.x - n.y + 1, d->low + n.y, {}}));
+  else
+    r = Ref(build(n));
   // Constant stores cache a parent entry; this metadata is not part of the key.
   if (n.op == Op::Store && constant(n.b)) {
     auto it = nodes.find(n.a.id());
@@ -1883,6 +1913,23 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   return make({Op::SExt, a, {}, {}, n});
 }
 
+std::pair<Ref, APInt> Terms::splitOffset(const Ref &e) const {
+  if (const APInt *k = constant(e))
+    return {Ref(), *k};
+  if (const Node *n = node(e)) {
+    if (n->op == Op::Add) {
+      if (const APInt *k = constant(n->b))
+        return {n->a, *k};
+      if (const APInt *k = constant(n->a))
+        return {n->b, *k};
+    } else if (n->op == Op::Sub) {
+      if (const APInt *k = constant(n->b))
+        return {n->a, -(*k)};
+    }
+  }
+  return {e, APInt(e.width(), 0)};
+}
+
 Ref Terms::eq(const Ref &a, const Ref &b) {
   if (a == b) return boolean(true);
   const APInt *ca = constant(a), *cb = constant(b);
@@ -1919,20 +1966,6 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       };
       if (negMulEqual(a, b) || negMulEqual(b, a))
         return boolean(true);
-      auto splitOffset = [&](const Ref &e) -> std::pair<Ref, APInt> {
-        if (const Node *n = node(e)) {
-          if (n->op == Op::Add) {
-            if (const APInt *k = constant(n->b))
-              return {n->a, *k};
-            if (const APInt *k = constant(n->a))
-              return {n->b, *k};
-          } else if (n->op == Op::Sub) {
-            if (const APInt *k = constant(n->b))
-              return {n->a, -(*k)};
-          }
-        }
-        return {e, APInt(e.width(), 0)};
-      };
       auto [ba, oa] = splitOffset(a);
       auto [bb, ob] = splitOffset(b);
       if (ba == bb)
@@ -3461,6 +3494,13 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
   if (it == nodes.end())
     return;
   const Node &n = entries[it->second.idx].n;
+  if (n.op == Op::Slt && holds && n.b.width() <= 64) {
+    auto [y, shift] = splitOffset(n.b);
+    if (y && shift.isNegative()) {
+      auto [x, offset] = splitOffset(n.a);
+      relations.limits[{x.id(), y.id()}].push_back({offset.getZExtValue(), (-shift).getZExtValue()});
+    }
+  }
   if (!leaf(n.a) || !leaf(n.b) || !n.a.isBV() || !n.b.isBV() ||
       n.a.width() != n.b.width())
     return;
@@ -3484,8 +3524,25 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
        holds ? n.a : n.b, holds ? n.b : n.a, holds ? strict : !strict);
 }
 
-int Terms::orderTruth(const OrderRelations &relations, const Ref &condition) const {
+int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Known known) const {
   const Node *n = node(condition);
+  if (n && n->op == Op::Slt && known && !relations.limits.empty() && n->a.width() <= 64) {
+    auto [x, offset] = splitOffset(n->a);
+    auto it = relations.limits.find({x.id(), n->b.id()});
+    if (it != relations.limits.end())
+      if (auto bounds = known(n->b)) {
+        // Let a be the original left side, including its modular offset.
+        // If y - d cannot underflow, a < y - d implies a + i < y for
+        // 0 <= i <= d. This also proves that adding i cannot overflow.
+        unsigned w = n->a.width();
+        uint64_t room = uint64_t(bounds->slo) - uint64_t(smin(w));
+        for (auto limit : it->second) {
+          uint64_t i = (offset.getZExtValue() - limit.offset) & umax(w);
+          if (limit.distance <= room && i <= limit.distance)
+            return 1;
+        }
+      }
+  }
   if (!n || !leaf(n->a) || !leaf(n->b) || !n->a.isBV() || !n->b.isBV() ||
       n->a.width() != n->b.width())
     return -1;

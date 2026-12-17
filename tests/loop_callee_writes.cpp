@@ -156,9 +156,31 @@ int main() {
   )", R"(
     %fresh = call i32 @__vereda_unknown_target.1(ptr %p)
     %value = call i32 @identity(i32 %fresh)
-    store i32 %value, ptr @g)", [](auto &w, auto &, auto &) {
-    // The owner formal has no callers in the loop. Its target stays unknown.
-    assert(w.external && w.unknown && !w.addsEdges);
+    store i32 %value, ptr @g)", [](auto &w, auto &owner, auto &) {
+    // The walker can bind the owner's formal directly at the header.
+    assert(w.external && !w.unknown && !w.addsEdges);
+    assert(w.arguments.size() == 1 && w.arguments.front().base == owner.getArg(0));
+    assert(w.arguments.front().offsets.empty());
+  });
+  inspect<headerWrites>(R"(
+    declare void @__vereda_unknown_target(ptr)
+    define void @forward(ptr %input) {
+      %field = getelementptr i8, ptr %input, i64 8
+      %next = load ptr, ptr %field
+      %slot = getelementptr i8, ptr %next, i64 16
+      %arg = load ptr, ptr %slot
+      call void @__vereda_unknown_target(ptr %arg)
+      ret void
+    })", R"(
+    %which = icmp eq i32 %i, 0
+    %base = select i1 %which, ptr %p, ptr %q
+    call void @forward(ptr %base))", [](auto &w, auto &owner, auto &) {
+    assert(w.external && !w.unknown && w.arguments.size() == 2);
+    assert(w.arguments.front().base != w.arguments.back().base);
+    for (const auto &path : w.arguments) {
+      assert(path.base == owner.getArg(0) || path.base == owner.getArg(1));
+      assert((path.offsets == SmallVector<uint64_t, 2>{16, 8}));
+    }
   });
   // One pointer-derived return is enough, even after a constant return.
   inspect<headerWrites>(R"(

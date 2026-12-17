@@ -1,5 +1,6 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
+#include "util/unsupported.h"
 #include <algorithm>
 #include <bit>
 #include <unordered_map>
@@ -48,10 +49,16 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // One gap variable per scheduling step. Give each instruction in a
-  // certified section a fixed subposition so ordinary SC forwarding,
-  // prefix guards and witness clocks still see strict program order.
-  struct Clock { Term time; size_t within; };
+  // Number event clocks in any interleaving, including disabled events
+  // for prefix order. A clock is a step rank above a fixed slot. A step
+  // is one instruction or a certified mutex section, whose instructions
+  // take consecutive slots in program order. Each thread owns a disjoint
+  // slot range, ordered by thread id, so equal ranks are ordered by thread
+  // without pairwise disequalities and never interleave section interiors.
+  // The rank of step i in its chain is i plus the number of preceding
+  // foreign steps. These gaps never decrease, and any such gaps give strict
+  // program order. Without sections each thread has a single slot.
+  struct Clock { Term time; size_t slot; };
   struct Chain {
     std::vector<Clock> clocks;
     size_t steps = 0, longest = 0;
@@ -66,52 +73,57 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (!chain.clocks.empty() && chain.clocks.back().time == e.clock) continue;
     while (section < ledger.sections.size() && ledger.sections[section].last < i)
       ++section;
-    size_t within = 0;
+    size_t slot = 0;
     if (section < ledger.sections.size() && ledger.sections[section].first < i) {
-      within = chain.clocks.back().within + 1;
+      slot = chain.clocks.back().slot + 1;
     } else {
       ++chain.steps;
       ++count;
     }
-    chain.longest = std::max(chain.longest, within + 1);
-    chain.clocks.push_back({e.clock, within});
+    chain.longest = std::max(chain.longest, slot + 1);
+    chain.clocks.push_back({e.clock, slot});
   }
-  // Disjoint subposition ranges break ties between steps without
-  // interleaving their interiors. Both count and the sum of the longest
-  // steps are bounded by the walker's strictly sub-UINT32_MAX ledger.
-  size_t positions = 0;
-  for (const auto &chain : clocks) positions += chain.longest;
-  unsigned low = ledger.sections.empty() ? 0 : std::bit_width(positions - 1);
-  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count))) + low;
+  size_t slots = 0;
+  for (const auto &chain : clocks) slots += chain.longest;
+  const unsigned rankBits = std::max(1u, unsigned(std::bit_width(count)));
+  const unsigned slotBits = slots ? std::bit_width(slots - 1) : 0;
+  const unsigned clockBits = rankBits + slotBits;
+  // Zero denotes initialization and UINT64_MAX denotes the final state.
+  if (clockBits >= 64)
+    throw Unsupported("SC clock too wide for slot and rank");
   size_t index = 0, base = 0;
   for (const auto &chain : clocks) {
-    // Each step rank is its one-based ordinal plus a nondecreasing
-    // gap bounded by the number of foreign steps, disabled ones included.
     size_t foreign = count - chain.steps, ordinal = 0;
     unsigned bits = std::bit_width(foreign);
     Term previous, rank;
-    for (auto [time, within] : chain.clocks) {
-      if (!within) {
+    for (auto [time, slot] : chain.clocks) {
+      if (!slot) {
         Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
-                        : t.bv(0, 64);
+                        : t.bv(0, rankBits);
         if (previous)
           t.addConstraint(t.ule(previous, gap));
         previous = gap;
-        Term offset = bits ? t.zext(gap, 64 - bits) : gap;
-        rank = t.add(t.bv(++ordinal, 64), offset);
+        Term offset = bits ? t.zext(gap, rankBits - bits) : gap;
+        rank = t.add(t.bv(++ordinal, rankBits), offset);
       }
-      Term clock = low ? t.concat(t.extract(rank, 63 - low, 0), t.bv(base + within, low))
-                       : rank;
-      t.addConstraint(t.eq(time, clock));
+      Term clock = slotBits ? t.concat(rank, t.bv(base + slot, slotBits)) : rank;
+      t.addConstraint(t.eq(time, t.zext(clock, 64 - clockBits)));
     }
     base += chain.longest;
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
+  // For events of different threads, slot ranges decide whether equal
+  // ranks satisfy strict clock order. A symbolic source still needs every bit.
+  auto precedes = [&](const Event &a, const Event &b) {
+    Term x = t.extract(a.clock, clockBits - 1, slotBits);
+    Term y = t.extract(b.clock, clockBits - 1, slotBits);
+    return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
+  };
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
     require(b.guard, a.guard);
-    require(b.guard, t.ult(a.clock, b.clock));
+    require(b.guard, precedes(a, b));
   }
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
@@ -142,10 +154,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (region.thread == e.thread) continue;
       if (region.kind == Event::AtomicEnd)
         ended[region.thread] = t.lor(ended[region.thread],
-            t.land(region.guard, t.ult(region.clock, e.clock)));
+            t.land(region.guard, precedes(region, e)));
       if (region.kind == Event::AtomicBegin)
         require(t.land(region.guard, e.guard),
-            t.lor(t.ult(e.clock, region.clock), ended[region.thread]));
+            t.lor(precedes(e, region), ended[region.thread]));
     }
   }
   auto alias = [&](const Event &a, const Event &b) {
@@ -216,18 +228,6 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       }
       continue;
     }
-    // Same-object communication events need distinct positions. Independent
-    // events may tie; breaking such ties gives an SC linearization.
-    for (size_t j : cell.accesses) {
-      if (j >= i) break;
-      const auto &w = events[j];
-      // Program order already orders distinct same-thread instruction clocks.
-      if (r.thread != w.thread &&
-          (r.kind == Event::Write || r.kind == Event::RMW ||
-           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
-        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
-    }
-
     if (r.kind == Event::Write)
       continue;
     Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
@@ -262,7 +262,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : t.ult(w.clock, r.clock))),
+      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
               t.ule(w.clock, source));
     }
     if (r.initialValue)

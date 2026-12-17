@@ -188,6 +188,7 @@ Term Encoder::assuming(Term e) {
   // each path store different terms, and a join then keeps every byte as a
   // choice where both sides stored the same one (github_1069 went from 0.4
   // to 3.3 GB by bound 25).
+  auto bounds = [&](const Term &x) { return known(facts, x); };
   auto truth = [&](const Term &x) {
     Term v = root(facts, x);
     if (t.isTrue(v)) return 1;
@@ -201,13 +202,12 @@ Term Encoder::assuming(Term e) {
                          t.isTrue(f.equal));
       });
     }
-    return t.orderTruth(*assumedOrders, x);
+    return t.orderTruth(*assumedOrders, x, bounds);
   };
   // The ranges the last walk found under these facts hold here too: a
   // value built over many steps is then walked one step per query instead
   // of to the node budget, so a fact far below it still folds (#1258).
   bool keep = same && t.scratchClears == assumedClears;
-  auto bounds = [&](const Term &x) { return known(facts, x); };
   Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
                       : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
   assumedClears = t.scratchClears;
@@ -706,9 +706,9 @@ Term Encoder::toBits(Term root, Type *ty) {
       memo[v.id()] = b;
       continue;
     }
-    Term b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
-    if (ty->isX86_FP80Ty())
-      b = ieee79ToFP80(b);
+    Term b = ty->isX86_FP80Ty()
+                 ? ieee79ToFP80(t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))))
+                 : t.floatingBits(v);
     bitsFloat.try_emplace({b.id(), sem}, v);
     memo[v.id()] = b;
   }
@@ -904,6 +904,18 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
       c->roundToIntegral(*known);
       if (Term r = folded(*c, ty))
         return r;
+    }
+  }
+  // Symmetric rounding commutes with negation, including both signed zeros.
+  // Share round(x) with round(-x). As for other native arithmetic, a
+  // NaN result has unspecified bits, so this introduces no sign operation
+  // to replay on its payload.
+  if (useNative(ty) &&
+      (mode == RoundingMode::NearestTiesToEven || mode == RoundingMode::NearestTiesToAway ||
+       mode == RoundingMode::TowardZero)) {
+    if (auto it = signOps.find(x.id()); it != signOps.end() && it->second.kind == SignOp::Neg) {
+      auto rounded = s.mkFPToIntegral(t.solverTerm(it->second.x), roundingFor(mode, ty));
+      return t.fromSolver(s.mkFPNeg(rounded));
     }
   }
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
@@ -1898,6 +1910,35 @@ bool Encoder::fpIntrinsic(CallBase &c) {
                            t.bvand(toBits(value(arg(0)), ty), sign)),
                     ty);
     r = t.concat(toField(whole, ty), toField(frac, ty));
+    break;
+  }
+  case Intrinsic::fptosi_sat:
+  case Intrinsic::fptoui_sat: { // LangRef: NaN 0, saturating, else toward zero
+    if (!c.getType()->isIntegerTy())
+      return false;
+    bool sign = id == Intrinsic::fptosi_sat;
+    unsigned w = c.getType()->getIntegerBitWidth();
+    APInt min = sign ? APInt::getSignedMinValue(w) : APInt::getMinValue(w);
+    APInt max = sign ? APInt::getSignedMaxValue(w) : APInt::getMaxValue(w);
+    // Truncation leaves x below min iff x <= min - 1, above max iff
+    // x >= max + 1. Rounding each bound outward keeps the comparison exact
+    // (an infinity where the bound overflows the format).
+    Type *ty = arg(0)->getType();
+    auto bound = [&](const APInt &v, bool below, RoundingMode mode) {
+      APInt wide = sign ? v.sext(w + 2) : v.zext(w + 2);
+      APFloat f(ty->getFltSemantics());
+      f.convertFromAPInt(below ? wide - 1 : wide + 1, true, mode);
+      return ConstantFP::get(ty, f);
+    };
+    auto result = [&](const APInt &v) { return w == 1 ? t.boolean(v[0]) : t.bv(v); };
+    r = t.ite(fcmp(CmpInst::FCMP_UNO, arg(0), arg(0)), result(APInt(w, 0)),
+              t.ite(fcmp(CmpInst::FCMP_OLE, arg(0), bound(min, true, RoundingMode::TowardNegative)),
+                    result(min),
+                    t.ite(fcmp(CmpInst::FCMP_OGE, arg(0),
+                               bound(max, false, RoundingMode::TowardPositive)),
+                          result(max),
+                          castTo(sign ? Instruction::FPToSI : Instruction::FPToUI, arg(0),
+                                 c.getType()))));
     break;
   }
   case Intrinsic::is_fpclass: {
