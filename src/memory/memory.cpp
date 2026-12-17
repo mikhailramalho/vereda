@@ -49,7 +49,11 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
-  end = t.bv(FirstPage - 1, ptrBits); // no object in the first page
+  // The low range includes the first page and can grow to fit a heap
+  // object crossing its boundary. Ordinary layouts can still start at 4096.
+  lowEnd = t.bv(0, ptrBits);
+  end = lowLimit = t.symbol("heap.low.limit", s.mkBVSort(ptrBits));
+  t.addLayout(t.uge(lowLimit, t.bv(FirstPage - 1, ptrBits)));
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -99,17 +103,30 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
+// Each range grows independently, leaving one-past addresses unique.
+// A reused slot already fits its range and advances neither end.
+void Memory::place(const Object &o, Term reused) {
+  Term b = o.base, e = t.add(b, o.size);
+  Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
+  Term room = t.ugt(b, end);
+  if (o.kind == Kind::Heap)
+    room = t.ite(low, t.land(t.ugt(b, lowEnd), t.ule(e, lowLimit)), room);
+  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
+  Term layout = t.lor(reused, fresh);
+  if (o.align > 1)
+    layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+  t.addLayout(t.implies(o.exists, layout));
+  Term allocated = t.land(o.exists, t.lnot(reused));
+  lowEnd = t.ite(t.land(allocated, low), e, lowEnd);
+  end = t.ite(t.land(allocated, t.lnot(low)), e, end);
+}
+
 void Memory::ensureLayout(uint64_t id) {
   if (id == 0 || id >= objects.size() || objects[id].laidOut)
     return;
   Object &o = objects[id];
   o.laidOut = true;
-  Term layout = t.land(t.ugt(o.base, end), t.lnot(t.uaddo(o.base, o.size)));
-  if (o.align > 1)
-    layout = t.land(layout, t.eq(t.bvand(o.base, t.bv(o.align - 1, ptrBits)),
-                                 t.bv(0, ptrBits)));
-  t.addLayout(layout);
-  end = t.add(o.base, o.size);
+  place(o, t.boolean(false));
   if (allBaseRows)
     pinBase(id);
 }
@@ -258,7 +275,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   t.layoutBase(b);
   baseToObj[b.id()] = id;
-  Term e = t.add(b, size);
   if (kind != Kind::Code)
     for (Term a : codeAddresses)
       t.addConstraint(t.implies(exists,
@@ -314,26 +330,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // Bind their layouts before registering them as possible occupants.
     defer = false;
   }
-  auto occupy = [&] {
-    if (reuse) {
-      Term old = t.select(freed->heapLive, b);
-      freed->heapLive = t.store(freed->heapLive, b,
-          t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
-    }
-  };
-  if (!t.isFalse(reused)) {
-    Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
-    if (align > 1)
-      layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
-    t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-    objects.push_back({b, size, exists, align, exposed, true, kind});
-    if (allBaseRows)
-      pinBase(id);
-    // One that takes a freed object's start takes no new space.
-    end = t.ite(t.land(exists, t.ugt(b, end)), e, end);
-    occupy();
-    return ptr(obj, t.bv(0, ptrBits));
-  }
   if (defer && (!bases || !exposed)) {
     // ensureLayout records this object's place in the chain when its
     // address is first constructed. Terms can still withhold the chain if
@@ -341,21 +337,20 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     objects.push_back({b, size, exists, align, exposed, false, kind});
     return ptr(obj, t.bv(0, ptrBits));
   }
-  Term layout = t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size)));
-  if (align > 1)
-    layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
-                                       t.bv(0, ptrBits)));
-  t.addLayout(unconditional ? layout : t.implies(exists, layout));
   objects.push_back({b, size, exists, align, exposed, true, kind});
   if (allBaseRows)
     pinBase(id);
-  end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
-  occupy();
+  place(objects.back(), reused);
+  if (reuse) {
+    Term old = t.select(freed->heapLive, b);
+    freed->heapLive = t.store(freed->heapLive, b,
+        t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
+  }
   return ptr(obj, t.bv(0, ptrBits));
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, bases, sizes, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -364,6 +359,7 @@ Memory::LayoutMark Memory::markLayout() const {
 void Memory::rollbackLayout(LayoutMark mark) {
   assert(objects.size() == mark.laidOut.size());
   end = mark.end;
+  lowEnd = mark.lowEnd;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
@@ -812,7 +808,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                               : t.ite(f.cond, memo.lookup(f.left.id()), memo.lookup(f.right.id()));
       continue;
     }
-    // Address 0 is null: objects start above 0 (end starts at 1), so no
+    // Address 0 is null: objects start above 0, so no
     // allocated object can hold 0.
     if (const APInt *v = t.constant(a); v && v->isZero()) {
       memo[a.id()] = null();
@@ -3213,7 +3209,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // An integer address that names no object keeps
     // that mark, on the paths where it is one: where an object may lie at
     // that address, the mark is the condition that none does. One in the
-    // first page needs no mark, as a load finds it invalid from its bits.
+    // first page needs no mark, as a load decodes it again.
     Term none = firstPage(v, true);
     Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
     noObjectStored |= !t.isFalse(t.land(made, none));
@@ -3451,7 +3447,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
       // The environment's bytes read as the integer they hold, so that a
-      // union's two views agree: a small one is an invalid pointer.
+      // union's two views agree: a low one may name a heap object.
       // Only the provenances the bytes may hold are tested, so that a
       // program that never writes one pays nothing for it.
       auto is = [&](int64_t v) {
@@ -3480,8 +3476,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
                                           t.eq(bits, t.bv(0, ptrBits))))};
       if (Term o = object(r); trackGarbage && !t.constant(o))
         garbageOf.try_emplace(o.id(), o, wild);
-      // In the first page only as an integer's, the environment's or
-      // garbage's bytes: a stored null has provenance 0 and bits 0.
+      // A low address read from integer or environment bytes is invalid
+      // only when it decodes to no object. A stored heap pointer already
+      // carries its provenance.
       if (!t.constant(r)) {
         Term low = t.boolean(false);
         if (mayBe(obj, IntProvenance) || mayBe(obj, EnvProvenance) ||
@@ -3494,11 +3491,13 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (conv)
           decoded = t.land(t.eq(object(conv), t.bv(0, ObjBits)),
                            t.lnot(t.eq(bits, t.bv(0, ptrBits))));
+        if (decoded && anyHeap())
+          low = t.land(low, decoded);
         if (!t.isFalse(noObject))
           none = noObject = t.land(noObject, decoded);
         // Integer bytes, as a byte-wise copy of a pointer, decode against the
-        // objects present, as an inttoptr does (#1836); one in the first page
-        // is low already. Only the dereference sees it: stored again, the
+        // objects present, as an inttoptr does (#1836). The low-address
+        // check already covers unmatched addresses in the first page. Only the dereference sees it: stored again, the
         // bytes stay an integer's and decode again, and keeping it out of
         // noObjectOf keeps the stored provenance of programs with none of
         // them constant. Environment and runtime bytes stay open-world.
