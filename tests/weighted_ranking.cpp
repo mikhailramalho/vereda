@@ -168,6 +168,35 @@ static void arbitraryReset() {
   assert(ranked && proofs == 3);
 }
 
+static bool rankInner(LLVMContext &context, const std::string &text) {
+  SMDiagnostic diagnostic;
+  auto module = parseAssemblyString(text, diagnostic, context);
+  assert(module);
+  auto created = solver::create(camada::SolverKind::Bitwuzla);
+  assert(created);
+  auto &solver = **created;
+  encode::Terms terms(solver);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  Function &function = *module->getFunction("f");
+  DominatorTree dt(function);
+  LoopInfo loops(dt);
+  auto *inner = loops.getTopLevelLoops().front()->getSubLoops().front();
+  return walker::ranking(*inner, {}, encoder, memory,
+      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
+        auto answer = solver.checkSatAssuming({terms.solverTerm(query)});
+        if (answer == camada::CheckResult::SAT) {
+          vereda::solver::Model model(solver, terms);
+          for (auto term : watch) {
+            auto *v = model.value(term);
+            assert(v);
+            values.push_back(*v);
+          }
+        }
+        return answer == camada::CheckResult::UNSAT;
+      });
+}
+
 // The enclosing loop supplies a new step on every entry. The select's
 // false operand is the tested value; the zero-reset twin permits stutter.
 static bool selectEntry(unsigned width, bool reset, bool reverse) {
@@ -215,36 +244,55 @@ exit:
     while ((pos = text.find(from)) != std::string::npos)
       text.replace(pos, std::string(from).size(), to);
   }
-  SMDiagnostic diagnostic;
-  auto module = parseAssemblyString(text, diagnostic, context);
-  assert(module);
-  auto created = solver::create(camada::SolverKind::Bitwuzla);
-  assert(created);
-  auto &solver = **created;
-  encode::Terms terms(solver);
-  memory::Memory memory(terms, module->getDataLayout());
-  encode::Encoder encoder(terms, memory);
-  Function &function = *module->getFunction("f");
-  DominatorTree dt(function);
-  LoopInfo loops(dt);
-  auto *inner = loops.getTopLevelLoops().front()->getSubLoops().front();
-  return walker::ranking(*inner, {}, encoder, memory,
-      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
-        auto answer = solver.checkSatAssuming({terms.solverTerm(query)});
-        if (answer == camada::CheckResult::SAT) {
-          vereda::solver::Model model(solver, terms);
-          for (auto term : watch) {
-            auto *v = model.value(term);
-            assert(v);
-            values.push_back(*v);
-          }
-        }
-        return answer == camada::CheckResult::UNSAT;
-      });
+  return rankInner(context, text);
+}
+
+// Two phis swap simultaneously. The Boolean phi must choose the nonzero
+// value on every visit. Keeping the old choice stalls on the second visit.
+static bool swapEntry(bool toggle, bool inside) {
+  LLVMContext context;
+  std::string text = R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+define void @f(i32 %limit) {
+entry:
+  br label %outer
+outer:
+  %a = phi i32 [0, %entry], [%b, %latch]
+  %b = phi i32 [1, %entry], [%a, %latch]
+  %pick = phi i1 [true, %entry], [%next, %latch]
+  %i = phi i32 [0, %entry], [%ni, %latch]
+  OUTSIDE
+  br label %inner
+inner:
+  %x = phi i32 [100, %outer], [%nx, %body]
+  %more = icmp sgt i32 %x, 0
+  br i1 %more, label %body, label %latch
+body:
+  INSIDE
+  %nx = sub i32 %x, %step
+  br label %inner
+latch:
+  %next = xor i1 %pick, TOGGLE
+  %ni = add i32 %i, 1
+  %again = icmp ult i32 %ni, %limit
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+})";
+  const char *select = "%step = select i1 %pick, i32 %b, i32 %a";
+  text.replace(text.find("TOGGLE"), 6, toggle ? "true" : "false");
+  text.replace(text.find("OUTSIDE"), 7, inside ? "" : select);
+  text.replace(text.find("INSIDE"), 6, inside ? select : "");
+  return rankInner(context, text);
 }
 
 int main() {
   arbitraryReset();
+  for (bool inside : {false, true}) {
+    assert(swapEntry(true, inside));
+    assert(!swapEntry(false, inside));
+  }
   for (unsigned width : {32u, 64u})
     for (bool reverse : {false, true}) {
       assert(selectEntry(width, true, reverse));

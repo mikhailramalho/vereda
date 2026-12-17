@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --max-k-step 6
 // RUN: -m64 --property termination --max-k-step 6
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // The inner header chooses complete pointers, including their fixed offsets.
 extern int __VERIFIER_nondet_int(void);

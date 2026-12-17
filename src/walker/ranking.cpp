@@ -1,6 +1,7 @@
 #include "walker/ranking.h"
 #include "walker/synthesis.h"
 #include "ir/callee.h"
+#include "util/assert.h"
 #include "analysis/loops.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -17,6 +18,150 @@ using namespace llvm;
 namespace vereda::walker {
 
 namespace {
+// Compute a disjunction of simultaneous ranges at each block entry.
+// Forget definitions inside the loop being ranked. This covers all finite
+// exits from it without having to bound its iterations or assume progress.
+// Only use the result after every edge is closed, including outer backedges.
+static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
+                        ArrayRef<Value *> inputs, function_ref<bool(Instruction &)> total) {
+  using State = DenseMap<Value *, ConstantRange>;
+  auto &f = *loop.getHeader()->getParent();
+  if (inputs.empty() || !loop.getParentLoop() || f.getInstructionCount() > 128)
+    return;
+  for (auto &i : instructions(f)) {
+    if (total(i))
+      continue;
+    if (!i.isShift() || !i.getType()->isIntegerTy() ||
+        !isa<Instruction, Argument, ConstantInt>(i.getOperand(0)))
+      return;
+    auto *count = dyn_cast<ConstantInt>(i.getOperand(1));
+    if (!count || count->getValue().uge(i.getType()->getIntegerBitWidth()))
+      return;
+  }
+
+  // Project away unrelated recurrences such as a long-running counter.
+  // An omitted operand is always read as the full range. Direct comparisons
+  // may still refine a tracked operand on either outgoing edge.
+  DenseSet<Value *> tracked;
+  SmallVector<Value *> pending(inputs);
+  while (!pending.empty()) {
+    auto *v = pending.pop_back_val();
+    if (!isa<Instruction, Argument>(v) || !loop.isLoopInvariant(v) ||
+        !tracked.insert(v).second)
+      continue;
+    if (auto *i = dyn_cast<Instruction>(v))
+      pending.append(i->op_begin(), i->op_end());
+  }
+
+  auto get = [](const State &state, Value *v) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return ConstantRange(c->getValue());
+    auto it = state.find(v);
+    return it == state.end() ? ConstantRange::getFull(v->getType()->getIntegerBitWidth())
+                             : it->second;
+  };
+  auto filter = [&](State &state, Value *condition, bool taken) {
+    if (!get(state, condition).contains(APInt(1, taken)))
+      return false;
+    auto *cmp = dyn_cast<ICmpInst>(condition);
+    if (!cmp || loop.contains(cmp))
+      return true;
+    auto pred = taken ? cmp->getPredicate() : cmp->getInversePredicate();
+    for (unsigned k : {0u, 1u}) {
+      auto *v = cmp->getOperand(k);
+      auto allowed = ConstantRange::makeAllowedICmpRegion(pred, get(state, cmp->getOperand(1 - k)));
+      auto range = get(state, v).intersectWith(allowed);
+      if (range.isEmptySet())
+        return false;
+      if (tracked.contains(v))
+        state.insert_or_assign(v, range);
+      pred = CmpInst::getSwappedPredicate(pred);
+    }
+    return true;
+  };
+  auto evaluate = [&](const State &state, Instruction &i) {
+    unsigned width = i.getType()->getIntegerBitWidth();
+    if (auto *op = dyn_cast<BinaryOperator>(&i))
+      return get(state, op->getOperand(0)).binaryOp(op->getOpcode(), get(state, op->getOperand(1)));
+    if (auto *cast = dyn_cast<CastInst>(&i))
+      return get(state, cast->getOperand(0)).castOp(cast->getOpcode(), width);
+    if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+      auto a = get(state, cmp->getOperand(0)), b = get(state, cmp->getOperand(1));
+      if (a.icmp(cmp->getPredicate(), b))
+        return ConstantRange(APInt(1, 1));
+      if (a.icmp(cmp->getInversePredicate(), b))
+        return ConstantRange(APInt(1, 0));
+    }
+    if (auto *sel = dyn_cast<SelectInst>(&i)) {
+      auto result = ConstantRange::getEmpty(width);
+      for (bool taken : {true, false}) {
+        State arm = state;
+        if (filter(arm, sel->getCondition(), taken))
+          result = result.unionWith(get(arm, taken ? sel->getTrueValue() : sel->getFalseValue()));
+      }
+      return result;
+    }
+    return ConstantRange::getFull(width);
+  };
+
+  DenseMap<BasicBlock *, std::vector<State>> seen;
+  SmallVector<std::pair<BasicBlock *, unsigned>> work;
+  auto enqueue = [&](BasicBlock *block, State state) {
+    auto &states = seen[block];
+    if (!is_contained(states, state)) {
+      work.emplace_back(block, states.size());
+      states.push_back(std::move(state));
+    }
+  };
+  enqueue(&f.getEntryBlock(), State{});
+  unsigned budget = 1024;
+  while (!work.empty()) {
+    if (!budget--)
+      return;
+    auto [block, index] = work.pop_back_val();
+    State state = seen[block][index];
+    if (!loop.contains(block))
+      for (auto &i : *block)
+        if (!isa<PHINode>(i) && tracked.contains(&i))
+          state.insert_or_assign(&i, evaluate(state, i));
+    auto *term = block->getTerminator();
+    for (unsigned k = 0; k < term->getNumSuccessors(); ++k) {
+      State edge = state;
+      if (auto *br = dyn_cast<CondBrInst>(term))
+        if (!filter(edge, br->getCondition(), k == 0))
+          continue;
+      auto *dest = term->getSuccessor(k);
+      State next = edge;
+      if (!loop.contains(dest))
+        for (auto &phi : dest->phis())
+          if (tracked.contains(&phi))
+            next.insert_or_assign(&phi, get(edge, phi.getIncomingValueForBlock(block)));
+      enqueue(dest, std::move(next));
+    }
+  }
+
+  auto &t = enc.terms();
+  auto invariant = t.boolean(false);
+  for (const State &state : seen[loop.getHeader()]) {
+    auto clause = t.boolean(true);
+    for (auto *v : inputs) {
+      auto range = get(state, v);
+      if (range.isFullSet())
+        continue;
+      auto x = enc.bound(v);
+      if (x && x.isBool())
+        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
+      if (!x || !x.isBV())
+        continue;
+      auto lo = t.bv(range.getLower());
+      auto size = t.bv(range.getUpper() - range.getLower());
+      clause = t.land(clause, t.ult(t.sub(x, lo), size));
+    }
+    invariant = t.lor(invariant, clause);
+  }
+  tr.next = t.land(tr.next, invariant);
+}
+
 // A finite dataflow proof over SSA definitions. A bit denotes a possible
 // sign of *any* dynamic instance, including later enclosing iterations.
 // Start with no instances and add signs until every incoming edge and
@@ -339,7 +484,7 @@ public:
   }
 
   void constrain(Loop &loop, Transition &tr, encode::Encoder &enc,
-                 memory::Memory &mem, bool prefix) const {
+                 memory::Memory &mem, bool prefix, function_ref<bool(Instruction &)> total) const {
     auto &t = enc.terms();
     BasicBlock *header = loop.getHeader();
     auto restrict = [&](unsigned mask, encode::Term x) {
@@ -374,13 +519,17 @@ public:
     if (prefix)
       return;
     DenseSet<Value *> seen;
+    SmallVector<Value *> inputs;
     for (BasicBlock *b : loop.blocks())
       for (Instruction &i : *b)
         for (Value *v : i.operands())
           if (v->getType()->isIntegerTy() && isa<Instruction, Argument>(v) &&
               loop.isLoopInvariant(v) && dt.dominates(v, header->getTerminator()) &&
-              seen.insert(v).second)
+              seen.insert(v).second) {
             restrict(at(v, header), enc.bound(v));
+            inputs.push_back(v);
+          }
+    entryRanges(loop, tr, enc, inputs, total);
   }
 };
 
@@ -424,13 +573,14 @@ static Value *addressBase(Value *v) {
   return v;
 }
 
-// Only the external abort ends a path. A definition with the same name
+// External abort and libc assertion failures end a path. A definition
 // must return through the ordinary call machinery.
-static bool finiteAbort(Instruction *i) {
+static bool finiteExit(Instruction *i) {
   auto *c = dyn_cast_or_null<CallInst>(i);
   Function *f = c ? c->getCalledFunction() : nullptr;
-  return f && f->isDeclaration() && f->getName() == "abort" &&
-         c->arg_empty() && c->getType()->isVoidTy() && !f->isVarArg() &&
+  return f && f->isDeclaration() &&
+         ((f->getName() == "abort" && c->arg_empty()) || isAssertFail(f->getName(), c->arg_size())) &&
+         c->getType()->isVoidTy() && !f->isVarArg() &&
          !c->hasOperandBundles() && c->getCallingConv() == CallingConv::C &&
          f->getCallingConv() == CallingConv::C;
 }
@@ -446,13 +596,12 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
   auto supported = [&](Instruction &i) {
     if (total(i))
       return true;
-    // The entry walk starts with fresh memory. Only admit integer helpers
-    // here, including paths that end at an actual declaration of abort.
+    if (isa<UnreachableInst>(i))
+      return finiteExit(i.getPrevNode());
+    if (finiteExit(&i))
+      return true;
+    // The entry walk starts with fresh memory. Only admit integer helpers.
     if (prefixHelpers) {
-      if (isa<UnreachableInst>(i))
-        return finiteAbort(i.getPrevNode());
-      if (finiteAbort(&i))
-        return true;
       auto *call = dyn_cast<CallInst>(&i);
       if (!call || !call->getCalledFunction() ||
           any_of(call->args(), [](Value *v) { return !v->getType()->isIntegerTy(); }))
@@ -481,11 +630,6 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
       auto *g = dyn_cast<GEPOperator>(v);
       if (!g || !isa<GlobalVariable>(g->getPointerOperand()) || !g->hasAllConstantIndices())
         return false;
-    }
-    if (auto *shift = dyn_cast<BinaryOperator>(&i);
-        shift && shift->isShift() && shift->getType()->isIntegerTy()) {
-      auto *n = dyn_cast<ConstantInt>(shift->getOperand(1));
-      return n && n->getValue().ult(shift->getType()->getIntegerBitWidth());
     }
     if (auto *c = dyn_cast<CallInst>(&i)) {
       auto *f = c->getCalledFunction();
@@ -573,32 +717,55 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
 static bool strideRank(Loop &loop, PHINode &phi, encode::Term x, encode::Term y,
                        encode::Term next, encode::Encoder &enc, RankQuery query) {
   auto &t = enc.terms();
-  encode::Term a, b;
-  if (!x.isBV() || x.width() <= 1 || !t.isAdd(y, a, b))
-    return false;
-  if (b == x)
-    std::swap(a, b);
-  auto *step = a == x ? t.constant(b) : nullptr;
-  if (!step || step->isZero() || (*step)[0])
+  if (!x.isBV() || x.width() <= 1)
     return false;
   auto *preheader = loop.getLoopPreheader();
-  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
-  auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
-  if (!preheader || !cmp || !cmp->isEquality())
+  if (!preheader)
     return false;
   auto *start = dyn_cast<ConstantInt>(phi.getIncomingValueForBlock(preheader));
-  Value *limit = cmp->getOperand(0) == &phi ? cmp->getOperand(1) :
-                 cmp->getOperand(1) == &phi ? cmp->getOperand(0) : nullptr;
-  if (!start || !limit || !loop.isLoopInvariant(limit))
-    return false;
-  auto bound = isa<ConstantInt>(limit) ? enc.value(limit) : enc.bound(limit);
-  if (!bound)
-    return false;
-  unsigned low = step->countr_zero();
-  auto residue = t.eq(t.extract(x, low - 1, 0), t.bv(start->getValue().trunc(low)));
-  auto decreases = t.ult(t.sub(bound, y), t.sub(bound, x));
+  // An arbitrary update may still decrease the modular distance. Only
+  // use the additional residue fact for a constant even increment.
+  auto residue = t.boolean(true);
+  encode::Term a, b;
+  if (start && t.isAdd(y, a, b)) {
+    if (b == x)
+      std::swap(a, b);
+    auto *step = a == x ? t.constant(b) : nullptr;
+    if (step && !step->isZero() && !(*step)[0]) {
+      unsigned low = step->countr_zero();
+      residue = t.eq(t.extract(x, low - 1, 0), t.bv(start->getValue().trunc(low)));
+    }
+  }
   std::vector<APInt> unused;
-  return query(t.land(t.land(next, residue), t.lnot(decreases)), {}, unused);
+  // A comparison with x + c suggests the target limit - c. Check descent
+  // against the entire transition, regardless of where the test occurs.
+  auto tryTargets = [&](Value *v, encode::Term offset) {
+    for (User *u : v->users()) {
+      auto *cmp = dyn_cast<ICmpInst>(u);
+      if (!cmp || !cmp->isEquality() || !loop.contains(cmp))
+        continue;
+      Value *limit = cmp->getOperand(cmp->getOperand(0) == v ? 1 : 0);
+      if (!loop.isLoopInvariant(limit))
+        continue;
+      auto bound = isa<ConstantInt>(limit) ? enc.value(limit) : enc.bound(limit);
+      if (!bound)
+        continue;
+      bound = t.sub(bound, offset);
+      auto decreases = t.ult(t.sub(bound, y), t.sub(bound, x));
+      if (query(t.land(t.land(next, residue), t.lnot(decreases)), {}, unused))
+        return true;
+    }
+    return false;
+  };
+  if (tryTargets(&phi, t.bv(0, x.width())))
+    return true;
+  for (User *u : phi.users())
+    if (auto *op = dyn_cast<BinaryOperator>(u);
+        op && op->getOpcode() == Instruction::Add && loop.contains(op))
+      if (auto *c = dyn_cast<ConstantInt>(op->getOperand(1)))
+        if (tryTargets(op, t.bv(c->getValue())))
+          return true;
+  return false;
 }
 } // namespace
 
@@ -607,13 +774,18 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
                  unsatisfiable, RankingAnalysis *analysis) {
   Function &entry = *target.getHeader()->getParent();
-  // Reject pointer arguments to main. With argv the walker assumes
-  // argc >= 1, but C permits zero. An integer-only main, including
-  // main(int argc), gets arbitrary inputs without that assumption.
+  // The entry walk assumes argc >= 1 with argv, but C permits zero.
+  // If a pointer is unused, rank only from the scalar transition,
+  // which leaves argc arbitrary.
+  bool unusedPointer = false;
   Value *byteBase = nullptr;
   for (Argument &arg : entry.args()) {
     if (arg.getType()->isIntegerTy())
       continue;
+    if (arg.getType()->isPointerTy() && arg.use_empty()) {
+      unusedPointer = true;
+      continue;
+    }
     if (byteBase || entry.getName() == "main" || !arg.getType()->isPointerTy() ||
         arg.getType()->getPointerAddressSpace() || arg.hasPassPointeeByValueCopyAttr())
       return false;
@@ -630,12 +802,13 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     if (auto *call = dyn_cast<CallBase>(&inst)) {
       Function *f = ir::calledFunction(*call);
       bool builtin = f && f->isDeclaration() && isa<CallInst>(call) &&
-          !call->hasOperandBundles() && !f->isVarArg() &&
-          call->getFunctionType() == f->getFunctionType() &&
+          !call->hasOperandBundles() &&
           call->getCallingConv() == CallingConv::C && f->getCallingConv() == CallingConv::C &&
           ((f->getName().starts_with("__VERIFIER_nondet_") && call->arg_empty() &&
-            call->getType()->isIntegerTy()) ||
+            call->getType()->isIntegerTy() && f->arg_empty() &&
+            f->getReturnType() == call->getType()) ||
            (f->getName() == "__VERIFIER_assume" && call->arg_size() == 1 &&
+            !f->isVarArg() && call->getFunctionType() == f->getFunctionType() &&
             call->getType()->isVoidTy() && call->getArgOperand(0)->getType()->isIntegerTy(32)));
       if (!builtin)
         return false;
@@ -646,6 +819,14 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     // These instructions are total with poison flags stripped. In
     // particular, do not reason past a C/LLVM assumption with UB on failure.
     switch (inst.getOpcode()) {
+    case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
+      auto *n = dyn_cast<ConstantInt>(inst.getOperand(1));
+      return n && n->getValue().ult(inst.getType()->getIntegerBitWidth());
+    }
+    case Instruction::SDiv: {
+      auto *d = dyn_cast<ConstantInt>(inst.getOperand(1));
+      return d && !d->isZero() && !d->isMinusOne();
+    }
     case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
     case Instruction::Mul: case Instruction::And: case Instruction::Or:
     case Instruction::Xor: case Instruction::Select: case Instruction::Trunc:
@@ -713,12 +894,16 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     analysis->totalFunction = all_of(instructions(entry), total);
   bool totalFunction = *analysis->totalFunction;
   SmallVector<Function *> pure;
-  bool prefix = loop->isInnermost() && li.getTopLevelLoops().size() == 1 &&
+  bool prefix = !unusedPointer && loop->isInnermost() && li.getTopLevelLoops().size() == 1 &&
                 li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && !byteBase &&
                 (totalFunction || supportedBody(target, entry, nullptr, total, &pure));
   if (!prefix && !supportedBody(target, entry, byteBase, total))
     return false;
-  bool entryGuards = !loop->getParentLoop() && totalFunction;
+  // scalarIteration imports only dominating edges outside every loop.
+  // Such edges constrain inner re-entries too. Audit the whole function
+  // before reusing their integer operands across helper calls.
+  bool entryGuards = !prefix && !byteBase &&
+                     (totalFunction || supportedBody(target, entry, nullptr, total, &pure));
   if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
                                     relations, analysis->transition.get(), pure)
                        : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
@@ -730,7 +915,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix);
+  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix, total);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {
@@ -746,7 +931,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   unsigned index = 0;
   for (PHINode &phi : loop->getHeader()->phis()) {
     auto x = tr.pre[index], y = tr.post[index];
-    if (prefix && strideRank(*loop, phi, x, y, tr.next, enc, unsatisfiable))
+    if (phi.getType()->isIntegerTy() && strideRank(*loop, phi, x, y, tr.next, enc, unsatisfiable))
       return true;
     if (phi.getType()->isPointerTy()) {
       auto distance = [&](encode::Term p) {

@@ -7,9 +7,9 @@
 // RUN: -m32 -DCASE=3 --property termination --max-k-step 4
 // RUN: -m64 -DCASE=3 --property termination --max-k-step 4
 // EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: repeated loop-header state
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict UNKNOWN
 // A later entry resets zero through a select; the twin retains zero.
 extern unsigned char __VERIFIER_nondet_uchar(void);
 int main(void) {
