@@ -7279,10 +7279,9 @@ private:
     // given its pointer operands: the objects they point into become
     // unknown, and so do the globals the program declares without defining,
     // memory outside the program and what pointers stored in any of them
-    // reach. Also include each global its text names. A wide integer
-    // operand can carry an address even through arithmetic, so include
-    // every exposed data object. Under memory-safety checking such an
-    // asm stays refused. Making an object unknown does not
+    // reach. Also include each global its text names and every exposed data
+    // object, whose address the asm may read as an integer. Under memory-safety
+    // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
@@ -7311,25 +7310,20 @@ private:
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
         if (other) {
           written.clear();
-          bool integerAddress = false;
-          unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
-          for (Value *a : c.args()) {
+          for (Value *a : c.args())
             if (a->getType()->isPointerTy())
               written.push_back(enc.value(a));
-            else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
-                     a->getType()->getIntegerBitWidth() >= width)
-              integerAddress = true;
-          }
-          if (integerAddress) {
+          // A clobber can read an address from integer bytes anywhere
+          // in its input graph, including external memory. Pointer edges
+          // omit those bytes. Even a narrow register can hold a low
+          // address, so neither operand type nor width limits exposure.
+          if (opts.induction && mem.hasHistory()) {
             // A single historical tag represents multiple earlier objects.
-            // An integer may address any of them in the induction step.
-            if (opts.induction && mem.hasHistory()) {
-              claim(checks::Property::Unwinding, ir::location(c),
-                    "historical allocation reachable by inline asm", "", 0, guard, {&c, &historyCheck});
-              return t.boolean(false);
-            }
-            mem.appendExposedObjects(written);
+            claim(checks::Property::Unwinding, ir::location(c),
+                  "historical allocation reachable by inline asm", "", 0, guard, {&c, &historyCheck});
+            return t.boolean(false);
           }
+          mem.appendExposedObjects(written);
           SmallVector<StringRef, 8> names;
           ir::asmNames(ia->getAsmString(), names);
           for (StringRef name : names)
