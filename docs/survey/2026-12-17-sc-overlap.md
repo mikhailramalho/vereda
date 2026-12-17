@@ -20,3 +20,5 @@ The instruction keeps one clock across spans, so all observations precede
 the same update and another thread cannot interleave between its bytes.
 The mixed-width regressions check the old values and final word of a
 half-word exchange competing with a full-word XOR.
+
+Follow-up issues: none
