@@ -909,6 +909,7 @@ SAME_OBJECT_REWRITTEN = ("rewritten without __ESBMC_same_object and __ESBMC_POIN
                          "Vereda does not support: == and != tell objects apart, and a relational "
                          "comparison says two pointers share one")
 PRESERVED_TESTS = {
+    "cbmc/01_cbmc_Pointer5": "ESBMC expects SUCCESSFUL, but (a-1)[2] subscripts int[3] at index -1, which UBSan reports as out of bounds",
     "esbmc/github_10786_side_effect": "zero VLA bounds corrected to positive constants while preserving sizeof's bound-expression side effects",
     "esbmc/github_8700_fail": VEREDA_EXPECTATIONS,
     "k-induction/github_7964_leave_entry": SAME_OBJECT_REWRITTEN,
