@@ -21,7 +21,9 @@
 
 namespace vereda::analysis {
 
-std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false);
+class Andersen;
+std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false,
+                                             Andersen *graph = nullptr);
 
 // The constant c with phi's next value phi + c on every path through loop,
 // through adds and subs of constants, merges and selects; none when paths

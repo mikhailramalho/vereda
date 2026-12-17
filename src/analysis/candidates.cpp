@@ -1528,7 +1528,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
     }
-    for (auto &c : recurrenceCandidates(*f, additionalRecurrences))
+    for (auto &c : recurrenceCandidates(*f, additionalRecurrences, &graph))
       out.push_back(std::move(c));
     if (!additionalRecurrences)
       for (auto &c : sizeCandidates(*f))
