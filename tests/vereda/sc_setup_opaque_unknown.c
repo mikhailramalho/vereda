@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION UNKNOWN: incomplete: unsupported: raw mutex storage access$
 // Native glibc initializes this byte to zero; its representation is opaque
 // to the prefix walker and must never supply an invented violating value.
 #include <pthread.h>

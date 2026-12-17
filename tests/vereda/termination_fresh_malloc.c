@@ -1,0 +1,20 @@
+// RUN: -m32 --property termination --unwind 2
+// RUN: -m64 --property termination --unwind 2
+// EXPECT: ^UNKNOWN$
+#include <stdlib.h>
+extern int __VERIFIER_nondet_int(void);
+struct node { struct node *next; };
+static struct node a, b, c, d;
+int main(void) {
+  a.next = &b;
+  b.next = &c;
+  c.next = &d;
+  d.next = 0;
+  struct node *p = &a;
+  while (p) {
+    if (p == &c && __VERIFIER_nondet_int())
+      c.next = malloc(sizeof(struct node));
+    p = p->next;
+  }
+  return 0;
+}
