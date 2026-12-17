@@ -231,6 +231,58 @@ int main() {
   assert(t.isFalse(enc.assuming(t.usubo(z, x))));
   enc.facts = oneLink;
   assert(enc.assuming(t.usubo(z, x)) == t.usubo(z, x));
+  // Exhaust every signed four-bit limit, modular offset and endpoint.
+  // Any folded answer must hold for every concrete pair in its path.
+  {
+    auto sort = (*solver)->mkBVSort(4);
+    auto a = t.symbol("offset", sort), b = t.symbol("limit", sort);
+    auto shifted = [&](int i) { return t.add(a, t.bv(i, 4)); };
+    auto wrap = [](int v) { return ((v + 8) & 15) - 8; };
+    for (int d = 1; d <= 8; ++d)
+      for (int i = -8; i < 8; ++i) {
+        Terms::OrderRelations orders;
+        auto premise = t.slt(shifted(i), t.add(b, t.bv(-d, 4)));
+        t.addOrderFact(orders, premise.id(), true);
+        for (int lo = -8; lo < 8; ++lo) {
+          auto bounds = [&](Term e) -> std::optional<Terms::Bounds> {
+            assert(e == b);
+            return Terms::Bounds{0, 15, lo, 7};
+          };
+          for (int j = -8; j < 8; ++j) {
+            int answer = t.orderTruth(orders, t.slt(shifted(j), b), bounds);
+            if (lo >= -8 + d && ((j - i) & 15) <= d)
+              assert(answer == 1);
+            if (answer == 1)
+              for (int u = -8; u < 8; ++u)
+                for (int v = lo; v < 8; ++v)
+                  assert(wrap(u + i) >= wrap(v - d) || wrap(u + j) < v);
+          }
+        }
+      }
+  }
+  for (unsigned w : {8u, 32u, 64u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    auto a = t.symbol("offset" + std::to_string(w), sort);
+    auto b = t.symbol("limit" + std::to_string(w), sort);
+    auto c = [&](int n) { return t.bv(n, w); };
+    auto premise = t.slt(a, t.sub(b, c(4)));
+    auto query = [&](int n) { return enc.assuming(t.slt(t.add(a, c(n)), b)); };
+    enc.facts = {};
+    enc.learn(premise, enc.facts);
+    auto mayWrap = enc.facts;
+    assert(!t.isTrue(query(0)));
+    enc.learn(t.sle(c(0), b), enc.facts);
+    assert(t.isTrue(query(0)));
+    assert(t.isTrue(query(4)));
+    assert(!t.isTrue(query(5)));
+    assert(!t.isTrue(query(-1)));
+    enc.facts = mayWrap;
+    assert(!t.isTrue(query(4)));
+    enc.facts = {};
+    enc.learn(t.sle(c(0), b), enc.facts);
+    enc.learn(t.lnot(premise), enc.facts);
+    assert(!t.isTrue(query(4)));
+  }
   // Recursive decisions share one work budget, including the borrow bridge.
   auto sort = (*solver)->mkBVSort(32);
   Term chain = t.boolean(true);
