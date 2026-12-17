@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/no-data-race.prp
+// EXPECT: Static race check
 // EXPECT: ^TRUE$
 // The first write precedes create. The final read follows join.
 // An unrelated failed assertion must not count as a race.

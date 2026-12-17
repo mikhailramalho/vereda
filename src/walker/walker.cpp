@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "ir/mutex.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 
@@ -15,6 +16,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
@@ -567,61 +569,6 @@ public:
 
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
-  // A constant initializer can give a global an anonymous LLVM aggregate.
-  // Follow aliases, qualifiers and wrappers occupying one whole object.
-  static bool globalMutex(const GlobalVariable &g, StringRef typedefName = "pthread_mutex_t") {
-    Type *storage = g.getValueType();
-    // A sole field at offset zero occupies the same opaque object. Never
-    // admit adjacent fields, whose ordinary accesses need separate ranges.
-    while (auto *wrapper = dyn_cast<StructType>(storage)) {
-      if (namedSyncType(storage, typedefName)) return true;
-      if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
-        break;
-      storage = wrapper->getElementType(0);
-    }
-    if (!g.getValueType()->isStructTy()) return false;
-    SmallVector<DIGlobalVariableExpression *, 1> vars;
-    g.getDebugInfo(vars);
-    if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
-    const DIType *type = vars.front()->getVariable()->getType();
-    bool mutex = false;
-    SmallPtrSet<const DIType *, 8> seen;
-    while (type && seen.insert(type).second) {
-      if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
-        if (mutex) break;
-        if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
-            wrapper->getElements().size() != 1)
-          return false;
-        auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
-        if (!member || member->getTag() != dwarf::DW_TAG_member ||
-            member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
-          return false;
-        type = member->getBaseType();
-        continue;
-      }
-      auto *derived = dyn_cast<DIDerivedType>(type);
-      if (!derived) return false;
-      switch (derived->getTag()) {
-      case dwarf::DW_TAG_typedef:
-        mutex |= derived->getName() == typedefName;
-        break;
-      case dwarf::DW_TAG_const_type:
-      case dwarf::DW_TAG_volatile_type:
-        break;
-      default:
-        return false;
-      }
-      type = derived->getBaseType();
-    }
-    return mutex && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() ==
-        g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
-  }
-
-  static bool defaultMutex(const GlobalVariable &g) {
-    return g.hasInitializer() && g.getInitializer()->isNullValue() &&
-           !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() && globalMutex(g);
-  }
-
   static bool syncStorageType(Type *ty) {
     auto *type = dyn_cast<StructType>(ty);
     return type && type->hasName() &&
@@ -708,7 +655,7 @@ public:
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
-      if (defaultMutex(g)) {
+      if (ir::defaultMutex(g)) {
         Term p = mem.global(&g);
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
@@ -743,7 +690,7 @@ public:
       if (mem.globalIfAny(&g) == p) global = &g;
     auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
     if (global) {
-      if (!defaultMutex(*global))
+      if (!ir::defaultMutex(*global))
         throw Unsupported("mutex needs a default static initializer");
     } else if (field) {
       stackMutexUses.push_back({p, guard, trace.clock});
@@ -847,7 +794,7 @@ public:
       if (mem.globalIfAny(&g) == p) global = &g;
     if (!global || !global->hasInitializer() || !global->getInitializer()->isNullValue() ||
         global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized() ||
-        !globalMutex(*global, "pthread_rwlock_t"))
+        !ir::globalMutex(*global, "pthread_rwlock_t"))
       throw Unsupported("rwlock needs a default static initializer");
     auto found = llvm::find_if(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
     if (found == syncObjects.end()) {
@@ -945,7 +892,7 @@ public:
         "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
         "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
         "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
-        "__vereda_sync_barrier_resume"}, name))
+        "__vereda_sync_barrier_resume", "__vereda_sync_barrier_destroy"}, name))
       throw Unsupported("unsupported synchronization operation " + name.str());
     unsigned args = init ? (cond ? 2 : 3) : (resume || condStart || condResume) ? 2 : 1;
     if (c.arg_size() != args ||
@@ -1066,7 +1013,14 @@ public:
       synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
       e.kind = concurrency::Event::RMW;
       e.readValue = old;
-      if (barrier) {
+      if (name == "__vereda_sync_barrier_destroy") {
+        // No thread may be blocked: every arrival so far completed its
+        // group. Marking the state uninitialized rejects any later wait
+        // or destruction; a later init conflicts with the earlier uses.
+        valid = t.land(valid, t.eq(t.urem(t.extract(old, 31, 0), found->count), t.bv(0, 32)));
+        synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+        e.value = t.bv(uint64_t(-1), 64);
+      } else if (barrier) {
         synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
         e.value = t.add(old, t.bv(1, 64));
         result = t.extract(old, 31, 0);
@@ -1256,7 +1210,7 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || globalMutex(*g)))
+    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || ir::globalMutex(*g)))
       return true;
     if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
     if (any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); })) return true;
@@ -2327,7 +2281,8 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound) {
+  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback) {
+    SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
     if (opts.induction)
       opts.induction = bound;
@@ -2343,6 +2298,8 @@ public:
     exitGraph = std::move(saved.exitGraph);
     leakGuards = std::move(saved.leakGuards);
     checks.resize(saved.checks);
+    if (auto *indices = opts.entryChecks)
+      indices->erase(indices->lower_bound(saved.checks), indices->end());
     for (size_t j = 0; j < saved.checks; ++j)
       checks[j].violated = saved.violated[j];
     trace.truncate(saved.trace);
@@ -4264,6 +4221,13 @@ private:
       if (coefficient.getBitWidth() != w)
         return false;
       if (auto *cell = c.cell(v)) {
+        int64_t offset = 0;
+        auto *base = GetPointerBaseWithConstantOffset(cell->getPointerOperand(), offset,
+                                                      cell->getDataLayout());
+        if (auto *a = dyn_cast<AllocaInst>(base))
+          if (a->getFunction() != c.header->getParent() || l->contains(a) ||
+              !fi.dt.dominates(a, c.header))
+            return false;
         if (!fits(cell->getType()))
           return false;
         continue;
@@ -4290,6 +4254,16 @@ private:
         return false;
     }
     return true;
+  }
+
+  // The descriptor's GEP may be in the loop body. Only its fixed base
+  // needs to exist on entry, so rebuild the address in this frame.
+  Term readCell(memory::State &st, const LoadInst &cell) {
+    int64_t offset = 0;
+    auto *base = GetPointerBaseWithConstantOffset(cell.getPointerOperand(), offset,
+                                                  cell.getDataLayout());
+    Term ptr = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+    return mem.load(st, ptr, cell.getType());
   }
 
   // Whether c holds at an arrival on its header, read under the arrival's
@@ -4319,7 +4293,7 @@ private:
         x = a.phiValues[p];
       } else if (auto *cell = c.cell(v)) {
         memory::State st = a.mem;
-        x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
+        x = readCell(st, *cell);
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
@@ -4544,7 +4518,7 @@ private:
               x = a.phiValues[p];
             } else if (auto *cell = c.cell(value)) {
               memory::State st = a.mem;
-              x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
+              x = readCell(st, *cell);
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());
@@ -4630,12 +4604,60 @@ private:
       }
   }
 
+  using BackedgeCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
+
+  // Snapshot each invocation separately. Equality establishes the bound on
+  // entry. Every arbitrary visit used for exits must preserve it on all
+  // back edges, even when its body is an induction hypothesis.
+  BackedgeCheck entryBounds(Loop *l, FunctionInfo &fi, const memory::State &entry, Arrival &pre) {
+    if (!opts.entryChecks || !opts.candidates || opts.uninitCheck)
+      return {};
+    auto load = [this](memory::State st, const GlobalVariable *g) {
+      return mem.load(st, mem.global(g), g->getValueType());
+    };
+    auto previous = mem.getContext();
+    llvm::scope_exit restore([&] { mem.setContext(previous); });
+    mem.setContext(pre.guard);
+    SmallVector<std::pair<const GlobalVariable *, Term>, 4> bounds;
+    for (auto *root : headerEffects(fi, l).roots) {
+      auto *g = dyn_cast<GlobalVariable>(root);
+      if (!g || !g->getValueType()->isIntegerTy() || !g->hasInitializer() ||
+          opts.candidates->rejectedEntryBounds.contains({l->getHeader(), g}))
+        continue;
+      Term initial = load(entry, g);
+      Term bound = t.ule(initial, load(pre.mem, g));
+      if (t.isTrue(bound))
+        continue;
+      bounds.emplace_back(g, initial);
+      pre.guard = t.land(pre.guard, bound);
+    }
+    if (bounds.empty())
+      return {};
+    return [this, l, bounds = std::move(bounds), load](SmallVectorImpl<Arrival> &back) {
+      auto previous = mem.getContext();
+      bool assuming = std::exchange(assumingIteration, false);
+      for (auto [g, initial] : bounds) {
+        Term bad = t.boolean(false);
+        for (auto &a : back) {
+          mem.setContext(a.guard);
+          bad = t.lor(bad, t.land(a.guard, t.ult(load(a.mem, g), initial)));
+        }
+        if (t.isFalse(bad))
+          continue;
+        opts.entryChecks->emplace(checks.size(), Candidates::EntryBound{l->getHeader(), g});
+        recordClaim(checks::Property::Assertion, loopLocation(l), "unsigned entry bound",
+                    g->getName().str(), 0, bad, checks.size(), true);
+      }
+      assumingIteration = assuming;
+      mem.setContext(previous);
+    };
+  }
+
   // Each use gets its own entry snapshot and checks, even in a transition
   // through a writer that the base case already finished. Only data changes.
   // Equality claims also check the frame, including the unwritten suffix,
   // so a same-index update can use the element as it was on entry.
-  using PrefixCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
-  PrefixCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
+  BackedgeCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
                             memory::State snapshot, Arrival &pre) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
@@ -4810,7 +4832,7 @@ private:
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
-    PrefixCheck prefix;
+    BackedgeCheck prefix, bounds;
     if (!start) {
       auto arrivals = std::move(in->second);
       frame.arrivals.erase(in);
@@ -4846,6 +4868,7 @@ private:
         }
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+      bounds = entryBounds(l, fi, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
     bool simple = opts.simplePath && opts.property == Property::UnreachCall &&
@@ -4891,6 +4914,8 @@ private:
       // Keep the back edge aside while walking the function's suffix.
       SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
       frame.arrivals.erase(header);
+      if (!i && bounds)
+        bounds(back);
       if (!i && prefix)
         prefix(back);
       size_t returns = frame.returns.size();
@@ -5457,8 +5482,11 @@ private:
         bool exact = allowExact && pathCuts == cutsAtEntry &&
                      t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
                      knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
-        if (unwind && i >= unwind && (folded || exact) && !guarded)
+        if (unwind && i >= unwind && (folded || exact) && !guarded) {
+          if (onFold)
+            onFold(i);
           --foldBudget;
+        }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
@@ -6068,6 +6096,7 @@ private:
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
     auto facts = common(arrivals);
+    auto snapshot = st;
     auto pre = headerState(fi, l, st);
     BasicBlock *header = l->getHeader();
     Transition iteration;
@@ -6098,6 +6127,7 @@ private:
     // Only the checked visit can continue after the loop. Keep pending
     // arrivals (including short exits) out of the hypothesis walks.
     SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
+    auto bounds = entryBounds(l, fi, snapshot, visits.front());
     if (refine)
       candidates(l, fi, visits, false, true, /*inner=*/true);
     if (k) {
@@ -6111,6 +6141,8 @@ private:
         visits = std::move(frame.arrivals[header]);
         frame.arrivals.clear();
         // Prove preservation before filtering the first back edge.
+        if (!i && bounds)
+          bounds(visits);
         if (!i && refine)
           candidates(l, fi, visits, true, false, /*inner=*/true);
         for (auto &a : visits)
@@ -6122,6 +6154,8 @@ private:
     assumingIteration = false;
     if (!frame.arrivals[header].empty())
       visit();
+    if (!k && bounds)
+      bounds(frame.arrivals[header]);
     if (!k && refine)
       candidates(l, fi, frame.arrivals[header], true, false, /*inner=*/true);
     frame.arrivals.erase(header);
@@ -6153,9 +6187,10 @@ private:
     tr.pre.assign(pre.begin(), pre.end());
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
-    PrefixCheck prefix;
+    BackedgeCheck prefix, bounds;
     if (opts.inductionHeader)
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+    bounds = entryBounds(l, fi, snapshot, frame.arrivals[header].front());
     // A loop before the sequential step's loop: its candidates hold at every
     // header a run reaches, justified by its step or its completed base walk.
     if (opts.inductionHeader)
@@ -6167,6 +6202,8 @@ private:
     iterating = nullptr;
     SmallVector<Arrival, 2> back = std::move(frame.arrivals[header]);
     frame.arrivals.erase(header);
+    if (bounds)
+      bounds(back);
     if (prefix)
       prefix(back);
     tr.next = t.boolean(false);
@@ -8076,7 +8113,8 @@ private:
           is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
         return otherSyncCall(c, name, guard, st);
       bool syncModel = is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
-          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait"}, name);
+          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait",
+          "pthread_barrier_destroy"}, name);
       if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
       if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
@@ -12084,6 +12122,7 @@ private:
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }
 
+  function_ref<void(unsigned)> onFold;
   Options opts;
   encode::Encoder &enc;
   memory::Memory &mem;
@@ -12343,9 +12382,9 @@ Incremental::~Incremental() = default;
 
 bool Incremental::resumable() const { return impl->walk.resumable(); }
 
-Error Incremental::advance(unsigned bound) {
+Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold) {
   try {
-    impl->walk.advance(impl->entry, bound);
+    impl->walk.advance(impl->entry, bound, onFold);
     impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const Unsupported &e) {
