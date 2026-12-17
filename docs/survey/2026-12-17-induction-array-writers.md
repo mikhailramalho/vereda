@@ -117,4 +117,70 @@ exposes a failing check inside a nested writer on both models.
 | loop-acceleration/underapprox_1-2 | 1 | 0.47 | 1 | 0.26 |
 | loop-acceleration/underapprox_2-2 | 1 | 0.53 | 1 | 0.27 |
 
+## Avoid duplicate constant-writer encodings
+
+A temporary counter on affine_hull_outer_loop_safe found one successful fill
+summary per step attempt: two attempts at depth 1, then one at depths 2, 4,
+8 and 9. The nested accumulator asked for dynamic-frame summaries 6, 5, 8,
+12 and 13 times respectively. Each constructed a fresh symbolic index before
+its frame proof refused induction. Successful fills build memory lambdas and
+representative-index bounds; the refused accumulator attempts built indices
+and entry expressions but no final memory lambda. The selected outer loop
+was never summarised. The counters were removed after measurement.
+
+Reject dynamic frame proofs before evaluating indices or toggling array-read
+range analysis (which clears range caches). For a preceding constant writer
+with a written-prefix candidate, retain the ordinary transition and its
+candidate-preservation obligations. The existing prefix mechanism supplies
+its pointwise constant value; a second full writer encoding is redundant.
+This rule depends on the available proof representation, not a loop size or
+benchmark identity. Nested writers, conditional copies and nondeterministic
+initializers retain their summaries. Selected and later loops remain excluded,
+and the abstract-child refusal remains intact.
+
+Three serial repetitions below include compilation; memory is peak RSS in
+MiB. Entries list all three wall times and all three memory measurements.
+
+| Width | Version | Wall seconds | Peak MiB |
+|---|---|---|---|
+| 32 | main | 4.69, 4.11, 4.94 | 125.5, 128.8, 125.4 |
+| 32 | original PR | 10.94, 10.51, 12.46 | 212.3, 214.1, 211.5 |
+| 32 | revised PR | 4.39, 5.05, 7.78 | 127.8, 125.3, 125.8 |
+| 64 | main | 6.30, 6.35, 5.57 | 162.5, 160.5, 164.2 |
+| 64 | original PR | 7.15, 6.13, 6.17 | 167.9, 168.0, 167.8 |
+| 64 | revised PR | 9.02, 5.25, 5.00 | 160.0, 160.4, 164.7 |
+
+Median revised wall time is within 10% of main at both widths (+7.7% and
+-16.7%); median memory changes by +0.2% and -1.2%. Individual wall times
+vary appreciably, so this is a median comparison, not a per-run guarantee.
+Unlike the CI observation, these local runs place most excess time in solving:
+32-bit median total walk time changes from 0.112 s (main) to 0.181 s
+(original PR) to 0.128 s (revised); median solve time is 4.345, 10.465 and
+4.672 s. All versions return UNKNOWN through depth 9. Copysome1-1 remains
+TRUE at depth 1 under ILP32. The three PR regression tests pass, including
+the failing nested writer's second visit.
+
+The matching PR merge base was also rebuilt with the same dependencies. A
+serial confirmation gave the following measurements (the 64-bit repeat runs
+the revised binary first). Median wall differences are +0.7% and +4.7%;
+median memory differences are +1.4% and +0.2%.
+
+| Width | Version | Wall seconds | Peak MiB |
+|---|---|---|---|
+| 32 | rebuilt-main | 4.52, 4.55, 4.63 | 125.3, 127.1, 125.9 |
+| 32 | revised | 4.45, 4.61, 4.58 | 127.7, 127.7, 125.8 |
+| 64 | rebuilt-main | 7.15, 8.51, 8.79 | 160.3, 160.2, 160.5 |
+| 64 | revised | 8.35, 8.91, 9.62 | 160.6, 160.7, 160.3 |
+
+The preceding 64-bit confirmation sample was 5.24, 6.02, 7.33 s on the
+rebuilt base and 8.42, 7.37, 8.31 s on the revision; it exceeds the target.
+The reversed repeat above meets it, as does the comparison with the main build.
+These measurements establish restored memory use and substantially
+reduced cost, but do not establish a repeatable per-run 10% wall guarantee.
+
+The full vereda inventory finished with 7,224 passes and 245 expected skips.
+The focused selection finished after rerunning its sanitizer witness replay
+without the verifier address-space cap on the native sanitizer execution.
+All three new C examples also agree with native ASan/UBSan executions.
+
 Follow-up issues: #1994.

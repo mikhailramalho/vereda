@@ -4544,6 +4544,16 @@ private:
     // Only a read-only fold can replace the selected obligation itself.
     bool writer = opts.induction && opts.summarise && !selected &&
                   (!checkingInduction || innerInvocation(l));
+    // A constant written-prefix candidate already supplies the writer's
+    // pointwise value at its exit. Keep its ordinary transition so that
+    // candidate preservation is checked, rather than replacing it with a
+    // second array encoding of the same constant stores.
+    if (writer && !innerInvocation(l) && opts.candidates &&
+        any_of(opts.candidates->list, [&](const auto &c) {
+          auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore);
+          return c.header == header && store && isa<ConstantInt>(store->getValueOperand());
+        }))
+      writer = false;
     if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
@@ -5105,6 +5115,10 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // The dynamic frame proof refuses induction and transition walks.
+    // Refuse before evaluating indices or changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+      return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
       return false;
