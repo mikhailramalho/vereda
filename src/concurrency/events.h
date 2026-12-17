@@ -30,5 +30,7 @@ struct Events {
   struct Edge { size_t from, to; };
   std::vector<Edge> edges;
 };
-void sequentiallyConsistent(encode::Terms &, const Events &);
+// Scheduling coverage is independent of the cuts used to build the ledger.
+enum class ScheduleCoverage { Partial, Complete };
+ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &);
 } // namespace vereda::concurrency
