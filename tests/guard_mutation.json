@@ -532,7 +532,7 @@
   {
     "name": "slot-assignment",
     "file": "src/analysis/writes.cpp",
-    "anchor": "writes.assignments.push_back({g, offset, store->getValueOperand()});",
+    "anchor": "writes.assignments.push_back({g, offset, store->getValueOperand(), origins});",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_header_slot_target_false.c",
     "baseline": "FAILED"
