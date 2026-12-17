@@ -5,7 +5,8 @@ Count a clock as visible if any ledger entry on it has a non-local kind,
 including worker end. This estimates how many ranks local work consumes.
 Some local entries still represent potentially observable calls and exits.
 
-Use the same seven ReachSafety-Concurrency tasks, ILP32, unreach-call,
+The first run used the tagged baseline fac4ebae7 and seven
+ReachSafety-Concurrency tasks, ILP32, unreach-call,
 unwind three. Clocks and continuation bits count declarations in the SMT
 dump, assertions count SMT assert commands. Times are wall seconds for
 one parallel run per version, including the front end, with a 100 second
@@ -48,6 +49,25 @@ A potentially uninitialized private load needs a cut too because later
 handle analysis can require initialization for completion. The replay
 control checks consecutive worker assignments and their thread before
 a failure while the creator can wait in join.
+
+## Race intervals after clock sharing
+
+For #2074 an access can start after the previous distinct clock in
+its thread. A local marker just before the access can already carry
+the access clock. Using the immediately preceding entry as the start
+then makes the interval empty. Skip all entries on the same clock
+without crossing a thread boundary. For the first clock, use creation
+in a worker and zero in main.
+
+Two threads reading different globals, doing local arithmetic and
+writing the same global gave TRUE with both ordinary and volatile
+locals. Both now give FALSE_DATARACE with the two writes as witness
+targets. The join and mutex controls remain TRUE. The imported
+00_race25 also exposes a read of x by one thread racing with a write
+by another when the nondeterministic choice is zero. Its earlier
+UNKNOWN record is obsolete.
+
+## Lifetime markers
 
 I also tried folding LLVM lifetime markers. This removed six more
 clocks on each mix example. However the shared heap forwarding control

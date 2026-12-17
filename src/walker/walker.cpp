@@ -1474,16 +1474,22 @@ public:
           {threadMain, &lockWaits});
   }
 
-  // An access can start just after its previous instruction (or its
+  // An access can start just after its previous distinct clock (or its
   // creator), and finishes at its SC clock. Overlapping these intervals
   // models a shadow flag held across the access. Both guards must hold in
   // the same schedule. A join or lock handoff between the two necessarily
   // places the later interval after the earlier access has finished.
   void checkDataRaces() {
     auto start = [&](size_t index) {
-      unsigned thread = events.events[index].thread;
-      if (index && events.events[index - 1].thread == thread)
-        return events.events[index - 1].clock;
+      const auto &access = events.events[index];
+      unsigned thread = access.thread;
+      // A local marker or another part of this operation can share its
+      // clock. Starting there would make the access interval empty.
+      while (index && events.events[index - 1].thread == thread) {
+        const auto &previous = events.events[--index];
+        if (previous.clock != access.clock)
+          return previous.clock;
+      }
       return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
     };
     for (const auto &a : threadMemoryAdmission) {
