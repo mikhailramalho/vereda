@@ -32,5 +32,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc-unix/github_6831_smt_during_symex_crash
 // RUN: --solver bitwuzla
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
