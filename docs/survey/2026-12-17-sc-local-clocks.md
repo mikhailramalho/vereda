@@ -99,4 +99,34 @@ took 104 seconds in a paired run against 17 seconds on the tagged
 baseline. Keeping lifetime calls as boundaries along with the other
 calls brought it back to 20 seconds in the suite.
 
+## Continuation per clock
+
+The pull request bench then showed sc_shared_heap_forward_false at
+3.58 seconds of walk against 0.68 on main. Almost all of it was the
+final admission query, which proves no invalid shared storage. Each
+of its disjuncts alone was fast; together they took about nine seconds.
+Disabling clock reuse did not help. Giving local steps continuation
+bits again did. Only observations and a thread's first step had one,
+so a marker carried its predecessor's guard exactly. Now every new clock
+gets its own continuation bit, while local steps reusing a clock still
+add none. This only adds prefixes, so it is sound.
+
+Walk seconds on this test, three paired runs each: 9.0 before this
+change, 0.86 to 0.90 after, 0.90 to 0.97 on main.
+
+The six mix tasks again, main 8264f85e3 against this branch, run side
+by side, ILP32, unreach-call, unwind three, wall seconds including
+compilation.
+
+| Task | Main | Shared |
+| --- | ---: | ---: |
+| mix001.oepc | 84.88 | 25.59 |
+| mix001.opt | 41.24 | 19.66 |
+| mix002.oepc | 66.91 | 17.49 |
+| mix002.opt | 50.77 | 17.34 |
+| mix003.oepc | 48.48 | 17.35 |
+| mix003_power.opt_pso.opt_rmo.opt_tso.opt | 40.66 | 15.68 |
+
+All twelve runs found the expected counterexample.
+
 Follow-up issues: none
