@@ -821,7 +821,7 @@ public:
         "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
         "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
         "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
-        "__vereda_sync_barrier_resume"}, name))
+        "__vereda_sync_barrier_resume", "__vereda_sync_barrier_destroy"}, name))
       throw Unsupported("unsupported synchronization operation " + name.str());
     unsigned args = init ? (cond ? 2 : 3) : (resume || condStart || condResume) ? 2 : 1;
     if (c.arg_size() != args ||
@@ -942,7 +942,14 @@ public:
       synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
       e.kind = concurrency::Event::RMW;
       e.readValue = old;
-      if (barrier) {
+      if (name == "__vereda_sync_barrier_destroy") {
+        // No thread may be blocked: every arrival so far completed its
+        // group. Marking the state uninitialized rejects any later wait
+        // or destruction; a later init conflicts with the earlier uses.
+        valid = t.land(valid, t.eq(t.urem(t.extract(old, 31, 0), found->count), t.bv(0, 32)));
+        synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+        e.value = t.bv(uint64_t(-1), 64);
+      } else if (barrier) {
         synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
         e.value = t.add(old, t.bv(1, 64));
         result = t.extract(old, 31, 0);
@@ -8029,7 +8036,8 @@ private:
           is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
         return otherSyncCall(c, name, guard, st);
       bool syncModel = is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
-          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait"}, name);
+          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait",
+          "pthread_barrier_destroy"}, name);
       if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
       if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
