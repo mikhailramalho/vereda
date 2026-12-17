@@ -276,8 +276,6 @@ bool framePrivateLocal(const AllocaInst *a) {
   return !tracker.escaped;
 }
 
-namespace {
-
 // The bodyless functions the walker models as writing no memory the loop
 // had before: checks, assumptions, nondet values, allocation, and the
 // intrinsics it ignores.
@@ -304,6 +302,8 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stacksave") ||
          name.starts_with("llvm.stackrestore");
 }
+
+namespace {
 
 bool copiedInitialisation(const Value *root) {
   SmallVector<const Value *, 8> work{root};
@@ -1040,6 +1040,46 @@ SmallVector<const Instruction *, 8> headerAccesses(const Loop &loop) {
   return accesses;
 }
 
+// Clang can emit separate GEPs and index extensions for the two sides
+// of b[i] = b[i]. Require identical bases, element types and indices.
+// Compare SSA operands, never two independent loads of the index.
+static bool sameByte(const Value *a, const Value *b) {
+  if (a == b)
+    return !isa<UndefValue>(a);
+  auto *x = dyn_cast<GetElementPtrInst>(a);
+  auto *y = dyn_cast<GetElementPtrInst>(b);
+  if (!x || !y || x->getSourceElementType() != y->getSourceElementType() ||
+      x->getPointerOperand() != y->getPointerOperand() ||
+      isa<UndefValue>(x->getPointerOperand()) || x->getNumIndices() != y->getNumIndices())
+    return false;
+  for (auto &&[i, j] : zip(x->indices(), y->indices())) {
+    if (i.get() == j.get() && !isa<UndefValue>(i))
+      continue;
+    auto *left = dyn_cast<CastInst>(i), *right = dyn_cast<CastInst>(j);
+    if (!left || !right || !isa<ZExtInst, SExtInst>(left) ||
+        isa<UndefValue>(left->getOperand(0)) || !left->isIdenticalTo(right))
+      return false;
+  }
+  return true;
+}
+
+bool selfByteCopy(const StoreInst &store) {
+  auto *load = dyn_cast<LoadInst>(store.getValueOperand());
+  if (!load || !load->getType()->isIntegerTy(8) || !load->hasOneUse() ||
+      !load->isSimple() || !store.isSimple() || load->getParent() != store.getParent() ||
+      !sameByte(load->getPointerOperand(), store.getPointerOperand()))
+    return false;
+  for (auto *i = load->getNextNode(); i != &store; i = i->getNextNode()) {
+    if (auto *call = dyn_cast<CallBase>(i)) {
+      auto *f = ir::calledFunction(*call);
+      if (!f || !f->isDeclaration() || f->getName() != "__vereda_check_deref")
+        return false;
+    } else if (i->mayWriteToMemory())
+      return false;
+  }
+  return true;
+}
+
 // Follow the call graph once. Resolve destinations only after the scan:
 // a formal may have further actuals at a later call site. Losing a base
 // (an integer round trip, loaded pointer, opaque call, ...) widens to all
@@ -1052,6 +1092,8 @@ HeaderWrites headerWrites(const Loop &loop) {
   SmallVector<const StoreInst *, 8> stores;
   auto scan = [&](const Instruction &i) {
     if (auto *s = dyn_cast<StoreInst>(&i)) {
+      if (selfByteCopy(*s))
+        return;
       stores.push_back(s);
       writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {

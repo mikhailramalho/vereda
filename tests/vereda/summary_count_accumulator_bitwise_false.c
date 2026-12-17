@@ -1,6 +1,7 @@
 // RUN: -m32 --unwind 2
 // RUN: -m64 --unwind 2
 // EXPECT: ^VERIFICATION FAILED$
+// EXPECT: FAILED +\[main.assertion.1\]
 // EXPECT-NOT: unwinding assertion loop
 // EXPECT: Summarised 1 array loop
 // EXPECT-NOT: Unwinding loop
@@ -22,6 +23,3 @@ int main(void) {
                     u == k * (2 * k - 10 + tag));
   return 0;
 }
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict FAILED

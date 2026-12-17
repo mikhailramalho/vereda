@@ -2953,10 +2953,9 @@ void Terms::setReadRanges(bool enabled) {
   clearScratch();
 }
 
-std::optional<llvm::SmallVector<Ref, 8>>
-Terms::selectValues(const Node &read, Known known) {
+Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
   if (!arrayReadRanges)
-    return std::nullopt;
+    return {};
   llvm::SmallVector<Ref, 8> values, pending{read.a};
   llvm::DenseSet<const void *> seen;
   // Memory's byte-array indices include an object id and can exceed 64
@@ -2975,13 +2974,13 @@ Terms::selectValues(const Node &read, Known known) {
     }
     const Node *n = node(array);
     if (!n)
-      return std::nullopt;
+      return {};
     if (n->op == Op::Ite) {
       pending.append({n->b, n->c});
       continue;
     }
     if (n->op != Op::Store)
-      return std::nullopt;
+      return {};
     bool disjoint = false, same = true;
     for (unsigned part = 0; part < index.size(); ++part) {
       unsigned low = 64 * part;
@@ -3006,7 +3005,8 @@ Terms::selectValues(const Node &read, Known known) {
 }
 
 std::optional<Terms::Range>
-Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
+Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
+               const ReadValues *selected) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -3018,7 +3018,7 @@ Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
   if (auto b = bounds.find(e.id()); b != bounds.end())
     r = Range{0, b->second.second - 1, 1};
   else if (node(e))
-    r = shapes(e, known);
+    r = shapes(e, known, selected);
   std::optional<Bounds> f = fact ? *fact : known ? known(e) : std::nullopt;
   if (!f)
     return r;
@@ -3038,9 +3038,11 @@ Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 }
 
 // Iterative, as a sum can be deeper than the stack.
-std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
+std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
+                                          const ReadValues *selected) {
   auto &cache = known ? scratch : ranges;
   llvm::SmallVector<Ref, 32> stack{e};
+  llvm::SmallVector<std::pair<Ref, ReadValues>, 1> reads;
   while (!stack.empty()) {
     Ref x = stack.back();
     if (cache.count(x.id())) {
@@ -3057,10 +3059,18 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
     bool ite = n->op == Op::Ite;
     Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
     Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
-    llvm::SmallVector<Ref, 8> children{k0, k1};
-    if (n->op == Op::Select)
-      if (auto values = selectValues(*n, known))
-        children.append(*values);
+    // A read may suspend while its values get their ranges. Remember
+    // only those pending reads, in the same order as the work stack.
+    ReadValues operands;
+    bool read = n->op == Op::Select;
+    if (read && !reads.empty() && reads.back().first == x)
+      operands = reads.pop_back_val().second;
+    else if (read) {
+      if (x != e || !selected)
+        operands = selectValues(*n, known);
+    } else
+      operands.append({k0, k1});
+    const auto &children = x == e && selected ? *selected : operands;
     size_t before = stack.size();
     for (const Ref &k : children)
       if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
@@ -3070,16 +3080,18 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known) {
       if (!lookInto(knownBudget, ite, known)) { // as on every path
         stack.resize(before - 1);
         cache.try_emplace(x.id(), shapes(x, {}));
-      }
+      } else if (read && (x != e || !selected))
+        reads.emplace_back(x, std::move(operands));
       continue;
     }
     stack.pop_back();
-    cache.try_emplace(x.id(), shape(*n, x.width(), known));
+    cache.try_emplace(x.id(), shape(*n, x.width(), known, children));
   }
   return cache.lookup(e.id());
 }
 
-std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known known) {
+std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known known,
+                                         llvm::ArrayRef<Ref> selected) {
   using U = unsigned __int128;
   U max = (U(1) << width) - 1;
   // lo + stride * i up to hi, with hi moved down onto that lattice, so
@@ -3173,15 +3185,11 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
       r = a;
     break;
   case Op::Select:
-    if (auto values = selectValues(n, known)) {
-      for (const Ref &value : *values) {
-        a = get(value);
-        if (!a) {
-          r.reset();
-          break;
-        }
-        r = r ? make(std::min(r->lo, a->lo), std::max(r->hi, a->hi), 1) : a;
-      }
+    for (const Ref &value : selected) {
+      a = get(value);
+      if (!a)
+        return std::nullopt;
+      r = r ? make(std::min(r->lo, a->lo), std::max(r->hi, a->hi), 1) : a;
     }
     break;
   case Op::Ite:
@@ -3238,6 +3246,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
   // Iterative, as a sum can be deeper than the stack: each term after the
   // operands its sign extension or signed arithmetic reads.
   llvm::SmallVector<Ref, 32> stack{e};
+  llvm::SmallVector<std::pair<Ref, ReadValues>, 1> reads;
   while (!stack.empty()) {
     Ref x = stack.back();
     if (cache.count(x.id())) {
@@ -3252,15 +3261,15 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
                     n->op == Op::SRem) &&
                    constant(n->b);
     bool ite = n && n->op == Op::Ite;
-    llvm::SmallVector<Ref, 8> children{
-        ite ? n->b : arith || ext || byConst ? n->a : Ref(),
-        ite ? n->c : arith ? n->b : Ref()};
-    std::optional<llvm::SmallVector<Ref, 8>> selected;
-    if (n && n->op == Op::Select) {
-      selected = selectValues(*n, known);
-      if (selected)
-        children.append(*selected);
-    }
+    bool read = n && n->op == Op::Select;
+    ReadValues children;
+    if (read && !reads.empty() && reads.back().first == x)
+      children = reads.pop_back_val().second;
+    else if (read)
+      children = selectValues(*n, known);
+    else
+      children.append({ite ? n->b : arith || ext || byConst ? n->a : Ref(),
+                       ite ? n->c : arith ? n->b : Ref()});
     size_t before = stack.size();
     for (const Ref &k : children)
       if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
@@ -3269,8 +3278,11 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     // its range as on every path.
     bool cut = stack.size() != before;
     if (cut) {
-      if (lookInto(knownSBudget, ite, known))
+      if (lookInto(knownSBudget, ite, known)) {
+        if (read)
+          reads.emplace_back(x, std::move(children));
         continue;
+      }
       stack.resize(before);
     }
     stack.pop_back();
@@ -3285,7 +3297,8 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
         meet(all->first, all->second);
     // rangeOf and the signed meet use the same fact, even when it is absent.
     std::optional<Bounds> f = x == e && fact ? *fact : known ? known(x) : std::nullopt;
-    if (std::optional<Range> r = rangeOf(x, known, &f); r && oneSide(r->lo, r->hi, w))
+    if (auto r = rangeOf(x, known, &f, read ? &children : nullptr);
+        r && oneSide(r->lo, r->hi, w))
       meet(toSigned(r->lo, w), toSigned(r->hi, w));
     if (f)
       meet(f->slo, f->shi);
@@ -3342,10 +3355,10 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
         meet(int64_t(std::max<S>(rlo, smin(w))), int64_t(std::min<S>(rhi, smax(w))));
       }
     }
-    if (selected && !selected->empty()) {
+    if (read && !children.empty()) {
       int64_t low = smax(w), high = smin(w);
       bool complete = true;
-      for (const Ref &value : *selected) {
+      for (const Ref &value : children) {
         auto r = cache.lookup(value.id());
         if (!r) {
           complete = false;

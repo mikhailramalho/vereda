@@ -1,18 +1,25 @@
 #include "analysis/affine.h"
 #include "analysis/integer_rows.h"
+#include "analysis/writes.h"
 #include "ir/callee.h"
 #include <algorithm>
 #include <deque>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
 #include <map>
 #include <optional>
+#include <set>
 
 using namespace llvm;
 namespace vereda::analysis {
@@ -111,6 +118,90 @@ struct Space {
     return changed;
   }
 };
+// Keep the descriptor separate from the load's SSA coordinate. A second
+// load at the same byte offset may observe an intervening store.
+using Address = std::pair<const Value *, int64_t>;
+Address address(const Value *ptr, const DataLayout &dl, const CallBase *site = nullptr) {
+  int64_t offset = 0;
+  auto *base = GetPointerBaseWithConstantOffset(ptr, offset, dl);
+  if (site)
+    if (auto *arg = dyn_cast<Argument>(base))
+      if (auto *actual = ir::calledArgument(*site, *arg)) {
+        int64_t outer = 0;
+        base = GetPointerBaseWithConstantOffset(actual, outer, dl);
+        if (AddOverflow(offset, outer, offset))
+          return {nullptr, 0};
+      }
+  return {base, offset};
+}
+
+using WriterOrder = SmallVector<const BasicBlock *>;
+using Writers = MapVector<const CallBase *, WriterOrder>;
+
+// Reverse postorder is topological unless an edge goes back to a visited
+// block. Keep the ordinary unknown-write transfer for cyclic helpers.
+WriterOrder writerOrder(const CallBase &call) {
+  auto *f = ir::calledFunction(call);
+  if (!f || f == call.getFunction() || f->isDeclaration())
+    return {};
+  WriterOrder order;
+  DenseSet<const BasicBlock *> seen;
+  for (auto *block : ReversePostOrderTraversal<const Function *>(f)) {
+    seen.insert(block);
+    if (succ_empty(block) && !isa<ReturnInst>(block->getTerminator()))
+      return {};
+    for (auto *dest : successors(block))
+      if (seen.contains(dest))
+        return {};
+    order.push_back(block);
+  }
+  return order;
+}
+
+bool writesMemory(const Instruction &i) {
+  if (!i.mayWriteToMemory())
+    return false;
+  auto *call = dyn_cast<CallBase>(&i);
+  auto *f = call ? ir::calledFunction(*call) : nullptr;
+  return !f || !f->isDeclaration() || !writesNothing(f->getName(), call->arg_size());
+}
+
+// Include exit loads so a helper that updates both fields needs no reads
+// in the caller's loop. Only allocate columns for cells we can update.
+MapVector<unsigned, SmallVector<const LoadInst *>>
+loopCells(Loop &loop, const DenseSet<const Value *> *needed, Writers &writers) {
+  const auto &dl = loop.getHeader()->getModule()->getDataLayout();
+  std::set<Address> stored;
+  auto collect = [&](const Instruction &i, const CallBase *site) {
+    if (auto *store = dyn_cast<StoreInst>(&i); store && store->isSimple() &&
+        store->getValueOperand()->getType()->isIntegerTy())
+      stored.insert(address(store->getPointerOperand(), dl, site));
+  };
+  for (auto *block : loop.blocks())
+    for (auto &i : *block) {
+      collect(i, nullptr);
+      if (auto *call = dyn_cast<CallBase>(&i); call && writesMemory(i))
+        if (auto order = writerOrder(*call); !order.empty()) {
+          for (auto *b : order)
+            for (auto &inst : *b)
+              collect(inst, call);
+          writers.try_emplace(call, std::move(order));
+        }
+    }
+  MapVector<unsigned, SmallVector<const LoadInst *>> descriptors;
+  if (stored.empty())
+    return descriptors;
+  SmallVector<BasicBlock *> blocks;
+  loop.getExitBlocks(blocks);
+  llvm::append_range(blocks, loop.blocks());
+  for (auto *block : blocks)
+    for (auto &i : *block)
+      if (auto *load = candidateCell(&i); load && (!needed || needed->contains(load)) &&
+          stored.contains(address(load->getPointerOperand(), dl)))
+        descriptors[load->getType()->getIntegerBitWidth()].push_back(load);
+  return descriptors;
+}
+
 struct Hull {
   Loop &loop;
   unsigned width;
@@ -118,6 +209,11 @@ struct Hull {
   mutable DenseMap<const Value *, std::optional<Row>> expressions;
   std::vector<const Value *> values;
   DenseMap<const Value *, unsigned> index;
+  const DataLayout &dl;
+  std::map<Address, unsigned> cells;
+  Writers writers;
+  bool entryFunction;
+  unsigned phiEnd = 0;
   unsigned headerSize = 0;
   unsigned externalEnd = 0;
   bool affineOperation(const BinaryOperator &b) const {
@@ -154,8 +250,11 @@ struct Hull {
     index[v] = values.size();
     values.push_back(v);
   }
-  Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection)
-      : loop(l), width(w) {
+  Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection,
+       ArrayRef<const LoadInst *> descriptors, const Writers &writers,
+       bool entry)
+      : loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
+        writers(writers), entryFunction(entry) {
     // Only coordinates read by a retained transfer can affect the header
     // projection. Unsupported instructions introduce independent directions;
     // their operands do not participate in that transfer. In particular, do
@@ -165,6 +264,27 @@ struct Hull {
     for (auto &p : l.getHeader()->phis())
       if (!selection || selection->contains(&p))
         todo.push_back(&p);
+    Writers helpers = writers;
+    auto follow = [&](const CallBase &call) {
+      auto order = writerOrder(call);
+      if (!order.empty()) {
+        helpers.try_emplace(&call, std::move(order));
+        for (auto &arg : call.args())
+          todo.push_back(arg);
+      }
+    };
+    if (!descriptors.empty()) {
+      for (auto *load : descriptors)
+        cells.try_emplace(address(load->getPointerOperand(), dl), ~0u);
+      for (auto *block : l.blocks())
+        for (auto &i : *block) {
+          if (auto *store = dyn_cast<StoreInst>(&i); store &&
+              cells.contains(address(store->getPointerOperand(), dl)))
+            todo.push_back(store->getValueOperand());
+          if (auto *call = dyn_cast<CallBase>(&i))
+            follow(*call);
+        }
+    }
     while (!todo.empty()) {
       const Value *v = todo.pop_back_val();
       if (!v->getType()->isIntegerTy(w) || isa<Constant>(v) ||
@@ -176,6 +296,8 @@ struct Hull {
       if (auto *p = dyn_cast<PHINode>(i)) {
         for (const Value *incoming : p->incoming_values())
           todo.push_back(incoming);
+      } else if (auto *call = dyn_cast<CallBase>(i)) {
+        follow(*call);
       } else if (auto *s = dyn_cast<SelectInst>(i)) {
         todo.push_back(s->getTrueValue());
         todo.push_back(s->getFalseValue());
@@ -187,6 +309,14 @@ struct Hull {
     }
     for (auto &p : l.getHeader()->phis())
       add(&p);
+    phiEnd = values.size();
+    for (auto *load : descriptors) {
+      auto &j = cells.at(address(load->getPointerOperand(), dl));
+      if (j == ~0u) {
+        j = values.size();
+        values.push_back(load);
+      }
+    }
     headerSize = values.size();
     // Values defined outside this loop are immutable parameters, independent
     // unless literally identical. No assumption about their ranges is needed.
@@ -199,6 +329,21 @@ struct Hull {
     for (auto *b : l.blocks())
       for (auto &i : *b)
         add(&i);
+    // A callee reuses the same temporary coordinates on
+    // each call. Bind its formals before evaluating the instructions.
+    this->writers = std::move(helpers);
+    for (const auto &[call, order] : this->writers) {
+      auto *f = order.front()->getParent();
+      for (auto &arg : f->args()) {
+        needed.insert(&arg);
+        add(&arg);
+      }
+      for (auto *block : order)
+        for (auto &i : *block) {
+          needed.insert(&i);
+          add(&i);
+        }
+    }
   }
   std::optional<Row> expression(const Value *v) const {
     Row r = zero(values.size() + 1);
@@ -331,7 +476,123 @@ struct Hull {
       return std::nullopt; // right shifts are not affine maps
     }
   }
-  void phis(Space &s, BasicBlock *dest, BasicBlock *pred) const {
+  // A precise, full-width store replaces the coordinate. Partial and
+  // unplaced writes forget every potentially overlapping coordinate.
+  void write(Space &state, const Instruction &i, const CallBase *site) const {
+    auto *store = dyn_cast<StoreInst>(&i);
+    Address dest = store ? address(store->getPointerOperand(), dl, site) : Address{};
+    if (isa_and_nonnull<AllocaInst>(dest.first))
+      return;
+    Type *ty = store ? store->getValueOperand()->getType() : nullptr;
+    uint64_t bytes = ty && !dl.getTypeStoreSize(ty).isScalable()
+                         ? dl.getTypeStoreSize(ty).getFixedValue() : UINT64_MAX;
+    for (auto [cell, j] : cells) {
+      if (isa_and_nonnull<GlobalVariable>(dest.first)) {
+        if (cell.first != dest.first)
+          continue;
+        if (dest.second <= cell.second
+                ? uint64_t(cell.second) - uint64_t(dest.second) >= bytes
+                : uint64_t(dest.second - cell.second) >= (width + 7) / 8)
+          continue;
+      }
+      if (store && dest == cell && store->isSimple() && ty->isIntegerTy(width))
+        assign(state, {{j, expression(store->getValueOperand())}});
+      else
+        assign(state, {{j, std::nullopt}});
+    }
+  }
+
+  void transfer(Space &state, const Instruction &i, const CallBase *site = nullptr) const {
+    auto it = index.find(&i);
+    bool writes = !cells.empty() && writesMemory(i);
+    if (auto *call = dyn_cast<CallBase>(&i); call && !site &&
+        (writes || it != index.end())) {
+      auto writer = writers.find(call);
+      if (writer != writers.end()) {
+        const auto &order = writer->second;
+        for (auto &arg : order.front()->getParent()->args())
+          if (auto formal = index.find(&arg); formal != index.end()) {
+            auto *actual = ir::calledArgument(*call, arg);
+            assign(state, {{formal->second, actual ? expression(actual) : std::nullopt}});
+          }
+        replay(state, *call, order);
+        return;
+      }
+    }
+    if (writes)
+      write(state, i, site);
+    if (it == index.end())
+      return;
+    unsigned j = it->second;
+    if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple()) {
+      auto cell = cells.find(address(load->getPointerOperand(), dl, site));
+      if (cell != cells.end()) {
+        Row r = zero(values.size() + 1);
+        r[cell->second] = APInt(2, 1);
+        assign(state, {{j, std::move(r)}});
+        return;
+      }
+    }
+    if (auto *select = dyn_cast<SelectInst>(&i))
+      selectImages(state, j, expression(select->getTrueValue()),
+                   expression(select->getFalseValue()));
+    else
+      assign(state, {{j, arithmetic(i)}});
+  }
+
+  // Every predecessor contributes before its successor runs. Apply phis
+  // on each incoming edge and join the effects of all normal returns.
+  void replay(Space &state, const CallBase &call, const WriterOrder &order) const {
+    DenseMap<const BasicBlock *, Space> incoming;
+    incoming[order.front()] = std::move(state);
+    state = {};
+    for (auto *block : order) {
+      Space out = std::move(incoming[block]);
+      for (auto &inst : *block)
+        if (!isa<PHINode>(inst))
+          transfer(out, inst, &call);
+      if (auto *ret = dyn_cast<ReturnInst>(block->getTerminator())) {
+        // Bind the result before joining: it belongs to this return's state.
+        if (auto result = index.find(&call); result != index.end()) {
+          auto *value = ret->getReturnValue();
+          assign(out, {{result->second,
+                        value && value->getType() == call.getType()
+                            ? expression(value) : std::nullopt}});
+        }
+        state.join(out);
+      }
+      for (auto *dest : successors(block)) {
+        Space edge = out;
+        phis(edge, dest, block);
+        incoming[dest].join(edge);
+      }
+    }
+  }
+
+  // Only the entry function starts from the module initializers. On
+  // other edges begin with independent cells and replay predecessor
+  // stores. The walker still checks entry and every backedge.
+  void initialize(Space &state, BasicBlock *pred) const {
+    if (cells.empty())
+      return;
+    for (auto [cell, j] : cells) {
+      std::optional<Row> init;
+      if (pred->isEntryBlock() && entryFunction) {
+        auto *global = cast<GlobalVariable>(cell.first);
+        auto *constant = ConstantFoldLoadFromConst(
+            const_cast<Constant *>(global->getInitializer()), values[j]->getType(),
+            APInt(dl.getIndexSizeInBits(0), cell.second), dl);
+        if (constant)
+          init = expression(constant);
+      }
+      assign(state, {{j, std::move(init)}});
+    }
+    for (auto &i : *pred)
+      if (writesMemory(i))
+        write(state, i, nullptr);
+  }
+
+  void phis(Space &s, const BasicBlock *dest, const BasicBlock *pred) const {
     std::vector<std::pair<unsigned, std::optional<Row>>> updates;
     for (auto &p : dest->phis())
       if (auto it = index.find(&p); it != index.end())
@@ -363,6 +624,7 @@ struct Hull {
     for (auto *pred : predecessors(header))
       if (!loop.contains(pred)) {
         Space edge = initial;
+        initialize(edge, pred);
         phis(edge, header, pred);
         states[header].join(edge);
       }
@@ -376,23 +638,14 @@ struct Hull {
       return {};
     std::deque<BasicBlock *> work{header};
     // All merges are joins, so each strict change increases the dimension.
-    // In particular header projection has at most phis+parameters+1 rows.
+    // In particular header projection has at most phis+cells+parameters+1 rows.
     while (!work.empty()) {
       auto *block = work.front();
       work.pop_front();
       Space state = states[block];
-      for (auto &i : *block) {
-        if (isa<PHINode>(i))
-          continue;
-        auto it = index.find(&i);
-        if (it == index.end())
-          continue;
-        if (auto *select = dyn_cast<SelectInst>(&i)) {
-          selectImages(state, it->second, expression(select->getTrueValue()),
-                       expression(select->getFalseValue()));
-        } else
-          assign(state, {{it->second, arithmetic(i)}});
-      }
+      for (auto &i : *block)
+        if (!isa<PHINode>(i))
+          transfer(state, i);
       for (auto *dest : successors(block))
         if (loop.contains(dest)) {
           Space edge = state;
@@ -418,17 +671,19 @@ struct Hull {
       matrix.push_back(std::move(projected));
     }
     std::vector<Candidate> out;
-    for (const Row &e : kernel(std::move(matrix), externalEnd + 1)) {
+    for (const Row &e : kernel(matrix, externalEnd + 1)) {
       Candidate c{header, {}, {}};
-      bool hasPhi = false;
+      bool hasState = false;
       for (unsigned j = 0; j < externalEnd; ++j) {
         APInt coefficient = e[j].sextOrTrunc(width);
         if (coefficient.isZero())
           continue;
-        hasPhi |= j < headerSize;
+        hasState |= j < headerSize;
+        if (j >= phiEnd && j < headerSize)
+          c.memoryTerms.push_back(values[j]);
         c.terms.push_back({values[j], coefficient});
       }
-      if (!hasPhi)
+      if (!hasState)
         continue;
       c.allowed.push_back(ConstantRange(negative(e.back()).sextOrTrunc(width)));
       out.push_back(std::move(c));
@@ -436,7 +691,7 @@ struct Hull {
     return out;
   }
 };
-void analyze(Function &f, std::vector<Candidate> &out,
+void analyze(Function &f, bool entry, std::vector<Candidate> &out,
              const DenseSet<const Value *> *needed, AffineStats *stats) {
   DominatorTree dt(f);
   LoopInfo li(dt);
@@ -446,8 +701,13 @@ void analyze(Function &f, std::vector<Candidate> &out,
       if (p.getType()->isIntegerTy() && (!needed || needed->contains(&p)) &&
           !llvm::is_contained(widths, p.getType()->getIntegerBitWidth()))
         widths.push_back(p.getType()->getIntegerBitWidth());
+    Writers writers;
+    auto descriptors = loopCells(*loop, needed, writers);
+    for (auto &[w, loads] : descriptors)
+      if (!llvm::is_contained(widths, w))
+        widths.push_back(w);
     for (unsigned w : widths) {
-      Hull hull(*loop, w, needed);
+      Hull hull(*loop, w, needed, descriptors[w], writers, entry);
       if (stats) {
         ++stats->hulls;
         stats->coordinates += hull.values.size();
@@ -460,7 +720,8 @@ void analyze(Function &f, std::vector<Candidate> &out,
 }
 } // namespace
 bool sameAffineEquality(const Candidate &a, const Candidate &b) {
-  if (a.header != b.header || a.allowed.size() != 1 || b.allowed.size() != 1 ||
+  if (a.memoryTerms != b.memoryTerms || a.header != b.header ||
+      a.allowed.size() != 1 || b.allowed.size() != 1 ||
       !a.allowed[0].isSingleElement() || !b.allowed[0].isSingleElement())
     return false;
   unsigned w = a.allowed[0].getBitWidth();
@@ -559,7 +820,7 @@ std::vector<Candidate> affineCandidates(const Function &entry,
     }
   }
   for (auto *f : seen)
-    analyze(*const_cast<Function *>(f), out, selection, stats);
+    analyze(*const_cast<Function *>(f), f == &entry, out, selection, stats);
   return out;
 }
 } // namespace vereda::analysis
