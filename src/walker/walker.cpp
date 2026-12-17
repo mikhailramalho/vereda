@@ -5210,14 +5210,18 @@ private:
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
       Term obj = mem.object(start), c, x, y;
-      if (t.projectedChoice(obj, c, x, y)) {
+      // Ask the solver only when its answer can give a constant object:
+      // each query is a reachability check of the whole path so far.
+      if (!t.constant(mem.offset(start)))
+        return false;
+      if (t.projectedChoice(obj, c, x, y) && (t.constant(x) || t.constant(y))) {
         if (unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
         else if (unreachable(t.land(entry.guard, c)))
           obj = y;
         start = mem.ptr(obj, mem.offset(start));
       }
-      if (!t.constant(obj) || !t.constant(mem.offset(start)))
+      if (!t.constant(obj))
         return false;
     }
     unsigned bits = mem.pointerBits();
