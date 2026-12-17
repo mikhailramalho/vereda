@@ -3830,7 +3830,14 @@ private:
         } else
           enc.encode(*i);
       }
-      return t.land(valid, enc.value(c.witness->result));
+      Term result = enc.value(c.witness->result);
+      if (c.witness->negate)
+        result = t.lnot(result);
+      if (c.witness->guard) {
+        Term guard = enc.value(c.witness->guard);
+        result = t.lor(c.witness->guardValue ? t.lnot(guard) : guard, result);
+      }
+      return t.land(valid, result);
     }
     if (c.positiveProduct) {
       auto [left, right] = *c.positiveProduct;

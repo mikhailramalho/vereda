@@ -1351,6 +1351,102 @@ static void stackCells(Loop &loop, DominatorTree &dt, std::vector<Candidate> &ou
                          {ConstantRange(c->getValue())}});
 }
 
+// Re-evaluate a small integer expression from the current arrival. Only
+// constants and this header's registers may be leaves. In particular a
+// nondeterministic input of the current iteration is never a state guard.
+static bool registerExpression(Value *v, BasicBlock *header, WitnessExpression &expr,
+                               unsigned depth = 0) {
+  if (depth > 8 || expr.headerInstructions.size() >= 16)
+    return false;
+  if (isa<ConstantInt>(v))
+    return true;
+  if (auto *phi = dyn_cast<PHINode>(v)) {
+    if (phi->getParent() != header || !phi->getType()->isIntegerTy())
+      return false;
+    if (!is_contained(expr.headerInputs, phi))
+      expr.headerInputs.push_back(phi);
+    return true;
+  }
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || !i->getType()->isIntegerTy())
+    return false;
+  if (is_contained(expr.headerInstructions, i))
+    return true;
+  switch (i->getOpcode()) {
+  case Instruction::Trunc:
+  case Instruction::ZExt:
+  case Instruction::SExt:
+  case Instruction::And:
+  case Instruction::Xor:
+  case Instruction::ICmp:
+    break;
+  case Instruction::LShr:
+  case Instruction::AShr: {
+    auto *amount = dyn_cast<ConstantInt>(i->getOperand(1));
+    if (!amount || amount->getValue().uge(i->getType()->getIntegerBitWidth()))
+      return false;
+    break;
+  }
+  default:
+    return false;
+  }
+  for (Value *op : i->operands())
+    if (!registerExpression(op, header, expr, depth + 1))
+      return false;
+  expr.headerInstructions.push_back(i);
+  return true;
+}
+
+// A comparison can expose a useful projection even when the program only
+// tests it intermittently. Try equality at every header and under each
+// enclosing state test. Dominance selects proposals, never assumptions.
+static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candidate> &out) {
+  auto *header = loop.getHeader();
+  unsigned count = 0;
+  for (auto *block : loop.blocks()) {
+    for (auto &inst : *block) {
+      auto *cmp = dyn_cast<ICmpInst>(&inst);
+      if (!cmp || !cmp->isEquality())
+        continue;
+      WitnessExpression expr;
+      expr.result = cmp;
+      expr.negate = cmp->getPredicate() == ICmpInst::ICMP_NE;
+      if (!registerExpression(cmp, header, expr) || expr.headerInputs.size() != 2 ||
+          expr.headerInputs[0]->getType() == expr.headerInputs[1]->getType())
+        continue;
+      auto propose = [&](WitnessExpression claim) {
+        Candidate c{header, {}, {}};
+        c.witness = std::make_shared<WitnessExpression>(std::move(claim));
+        out.push_back(std::move(c));
+        ++count;
+      };
+      propose(expr);
+      if (count == 32)
+        return;
+      for (auto *n = dt.getNode(block); n && n->getBlock() != header;) {
+        n = n->getIDom();
+        if (!n)
+          break;
+        auto *br = dyn_cast<CondBrInst>(n->getBlock()->getTerminator());
+        if (!br)
+          continue;
+        bool yes = dt.dominates(br->getSuccessor(0), block);
+        bool no = dt.dominates(br->getSuccessor(1), block);
+        if (yes == no)
+          continue;
+        auto guarded = expr;
+        guarded.guard = br->getCondition();
+        guarded.guardValue = yes;
+        if (!registerExpression(guarded.guard, header, guarded))
+          continue;
+        propose(std::move(guarded));
+        if (count == 32)
+          return;
+      }
+    }
+  }
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -1431,6 +1527,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
           for (auto &c : comparisonRanges(*loop, true))
             out.push_back(std::move(c));
       for (Loop *loop : loops.getLoopsInPreorder()) {
+        registerEqualities(*loop, dt, out);
         unsignedGuardBounds(*loop, loops, out);
         sequentialRanges(*loop, loops, dt, out);
       }
