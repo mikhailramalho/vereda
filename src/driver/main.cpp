@@ -1073,9 +1073,11 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         return result;
       };
       auto verdict = decideStep(/*exact=*/false);
-      if (refineProducts || state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
-        const char *operation = state.terms.hasAbstractFloatingPoint() ? "FP"
-                                : state.terms.hasAbstractDivisions() ? "division" : "product";
+      bool hasAbstract = refineProducts || state.terms.hasAbstractDivisions() ||
+                         state.terms.hasAbstractFloatingPoint();
+      const char *operation = state.terms.hasAbstractFloatingPoint() ? "FP"
+                              : state.terms.hasAbstractDivisions() ? "division" : "product";
+      if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
           stepInfo() << "Inductive step " << operation << " abstraction SAT; solving exact step\n";
           // Keep exact equations out of the next bound's abstract query.
