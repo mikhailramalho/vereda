@@ -474,6 +474,7 @@ struct BMCState {
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
+  bool refinedDivision = false;
   vereda::checks::Checks checks;
   vereda::walker::Trace trace;
   std::unique_ptr<vereda::memory::Memory> memory;
@@ -1067,6 +1068,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         return result;
       };
+      state.refinedDivision = false;
       auto verdict = decideStep(/*exact=*/false);
       bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
       if (hasAbstract) {
@@ -1075,6 +1077,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
               ? "Inductive step FP abstraction SAT; solving exact step\n"
               : "Inductive step division abstraction SAT; solving exact step\n");
           // Keep exact equations out of the next bound's abstract query.
+          state.refinedDivision = state.terms.hasAbstractDivisions();
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
@@ -2419,14 +2422,17 @@ static int run(int argc, char **argv) {
         do {
           bool usedInner = false;
           std::optional<int> baseResult;
-          auto advanceBase = [&] {
+          auto advanceBase = [&](bool single = false) {
             if (workers.step() || !incomplete.empty())
               return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
+            // A nonzero doubling bound guarantees another configured bound.
+            if (single)
+              next = walked + kStep;
             progress("Checking base bound k = " + std::to_string(next) +
-                     " between inductive retries");
+                     (single ? " before extending a refined step" : " between inductive retries"));
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
@@ -2436,6 +2442,13 @@ static int run(int argc, char **argv) {
               baseResult = r;
             return baseResult.has_value();
           };
+          // An inconclusive step that needed exact division equations will
+          // replicate them over a longer arbitrary prefix. Give the reachable
+          // prefix one more bound first, without skipping the pending step.
+          if (property == Property::UnreachCall && walked == k && solvedDepth[j] &&
+              stepSettled[j] && !stepHolds[j] && retainedSteps[j] &&
+              retainedSteps[j]->refinedDivision && advanceBase(true))
+            return *baseResult;
           auto result = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                       stepCandidates[j], path, stepHeaders[j], j, ++invocation,
                                       &usedInner, linearOnly,
