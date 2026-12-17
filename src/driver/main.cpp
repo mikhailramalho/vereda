@@ -6,6 +6,7 @@
 #include "analysis/affine.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
+#include "analysis/reachability.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -2098,6 +2099,13 @@ static int run(int argc, char **argv) {
   if (unwind || !loopBounds.empty()) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
+  }
+  if (kInduction && property == Property::UnreachCall && !multiProperty &&
+      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty() &&
+      vereda::analysis::excludesErrorCalls(*fn)) {
+    results();
+    info() << "Invariant global loads exclude all error calls\n";
+    return finish(successful());
   }
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
