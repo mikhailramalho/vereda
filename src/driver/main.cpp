@@ -145,7 +145,7 @@ static cl::opt<bool> noReachableMemoryLeak(
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
 static cl::opt<bool> deadlockCheck(
-    "deadlock-check", cl::desc("Check for deadlocks (not implemented)"));
+    "deadlock-check", cl::desc("Check for global deadlock under sequential consistency"));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
@@ -412,6 +412,8 @@ static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = n
 static std::string checkFamilies(const Module &m) {
   bool all = property == Property::All;
   SmallVector<StringRef, 12> on;
+  if (deadlockCheck)
+    on.push_back("deadlock");
   if (all && !noAssertions)
     on.push_back("assertions");
   if (property == Property::UnreachCall)
@@ -1318,7 +1320,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
-  const bool threaded = vereda::walker::hasThreads(*fn.getParent()) && !sequentialThreadPrefix;
+  const bool threaded = !sequentialThreadPrefix &&
+                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1404,6 +1407,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (candidates && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    walkOpts.deadlockCheck = deadlockCheck;
     walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
@@ -1818,12 +1822,13 @@ static int run(int argc, char **argv) {
     errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
     return ErrorExit;
   }
-  for (auto [enabled, flag] : {std::pair{bool(ubDataRaceCheck), "--ub-data-race-check"},
-                              {bool(deadlockCheck), "--deadlock-check"}}) {
-    if (enabled) {
-      errs() << "vereda: " << flag << " is not implemented\n";
-      return ErrorExit;
-    }
+  if (ubDataRaceCheck) {
+    errs() << "vereda: --ub-data-race-check is not implemented\n";
+    return ErrorExit;
+  }
+  if (deadlockCheck && property != Property::All) {
+    errs() << "vereda: --deadlock-check requires --property all\n";
+    return ErrorExit;
   }
   if (freshSolver && incrementalSolver) {
     errs() << "vereda: --fresh-solver conflicts with --incremental-solver\n";
@@ -1915,7 +1920,7 @@ static int run(int argc, char **argv) {
   }
   // Sequential candidates can read loop-header memory directly. Only the
   // SC base walk accounts for intervening writes by other threads.
-  const bool sequentialInduction = kInduction && !vereda::walker::hasThreads(**module);
+  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
   if (kInduction && !sequentialInduction)
     info() << "Threads detected, using bounded SC exploration without induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
@@ -1955,7 +1960,7 @@ static int run(int argc, char **argv) {
   }
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
-  const bool threaded = vereda::walker::hasThreads(**module);
+  const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
   if (!threaded && property == Property::Termination) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh

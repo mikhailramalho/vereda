@@ -34,9 +34,8 @@ int main(void)
   pthread_exit(0);
 }
 // Imported from ESBMC regression/esbmc-unix/github_6475_wrlock
-// Needs: --deadlock-check --context-bound 4
+// Needs: --context-bound 4
 // RUN: --deadlock-check --context-bound 4
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^  Deadlocked state in pthread_rwlock_wrlock$
 // Vereda: verdict none

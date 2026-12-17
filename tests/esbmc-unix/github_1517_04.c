@@ -24,7 +24,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_1517_04
-// Needs: --deadlock-check --context-bound 2
+// Needs: --context-bound 2
 // RUN: --deadlock-check --context-bound 2
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

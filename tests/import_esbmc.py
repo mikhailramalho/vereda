@@ -62,7 +62,7 @@ sys.dont_write_bytecode = True  # no __pycache__ next to the tests
 import run  # pylint: disable=wrong-import-position
 
 # ESBMC flag -> Vereda flags; a value, if the flag takes one, follows.
-SAME = {"--k-induction", "--k-induction-parallel", "--incremental-bmc", "--multi-property",
+SAME = {"--deadlock-check", "--k-induction", "--k-induction-parallel", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions",
         "--memory-leak-check", "--no-reachable-memory-leak"}
@@ -339,7 +339,7 @@ ESBMC_OUTPUT = re.compile(r"VCC\\?\(s\\?\)|SAME-OBJECT|properties failed.*, .*(?
 # ESBMC's own log lines, warnings and CWE tags, on the unescaped expectation:
 # Vereda prints none of them.
 ESBMC_LOG = re.compile(r"Field-sensitive SSA splits|Caching time:|Symex completed in"
-                       r"|constant propagation gave up|No bug has been found in the base case"
+                       r"|Deadlocked state|constant propagation gave up|No bug has been found in the base case"
                        r"|not checking alignment|no definition for external symbol|Disabling inductive step"
                        r"|No target candidate for function call|CWE: CWE-"
                        r"|Solution found by the inductive step|The program can start a thread"

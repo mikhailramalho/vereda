@@ -22,9 +22,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/barrier_deadlock_no_check_fail
-// Needs: --deadlock-check
 // RUN: --deadlock-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Deadlocked state in pthread_barrier_wait
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN
