@@ -3630,8 +3630,8 @@ private:
       bool inside = depth != 0;
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
-      // address nor its provenance leaves the call (only unread private
-      // storage, no return or capturing call, bounded local integer casts),
+      // address nor its provenance leaves the call (only unobserved
+      // private links, ignored arguments, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
       // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
