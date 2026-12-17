@@ -486,6 +486,7 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
+  std::map<size_t, vereda::walker::Candidates::EntryBound> entryChecks;
   bool partialInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
@@ -984,6 +985,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (tryPartial && initialQuery)
         opts.partialInner = &state.partialInner;
       initialQuery = false;
+      opts.entryChecks = &state.entryChecks;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
@@ -1038,6 +1040,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (dumpSMTOnly)
           return false;
       }
+      auto candidateCheck = [&](size_t i) {
+        return state.entryChecks.contains(i) || is_contained(candidates.checks, i) ||
+               is_contained(candidates.innerChecks, i);
+      };
       // When finite base progress is available, first try the step only when
       // its safety goals are in the syntactic linear class. Candidate and cut
       // obligations still use the ordinary solver and refinement protocol.
@@ -1045,8 +1051,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (linearOnly) {
         SmallVector<vereda::encode::Term, 16> roots;
         for (size_t i = 0; i < state.checks.size(); ++i)
-          if (!state.checks[i].isUnwinding() &&
-              !is_contained(candidates.checks, i) && !is_contained(candidates.innerChecks, i))
+          if (!state.checks[i].isUnwinding() && !candidateCheck(i))
             roots.push_back(state.checks[i].violated);
         if (state.terms.hasAbstractFloatingPoint() || state.terms.hasAbstractDivisions() ||
             !state.terms.linearStep(roots)) {
@@ -1120,9 +1125,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
             vereda::checks::Checks properties;
             std::vector<size_t> positions;
             for (size_t i = 0; i < state.checks.size(); ++i)
-              if (!state.checks[i].isUnwinding() &&
-                  !is_contained(candidates.checks, i) &&
-                  !is_contained(candidates.innerChecks, i)) {
+              if (!state.checks[i].isUnwinding() && !candidateCheck(i)) {
                 properties.push_back(state.checks[i]);
                 positions.push_back(i);
               }
@@ -1162,9 +1165,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           vereda::checks::Checks selected;
           std::vector<size_t> indices;
           for (size_t i = 0; i < state.checks.size(); ++i) {
-            bool candidate = is_contained(candidates.checks, i) ||
-                             is_contained(candidates.innerChecks, i);
-            unsigned group = candidate ? 1 : state.checks[i].isUnwinding() ? 2 : 0;
+            unsigned group = candidateCheck(i) ? 1 : state.checks[i].isUnwinding() ? 2 : 0;
             if (group == phase) {
               selected.push_back(state.checks[i]);
               indices.push_back(i);
@@ -1204,6 +1205,15 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       state.transition.samples.reset();
       stepInfo() << "Inductive step solving time: " << solveTime.elapsed()
              << " (peak memory " << vereda::util::peakMemory() << ")\n";
+      if (verdict.kind == vereda::solver::Verdict::Violated) {
+        auto it = state.entryChecks.find(verdict.check - state.checks.data());
+        if (it != state.entryChecks.end()) {
+          stepInfo() << "Dropped unsigned entry bound on " << it->second.second->getName() << "\n";
+          candidates.rejectedEntryBounds.insert(it->second);
+          retained.reset();
+          continue;
+        }
+      }
       if (state.partialInner) {
         // Only a violated property can end this round early. A safe
         // fragment proves nothing about other visits, candidate checks
