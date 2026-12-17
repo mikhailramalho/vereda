@@ -2422,9 +2422,12 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&] {
             if (workers.step() || !incomplete.empty())
               return false;
-            unsigned next = nextDoublingBound(walked);
-            if (!next)
+            // One k-step per retry, not a doubling: a step needing several
+            // retries would otherwise push the base far past its own depth,
+            // and the base solve grows with the bound.
+            if (!nextDoublingBound(walked))
               return false;
+            unsigned next = walked + kStep;
             progress("Checking base bound k = " + std::to_string(next) +
                      " between inductive retries");
             // The suspended step still refers to this IR even if the base
