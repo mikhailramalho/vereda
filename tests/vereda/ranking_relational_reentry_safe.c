@@ -6,8 +6,6 @@
 // RUN: -m64 -DCASE=2 --property termination --max-k-step 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: ^VERIFICATION FAILED$
-// MODE: KNOWNBUG
-// Vereda: verdict UNKNOWN
 #define FLOOR 1
 #define RESET 1
 #define TOGGLE 3
