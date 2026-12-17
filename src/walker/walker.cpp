@@ -500,7 +500,7 @@ public:
     currentEvent = events.events.size();
     events.events.push_back({concurrency::Event::Local, trace.thread,
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
-    if (!atomicRegions) return;
+    if (!atomicRegions || atomicBalanced) return;
     if (!atomicObject)
       atomicObject = t.symbol("sc_atomic_lock", s.mkBVSort(64));
     atomicGate = syncRead(atomicObject, t.bv(0, 64), guard, trace.clock);
@@ -593,8 +593,11 @@ public:
       for (const Caller &caller : callStack)
         depth += atomicDepth.lookup(caller.state.call);
       // A balanced nested marker changes no lock ownership. Keep its
-      // instruction and continuation gate, including all failing prefixes.
+      // instruction and prefix continuation, including all failing prefixes.
       if (begin ? depth > 0 : depth > 1) return guard;
+      events.events[currentEvent].kind = begin ? concurrency::Event::AtomicBegin
+                                               : concurrency::Event::AtomicEnd;
+      return guard;
     }
     auto &e = events.events[atomicGate];
     Term old = e.value, owner = t.extract(old, 63, 32);
