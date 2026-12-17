@@ -6,7 +6,6 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
-#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -162,6 +161,97 @@ static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
   tr.next = t.land(tr.next, invariant);
 }
 
+// The walker gives these calls fresh objects (possibly null). Free changes
+// liveness only. Neither writes bytes of an existing object.
+static bool heapCall(const CallBase &call) {
+  auto *f = call.getCalledFunction();
+  if (!f || !f->isDeclaration() || !isa<CallInst>(call) || call.hasOperandBundles())
+    return false;
+  if (f->getName() == "free")
+    return call.getType()->isVoidTy() && call.arg_size() == 1 &&
+           call.getArgOperand(0)->getType()->isPointerTy();
+  return call.getType()->isPointerTy() &&
+         ((f->getName() == "malloc" && call.arg_size() == 1) ||
+          (f->getName() == "calloc" && call.arg_size() == 2)) &&
+         all_of(call.args(), [](Value *v) { return v->getType()->isIntegerTy(); });
+}
+
+// Audit every destination together. A tracked integer cell cannot flow
+// through a phi, select or pointer store because its own use audit rejects
+// those edges. The same holds for the pointer slots audited below. Thus
+// by induction on writes, each slot still contains an audited pointer at
+// every reload, and indirect stores cannot clobber either kind of cell.
+static bool separatedStores(SmallVectorImpl<Value *> &work) {
+  SmallPtrSet<Value *, 32> seen;
+  SmallPtrSet<GlobalVariable *, 8> slots;
+  while (!work.empty()) {
+    Value *p = work.pop_back_val();
+    if (!seen.insert(p).second)
+      continue;
+    if (!p->getType()->isPointerTy() || p->getType()->getPointerAddressSpace())
+      return false;
+    if (isa<GlobalVariable, AllocaInst, ConstantPointerNull>(p))
+      continue;
+    if (auto *c = dyn_cast<CallBase>(p); c && heapCall(*c))
+      continue;
+    if (auto *g = dyn_cast<GEPOperator>(p)) {
+      // Memory::advance changes only the offset, even on wraparound.
+      work.push_back(g->getPointerOperand());
+      continue;
+    }
+    if (auto *phi = dyn_cast<PHINode>(p)) {
+      for (Value *v : phi->incoming_values())
+        work.push_back(v);
+      continue;
+    }
+    if (auto *sel = dyn_cast<SelectInst>(p)) {
+      work.push_back(sel->getTrueValue());
+      work.push_back(sel->getFalseValue());
+      continue;
+    }
+
+    auto *load = dyn_cast<LoadInst>(p);
+    if (!load || !load->isSimple())
+      return false;
+    auto *slot = load->getPointerOperand();
+    auto *global = dyn_cast<GlobalVariable>(slot);
+    auto *local = dyn_cast<AllocaInst>(slot);
+    if (global) {
+      if (!slots.insert(global).second)
+        continue;
+      if (!global->hasInitializer() || global->isExternallyInitialized() ||
+          global->isThreadLocal() || global->getValueType() != p->getType() ||
+          !isa<GlobalVariable, ConstantPointerNull>(global->getInitializer()))
+        return false;
+      work.push_back(global->getInitializer());
+    } else if (!local || !local->isStaticAlloca() || local->isArrayAllocation() ||
+               local->getAllocatedType() != p->getType())
+      return false;
+
+    bool initialized = global;
+    for (User *u : slot->users()) {
+      if (auto *l = dyn_cast<LoadInst>(u); l && l->isSimple() && l->getType() == p->getType())
+        continue;
+      auto *s = dyn_cast<StoreInst>(u);
+      if (!s || !s->isSimple() || s->getPointerOperand() != slot ||
+          s->getValueOperand() == slot || s->getValueOperand()->getType() != p->getType())
+        return false;
+      if (local && s->getParent()->isEntryBlock() &&
+          (s->getParent() != load->getParent() || s->comesBefore(load)))
+        initialized = true;
+      // A GEP off a null base can become an integer address when spilled.
+      // Admit only complete object pointers or null across a reload.
+      auto *v = s->getValueOperand();
+      if (!isa<GlobalVariable, AllocaInst, ConstantPointerNull, CallBase>(v))
+        return false;
+      work.push_back(v);
+    }
+    if (!initialized)
+      return false;
+  }
+  return true;
+}
+
 // A finite dataflow proof over SSA definitions. A bit denotes a possible
 // sign of *any* dynamic instance, including later enclosing iterations.
 // Start with no instances and add signs until every incoming edge and
@@ -199,49 +289,31 @@ class EntrySigns {
   // the object. This is deliberately independent of alias-analysis guesses.
   void discover(Function &f, function_ref<bool(Instruction &)> total) {
     const DataLayout &dl = f.getDataLayout();
-    bool assembly = !f.getParent()->getModuleInlineAsm().empty();
-    bool opaque = false;
-    bool unknownWrite = false;
-    for (Function &fn : *f.getParent())
-      for (Instruction &i : instructions(fn))
-        if (auto *call = dyn_cast<CallBase>(&i)) {
-          assembly |= call->isInlineAsm();
-          if ((!call->getCalledFunction() || call->getCalledFunction()->isDeclaration()) &&
-              !total(i) && !marker(*call))
-            opaque = true;
-        }
+    if (!f.getParent()->getModuleInlineAsm().empty())
+      return;
+    SmallVector<Value *> destinations;
     // An address need not escape for a forged or otherwise opaque pointer
     // to designate it. Account for every module write as well as every use
-    // of the candidate root. Other stores must stay within a fixed object;
+    // of the candidate root. Other stores must have known provenance;
     // callees are covered by inspecting their bodies, never by attributes.
     for (Function &fn : *f.getParent())
       for (Instruction &i : instructions(fn)) {
-        if (!i.mayWriteToMemory())
-          continue;
         if (auto *call = dyn_cast<CallBase>(&i)) {
           auto *callee = call->getCalledFunction();
-          if (total(i) || marker(*call) || (callee && !callee->isDeclaration()))
-            continue;
-        }
-        auto *store = dyn_cast<StoreInst>(&i);
-        if (!store) {
-          unknownWrite = true;
+          if (call->isInlineAsm() ||
+              ((!callee || callee->isDeclaration()) && !total(i) && !marker(*call) &&
+               !heapCall(*call)))
+            return;
           continue;
         }
-        int64_t offset = 0;
-        Value *base = GetPointerBaseWithConstantOffset(store->getPointerOperand(), offset, dl);
-        std::optional<TypeSize> extent;
-        if (auto *g = dyn_cast<GlobalVariable>(base))
-          extent = dl.getTypeAllocSize(g->getValueType());
-        else if (auto *a = dyn_cast<AllocaInst>(base); a && a->isStaticAlloca())
-          extent = a->getAllocationSize(dl);
-        auto size = dl.getTypeStoreSize(store->getValueOperand()->getType());
-        if (offset < 0 || !extent || extent->isScalable() || size.isScalable() ||
-            uint64_t(offset) > extent->getFixedValue() ||
-            size.getFixedValue() > extent->getFixedValue() - uint64_t(offset))
-          unknownWrite = true;
+        if (!i.mayWriteToMemory())
+          continue;
+        auto *store = dyn_cast<StoreInst>(&i);
+        if (!store)
+          return;
+        destinations.push_back(store->getPointerOperand());
       }
-    if (assembly || opaque || unknownWrite)
+    if (!separatedStores(destinations))
       return;
     SmallVector<Value *> roots;
     for (GlobalVariable &g : f.getParent()->globals())
