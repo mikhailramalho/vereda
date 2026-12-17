@@ -368,6 +368,8 @@ public:
   std::vector<LoopScalarObject> loopScalarObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard,
       const std::function<int(const encode::Term &)> &invariantCondition = {});
+  // Include all objects an address passed as an integer may name.
+  void appendExposedObjects(llvm::SmallVectorImpl<encode::Term> &roots);
   // Guard-independent finite closure using the bodyless-call candidate and
   // stored-pointer rules. Havoc may redistribute any ID in the closure;
   // therefore subsequent calls cannot enlarge it without another pointer
@@ -492,6 +494,8 @@ public:
   // say whether every object checked is from the heap, and is no array (on
   // the heap, an object of exactly n bytes when its size is constant).
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
+  // Where p points into an object outOfBounds checks.
+  encode::Term checked(encode::Term p);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.

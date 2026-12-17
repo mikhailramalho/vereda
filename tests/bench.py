@@ -25,6 +25,8 @@ and gives one on head; an improvement is also measured twice.
 Prints a Markdown table, also appended to $GITHUB_STEP_SUMMARY when set, and
 exits 1 when some test regressed. --changes FILE writes a table of only the
 tests that regressed or improved, and nothing when none did.
+Several tests run at once (--jobs, by default one per two CPUs as far as
+memory allows), each still as its own side-by-side pair.
 
 --stats BASE HEAD picks the tests instead of --list: each directory holds the
 numbers run.py records under $REGRESS_STATS for a whole suite run, and the
@@ -38,6 +40,7 @@ base's suite run timed out or ran out of memory, head runs alone, with the
 base's time limit, and the base's result is the suite run's, marked so in
 the table."""
 import argparse
+import concurrent.futures
 import contextlib
 import glob
 import json
@@ -283,6 +286,51 @@ def cell(b, h, fmt):
     return f"{show(b)} → {show(h)}"
 
 
+def default_jobs(args):
+    """Test pairs to run at once: one per two CPUs this process may use,
+    and no more than the memory limits of both runs fit in RAM."""
+    cpus = len(os.sched_getaffinity(0))
+    ram_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >> 20
+    return max(1, min(cpus // 2, ram_mb // (2 * args.memory_limit)))
+
+
+def compare(args, suite, name):  # pylint: disable=too-many-locals
+    """Measures one test as main describes and returns its table row,
+    regressions, improvements and whether its verdicts are incomparable."""
+    head_test = test_files(ROOT, name)
+    mode = run.parse(head_test[1][0])["MODE"]
+    base_test = test_files(args.base_root, name)
+    new_fixture = base_test is None or fixture(base_test) != fixture(head_test)
+    if new_fixture:
+        base_test = head_test
+    # A recorded timeout for an older configuration is not its baseline.
+    previous = None if new_fixture else suite.get(name)
+    b, h = measure(args, base_test, head_test, previous)
+    # A new feature regression may be unsupported by base. Verdict changes
+    # are Tests' job; comparing timing is meaningful only for like outcomes.
+    incomparable = (new_fixture and b[4] != h[4] and b[4] not in STOPPED
+                    and h[4] in {"SUCCESSFUL", "FAILED", "UNKNOWN"})
+    why, better = ([], []) if incomparable else (
+        regressions(b, h, mode), improvements(b, h, mode))
+    if (why or better) and b[4] == h[4] and not h[4].startswith("ERROR"):
+        b, h = measure(args, base_test, head_test, previous)
+        why, better = regressions(b, h, mode), improvements(b, h, mode)
+    verdict = b[4] if b[4] == h[4] else f"{b[4]} → {h[4]}"
+    if previous:
+        verdict = f"{b[4]} in the suite run → {h[4]}"
+    fixture_note = "base uses head fixture" if new_fixture else ""
+    comparison_note = "verdict differs; performance not compared" if incomparable else ""
+    change = ', '.join(why) if why else ', '.join(better)
+    if why:
+        change = f"**{change}**"
+    change = '; '.join(filter(None, (change, fixture_note, comparison_note)))
+    row = (f"| {name} | {cell(b[1], h[1], '{:.2f}')} | {cell(b[2], h[2], '{:.2f}')} "
+           f"| {cell(b[0], h[0], '{:.2f}')} | {cell(b[3], h[3], '{}')} "
+           f"| {verdict} "
+           f"| {change} |")
+    return row, why, better, incomparable
+
+
 def main():  # pylint: disable=too-many-locals
     """Runs the benchmark and returns 1 when some test regressed."""
     parser = argparse.ArgumentParser(description=__doc__,
@@ -302,6 +350,9 @@ def main():  # pylint: disable=too-many-locals
     parser.add_argument("--memory-limit", type=int, default=4096,
                         help="MB of address space for each run, as the suite's "
                         "REGRESS_MEMORY_LIMIT (default %(default)s)")
+    parser.add_argument("--jobs", type=int, default=0,
+                        help="tests to run at once, each a base and head pair (default: "
+                        "half the CPUs, as far as the memory limit allows)")
     parser.add_argument("--changes", metavar="FILE",
                         help="write a table of only the tests that regressed or improved")
     parser.add_argument("base", help="base vereda binary")
@@ -329,45 +380,19 @@ def main():  # pylint: disable=too-many-locals
     print("\n".join(lines), flush=True)
     failed, changed = [], []
     for name in names:
-        head_test = test_files(ROOT, name)
-        if head_test is None:
+        if test_files(ROOT, name) is None:
             sys.exit(f"bench.py: no test {name}")
-        mode = run.parse(head_test[1][0])["MODE"]
-        base_test = test_files(args.base_root, name)
-        new_fixture = base_test is None or fixture(base_test) != fixture(head_test)
-        if new_fixture:
-            base_test = head_test
-        # A recorded timeout for an older configuration is not its baseline.
-        previous = None if new_fixture else suite.get(name)
-        b, h = measure(args, base_test, head_test, previous)
-        # A new feature regression may be unsupported by base. Verdict changes
-        # are Tests' job; comparing timing is meaningful only for like outcomes.
-        incomparable = (new_fixture and b[4] != h[4] and b[4] not in STOPPED
-                        and h[4] in {"SUCCESSFUL", "FAILED", "UNKNOWN"})
-        why, better = ([], []) if incomparable else (
-            regressions(b, h, mode), improvements(b, h, mode))
-        if (why or better) and b[4] == h[4] and not h[4].startswith("ERROR"):
-            b, h = measure(args, base_test, head_test, previous)
-            why, better = regressions(b, h, mode), improvements(b, h, mode)
-        if why:
-            failed.append(name)
-        verdict = b[4] if b[4] == h[4] else f"{b[4]} → {h[4]}"
-        if previous:
-            verdict = f"{b[4]} in the suite run → {h[4]}"
-        fixture_note = "base uses head fixture" if new_fixture else ""
-        comparison_note = "verdict differs; performance not compared" if incomparable else ""
-        change = ', '.join(why) if why else ', '.join(better)
-        if why:
-            change = f"**{change}**"
-        change = '; '.join(filter(None, (change, fixture_note, comparison_note)))
-        row = (f"| {name} | {cell(b[1], h[1], '{:.2f}')} | {cell(b[2], h[2], '{:.2f}')} "
-               f"| {cell(b[0], h[0], '{:.2f}')} | {cell(b[3], h[3], '{}')} "
-               f"| {verdict} "
-               f"| {change} |")
-        if why or better or incomparable:
-            changed.append(row)
-        lines.append(row)
-        print(row, flush=True)
+    # Each test runs base and head side by side, so a pair takes two CPUs and
+    # twice the memory limit. Rows print in the list's order.
+    with concurrent.futures.ThreadPoolExecutor(args.jobs or default_jobs(args)) as pool:
+        for name, (row, why, better, incomparable) in zip(
+                names, pool.map(lambda n: compare(args, suite, n), names)):
+            if why:
+                failed.append(name)
+            if why or better or incomparable:
+                changed.append(row)
+            lines.append(row)
+            print(row, flush=True)
     report(lines, failed, changed, args.changes)
     return 1 if failed else 0
 

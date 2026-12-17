@@ -10,7 +10,9 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/SHA256.h>
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <llvm/ADT/DenseMap.h>
 #include <map>
 #include <random>
@@ -288,10 +290,11 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
   return "";
 }
 
-// An entry's type and metadata, format 2.0, for the selected property.
+// An entry's type and metadata for the selected property.
 static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
                    const WitnessModuleInfo &info, StringRef entry,
                    Specification specification = Specification::UnreachCall) {
+  bool race = specification == Specification::NoDataRace && entryType == "violation_sequence";
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -299,7 +302,8 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
   writeQuoted(w, entryType);
   w << "\n"
     << "  metadata:\n"
-    << "    format_version: \"2.0\"\n"
+    << "    format_version: \"" << (race ? "2.4" : "2.0")
+    << "\"\n"
     << "    uuid: ";
   writeQuoted(w, uuid());
   w << "\n"
@@ -330,6 +334,7 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
   SmallVector<StringRef, 3> formulas;
   switch (specification) {
   case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
+  case Specification::NoDataRace: formulas = {"G ! data-race"}; break;
   case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
   case Specification::Termination: formulas = {"F end"}; break;
   case Specification::ValidMemSafety:
@@ -352,13 +357,16 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
 }
 
 static void waypoint(raw_ostream &os, StringRef type, StringRef file, unsigned line, unsigned col,
-                     StringRef function, StringRef constraint) {
-  os << "  - segment:\n"
-     << "    - waypoint:\n"
+                     StringRef function, StringRef constraint, bool raceTarget = false) {
+  if (!raceTarget)
+    os << "  - segment:\n";
+  os << "    - waypoint:\n"
      << "        type: ";
   writeQuoted(os, type);
   os << "\n"
      << "        action: \"follow\"\n";
+  if (raceTarget)
+    os << "        thread_id: any\n";
   if (!constraint.empty()) {
     os << "        constraint:\n"
        << "          value: ";
@@ -379,11 +387,53 @@ static void waypoint(raw_ostream &os, StringRef type, StringRef file, unsigned l
   os << "\n";
 }
 
+// Select the innermost full expression or statement containing an access.
+// With IR alone, leave the optional column out. Debug columns can point
+// to the assignment operator, which is not a valid target position.
+static ir::SourceLoc raceSite(const ir::SourceLoc &access) {
+  ir::SourceLoc site = access;
+  site.col = 0;
+  const char *path = std::getenv("VEREDA_RACE_SITES");
+  if (!path || !access.col)
+    return site;
+  std::ifstream input(path);
+  std::pair<unsigned, unsigned> start, end, best, pos{access.line, access.col};
+  std::string file;
+  while (input >> start.first >> start.second >> end.first >> end.second &&
+         std::getline(input >> std::ws, file))
+    if (file == access.file && start <= pos && pos <= end && best < start)
+      best = start;
+  if (best.first) {
+    site.line = best.first;
+    site.col = best.second;
+  }
+  return site;
+}
+
 Error violationWitness(solver::Model &model, const walker::Trace &trace,
                        const checks::Checks &checks, unsigned violated,
                        const WitnessModuleInfo &info, StringRef entry,
                        function_ref<void(function_ref<void(raw_ostream &)>)> emit) {
   auto files = inputFiles(info);
+  if (checks[violated].property == checks::Property::DataRace) {
+    auto peer = trace.racePeers.find(violated);
+    if (peer == trace.racePeers.end())
+      return createStringError("missing second data race location");
+    ir::SourceLoc sites[] = {raceSite(checks[violated].loc), raceSite(peer->second)};
+    for (const auto &site : sites)
+      if (!site.line || !files.count(site.file))
+        return createStringError("data race outside the input sources at " + site.display());
+    // Two separate segments would order the accesses. Version 2.4 permits
+    // any thread at a target, avoiding a dependence on dynamic spawn order.
+    emit([&](raw_ostream &w) {
+      header(w, "violation_sequence", files, info, entry, Specification::NoDataRace);
+      w << "  content:\n  - segment:\n";
+      for (const auto &site : sites)
+        waypoint(w, "target", site.file, site.line, site.col, site.function, "",
+                 /*raceTarget=*/true);
+    });
+    return Error::success();
+  }
   // Memoize source-text lookups per site: a long loop repeats the same
   // branch and nondet call sites thousands of times.
   struct KeywordKey {

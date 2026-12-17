@@ -32,7 +32,8 @@ Supported today:
 - Properties: reachability of `reach_error`/`__VERIFIER_error`/`__assert_fail`,
   `__VERIFIER_assert`, plus unwinding and recursion assertions that check the
   bound was enough. With `--property-file`, one SV-COMP property: unreach-call,
-  no-overflow through clang's signed-overflow sanitizer, or termination, shown
+  no-data-race under sequential consistency, no-overflow through clang's
+  signed-overflow sanitizer, or termination, shown
   when SCEV bounds every loop and nothing recurses, or when the bound unwinds
   every loop and recursion (never FALSE).
 - SV-COMP's `__VERIFIER_nondet_*` and `__VERIFIER_assume`, and `abort`/`exit`.
@@ -114,10 +115,9 @@ sanitizers: `--ub-signed-overflow-check`, `--unsigned-overflow-check`,
 checks one thing and takes `=true` or `=false`; the last one naming a check
 wins. `--ub-checks` turns on every opt-in undefined-behaviour check: signed
 overflow, shifts, floating-point to integer conversions, count-zero builtins,
-alignment and uninitialised reads (not unsigned overflow, which is defined, nor
-data races, which are not implemented). It stands for those six flags in its
+alignment, uninitialised reads and data races. It stands for those seven flags in its
 place, so `--ub-checks --ub-shift-check=false` leaves shifts out, an earlier
-`--ub-shift-check=false` is overridden, and `--ub-checks=false` turns all six
+`--ub-shift-check=false` is overridden, and `--ub-checks=false` turns all seven
 off. Like the sanitizer flags, it needs C input to turn a check on; on IR input
 vereda.py forwards the four sanitizer flags to the binary, which leaves out the
 traps of a kind turned off. Unsigned
@@ -159,9 +159,9 @@ The main verifier flags:
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
-| `--witness FILE` | Write the first counterexample that reaches `reach_error` as an SV-COMP violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
+| `--witness FILE` | Write a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
-| `--property unreach-call\|no-overflow\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow and termination |
+| `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
 | `--force-malloc-success` | `malloc` never returns null |
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |
@@ -174,7 +174,7 @@ The main verifier flags:
 | `--ub-uninit-check` | Check reads of uninitialised local values and memory (opt-in) |
 | `--ub-signed-overflow-check`, `--unsigned-overflow-check`, `--ub-shift-check`, `--overflow-check` | On IR input, `=false` leaves out the sanitizer traps of that kind compiled into the IR, and a branch that also checks a kind still on keeps its trap; `--overflow-check` stands for both overflow flags, and the later flag decides. With none of them every trap is checked |
 | `--memory-leak-check` | Request leak checking; currently errors because it is not implemented |
-| `--ub-data-race-check` | Request data-race checking; currently errors because it is not implemented |
+| `--ub-data-race-check` | Check for conflicting concurrent shared accesses under sequential consistency. Use `--property no-data-race` or the SV-COMP property file to select only races (`FALSE_DATARACE`). |
 | `--deadlock-check` | Check global deadlock for finite SC programs with mutexes and joins under `--property all`. Enabled threads prevent deadlock. Other synchronization and atomic regions give UNKNOWN. |
 | `--vla-size-check` | Report zero or negative VLA dimensions (undefined behaviour), and stack allocations above `PTRDIFF_MAX` (an implementation limit; their paths still end at the allocation). Default on under standard checks; `=false` disables both. |
 | `--unlimited-scanf-check` | Report a `%s` or `%[` of no width that `scanf` or `fscanf` reads, since some input overflows any object (default on; `=false` disables) |
