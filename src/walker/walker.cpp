@@ -5106,12 +5106,12 @@ private:
   // value. Its calls must have no observable effect except the wait and
   // checks, and every return must follow the wait. One invocation then
   // covers every choice of timeout or spurious return, including errors.
-  bool transparentWait(Loop *l, CallBase &site) {
+  GlobalVariable *transparentWaitMutex(Loop *l, CallBase &site) {
     // An argument derived from a fresh predicate read could change a
     // helper's assertion on a later failed test.
     for (Value *arg : site.args())
       if (!l->isLoopInvariant(arg))
-        return false;
+        return nullptr;
     auto model = [](CallBase &call) {
       Function *f = call.getCalledFunction();
       return f && f->getMetadata("vereda.linked.model") &&
@@ -5121,7 +5121,7 @@ private:
     if (!model(site)) {
       Function &f = *site.getCalledFunction();
       if (f.isDeclaration())
-        return false;
+        return nullptr;
       wait = nullptr;
       for (Instruction &i : instructions(f)) {
         if (isa<ReturnInst, UncondBrInst, CondBrInst, ICmpInst, PHINode, CastInst, AllocaInst,
@@ -5129,12 +5129,12 @@ private:
           continue;
         if (auto *store = dyn_cast<StoreInst>(&i)) {
           if (!store->isSimple() || !isa<AllocaInst>(getUnderlyingObject(store->getPointerOperand())))
-            return false;
+            return nullptr;
           continue;
         }
         auto *call = dyn_cast<CallInst>(&i);
         if (!call || !call->getCalledFunction())
-          return false;
+          return nullptr;
         Function &target = *call->getCalledFunction();
         if (call->isLifetimeStartOrEnd() &&
             isa<AllocaInst>(getUnderlyingObject(call->getArgOperand(0))))
@@ -5143,28 +5143,45 @@ private:
                                        call->getMetadata("vereda.uninitialised")))
           continue;
         if (wait || !model(*call) || call->getParent() != &f.getEntryBlock())
-          return false;
+          return nullptr;
         wait = call;
       }
       if (!wait || !info(f).li.empty())
-        return false;
+        return nullptr;
     }
-    for (unsigned n : {0u, 1u}) {
+    auto actual = [&](unsigned n) -> GlobalVariable * {
       Value *arg = wait->getArgOperand(n);
       if (wait != &site)
         if (auto *formal = dyn_cast<Argument>(arg))
           arg = site.getArgOperand(formal->getArgNo());
-      if (!isa<GlobalVariable>(arg))
-        return false;
-    }
-    return true;
+      return dyn_cast<GlobalVariable>(arg);
+    };
+    return actual(0) ? actual(1) : nullptr;
+  }
+
+  // A probe may distinguish busy/free/busy/free across two failed
+  // tests. Inspect the whole module independently of thread walk order.
+  // Only direct probes on distinct global objects are disjoint. An
+  // address-taken probe or an unresolved mutex may observe this lock.
+  static bool hasMutexProbe(const GlobalVariable &mutex) {
+    for (StringRef name : {"pthread_mutex_trylock", "pthread_mutex_timedlock"})
+      if (auto *probe = mutex.getParent()->getNamedValue(name))
+        for (const Use &use : probe->uses()) {
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isCallee(&use) || call->arg_empty())
+            return true;
+          auto *other = dyn_cast<GlobalVariable>(call->getArgOperand(0));
+          if (!other || other == &mutex || other->isDeclaration() || mutex.isDeclaration())
+            return true;
+        }
+    return false;
   }
 
   // A deliberately syntactic certificate: all failing paths preserve memory
   // and header registers. Direct scalar globals have stable storage even when
   // another thread changes their values. No potentially failing body operation
   // is admitted unless its failure path preserves memory and lock ownership.
-  unsigned noTraceReads(Loop *l) {
+  unsigned noTraceReads(Loop *l, bool &observableAwait) {
     if (!l->getSubLoops().empty())
       return false;
     for (PHINode &phi : l->getHeader()->phis())
@@ -5222,17 +5239,17 @@ private:
     if (!sync.empty()) {
       if (cas || readsInLatch) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
-      auto globalArg = [](CallBase *c, unsigned n) {
-        return c->arg_size() > n && isa<GlobalVariable>(c->getArgOperand(n));
-      };
-      bool wait = sync.size() == 1 && transparentWait(l, *sync[0]);
-      bool pair = sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
-                  name(sync[1]) == "pthread_mutex_lock" && globalArg(sync[0], 0) &&
-                  sync[0]->getArgOperand(0) == sync[1]->getArgOperand(0);
-      if (!wait && !pair) return 0;
-      // One release/reacquire represents all failed iterations: the entire
-      // environment prefix can run while this thread has released the lock.
-      return reads ? 2 : 0;
+      GlobalVariable *mutex = nullptr;
+      if (sync.size() == 1)
+        mutex = transparentWaitMutex(l, *sync[0]);
+      else if (sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
+               name(sync[1]) == "pthread_mutex_lock" && !sync[0]->arg_empty() &&
+               !sync[1]->arg_empty() && sync[0]->getArgOperand(0) == sync[1]->getArgOperand(0))
+        mutex = dyn_cast<GlobalVariable>(sync[0]->getArgOperand(0));
+      if (!mutex || !reads)
+        return 0;
+      observableAwait = hasMutexProbe(*mutex);
+      return 2;
     }
     return reads ? 1 : 0;
   }
@@ -5423,7 +5440,9 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
+    bool observableAwait = false;
+    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating
+                              ? noTraceReads(l, observableAwait) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -5495,7 +5514,7 @@ private:
         entryGuard = anyGuard(it->second);
       if (i == 0)
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
-      if (i == 1 && awaitReads == 2) {
+      if (i == 1 && awaitReads == 2 && !observableAwait) {
         // Header registers and lock ownership are restored, but shared
         // reads must be fresh. Replay the entire predicate in CFG order,
         // retaining every exit, including short-circuit exits. Only the
@@ -5513,7 +5532,15 @@ private:
       }
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (awaitReads && i >= awaitReads) {
+        if (observableAwait && i >= awaitReads && i >= unwind) {
+          // Keep the recheck and its real release/reacquisition, including
+          // any counterexamples in that prefix. Further cycles are visible,
+          // so a reachable continuation must prevent a safety proof.
+          unwound(Unwound::Loop, number, loopLocation(l), reached, l, true);
+          it->second.clear();
+          return;
+        }
+        if (!observableAwait && awaitReads && i >= awaitReads) {
           // The first visit retains the load checks and every finite exit.
           // A failed visit has no effects, so additional failed visits cannot
           // enable a new safety violation. In a sequential program the same
@@ -7257,7 +7284,7 @@ private:
   // The bound was hit with guard reachable: an unwinding assertion, or an
   // assumption that cuts the path. key is the loop or the recursive call.
   void unwound(Unwound kind, unsigned number, const ir::SourceLoc &loc, Term reached,
-               const void *key) {
+               const void *key, bool observableAwait = false) {
     if (!t.isFalse(reached))
       ++pathCuts;
     if (!opts.unwindingAssertions && !threads)
@@ -7272,7 +7299,10 @@ private:
         ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
         : static_cast<const Instruction *>(key);
     cut.boundCut = true;
-    if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
+    if (observableAwait) {
+      cut.boundCut = false;
+      cut.comment = "mutex probe may observe repeated lock reacquisition";
+    } else if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
       // Keep the reachable cut as an obligation, without claiming that an
       // arbitrary number of spurious wakeups can be covered by a larger k.
       // The solver checks program violations first, then this coverage obligation.

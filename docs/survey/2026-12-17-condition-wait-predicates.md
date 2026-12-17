@@ -7,7 +7,8 @@ exits. Dropping the remaining blocks would lose both checks and exits.
 The invariant on a failed test is unchanged loop-carried registers and
 restored mutex ownership. The shared values may change. For a loop with a
 read-only predicate and one wait on its unique back edge, the scheduler can
-run the intervening environment steps during one release. The waiter can
+run the intervening environment steps during one release when the other
+threads cannot observe intermediate reacquisitions. The waiter can
 remain blocked or wake spuriously, reacquire the mutex and evaluate the whole
 predicate with fresh reads. Only actual exits continue, including exits on
 the initial test. This assumes neither fairness nor a bound on wakeups.
@@ -42,5 +43,37 @@ The short-circuit and timed-helper regression pairs force the publisher
 to acquire the same mutex after the waiter releases it. With ASan and UBSan
 at both pointer widths the safe programs exit normally and the failing
 programs reach the error hook with exit code 42. The verifier agrees.
+
+## Observable reacquisitions
+
+Review found that the original reduction could prove a false assertion
+safe. A waiter tests a predicate that never becomes true. A second thread
+probes the mutex four times and signals on each successful acquisition.
+The sequence busy, free, busy, free requires a second release. Dropping
+that release removed a real counterexample.
+
+The walker now checks uses of pthread_mutex_trylock and pthread_mutex_timedlock
+throughout the module, independently of thread traversal order. A direct
+probe on a different defined global is disjoint. Address-taken probes and
+unresolved mutex arguments conservatively count as observers. This guard
+also applies to plain waits, helpers and unlock/lock polling. It does not
+add a model of timed mutex acquisition.
+
+When a probe can observe the mutex, the walker keeps the full transition
+after the recheck, including release and reacquisition. It checks program
+failures first and reports UNKNOWN if a further iteration is reachable.
+An explicit larger unwind can expose later failures. The same conservative
+refusal can affect a probe in an unreachable helper or an unresolved
+pointer that actually names another mutex.
+
+Four examples covering short-circuit waits, timed helper waits, plain
+waits and unlock/lock polling previously gave TRUE in all 24 combinations
+of pointer width and default, k-induction and nonincremental modes. All
+24 now reach the error in main. The short-circuit and helper regression
+pairs use native rendezvous to force the four observations. ASan and UBSan
+runs at both widths exit with 42 for the false twins and zero for their
+safe counterparts. Vereda conservatively reports UNKNOWN for the safe
+probe twins. A direct probe of a distinct mutex preserves both verdicts
+in the original short-circuit pair.
 
 Follow-up issues: #2124
