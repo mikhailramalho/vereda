@@ -4410,7 +4410,7 @@ private:
   // reaches satisfies a candidate that passes both
   // (docs/survey/2026-12-07-interval-candidates.md).
   void candidates(Loop *l, FunctionInfo &fi, SmallVectorImpl<Arrival> &arrivals, bool check,
-                  bool assume) {
+                  bool assume, bool inner = false) {
     if (!opts.candidates)
       return;
     bool base = !opts.induction && opts.candidates->observeBaseHeaders;
@@ -4533,7 +4533,9 @@ private:
       }
     };
     collect(opts.candidates->list, opts.candidates->checks, &opts.candidates->evidence);
-    if (is_contained(opts.candidateInner, l->getHeader()))
+    // A callee may also run sequentially. Only innerTransition proves
+    // the local hypotheses before assuming them.
+    if (inner)
       collect(opts.candidates->innerBounds, opts.candidates->innerChecks, nullptr);
     if (assume)
       for (auto [a, h] : zip(arrivals, all)) {
@@ -5989,7 +5991,7 @@ private:
     // rebuilds the step, including every transition that assumed it.
     bool refine = is_contained(opts.candidateInner, l->getHeader());
     if (refine)
-      candidates(l, fi, arrivals, true, false);
+      candidates(l, fi, arrivals, true, false, /*inner=*/true);
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
@@ -6025,7 +6027,7 @@ private:
     // arrivals (including short exits) out of the hypothesis walks.
     SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     if (refine)
-      candidates(l, fi, visits, false, true);
+      candidates(l, fi, visits, false, true, /*inner=*/true);
     if (k) {
       decltype(frame.arrivals) pending;
       pending.swap(frame.arrivals);
@@ -6038,7 +6040,7 @@ private:
         frame.arrivals.clear();
         // Prove preservation before filtering the first back edge.
         if (!i && refine)
-          candidates(l, fi, visits, true, false);
+          candidates(l, fi, visits, true, false, /*inner=*/true);
         for (auto &a : visits)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
       }
@@ -6049,7 +6051,7 @@ private:
     if (!frame.arrivals[header].empty())
       visit();
     if (!k && refine)
-      candidates(l, fi, frame.arrivals[header], true, false);
+      candidates(l, fi, frame.arrivals[header], true, false, /*inner=*/true);
     frame.arrivals.erase(header);
     assumedViolations = violations;
     assumingIteration = assuming;
