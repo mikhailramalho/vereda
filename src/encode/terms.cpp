@@ -625,6 +625,15 @@ void Terms::constrainFloatingPoint() {
     s.addConstraint(s.mkEqual(result, exact));
 }
 
+void Terms::constrainProducts() {
+  for (const auto &p : products) {
+    auto exact = p.op == Op::Mul ? s.mkBVMul(p.a, p.b)
+               : p.op == Op::UMulO ? s.mkBVUMulOverflow(p.a, p.b)
+                                    : s.mkBVSMulOverflow(p.a, p.b);
+    s.addConstraint(s.mkEqual(p.result, exact));
+  }
+}
+
 void Terms::constrainDivisions() {
   for (const auto &d : divisions)
     s.addConstraint(s.mkEqual(d.result, exactDivision(d.op, d.a, d.b)));
@@ -686,7 +695,9 @@ camada::SMTExprRef Terms::build(const Node &n) {
       function = s.mkSymbol("step.product." + std::to_string(key),
                            s.mkFunctionSort({sort, sort}, n.op == Op::Mul ? sort : s.mkBoolSort()));
     }
-    return s.mkApply(function, {a, b});
+    auto result = s.mkApply(function, {a, b});
+    products.push_back({n.op, a, b, result});
+    return result;
   }
   switch (n.op) {
   case Op::Add: return s.mkBVAdd(a, b);

@@ -124,11 +124,13 @@ public:
   void constrainDivisions();
   // Enable only on the inductive step, before building any terms. A product
   // of two non-constant terms, and its overflow test, become unknown functions
-  // of the operands. Nothing asserts their exact equations afterwards (#1363).
+  // of the operands. Refinement uses a temporary solver scope.
   void abstractProducts(bool preserveWidth = false) {
     productAbstraction = true;
     preserveProductWidth = preserveWidth;
   }
+  bool hasAbstractProducts() const { return !products.empty(); }
+  void constrainProducts();
   // Keep the claim and its reader's products at the same original width.
   // This does not enable expansion in the ordinary arithmetic builders.
   void preserveProductWidths() { preserveProductWidth = true; }
@@ -655,11 +657,11 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::vector<std::pair<camada::SMTExprRef, camada::SMTExprRef>> fpDefinitions;
   bool divisionAbstraction = false;
   llvm::DenseMap<unsigned, camada::SMTExprRef> divisionFunctions;
-  struct Division {
+  struct BinaryApplication {
     Op op;
     camada::SMTExprRef a, b, result;
   };
-  std::vector<Division> divisions;
+  std::vector<BinaryApplication> divisions, products;
   bool productAbstraction = false;
   bool preserveProductWidth = false;
   llvm::DenseSet<const void *> polynomialVariables;

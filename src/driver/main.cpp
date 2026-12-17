@@ -753,6 +753,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     const vereda::walker::InductionCalls::Path &path,
                                     const BasicBlock *header, size_t loop, size_t invocation,
                                     bool *abstracted = nullptr, bool linearOnly = false,
+                                    bool *deferProducts = nullptr,
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
                                     bool witnessReplay = false,
@@ -898,6 +899,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         auto query = state.terms.solverTerm(bad);
         state.solver->push();
         state.terms.constrainDivisions();
+        if (!deferProducts)
+          state.terms.constrainProducts();
         state.terms.constrainFloatingPoint();
         state.solver->addConstraint(query);
         std::string formula;
@@ -956,6 +959,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
+      bool products = state.terms.hasAbstractProducts();
+      bool refineProducts = products && !deferProducts;
       auto decideStep = [&](bool exact) {
         if (sample)
           sample->reset();
@@ -1024,7 +1029,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
           // Refute in a batch only on an exact model. The flags are read
           // after the solve, so they cover every term built so far.
-          bool exactModel = exact || (!state.terms.hasAbstractDivisions() &&
+          bool exactModel = exact || (!products && !state.terms.hasAbstractDivisions() &&
                                       !state.terms.hasAbstractFloatingPoint());
           if (exactModel && result.kind == vereda::solver::Verdict::Violated &&
               is_contained(candidates.checks, size_t(result.check - state.checks.data()))) {
@@ -1068,24 +1073,25 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         return result;
       };
       auto verdict = decideStep(/*exact=*/false);
-      bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
-      if (hasAbstract) {
+      if (refineProducts || state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint()) {
+        const char *operation = state.terms.hasAbstractFloatingPoint() ? "FP"
+                                : state.terms.hasAbstractDivisions() ? "division" : "product";
         if (verdict.kind == vereda::solver::Verdict::Violated) {
-          stepInfo() << (state.terms.hasAbstractFloatingPoint()
-              ? "Inductive step FP abstraction SAT; solving exact step\n"
-              : "Inductive step division abstraction SAT; solving exact step\n");
+          stepInfo() << "Inductive step " << operation << " abstraction SAT; solving exact step\n";
           // Keep exact equations out of the next bound's abstract query.
           state.solver->push();
           state.terms.constrainDivisions();
+          if (refineProducts)
+            state.terms.constrainProducts();
           state.terms.constrainFloatingPoint();
-          verdict = decideStep(/*exact=*/true);
+          verdict = decideStep(/*exact=*/!products || refineProducts);
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
-          stepInfo() << (state.terms.hasAbstractFloatingPoint()
-              ? "Inductive step FP abstraction UNSAT\n"
-              : "Inductive step division abstraction UNSAT\n");
+          stepInfo() << "Inductive step " << operation << " abstraction UNSAT\n";
         }
       }
+      if (products && deferProducts && verdict.kind == vereda::solver::Verdict::Violated)
+        *deferProducts = true;
       state.transition.samples.reset();
       stepInfo() << "Inductive step solving time: " << solveTime.elapsed()
              << " (peak memory " << vereda::util::peakMemory() << ")\n";
@@ -2185,6 +2191,7 @@ static int run(int argc, char **argv) {
       stepSettled(stepHeaders.size(), false);
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   std::vector<bool> stepLimited(stepHeaders.size(), false);
+  std::vector<bool> productsDeferred(stepHeaders.size(), false);
   bool stepUnavailable = false;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
@@ -2382,8 +2389,12 @@ static int run(int argc, char **argv) {
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
-    bool linearOnly = property == Property::NoOverflow && finiteBase &&
-                      (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
+    // A hard multiplier must not block a reachable base verdict. Retry
+    // abstract SAT with products when the base runs independently or
+    // has no later bound left. Revisit even a capped inconclusive step.
+    bool moreBounds = unlimitedKSteps || uint64_t(k) + kStep <= maxKStep;
+    bool linearOnly = property == Property::NoOverflow && finiteBase && moreBounds;
+    bool deferProducts = !workers.step() && moreBounds;
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
@@ -2406,12 +2417,13 @@ static int run(int argc, char **argv) {
         if (retired[j])
           continue;
         if (solvedDepth[j] == depth &&
-            !(stepLimited[j] && !stepHolds[j] && !linearOnly)) {
+            (stepHolds[j] || ((!stepLimited[j] || linearOnly) &&
+                              (!productsDeferred[j] || deferProducts)))) {
           stepsHold = stepHolds[j];
           continue;
         }
         auto before = stepCandidates[j].list;
-        bool abstracted = false;
+        bool abstracted = false, deferred = false;
         auto path = firstPaths[j];
         size_t invocation = 0;
         bool holds, restart = false;
@@ -2438,7 +2450,7 @@ static int run(int argc, char **argv) {
           };
           auto result = inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                       stepCandidates[j], path, stepHeaders[j], j, ++invocation,
-                                      &usedInner, linearOnly,
+                                      &usedInner, linearOnly, deferProducts ? &deferred : nullptr,
                                       additionalHypotheses && stepHeaders.size() > 1,
                                       !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                       /*witnessReplay=*/false, advanceBase);
@@ -2476,6 +2488,7 @@ static int run(int argc, char **argv) {
         restart |= assumedRetired;
         solvedDepth[j] = restart ? 0 : depth;
         stepLimited[j] = linearOnly;
+        productsDeferred[j] = deferred;
         stepHolds[j] = stepsHold = holds && !restart;
         if (!stepsHold) {
           blockedStep = j;
@@ -2773,7 +2786,7 @@ static int run(int argc, char **argv) {
             do {
               fresh.reset();
               auto result = inductiveStep(*fn, depth, fresh, unavailable, replay, path,
-                                          stepHeaders[j], j, ++invocation, nullptr, false, false,
+                                          stepHeaders[j], j, ++invocation, nullptr, false, nullptr, false,
                                           nullptr, /*witnessReplay=*/true);
               holds = result && *result;
               if (!result)
