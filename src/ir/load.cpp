@@ -4021,27 +4021,27 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
           (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
         return false;
-      bool marked = false, whole = true;
+      bool marked = false;
       for (User *u : a.users()) {
         if (auto *ld = dyn_cast<LoadInst>(u)) {
-          if (ld->getAlign() > a.getAlign())
+          if (!ld->isSimple() || ld->getAlign() > a.getAlign() ||
+              ld->getType() != a.getAllocatedType())
             return false;
-          whole &= ld->getType() == a.getAllocatedType();
         } else if (auto *st = dyn_cast<StoreInst>(u)) {
-          if (st->getAlign() > a.getAlign())
+          if (!st->isSimple() || st->getAlign() > a.getAlign() ||
+              st->getPointerOperand() != &a ||
+              st->getValueOperand()->getType() != a.getAllocatedType())
             return false;
-          whole &= st->getPointerOperand() == &a &&
-                   st->getValueOperand()->getType() == a.getAllocatedType();
-        } else {
+        } else if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
           marked = true;
+        } else {
+          return false;
         }
       }
-      // A slot with no lifetime marker is live throughout, so stores on
-      // every path to a load serve as one dominating store does (a result
-      // slot, or clang's cleanup destination, written in each branch).
-      bool dominated = writtenBeforeRead(&a, dt);
-      if (marked ? !dominated || !liveWhenAccessed(a, false)
-                 : !dominated && !(whole && liveWhenAccessed(a, true)))
+      // Disjoint branches can each initialise a slot without any single
+      // store dominating the load. With markers, even a dominating store
+      // may predate the current lifetime, so always check every path.
+      if ((marked || !writtenBeforeRead(&a, dt)) && !liveWhenAccessed(a, !marked))
         return false;
       break;
     }
