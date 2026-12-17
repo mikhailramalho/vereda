@@ -200,7 +200,7 @@ struct Proof {
     if (library && (name == "abort" || name == "exit" || name == "_Exit"))
       return true;
     // The thread ends as if its start function returned.
-    if (name == "pthread_exit" && c.atomic != id) {
+    if (library && name == "pthread_exit" && c.atomic != id) {
       t.pc = nullptr;
       t.stack.clear();
       arrive(c, f);
@@ -221,12 +221,12 @@ struct Proof {
                     name == "pthread_cond_wait";
     if (c.atomic && blocking)
       return false;
-    if (name == "__VERIFIER_atomic_begin" && call->arg_empty()) {
+    if (library && name == "__VERIFIER_atomic_begin" && call->arg_empty()) {
       c.atomic = id;
       ++c.depth;
       return advance();
     }
-    if (name == "__VERIFIER_atomic_end" && call->arg_empty()) {
+    if (library && name == "__VERIFIER_atomic_end" && call->arg_empty()) {
       if (c.atomic != id)
         return false;
       if (!--c.depth)
@@ -295,7 +295,7 @@ struct Proof {
       return advance();
     }
     // Spurious wakeups already allow every waiter to resume at any time.
-    if (name == "pthread_cond_signal" || name == "pthread_cond_broadcast")
+    if (library && (name == "pthread_cond_signal" || name == "pthread_cond_broadcast"))
       return advance();
     if (fn->isDeclaration() || fn->getMetadata("vereda.linked.model") || name.starts_with("__vereda_") ||
         name.starts_with("pthread_") || fn == i->getFunction() || fn->isVarArg() ||
