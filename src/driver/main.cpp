@@ -1414,6 +1414,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (retained && !state->walk)
       state->walk = std::make_unique<vereda::walker::Incremental>(fn, walkOpts, enc, memory,
                                                                checks, trace);
+    state->allSchedules = false;
     Error e = state->walk ? state->walk->advance(bound)
                           : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
