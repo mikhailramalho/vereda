@@ -7,7 +7,10 @@
 namespace vereda::concurrency {
 using encode::Term;
 struct Event {
-  enum Kind { Local, Read, Write, RMW, AtomicGate, Create, Join, End } kind = Local;
+  // AtomicBegin/AtomicEnd delimit outermost regions only when collection has
+  // proved balanced nesting on every complete path. Prefixes may stop inside.
+  enum Kind { Local, Read, Write, RMW, AtomicGate, AtomicBegin, AtomicEnd,
+              Create, Join, End } kind = Local;
   unsigned thread = 0;
   uint64_t position = 0;
   Term guard, clock, object, value;

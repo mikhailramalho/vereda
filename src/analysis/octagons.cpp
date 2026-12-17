@@ -330,21 +330,46 @@ struct State {
     if (*this == other)
       return *this;
     State result;
+    DenseMap<V, size_t> position;
+    SmallVector<V> changed;
     for (V x : keys)
-      if (other.scalar.contains(x))
-        result.add(x, combine(get(x), other.get(x)));
-    // Only existing projections or changes in both operands can
-    // introduce a correlation at a join.
-    auto &keys = result.keys;
-    for (size_t i = 0; i < keys.size(); ++i) {
-      V x = keys[i];
-      for (V y : ArrayRef(keys).take_front(i))
+      if (other.scalar.contains(x)) {
+        position[x] = result.keys.size();
+        Fact a = get(x), b = other.get(x);
+        result.add(x, combine(a, b));
+        if (a != b)
+          changed.push_back(x);
+      }
+
+    // Keep the orientation of differences in result key order, even when
+    // the two predecessors stored opposite orientations of the same row.
+    auto mergeRow = [&](V x, V y, bool plus) {
+      result.put(x, y, plus, combine(pair(x, y, plus), other.pair(x, y, plus)));
+    };
+    auto explicitRows = [&](const State &source, bool skipShared) {
+      for (const auto &[key, fact] : source.pairs) {
+        auto [x, y, plus] = key;
+        auto a = position.find(x), b = position.find(y);
+        if (a == position.end() || b == position.end() || x == y ||
+            (skipShared && related(x, y, plus)))
+          continue;
+        if (a->second < b->second)
+          std::swap(x, y);
+        mergeRow(x, y, plus);
+      }
+    };
+    explicitRows(*this, false);
+    explicitRows(other, true);
+
+    // An implicit row can acquire a correlation only if both operands
+    // changed. In particular, a select may change just its result.
+    for (size_t i = 0; i < changed.size(); ++i) {
+      V x = changed[i];
+      for (V y : ArrayRef(changed).take_front(i))
         if (bits(x) == bits(y))
           for (bool plus : {false, true})
-            if (related(x, y, plus) || other.related(x, y, plus) ||
-                (get(x) != other.get(x) && get(y) != other.get(y)))
-              result.put(x, y, plus,
-                         combine(pair(x, y, plus), other.pair(x, y, plus)));
+            if (!related(x, y, plus) && !other.related(x, y, plus))
+              mergeRow(x, y, plus);
     }
     return result;
   }

@@ -48,6 +48,7 @@ add_library(libvereda STATIC
   src/analysis/termination.cpp
   src/analysis/writes.cpp
   src/ir/load.cpp
+  src/ir/low_bits.cpp
   src/ir/recurrent.cpp
   src/ir/source.cpp
   src/encode/encoder.cpp

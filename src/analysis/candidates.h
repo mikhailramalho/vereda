@@ -13,6 +13,7 @@
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Value.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/raw_ostream.h>
 #include <atomic>
@@ -27,6 +28,10 @@
 namespace llvm { class GlobalVariable; }
 
 namespace vereda::analysis {
+
+// A load used as a fixed global-cell descriptor reads the arrival snapshot,
+// never the SSA result of executing that instruction.
+const llvm::LoadInst *candidateCell(const llvm::Value *value);
 
 inline uint64_t nextCandidateId() {
   static std::atomic<uint64_t> next{1};
@@ -54,8 +59,8 @@ struct WitnessExpression {
 struct Candidate {
   const llvm::BasicBlock *header;
   // A value is a phi of header, a scalar global or static alloca (what it
-  // holds at the header), or an integer value the loop does not change: a
-  // constant, an argument, or an instruction in a block that strictly
+  // holds at the header), a fixed cell marked in memoryTerms, or an
+  // immutable integer such as a constant, argument or instruction that strictly
   // dominates header. The step ignores a candidate with any other value.
   // Operand widths match the sum unless zeroExtendTerms is set.
   std::vector<std::pair<const llvm::Value *, llvm::APInt>> terms;
@@ -94,8 +99,20 @@ struct Candidate {
   // wrapping sum. Ordinary candidates continue to require identical widths.
   bool zeroExtendTerms = false;
 
+  // Terms explicitly interpreted as fixed memory cells rather than SSA
+  // results. Other producers may use a dominating load as a fixed SSA input.
+  std::vector<const llvm::Value *> memoryTerms;
+
+  const llvm::LoadInst *cell(const llvm::Value *value) const {
+    for (const auto *term : memoryTerms)
+      if (term == value)
+        return candidateCell(value);
+    return nullptr;
+  }
+
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           memoryTerms == other.memoryTerms &&
            zeroExtendTerms == other.zeroExtendTerms &&
            objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
@@ -157,7 +174,12 @@ struct Candidate {
         coefficient.print(os, true);
         os << "*";
       }
-      value->printAsOperand(os, false, slots);
+      if (auto *load = cell(value)) {
+        os << "cell(" << *load->getType() << ", ";
+        load->getPointerOperand()->printAsOperand(os, false, slots);
+        os << ")";
+      } else
+        value->printAsOperand(os, false, slots);
     }
     if (modulus) {
       os << " urem ";
@@ -169,6 +191,11 @@ struct Candidate {
     return out;
   }
 };
+
+// Propose left + gap <= right in unsigned mathematical order.
+// The operands have the same integer width and the gap fits that width.
+Candidate unsignedLE(const llvm::BasicBlock *header, const llvm::Value *left,
+                     const llvm::Value *right, const llvm::APInt &gap = llvm::APInt(1, 0));
 
 // Unsigned hulls of the base walk's header observations, in visit order.
 // These supply proposals only. Even a singleton needs both step obligations.

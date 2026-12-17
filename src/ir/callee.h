@@ -109,6 +109,13 @@ inline std::string asmText(const llvm::CallBase &call) {
   return text;
 }
 
+// A diagnostic emitted by err has the same library semantics as its
+// public counterpart, independently of the symbol chosen by LLVM.
+inline llvm::StringRef libraryName(const llvm::Function &f) {
+  llvm::Attribute diagnostic = f.getFnAttribute("vereda.diagnostic");
+  return diagnostic.isValid() ? diagnostic.getValueAsString() : f.getName();
+}
+
 // Whether the function called name prints its last named argument as a
 // printf format: the printf family, syslog, err, errx, warn and warnx.
 inline bool printsFormat(llvm::StringRef name) {
@@ -127,7 +134,7 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
   const llvm::Function *f = calledFunction(c);
   if (!f)
     return {};
-  llvm::StringRef name = f->getName();
+  llvm::StringRef name = libraryName(*f);
   name.consume_front("__isoc99_") || name.consume_front("__isoc23_");
   unsigned bits = llvm::StringSwitch<unsigned>(name)
       .Cases({"puts", "fputs", "perror", "printf", "vprintf", "scanf", "warn", "warnx", "vwarn",
