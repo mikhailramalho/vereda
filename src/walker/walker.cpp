@@ -1326,6 +1326,12 @@ public:
   // disables a live thread. In particular a failed acquisition's SC read
   // is unconstrained, so consult the owners after *all* successful events.
   void checkDeadlock() {
+    Term savedClock = trace.clock;
+    unsigned savedThread = trace.thread;
+    auto restore = llvm::scope_exit([&] {
+      trace.clock = savedClock;
+      trace.thread = savedThread;
+    });
     std::vector<Term> blocked(workers.size() + 1, t.boolean(false));
     // These are observations of the final state, after every event clock.
     trace.clock = t.bv(UINT64_MAX, 64);
