@@ -368,39 +368,95 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // Recognise a deterministic modular fold independently of SCEV. The
   // representative iteration need not know its partial total: nothing in
   // the body may observe it except this wrapping add/subtract. Calls and
-  // writes would invalidate congruence of the scanned sequences.
+  // writes would invalidate congruence of the scanned sequences. An
+  // overflow check, a with.overflow intrinsic whose flag only branches to
+  // a violation, keeps its branch: the walker bounds the representative
+  // partial total by the addend's range so that the check stays exact.
+  auto overflowCheck = [&](const Value *v) {
+    auto *ii = dyn_cast<WithOverflowInst>(v);
+    bool tested = false;
+    return ii &&
+           all_of(ii->users(),
+                  [&](const User *u) {
+                    auto *ev = dyn_cast<ExtractValueInst>(u);
+                    if (!ev)
+                      return false;
+                    if (ev->getIndices()[0] == 0)
+                      return true;
+                    tested |= !ev->use_empty();
+                    return all_of(ev->users(), [&](const User *b) {
+                      auto *br = dyn_cast<CondBrInst>(b);
+                      return br && br->getCondition() == ev &&
+                             !l->contains(br->getSuccessor(0)) &&
+                             l->contains(br->getSuccessor(1));
+                    });
+                  }) &&
+           tested;
+  };
   for (PHINode &phi : header->phis()) {
     if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)))
       continue;
-    auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
-    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() ||
-        !update || (update->getOpcode() != Instruction::Add &&
-                    update->getOpcode() != Instruction::Sub) ||
-        update->hasNoSignedWrap() || update->hasNoUnsignedWrap())
-      return std::nullopt;
-    Value *addend = update->getOperand(1);
-    if (update->getOperand(0) != &phi) {
-      if (update->getOpcode() != Instruction::Add || addend != &phi)
+    Value *next = phi.getIncomingValueForBlock(l->getLoopLatch());
+    Instruction *update = dyn_cast<BinaryOperator>(next);
+    Value *lhs = nullptr, *rhs = nullptr;
+    unsigned opcode = 0;
+    if (update) {
+      if (update->hasNoSignedWrap() || update->hasNoUnsignedWrap())
         return std::nullopt;
-      addend = update->getOperand(0);
+      opcode = update->getOpcode();
+      lhs = update->getOperand(0);
+      rhs = update->getOperand(1);
+    } else if (auto *ev = dyn_cast<ExtractValueInst>(next); ev && ev->getIndices()[0] == 0) {
+      if (auto *ii = dyn_cast<WithOverflowInst>(ev->getAggregateOperand());
+          overflowCheck(ii) && ii->getBinaryOp() != Instruction::Mul) {
+        update = ii;
+        opcode = ii->getBinaryOp();
+        lhs = ii->getLHS();
+        rhs = ii->getRHS();
+        sum.checked = true;
+        sum.checkSigned = ii->isSigned();
+      }
+    }
+    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
+        (opcode != Instruction::Add && opcode != Instruction::Sub))
+      return std::nullopt;
+    Value *addend = rhs;
+    if (lhs != &phi) {
+      if (opcode != Instruction::Add || addend != &phi)
+        return std::nullopt;
+      addend = lhs;
+    }
+    if (sum.checked) {
+      // An unbounded addend leaves every partial total arbitrary, and
+      // its check could only fail.
+      const SCEV *e = se.getSCEV(addend);
+      ConstantRange range = sum.checkSigned ? se.getSignedRange(e) : se.getUnsignedRange(e);
+      if (range.isFullSet())
+        return std::nullopt;
+      sum.low = sum.checkSigned ? range.getSignedMin() : range.getUnsignedMin();
+      sum.high = sum.checkSigned ? range.getSignedMax() : range.getUnsignedMax();
     }
     for (User *user : phi.users())
       if (auto *i = dyn_cast<Instruction>(user); l->contains(i) && i != update)
         return std::nullopt;
-    for (User *user : update->users())
+    for (User *user : next->users())
       if (user != &phi)
         return std::nullopt;
     for (BasicBlock *bb : l->blocks()) {
       // No conditional writes, early exits, assumptions or hidden effects.
-      if (bb != header && !isa<UncondBrInst>(bb->getTerminator()))
+      // Only an overflow check may branch, to a violation.
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      auto *flag = br ? dyn_cast<ExtractValueInst>(br->getCondition()) : nullptr;
+      if (bb != header && !isa<UncondBrInst>(bb->getTerminator()) &&
+          !(flag && overflowCheck(flag->getAggregateOperand())))
         return std::nullopt;
       for (Instruction &i : *bb)
-        if (isa<CallBase>(i))
+        if (isa<CallBase>(i) && !overflowCheck(&i))
           return std::nullopt;
     }
     sum.fold = &phi;
     sum.addend = addend;
-    sum.subtract = update->getOpcode() == Instruction::Sub;
+    sum.subtract = opcode == Instruction::Sub;
   }
   return sum;
 }

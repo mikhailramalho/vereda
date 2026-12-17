@@ -5178,7 +5178,9 @@ private:
     if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
       return false;
     // Abstract totals are proof hypotheses, never base-case executions.
-    if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
+    if (sum.fold && (!opts.induction || begin ||
+                     (opts.property != Property::UnreachCall &&
+                      opts.property != Property::NoOverflow)))
       return false;
     if (!opts.summarise && !sum.fold)
       return false;
@@ -5277,7 +5279,7 @@ private:
     // values the exit takes from the header.
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
-    Term folded;
+    Term folded, partial, partialBound, exitBound;
     if (sum.fold) {
       Term guard = anyGuard(in->second);
       auto state = merged(in->second, guard);
@@ -5286,12 +5288,39 @@ private:
         return false;
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
+      // Before the first overflow, n checked updates have moved the total
+      // by n addends, each in [low, high], computed without wrapping. Bound
+      // the representative partial total and the exit's total so. An
+      // earlier overflow is the representative iteration's own check.
+      // Widening the bounds to powers of two keeps the products shifts.
+      if (sum.checked) {
+        partial = enc.fresh(sum.fold->getType(), "fold.partial");
+        unsigned w = partial.width(), wide = w + k.width() + 2;
+        auto ext = [&](const Term &x) {
+          return sum.checkSigned ? t.sext(x, wide - w) : t.zext(x, wide - w);
+        };
+        auto power = [&](APInt c, bool up) {
+          c = sum.checkSigned ? c.sext(wide) : c.zext(wide);
+          if (up ? c.isNonPositive() : c.isNonNegative())
+            return t.bv(APInt::getZero(wide));
+          APInt p = APInt::getOneBitSet(wide, c.abs().ceilLogBase2());
+          return t.bv(up ? p : -p);
+        };
+        auto moved = [&](const Term &total, const Term &n) {
+          Term d = sum.subtract ? t.sub(ext(initial), ext(total)) : t.sub(ext(total), ext(initial));
+          Term m = t.zext(n, wide - n.width());
+          return t.land(t.sle(t.mul(m, power(sum.low, false)), d),
+                        t.sle(d, t.mul(m, power(sum.high, true))));
+        };
+        partialBound = moved(partial, k);
+        exitBound = moved(folded, trips);
+      }
     }
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
-        return n == trips ? folded : t.bv(0, folded.width());
+        return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
                                       : Term();
     };
@@ -5330,6 +5359,8 @@ private:
       // every effect before begin, including its checks and nondet bindings.
       Term inRange = t.land(t.lnot(t.ult(k, lower)), t.ult(k, trips));
       body = t.land(guard, inRange);
+      if (partialBound)
+        body = t.land(body, partialBound);
       enc.learn(inRange, inside);
       // Every term with k counts only under body, or as a suffix element
       // the loop wrote. The memory lambda substitutes begin + n for k,
@@ -5399,7 +5430,7 @@ private:
     for (auto &[v, term] : last)
       enc.bind(v, term);
     enc.facts = facts;
-    arrive(frame, header, sum.exit, guard, st);
+    arrive(frame, header, sum.exit, exitBound ? t.land(guard, exitBound) : guard, st);
     summarised.insert(l);
     return true;
   }
