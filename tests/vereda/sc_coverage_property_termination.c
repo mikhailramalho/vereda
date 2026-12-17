@@ -1,7 +1,7 @@
 // RUN: --property-file %S/properties/termination.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: ^TRUE$
-// The SC walk does not cover termination.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^TRUE$
+// A finite worker returns and releases the only possible wait.
 #include <pthread.h>
 
 static void *worker(void *arg) { return arg; }
