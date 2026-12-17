@@ -13,6 +13,3 @@ int main(void) {
         ;
   return array[100];
 }
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
