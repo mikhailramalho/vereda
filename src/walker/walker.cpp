@@ -4551,6 +4551,31 @@ private:
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })));
+    // Keep the joint exit state of short finite loops, including memory
+    // that a scalar transition cannot havoc. SCEV only budgets the work.
+    // Every back edge must disappear under ordinary guarded execution.
+    if (opts.inductionHeader && !start &&
+        (exactNest || (!checkingInduction && !innerInvocation(l)))) {
+      uint64_t work = 0;
+      if (uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work)) {
+        if (selected) {
+          checkingInduction = true;
+          assumingIteration = false;
+        }
+        bool outer = std::exchange(exactNest, true);
+        size_t depth = callStack.size();
+        for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
+          if (i > limit)
+            throw Unsupported("finite induction loop still has a back edge");
+          if (selected)
+            candidates(l, fi, frame.arrivals[header], true, false);
+          region(frame, fi, l);
+          drive(frame, l, depth);
+        }
+        exactNest = outer;
+        return;
+      }
+    }
     // A completed prefix feeds the selected header. A nested loop feeds
     // the rest of its enclosing iteration. Leave later sequential loops
     // to their own steps instead of replaying them at every selected exit.
@@ -11334,6 +11359,7 @@ private:
   DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
+  bool exactNest = false;
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;
