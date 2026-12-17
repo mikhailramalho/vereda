@@ -845,7 +845,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
-      opts.summarise = false;
+      opts.summarise = !noSummarizeArrayLoops;
       opts.pointerCheck = ubPointerCheck;
       opts.memoryLeakCheck = memoryLeakCheck;
       opts.noReachableMemoryLeak = noReachableMemoryLeak;
