@@ -64,7 +64,9 @@ static ConstantRange indexRange(const Value *v, const Instruction *use,
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
-std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
+std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0,
+                                         const Value *formal = nullptr,
+                                         const AllocaInst *actual = nullptr) {
   auto *i = dyn_cast<Instruction>(v);
   if (!i || depth >= 16)
     return std::nullopt;
@@ -78,8 +80,9 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
     APInt offset(bits, 0);
     const Value *root = cast->getPointerOperand()->stripAndAccumulateConstantOffsets(
         dl, offset, /*AllowNonInbounds=*/true);
-    auto *a = dyn_cast<AllocaInst>(root);
-    if (!a || !a->isStaticAlloca() || a->getFunction() != i->getFunction() ||
+    auto *a = root == formal ? actual : dyn_cast<AllocaInst>(root);
+    if (!a || !a->isStaticAlloca() ||
+        (root != formal && a->getFunction() != i->getFunction()) ||
         offset.isNegative())
       return std::nullopt;
     auto size = a->getAllocationSize(dl);
@@ -91,10 +94,10 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
   if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
       i->getOpcode() != Instruction::Or)
     return std::nullopt;
-  auto base = localInteger(i->getOperand(0), depth + 1);
+  auto base = localInteger(i->getOperand(0), depth + 1, formal, actual);
   const Value *delta = i->getOperand(1);
   if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
-    base = localInteger(i->getOperand(1), depth + 1);
+    base = localInteger(i->getOperand(1), depth + 1, formal, actual);
     delta = i->getOperand(0);
   }
   if (!base)
@@ -150,10 +153,10 @@ const AllocaInst *frameLocalAddress(const Value *v) {
              ? local->object : nullptr;
 }
 
-// A pointer stored here cannot be observed: no byte of the container is
-// read, and neither its pointer nor an integer address leaves this frame.
-// This also covers CIL's bounded integer addresses of fields. Merely proving
-// the container noncaptured would not suffice: a load could export its bytes.
+static bool privateArguments(const AllocaInst *a, bool unread = false);
+
+// A pointer stored here cannot be observed. Even a noncaptured container
+// could export a copy of its bytes, so audit its readers as well.
 static bool unreadLocal(const Value *slot, const Function *owner) {
   APInt offset(owner->getDataLayout().getPointerSizeInBits(), 0);
   const Value *root = slot->stripAndAccumulateConstantOffsets(
@@ -161,47 +164,8 @@ static bool unreadLocal(const Value *slot, const Function *owner) {
   auto *a = dyn_cast<AllocaInst>(root);
   if (!a)
     a = frameLocalAddress(root);
-  if (!a || !a->isStaticAlloca() || a->getFunction() != owner)
-    return false;
-  SmallVector<const Value *, 8> work{a};
-  SmallPtrSet<const Value *, 32> seen;
-  while (!work.empty()) {
-    const Value *v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    for (const Use &use : v->uses()) {
-      auto *i = dyn_cast<Instruction>(use.getUser());
-      if (!i || i->getFunction() != owner)
-        return false;
-      if (isa<GetElementPtrInst, BitCastInst>(i)) {
-        work.push_back(i);
-      } else if (isa<PtrToIntInst>(i) || i->getOpcode() == Instruction::Add ||
-                 i->getOpcode() == Instruction::Sub || i->getOpcode() == Instruction::Or) {
-        auto local = localInteger(i);
-        if (!local || local->object != a)
-          return false;
-        work.push_back(i);
-      } else if (isa<IntToPtrInst>(i)) {
-        if (frameLocalAddress(i) != a)
-          return false;
-        work.push_back(i);
-      } else if (auto *store = dyn_cast<StoreInst>(i)) {
-        if (&use != &store->getOperandUse(1))
-          return false;
-      } else if (auto *call = dyn_cast<CallBase>(i)) {
-        if (isa<LifetimeIntrinsic>(call))
-          continue;
-        if (!call->isArgOperand(&use))
-          return false;
-        unsigned arg = call->getArgOperandNo(&use);
-        if (!call->doesNotCapture(arg) || !call->doesNotAccessMemory(arg))
-          return false;
-      } else {
-        return false;
-      }
-    }
-  }
-  return true;
+  return a && a->isStaticAlloca() && a->getFunction() == owner &&
+         privateArguments(a, true);
 }
 
 // LLVM allows a volatile access to expose its address to the environment.
@@ -233,6 +197,97 @@ bool localAddressCaptured(const AllocaInst *a) {
   LocalCaptureTracker tracker;
   PointerMayBeCaptured(a, &tracker);
   return tracker.escaped;
+}
+
+// Extra arguments cannot be read in a body without va_start or forwarding.
+// For named arguments inspect the actual body, including uses returning bits
+// of a loaded value that LLVM's pointer capture tracking would not follow.
+static bool unusedArgument(const Use &u) {
+  auto *c = dyn_cast<CallBase>(u.getUser());
+  if (!c || !c->isArgOperand(&u))
+    return false;
+  auto *f = ir::calledFunction(*c);
+  if (!f || f->isDeclaration() || f->getFunctionType() != c->getFunctionType())
+    return false;
+  unsigned n = c->getArgOperandNo(&u);
+  if (n < f->arg_size())
+    return f->getArg(n)->use_empty();
+  return f->isVarArg() && llvm::none_of(instructions(*f), [](const Instruction &i) {
+    auto *call = dyn_cast<CallBase>(&i);
+    return isa<VAArgInst>(i) || (call && (call->isMustTailCall() ||
+           call->getIntrinsicID() == Intrinsic::vastart));
+  });
+}
+
+// A direct call may use the address internally without exporting it. Follow
+// exact base arguments through their definitions. A linked object may store
+// its own address provided no reader can observe even part of that address.
+static bool privateArguments(const AllocaInst *a, bool unread) {
+  SmallVector<const Value *, 8> pending{a};
+  SmallPtrSet<const Value *, 16> visited;
+  bool linked = false, observed = false;
+  while (!pending.empty()) {
+    const Value *base = pending.pop_back_val();
+    if (!visited.insert(base).second)
+      continue;
+    SmallVector<const Value *, 8> work{base};
+    SmallPtrSet<const Value *, 32> seen;
+    auto local = [&](const Value *v) {
+      auto b = localInteger(v, 0, base, a);
+      return b && b->object == a;
+    };
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (const Use &u : v->uses()) {
+        auto *i = dyn_cast<Instruction>(u.getUser());
+        if (!i)
+          return false;
+        if ((v->getType()->isPointerTy() &&
+             isa<GetElementPtrInst, BitCastInst, PHINode, SelectInst>(i)) ||
+            (i->getType()->isIntegerTy() && local(i)) ||
+            (isa<IntToPtrInst>(i) && !i->getType()->getPointerAddressSpace() && local(v))) {
+          work.push_back(i);
+          continue;
+        }
+        if (!v->getType()->isPointerTy())
+          return false;
+        if (auto *l = dyn_cast<LoadInst>(i)) {
+          observed |= !llvm::all_of(l->uses(), unusedArgument);
+          continue;
+        }
+        if (auto *s = dyn_cast<StoreInst>(i)) {
+          if (u.getOperandNo() == StoreInst::getPointerOperandIndex())
+            continue;
+          const Value *dst = s->getPointerOperand();
+          if (!unread && unreadLocal(dst, i->getFunction()))
+            continue;
+          auto *cast = dyn_cast<IntToPtrInst>(dst);
+          if (dst != base && !(cast && !cast->getAddressSpace() && local(cast->getOperand(0))))
+            return false;
+          linked = true;
+          continue;
+        }
+        auto *c = dyn_cast<CallBase>(i);
+        if (!c || !c->isArgOperand(&u))
+          return false;
+        unsigned n = c->getArgOperandNo(&u);
+        auto *f = ir::calledFunction(*c);
+        if (isa<LifetimeIntrinsic, MemSetInst>(c) ||
+            c->getIntrinsicID() == Intrinsic::objectsize ||
+            (f && f->isDeclaration() && f->getName() == "__vereda_uninitialised") ||
+            (c->doesNotCapture(n) && c->doesNotAccessMemory(n)) ||
+            unusedArgument(u))
+          continue;
+        if (v != base || !f || f->isDeclaration() || f->getFunctionType() != c->getFunctionType() ||
+            n >= f->arg_size() || c->paramHasAttr(n, Attribute::ByVal))
+          return false;
+        pending.push_back(f->getArg(n));
+      }
+    }
+  }
+  return (!linked && !unread) || !observed;
 }
 
 bool framePrivateLocal(const AllocaInst *a) {
@@ -310,7 +365,7 @@ bool framePrivateLocal(const AllocaInst *a) {
     }
   } tracker(a);
   PointerMayBeCaptured(a, &tracker);
-  return !tracker.escaped;
+  return !tracker.escaped || privateArguments(a);
 }
 
 // The bodyless functions the walker models as writing no memory the loop
@@ -341,23 +396,6 @@ bool writesNothing(StringRef name, unsigned args) {
 }
 
 namespace {
-
-bool copiedInitialisation(const Value *root) {
-  SmallVector<const Value *, 8> work{root};
-  SmallPtrSet<const Value *, 16> seen;
-  while (!work.empty()) {
-    const Value *v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    if (isa<LoadInst, Argument, CallBase>(v))
-      return true;
-    if (isa<PHINode, SelectInst, CastInst, FreezeInst>(v))
-      for (const Value *op : cast<Instruction>(v)->operands())
-        if (!isa<BasicBlock>(op))
-          work.push_back(op);
-  }
-  return false;
-}
 
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
@@ -451,22 +489,14 @@ struct Writes {
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
       result.directStoresOnly &= !inCallee;
       result.stores.push_back(s);
-      result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
-                           s->getValueOperand()->getType()->isFloatingPointTy();
-      result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
-                           a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
     }
     else if (auto *c = dyn_cast<CallBase>(&inst))
@@ -577,7 +607,6 @@ struct Writes {
             targets.push_back(g);
       }
       result.asmEffects = true;
-      result.asmExternal |= other;
       result.directStoresOnly = false;
       return;
     }
@@ -642,9 +671,6 @@ struct Writes {
     }
     if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
-      bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
-      result.scalarOnly &= !copy;
-      result.mayCopyInitialisation |= copy;
       targets.push_back(c.getArgOperand(0));
       return;
     }
@@ -1010,14 +1036,6 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  // Do this only after discovering all callees and call sites. In particular,
-  // a scalar first actual cannot hide a pointer-derived second actual.
-  Callers callers;
-  for (const CallBase *c : w.callSites)
-    callers[ir::calledFunction(*c)].push_back(c);
-  for (const StoreInst *s : w.result.stores)
-    w.result.mayStoreProvenance |=
-        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.externalEffects || w.result.usesMappedRoots ||
       !w.result.pointerRoots.empty() || !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
@@ -1133,7 +1151,10 @@ HeaderWrites headerWrites(const Loop &loop) {
       if (selfByteCopy(*s))
         return;
       stores.push_back(s);
-      writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
+      // Scalar stores still need a provenance proof after collecting all
+      // callers. A float bitcast from pointer bits can carry an edge too.
+      Type *type = s->getValueOperand()->getType();
+      writes.addsEdges |= !type->isIntegerTy() && !type->isFloatingPointTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
       writes.addsEdges = true;

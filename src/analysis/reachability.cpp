@@ -4,6 +4,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
 
@@ -28,6 +29,9 @@ static ConstantInt *invariantValue(Value *v, GlobalVariable *&candidate) {
     if (auto *store = dyn_cast<StoreInst>(user)) {
       if (!store->isSimple() || store->getPointerOperand() != g ||
           store->getValueOperand()->getType() != g->getValueType())
+        return nullptr;
+      // A summarized model can also update its own globals directly.
+      if (store->getFunction()->getMetadata("vereda.linked.model"))
         return nullptr;
       written = true;
       continue;
@@ -57,7 +61,39 @@ static bool merge(DenseMap<T *, ConstantInt *> &facts, T *point, ConstantInt *va
   return true;
 }
 
-static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate) {
+// Only skip the conversion dispatch for a terminated literal and matching
+// promoted arguments. Other formats, including %n, need the ordinary walk.
+static bool simpleFormat(CallBase &call, Function &f) {
+  unsigned arg = f.arg_size();
+  if (call.arg_size() < arg || !arg || !f.isVarArg())
+    return false;
+  StringRef bytes;
+  if (!getConstantStringInfo(call.getArgOperand(arg - 1), bytes, false) ||
+      !bytes.contains('\0'))
+    return false;
+  StringRef fmt = bytes.take_front(bytes.find('\0'));
+  while (fmt.contains('%')) {
+    fmt = fmt.drop_front(fmt.find('%') + 1);
+    if (fmt.empty())
+      return false;
+    char conv = fmt.front();
+    fmt = fmt.drop_front();
+    if (conv == '%')
+      continue;
+    if (arg == call.arg_size())
+      return false;
+    Type *type = call.getArgOperand(arg++)->getType();
+    if (conv == 's' ? !type->isPointerTy()
+                    : !StringRef("cdiouxX").contains(conv) || !type->isIntegerTy(32))
+      return false;
+  }
+  return true;
+}
+
+static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate,
+                          std::vector<const Instruction *> &unknownTargets) {
+  unknownTargets.clear();
+  SmallPtrSet<const Instruction *, 4> warned;
   GlobalVariable *tracked = candidate;
   DenseMap<Instruction *, ConstantInt *> inputs;
   DenseMap<Function *, ConstantInt *> returns;
@@ -77,7 +113,7 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
     if (pragmaBounds) {
       if (auto *id = block->getTerminator()->getMetadata(LLVMContext::MD_loop))
         if (findOptionMDForLoopID(id, "llvm.loop.unroll.count"))
-          return false;
+          return Exclusion::None;
     }
     // Snapshot the value at the load, never at a later comparison. Loads
     // outside this straight-line segment remain unknown for mutable state.
@@ -97,16 +133,18 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
       if (!call)
         continue;
       if (!isa<CallInst>(call) || call->hasOperandBundles())
-        return false;
+        return Exclusion::None;
       if (ir::registerOnlyAsm(*call))
         continue;
       Function *f = ir::calledFunction(*call);
       if (!f)
-        return false;
+        return Exclusion::None;
       StringRef name = ir::libraryName(*f);
       if (name == "reach_error" || name == "__vereda_error_label" || name == "pthread_create")
-        return false;
+        return Exclusion::None;
       if (!f->isDeclaration()) {
+        if (f->getMetadata("vereda.closed.formatter") && simpleFormat(*call, *f))
+          continue;
         enqueue(&f->getEntryBlock().front(), value);
         if (!tracked)
           continue;
@@ -122,11 +160,18 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
         suspended = true;
         break;
       }
+      if (name.starts_with("__vereda_unknown_target")) {
+        if (warned.insert(call).second)
+          unknownTargets.push_back(call);
+        continue;
+      }
+      // The walker stops the path at a trap. Following its continuation
+      // as well only adds possible targets.
       if (!writesNothing(name, call->arg_size()) && !isa<MemIntrinsic>(call) &&
-          !name.starts_with("__vereda_unknown_target") &&
+          f->getIntrinsicID() != Intrinsic::trap &&
           !(f->isIntrinsic() && call->onlyReadsMemory()) &&
           !isa<LifetimeIntrinsic>(call))
-        return false;
+        return Exclusion::None;
     }
     if (suspended)
       continue;
@@ -150,15 +195,18 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
     for (BasicBlock *succ : successors(block))
       enqueue(&succ->front(), value);
   }
-  return pruned;
+  return pruned ? Exclusion::Invariant : Exclusion::NoTarget;
 }
 
-bool excludesErrorCalls(Function &entry, bool pragmaBounds) {
+Exclusion excludesErrorCalls(Function &entry, bool pragmaBounds,
+                             std::vector<const Instruction *> &unknownTargets) {
   // Try the read-only proof first. Limit the retry to one compared
   // scalar to bound the additional work.
   GlobalVariable *candidate = nullptr;
-  return excludes(entry, pragmaBounds, candidate) ||
-         (candidate && excludes(entry, pragmaBounds, candidate));
+  auto result = excludes(entry, pragmaBounds, candidate, unknownTargets);
+  if (result == Exclusion::None && candidate)
+    return excludes(entry, pragmaBounds, candidate, unknownTargets);
+  return result;
 }
 
 } // namespace vereda::analysis

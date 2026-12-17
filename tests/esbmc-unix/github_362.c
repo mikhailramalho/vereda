@@ -22,7 +22,7 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc-unix/github_362
-// Needs: --context-bound 1 --deadlock-check
+// Needs: --context-bound 1
 // RUN: --incremental-bmc --context-bound 1 --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

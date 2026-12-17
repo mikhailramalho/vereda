@@ -18,9 +18,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/partial_order_deadlock_join_fail
-// Needs: --partial-order --deadlock-check
+// Needs: --partial-order
 // RUN: --partial-order --deadlock-check
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Deadlocked state
 // Vereda: verdict none

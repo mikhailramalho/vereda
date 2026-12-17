@@ -722,12 +722,24 @@ Term Memory::convertAddress(Term a) {
     unsigned budget = 32;
     DenseMap<const void *, Term> memo;
     Term p = fromAddress(a, budget, memo);
+    // Address decoding selects the newest existing match, including
+    // one-past. A concrete allocation after the cut therefore wins over
+    // every older generation, even at a reused address. No heap can
+    // overlap the initial non-heap objects or contain address zero.
+    Term selected = object(p);
+    Term outside = t.eq(selected, t.bv(0, ObjBits));
+    Term maybeHeap = t.land(t.ule(t.bv(firstHeap, ObjBits), selected),
+                            t.ult(selected, t.bv(history.back(), ObjBits)));
+    Term unknown = t.land(t.lnot(t.eq(a, t.bv(0, ptrBits))), t.lor(outside, maybeHeap));
+    if (t.isFalse(unknown))
+      return p;
+    Term concrete = p;
     for (uint64_t id : history) {
       Term take = t.symbol("history.address#" + std::to_string(fresh++), s.mkBoolSort());
       Term obj = t.bv(id, ObjBits);
       p = t.ite(take, ptr(obj, t.sub(a, base(obj))), p);
     }
-    return p;
+    return t.ite(unknown, p, concrete);
   }
   if (!slotAddresses || addressExists) {
     unsigned budget = 32;

@@ -605,8 +605,8 @@ camada::SMTExprRef Terms::floatingPoint(FPOp op,
   }
   auto result = s.mkApply(it->function, args);
   fpDefinitions.emplace_back(result, exact);
-  // These operations propagate NaNs. Integer conversions cannot produce a
-  // NaN. No real-number identities are assumed for rounded arithmetic.
+  // Keep the initial abstraction cheap. A possible violation can require
+  // the converse, since even an ordered self-comparison fails on a NaN.
   if (result->isFPSort()) {
     bool floatInput = false;
     for (const auto &a : args)
@@ -617,7 +617,32 @@ camada::SMTExprRef Terms::floatingPoint(FPOp op,
     if (!floatInput)
       addDefinition(fromSolver(s.mkNot(s.mkFPIsNaN(result))));
   }
+  // Preserve the exact NaN predicate independently of the rounded result.
+  // Conversion between formats preserves NaN, and integer inputs cannot
+  // produce one. Multiplication and division also have invalid operand pairs.
+  if (op == FPOp::Div || op == FPOp::Mul || op == FPOp::Convert) {
+    auto nan = s.mkFPIsNaN(args[0]);
+    if (op != FPOp::Convert) {
+      const auto &x = args[0], &y = args[1];
+      auto zero = s.mkFPIsZero(y), inf = s.mkFPIsInfinite(y);
+      if (op == FPOp::Mul)
+        std::swap(zero, inf);
+      auto invalid = s.mkOr(s.mkAnd(s.mkFPIsZero(x), zero),
+                            s.mkAnd(s.mkFPIsInfinite(x), inf));
+      nan = s.mkOr(invalid, s.mkOr(nan, s.mkFPIsNaN(y)));
+    }
+    pendingNaNs.push_back(s.mkEqual(s.mkFPIsNaN(result), nan));
+  }
   return result;
+}
+
+bool Terms::refineFloatingPointNaNs() {
+  if (pendingNaNs.empty())
+    return false;
+  for (const auto &condition : pendingNaNs)
+    addDefinition(fromSolver(condition));
+  pendingNaNs.clear();
+  return true;
 }
 
 void Terms::constrainFloatingPoint() {

@@ -38,11 +38,14 @@ inline uint64_t nextCandidateId() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-// A scalar expression in a separate module. Leaves refer to the verified
+// A scalar expression from the program or a witness module. Leaves refer to the verified
 // program. Evaluate in dependency order, checking reads in the arrival memory.
 struct WitnessExpression {
   std::string origin;
   llvm::Value *result;
+  bool negate = false;
+  llvm::Value *guard = nullptr;
+  bool guardValue = true;
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
   std::vector<std::pair<llvm::Value *, const llvm::GlobalVariable *>> addresses;
   std::vector<llvm::Instruction *> instructions;
@@ -134,7 +137,18 @@ struct Candidate {
     std::string out;
     llvm::raw_string_ostream os(out);
     if (witness) {
-      os << "witness " << witness->origin << " at ";
+      if (witness->origin.empty()) {
+        if (witness->guard) {
+          os << (witness->guardValue ? "if " : "if !");
+          witness->guard->printAsOperand(os, false, slots);
+          os << " then ";
+        }
+        if (witness->negate)
+          os << "!";
+        witness->result->printAsOperand(os, false, slots);
+        os << " at ";
+      } else
+        os << "witness " << witness->origin << " at ";
       header->printAsOperand(os, false, slots);
       return out;
     }
