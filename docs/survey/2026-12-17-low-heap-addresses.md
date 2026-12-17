@@ -91,32 +91,52 @@ The same benchmark run saw github_223 peak memory rise from 645 to
 with the original unsigned addition overflow check reduced it to
 531 MB in isolation. Both checks enforce the same non-wrapping bound.
 
-## Paired checks after both changes
+## Shared heap and SSL checks
 
-The two s3c-hwmon programs again timed out on cef239961. With both
-changes they reached ldv_error at bound 1 in 4.82 seconds for
-commit-tester and 28.55 seconds for the validator.
+The benchmark on 736adf4e4 used the same head fixtures with ede5d1b42
+as the comparison build. The local reproduction used the same flags
+and inputs. The shared heap failure case went from 0.93 to 3.89 seconds
+of walk time, and 33_s3_srvr_blast_04 went from 143.06 to 228.43
+seconds of solve time.
 
-Each row below compares runs against cef239961 with the same flags.
-All verdicts matched. The harness sums reported solver times, which
-can exceed elapsed time for multiple properties.
+A timed walk on the merged code spent 5.655 of 5.671 seconds checking
+the validity of shared accesses and synchronization. The only heap
+placement was the last object, smaller than its alignment. Its initial
+low end was zero. The upper bound on the low range was unused, and
+no subsequent placement consulted the updated endpoints. A chain
+of low-range choices therefore cannot explain this case.
+
+When the last aligned low position leaves room for the entire object
+and its one-past address, placement needs only a lower bound. If the
+ordinary range has started or the low range is empty, select the proper
+endpoint and compare the base once. Otherwise a previous low object
+might extend into the ordinary range, and the first ordinary placement
+must clear it. The same check still applies to objects that can cross
+the boundary.
+
+Requiring every base to exceed the prior low end outside the choice
+reduced the shared heap failure case but timed out on its safe companion
+after 400 seconds. Comparing the unmasked low base inside the choice
+instead took 13.33 seconds of walk time on the safe companion against
+9.57 on main. The single comparison avoids both costs.
+
+After merging 63472c774, the SSL solve took 145.77 seconds before
+changing placement, against 165.14 on that main revision. The two
+s3c-hwmon inputs still timed out on main at 60 seconds. With the
+single comparison both reached ldv_error at bound 1 in 0.71 seconds
+for commit-tester and 36.04 seconds for the validator.
 
 | Test | Main solve s | PR solve s | Main wall s | PR wall s | Main peak MB | PR peak MB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 32_floppy | 69.16 | 68.51 | 72.35 | 75.92 | 2113 | 2098 |
-| github_223 | 89.08 | 81.85 | 89.55 | 86.05 | 640 | 507 |
-| incremental-26 | 81.21 | 113.52 | 106.98 | 144.66 | 1122 | 1091 |
-| 26_exStbKey | 24.09 | 24.29 | 24.67 | 24.92 | 739 | 738 |
-| lib_sin_false | 8.32 | 8.24 | 4.78 | 4.73 | 322 | 322 |
-| sc_shared_heap_forward_safe | 0.26 | 0.28 | 6.04 | 4.68 | 125 | 143 |
+| 33_s3_srvr_blast_04 | 179.10 | 159.80 | 180.31 | 161.13 | 801 | 886 |
+| 32_floppy | 37.04 | 34.80 | 39.81 | 37.57 | 1031 | 1032 |
+| github_223 | 82.70 | 69.90 | 83.08 | 70.32 | 626 | 523 |
+| incremental-26 | 122.37 | 128.31 | 142.23 | 164.09 | 939 | 953 |
+| 26_exStbKey | 23.03 | 23.85 | 23.58 | 24.43 | 736 | 740 |
+| lib_sin_false | 9.34 | 10.17 | 5.33 | 5.73 | 322 | 322 |
+| sc_shared_heap_forward_false | 0.09 | 0.09 | 1.10 | 1.23 | 101 | 101 |
+| sc_shared_heap_forward_safe | 0.24 | 0.24 | 7.82 | 1.52 | 119 | 101 |
 
-Five tests finished within 5% of main's elapsed time or faster. The
-remaining incremental-26 cost in #2056 is 35% elapsed and 40% in the
-solver. Tracking the first ordinary base without projecting page
-offsets cost 171.09 seconds versus 107.73 on f105c1e66. A separate
-Boolean range choice also failed to recover the remaining time.
-Trying an ordinary-only query before the full layout would require
-rechecking negative answers and maintaining two sets of incremental
-assumptions, so this design retains one query.
+All verdicts matched using the same fixtures and flags on 63472c774 and the revised code. The two shared heap rows give medians of three paired benchmark runs. The other rows give one pair each. The shared heap failure case remains about 0.13 seconds slower. The incremental-26 solver time is 5% higher and elapsed time is 15% higher, still above the 10% target in #2056.
 
 Follow-up issues: none

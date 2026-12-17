@@ -106,25 +106,32 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 void Memory::place(const Object &o, Term reused, Term past) {
   Term b = o.base;
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
-  // The first ordinary base bounds even a low object spanning several
-  // pages. Before that base exists, an ordinary object must also clear
-  // the current low end. Zero cannot be an allocated base.
   Term empty = emptyHigh;
-  Term room = t.ugt(b, end);
-  if (!t.isFalse(empty) && lowEnd != t.bv(0, ptrBits))
-    room = t.land(room, t.ugt(b, lowEnd));
-  Term lowPast;
+  Term room, lowPast;
+  // Before any ordinary base exists, a prior low object may extend
+  // above the page. The first ordinary base must also follow it.
+  auto ordinary = [&] {
+    Term after = t.ugt(b, end);
+    if (!t.isFalse(empty) && lowEnd != t.bv(0, ptrBits))
+      after = t.land(after, t.ugt(b, lowEnd));
+    return after;
+  };
   if (o.kind == Kind::Heap) {
-    // Under the low guard only the page offset contributes. Keep the
-    // ordinary address bits out of every later low-range comparison.
+    // Only the page offset contributes to the end of a low allocation.
     Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
     lowPast = t.add(within, o.size);
-    // A low aligned base is at most FirstPage - align. When one past
-    // the object still fits on the page, no ordinary base can alias it.
     const APInt *size = t.constant(o.size);
     bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
-    Term below = contained ? t.boolean(true) : t.lor(empty, t.ult(lowPast, firstHigh));
-    room = t.ite(low, t.land(t.ugt(within, lowEnd), below), room);
+    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits))) {
+      // Even one past the last aligned low start fits on the page.
+      // Compare once against the endpoint of the chosen range.
+      room = t.ugt(b, t.ite(low, lowEnd, end));
+    } else {
+      Term below = t.lor(empty, t.ult(lowPast, firstHigh));
+      room = t.ite(low, t.land(t.ugt(within, lowEnd), below), ordinary());
+    }
+  } else {
+    room = ordinary();
   }
   Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
   Term layout = t.lor(reused, fresh);

@@ -93,12 +93,19 @@ static void firstOrdinary(unsigned bits) {
   using Kind = memory::Memory::Kind;
   auto first = mem.address(mem.allocate(t.bv(4, bits), 4, present, true, Kind::Stack));
   auto low = mem.address(mem.allocate(t.bv(4096, bits), 4, t.boolean(true), true, Kind::Heap));
+  auto smallPresent = t.symbol("small-present", (*solver)->mkBoolSort());
+  auto small = mem.address(mem.allocate(t.bv(4, bits), 16, smallPresent, true, Kind::Heap));
   auto last = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true), true, Kind::Stack));
   auto check = [&](encode::Term guard, encode::Term ordinary, unsigned address,
                    camada::CheckResult expected) {
     auto layout = t.land(t.eq(low, t.bv(16, bits)), t.eq(ordinary, t.bv(address, bits)));
     assert((*solver)->checkSatAssuming({t.solverTerm(t.land(guard, layout))}) == expected);
   };
+  // A small heap object can itself be the first ordinary placement.
+  // In that case it still has to clear the previous crossing allocation.
+  auto firstSmall = t.land(t.lnot(present), smallPresent);
+  check(firstSmall, small, 4112, camada::CheckResult::UNSAT);
+  check(firstSmall, small, 4128, camada::CheckResult::SAT);
   for (bool exists : {false, true}) {
     auto guard = exists ? present : t.lnot(present);
     auto ordinary = exists ? first : last;
