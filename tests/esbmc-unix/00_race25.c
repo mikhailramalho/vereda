@@ -35,5 +35,3 @@ int main()
 // Imported from ESBMC regression/esbmc-unix/00_race25
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
