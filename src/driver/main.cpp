@@ -1322,11 +1322,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
+               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false,
+               bool *recursionCut = nullptr) {
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
+  if (recursionCut)
+    *recursionCut = false;
   if (checkedCandidate)
     *checkedCandidate = false;
   if (finishedLoops)
@@ -1440,7 +1443,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state.reset();
         incomplete.clear();
         return bmc(fn, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true);
+                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true,
+                   recursionCut);
       }
       return finish(unknown(toString(std::move(e))));
     }
@@ -1771,6 +1775,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     // changes search order only; every visited bound retains all obligations.
     *unwindsAt = threaded ? std::max(verdict.check->unwindsAt, nextDoublingBound(bound))
                          : verdict.check->unwindsAt;
+    if (recursionCut)
+      for (size_t i = 0; i < checks.size(); ++i)
+        *recursionCut |= verdict.status[i] == Status::Fails &&
+                         checks[i].property == vereda::checks::Property::Recursion;
     if (checkedCandidate)
       requestChecked();
     // The solver holds the last phase's query; a resumed walk needs it without.
@@ -2277,7 +2285,7 @@ static int run(int argc, char **argv) {
   std::map<const BasicBlock *, bool> witnessReached;
   std::vector<const BasicBlock *> latestFinished;
   std::vector<bool> latestBaseHolds;
-  bool latestFiniteBase = false;
+  bool latestFiniteBase = false, latestRecursionCut = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
@@ -2292,11 +2300,11 @@ static int run(int argc, char **argv) {
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
     bool checkedCandidate = false;
-    bool finiteBase = false;
+    bool finiteBase = false, recursionCut = false;
     // Fork on the first open bound. Both sides inherit the same base
     // prefix for candidate initiation. Only the base extends it thereafter,
     // except when the step needs the exact solver state for a witness.
-    const size_t flags = sizeof(k) + 2;
+    const size_t flags = sizeof(k) + 3;
     const size_t width = flags + 2 * stepHeaders.size() + candidates.list.size();
     if (workers.step()) {
       auto data = workers.next();
@@ -2306,6 +2314,7 @@ static int run(int argc, char **argv) {
       if (data[sizeof(k) + 1])
         incomplete = "base case incomplete";
       finiteBase = data[sizeof(k)];
+      recursionCut = data[sizeof(k) + 2];
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         if (data[flags + j])
           finishedLoops.push_back(stepHeaders[j]);
@@ -2317,23 +2326,27 @@ static int run(int argc, char **argv) {
       finishedLoops = latestFinished;
       baseHolds = latestBaseHolds;
       finiteBase = latestFiniteBase;
+      recursionCut = latestRecursionCut;
     } else {
       if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
                       sequentialInduction ? &finishedLoops : nullptr,
                       sequentialInduction ? &candidates : nullptr,
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+                      sequentialInduction ? &finiteBase : nullptr, false,
+                      &recursionCut); r != BoundTooSmall)
         return r;
       walked = k;
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
       latestFiniteBase = finiteBase;
+      latestRecursionCut = recursionCut;
     }
     if (workers.base()) {
       std::vector<char> data(width);
       std::memcpy(data.data(), &k, sizeof(k));
       data[sizeof(k)] = finiteBase;
       data[sizeof(k) + 1] = !incomplete.empty();
+      data[sizeof(k) + 2] = recursionCut;
       if (witnessInfo && property == Property::UnreachCall && retained)
         for (size_t j = 0; j < stepHeaders.size(); ++j)
           data[flags + stepHeaders.size() + j] = retained->reachedHeader(stepHeaders[j]);
@@ -2423,6 +2436,14 @@ static int run(int argc, char **argv) {
       info() << "Deferring inductive step while finite base unwinding remains\n";
       continue;
     }
+    // The step admits recursion only inside loop bodies and keeps its cuts
+    // as obligations in every iteration, from a header state that includes
+    // the reachable one. A cut the base reaches at this bound is then
+    // reachable in that loop's step at the same depth: finish the base first.
+    if (recursionCut && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep)) {
+      info() << "Deferring inductive step while the base reaches a recursion cut\n";
+      continue;
+    }
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
@@ -2474,7 +2495,8 @@ static int run(int argc, char **argv) {
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
-                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase);
+                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
+                        false, &latestRecursionCut);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;

@@ -1,6 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 5 --property unreach-call
 // RUN: -m64 --k-induction --max-k-step 5 --property unreach-call
-// EXPECT: Proved by k-induction
+// EXPECT: Deferring inductive step while the base reaches a recursion cut
+// EXPECT: Proved by k-induction at bound 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: k-induction through recursion
 extern int __VERIFIER_nondet_int(void);
