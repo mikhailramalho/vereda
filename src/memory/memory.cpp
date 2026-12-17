@@ -4261,9 +4261,10 @@ Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
   return ptr({k->first, k->second + delta});
 }
 
-void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
+bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
-                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores) {
+                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
+                         ArrayRef<Term> callSources) {
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4335,6 +4336,14 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
         unknown = true;
     }
   }
+  // The walker has already enumerated the whole-slot writers of
+  // callback sources with possibleStores. A different writer can
+  // redirect any later call, invalidating even the provenance bound.
+  for (Term slot : callSources) {
+    auto src = key(slot);
+    if (!src || targets.contains(src->first) || !ranges.empty() || sites || releases)
+      unknown = true;
+  }
   // A failed allocator returns null. An unchecked write through that
   // result, including one reached through a wrapper, can hit object 0.
   if (sites)
@@ -4383,7 +4392,7 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       }
     }
   if (targets.empty() && ranges.empty() && !unknown)
-    return;
+    return true;
   // All partitions share this selector array, indexed by the full
   // (object, offset) pair. Different bytes never share a choice by fiat.
   std::string name = "pre.memory#" + std::to_string(fresh++);
@@ -4437,6 +4446,7 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       });
     }
   }
+  return !unknown;
 }
 
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
