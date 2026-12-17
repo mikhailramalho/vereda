@@ -6657,6 +6657,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
           if (type && type->hasName() && type->getName().ends_with(expected)) {
             uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            uint64_t align = module->getDataLayout().getABITypeAlign(type).value();
+            call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
+                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
             call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
           }

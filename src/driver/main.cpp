@@ -1458,8 +1458,20 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false,
+               bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
                bool betweenRetries = false) {
+  const bool sequentialThreadPrefix = threadRefusal.has_value();
+  auto prefixReason = [&](const std::string &stop) {
+    if (stop.empty())
+      return *threadRefusal;
+    return *threadRefusal + "; sequential prefix stopped at " + stop;
+  };
+  // The prefix may itself fail before the walker records an incomplete cut.
+  auto walkUnknown = [&](const Twine &reason) {
+    if (!sequentialThreadPrefix)
+      return unknown(reason);
+    return unknown(Twine("incomplete: ") + prefixReason(reason.str()));
+  };
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
   if (finiteBase)
@@ -1492,7 +1504,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
       }
     } catch (const vereda::Unsupported &e) {
-      return unknown(Twine("unsupported: ") + e.what());
+      return walkUnknown(Twine("unsupported: ") + e.what());
     }
   }
   camada::SMTSolver &solver = *state->solver;
@@ -1571,20 +1583,22 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (e) {
       walked();
       if (threaded && property != Property::Termination) {
-        info() << "Thread encoding unavailable: " << toString(std::move(e))
+        std::string refusal = toString(std::move(e));
+        info() << "Thread encoding unavailable: " << refusal
                << "; checking sequential prefixes before spawn\n";
         // A failed SC construction may contain unconstrained shared reads.
         // Discard it completely before querying the independent prefix walk.
         state.reset();
         incomplete.clear();
         return bmc(fn, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true, betweenRetries);
+                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
+                   std::move(refusal), betweenRetries);
       }
-      return finish(unknown(toString(std::move(e))));
+      return finish(walkUnknown(toString(std::move(e))));
     }
   }
-  if (sequentialThreadPrefix && incomplete.empty())
-    incomplete = "thread program outside the supported finite SC class";
+  if (sequentialThreadPrefix)
+    incomplete = prefixReason(incomplete);
   state->observeOutputs();
   if (!state->resumable()) {
     state->walk.reset();
@@ -1626,7 +1640,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       for (const vereda::checks::Check &c : checks)
         if (c.isUnwinding() && !terms.isFalse(c.violated)) {
           if (!c.boundCut)
-            return finish(unknown(c.comment));
+            return finish(walkUnknown(c.comment));
           least = open ? std::min(least, c.unwindsAt) : c.unwindsAt;
           open = true;
         }
@@ -1834,7 +1848,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
     if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
-    return finish(unknown(verdict.detail));
+    return finish(walkUnknown(verdict.detail));
   }
 
   // An absent or unchecked obligation is not evidence that a loop finished.
@@ -1893,7 +1907,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (verdict.status[i] == Status::Fails && checks[i].isUnwinding() &&
           !checks[i].boundCut) {
         workers.claim();
-        return finish(unknown(checks[i].comment));
+        return finish(walkUnknown(checks[i].comment));
       }
   if (!bug && !incomplete.empty()) {
     workers.claim();
@@ -2624,7 +2638,7 @@ static int run(int argc, char **argv) {
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
                         &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
-                        /*sequentialThreadPrefix=*/false, /*betweenRetries=*/true);
+                        /*threadRefusal=*/{}, /*betweenRetries=*/true);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;
