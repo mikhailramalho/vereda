@@ -1714,11 +1714,16 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         finishedLoops->push_back(header);
   }
 
-  // Candidate failures are not program failures. Solve only the obligations
-  // for completed loops, independently of the safety/unwinding verdict. Their
+  bool bug = false;
+  for (size_t i = 0; i < checks.size(); ++i)
+    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
+  // A concrete failure ends the base case. No induction step can
+  // consume further evidence about completed loops in this case.
+  // Otherwise, solve candidate obligations only for completed loops.
+  // Candidate failures do not affect the program verdict. These
   // claims share the walk's checkpoint/rollback machinery, including all
   // header visits and the final exit visit. Absence supplies no evidence.
-  if (baseHolds && !finishedLoops->empty()) {
+  if (!bug && baseHolds && !finishedLoops->empty()) {
     vereda::checks::Checks obligations;
     for (const auto &c : checks)
       if (c.baseCandidate != SIZE_MAX &&
@@ -1741,9 +1746,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
 
-  bool bug = false;
-  for (size_t i = 0; i < checks.size(); ++i)
-    bug |= verdict.status[i] == Status::Fails && isAssertion(checks[i]);
   // Admission failures describe unsupported executions, not missing loop
   // iterations. Keep real counterexamples, but never deepen these failures.
   if (!bug)

@@ -5243,6 +5243,11 @@ private:
         return false;
     }
 
+    auto concreteObject = [&](Term object) {
+      const APInt *id = t.constant(object);
+      return id && !id->isZero();
+    };
+
     // A callee's element address need not have a recurrence in the
     // caller. Substitute the first index for a concrete proposal only.
     // Every reachable write, including that first one, must agree.
@@ -5254,18 +5259,19 @@ private:
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
       Term obj = mem.object(start), c, x, y;
-      // Ask the solver only when its answer can give a constant object:
-      // each query is a reachability check of the whole path so far.
-      if (!t.constant(mem.offset(start)))
+      // Each query checks reachability along the entire path so far.
+      // Ask only if the chosen arm can give a concrete non-null object.
+      Term offset = mem.offset(start);
+      if (!t.constant(offset))
         return false;
-      if (t.projectedChoice(obj, c, x, y) && (t.constant(x) || t.constant(y))) {
-        if (unreachable(t.land(entry.guard, t.lnot(c))))
+      if (t.projectedChoice(obj, c, x, y)) {
+        if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
-        else if (unreachable(t.land(entry.guard, c)))
+        else if (concreteObject(y) && unreachable(t.land(entry.guard, c)))
           obj = y;
-        start = mem.ptr(obj, mem.offset(start));
+        start = mem.ptr(obj, offset);
       }
-      if (!t.constant(obj))
+      if (!concreteObject(obj))
         return false;
     }
     unsigned bits = mem.pointerBits();
