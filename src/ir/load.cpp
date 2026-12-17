@@ -6511,6 +6511,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
+      i.setMetadata("vereda.write.roots", nullptr);
       i.setMetadata("vereda.indirect", nullptr);
     }
   if (hasMustProgress(*module))
@@ -6806,6 +6807,23 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           name == "__vereda_format_unsupported")
         call->addFnAttr(
             Attribute::get(module->getContext(), "vereda.preserves_locale"));
+
+      // The call can write through its pointer operands, the listed
+      // globals and the ordinary external state (including errno). Leave
+      // this contract absent when input may allocate a new object (%m).
+      // The stream global itself is a root, so its pointee is included
+      // even when the program supplies its own definition.
+      if (librarySignature && af.isVarArg() && params &&
+          (scanArgs || is_contained<StringRef>({"printf", "fprintf", "dprintf"}, name)) &&
+          call->getArgOperand(params - 1)->getType()->isPointerTy() &&
+          getConstantStringInfo(call->getArgOperand(params - 1), f) &&
+          !(scanArgs && f.contains('m'))) {
+        SmallVector<Metadata *, 1> roots;
+        if (plain == "printf" || plain == "scanf")
+          if (auto *stream = module->getNamedGlobal(plain == "printf" ? "stdout" : "stdin"))
+            roots.push_back(ValueAsMetadata::get(stream));
+        call->setMetadata("vereda.write.roots", MDNode::get(module->getContext(), roots));
+      }
 
       bool privateArgs =
           librarySignature &&
