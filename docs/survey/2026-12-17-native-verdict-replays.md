@@ -25,11 +25,10 @@ but turn = 8 where line 292 requires zero. Both clear the task 2 assertion
 flag, which the scheduler later checks. The generated C admits these
 executions even if the original scheduling model intended to forbid them.
 
-Run from the Vereda checkout with a Release build, LLVM and sv-benchmarks
-in sibling directories and a GCC installation with 32-bit sanitizer support.
+Run with a Release build of Vereda, LLVM, sv-benchmarks and a GCC installation with 32-bit sanitizer support.
 The witness choice can vary with the solver. The replay supplies concrete
 definitions for the missing controller globals and uses GNU inline linkage
-to emit the supplied scheduler bodies. Only reach_error calls __assert_fail.
+to emit the task's scheduler bodies. Only reach_error calls __assert_fail.
 The wrappers distinguish that call (exit 5) from a rejected schedule (exit 4)
 and input exhaustion (exit 3).
 
@@ -81,7 +80,7 @@ arithmetic traps and does not require a successful memory safety proof.
 
 There is an earlier problem even if the model's uninitialized pointers
 are given usable storage. On this ABI the task's alloc_etherdev_mqs
-allocates 2760 bytes, ignoring the requested private area. netdev_priv
+allocates 2760 bytes, ignoring the private area it asks for. netdev_priv
 adds 2816 bytes. Starting from main with the original allocation size,
 ASan stops at the write to lp->addr_mode on line 5095, 278 bytes past
 the allocation. This happens before the handler runs.
@@ -122,3 +121,5 @@ gcc -no-pie -std=gnu99 -O0 -g -w -fsanitize=address,undefined -fno-sanitize-reco
   timeout 3 build/full 2>&1 | head -16
 done
 ```
+
+Follow-up issues: #2029 stays open for the ATP overflow, which the replay does not explain.
