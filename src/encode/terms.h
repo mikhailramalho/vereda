@@ -191,6 +191,7 @@ public:
     return bv(llvm::APInt(width, v, /*isSigned=*/v < 0));
   }
   Ref boolean(bool b);
+  size_t symbolCount() const { return symbols.size(); }
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)

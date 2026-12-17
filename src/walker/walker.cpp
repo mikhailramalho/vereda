@@ -205,6 +205,7 @@ struct Frame {
     Term entered;
     size_t claimsBefore;
     uint64_t cutsAtEntry;
+    size_t symbolsAtEntry;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -4745,7 +4746,7 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0)
-        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
+        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
       if (i == 1 && awaitReads == 2) {
         // Retain the test after the representative release/reacquire, but
         // discard its failed continuation before creating any more events.
@@ -4805,7 +4806,12 @@ private:
         // A small exact count lets us spend the shared folding budget
         // despite symbolic checks or a changed guard. Execute every round,
         // including its checks, and cut normally if nested work exhausts it.
-        bool exact = allowExact && i <= knownBackedges &&
+        // A nested cut can become a suffix summary on resume at a larger
+        // bound. Keep its checkpoint. With fresh symbolic inputs each round
+        // the search space can grow with the count, so keep the normal
+        // bound schedule and give induction a chance to run.
+        bool exact = allowExact && pathCuts == cutsAtEntry &&
+                     t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
                      knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
         if (unwind && i >= unwind && (folded || exact) && !guarded)
           --foldBudget;
