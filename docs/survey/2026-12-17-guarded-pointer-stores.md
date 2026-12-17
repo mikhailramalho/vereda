@@ -39,3 +39,5 @@ All verdicts agreed.
 | memtrack_list_linked | 32 | 1.736 | 1.233 | TRUE |
 | hash_fun | 64 | 4.784 | 1.943 | FALSE_MEMTRACK |
 | hash_fun | 32 | 2.060 | 1.129 | FALSE_MEMTRACK |
+
+Follow-up issues: none
