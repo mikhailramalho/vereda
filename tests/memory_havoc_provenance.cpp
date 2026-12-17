@@ -211,6 +211,11 @@ int main() {
     possible(t.land(mem.historical(p), t.land(mem.historical(q),
                     t.lnot(t.eq(mem.object(p), mem.object(q))))));
     possible(mem.historical(mem.fromAddress(t.bv(16, bits))));
+    assert(t.isFalse(mem.historical(mem.fromAddress(t.bv(0, bits)))));
+    // A newer allocation takes priority even at its one-past address.
+    Term fresh = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true, Memory::Kind::Heap);
+    Term end = mem.advance(fresh, t.bv(16, bits));
+    assert(t.isTrue(t.eq(mem.fromAddress(mem.address(end)), end)));
     possible(t.land(mem.historicalLeak(), t.lnot(mem.historical(p))));
     mem.rollbackObjects(mark);
     assert(!mem.hasHistory() && t.isFalse(mem.historicalLeak()));

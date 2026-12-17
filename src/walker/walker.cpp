@@ -6926,12 +6926,7 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      // Like a phi, a pointer select or freeze forwards the entire pointer
-      // term, including its history tag. Check the selected generation
-      // when it is observed, under the guard of that use.
-      bool forwardsPointer = inst.getType()->isPointerTy() &&
-                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
-      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
+      if (opts.induction && mem.hasHistory() && !coversHistory(inst)) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split
@@ -6983,6 +6978,47 @@ private:
           break;
       }
     }
+  }
+
+  bool coversHistory(Instruction &inst) {
+    // These carry the tag and update at most the offset. Historical
+    // offsets are relative to the tag's base, so the address remains
+    // exact even when two generations have the same tag.
+    if (inst.getType()->isPointerTy() && isa<SelectInst, FreezeInst, GetElementPtrInst>(inst))
+      return true;
+    if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
+      return false;
+    if (isa<PtrToIntInst, PtrToAddrInst>(inst))
+      return true;
+    // Ordered comparisons use addresses. A historical tag is never
+    // null. Other equality tests can distinguish generations.
+    if (auto *cmp = dyn_cast<ICmpInst>(&inst); cmp && cmp->getOperand(0)->getType()->isPointerTy())
+      return !cmp->isEquality() || isa<ConstantPointerNull>(cmp->getOperand(0)) ||
+             isa<ConstantPointerNull>(cmp->getOperand(1));
+    if (auto *ret = dyn_cast<ReturnInst>(&inst))
+      return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
+    if (auto *l = dyn_cast<LoadInst>(&inst))
+      return l->isSimple() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+    // Concrete destinations keep both address and provenance. Stores
+    // to a summary row cannot constrain a later historical read.
+    if (auto *w = dyn_cast<StoreInst>(&inst)) {
+      Type *ty = w->getValueOperand()->getType();
+      return w->isSimple() && (ty->isIntegerTy() || ty->isPointerTy());
+    }
+    // An ordinary call binds the exact arguments. Check the first
+    // observation in its body. By-value copies read memory at entry.
+    if (auto *c = dyn_cast<CallBase>(&inst)) {
+      auto *callee = c->getCalledFunction();
+      return callee && !callee->isDeclaration() && callee->getSubprogram() &&
+             !callee->isIntrinsic() && !c->hasOperandBundles() &&
+             c->arg_size() >= callee->arg_size() &&
+             none_of(c->args(), [&](const Use &arg) {
+               return c->isByValArgument(c->getArgOperandNo(&arg)) ||
+                      (containsPointer(arg->getType()) && !arg->getType()->isPointerTy());
+             }) &&
+             none_of(callee->args(), [](const Argument &a) { return a.getParamByValType(); });
+    }
+    return false;
   }
 
   // A debug record's value for the trace, or null when it has none yet.
@@ -10480,7 +10516,19 @@ private:
           t.constant(mem.object(p)) && t.constant(mem.offset(p)) &&
           !is_contained(rankReads, std::make_pair(p, l->getType())))
         rankReads.emplace_back(p, l->getType());
-      enc.bind(l, enc.fromBits(enc.assuming(bits), l->getType()));
+      Term value = enc.fromBits(enc.assuming(bits), l->getType());
+      // The tag's bytes cannot stand for the bytes of every generation.
+      // Forget them on each observation, including after stores. A link
+      // may point to any concrete object or historical site, recursively.
+      if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old)) {
+          Term any = l->getType()->isPointerTy() ? mem.headerPointer()
+                                                 : enc.fresh(l->getType(), "history.read");
+          value = t.ite(old, any, value);
+        }
+      }
+      enc.bind(l, value);
       return true;
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
