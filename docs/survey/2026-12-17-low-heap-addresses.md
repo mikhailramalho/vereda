@@ -139,4 +139,36 @@ for commit-tester and 36.04 seconds for the validator.
 
 All verdicts matched using the same fixtures and flags on 63472c774 and the revised code. The two shared heap rows give medians of three paired benchmark runs. The other rows give one pair each. The shared heap failure case remains about 0.13 seconds slower. The incremental-26 solver time is 5% higher and elapsed time is 15% higher, still above the 10% target in #2056.
 
+## Shared heap admission
+
+The benchmark on 0dc4bc1a3 still found shared heap tests slower, all in
+the walk: the local alias failure case went from 0.41 to 2.54 seconds
+and its 64-bit safe companion from 1.64 to 4.33. The time went to the
+single query asking whether any shared heap access or escaped pointer
+is invalid. With the low and ordinary placement terms, the solver
+searched one disjunction over unrelated offsets. The walk now proves
+each heap admission condition unsatisfiable on its own, starting with
+pointer escapes and working back through the accesses that produce
+them. All conditions are unsatisfiable exactly when their disjunction
+is, so admission does not change. A new test keeps an out-of-bounds
+index whose later in-bounds store must not discharge it.
+
+Paired runs against 2b7401fe9, medians of five, wall seconds:
+
+| Test | Main | PR |
+| --- | ---: | ---: |
+| sc_shared_local_alias_heap_false | 0.73 | 0.66 |
+| sc_shared_local_alias_heap_false (64-bit) | 2.06 | 0.89 |
+| sc_shared_local_alias_heap_safe | 1.03 | 0.99 |
+| sc_shared_local_alias_heap_safe (64-bit) | 2.72 | 1.28 |
+| sc_shared_heap_forward_false | 1.24 | 1.62 |
+| sc_shared_heap_forward_safe | 8.52 | 2.14 |
+| sc_shared_heap_bounds_unknown | 0.44 | 0.50 |
+| 32_floppy | 38.60 | 38.58 |
+| github_223 | 88.84 | 75.46 |
+| incremental-26 | 173.17 | 189.90 |
+
+All verdicts matched. The incremental-26 solve time is unchanged
+(150.35 against 151.37 seconds); its wall time is 10% higher.
+
 Follow-up issues: none
