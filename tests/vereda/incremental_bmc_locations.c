@@ -8,9 +8,9 @@ extern void __VERIFIER_assert(int); extern unsigned __VERIFIER_nondet_uint(void)
 int first(void) {
   int s = 0;
   __VERIFIER_assert(s == 0); unsigned u = __VERIFIER_nondet_uint();
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < 2 && i <= u; ++i)
     { __VERIFIER_assert(u * u != 2); s += i; } // an open check prevents folding
-  return s;
+  return u ? s : 1;
 }
 int second(void) {
   int s = 0; unsigned u = __VERIFIER_nondet_uint();

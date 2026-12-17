@@ -532,7 +532,7 @@
   {
     "name": "slot-assignment",
     "file": "src/analysis/writes.cpp",
-    "anchor": "writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});",
+    "anchor": "writes.assignments.push_back({g, offset, store->getValueOperand()});",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_header_slot_target_false.c",
     "baseline": "FAILED"
@@ -540,8 +540,8 @@
   {
     "name": "slot-size",
     "file": "src/analysis/writes.cpp",
-    "anchor": "dl.getPointerSize() <= size.getFixedValue() - off",
-    "replacement": "true",
+    "anchor": "dl.getPointerSize() > size.getFixedValue() - offset",
+    "replacement": "false",
     "test": "tests/vereda/kinduction_header_slot_target_false.c"
   },
   {

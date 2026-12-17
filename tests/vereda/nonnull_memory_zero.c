@@ -15,6 +15,7 @@ int main(void) {
   case 4: memset(p, 1, 0); break;
   case 5: memcmp(p, a, 0); break;
   case 6: memcmp(a, p, 0); break;
+  case 7: { void *(*fp)(void *, int, size_t) = memset; fp(p, 1, 0); break; }
   default: memchr(p, 1, 0); break;
   }
   return 0;

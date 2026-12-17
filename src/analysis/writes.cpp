@@ -1,5 +1,6 @@
 #include "analysis/writes.h"
 #include "analysis/global_pointer_slots.h"
+#include "analysis/guarded_range.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -37,6 +38,29 @@ struct LocalInteger {
   const AllocaInst *object;
   uint64_t low, high, size;
 };
+
+// Carry explicit branch bounds through modular index arithmetic. Query
+// each operand at its use, so a check of a previous load or loop iteration
+// cannot constrain an unrelated value. Ignore no-wrap and poison promises.
+static ConstantRange indexRange(const Value *v, const Instruction *use,
+                                DominatorTree &dt, unsigned depth = 0) {
+  auto range = guardedRange(v, use->getParent(), nullptr, dt);
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || depth >= 16)
+    return range;
+  if (isa<ZExtInst, SExtInst, TruncInst>(i))
+    return range.intersectWith(indexRange(i->getOperand(0), i, dt, depth + 1)
+                                   .castOp(Instruction::CastOps(i->getOpcode()), range.getBitWidth()));
+  if (auto *op = dyn_cast<BinaryOperator>(i))
+    if (auto *k = dyn_cast<ConstantInt>(op->getOperand(1))) {
+      unsigned code = op->getOpcode();
+      if (code == Instruction::Mul || code == Instruction::Add || code == Instruction::Sub ||
+          (code == Instruction::Shl && k->getValue().ult(range.getBitWidth())))
+        return range.intersectWith(indexRange(op->getOperand(0), op, dt, depth + 1)
+                                       .binaryOp(op->getOpcode(), ConstantRange(k->getValue())));
+    }
+  return range;
+}
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
@@ -77,8 +101,21 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0) {
     return std::nullopt;
   KnownBits known = computeKnownBits(delta, dl, nullptr, nullptr, nullptr,
                                     /*UseInstrInfo=*/false);
+  if (known.hasConflict())
+    return std::nullopt;
   uint64_t low = known.getMinValue().getZExtValue();
   uint64_t high = known.getMaxValue().getZExtValue();
+  uint64_t available = i->getOpcode() == Instruction::Sub ? base->low : base->size - base->high;
+  if (high > available && i->getOpcode() != Instruction::Or) {
+    DominatorTree dt(*const_cast<Function *>(i->getFunction()));
+    auto range = indexRange(delta, i, dt);
+    if (range.isEmptySet())
+      return std::nullopt;
+    low = std::max(low, range.getUnsignedMin().getZExtValue());
+    high = std::min(high, range.getUnsignedMax().getZExtValue());
+    if (low > high)
+      return std::nullopt;
+  }
   if (i->getOpcode() == Instruction::Or) {
     // OR is addition only when every set bit is known zero in the address.
     // A fixed offset below the allocation's alignment determines its low bits;
@@ -1125,7 +1162,11 @@ HeaderWrites headerWrites(const Loop &loop) {
         bool fallback = suffix.consume_front("__vereda_unknown_target") &&
                         (suffix.empty() || (suffix.consume_front(".") && !suffix.empty() &&
                                             suffix.find_first_not_of("0123456789") == StringRef::npos));
-        writes.implicitWrites |= !fallback;
+        if (auto *roots = c->getMetadata("vereda.write.roots")) {
+          for (const MDOperand &root : roots->operands())
+            arguments.insert(cast<ValueAsMetadata>(root.get())->getValue());
+        } else if (!fallback)
+          writes.implicitWrites = true;
         for (unsigned a = 0; a < c->arg_size(); ++a)
           if (pointer(a))
             arguments.insert(c->getArgOperand(a));
@@ -1241,17 +1282,22 @@ HeaderWrites headerWrites(const Loop &loop) {
         !store->getPointerAddressSpace() &&
         (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
          allocation(store->getValueOperand()))) {
-      int64_t off;
-      auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(dest, off, dl));
-      if (g && !g->getAddressSpace() && !g->isDeclaration() && !g->isConstant() &&
-          g->getValueType()->isSized() && off >= 0) {
-        auto size = dl.getTypeAllocSize(g->getValueType());
-        if (!size.isScalable() && uint64_t(off) <= size.getFixedValue() &&
-            dl.getPointerSize() <= size.getFixedValue() - off) {
-          writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});
-          continue;
-        }
-      }
+      // A helper can assign the same pointer through several actual
+      // slots. Keep the complete set or fall back to ordinary roots.
+      auto before = writes.assignments.size();
+      if (resolve(dest, [&](const Value *base, uint64_t offset) {
+            auto *g = dyn_cast<GlobalVariable>(base);
+            if (!g || g->isDeclaration() || g->isConstant() || !g->getValueType()->isSized())
+              return false;
+            auto size = dl.getTypeAllocSize(g->getValueType());
+            if (size.isScalable() || offset > size.getFixedValue() ||
+                dl.getPointerSize() > size.getFixedValue() - offset)
+              return false;
+            writes.assignments.push_back({g, offset, store->getValueOperand()});
+            return true;
+          }))
+        continue;
+      writes.assignments.resize(before);
     }
     auto before = writes.ranges.size();
     if (store->isSimple() && ty->isIntegerTy() &&

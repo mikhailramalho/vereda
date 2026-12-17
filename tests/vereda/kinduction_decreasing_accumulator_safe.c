@@ -1,3 +1,5 @@
+// RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 4
+// RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 4
 // RUN: -m32 --k-induction --max-k-step 4
 // RUN: -m64 --k-induction --max-k-step 4
 // EXPECT: Proved by k-induction at bound 1

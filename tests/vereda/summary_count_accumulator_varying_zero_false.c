@@ -14,6 +14,3 @@ int main(void) {
       ++s;
   __VERIFIER_assert(s != 7 + n * (n - 1) / 2);
 }
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict FAILED

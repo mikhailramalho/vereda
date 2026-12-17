@@ -163,7 +163,20 @@ Term Encoder::assuming(Term e) {
     return e;
   bool same = assumedFacts.same(facts);
   if (!same) {
-    assumedOrders.reset();
+    // A growing path can add a comparison on every iteration. Extend its
+    // order graph with the new Boolean facts. If any premise disappears
+    // or changes truth value, rebuild lazily from the surviving facts.
+    if (assumedOrders)
+      Facts::diff(assumedFacts, facts, [&](auto k, const Fact *old, const Fact *now) {
+        if (!assumedOrders || k.second != 0)
+          return;
+        if (old && (t.isTrue(old->equal) || t.isFalse(old->equal))) {
+          if (!now || old->equal != now->equal)
+            assumedOrders.reset();
+        } else if (now && (t.isTrue(now->equal) || t.isFalse(now->equal)))
+          t.addOrderFact(*assumedOrders, reinterpret_cast<const void *>(k.first),
+                         t.isTrue(now->equal));
+      });
     assumedCache.clear();
     assumedNodes.clear();
     assumedFacts = facts;
@@ -2068,7 +2081,12 @@ bool Encoder::intrinsic(CallBase &c) {
   }
   Term a = value(c.getArgOperand(0)), b = value(c.getArgOperand(1));
   // {result, overflow bit}: the overflow bit packs above the result.
-  bind(&c, t.concat(fromBool(assuming((t.*overflow)(a, b)), 1), (t.*op)(a, b)));
+  Term flag = (t.*overflow)(a, b);
+  // Even before the first branch, operand ranges can rule out overflow.
+  // assuming() skips its path walk when there are no facts.
+  if (!facts.size() && t.decide(flag, {}) == 0)
+    flag = t.boolean(false);
+  bind(&c, t.concat(fromBool(assuming(flag), 1), (t.*op)(a, b)));
   return true;
 }
 

@@ -21,6 +21,3 @@ int main()
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \bdivision by zero\b
-// Vereda: unmet EXPECT: \bdivision by zero\b
-// MODE: FUTURE
-// Vereda: verdict FAILED

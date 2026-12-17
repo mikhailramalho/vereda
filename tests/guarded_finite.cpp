@@ -15,11 +15,11 @@ using namespace vereda;
 struct Case {
   bool nested = false, hard = false, innerCut = false, allChecks = false,
        collecting = false, assumedBound = false;
-  unsigned rounds = 4;
+  unsigned rounds = 4, budget = 0;
 };
 
 static void run(unsigned width, Case config = {}) {
-  auto [nested, hard, innerCut, allChecks, collecting, assumedBound, rounds] = config;
+  auto [nested, hard, innerCut, allChecks, collecting, assumedBound, rounds, budget] = config;
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
   std::string ir = "target datalayout = \"e-p:" + std::to_string(width) + ":" +
@@ -113,8 +113,7 @@ exit:
   walker::Options opts;
   opts.property = allChecks ? walker::Property::All : walker::Property::UnreachCall;
   opts.summarise = opts.showIterations = false;
-  // No folding allowance: the finite rule is independent of it.
-  opts.maxBoundedUnroll = 0;
+  opts.maxBoundedUnroll = budget;
   opts.nextBound = [](unsigned bound) { return 2 * bound; };
   if (hard)
     opts.loopBounds[{"main", 0}] = 1;
@@ -146,6 +145,17 @@ exit:
       assert(!finished.contains(&*std::next(main.begin())));
   };
   assert(!walk.advance(1));
+  if (budget) {
+    // Four backedges require five header visits. A nested loop can use
+    // the remaining budget before the outer loop reaches its final test.
+    bool complete = !hard && !nested && budget > rounds;
+    verify(complete, !complete);
+    if (!hard && !complete) {
+      assert(!walk.advance(rounds + 1));
+      verify(true, false);
+    }
+    return;
+  }
   verify(assumedBound, true);
   if (hard)
     return;
@@ -176,6 +186,10 @@ int main() {
         run(width, {.nested = true, .innerCut = true});
     }
     run(width, {.assumedBound = true});
+    run(width, {.collecting = true, .budget = 5});
+    run(width, {.collecting = true, .budget = 4});
+    run(width, {.hard = true, .budget = 5});
+    run(width, {.nested = true, .collecting = true, .budget = 5});
   }
   // Larger runs exercise the same scheduling rule with defined callees.
   run(64, {.rounds = 65});

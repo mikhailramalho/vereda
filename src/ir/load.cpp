@@ -5,6 +5,7 @@
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
+#include "util/log.h"
 #include "util/unsupported.h"
 
 #include <llvm/ADT/DenseSet.h>
@@ -1901,12 +1902,16 @@ static bool guardsMemoryOperation(const CallInst &handler) {
 static void sourceNonnull(Module &m, bool enabled) {
   if (!enabled)
     return;
-  for (Function &f : m)
-    if (!f.isDeclaration() && !f.isIntrinsic())
-      for (Argument &arg : f.args())
-        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
-            !arg.hasByValAttr() && !arg.hasStructRetAttr())
-          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+  for (Function &f : m) {
+    if (f.isIntrinsic() || lengthCheckedMemory(f, f.arg_size()))
+      continue;
+    for (Argument &arg : f.args()) {
+      bool declared = f.getAttributes().hasParamAttr(arg.getArgNo(), "vereda.source.nonnull");
+      if (arg.getType()->isPointerTy() && !arg.hasByValAttr() && !arg.hasStructRetAttr() &&
+          (declared || (!f.isDeclaration() && arg.hasNonNullAttr())))
+        arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+    }
+  }
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -3955,6 +3960,34 @@ static bool canCheckOverflow(const Instruction &i) {
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
 }
 
+// Search a subset of executions on the private lasso copy. Exclude whole
+// basic blocks so that argument evaluation (including loads through unknown
+// pointers) cannot contribute values to a surviving execution.
+static void restrictLassoCalls(Function &entry) {
+  Module &m = *entry.getParent();
+  if (entry.isDeclaration() || entry.hasPersonalityFn() ||
+      any_of(entry, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
+    return;
+  // Every execution needs the entry block. Its initialisation calls and
+  // all remaining code must still pass the ordinary recurrent-state audit.
+  for (BasicBlock &bb : drop_begin(entry)) {
+    if (none_of(bb, [](Instruction &inst) {
+          auto *call = dyn_cast<CallInst>(&inst);
+          if (!call)
+            return false;
+          Function *f = calledFunction(*call);
+          return !f || (!f->isIntrinsic() && !f->getName().starts_with("__VERIFIER_") &&
+                        !recurrentEnd(*f, call->arg_size()));
+        }))
+      continue;
+    Instruction *first = &*bb.getFirstNonPHIIt();
+    IRBuilder<> b(first);
+    b.CreateCall(m.getOrInsertFunction("abort", b.getVoidTy()));
+    changeToUnreachable(first);
+  }
+  EliminateUnreachableBlocks(entry);
+}
+
 // Materialise the promises before any pass can consume them. An overflow
 // ends this path; it must never be usable to close a recurrent-state cycle.
 static void endOverflowPaths(Module &m) {
@@ -4038,11 +4071,10 @@ static bool checkedCycleCandidate(Module &m) {
       continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
-    if (std::distance(loops.begin(), loops.end()) == 1) {
-      Loop &loop = **loops.begin();
-      if (loop.getSubLoops().empty() && !checkedProgress(loop, dt))
+    for (Loop *loop : loops.getLoopsInPreorder())
+      if ((!loop->getParentLoop() || loop->getSubLoops().empty()) &&
+          !checkedProgress(*loop, dt))
         return true;
-    }
   }
   return false;
 }
@@ -4110,10 +4142,12 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
 // promises more than its callee (willreturn, memory effects), which a pass
 // may delete.
 static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
+                                   const Instruction *&site, const CallInst *&nestedAllocation,
                                    bool checkedArithmetic = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
     return it->second;
+  site = nullptr;
   bool entry = audited.size() == 1;
   AttributeMask plain;
   plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
@@ -4134,6 +4168,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       return false;
   DominatorTree dt(f);
   for (Instruction &inst : instructions(f)) {
+    site = &inst;
     if (inst.hasPoisonGeneratingAnnotations() &&
         !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
         !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
@@ -4192,6 +4227,11 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::GetElementPtr:
     case Instruction::ICmp:
       break; // Checked together by recurrentMemory.
+    case Instruction::SDiv:
+    case Instruction::UDiv:
+      if (!ir::recurrentDivision(inst))
+        return false;
+      break;
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr: {
@@ -4224,6 +4264,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
+      if (!entry && !nestedAllocation && ir::recurrentAllocation(c))
+        nestedAllocation = &c;
       if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
           recurrentArrayCall(c, false))
         break;
@@ -4242,7 +4284,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
                   .removeAttributes(c.getContext(), plain)
                   .hasAttributes())
             return false;
-        if (!recurrentRegisterInput(*callee, audited, checkedArithmetic))
+        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic))
           return false;
         break;
       }
@@ -4251,7 +4293,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
           return false;
         break;
       }
-      if (callee->getAttributes().getRetAttrs().hasAttributes())
+      // A matching ABI extension of a narrow nondeterministic return
+      // leaves every value of its IR width available. Reject other promises.
+      AttributeSet returns = callee->getAttributes().getRetAttrs();
+      AttributeMask extensions;
+      extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
+      if (returns != c.getAttributes().getRetAttrs() ||
+          returns.removeAttributes(c.getContext(), extensions).hasAttributes())
         return false;
       for (unsigned i = 0; i < callee->arg_size(); ++i)
         if (callee->getAttributes().getParamAttrs(i).hasAttributes())
@@ -4276,8 +4324,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
-// header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited function, join the back
+// header phi as it is (a `continue`), into nested loops. Keep all
+// backedges at the same recurrent header by joining the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -6197,6 +6245,18 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
   return !promoted.empty();
 }
 
+// Under no-overflow the walker checks Clang's sanitizer traps and handlers
+// and Rust's overflow panics. Conservatively count every Rust mangled name.
+bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
+}
+
 static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
@@ -6345,11 +6405,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine) {
+                                       std::function<void(Module &)> beforeCombine, bool restrictCalls,
+                                       bool *inputHasOverflowChecks) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  if (inputHasOverflowChecks)
+    *inputHasOverflowChecks = hasOverflowChecks(*module);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
@@ -6453,7 +6516,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
                                       "pthread_cond_signal", "pthread_cond_broadcast",
                                       "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
-            is_contained<StringRef>({"realloc", "free", "alloca",
+            (name == "free" && !memtrack) ||
+            is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
                                      "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
@@ -6470,6 +6534,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &f : *module)
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
+      i.setMetadata("vereda.write.roots", nullptr);
       i.setMetadata("vereda.indirect", nullptr);
     }
   if (hasMustProgress(*module))
@@ -6481,6 +6546,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
+  if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
+    if (Function *f = module->getFunction(entry))
+      restrictLassoCalls(*f);
   if (endOverflows)
     endOverflowPaths(*module);
 
@@ -6494,15 +6562,37 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     if (Function *f = module->getFunction(entry)) {
       DenseMap<Function *, bool> audited;
       RecurrentMemory plan;
-      if (recurrentRegisterInput(*f, audited) && recurrentMemory(*f, audited, false, plan))
+      const Instruction *site = nullptr;
+      const CallInst *nestedAllocation = nullptr;
+      auto admit = [&](bool checked) {
+        audited.clear();
+        nestedAllocation = nullptr;
+        bool registers = recurrentRegisterInput(*f, audited, site, nestedAllocation, checked);
+        if (registers && recurrentMemory(*f, audited, false, plan))
+          return true;
+        if (endOverflows || (checked && nestedAllocation)) {
+          auto &os = util::info() << "Recurrent " << (registers ? "memory" : "register")
+                                  << " audit refused";
+          if (!registers && site)
+            os << " " << site->getOpcodeName() << " at " << location(*site).display();
+          os << "\n";
+          if (nestedAllocation) {
+            auto &out = util::info() << "Allocation outside the entry function: "
+                                     << nestedAllocation->getCalledFunction()->getName()
+                                     << " in " << nestedAllocation->getFunction()->getName();
+            if (any_of(nestedAllocation->args(), [](Value *v) { return !isa<ConstantInt>(v); }))
+              out << " with nonconstant size";
+            out << "\n";
+          }
+        }
+        return false;
+      };
+      if (admit(false)) {
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
-      if (!endOverflows && !f->hasFnAttribute("vereda.recurrent.registers")) {
-        audited.clear();
-        if (recurrentRegisterInput(*f, audited, true) && recurrentMemory(*f, audited, false, plan))
-          f->addFnAttr("vereda.recurrent.checked");
-      }
+      } else if (!endOverflows && admit(true))
+        f->addFnAttr("vereda.recurrent.checked");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
@@ -6740,6 +6830,23 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           name == "__vereda_format_unsupported")
         call->addFnAttr(
             Attribute::get(module->getContext(), "vereda.preserves_locale"));
+
+      // The call can write through its pointer operands, the listed
+      // globals and the ordinary external state (including errno). Leave
+      // this contract absent when input may allocate a new object (%m).
+      // The stream global itself is a root, so its pointee is included
+      // even when the program supplies its own definition.
+      if (librarySignature && af.isVarArg() && params &&
+          (scanArgs || is_contained<StringRef>({"printf", "fprintf", "dprintf"}, name)) &&
+          call->getArgOperand(params - 1)->getType()->isPointerTy() &&
+          getConstantStringInfo(call->getArgOperand(params - 1), f) &&
+          !(scanArgs && f.contains('m'))) {
+        SmallVector<Metadata *, 1> roots;
+        if (plain == "printf" || plain == "scanf")
+          if (auto *stream = module->getNamedGlobal(plain == "printf" ? "stdout" : "stdin"))
+            roots.push_back(ValueAsMetadata::get(stream));
+        call->setMetadata("vereda.write.roots", MDNode::get(module->getContext(), roots));
+      }
 
       bool privateArgs =
           librarySignature &&

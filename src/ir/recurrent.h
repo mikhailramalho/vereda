@@ -12,6 +12,14 @@
 #include <llvm/IR/IntrinsicInst.h>
 
 namespace vereda::ir {
+// For every dividend, exclude division by zero and signed MIN / -1.
+// Exact division can produce poison even with a safe divisor.
+inline bool recurrentDivision(const llvm::Instruction &inst) {
+  auto *d = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
+  return d && !d->isZero() && !inst.isExact() &&
+         (inst.getOpcode() == llvm::Instruction::UDiv || !d->isMinusOne());
+}
+
 inline bool recurrentIntegerObject(llvm::Type *ty) {
   if (ty->isIntegerTy())
     return true;

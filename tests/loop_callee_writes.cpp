@@ -68,6 +68,30 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  const std::string assign = R"(
+    @slots = global [2 x ptr] zeroinitializer
+    define void @assign(ptr %dest) {
+      store ptr @g, ptr %dest
+      ret void
+    }
+  )";
+  inspect<headerWrites>(assign, R"(
+    call void @assign(ptr @slots)
+    call void @assign(ptr getelementptr (ptr, ptr @slots, i64 1))
+  )", [](auto &w, auto &, Module &m) {
+    assert(!w.unknown && w.roots.empty() && w.assignments.size() == 2);
+    for (auto a : w.assignments)
+      assert(a.base == m.getNamedGlobal("slots") && a.value == m.getNamedGlobal("g"));
+    assert(w.assignments[0].offset + w.assignments[1].offset == 8);
+  });
+  // The worklist visits the global before the unresolved owner argument.
+  inspect<headerWrites>(assign, R"(
+    call void @assign(ptr %p)
+    call void @assign(ptr @slots)
+  )", [](auto &w, Function &f, Module &m) {
+    assert(w.assignments.empty() && w.roots.contains(f.getArg(0)) &&
+           w.roots.contains(m.getNamedGlobal("slots")));
+  });
   inspect("declare i32 @external()", "%ignored = call i32 @external()",
           [](auto &w, auto &, auto &) {
     assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());

@@ -1219,10 +1219,19 @@ exit:
 
 static void rankingGuardDependencies() {
   // Parse directly so preparation cannot fold away the dependency being
-  // audited. Only the first expression is total integer SSA.
-  for (const char *expression : {"add i32 %step, 0", "select i1 undef, i32 %step, i32 1",
-                                "select i1 poison, i32 %step, i32 1",
-                                "sdiv i32 %step, 2"}) {
+  // audited. Division by two is total. A zero divisor or INT_MIN
+  // divided by minus one can make the guard undefined.
+  struct Case {
+    const char *expression;
+    bool total;
+  };
+  for (auto [expression, total] : {
+           Case{"add i32 %step, 0", true},
+           Case{"select i1 undef, i32 %step, i32 1", false},
+           Case{"select i1 poison, i32 %step, i32 1", false},
+           Case{"sdiv i32 %step, 2", true},
+           Case{"sdiv i32 %step, 0", false},
+           Case{"sdiv i32 %step, -1", false}}) {
     llvm::LLVMContext ctx;
     llvm::SMDiagnostic error;
     std::string source = std::string(Header) + R"(
@@ -1280,7 +1289,7 @@ done: ret void
       };
     };
     bool ranked = walker::ranking(*target, opts, enc, mem, query(t));
-    assert(ranked == (llvm::StringRef(expression).starts_with("add")));
+    assert(ranked == total);
     llvm::TargetLibraryInfoImpl tli(m->getTargetTriple());
     analysis::Loops loops(f, dt, li, tli, {}, false);
     walker::RankingAnalysis shared(f, dt, li, loops);
