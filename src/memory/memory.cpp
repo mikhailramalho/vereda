@@ -5202,6 +5202,8 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  // As in writeBytes, the null arm cannot write any bytes.
+  p = nonNull(p);
   noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
@@ -5275,6 +5277,12 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  // Match readBytes and writeBytes before enumerating the source and
+  // destination objects. A null arm either copies zero bytes or fails
+  // the original dereference check. Keeping it here wraps shared memory
+  // in another copy even when only a fresh allocation can be written.
+  dst = nonNull(dst);
+  src = nonNull(src);
   noteWrite(dst);
   if (dst == src)
     return;
