@@ -4226,6 +4226,11 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::GetElementPtr:
     case Instruction::ICmp:
       break; // Checked together by recurrentMemory.
+    case Instruction::SDiv:
+    case Instruction::UDiv:
+      if (!ir::recurrentDivision(inst))
+        return false;
+      break;
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr: {
