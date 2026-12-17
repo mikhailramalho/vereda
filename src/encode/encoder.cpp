@@ -906,6 +906,18 @@ Term Encoder::integral(const Value *v, std::optional<RoundingMode> mode) {
         return r;
     }
   }
+  // Symmetric rounding commutes with negation, including both signed zeros.
+  // Share round(x) with round(-x). As for other native arithmetic, a
+  // NaN result has unspecified bits, so this introduces no sign operation
+  // to replay on its payload.
+  if (useNative(ty) &&
+      (mode == RoundingMode::NearestTiesToEven || mode == RoundingMode::NearestTiesToAway ||
+       mode == RoundingMode::TowardZero)) {
+    if (auto it = signOps.find(x.id()); it != signOps.end() && it->second.kind == SignOp::Neg) {
+      auto rounded = s.mkFPToIntegral(t.solverTerm(it->second.x), roundingFor(mode, ty));
+      return t.fromSolver(s.mkFPNeg(rounded));
+    }
+  }
   return x87(bits(s.mkFPToIntegral(fp(v), roundingFor(mode, ty)), ty), x, x, ty);
 }
 

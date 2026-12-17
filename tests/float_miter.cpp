@@ -25,6 +25,14 @@ int main() {
                       camada::RM::ROUND_TO_PLUS_INF, camada::RM::ROUND_TO_MINUS_INF,
                       camada::RM::ROUND_TO_ZERO}) {
       auto rm = s.mkRM(mode, encoding);
+      // SMT equality distinguishes the zero signs and admits NaN.
+      if (native && (mode == camada::RM::ROUND_TO_EVEN || mode == camada::RM::ROUND_TO_AWAY ||
+                     mode == camada::RM::ROUND_TO_ZERO)) {
+        auto before = s.mkFPToIntegral(s.mkFPNeg(a), rm);
+        auto after = s.mkFPNeg(s.mkFPToIntegral(a, rm));
+        assert(s.checkSatAssuming({s.mkNot(s.mkEqual(before, after))}) ==
+               camada::CheckResult::UNSAT);
+      }
       auto folded = native ? s.mkFPAdd(a,
           s.mkFPNeg(b, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(a, b, rm);
       assert(s.checkSatAssuming({s.mkNot(s.mkEqual(folded, s.mkFPSub(a, b, rm)))}) ==
