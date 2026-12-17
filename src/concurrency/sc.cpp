@@ -1,35 +1,38 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
-#include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <bit>
 
 namespace vereda::concurrency {
 ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
   auto events = ledger.events;
-  // When all byte ranges are concrete and every overlap is a whole-cell
-  // overlap, their bytes necessarily have the same latest source. Coalesce
-  // those cells without changing clocks, indices or lifecycle edges. Any
-  // symbolic location or partial overlap retains the general byte encoding.
-  std::vector<std::pair<size_t, size_t>> cells;
-  std::unordered_map<const void *, std::pair<Term, size_t>> owners;
-  bool wholeCells = true;
-  for (size_t i = 0; i < events.size() && wholeCells;) {
-    if (!events[i].memory) { ++i; continue; }
-    size_t end = i + 1;
-    while (end < events.size() && events[end].memory &&
-           events[end].clock == events[i].clock) ++end;
-    for (size_t b = i; b < end; ++b) {
-      if (!t.constant(events[b].object)) { wholeCells = false; break; }
-      auto cell = std::make_pair(events[i].object, end - i);
-      auto [it, inserted] = owners.emplace(events[b].object.id(), cell);
-      if (!inserted && it->second != cell) { wholeCells = false; break; }
+  // Cut every concrete access at every access boundary. Between cuts the
+  // same instructions touch every byte, so one latest source suffices for
+  // the entire span. Symbolic addresses can introduce cuts anywhere.
+  std::unordered_set<const void *> starts, ends;
+  bool concrete = true;
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto &e = events[i];
+    if (!e.memory) continue;
+    if (!t.constant(e.object)) {
+      concrete = false;
+      break;
     }
-    cells.emplace_back(i, end);
-    i = end;
+    if (!i || !events[i - 1].memory || events[i - 1].clock != e.clock)
+      starts.insert(e.object.id());
+    if (i + 1 == events.size() || !events[i + 1].memory || events[i + 1].clock != e.clock)
+      ends.insert(e.object.id());
   }
-  if (wholeCells)
-    for (auto [begin, end] : cells) {
+  // Keep the original clocks and indices even across cuts. Only the
+  // read-from choices split, never the load, store or RMW itself.
+  if (concrete)
+    for (size_t begin = 0; begin < events.size();) {
+      if (!events[begin].memory) { ++begin; continue; }
+      size_t end = begin + 1;
+      while (end < events.size() && !ends.contains(events[end - 1].object.id()) &&
+             !starts.contains(events[end].object.id()))
+        ++end;
       auto &first = events[begin];
       for (size_t b = begin + 1; b < end; ++b) {
         auto &byte = events[b];
@@ -41,6 +44,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         byte.kind = Event::Local;
       }
       first.width = first.value.width();
+      begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
   // Clocks express order only. Rank-compress any satisfying assignment,
