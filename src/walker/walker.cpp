@@ -550,6 +550,38 @@ public:
 
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
+  // A constant initializer can give a global an anonymous LLVM aggregate.
+  // Follow source aliases and qualifiers, never pointers or aggregate members.
+  static bool globalMutex(const GlobalVariable &g) {
+    if (mutexType(g.getValueType())) return true;
+    if (!g.getValueType()->isStructTy()) return false;
+    SmallVector<DIGlobalVariableExpression *, 1> vars;
+    g.getDebugInfo(vars);
+    if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
+    const DIType *type = vars.front()->getVariable()->getType();
+    bool mutex = false;
+    while (auto *derived = dyn_cast_or_null<DIDerivedType>(type)) {
+      switch (derived->getTag()) {
+      case dwarf::DW_TAG_typedef:
+        mutex |= derived->getName() == "pthread_mutex_t";
+        break;
+      case dwarf::DW_TAG_const_type:
+      case dwarf::DW_TAG_volatile_type:
+        break;
+      default:
+        return false;
+      }
+      type = derived->getBaseType();
+    }
+    return mutex && type && type->getSizeInBits() ==
+        g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
+  }
+
+  static bool defaultMutex(const GlobalVariable &g) {
+    return g.hasInitializer() && g.getInitializer()->isNullValue() &&
+           !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() && globalMutex(g);
+  }
+
   static bool syncStorageType(Type *ty) {
     auto *type = dyn_cast<StructType>(ty);
     return type && type->hasName() &&
@@ -636,9 +668,7 @@ public:
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
-      if (mutexType(g.getValueType()) && g.hasInitializer() &&
-          g.getInitializer()->isNullValue() && !g.isConstant() && !g.isThreadLocal() &&
-          !g.isExternallyInitialized()) {
+      if (defaultMutex(g)) {
         Term p = mem.global(&g);
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
@@ -672,9 +702,7 @@ public:
       if (mem.globalIfAny(&g) == p) global = &g;
     auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
     if (global) {
-      if (!mutexType(global->getValueType()) || !global->hasInitializer() ||
-          !global->getInitializer()->isNullValue() || global->isConstant() || global->isThreadLocal() ||
-          global->isExternallyInitialized())
+      if (!defaultMutex(*global))
         throw Unsupported("mutex needs a default static initializer");
     } else if (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init) {
       // Later operations on a dynamically initialized private mutex are
@@ -996,7 +1024,8 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && syncStorageType(g->getValueType())) return true;
+    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || globalMutex(*g)))
+      return true;
     if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
     if (any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); })) return true;
     if (auto *g = dyn_cast<GlobalVariable>(base))

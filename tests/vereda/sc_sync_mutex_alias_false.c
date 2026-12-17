@@ -1,4 +1,5 @@
-// RUN: --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: thread [0-9]+
 // EXPECT-NOT: ^State (?!.* thread [0-9]+$).*$

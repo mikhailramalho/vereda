@@ -1,4 +1,5 @@
-// RUN: --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Both symbolic pointers select the same initialized mutex. Native runs workers in create order.
 #include <pthread.h>
