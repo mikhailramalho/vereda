@@ -32,5 +32,3 @@ int main()
 // Imported from ESBMC regression/esbmc-unix/race_rwlock_unlock_then_return
 // RUN: --ub-data-race-check --no-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

@@ -31,5 +31,3 @@ int main()
 // RUN: --ub-data-race-check --no-assertions
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: data race with
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
