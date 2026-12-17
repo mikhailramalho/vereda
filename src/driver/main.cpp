@@ -532,6 +532,68 @@ struct BMCState {
   bool resumable() const { return walk && walk->resumable(); }
 };
 
+static vereda::analysis::WitnessDeclarations witnessDeclarations() {
+  if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
+    if (auto buffer = MemoryBuffer::getFile(path))
+      return vereda::analysis::WitnessDeclarations((*buffer)->getBuffer());
+  return {};
+}
+
+static std::vector<vereda::witness::LoopInvariant>
+scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
+                 const vereda::ir::WitnessBits &bits) {
+  if (facts.empty())
+    return {};
+  auto declarations = witnessDeclarations();
+  std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
+  for (const auto &[header, global, value] : facts) {
+    vereda::analysis::Candidate candidate{
+        header, {{global, APInt(value->getBitWidth(), 1)}}, {ConstantRange(value->getValue())}};
+    if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits))
+      mapped.push_back({header, {source->first, source->second}});
+  }
+  if (mapped.empty())
+    return {};
+
+  // The fixed point covers every visit but may include infeasible paths.
+  // Use a fresh base prefix only for arrival evidence. Failure to obtain
+  // evidence omits the annotation without changing the static verdict.
+  try {
+    auto created = vereda::solver::create(solverKind, true);
+    if (!created) {
+      consumeError(created.takeError());
+      return {};
+    }
+    BMCState state(std::move(*created), fn);
+    vereda::walker::Options options;
+    options.unwind = 1;
+    options.property = Property::UnreachCall;
+    options.forceMallocSuccess = forceMallocSuccess;
+    options.showIterations = false;
+    options.pragmaBounds = false;
+    options.summarise = false;
+    options.reachedHeaders = &state.reachedHeaders;
+    if (Error e = vereda::walker::walk(fn, options, *state.encoder, *state.memory,
+                                       state.checks, state.trace)) {
+      consumeError(std::move(e));
+      return {};
+    }
+    state.observeOutputs();
+    std::vector<vereda::witness::LoopInvariant> result;
+    std::map<const BasicBlock *, bool> reached;
+    for (auto &[header, invariant] : mapped) {
+      auto [it, inserted] = reached.try_emplace(header);
+      if (inserted)
+        it->second = state.reachedHeader(header);
+      if (it->second)
+        result.push_back(std::move(invariant));
+    }
+    return result;
+  } catch (const vereda::Unsupported &) {
+    return {};
+  }
+}
+
 enum class LassoResult { Open, Finished, Proven };
 
 // This reachable walk shares neither terms nor hypotheses with the original
@@ -2171,7 +2233,9 @@ static int run(int argc, char **argv) {
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;
     std::vector<const Instruction *> unknownTargets;
-    auto proof = vereda::analysis::excludesErrorCalls(*fn, !incrementalBMC, unknownTargets);
+    std::vector<vereda::analysis::ScalarFact> facts;
+    auto proof = vereda::analysis::excludesErrorCalls(
+        *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
@@ -2181,7 +2245,7 @@ static int run(int argc, char **argv) {
       results();
       info() << (proof == Exclusion::Invariant ? "Invariant global loads exclude all error calls\n"
                                               : "No reachable error calls\n");
-      return finish(successful());
+      return finish(successful(scalarInvariants(*fn, facts, witnessBits)));
     }
   }
   if (!incrementalBMC)
@@ -2838,12 +2902,7 @@ static int run(int argc, char **argv) {
           if (holds)
             witnessReplays.push_back(std::move(replay));
         }
-        std::unique_ptr<MemoryBuffer> declarations;
-        if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
-          if (auto buffer = MemoryBuffer::getFile(path))
-            declarations = std::move(*buffer);
-        vereda::analysis::WitnessDeclarations declarationEvidence(
-            declarations ? declarations->getBuffer() : StringRef());
+        auto declarationEvidence = witnessDeclarations();
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
