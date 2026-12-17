@@ -15,3 +15,5 @@ initializer checks.
 
 The six POSIX review programs, two symbolic alias cases and a raw byte
 store through a typedef all passed at both widths (18 runs).
+
+Follow-up issues: none
