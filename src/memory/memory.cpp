@@ -1262,6 +1262,14 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   return t.land(real, t.lnot(fits));
 }
 
+Term Memory::checked(Term p) {
+  Term obj = object(p), into = t.boolean(false);
+  for (uint64_t o : candidates(p, /*integers=*/false))
+    if (o != 0 && o < objects.size() && !objects[o].unchecked)
+      into = t.lor(into, t.eq(obj, t.bv(o, ObjBits)));
+  return into;
+}
+
 Term Memory::readable(const State &st, Term p, uint64_t n) {
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return t.boolean(false);

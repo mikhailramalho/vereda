@@ -489,6 +489,8 @@ public:
   // say whether every object checked is from the heap, and is no array (on
   // the heap, an object of exactly n bytes when its size is constant).
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
+  // Where p points into an object outOfBounds checks.
+  encode::Term checked(encode::Term p);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.

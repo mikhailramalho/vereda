@@ -58,6 +58,54 @@ length (`trace_vla_inner_symbolic`). The walker's helper user scan and
 folds an addition of zero, so a root at offset 0 (a fresh allocation) adds
 no claim.
 
+## Cost
+
+The first version made every call add `saddo(offset(root), sum + offset)`
+and `saddo(sum, offset)` to the formula. `esbmc-unix2/27_exStbFb` draws
+pixels through `fbbase + offset + k`, where `fbbase` is read from a global
+that holds what a bodyless `mmap` returned. Its drawing loop, walked 55 times,
+had eight calls an iteration (seven distinct after hash-consing), nine new
+claims in all, and its solve time went from 0.7 to 2.4 s and peak memory from
+212 to 574 MB. Neither part folded: the root's offset is a read from memory
+with no range, and `sext(offset) + 1` has no unsigned range either.
+
+Two changes in the walker make these claims fold where they cannot fail:
+
+- The root's part is taken only where the root points into an object whose
+  accesses are bounds checked (`Memory::checked`, the candidate objects
+  `Memory::outOfBounds` checks). A pointer read from memory with no known
+  provenance, object 0, or an unchecked object gets no bounds check at its
+  accesses, so a wrapped offset there hides from no check. `fbbase` is such a
+  pointer.
+- The `sum + offset` part goes where `Terms::decide` shows from the signed
+  ranges of the two (here a sign-extended 32-bit index plus 1, 2 or 3) that
+  it cannot overflow.
+
+Two other encodings were tried and dropped. Assuming the check's negation
+after it, as the dereference checks do, made the solve 100 s. Testing the
+wrap by the signs of the root's and the result's offsets, to share the
+result's adder, made it 130 s.
+
+`callsNothing` in `analysis/termination.cpp` need not list the new helper:
+`checkIndexWraps` runs only with the pointer checks on, which the
+`termination` property never turns on, so the call never reaches that
+analysis (`__vereda_check_same_object` is not listed for the same reason).
+
+Wall time and peak memory, median of three runs, main against the change:
+
+| Test | main | change |
+|---|---|---|
+| `esbmc-unix2/27_exStbFb` | 2.57 s, 204 MB | 2.66 s, 203 MB |
+| `vereda/memtrack_list_linked` | 5.54 s, 111 MB | 6.31 s, 113 MB |
+| `vereda/lib_open_memstream_two_ok` | 2.32 s, 90 MB | 2.60 s, 91 MB |
+| `vereda/free_after_bodyless_call_maybe_null_store` | 2.31 s, 119 MB | 2.24 s, 117 MB |
+
+`27_exStbFb` has 25 claims again, as on main. The three `vereda` tests have no
+`__vereda_check_offset` call or the same claims and solve time as on main
+(`memtrack_list_linked` solves in 5.85 s on both over all its bounds); their
+wall differences are run-to-run noise (a second run gave 6.95 against 8.82 s
+and 2.64 against 2.57 s).
+
 Not covered: a constant step from a root whose offset only the walker
 knows. Its offset can wrap only when the pointer is already within the
 constant of the ends of the address range, far outside every object, which
@@ -68,8 +116,8 @@ is option 2. Also, as before, Rust, hand-written IR and the library models.
 
 Each case has a `_false` test and a safe twin in `tests/vereda/offset_wrap_*`:
 `nested` (`a[i][j]`, one chain from an alloca), `m32` (the same at 32 bits),
-`pointer` (through a local pointer, a root only the walker knows) and
-`argument` (through a parameter). Every `_false` test gave SUCCESSFUL before
+`pointer` (through a local pointer, a root only the walker knows), `heap`
+(the same into an allocation) and `argument` (through a parameter). Every `_false` test gave SUCCESSFUL before
 the change and FAILED with the new claim after it; the safe twins stay
 SUCCESSFUL. Run natively with a forced input under ASan+UBSan, each `_false`
 program is reported as an index out of bounds and each safe one runs clean
@@ -90,6 +138,6 @@ tasks (every other `memsafety`, `heap-manipulation`, `list-properties`,
 
 No verdict and no failed property changed. The sv-benchmarks tasks do not
 need the check: the gap needs two coordinated indices of magnitude 2^59 or
-more (2^27 at 32 bits), and the gain is the four missed bugs above.
+more (2^27 at 32 bits), and the gain is the five missed bugs above.
 
 Follow-up issues: none
