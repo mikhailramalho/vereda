@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
@@ -2208,7 +2209,8 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound) {
+  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback) {
+    SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
     if (opts.induction)
       opts.induction = bound;
@@ -5408,8 +5410,11 @@ private:
         bool exact = allowExact && pathCuts == cutsAtEntry &&
                      t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
                      knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
-        if (unwind && i >= unwind && (folded || exact) && !guarded)
+        if (unwind && i >= unwind && (folded || exact) && !guarded) {
+          if (onFold)
+            onFold(i);
           --foldBudget;
+        }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
@@ -12045,6 +12050,7 @@ private:
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }
 
+  function_ref<void(unsigned)> onFold;
   Options opts;
   encode::Encoder &enc;
   memory::Memory &mem;
@@ -12302,9 +12308,9 @@ Incremental::~Incremental() = default;
 
 bool Incremental::resumable() const { return impl->walk.resumable(); }
 
-Error Incremental::advance(unsigned bound) {
+Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold) {
   try {
-    impl->walk.advance(impl->entry, bound);
+    impl->walk.advance(impl->entry, bound, onFold);
     impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const Unsupported &e) {

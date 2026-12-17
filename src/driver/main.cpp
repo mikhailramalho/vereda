@@ -834,8 +834,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
                                     bool witnessReplay = false,
-                                    function_ref<bool()> advanceBase = {},
-                                    std::vector<InnerRefinement> *hints = nullptr) {
+                                    function_ref<bool(bool)> advanceBase = {},
+                                    std::vector<InnerRefinement> *hints = nullptr,
+                                    unsigned yieldAt = 0) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -917,13 +918,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     candidates.checks.clear();
     retained.reset();
   };
+  struct BaseFinished {};
   try {
     bool advance = false;
     for (;;) {
       // Refining an arbitrary-state transition supplies no base execution.
       // Give the reachable prefix one bound between retries, retaining every
       // step obligation. Only a terminal base verdict can end this step early.
-      if (advance && advanceBase && advanceBase())
+      if (advance && advanceBase && advanceBase(false))
         return false;
       advance = false;
       if (!retained || !retained->resumable()) {
@@ -992,7 +994,19 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
       vereda::util::Stopwatch walkTime;
-      if (Error e = state.walk->advance(k)) {
+      // An inner loop may fold past the current depth. When it reaches
+      // the next base bound, let the reachable walk catch up. Give the
+      // first walk one such yield, retaining every step obligation.
+      auto onFold = [&](unsigned iteration) {
+        if (yieldAt && iteration >= yieldAt) {
+          yieldAt = 0;
+          if (advanceBase(true))
+            throw BaseFinished{};
+        }
+      };
+      Error e = yieldAt ? state.walk->advance(k, onFold) : state.walk->advance(k);
+      yieldAt = 0;
+      if (e) {
         unavailable = abstractInner.empty();
         stepInfo() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
         retained.reset();
@@ -1371,6 +1385,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         restore();
       return holds;
     }
+  } catch (BaseFinished) {
+    retained.reset();
+    return false;
   } catch (const vereda::Unsupported &e) {
     unavailable = abstractInner.empty();
     retained.reset();
@@ -2409,6 +2426,7 @@ static int run(int argc, char **argv) {
   std::vector<const BasicBlock *> latestFinished;
   std::vector<bool> latestBaseHolds;
   bool latestFiniteBase = false;
+  bool firstWalk = true;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
@@ -2594,14 +2612,14 @@ static int run(int argc, char **argv) {
         do {
           bool usedInner = false;
           std::optional<int> baseResult;
-          auto advanceBase = [&] {
+          auto advanceBase = [&](bool duringWalk) {
             if (workers.step() || !incomplete.empty())
               return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
             progress("Checking base bound k = " + std::to_string(next) +
-                     " between inductive retries");
+                     (duringWalk ? " during inductive walk" : " between inductive retries"));
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
@@ -2617,13 +2635,17 @@ static int run(int argc, char **argv) {
           // Leave resumable walks and diagnostic queries alone.
           bool resume = retainedSteps[j] && retainedSteps[j]->resumable();
           auto *hints = dumpSMTOnly || dumpSMTToo || linearOnly || resume ? nullptr : &refinements;
+          unsigned yieldAt = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
+                                 ? nextDoublingBound(walked) : 0;
+          firstWalk = false;
           auto runStep = [&] {
             return inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
                                  additionalHypotheses && stepHeaders.size() > 1,
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
-                                 /*witnessReplay=*/false, advanceBase, hints);
+                                 /*witnessReplay=*/false, advanceBase, hints,
+                                 std::exchange(yieldAt, 0));
           };
           ++invocation;
           std::optional<vereda::walker::Candidates> saved;

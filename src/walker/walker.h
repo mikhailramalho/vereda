@@ -300,7 +300,9 @@ public:
   ~Incremental();
   // Bounds must not decrease while the walk is resumable. An inconclusive
   // walk may resume at the same bound after candidate lists change.
-  llvm::Error advance(unsigned bound);
+  // Report the iteration before folding beyond the ordinary unwind bound.
+  // The callback is borrowed for this advance only, including on resume.
+  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {});
   bool resumable() const;
 
 private:
