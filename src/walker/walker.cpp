@@ -722,6 +722,27 @@ public:
     return guard;
   }
 
+
+  // Resolve just the selected subobject, even for a large array. A byte
+  // offset into padding or the middle of a mutex cannot name a lock.
+  uint64_t mutexExtent(Type *ty, uint64_t offset) {
+    const auto &layout = mem.layout();
+    while (offset < layout.getTypeAllocSize(ty).getFixedValue()) {
+      if (mutexType(ty))
+        return offset ? 0 : layout.getTypeAllocSize(ty).getFixedValue();
+      if (auto *array = dyn_cast<ArrayType>(ty)) {
+        ty = array->getElementType();
+        offset %= layout.getTypeAllocSize(ty).getFixedValue();
+      } else if (auto *record = dyn_cast<StructType>(ty); record && !record->isPacked()) {
+        const auto *fields = layout.getStructLayout(record);
+        unsigned i = fields->getElementContainingOffset(offset);
+        offset -= fields->getElementOffset(i);
+        ty = record->getElementType(i);
+      } else break;
+    }
+    return 0;
+  }
+
   Term mutexCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
       throw Unsupported("invalid mutex signature");
@@ -738,10 +759,18 @@ public:
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
       }
+    // Explicit initialization exposes additional addresses. SC still
+    // checks that the selected lock was initialized on this execution.
+    for (auto [p, bytes] : mutexRanges) {
+      Term selected = mem.equal(pointer, p);
+      if (t.isFalse(selected)) continue;
+      candidates.push_back(p);
+      domain = t.lor(domain, selected);
+    }
     if (candidates.empty() ||
         encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(t.lnot(domain))})) !=
             camada::CheckResult::UNSAT)
-      throw Unsupported("mutex identity outside initialized scalar-object domain");
+      throw Unsupported("mutex identity outside known mutex domain");
     Term continued = t.boolean(false), result;
     for (Term p : candidates) {
       Term selected = mem.equal(pointer, p);
@@ -763,19 +792,32 @@ public:
     if (init && !isa<ConstantPointerNull>(c.getArgOperand(1)))
       initialType = mutexAttribute(c, name, guard, st);
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    bool field = any_of(stackMutexes, [&](auto range) { return range.first == p; });
-    if (!object || !offset || (!field && !offset->isZero()))
+    bool field = any_of(mutexRanges, [&](auto range) { return range.first == p; });
+    if (!object || !offset)
       throw Unsupported("mutex identity needs a resolved mutex object");
     const GlobalVariable *global = nullptr;
-    for (const GlobalVariable &g : c.getModule()->globals())
-      if (mem.globalIfAny(&g) == p) global = &g;
+    for (const GlobalVariable &g : c.getModule()->globals()) {
+      Term base = mem.globalIfAny(&g);
+      if (!base || mem.object(base) != mem.object(p)) continue;
+      if (base == p && ir::defaultMutex(g)) {
+        global = &g;
+      } else if (!field && g.hasInitializer() && !g.isConstant() &&
+                 !g.isThreadLocal() && !g.isExternallyInitialized() && !ir::globalMutex(g)) {
+        if (uint64_t bytes = mutexExtent(g.getValueType(), offset->getZExtValue())) {
+          mutexRanges.emplace_back(p, bytes);
+          field = true;
+        }
+      }
+      if (!global && !field)
+        throw Unsupported("mutex needs a default static initializer or a mutex subobject");
+      break;
+    }
+    if (!field && !offset->isZero())
+      throw Unsupported("mutex identity needs a resolved mutex object");
     auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
-    if (global) {
-      if (!ir::defaultMutex(*global))
-        throw Unsupported("mutex needs a default static initializer");
-    } else if (field) {
+    if (field) {
       stackMutexUses.push_back({p, guard, trace.clock});
-    } else if (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init) {
+    } else if (!global && (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init)) {
       // Later operations on a dynamically initialized private mutex are
       // recognized by object identity even through helper arguments.
       if (none_of(mutexObjects, [&](auto pair) { return pair.first == p; }))
@@ -1132,7 +1174,7 @@ public:
   };
   DenseSet<const AllocaInst *> sharedSites;
   std::vector<ThreadStack> sharedStack;
-  std::vector<std::pair<Term, uint64_t>> stackMutexes;
+  std::vector<std::pair<Term, uint64_t>> mutexRanges;
 
   // Walk backwards from spawn arguments before any initializer is encoded.
   // Missing a source is conservative. Each actual publication still has to
@@ -1167,7 +1209,7 @@ public:
   // pointer used to reach it. Keep the rest of a record in byte memory.
   void collectMutexFields(Type *ty, Term p) {
     if (mutexType(ty)) {
-      stackMutexes.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
+      mutexRanges.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
     } else if (auto *record = dyn_cast<StructType>(ty)) {
       auto *layout = mem.layout().getStructLayout(record);
       for (unsigned i = 0; i < record->getNumElements(); ++i)
@@ -1297,10 +1339,10 @@ public:
             if (auto *target = ir::calledFunction(*call); target &&
                 (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
                 getUnderlyingObject(call->getArgOperand(0)) == base) return true;
-    // Shared stack fields are checked by byte range after SC resolution.
+    // Mutex subobjects are checked by byte range after SC resolution.
     return any_of(mutexObjects, [&](auto pair) {
       return mem.object(pair.first) == mem.object(p) &&
-          none_of(stackMutexes, [&](auto range) { return range.first == pair.first; });
+          none_of(mutexRanges, [&](auto range) { return range.first == pair.first; });
     });
   }
 
@@ -2134,9 +2176,9 @@ public:
         valid = t.land(valid, t.lnot(overlap));
       }
       for (auto [mutex, identity] : mutexObjects)
-        if (none_of(stackMutexes, [&](auto range) { return range.first == mutex; }))
+        if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
           valid = t.land(valid, t.lnot(t.eq(object, mem.object(mutex))));
-      for (auto [mutex, bytes] : stackMutexes) {
+      for (auto [mutex, bytes] : mutexRanges) {
         Term begin = mem.offset(mutex), off = mem.offset(access.pointer);
         Term overlap = t.land(t.eq(object, mem.object(mutex)),
             t.land(t.ult(off, t.add(begin, t.bv(bytes, mem.pointerBits()))),
@@ -6465,7 +6507,7 @@ private:
 
   memory::Memory::HeaderStore headerStore(const analysis::HeaderWrites::Assignment &store) {
     Term slot = mem.advance(enc.value(store.base), t.bv(store.offset, mem.pointerBits()));
-    return {slot, isa<CallBase>(store.value) ? Term{} : enc.value(store.value)};
+    return {slot, store.origins.empty() ? enc.value(store.value) : Term{}};
   }
 
   // Preserve the prefix's SSA bindings and memory outside the complete
@@ -6591,9 +6633,17 @@ private:
             Term slot = mem.advance(value, t.bv(delta, mem.pointerBits()));
             auto snapshot = st;
             Term loaded = mem.load(snapshot, slot, base->getType());
+            SmallVector<unsigned, 4> writers;
             if (!mem.stablePointerSource(snapshot, slot, loaded, mem.getContext()) ||
-                !mem.possibleStores(slot, stores, next))
+                !mem.possibleStores(slot, stores, writers))
               return false;
+            // A writer whose value is unknown (a fresh allocation) leaves
+            // the closure without a finite alphabet.
+            for (unsigned writer : writers) {
+              if (!stores[writer].value)
+                return false;
+              next.push_back(stores[writer].value);
+            }
             sources.push_back(slot);
             next.push_back(loaded);
           }
@@ -6646,6 +6696,34 @@ private:
     return pre;
   }
 
+  // On success every generation starts at offset zero. The complete
+  // write inventory must exclude both mutations and lifetime changes.
+  // Check every possible next load, including those on other branches.
+  bool nullSuccessors(const analysis::HeaderWrites &effects,
+                      const analysis::HeaderWrites::Assignment &store,
+                      ArrayRef<APInt> offsets) {
+    unsigned bits = mem.pointerBits();
+    for (const CallBase *site : store.origins) {
+      const Function *f = ir::calledFunction(*site);
+      if (!f || !f->isDeclaration() || f->getName() != "calloc" ||
+          effects.modifiedSites.contains(site))
+        return false;
+      auto *n = dyn_cast<ConstantInt>(site->getArgOperand(0));
+      auto *size = dyn_cast<ConstantInt>(site->getArgOperand(1));
+      if (!n || !size)
+        return false;
+      bool overflow;
+      APInt bytes = n->getValue().zextOrTrunc(bits).umul_ov(
+          size->getValue().zextOrTrunc(bits), overflow);
+      if (overflow || bytes.ult(bits / 8))
+        return false;
+      for (const APInt &offset : offsets)
+        if (offset.ugt(bytes - bits / 8))
+          return false;
+    }
+    return !store.origins.empty();
+  }
+
   // Certify complete pointer choices from the cut before header havoc.
   // A link rank also requires every back edge to advance toward null.
   SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l,
@@ -6666,6 +6744,7 @@ private:
         for (const auto &assignment : effects.assignments)
           assignments.push_back(headerStore(assignment));
     }
+    SmallPtrSet<const PHINode *, 2> withHistory;
     bool pointerPhi = false;
     struct LoadedSlot {
       Term pointer, value;
@@ -6845,14 +6924,25 @@ private:
             Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
-            SmallVector<Term, 4> alternatives;
+            SmallVector<unsigned, 4> alternatives;
             if (!assignments.empty() && !mem.possibleStores(slot, assignments, alternatives))
               throw Unsupported("a pointer load without complete store alternatives");
             if (alternatives.empty())
               linkSlots.push_back({slot, value, phi.getType()});
             else if (!mem.stablePointerSource(copy, slot, value, guard))
               throw Unsupported("a pointer load with allocation-dependent provenance");
-            for (Term alternative : alternatives) {
+            for (unsigned writer : alternatives) {
+              Term alternative = assignments[writer].value;
+              if (!alternative) {
+                const auto &effects = headerEffects(fi, l);
+                if (!rank || !nullSuccessors(effects, effects.assignments[writer], offsets))
+                  throw Unsupported("a fresh pointer without certified successors");
+                // Failure goes straight to null. On success contract the
+                // extra edge through a fresh leaf for cycle detection only.
+                // The arbitrary iteration must still cover that leaf.
+                withHistory.insert(&phi);
+                alternative = mem.null();
+              }
               if (rank)
                 graph.edge(p, alternative);
               include(alternative, "stored pointer");
@@ -7032,6 +7122,13 @@ private:
     }
     memory::State after = st;
     auto pre = headerState(fi, l, after, &facts);
+    // Only now does the provenance alphabet include the new history
+    // tags. Give each affected phi an independent arbitrary pointer so
+    // the rank proof never equates generations or removes the null exit.
+    if (!withHistory.empty())
+      for (auto [index, phi] : llvm::enumerate(header->phis()))
+        if (withHistory.contains(&phi))
+          pre[index] = mem.headerPointer();
     // Slots without a complete set of alternative values must survive
     // shared header havoc unchanged, including field aliases and calls.
     for (const LoadedSlot &slot : linkSlots) {
