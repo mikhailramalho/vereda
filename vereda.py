@@ -691,6 +691,60 @@ def witness_declarations(cmd, path, source):
     return path if os.waitpid(pid, 0)[1] == 0 else None
 
 
+def write_race_sites(command, source, path):
+    """Map Clang debug positions to enclosing C statements and full expressions.
+
+    LLVM can locate a store at the assignment operator. The YAML target
+    instead names the first token of the enclosing evaluation. Count physical
+    lines in the same linemarker-stripped input that Clang compiled.
+    """
+    import bisect
+
+    cmd = [a for a in command if a not in ("-c", "-S", "-emit-llvm")]
+    cmd += ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
+    with open(command[-1], "rb") as f:
+        starts = [0] + [m.end() for m in re.finditer(b"\n", f.read())]
+
+    def position(point):
+        point = point.get("expansionLoc", point)
+        if "includedFrom" in point or "offset" not in point:
+            return None
+        offset = point["offset"]
+        line = bisect.bisect_right(starts, offset)
+        return line, offset - starts[line - 1] + 1
+
+    sites = []
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
+        for decl in ast_declarations(clang.stdout):
+            if decl.get("kind") != "FunctionDecl" or not position(decl.get("loc", {})):
+                continue
+            pending = [decl]
+            while pending:
+                node = pending.pop()
+                kind = node.get("kind")
+                children = node.get("inner", [])
+                pending.extend(children)
+                if kind in ("CompoundStmt", "IfStmt", "ReturnStmt", "VarDecl",
+                            "ForStmt", "DoStmt", "WhileStmt", "SwitchStmt"):
+                    candidates = children
+                elif kind in ("LabelStmt", "CaseStmt", "DefaultStmt"):
+                    candidates = children[-1:]
+                else:
+                    continue
+                for child in candidates:
+                    if child.get("kind") in ("DeclStmt", "CompoundStmt"):
+                        continue
+                    span = child.get("range", {})
+                    start = position(span.get("begin", {}))
+                    end = position(span.get("end", {}))
+                    if start and end:
+                        sites.append((*start, *end))
+    if not clang.returncode:
+        with open(path, "a", encoding="utf-8") as output:
+            for span in sites:
+                print(*span, source, file=output)
+
+
 def write_witness_declarations(cmd, path, source):
     """File-scope objects declared before each function definition.
 
@@ -850,6 +904,11 @@ def compile_and_link(args, flags, inputs, tmp, run):
             return None
         if contracts:
             declaration_contracts(clang, compiled, ir)
+        if args.race_sites and source.endswith((".c", ".i")):
+            try:
+                write_race_sites(cmd[:-2], source, args.race_sites)
+            except (ValueError, OSError, RecursionError) as exc:
+                print(f"vereda.py: race witness uses line locations: {exc}", file=sys.stderr)
         if args.witness_names and source.endswith((".c", ".i")):
             evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
             if evidence:
@@ -952,7 +1011,7 @@ def main():
         # SV-COMP wants a violation witness with a FALSE answer and a
         # correctness witness with a TRUE one. The binary writes a correctness
         # witness for every property, empty but for unreach-call's invariants,
-        # and a violation witness only for a call to reach_error.
+        # and violation witnesses for reach_error and data races.
         if "--witness" not in names:
             if (args.invariant_witness and os.path.exists("witness.yml") and
                     os.path.samefile(args.invariant_witness, "witness.yml")):
@@ -1106,6 +1165,12 @@ def main():
                 f.write(ASSERT_HEADER)
             flags += ["-isystem", assert_dir]
         args.bin = binary
+        args.race_sites = None
+        os.environ.pop("VEREDA_RACE_SITES", None)
+        if "--witness" in names and (selected.property == "no-data-race" or
+                                     "--ub-data-race-check" in names):
+            args.race_sites = os.path.join(tmp, "race-sites")
+            os.environ["VEREDA_RACE_SITES"] = args.race_sites
         ir = compile_and_link(args, flags, inputs, tmp, run)
         if ir is None:
             return ERROR_EXIT

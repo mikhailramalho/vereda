@@ -999,8 +999,17 @@ public:
       auto &access = threadMemoryAdmission.back();
       access.inst = &i;
       access.event = currentEvent;
-      access.inRegion = atomicBalanced && (atomicDepth.lookup(&i) ||
-          any_of(callStack, [&](const Caller &c) { return atomicDepth.lookup(c.state.call); }));
+      if (i.isAtomic() || atomicBalanced) {
+        access.atomic = t.boolean(i.isAtomic() || atomicDepth.lookup(&i) ||
+            any_of(callStack, [&](const Caller &c) { return atomicDepth.lookup(c.state.call); }));
+      } else {
+        // Split or path-dependent regions use the verifier lock. Observe
+        // its owner here instead of only checking permission to execute.
+        auto &gate = events.events[atomicGate];
+        gate.kind = concurrency::Event::Read;
+        access.atomic = t.eq(t.extract(gate.value, 63, 32), t.bv(trace.thread + 1, 32));
+        threadRequire(gate.guard, t.lor(access.atomic, t.eq(gate.value, t.bv(0, 64))));
+      }
       // Use only locally proved ownership. Conditional acquisitions still
       // participate in the full SC check if this filter cannot settle them.
       for (const auto &cert : mutexCertificates)
@@ -1417,9 +1426,9 @@ public:
         if (&a == &b) break;
         unsigned later = events.events[a.event].thread;
         unsigned earlier = events.events[b.event].thread;
-        if (later == earlier || (!a.write && !b.write) || (a.inRegion && b.inRegion) ||
-            (a.inst->isAtomic() && b.inst->isAtomic()))
-          continue;
+        if (later == earlier || (!a.write && !b.write)) continue;
+        Term bothAtomic = t.land(a.atomic, b.atomic);
+        if (t.isTrue(bothAtomic)) continue;
         // Workers follow their creators in collection order. Every ancestor
         // access up to and including the create precedes the whole subtree.
         unsigned child = later;
@@ -1439,14 +1448,16 @@ public:
         auto writes = [&](const auto &access) {
           return access.written ? access.written : t.boolean(access.write);
         };
-        conflict = t.land(conflict, t.lor(writes(a), writes(b)));
+        conflict = t.land(conflict, t.land(t.lnot(bothAtomic), t.lor(writes(a), writes(b))));
         conflict = t.land(conflict, t.land(t.ult(start(a.event), b.clock),
                                            t.ult(start(b.event), a.clock)));
         auto other = ir::location(*b.inst);
-        claim(checks::Property::DataRace, ir::location(*a.inst),
-              "data race with " + other.function + " at " + other.file + ":" +
-                  std::to_string(other.line),
-              "", 0, conflict, {a.inst, b.inst});
+        unsigned slot = claim(
+            checks::Property::DataRace, ir::location(*a.inst),
+            "data race with " + other.function + " at " + other.file + ":" +
+                std::to_string(other.line),
+            "", 0, conflict, {a.inst, b.inst});
+        trace.racePeers.try_emplace(slot, std::move(other));
       }
     }
   }
@@ -10459,16 +10470,16 @@ private:
   // One claim per source construct, keyed by its instruction or loop and
   // what it checks there: reaching it again, in another iteration or
   // context, ORs into the check.
-  void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
-             std::string expr, unsigned index, Term violated, ClaimKey key) {
+  unsigned claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
+                 std::string expr, unsigned index, Term violated, ClaimKey key) {
     // Only program checks and cuts stop folded base unrolling. A failed
     // candidate (e.g. i < n on the exit visit at i == n) only refutes
     // that hypothesis. Keep recording it in claimCandidate.
     if (!t.isFalse(violated))
       ++openClaims;
     auto [it, inserted] = claims.try_emplace(key, checks.size());
-    recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
-                inserted);
+    return recordClaim(property, loc, std::move(comment), std::move(expr), index, violated,
+                       it->second, inserted);
   }
 
   // Keyed by the candidate's stable id rather than its address in the list,
@@ -11662,8 +11673,7 @@ private:
     Term invalid;
     const Instruction *inst = nullptr;
     size_t event = 0;
-    Term written;
-    bool inRegion = false;
+    Term written, atomic;
     SmallVector<Term, 1> locks;
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;

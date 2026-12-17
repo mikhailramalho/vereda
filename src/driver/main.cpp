@@ -322,10 +322,10 @@ static std::optional<vereda::witness::Specification> specification() {
   }
 }
 
-// Only a call to reach_error has a violation witness; under the default
-// property every check is on, reach_error's included.
+// Under the default property we can emit either kind of violation.
 static bool violationWitnesses() {
-  return property == Property::All || property == Property::UnreachCall;
+  return property == Property::All || property == Property::UnreachCall ||
+         property == Property::NoDataRace;
 }
 
 // Set by a walk that left a check it could not make exactly

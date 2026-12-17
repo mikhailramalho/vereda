@@ -41,16 +41,17 @@ struct WitnessModuleInfo {
 
 WitnessModuleInfo extractModuleInfo(const llvm::Module &m);
 
-// The path to the first violation of checks[violated] the model shows, as
+// For a data race, emit a YAML 2.4 violation sequence with two target
+// waypoints in one final segment. For reachability, emit the path to
+// the first violation of checks[violated] the model shows, as
 // a violation witness, YAML format 2.0 (sv-witnesses), for unreach-call
 // from entry: a function_return waypoint for each value a
 // __VERIFIER_nondet_ function returned that a constant can state and a
 // branching waypoint for each if, while and for condition but one right
 // before the target, in path order, then the target. info gives the input
 // files, the data model and the nondet functions' return types. An error
-// says why there is no witness: the violation is not a call to reach_error,
-// or it is outside the input files. Once validated, emit is called with a
-// writer that streams the YAML directly to its output stream without
+// says why there is no witness, e.g. a target outside the input files.
+// Once validated, emit is called with a writer that streams the YAML directly to its output stream without
 // copying the waypoint buffer. The model is the one from that check, as for
 // printCounterexample.
 llvm::Error violationWitness(

@@ -69,11 +69,67 @@ after shuffling the sorted task list with seed 46.
 | FALSE | Timeout | fib_safe-7-racy | Memory limit |
 | FALSE | Timeout | 26_stack_cas_longest-1-race | Memory limit |
 
-The 12 focused regression runs include positive controls for mixed
+The initial 12 focused regression runs include positive controls for mixed
 atomic and ordinary accesses, partial overlap and failed trylock.
 Negative controls cover creation and join order, common locks,
 exclusive paths, atomic regions and failed compare-exchange. A relaxed
 atomic control requires UNKNOWN. All passed. Of 91 affected imports,
 23 now run as CORE. The remaining 68 retain their FUTURE status.
+
+## Matched ESBMC tasks
+
+I joined the correct no-data-race rows of ESBMC run 49031572327
+(4f76b59af) to Vereda run 49973052952 by task name. I checked each
+status and CPU time against the two original ESBMC XML reports and
+verified that input file names and expected verdicts agree on the
+intersection. Two TRUE tasks, parallel-misc-5.wvr and
+popl20-proofs-counter-add-4-semi-Q67.wvr, were absent from the nightly.
+Both Concurrency and Huawei-Concurrency-Challenges reported the same
+FALSE task, caslock, so I counted it once. This leaves 710 distinct tasks
+from 713 rows, selected for ESBMC success.
+
+I ran Vereda 4d86c6bb9 with a 100-second wall limit per task and a
+6 GB address-space cap. These limits differ from BenchExec CPU-time
+and resident-memory accounting, so the results measure coverage on
+this intersection and do not give a speed comparison.
+
+| Expected | Tasks | TRUE | FALSE_DATARACE | UNKNOWN | Timeout | Memory limit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TRUE | 516 | 390 | 0 | 54 | 69 | 3 |
+| FALSE | 194 | 0 | 110 | 74 | 4 | 6 |
+
+All 500 definitive verdicts agreed with the metadata. Examples of
+admission failures include unmodelled output calls, aliased thread
+handles and unresolved mutex initialization.
+
+## Review controls
+
+An atomic instruction and a plain instruction inside a verifier atomic
+region are each atomic. Combining two separate pairwise tests originally
+missed this case and gave a spurious FALSE. Testing atomicity separately
+for each access corrects the verdict. The static nesting proof covers
+balanced regions, and the verifier lock identifies regions spanning
+helper calls. Removing protection from either side gives FALSE.
+
+A race violation uses [YAML 2.4](https://gitlab.com/sosy-lab/benchmarking/sv-witnesses/-/blob/main/user-guide/Witness-Format.md#no-data-race).
+The last segment contains two follow targets with unrestricted thread
+selection. Even identical sites remain two targets, so a validator must
+find two distinct threads. The front end uses Clang statement and full
+expression spans to translate LLVM instruction columns. For example,
+an assignment's debug location can point at the equals sign. Without
+source mapping, the IR path omits the optional column. This may be
+ambiguous on lines containing several statements.
+
+After review I repeated the 122 distinct tasks that produced FALSE
+across the smoke run, sample and matched comparison, using the longer
+budget. All 122 still produced FALSE, including all 110 from the matched
+comparison. [WitnessLint](https://gitlab.com/sosy-lab/benchmarking/sv-witnesses/-/tree/3863cda/linter)
+2.4.1-dev accepted all 122 violation witnesses. Linting checks the
+format and source positions. It does not replay the conflicting accesses.
+
+I also reran six matched tasks mentioning both verifier atomic regions
+and C atomic APIs. Two returned UNKNOWN and four timed out. The complete
+710-task table describes the pre-review revision. The review rerun was
+limited to these two groups and the focused regressions.
 
 Follow-up issues: none
