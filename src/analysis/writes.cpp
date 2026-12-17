@@ -381,7 +381,8 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "_Exit" || name == "malloc" || name == "calloc" ||
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
-         name == "__vereda_c_locale" || name == "__vereda_library_held" ||
+         name == "__vereda_c_locale" || name == "__vereda_threaded" ||
+         name == "__vereda_library_held" ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||
          // The failing branch carries the nonnull test. The walker reports
@@ -396,6 +397,52 @@ bool writesNothing(StringRef name, unsigned args) {
 }
 
 namespace {
+
+// Collect every operand whose provenance a modeled scalar can carry.
+// Success with no operands means no object tag, even if the numeric value
+// depends on state. Memory effects of the call are checked separately.
+bool scalarSources(const CallBase &call, const Function &f,
+                   SmallVectorImpl<const Value *> &work) {
+  if (call.getFunctionType() != f.getFunctionType() || call.hasOperandBundles())
+    return false;
+  StringRef name = ir::libraryName(f);
+  if ((name.starts_with("__VERIFIER_nondet_") && name != "__VERIFIER_nondet_memory") ||
+      name.starts_with("__vereda_unknown_target"))
+    return true;
+  // These models return a literal or select between zero and one.
+  if (name == "__vereda_threaded" || name == "__vereda_c_locale")
+    return call.getType()->isIntegerTy() && call.arg_empty();
+
+  // Consult LLVM's intrinsic contract, never memory attributes asserted
+  // by a caller. A numeric operation can forward any of its arguments.
+  if (f.getIntrinsicID() != Intrinsic::not_intrinsic &&
+      Intrinsic::getAttributes(f.getContext(), f.getIntrinsicID(), f.getFunctionType())
+          .getMemoryEffects().doesNotAccessMemory()) {
+    for (const Value *arg : call.args())
+      if (!arg->getType()->isMetadataTy())
+        work.push_back(arg);
+    return true;
+  }
+
+  // The loader certifies the library signature and constant format.
+  // scan returns a fresh count or selects assignment counts and EOF.
+  // printed can propagate a width or precision, so follow the variadic
+  // operands. A string source then keeps the conservative memory case.
+  if (call.getMetadata("vereda.write.roots")) {
+    if (!name.consume_front("__isoc99_"))
+      name.consume_front("__isoc23_");
+    if (is_contained<StringRef>({"scanf", "fscanf", "sscanf"}, name))
+      return true;
+    if (is_contained<StringRef>({"printf", "fprintf", "dprintf"}, name)) {
+      for (unsigned i = f.arg_size(); i < call.arg_size(); ++i)
+        work.push_back(call.getArgOperand(i));
+      return true;
+    }
+  }
+  // Object extents, string operations and unclassified declarations
+  // may depend on object metadata or bytes beyond their SSA arguments.
+  return false;
+}
 
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
@@ -430,10 +477,7 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
       if (!f || !(c->getType()->isIntegerTy() || c->getType()->isFloatingPointTy()))
         return true;
       if (f->isDeclaration()) {
-        // These paths bind a fresh scalar, independently of the memory
-        // havoc. Other declarations may have special return models.
-        if (!f->getName().starts_with("__VERIFIER_nondet_") &&
-            !f->getName().starts_with("__vereda_unknown_target"))
+        if (!scalarSources(*c, *f, work))
           return true;
         continue;
       }
