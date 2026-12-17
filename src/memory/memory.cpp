@@ -1509,6 +1509,27 @@ Term Memory::leaked(const State &st) {
   return any;
 }
 
+std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
+  std::vector<Term> slots;
+  auto k = key(base);
+  if (!k || k->second)
+    throw Unsupported("memtrack root with unresolved storage");
+  const Object &obj = objects[k->first];
+  Type *type = obj.rootType ? obj.rootType : fallback;
+  if (!hasRootPointers(type, obj.rootDebugType))
+    return slots;
+  const APInt *size = t.constant(obj.size);
+  if (!size)
+    throw Unsupported("memtrack root with a symbolic storage extent");
+  uint64_t n = size->getZExtValue();
+  DenseSet<uint64_t> seen;
+  pointerSlots(type, obj.rootDebugType, dl, 0, n, [&](uint64_t off) {
+    if (seen.insert(off).second && off <= n && ptrBits / 8 <= n - off)
+      slots.push_back(advance(base, t.bv(off, ptrBits)));
+  });
+  return slots;
+}
+
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                          llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
