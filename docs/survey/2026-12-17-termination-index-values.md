@@ -45,4 +45,4 @@ counter at an even index selected at entry, incrementing from zero to
 unwind one in both data models. Moving that byte write to element one
 gave TRUE in both.
 
-Follow-up issues: #1831 (broader memory support).
+Follow-up issues: #1831
