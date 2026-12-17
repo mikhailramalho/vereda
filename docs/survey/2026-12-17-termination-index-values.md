@@ -33,7 +33,16 @@ both. The direct IR test adds sixteen cases covering loads, stores,
 possible overlap, independent indices and insufficient bounds. Each
 checks that the original module remains unchanged.
 
-The focused CTest selection for termination cells, indices and assumptions
-had 51 passes and two existing skips for termination_private_cell_assume_safe.
+After merging #2040, fixed stores are grouped by the aligned cell
+containing their whole byte range. A partial write conflicts with a
+variable cell whenever the containing cell may alias it. Fixed cells
+retain the rule that a full store must dominate every load and no
+partial write.
+
+All 55 focused termination tests passed. An additional check ran a
+counter at an even index selected at entry, incrementing from zero to
+256. Resetting byte one of element zero in the loop gave UNKNOWN at
+unwind one in both data models. Moving that byte write to element one
+gave TRUE in both.
 
 Follow-up issues: #1831 (broader memory support).
