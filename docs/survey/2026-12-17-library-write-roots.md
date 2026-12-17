@@ -38,4 +38,4 @@ unreach-call otherwise. Run both Release binaries with --incremental-bmc
 --k-induction and a 30 second limit per task including compilation. All ten
 answers agree with the YAML and with each other, six true and four false.
 
-Follow-up issues: #1108 and #1440 track allocation histories and reuse.
+Follow-up issues: #1440 (allocation histories and reuse).
