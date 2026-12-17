@@ -39,4 +39,8 @@ traversal that continued past rejected calls, 40 and 59 never reached an
 error call even without pruning. The change preserves the existing fallback
 for those cases and for unaudited effects.
 
-Follow-up issues: #2001
+The early proof emits an empty invariant set. In witness_global_safe the
+induction path provides a loop fact about s, so the regression explicitly
+requests that path with --multi-property.
+
+Follow-up issues: #2001, #2003

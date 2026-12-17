@@ -1,6 +1,7 @@
 // A scalar memory candidate in a reachable callee names its global.
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// Exercise induction because the early reachability proof emits no loop facts.
+// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness - --multi-property
+// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness - --multi-property
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: no witness
