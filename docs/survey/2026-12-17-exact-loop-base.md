@@ -43,7 +43,7 @@ one extra round expensive. The allowance counts rounds, not instructions.
 ## Paired measurements
 
 SV-Benchmarks eb5dbd4c217, LLVM 23.1.6, ILP32, unreach-call.prp,
---incremental-bmc --k-induction, eight workers on CPUs 0 through 9,
+--incremental-bmc --k-induction, eight workers,
 60 seconds wall time per task including compilation. Timings are single
 observations under varying concurrent load. A baseline invocation that
 overlapped relinking was discarded and repeated with the saved main
