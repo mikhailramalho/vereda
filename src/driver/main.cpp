@@ -2120,11 +2120,18 @@ static int run(int argc, char **argv) {
   // Leave requested unwinding checks and formula dumps to the walk.
   if (property == Property::UnreachCall && !multiProperty &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
-      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty() &&
-      vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC)) {
-    results();
-    info() << "Invariant global loads exclude all error calls\n";
-    return finish(successful());
+      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
+    using vereda::analysis::ErrorExclusion;
+    auto proof = vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC);
+    // Keep ordinary BMC on its existing path for target-free graphs.
+    if (proof == ErrorExclusion::Invariant ||
+        (proof == ErrorExclusion::ControlFlow && kInduction)) {
+      results();
+      info() << (proof == ErrorExclusion::Invariant
+                     ? "Invariant global loads exclude all error calls\n"
+                     : "No error calls in reachable control flow\n");
+      return finish(successful());
+    }
   }
   if (!incrementalBMC)
     return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);

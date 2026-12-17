@@ -128,7 +128,6 @@
     "anchor": "if (assumingIteration && property != checks::Property::Unwinding &&\n        property != checks::Property::Recursion) {",
     "replacement": "if (assumingIteration && property != checks::Property::Unwinding) {",
     "test": "tests/vereda/kinduction_guard_recursion_false.c",
-    "control": "call-refusal-03",
     "baseline": "UNKNOWN"
   },
   {

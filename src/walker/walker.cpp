@@ -410,7 +410,8 @@ public:
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
       inductionContexts.clear();
-      DenseSet<const Function *> active, done;
+      DenseMap<const Function *, bool> active;
+      DenseSet<const Function *> done;
       inductionCalls(f, active, done, false);
       if (opts.inductionHeader) {
         auto &selected = *const_cast<Function *>(opts.inductionHeader->getParent());
@@ -3601,13 +3602,19 @@ private:
   // Admit one outer loop across the reachable functions, with checked inner
   // unrolling at every depth, or sequential outer invocations selected by
   // header and, for repeated calls, the full call path.
-  void inductionCalls(Function &f, DenseSet<const Function *> &active,
+  void inductionCalls(Function &f, DenseMap<const Function *, bool> &active,
                       DenseSet<const Function *> &done, unsigned body) {
+    // A cycle entirely below a loop header stays in one iteration.
+    // enter() bounds it and recordClaim keeps every recursive cut as
+    // an obligation even in the assumed prefix. Re-entering an outer
+    // function would invalidate the enumeration of header invocations.
+    if (active.lookup(&f))
+      return;
     if (active.contains(&f))
       throw Unsupported("k-induction through recursion");
     if (!inductionContexts.insert({&f, unsigned(body != 0)}).second)
       return;
-    active.insert(&f);
+    active[&f] = body != 0;
     for (Loop *l : info(f).li) {
       if (body) {
         inductionInner(l);
@@ -3699,10 +3706,9 @@ private:
   }
 
   // Whether a run calls g at most once: one call path leads from the entry
-  // function to it. The call graph of the reachable functions is acyclic
-  // (inductionCalls refuses recursion) and has no indirect calls, and each of
-  // them has a call path, so that holds when each function from g up has a
-  // single call site among them.
+  // function to it. The graph outside loops is acyclic and has no
+  // indirect calls. Check for a single call site at each level,
+  // counting uses in loop bodies too.
   static bool enteredOnce(const Function &entry, const Function *g,
                           const DenseSet<const Function *> &reachable) {
     while (g != &entry) {
@@ -11672,7 +11678,7 @@ Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::M
 
 // The first incoming edge discovered for each function leads back along
 // the discovery tree. Even a recursive graph has a finite first path.
-// The walk rejects recursion before a step can hold.
+// The walk rejects recursion outside loop bodies before a step can hold.
 static void extendPath(const InductionCalls &calls, const Function *f,
                        InductionCalls::Path &path) {
   for (auto it = calls.incoming.find(f); it != calls.incoming.end(); it = calls.incoming.find(f)) {

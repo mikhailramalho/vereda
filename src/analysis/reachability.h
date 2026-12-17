@@ -6,6 +6,7 @@ namespace llvm { class Function; }
 
 namespace vereda::analysis {
 
-bool excludesErrorCalls(llvm::Function &entry, bool pragmaBounds);
+enum class ErrorExclusion { None, ControlFlow, Invariant };
+ErrorExclusion excludesErrorCalls(llvm::Function &entry, bool pragmaBounds);
 
 } // namespace vereda::analysis

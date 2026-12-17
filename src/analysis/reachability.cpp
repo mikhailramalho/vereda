@@ -57,7 +57,7 @@ static bool merge(DenseMap<T *, ConstantInt *> &facts, T *point, ConstantInt *va
   return true;
 }
 
-static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate) {
+static ErrorExclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate) {
   GlobalVariable *tracked = candidate;
   DenseMap<Instruction *, ConstantInt *> inputs;
   DenseMap<Function *, ConstantInt *> returns;
@@ -77,7 +77,7 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
     if (pragmaBounds) {
       if (auto *id = block->getTerminator()->getMetadata(LLVMContext::MD_loop))
         if (findOptionMDForLoopID(id, "llvm.loop.unroll.count"))
-          return false;
+          return ErrorExclusion::None;
     }
     // Snapshot the value at the load, never at a later comparison. Loads
     // outside this straight-line segment remain unknown for mutable state.
@@ -97,15 +97,15 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
       if (!call)
         continue;
       if (!isa<CallInst>(call) || call->hasOperandBundles())
-        return false;
+        return ErrorExclusion::None;
       if (ir::registerOnlyAsm(*call))
         continue;
       Function *f = ir::calledFunction(*call);
       if (!f)
-        return false;
+        return ErrorExclusion::None;
       StringRef name = ir::libraryName(*f);
       if (name == "reach_error" || name == "__vereda_error_label" || name == "pthread_create")
-        return false;
+        return ErrorExclusion::None;
       if (!f->isDeclaration()) {
         enqueue(&f->getEntryBlock().front(), value);
         if (!tracked)
@@ -126,7 +126,7 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
           !name.starts_with("__vereda_unknown_target") &&
           !(f->isIntrinsic() && call->onlyReadsMemory()) &&
           !isa<LifetimeIntrinsic>(call))
-        return false;
+        return ErrorExclusion::None;
     }
     if (suspended)
       continue;
@@ -150,15 +150,20 @@ static bool excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candid
     for (BasicBlock *succ : successors(block))
       enqueue(&succ->front(), value);
   }
-  return pruned;
+  // With no branch pruned, the reachable control flow itself is a
+  // certificate. The worklist follows every call and every continuation,
+  // including recursive edges, independently of memory and return values.
+  return pruned ? ErrorExclusion::Invariant : ErrorExclusion::ControlFlow;
 }
 
-bool excludesErrorCalls(Function &entry, bool pragmaBounds) {
+ErrorExclusion excludesErrorCalls(Function &entry, bool pragmaBounds) {
   // Try the read-only proof first. Limit the retry to one compared
   // scalar to bound the additional work.
   GlobalVariable *candidate = nullptr;
-  return excludes(entry, pragmaBounds, candidate) ||
-         (candidate && excludes(entry, pragmaBounds, candidate));
+  auto result = excludes(entry, pragmaBounds, candidate);
+  if (result == ErrorExclusion::None && candidate)
+    return excludes(entry, pragmaBounds, candidate);
+  return result;
 }
 
 } // namespace vereda::analysis

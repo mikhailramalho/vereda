@@ -7,6 +7,7 @@
 // correctness witness used to dereference the missing base state.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
+extern void reach_error(void);
 extern void *malloc(__SIZE_TYPE__);
 extern void free(void *);
 int main(void) {
@@ -19,6 +20,8 @@ int main(void) {
   if (p) {
     *p = (int)x;
     __VERIFIER_assert(*p <= 6);
+    if (*p > 6)
+      reach_error();
     free(p);
   }
   return 0;

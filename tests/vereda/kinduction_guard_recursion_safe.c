@@ -1,10 +1,10 @@
 // RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 3$
-// EXPECT: Inductive step unavailable: unsupported: k-induction through recursion
+// EXPECT-NOT: k-induction through recursion
 // EXPECT-NOT: VERIFICATION FAILED
 // The twin of kinduction_guard_recursion_false: depth never reaches 170.
-// The step refuses recursion, so no bound covers the loop.
+// The recursion cut stays open throughout the tested bounds.
 extern void __VERIFIER_error(void);
 static unsigned last;
 static void inner(unsigned outer, unsigned depth) {

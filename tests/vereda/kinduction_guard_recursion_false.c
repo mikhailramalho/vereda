@@ -3,9 +3,8 @@
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A cut recursion must remain an obligation in an assumed outer iteration.
-// The step refuses recursion today; with that refusal and the obligation
-// both gone, this program is reported SUCCESSFUL. The store after the call
-// keeps it from becoming a loop.
+// Dropping it could hide the failure at depth 70. The store after the
+// call keeps it from becoming a loop.
 extern void __VERIFIER_error(void);
 static unsigned last;
 static void inner(unsigned outer, unsigned depth) {

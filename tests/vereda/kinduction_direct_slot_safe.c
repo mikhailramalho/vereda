@@ -8,6 +8,7 @@
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
+extern void reach_error(void);
 int values[8];
 int *base = values;
 int main(void) {
@@ -17,6 +18,8 @@ int main(void) {
     __VERIFIER_assume(index < 8);
     base[index] = 1;
     __VERIFIER_assert(base[index] == 1);
+    if (base[index] != 1)
+      reach_error();
     ++iteration;
   }
 }
