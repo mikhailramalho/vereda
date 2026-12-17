@@ -1,4 +1,5 @@
 #include "analysis/recurrences.h"
+#include "analysis/andersen.h"
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -22,7 +23,8 @@ namespace vereda::analysis {
 // Count executions of an instruction in the nested loops of one iteration.
 // A store before the exiting test executes once more than the backedge count.
 static std::optional<APInt> executions(Instruction &i, Loop *outer, LoopInfo &li, DominatorTree &dt,
-                                       ScalarEvolution &se, unsigned width) {
+                                       ScalarEvolution &se, unsigned width,
+                                       Value *&trip) {
   APInt count(width, 1);
   BasicBlock *executed = i.getParent();
   for (Loop *l = li.getLoopFor(i.getParent()); l != outer; l = l->getParentLoop()) {
@@ -33,8 +35,15 @@ static std::optional<APInt> executions(Instruction &i, Loop *outer, LoopInfo &li
     if (!exit || !latch || !dt.dominates(i.getParent(), latch))
       return std::nullopt;
     auto *backedges = dyn_cast<SCEVConstant>(se.getBackedgeTakenCount(l));
-    if (!backedges)
+    if (!backedges) {
+      // For a single symbolic factor, keep the SSA name to match against
+      // a caller accumulator. The candidate is checked even on skipped calls.
+      auto *n = dyn_cast<SCEVUnknown>(se.getBackedgeTakenCount(l));
+      if (n && l->getParentLoop() == outer && count.isOne() &&
+          !dt.dominates(i.getParent(), exit))
+        trip = n->getValue();
       return std::nullopt;
+    }
     APInt n = backedges->getAPInt().zextOrTrunc(width);
     if (dt.dominates(i.getParent(), exit))
       ++n;
@@ -60,11 +69,19 @@ struct GlobalStep {
   unsigned discard = 0; // High bits above the updated slice.
   bool variable = false;
 
-  void repeat(std::optional<APInt> count) {
-    if (count)
+  Value *trip = nullptr;
+  SmallVector<GlobalVariable *, 2> others{};
+
+  void repeat(Instruction &i, Loop *scope, LoopInfo &li, DominatorTree &dt,
+              ScalarEvolution &se) {
+    Value *factor = nullptr;
+    auto count = executions(i, scope, li, dt, se, step.getBitWidth(), factor);
+    if (count) {
       step *= *count;
-    else
+    } else {
+      trip = variable ? nullptr : factor;
       variable = true;
+    }
   }
 };
 
@@ -82,9 +99,24 @@ static Address address(Value *p, const DataLayout &dl, const Bindings &bindings)
   return {dyn_cast<GlobalVariable>(base), uint64_t(offset)};
 }
 
-// Follow direct calls, rejecting recursion and multiple stores to a cell.
+// An update through a changing alias advances the sum of its targets.
+// Andersen hints only select operands. Entry and preservation still check
+// the equation against the actual memory, including any unlisted targets.
+static SmallVector<GlobalVariable *, 2> targets(Andersen &graph, Value *pointer,
+                                                Type *type) {
+  SmallVector<GlobalVariable *, 2> result;
+  for (auto [object, offset] : graph.hints(pointer)) {
+    auto *g = dyn_cast_or_null<GlobalVariable>(object);
+    if (!g || offset || g->getValueType() != type)
+      return {};
+    result.push_back(const_cast<GlobalVariable *>(g));
+  }
+  return result;
+}
+
+// Follow direct calls, rejecting recursion and unrecognized writes.
 // These are proposals only; the step checks their actual memory effects.
-static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
+static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &graph,
                                            SmallPtrSetImpl<Function *> &active,
                                            const Bindings &bindings = Bindings{}) {
   if (!active.insert(&f).second) {
@@ -110,6 +142,15 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
       continue;
     if (auto *store = dyn_cast<StoreInst>(&i)) {
       auto [g, offset] = address(store->getPointerOperand(), dl, bindings);
+      SmallVector<GlobalVariable *, 2> alternatives;
+      if (!g && isa<BinaryOperator>(store->getValueOperand()) &&
+          store->getValueOperand()->getType()->isIntegerTy()) {
+        alternatives = targets(graph, store->getPointerOperand(), store->getValueOperand()->getType());
+        if (!alternatives.empty()) {
+          g = alternatives.pop_back_val();
+          offset = 0;
+        }
+      }
       if (!g || !g->getValueType()->isIntegerTy())
         continue;
       ++stores[g];
@@ -125,7 +166,8 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
         constant = dyn_cast<ConstantInt>(add->getOperand(0));
       }
       if (!load || !constant || load->isVolatile() || load->isAtomic() ||
-          address(load->getPointerOperand(), dl, bindings) != Address(g, offset))
+          (load->getPointerOperand() != store->getPointerOperand() &&
+           address(load->getPointerOperand(), dl, bindings) != Address(g, offset)))
         continue;
       unsigned w = g->getValueType()->getIntegerBitWidth();
       unsigned bits = constant->getBitWidth();
@@ -137,7 +179,8 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
       unsigned lo = dl.isLittleEndian() ? offset * 8 : w - bits - offset * 8;
       GlobalStep effect{g, constant->getValue().zextOrTrunc(w) << lo};
       effect.discard = w - bits - lo;
-      effect.repeat(executions(i, scope, li, dt, se, w));
+      effect.others = std::move(alternatives);
+      effect.repeat(i, scope, li, dt, se);
       out.push_back(std::move(effect));
     } else if (auto *call = dyn_cast<CallBase>(&i)) {
       Function *callee = ir::calledFunction(*call);
@@ -151,15 +194,34 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer,
         if (actual->getType()->isPointerTy())
           actuals[&arg] = address(actual, dl, bindings);
       }
-      for (auto effect : globalSteps(*callee, nullptr, active, actuals)) {
+      for (auto effect : globalSteps(*callee, nullptr, graph, active, actuals)) {
         stores[effect.global] += effect.valid ? 1 : 2;
-        effect.repeat(executions(i, scope, li, dt, se, effect.step.getBitWidth()));
+        if (auto *arg = dyn_cast_or_null<Argument>(effect.trip);
+            arg && arg->getParent() == callee)
+          effect.trip = ir::calledArgument(*call, *arg);
+        effect.repeat(i, scope, li, dt, se);
         out.push_back(std::move(effect));
       }
     }
   }
   active.erase(&f);
-  llvm::erase_if(out, [&](const GlobalStep &s) { return stores[s.global] != 1; });
+  // Compose fixed additive effects before returning to the caller. Use
+  // the coarsest projection when the stores touch different slices.
+  DenseMap<GlobalVariable *, unsigned> first;
+  for (unsigned i = 0; i < out.size(); ++i) {
+    auto &s = out[i];
+    auto [it, fresh] = first.try_emplace(s.global, i);
+    if (fresh)
+      continue;
+    auto &base = out[it->second];
+    if (!base.variable && !s.variable && base.others == s.others) {
+      base.step += s.step;
+      base.discard = std::max(base.discard, s.discard);
+      --stores[s.global];
+      s.valid = false;
+    }
+  }
+  llvm::erase_if(out, [&](const GlobalStep &s) { return !s.valid || stores[s.global] != 1; });
   for (const auto &entry : stores) {
     GlobalVariable *g = entry.first;
     bool found = llvm::any_of(out, [&](const GlobalStep &s) { return s.global == g; });
@@ -576,7 +638,73 @@ static void globalResidues(Loop &loop, std::vector<Candidate> &out) {
     }
 }
 
-std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
+// Match the change of a sum of cells to a counter. A symbolic trip
+// factor cancels when the same SSA value increments the caller counter.
+static void correlatedSteps(std::vector<Candidate> &out, Loop &loop,
+                            ScalarEvolution &se, const GlobalStep &effect,
+                            const SCEV *start) {
+  if (effect.discard || (effect.variable && !effect.trip) ||
+      (!effect.variable && effect.others.empty()))
+    return;
+  BasicBlock *latch = loop.getLoopLatch();
+  BasicBlock *before = loop.getLoopPreheader();
+  if (!latch || !before)
+    return;
+  unsigned w = effect.step.getBitWidth();
+  for (PHINode &phi : loop.getHeader()->phis()) {
+    if (!phi.getType()->isIntegerTy(w))
+      continue;
+    APInt scale(w, 1);
+    if (effect.trip) {
+      using namespace PatternMatch;
+      if (!match(phi.getIncomingValueForBlock(latch),
+                 m_c_Add(m_Specific(&phi), m_Specific(effect.trip))))
+        continue;
+    } else {
+      auto step = constantStep(phi, loop);
+      if (!step)
+        continue;
+      scale = *step;
+    }
+    Value *initial = isa<SCEVConstant>(start) ? cast<SCEVConstant>(start)->getValue()
+                                              : cast<SCEVUnknown>(start)->getValue();
+    Candidate c{loop.getHeader(),
+                {{effect.global, scale}, {initial, -scale}, {&phi, -effect.step},
+                 {phi.getIncomingValueForBlock(before), effect.step}},
+                {ConstantRange(APInt(w, 0))}};
+    for (GlobalVariable *g : effect.others) {
+      if (!g->hasInitializer() || !isa<ConstantInt>(g->getInitializer()))
+        return;
+      c.terms.push_back({g, scale});
+      c.terms.push_back({g->getInitializer(), -scale});
+    }
+    out.push_back(std::move(c));
+  }
+}
+
+// Resolve an initializer's store in the calling frame. Other stores or
+// paths that bypass the assignment are handled by the entry check.
+static Value *storedByCall(CallBase &call, GlobalVariable *global) {
+  Function *callee = ir::calledFunction(call);
+  if (!callee || callee->isDeclaration())
+    return nullptr;
+  for (Instruction &i : instructions(*callee)) {
+    auto *store = dyn_cast<StoreInst>(&i);
+    if (!store || store->getPointerOperand()->stripPointerCasts() != global)
+      continue;
+    Value *value = store->getValueOperand();
+    if (value->getType() != global->getValueType())
+      continue;
+    if (auto *arg = dyn_cast<Argument>(value))
+      return ir::calledArgument(call, *arg);
+    if (isa<ConstantInt>(value))
+      return value;
+  }
+  return nullptr;
+}
+
+std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
+                                             Andersen *graph) {
   if (f.isDeclaration())
     return {};
   DominatorTree dt(f);
@@ -586,6 +714,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
   TargetLibraryInfo tli(tlii);
   ScalarEvolution se(f, tli, ac, dt, li);
   std::vector<Candidate> out;
+  Andersen local(f);
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional) {
       remainderCandidates(out, *l, se);
@@ -666,7 +795,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
     if (!additional)
       continue;
     SmallPtrSet<Function *, 8> active;
-    for (auto &effect : globalSteps(f, l, active)) {
+    for (auto &effect : globalSteps(f, l, graph ? *graph : local, active)) {
       if (!effect.valid)
         continue;
       // Initializers are merely proposed starts. Entry checks reject them
@@ -677,7 +806,16 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
       const SCEV *start = initial ? se.getSCEV(initial) : nullptr;
       StoreInst *latest = nullptr;
       LoadInst *snapshot = nullptr;
+      CallBase *initializer = nullptr;
+      Value *assigned = nullptr;
       for (Instruction &i : instructions(f)) {
+        if (auto *call = dyn_cast<CallBase>(&i);
+            call && dt.dominates(call, &l->getHeader()->front()) &&
+            (!initializer || dt.dominates(initializer, call)))
+          if (Value *v = storedByCall(*call, effect.global)) {
+            initializer = call;
+            assigned = v;
+          }
         if (auto *load = dyn_cast<LoadInst>(&i);
             load && load->getPointerOperand()->stripPointerCasts() == effect.global &&
             load->getType() == effect.global->getValueType() &&
@@ -701,6 +839,9 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
       auto proposeStart = [&](const SCEV *start) {
         if (!start || !isa<SCEVConstant, SCEVUnknown>(start))
           return;
+        correlatedSteps(out, *l, se, effect, start);
+        if (!effect.others.empty())
+          return;
         propose(effect.global, start, effect.step, effect.discard, effect.variable);
         if (effect.discard || effect.variable)
           return;
@@ -710,6 +851,8 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional) {
           proposeRemainders(out, *l, effect.global, entry, {effect.step});
       };
       proposeStart(start);
+      if (assigned && se.getSCEV(assigned) != start)
+        proposeStart(se.getSCEV(assigned));
       if (snapshot)
         proposeStart(se.getSCEV(snapshot));
     }

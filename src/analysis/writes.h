@@ -101,7 +101,8 @@ bool volatileAddressUse(const llvm::Use *u);
 bool localAddressCaptured(const llvm::AllocaInst *a);
 
 // Capture proof allowing bounded integer round trips and stores into frame
-// locals whose bytes and addresses cannot be observed.
+// locals whose bytes and addresses cannot be observed, following exact
+// arguments into direct callees.
 bool framePrivateLocal(const llvm::AllocaInst *a);
 
 // Recognize calls using the generic bodyless-call summary. Argument roots

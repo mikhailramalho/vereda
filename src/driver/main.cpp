@@ -145,7 +145,7 @@ static cl::opt<bool> noReachableMemoryLeak(
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
 static cl::opt<bool> deadlockCheck(
-    "deadlock-check", cl::desc("Check for deadlocks (not implemented)"));
+    "deadlock-check", cl::desc("Check for global deadlock under sequential consistency"));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
@@ -412,6 +412,8 @@ static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = n
 static std::string checkFamilies(const Module &m) {
   bool all = property == Property::All;
   SmallVector<StringRef, 12> on;
+  if (deadlockCheck)
+    on.push_back("deadlock");
   if (all && !noAssertions)
     on.push_back("assertions");
   if (property == Property::UnreachCall)
@@ -1068,6 +1070,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         return result;
       };
       auto verdict = decideStep(/*exact=*/false);
+      if (verdict.kind == vereda::solver::Verdict::Violated && !verdict.check->isUnwinding() &&
+          state.terms.refineFloatingPointNaNs())
+        verdict = decideStep(/*exact=*/false);
       bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
       if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
@@ -1318,7 +1323,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
-  const bool threaded = vereda::walker::hasThreads(*fn.getParent()) && !sequentialThreadPrefix;
+  const bool threaded = !sequentialThreadPrefix &&
+                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1340,6 +1346,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     try {
       state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
       if (candidates) {
+        // Try the abstraction once per fresh induction base. Subsequent
+        // walks extend an exact prefix, including the terms in the trace.
+        if (!multiProperty && property == Property::UnreachCall)
+          state->terms.abstractFloatingPoint();
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
@@ -1404,6 +1414,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (candidates && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    walkOpts.deadlockCheck = deadlockCheck;
     walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
@@ -1453,6 +1464,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (c.baseCandidate == SIZE_MAX)
         anyViolated = terms.lor(anyViolated, c.violated);
     solver.push();
+    terms.constrainFloatingPoint();
     solver.addConstraint(terms.solverTerm(anyViolated));
     std::string formula;
     solver.dump(formula);
@@ -1465,6 +1477,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         }))
       return finish(ErrorExit);
     if (dumpSMTOnly) {
+      terms.finishBaseFloatingPoint();
       // Without solving, incremental BMC goes on to the next bound until the
       // walk finishes every loop, which leaves no unwinding check open. It
       // skips only the bounds every open loop's known trip count rules out.
@@ -1568,6 +1581,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                     ((uint64_t(least) - bound + kStep - 1) / kStep) * kStep;
     if (bounded && least <= 2 * uint64_t(bound) &&
         (unlimitedKSteps || next <= maxKStep)) {
+      terms.finishBaseFloatingPoint();
       info() << "Deferring unwinding-only solve until bound " << least << "\n";
       *unwindsAt = least;
       if (checkedCandidate)
@@ -1639,13 +1653,39 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   };
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
-  vereda::solver::Verdict verdict =
-      useIncremental
-          ? vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
-                                   selectViolation, !kInductionParallel &&
-                                                        solverKind == camada::SolverKind::Bitwuzla)
-          : vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
-                                                 onViolated, solverUsed, selectViolation);
+  // A spurious open cut can only defer completion. A program failure, an
+  // unsupported execution or an unknown answer needs the exact query. Never
+  // send an abstract model to the witness or reuse it at a later bound.
+  auto decideBase = [&] {
+    using vereda::solver::Verdict;
+    std::optional<Verdict> trial;
+    if (terms.hasAbstractFloatingPoint()) {
+      auto attempt = [&] {
+        return vereda::solver::decide(terms, checks, false, incrementalBMC,
+                                      [](const auto &, auto &) {});
+      };
+      trial = attempt();
+      if (trial->kind == Verdict::Violated && !trial->check->isUnwinding() &&
+          terms.refineFloatingPointNaNs())
+        trial = attempt();
+    }
+    terms.finishBaseFloatingPoint();
+    if (trial) {
+      if (trial->kind == Verdict::Safe ||
+          (trial->kind == Verdict::Violated && trial->check->boundCut)) {
+        info() << "Base FP abstraction proved safety checks\n";
+        return std::move(*trial);
+      }
+      info() << "Retrying exact base FP checks\n";
+    }
+    if (useIncremental)
+      return vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
+                                    selectViolation, !kInductionParallel &&
+                                                         solverKind == camada::SolverKind::Bitwuzla);
+    return vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
+                                                onViolated, solverUsed, selectViolation);
+  };
+  auto verdict = decideBase();
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))
@@ -1820,12 +1860,13 @@ static int run(int argc, char **argv) {
     errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
     return ErrorExit;
   }
-  for (auto [enabled, flag] : {std::pair{bool(ubDataRaceCheck), "--ub-data-race-check"},
-                              {bool(deadlockCheck), "--deadlock-check"}}) {
-    if (enabled) {
-      errs() << "vereda: " << flag << " is not implemented\n";
-      return ErrorExit;
-    }
+  if (ubDataRaceCheck) {
+    errs() << "vereda: --ub-data-race-check is not implemented\n";
+    return ErrorExit;
+  }
+  if (deadlockCheck && property != Property::All) {
+    errs() << "vereda: --deadlock-check requires --property all\n";
+    return ErrorExit;
   }
   if (freshSolver && incrementalSolver) {
     errs() << "vereda: --fresh-solver conflicts with --incremental-solver\n";
@@ -1917,7 +1958,7 @@ static int run(int argc, char **argv) {
   }
   // Sequential candidates can read loop-header memory directly. Only the
   // SC base walk accounts for intervening writes by other threads.
-  const bool sequentialInduction = kInduction && !vereda::walker::hasThreads(**module);
+  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
   if (kInduction && !sequentialInduction)
     info() << "Threads detected, using bounded SC exploration without induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
@@ -1957,7 +1998,7 @@ static int run(int argc, char **argv) {
   }
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
-  const bool threaded = vereda::walker::hasThreads(**module);
+  const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
   if (!threaded && property == Property::Termination) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
@@ -2553,7 +2594,8 @@ static int run(int argc, char **argv) {
           llvm::any_of(retired, [](bool done) { return !done; }) &&
           hasSafetyStep()) {
         additionalRecurrences = true;
-        auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        auto extra = vereda::analysis::reachableCandidates(
+            *fn, true, false, {property == Property::UnreachCall, multiProperty});
         auto relevantHeader = [&](const auto &c) {
           for (size_t j = 0; j < stepHeaders.size(); ++j)
             if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&

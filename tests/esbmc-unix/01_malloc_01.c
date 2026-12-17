@@ -33,7 +33,7 @@ int main(void)
   pthread_exit(0);
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_01
-// Needs: --deadlock-check --context-bound 1
+// Needs: --context-bound 1
 // RUN: --deadlock-check --context-bound 1
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

@@ -399,7 +399,7 @@ public:
         trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
-    threads = hasThreads(m) && !opts.sequentialThreadPrefix;
+    threads = (opts.deadlockCheck || hasThreads(m)) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -455,6 +455,8 @@ public:
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
+      if (opts.deadlockCheck && atomicRegions)
+        throw Unsupported("deadlock checking inside atomic regions");
       if (atomicRegions)
         for (Function &fn : m)
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
@@ -764,6 +766,8 @@ public:
       // acquisition is also a legal safety prefix; no blocked run completes.
       e.guard = t.land(guard, t.land(valid, free));
       e.value = t.bv(trace.thread + 1, 64);
+      if (opts.deadlockCheck)
+        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(e.guard)), &c});
     } else {
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
     }
@@ -782,6 +786,8 @@ public:
   // Opaque POSIX objects use the same SC state namespace as mutexes.
   // Invalid uses are admission obligations, never assumptions of validity.
   Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (opts.deadlockCheck)
+      throw Unsupported("deadlock checking supports mutexes and joins only");
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
         !c.getType()->isIntegerTy(32))
       throw Unsupported("invalid synchronization signature");
@@ -1317,9 +1323,75 @@ public:
       }
   }
 
+  // A prefix can stop anywhere. Only a genuine wait in the final state
+  // disables a live thread. In particular a failed acquisition's SC read
+  // is unconstrained, so consult the owners after *all* successful events.
+  void checkDeadlock() {
+    Term savedClock = trace.clock;
+    unsigned savedThread = trace.thread;
+    auto restore = llvm::scope_exit([&] {
+      trace.clock = savedClock;
+      trace.thread = savedThread;
+    });
+    std::vector<Term> blocked(workers.size() + 1, t.boolean(false));
+    // These are observations of the final state, after every event clock.
+    trace.clock = t.bv(UINT64_MAX, 64);
+    auto record = [&](unsigned thread, Term guard, const CallBase &call) {
+      blocked[thread] = t.lor(blocked[thread], guard);
+      trace.thread = thread;
+      trace.add(Step::Blocked, guard, ir::location(call), ir::calledFunction(call)->getName());
+    };
+    for (const auto &wait : lockWaits) {
+      Term held = t.boolean(false);
+      for (const auto &owner : mutexCertificates)
+        if (owner.identity == wait.identity)
+          held = t.lor(held, owner.held);
+      record(wait.thread, t.land(wait.guard, held), *wait.call);
+    }
+    for (const auto &join : joins) {
+      unsigned thread = events.events[join.event].thread;
+      Term pending = t.boolean(false);
+      for (unsigned i = 0; i < workers.size(); ++i) {
+        if (thread == i + 1) continue;
+        Term selected = t.eq(join.handle, t.bv(i + 1, join.handle.width()));
+        Term live = t.land(workers[i].guard, t.lnot(events.events[workers[i].end].guard));
+        pending = t.lor(pending, t.land(selected, live));
+      }
+      Term waiting = t.land(join.attempt, t.land(t.lnot(join.guard), pending));
+      record(thread, waiting, *join.call);
+      // Concurrent joins of a single target are outside the admitted dialect.
+      for (const auto &other : joins)
+        if (other.event != join.event)
+          synchronizationInvalid.push_back(t.land(waiting, t.land(other.attempt,
+              t.eq(join.handle, other.handle))));
+    }
+
+    Term stopped = t.lor(mainExited, blocked[0]), any = blocked[0];
+    for (unsigned i = 0; i < workers.size(); ++i) {
+      const auto &worker = workers[i];
+      Term inactive = t.lor(t.lnot(worker.guard), events.events[worker.end].guard);
+      stopped = t.land(stopped, t.lor(inactive, blocked[i + 1]));
+      any = t.lor(any, blocked[i + 1]);
+    }
+    for (size_t exit : processExits)
+      stopped = t.land(stopped, t.lnot(events.events[exit].guard));
+    trace.thread = 0;
+    ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
+    if (auto *scope = threadMain->getSubprogram()) {
+      loc.file = ir::fileName(scope->getFile(), scope);
+      loc.line = scope->getLine();
+    }
+    claim(checks::Property::Deadlock, loc,
+          "deadlock: every live thread is blocked", "", 0, t.land(stopped, any),
+          {threadMain, &lockWaits});
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
+    mainExited = t.boolean(false);
+    for (const auto &r : threadReturns)
+      mainExited = t.lor(mainExited, r.guard);
     threadReturns.clear();
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
@@ -1632,6 +1704,8 @@ public:
     for (auto [guard, pointer] : threadPointers)
       synchronizationInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
+    if (opts.deadlockCheck)
+      checkDeadlock();
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
@@ -3630,8 +3704,8 @@ private:
       bool inside = depth != 0;
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
-      // address nor its provenance leaves the call (only unread private
-      // storage, no return or capturing call, bounded local integer casts),
+      // address nor its provenance leaves the call (only unobserved
+      // private links, ignored arguments, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
       // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
@@ -4824,7 +4898,7 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    unsigned awaitReads = !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
+    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -5141,6 +5215,8 @@ private:
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
       Term obj = mem.object(start), c, x, y;
+      // Each query checks reachability along the entire path so far.
+      // Ask only if the chosen arm can give a concrete non-null object.
       Term offset = mem.offset(start);
       if (!t.constant(offset))
         return false;
@@ -11441,6 +11517,9 @@ private:
   std::vector<std::pair<Term, Term>> mutexObjects;
   struct MutexCertificate { unsigned thread; Term identity, held, initialized; };
   std::vector<MutexCertificate> mutexCertificates;
+  struct LockWait { unsigned thread; Term identity, guard; CallBase *call; };
+  std::vector<LockWait> lockWaits;
+  Term mainExited;
   std::vector<std::pair<size_t, bool>> mutexUses;
   struct SyncObject { Term object, identity; std::string family; uint64_t count, bytes; };
   std::vector<SyncObject> syncObjects;

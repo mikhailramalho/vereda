@@ -18,8 +18,8 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_152_success3
-// Needs: --deadlock-check
 // RUN: --deadlock-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

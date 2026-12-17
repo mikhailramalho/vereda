@@ -1627,8 +1627,18 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     case Instruction::FDiv: {
       auto rounding = roundingFor(mode, ty);
       bool divide = opcode == Instruction::FDiv;
-      result = bits(t.floatingPoint(divide ? Terms::FPOp::Div : Terms::FPOp::Mul,
-          {a, b, rounding}, divide ? s.mkFPDiv(a, b, rounding) : s.mkFPMul(a, b, rounding)), ty);
+      // Zero and unit factors need no significand multiplication. Keep
+      // the exact operation for signed zero, infinities and NaNs without
+      // introducing a function application and its classification axioms.
+      auto simple = [](const std::optional<APFloat> &f) {
+        return f && (f->isZero() || f->isExactlyValue(1.0) || f->isExactlyValue(-1.0));
+      };
+      auto exact = divide ? s.mkFPDiv(a, b, rounding) : s.mkFPMul(a, b, rounding);
+      if (!divide && (simple(x) || simple(y)))
+        result = bits(exact, ty);
+      else
+        result = bits(t.floatingPoint(divide ? Terms::FPOp::Div : Terms::FPOp::Mul,
+                                      {a, b, rounding}, exact), ty);
       break;
     }
     case Instruction::FRem: {
