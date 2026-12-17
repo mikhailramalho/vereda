@@ -7451,12 +7451,9 @@ private:
     // given its pointer operands: the objects they point into become
     // unknown, and so do the globals the program declares without defining,
     // memory outside the program and what pointers stored in any of them
-    // reach; and each global its text names, which a call cannot do. An asm
-    // has no other way to an object of the program but an address it is
-    // given as an integer, and is refused when it is: making every global
-    // unknown made the kernel's port and hypervisor calls, which have the
-    // clobber and no pointer, reach errors no run reaches. Under memory-safety
-    // checking such an asm stays refused: making an object unknown does not
+    // reach. Also include each global its text names and every exposed data
+    // object, whose address the asm may read as an integer. Under memory-safety
+    // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
@@ -7485,18 +7482,20 @@ private:
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
         if (other) {
           written.clear();
-          // An integer as wide as a pointer may be the address of any object
-          // whose address the program took, and nothing here says which
-          // (#1444). A constant one is an address outside the program.
-          unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
-          for (Value *a : c.args()) {
+          for (Value *a : c.args())
             if (a->getType()->isPointerTy())
               written.push_back(enc.value(a));
-            else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
-                     a->getType()->getIntegerBitWidth() >= width)
-              throw Unsupported("inline asm that may write memory at " +
-                                ir::location(c).display());
+          // A clobber can read an address from integer bytes anywhere
+          // in its input graph, including external memory. Pointer edges
+          // omit those bytes. Even a narrow register can hold a low
+          // address, so neither operand type nor width limits exposure.
+          if (opts.induction && mem.hasHistory()) {
+            // A single historical tag represents multiple earlier objects.
+            claim(checks::Property::Unwinding, ir::location(c),
+                  "historical allocation reachable by inline asm", "", 0, guard, {&c, &historyCheck});
+            return t.boolean(false);
           }
+          mem.appendExposedObjects(written);
           SmallVector<StringRef, 8> names;
           ir::asmNames(ia->getAsmString(), names);
           for (StringRef name : names)

@@ -3358,9 +3358,9 @@ static AsmDefiners asmDefiners(Module &m) {
 }
 
 // Read literal data in the target's little-endian order, then decode only
-// x86 NOPs. Keep operand punctuation: splitting expressions into words could
-// accidentally turn a relocation or arithmetic expression into accepted bytes.
-static bool asmDataNops(StringRef statement, const Triple &triple) {
+// x86 NOPs and register POPCNT. Keep operand punctuation so a relocation
+// or arithmetic expression cannot become a sequence of literal bytes.
+static bool asmDataFallsThrough(StringRef statement, const Triple &triple) {
   if (!triple.isX86())
     return false;
   statement = statement.trim();
@@ -3393,6 +3393,18 @@ static bool asmDataNops(StringRef statement, const Triple &triple) {
   } while (true);
   size_t i = 0;
   while (i < bytes.size()) {
+    // F3 [REX] 0F B8 /r. Require a register source and a complete
+    // instruction. Register outputs retain the ordinary fresh-value model.
+    if (bytes[i] == 0xf3) {
+      ++i;
+      if (triple.isArch64Bit() && i < bytes.size() && (bytes[i] & 0xf0) == 0x40)
+        ++i;
+      if (bytes.size() - i < 3 || bytes[i] != 0x0f || bytes[i + 1] != 0xb8 ||
+          bytes[i + 2] < 0xc0)
+        return false;
+      i += 3;
+      continue;
+    }
     size_t start = i;
     while (i < bytes.size() && bytes[i] == 0x66)
       ++i;
@@ -3599,13 +3611,13 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
       std::string first = (glued.empty() ? w[0] : glued).lower();
       // Data where the asm stands is code no one reads here (.byte 0xff,
       // 0xd0 is call *%rax), and so is what any directive but these makes,
-      // literal x86 NOPs and NOP padding aside.
+      // decoded fall-through instructions and NOP padding aside.
       bool sectionDirective = section.update(first, w);
       bool code = !section.away(*c->getFunction()) || section.alternative();
       if (!sectionDirective && first[0] == '.' && code &&
           !is_contained<StringRef>({".align", ".balign", ".p2align", ".att_syntax", ".globl",
                                     ".global", ".type", ".size"}, StringRef(first)) &&
-          !asmDataNops(statement, m.getTargetTriple()) &&
+          !asmDataFallsThrough(statement, m.getTargetTriple()) &&
           !(first == ".skip" && asmNopPadding(statement, numericLabels,
                                               m.getTargetTriple().isX86())))
         indirect = true;
