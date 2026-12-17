@@ -342,23 +342,6 @@ bool writesNothing(StringRef name, unsigned args) {
 
 namespace {
 
-bool copiedInitialisation(const Value *root) {
-  SmallVector<const Value *, 8> work{root};
-  SmallPtrSet<const Value *, 16> seen;
-  while (!work.empty()) {
-    const Value *v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    if (isa<LoadInst, Argument, CallBase>(v))
-      return true;
-    if (isa<PHINode, SelectInst, CastInst, FreezeInst>(v))
-      for (const Value *op : cast<Instruction>(v)->operands())
-        if (!isa<BasicBlock>(op))
-          work.push_back(op);
-  }
-  return false;
-}
-
 // A scalar type alone does not exclude provenance: an integer load or a
 // ptrtoint followed by arithmetic can carry an object ID into memory. Only
 // expressions built from literal/fresh scalars and SSA operations on them
@@ -451,22 +434,14 @@ struct Writes {
     if (auto *s = dyn_cast<StoreInst>(&inst)) {
       result.directStoresOnly &= !inCallee;
       result.stores.push_back(s);
-      result.scalarOnly &= s->getValueOperand()->getType()->isIntegerTy() ||
-                           s->getValueOperand()->getType()->isFloatingPointTy();
-      result.mayCopyInitialisation |= copiedInitialisation(s->getValueOperand());
       targets.push_back(s->getPointerOperand());
     }
     else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= a->getValOperand()->getType()->isIntegerTy() ||
-                           a->getValOperand()->getType()->isFloatingPointTy();
       targets.push_back(a->getPointerOperand());
     }
     else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-      result.mayStoreProvenance = true;
       result.directStoresOnly = false;
-      result.scalarOnly &= x->getNewValOperand()->getType()->isIntegerTy();
       targets.push_back(x->getPointerOperand());
     }
     else if (auto *c = dyn_cast<CallBase>(&inst))
@@ -577,7 +552,6 @@ struct Writes {
             targets.push_back(g);
       }
       result.asmEffects = true;
-      result.asmExternal |= other;
       result.directStoresOnly = false;
       return;
     }
@@ -642,9 +616,6 @@ struct Writes {
     }
     if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
-      bool copy = isa<AnyMemTransferInst>(c) || name == "memcpy" || name == "memmove";
-      result.scalarOnly &= !copy;
-      result.mayCopyInitialisation |= copy;
       targets.push_back(c.getArgOperand(0));
       return;
     }
@@ -1010,14 +981,6 @@ LoopWrites scan(const Loop &l) {
     for (const Instruction &inst : instructions(*f))
       w.instruction(inst, true);
   }
-  // Do this only after discovering all callees and call sites. In particular,
-  // a scalar first actual cannot hide a pointer-derived second actual.
-  Callers callers;
-  for (const CallBase *c : w.callSites)
-    callers[ir::calledFunction(*c)].push_back(c);
-  for (const StoreInst *s : w.result.stores)
-    w.result.mayStoreProvenance |=
-        storedProvenance(s->getValueOperand(), l.getHeader()->getParent(), callers);
   if (w.result.asmEffects || w.result.externalEffects || w.result.usesMappedRoots ||
       !w.result.pointerRoots.empty() || !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
@@ -1133,7 +1096,10 @@ HeaderWrites headerWrites(const Loop &loop) {
       if (selfByteCopy(*s))
         return;
       stores.push_back(s);
-      writes.addsEdges |= !s->getValueOperand()->getType()->isIntegerTy();
+      // Scalar stores still need a provenance proof after collecting all
+      // callers. A float bitcast from pointer bits can carry an edge too.
+      Type *type = s->getValueOperand()->getType();
+      writes.addsEdges |= !type->isIntegerTy() && !type->isFloatingPointTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
       writes.addsEdges = true;

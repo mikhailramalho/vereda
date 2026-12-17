@@ -81,20 +81,12 @@ struct LoopWrites {
   bool usesMappedRoots = false;
   // Inline asm needs a pointer-closed header havoc, including external state.
   bool asmEffects = false;
-  bool asmExternal = false;
   // A generic bodyless call also changes external memory. Its argument roots
   // are validated separately. Readonly calls need no havoc.
   bool externalEffects = false;
   // Complete direct store destinations, when no other write can occur.
   llvm::SmallVector<const llvm::StoreInst *, 4> stores;
   bool directStoresOnly = true;
-  bool scalarOnly = true;
-  // Integer-typed stores can still copy pointer provenance. Generic external
-  // header havoc requires that the loop cannot introduce such pointer edges.
-  // Fresh scalar nondeterminism and callee formals proved scalar at every
-  // loop call site do not introduce edges.
-  bool mayStoreProvenance = false;
-  bool mayCopyInitialisation = false;
 };
 
 // Recognize a full-width integer round trip bounded within one static local.
@@ -117,18 +109,9 @@ bool framePrivateLocal(const llvm::AllocaInst *a);
 // and special model helpers are excluded, even with readonly attributes.
 bool inductionExternal(const llvm::CallBase &c);
 
-// Collect the complete write set before selecting the effect policy. With
-// known objects only, retain the existing local/allocation/lifetime and
-// readonly-call handling. Unplaced roots require runtime validation and
-// reject allocation/lifetime effects and recursion. Callee formals map through
-// every direct call site. Full-width integer addresses require fixed storage
-// with every intermediate offset bounded within that storage. Address phis
-// require every incoming root and reject cycles. Fixed-slot loads require
-// runtime target closure and slot-stability validation; integer conversions
-// of their targets remain refused. Resolved objects are havocked in full,
-// just like direct known-object writes.
-// Unknown writes always reject. Copies are not scalar-only and may reset
-// initialization, as can copied load/argument results.
+// Check bounded termination certificates only. The walker needs exposed
+// destinations and affine store candidates here. HeaderWrites determines
+// the full memory effect even when a certificate applies.
 LoopWrites loopWrites(const llvm::Loop &l);
 
 } // namespace vereda::analysis
