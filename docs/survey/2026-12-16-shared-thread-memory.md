@@ -142,4 +142,18 @@ runners and normal limits for owned tests. Its longer atomic CORE cases also
 pass. Complete ctest summary lines and each before/after result are recorded in
 REPORT.md. Exported violation witnesses were not independently validated.
 
+The main merge preserves finite clock domains, balanced atomic intervals,
+no-trace await loops and POSIX synchronization alongside symbolic byte events.
+Local-source pruning and forwarding now require aliasing; both initial-value
+paths exclude later enabled aliasing local writes. Coalescing remains before
+all SC constraints, and source clocks use the narrowed clock width while every
+event retains its range constraint. Four safe/false pairs exercise disjoint
+local stores and initial reads in ordinary, atomic, mutex and heap cases at
+32 and 64 bits; native replays confirm every false twin (32-bit via qemu-i386).
+The clock-rank test and the 543-test concurrency selection finish without
+failures (384 passed, 159 expected skips). The full suite under an address-space
+cap records 7,176 passes, 247 expected skips and nine failures. Eight sanitizer
+replays pass when the cap is removed; the remaining test passes under the cap
+after its frontend invocation is given the configured verifier binary.
+
 Follow-up issues: none

@@ -250,10 +250,13 @@ std::shared_ptr<TransitionAnalysis> transitionAnalysis(
 // it, appends that to out, and goes on after the loop from the iteration's
 // exits, which over-approximate every way out of the loop. The safety step
 // supplies the same header write set, provenance havoc and pointer choices.
+// Only ranking supplies pure helpers, audited for deterministic integer
+// returns with no side effects, blocking paths or nondeterministic calls.
 llvm::Error transitions(llvm::Function &entry, const llvm::BasicBlock &header,
                         const Options &opts, encode::Encoder &enc, memory::Memory &mem,
                         checks::Checks &checks, Trace &trace, std::vector<Transition> &out,
-                        TransitionAnalysis *analysis = nullptr);
+                        TransitionAnalysis *analysis = nullptr,
+                        llvm::ArrayRef<llvm::Function *> pure = {});
 
 // A prefix-free transition for the ranking prover. Integer
 // inputs defined outside it are fresh roots, including enclosing-loop phis;

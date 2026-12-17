@@ -1,8 +1,6 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
 // RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
-// MODE: FUTURE
-// Vereda: verdict FAILED
-// Currently UNKNOWN: the bounded walk reports a failed unwinding assertion.
+// MODE: CORE
 // EXPECT: ^A linear ranking bounds every continuing iteration of each remaining loop$
 // EXPECT: ^TRUE$
 // The ordinary call transition must preserve next's stride and the even

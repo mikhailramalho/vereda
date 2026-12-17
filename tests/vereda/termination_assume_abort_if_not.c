@@ -1,8 +1,6 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 3
 // RUN: -m64 --property-file %S/properties/termination.prp --unwind 3
-// MODE: FUTURE
-// Vereda: verdict FAILED
-// Currently UNKNOWN: the bounded walk reports a failed unwinding assertion.
+// MODE: CORE
 // EXPECT: ^TRUE$
 // The guard helper's finite abort path constrains entry to the loop.
 // Ranking needs that interprocedural prefix constraint (#1912).

@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --unwind 1
 // RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: ^TRUE$
 static unsigned state;
 static unsigned descend(unsigned n) {

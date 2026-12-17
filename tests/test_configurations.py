@@ -444,7 +444,11 @@ class WorkflowBaseline(unittest.TestCase):
             if args[:2] == ["run", "list"]:
                 if args[args.index("--commit") + 1] == os.environ["CACHED_COMMIT"]:
                     print("17")
+                elif args[args.index("--commit") + 1] == os.environ.get("NO_STATS_COMMIT"):
+                    print("18")
             elif args[:2] == ["run", "download"]:
+                if args[2] == "18":
+                    sys.exit(1)
                 name = args[args.index("-n") + 1]
                 if name == os.environ.get("MISSING_ARTIFACT"):
                     sys.exit(1)
@@ -550,6 +554,11 @@ class WorkflowBaseline(unittest.TestCase):
         self.env["MISSING_ARTIFACT"] = "regress-stats"
         self.assertEqual(self.select(), "")
         self.assertFalse((self.root / "base-stats").exists())
+
+    def test_run_without_stats_walks_back_without_reusing_old_binary(self):
+        self.env["NO_STATS_COMMIT"] = self.commit("new-test.c", "int new_test;\n")
+        self.assertEqual(self.select(), "found=true\n")
+        self.assertFalse((self.base / "build/vereda").exists())
 
     def test_missing_binary_keeps_matching_stats_and_builds_base(self):
         self.env["MISSING_ARTIFACT"] = "vereda"

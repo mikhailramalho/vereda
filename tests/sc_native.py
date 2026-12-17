@@ -281,3 +281,27 @@ __attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
         assert result.returncode == (0 if safe else 42), (name, result.returncode, result.stderr)
         assert "Sanitizer" not in result.stderr, (name, result.stderr)
         print(name, "native shared pointer replay", result.returncode)
+
+    # Optional benchmark sources use their actual POSIX rendezvous to force
+    # all participants past the barrier, and choose the violating input.
+    # CMake's portable native suite needs no external benchmark checkout.
+    for filename in sys.argv[2:]:
+        source = Path(filename).resolve()
+        hooks = Path(temp) / "posix_benchmark_hooks.c"
+        hooks.write_text(r"""
+#include <stdlib.h>
+int __VERIFIER_nondet_int(void) { return 1; }
+__attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
+                                           unsigned line, const char *function) {
+  _Exit(42);
+}
+""")
+        exe = str(Path(temp) / "posix_benchmark")
+        subprocess.run([clang, "-g", "-fsanitize=address,undefined", "-pthread",
+                        str(source), str(hooks), "-o", exe], check=True, timeout=30)
+        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+                                env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
+                                     "ASAN_OPTIONS": "detect_leaks=0"})
+        assert result.returncode == 42, (source.name, result.returncode, result.stderr)
+        assert "Sanitizer" not in result.stderr, (source.name, result.stderr)
+        print(source.name, "native forced POSIX rendezvous", result.returncode)
