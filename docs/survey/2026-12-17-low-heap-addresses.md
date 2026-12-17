@@ -76,33 +76,47 @@ integer and compares integers obtained from two loaded pointers. Looking
 only for direct integer casts of allocation results would miss address
 observations through calls and memory.
 
-## Paired checks after the layout change
+## Ordinary layout and heap overflow checks
 
-The two s3c-hwmon programs again timed out on cef239961. With the
-revised layout both reached ldv_error at bound 1, in 0.71 seconds for
-commit-tester and 32.35 seconds for the validator.
+The benchmark run on 65ce8221e measured a 32_floppy slowdown from
+41.60 to 112.79 seconds. This program models allocations with globals.
+Constructing the one-past term with its base and publishing layout
+before base rows restored the ordinary order of solver terms. In a
+local comparison the original took 71.91 seconds, the changed order
+193.86 and the restored order 71.42.
 
-Each row below is a pair of runs against cef239961 with the same test
-flags. All verdicts matched. Times are in seconds. The harness sums
-reported solver times, which can exceed elapsed time for multiple
-properties.
+The same benchmark run saw github_223 peak memory rise from 645 to
+1083 MB. Restoring the ordinary order alone left the local peak at
+1073 MB. Replacing the constant upper bound on fixed-size heap bases
+with the original unsigned addition overflow check reduced it to
+531 MB in isolation. Both checks enforce the same non-wrapping bound.
 
-| Test | Main solve | Revised solve | Main wall | Revised wall |
-| --- | ---: | ---: | ---: | ---: |
-| incremental-26 | 76.01 | 104.63 | 96.39 | 129.70 |
-| 26_exStbKey | 21.98 | 21.76 | 22.53 | 22.33 |
-| lib_sin_false | 8.60 | 8.65 | 4.93 | 4.98 |
-| sc_shared_heap_forward_safe | 0.24 | 0.27 | 5.73 | 5.28 |
+## Paired checks after both changes
 
-Three elapsed times are within 10% of main. For constant heap sizes
-a comparison against the maximum base that fits avoids a symbolic
-overflow check. This reduced the shared heap solver time from 0.62
-to 0.27 seconds. The remaining incremental-26 cost in #2056 is 35%
-elapsed and 38% in the solver. Tracking the first ordinary base without
-projecting page offsets cost 171.09 seconds versus 107.73 on f105c1e66.
-A separate Boolean range choice also failed to recover the remaining
-time. Trying an ordinary-only query before the full layout would
-require rechecking negative answers and maintaining two sets of
-incremental assumptions, so this design retains one query.
+The two s3c-hwmon programs again timed out on cef239961. With both
+changes they reached ldv_error at bound 1 in 4.82 seconds for
+commit-tester and 28.55 seconds for the validator.
+
+Each row below compares runs against cef239961 with the same flags.
+All verdicts matched. The harness sums reported solver times, which
+can exceed elapsed time for multiple properties.
+
+| Test | Main solve s | PR solve s | Main wall s | PR wall s | Main peak MB | PR peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32_floppy | 69.16 | 68.51 | 72.35 | 75.92 | 2113 | 2098 |
+| github_223 | 89.08 | 81.85 | 89.55 | 86.05 | 640 | 507 |
+| incremental-26 | 81.21 | 113.52 | 106.98 | 144.66 | 1122 | 1091 |
+| 26_exStbKey | 24.09 | 24.29 | 24.67 | 24.92 | 739 | 738 |
+| lib_sin_false | 8.32 | 8.24 | 4.78 | 4.73 | 322 | 322 |
+| sc_shared_heap_forward_safe | 0.26 | 0.28 | 6.04 | 4.68 | 125 | 143 |
+
+Five tests finished within 5% of main's elapsed time or faster. The
+remaining incremental-26 cost in #2056 is 35% elapsed and 40% in the
+solver. Tracking the first ordinary base without projecting page
+offsets cost 171.09 seconds versus 107.73 on f105c1e66. A separate
+Boolean range choice also failed to recover the remaining time.
+Trying an ordinary-only query before the full layout would require
+rechecking negative answers and maintaining two sets of incremental
+assumptions, so this design retains one query.
 
 Follow-up issues: none

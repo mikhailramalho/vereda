@@ -103,8 +103,8 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 }
 // Each range grows independently, leaving one-past addresses unique.
 // A reused slot already fits its range and advances neither end.
-void Memory::place(const Object &o, Term reused) {
-  Term b = o.base, e = t.add(b, o.size);
+void Memory::place(const Object &o, Term reused, Term past) {
+  Term b = o.base;
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   // The first ordinary base bounds even a low object spanning several
   // pages. Before that base exists, an ordinary object must also clear
@@ -126,16 +126,13 @@ void Memory::place(const Object &o, Term reused) {
     Term below = contained ? t.boolean(true) : t.lor(empty, t.ult(lowPast, firstHigh));
     room = t.ite(low, t.land(t.ugt(within, lowEnd), below), room);
   }
-  // For a fixed heap size non-wrapping addition is just a constant
-  // upper bound on the base in both ranges.
-  Term fits = o.kind == Kind::Heap && t.constant(o.size)
-                  ? t.ule(b, t.bvnot(o.size))
-                  : t.lnot(t.uaddo(b, o.size));
-  Term fresh = t.land(room, fits);
+  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
   Term layout = t.lor(reused, fresh);
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
+  if (!past)
+    past = t.add(b, o.size);
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
     lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
@@ -144,7 +141,7 @@ void Memory::place(const Object &o, Term reused) {
     firstHigh = t.ite(t.land(empty, high), b, firstHigh);
     emptyHigh = t.land(empty, t.lnot(high));
   }
-  end = t.ite(high, e, end);
+  end = t.ite(high, past, end);
 }
 
 void Memory::ensureLayout(uint64_t id) {
@@ -301,6 +298,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   t.layoutBase(b);
   baseToObj[b.id()] = id;
+  // Build the endpoint alongside its base, keeping the term order of
+  // ordinary layouts independent of the low heap range.
+  Term past = t.add(b, size);
   if (kind != Kind::Code)
     for (Term a : codeAddresses)
       t.addConstraint(t.implies(exists,
@@ -364,9 +364,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  place(objects.back(), reused, past);
   if (allBaseRows)
     pinBase(id);
-  place(objects.back(), reused);
   if (reuse) {
     Term old = t.select(freed->heapLive, b);
     freed->heapLive = t.store(freed->heapLive, b,

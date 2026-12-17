@@ -700,7 +700,7 @@ private:
     const llvm::DIType *rootDebugType = nullptr;
   };
 
-  void place(const Object &o, encode::Term reused);
+  void place(const Object &o, encode::Term reused, encode::Term past = {});
 
   encode::Terms &t;
   camada::SMTSolver &s;
