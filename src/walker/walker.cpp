@@ -2922,6 +2922,11 @@ private:
     if (threads) return; // Shared event locations stay in source object/offset space.
     if (unsigned bits = ownsArrays(v, dl)) {
       mem.own(st, p, bits);
+      // An arbitrary header pointer can name even an unexposed array
+      // at any byte offset. Keep the source storage intact for those
+      // indirect reads and writes throughout the inductive step.
+      if (opts.induction)
+        return;
       if (const FieldLayout *fields = fieldLayout(v, dl))
         mem.ownFields(st, p, fields->stride, fields->fields);
     }
