@@ -2969,7 +2969,13 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   llvm::DenseMap<uint64_t, size_t> differ;
   std::vector<std::tuple<Key, const State::Cell *, const State::Cell *>> diffs;
   CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
-    if (++differ[k.first] == MaxChoices + 1)
+    // When just one arm still has the byte and the shared arrays differ,
+    // joining byte by byte reads the other array at every such address.
+    // Flush the object first so one array choice retains all intervening
+    // writes, including symbolic writes that might alias any of its bytes.
+    bool shared = !a.separate.find({k.first, 0}) && !b.separate.find({k.first, 0});
+    bool readOther = (!x || !y) && shared && (a.data != b.data || a.prov != b.prov);
+    if (readOther || ++differ[k.first] == MaxChoices + 1)
       moved.insert(k.first);
     diffs.emplace_back(k, x, y);
   });
