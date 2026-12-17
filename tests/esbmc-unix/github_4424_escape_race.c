@@ -36,5 +36,3 @@ int main(void)
 // Needs: --ub-data-race-check
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none
