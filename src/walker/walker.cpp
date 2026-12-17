@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "ir/mutex.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 
@@ -603,61 +604,6 @@ public:
 
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
-  // A constant initializer can give a global an anonymous LLVM aggregate.
-  // Follow aliases, qualifiers and wrappers occupying one whole object.
-  static bool globalMutex(const GlobalVariable &g) {
-    Type *storage = g.getValueType();
-    // A sole field at offset zero occupies the same opaque object. Never
-    // admit adjacent fields, whose ordinary accesses need separate ranges.
-    while (auto *wrapper = dyn_cast<StructType>(storage)) {
-      if (mutexType(storage)) return true;
-      if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
-        break;
-      storage = wrapper->getElementType(0);
-    }
-    if (!g.getValueType()->isStructTy()) return false;
-    SmallVector<DIGlobalVariableExpression *, 1> vars;
-    g.getDebugInfo(vars);
-    if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
-    const DIType *type = vars.front()->getVariable()->getType();
-    bool mutex = false;
-    SmallPtrSet<const DIType *, 8> seen;
-    while (type && seen.insert(type).second) {
-      if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
-        if (mutex) break;
-        if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
-            wrapper->getElements().size() != 1)
-          return false;
-        auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
-        if (!member || member->getTag() != dwarf::DW_TAG_member ||
-            member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
-          return false;
-        type = member->getBaseType();
-        continue;
-      }
-      auto *derived = dyn_cast<DIDerivedType>(type);
-      if (!derived) return false;
-      switch (derived->getTag()) {
-      case dwarf::DW_TAG_typedef:
-        mutex |= derived->getName() == "pthread_mutex_t";
-        break;
-      case dwarf::DW_TAG_const_type:
-      case dwarf::DW_TAG_volatile_type:
-        break;
-      default:
-        return false;
-      }
-      type = derived->getBaseType();
-    }
-    return mutex && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() ==
-        g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
-  }
-
-  static bool defaultMutex(const GlobalVariable &g) {
-    return g.hasInitializer() && g.getInitializer()->isNullValue() &&
-           !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() && globalMutex(g);
-  }
-
   static bool syncStorageType(Type *ty) {
     auto *type = dyn_cast<StructType>(ty);
     return type && type->hasName() &&
@@ -744,7 +690,7 @@ public:
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
-      if (defaultMutex(g)) {
+      if (ir::defaultMutex(g)) {
         Term p = mem.global(&g);
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
@@ -779,7 +725,7 @@ public:
       if (mem.globalIfAny(&g) == p) global = &g;
     auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
     if (global) {
-      if (!defaultMutex(*global))
+      if (!ir::defaultMutex(*global))
         throw Unsupported("mutex needs a default static initializer");
     } else if (field) {
       stackMutexUses.push_back({p, guard, trace.clock});
@@ -911,7 +857,7 @@ public:
         "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
         "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
         "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
-        "__vereda_sync_barrier_resume"}, name))
+        "__vereda_sync_barrier_resume", "__vereda_sync_barrier_destroy"}, name))
       throw Unsupported("unsupported synchronization operation " + name.str());
     unsigned args = init ? (cond ? 2 : 3) : (resume || condStart || condResume) ? 2 : 1;
     if (c.arg_size() != args ||
@@ -1032,7 +978,14 @@ public:
       synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
       e.kind = concurrency::Event::RMW;
       e.readValue = old;
-      if (barrier) {
+      if (name == "__vereda_sync_barrier_destroy") {
+        // No thread may be blocked: every arrival so far completed its
+        // group. Marking the state uninitialized rejects any later wait
+        // or destruction; a later init conflicts with the earlier uses.
+        valid = t.land(valid, t.eq(t.urem(t.extract(old, 31, 0), found->count), t.bv(0, 32)));
+        synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+        e.value = t.bv(uint64_t(-1), 64);
+      } else if (barrier) {
         synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
         e.value = t.add(old, t.bv(1, 64));
         result = t.extract(old, 31, 0);
@@ -1222,7 +1175,7 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || globalMutex(*g)))
+    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || ir::globalMutex(*g)))
       return true;
     if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
     if (any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); })) return true;
@@ -8122,7 +8075,8 @@ private:
           is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
         return otherSyncCall(c, name, guard, st);
       bool syncModel = is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
-          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait"}, name);
+          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait",
+          "pthread_barrier_destroy"}, name);
       if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
       if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
