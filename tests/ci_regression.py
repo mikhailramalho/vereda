@@ -122,6 +122,44 @@ class RegressionCI(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing shard"):
             ci.merge(args)
 
+    def test_collect_partial_stats_without_passing_gate(self):
+        plan = self.plan()
+        path = self.work / "plan.json"
+        ci.write(path, plan)
+        results = self.results(plan)
+        # A package-install failure leaves no report or stats for this shard.
+        import shutil
+        shutil.rmtree(results / "1")
+        # A failing shard's completed measurements remain useful too.
+        report = ci.read(results / "0/report.json")
+        report["ok"] = False
+        ci.write(results / "0/report.json", report)
+        args = argparse.Namespace(plan=path, results=results, output=self.work / "partial")
+        with redirect_stdout(io.StringIO()):
+            ci.collect(args)
+        self.assertEqual(len(list(args.output.glob("*.json"))), 15)
+        for source in results.glob("*/stats/*.json"):
+            self.assertEqual(ci.read(source), ci.read(args.output / source.name))
+        with self.assertRaisesRegex(ValueError, "missing shard"):
+            ci.merge(args)
+
+    def test_collect_rejects_empty_and_duplicate_stats(self):
+        plan = self.plan()
+        path = self.work / "plan.json"
+        ci.write(path, plan)
+        results = self.work / "results"
+        results.mkdir()
+        args = argparse.Namespace(plan=path, results=results, output=self.work / "partial")
+        with self.assertRaisesRegex(ValueError, "no shard statistics"):
+            ci.collect(args)
+        results.rmdir()
+        self.results(plan)
+        source = next(results.glob("*/stats/*.json"))
+        ci.write(source.with_name("duplicate.json"), ci.read(source))
+        with self.assertRaisesRegex(ValueError, "duplicate stats"):
+            ci.collect(args)
+        self.assertFalse(args.output.exists())
+
     def test_merge_rejects_missing_stats(self):
         test = self.fixture()
         plan = dict(tests=[test], shards=[[test["name"]]])

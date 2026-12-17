@@ -171,6 +171,60 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
+// Project completed subloops out of the latch, then exponentiate the
+// simultaneous affine update x -> A*x + b by squaring. SCEV does the
+// modular arithmetic. Restrict variable coefficients to constants so
+// composition keeps the representation linear in the number of inputs.
+static ValueToSCEVMapTy finalValues(ScalarEvolution &se, const Loop *l, APInt count) {
+  ValueToSCEVMapTy state, step;
+  for (PHINode &phi : l->getHeader()->phis()) {
+    if (!phi.getType()->isIntegerTy())
+      return ValueToSCEVMapTy();
+    auto *u = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
+    if (!u)
+      continue; // The walker already evaluates ordinary recurrences.
+    if (u->getValue() != &phi)
+      return ValueToSCEVMapTy();
+    state[&phi] = se.getSCEV(phi.getIncomingValueForBlock(l->getLoopPreheader()));
+    step[&phi] = se.getSCEVAtScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+  }
+  if (state.empty())
+    return state;
+
+  auto linear = [&](const SCEV *e) {
+    if (se.isLoopInvariant(e, l))
+      return true;
+    if (auto *m = dyn_cast<SCEVMulExpr>(e); m && m->getNumOperands() == 2 &&
+                                            isa<SCEVConstant>(m->getOperand(0)))
+      e = m->getOperand(1);
+    auto *u = dyn_cast<SCEVUnknown>(e);
+    return u && state.contains(u->getValue());
+  };
+  for (auto &[phi, e] : step) {
+    if (auto *a = dyn_cast<SCEVAddExpr>(e)) {
+      if (!all_of(a->operands(), linear))
+        return ValueToSCEVMapTy();
+    } else if (!linear(e))
+      return ValueToSCEVMapTy();
+  }
+
+  auto apply = [&](ValueToSCEVMapTy &values) {
+    SCEVParameterRewriter rewrite(se, values);
+    ValueToSCEVMapTy result;
+    for (auto &[phi, e] : step)
+      result[phi] = rewrite.visit(e);
+    return result;
+  };
+  while (!count.isZero()) {
+    if (count[0])
+      state = apply(state);
+    count.lshrInPlace(1);
+    if (!count.isZero())
+      step = apply(step);
+  }
+  return state;
+}
+
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
@@ -293,6 +347,24 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
     return std::nullopt;
+  // Only skip the representative walk when no instruction can observe
+  // intermediate states. Require a finite exact count for every subloop.
+  if (auto *n = dyn_cast<SCEVConstant>(sum.trips);
+      n && n->getAPInt().ugt(Summary::UnrolledChecks) &&
+      body.reads.empty() && body.writes.empty() &&
+      all_of(l->blocks(), [](BasicBlock *bb) {
+        return none_of(*bb, [](Instruction &i) { return isa<CallBase>(i); });
+      })) {
+    auto finite = [&](const Loop *sub) {
+      return sub->getExitingBlock() == sub->getHeader() &&
+             isa<SCEVConstant>(se.getExitCount(sub, sub->getHeader()));
+    };
+    if (all_of(l->getLoopsInPreorder(), finite)) {
+      sum.finalValues = finalValues(se, l, n->getAPInt());
+      if (!sum.finalValues.empty())
+        return sum;
+    }
+  }
   // Recognise a deterministic modular fold independently of SCEV. The
   // representative iteration need not know its partial total: nothing in
   // the body may observe it except this wrapping add/subtract. Calls and

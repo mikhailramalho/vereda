@@ -1,0 +1,193 @@
+// SC clock compression preserves all six orders of two two-event threads,
+// disabled-event chains across rank-width boundaries, and atomic prefixes.
+#undef NDEBUG
+#include "concurrency/events.h"
+#include <camada/solvers/bitwuzlasolver.h>
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <string>
+
+using namespace vereda;
+using concurrency::Event;
+using concurrency::Events;
+
+int main() {
+  // Initialization and overwritten/future writes are impossible sources even
+  // when an intervening write is conditional. Check both control-flow arms.
+  for (bool overwrite : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    ledger.initial = {{x, t.bv(0, 32), 32}};
+    for (unsigned i = 0; i < 4; ++i)
+      ledger.events.push_back({i == 2 ? Event::Read : Event::Write, 0, i,
+          t.boolean(i != 1 || overwrite),
+          t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+          x, i == 2 ? read : t.bv(i == 3 ? 99 : i + 1, 32), 32});
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(read, t.bv(overwrite ? 2 : 1, 32));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
+  // A foreign write can intervene without protection, and after a region has
+  // ended. Neither case may forward the earlier local value to the read.
+  for (bool protectedWrite : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    ledger.initial = {{x, t.bv(0, 32), 32}};
+    for (unsigned i = 0; i < 5; ++i) {
+      auto kind = i == 0 ? (protectedWrite ? Event::AtomicBegin : Event::Local) :
+                  i == 2 ? (protectedWrite ? Event::AtomicEnd : Event::Local) :
+                  i == 3 ? Event::Read : Event::Write;
+      ledger.events.push_back({kind, i == 4 ? 1u : 0u, i, t.boolean(true),
+          t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+          x, i == 3 ? read : t.bv(i == 4 ? 2 : 1, 32), 32});
+    }
+    std::array<unsigned, 5> order{0, 1, 2, 4, 3};
+    for (unsigned i = 1; i < 5; ++i)
+      t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
+                            ledger.events[order[i]].clock));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(read, t.bv(2, 32));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
+  // A foreign write may precede or follow a closed region, and may only
+  // precede an open one. A conditional local write forwards only when enabled.
+  for (bool closed : {false, true}) for (bool written : {false, true}) {
+    for (unsigned foreignPosition = 0; foreignPosition < 5; ++foreignPosition) {
+      camada::BitwuzlaSolver s;
+      encode::Terms t(s);
+      Events ledger;
+      auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+      ledger.initial = {{x, t.bv(0, 32), 32}};
+      for (unsigned i = 0; i < 5; ++i) {
+        auto kind = i == 0 ? Event::AtomicBegin : i == 2 ? Event::Read :
+                    i == 3 ? Event::AtomicEnd : Event::Write;
+        ledger.events.push_back({kind, i == 4 ? 1u : 0u, i,
+            t.boolean(i == 1 ? written : i == 3 ? closed : true),
+            t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+            x, i == 2 ? read : t.bv(i == 4 ? 9 : 1, 32), 32});
+      }
+      std::vector<unsigned> order{0, 1, 2, 3};
+      order.insert(order.begin() + foreignPosition, 4);
+      for (unsigned i = 1; i < 5; ++i)
+        t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
+                              ledger.events[order[i]].clock));
+      concurrency::sequentiallyConsistent(t, ledger);
+      if (foreignPosition != 0 && !(closed && foreignPosition == 4)) {
+        assert(encode::checked(s, s.checkSatAssuming({})) == camada::CheckResult::UNSAT);
+        continue;
+      }
+      auto expected = t.eq(read, t.bv(written ? 1 : foreignPosition == 0 ? 9 : 0, 32));
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+             camada::CheckResult::SAT);
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+             camada::CheckResult::UNSAT);
+    }
+  }
+  for (unsigned count : {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    for (unsigned i = 0; i < count; ++i)
+      ledger.events.push_back({Event::Local, 0, i, t.boolean(i == 0 || i + 1 == count),
+          t.symbol("clock_" + std::to_string(i), s.mkBVSort(64))});
+    concurrency::sequentiallyConsistent(t, ledger);
+    assert(encode::checked(s, s.checkSatAssuming({})) == camada::CheckResult::SAT);
+  }
+
+  std::array<unsigned, 4> order{0, 1, 2, 3};
+  unsigned schedules = 0;
+  do {
+    auto position = [&](unsigned event) {
+      return std::find(order.begin(), order.end(), event) - order.begin();
+    };
+    if (position(0) > position(1) || position(2) > position(3)) continue;
+    ++schedules;
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), y = t.bv(2, 64);
+    auto a = t.symbol("a", s.mkBVSort(32)), b = t.symbol("b", s.mkBVSort(32));
+    ledger.initial = {{x, t.bv(0, 32), 32}, {y, t.bv(0, 32), 32}};
+    for (unsigned i = 0; i < 4; ++i) {
+      auto object = i == 0 || i == 3 ? x : y;
+      auto value = i == 1 ? a : i == 3 ? b : t.bv(1, 32);
+      ledger.events.push_back({i % 2 ? Event::Read : Event::Write, i / 2, i,
+          t.boolean(true), t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+          object, value, 32});
+    }
+    // Fix relative order only, leaving ranks free. The independent SC
+    // interpreter below computes the two observations for this schedule.
+    for (unsigned i = 1; i < 4; ++i)
+      t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
+                            ledger.events[order[i]].clock));
+    concurrency::sequentiallyConsistent(t, ledger);
+    unsigned xv = 0, yv = 0, av = 0, bv = 0;
+    for (unsigned event : order) {
+      if (event == 0) xv = 1;
+      if (event == 1) av = yv;
+      if (event == 2) yv = 1;
+      if (event == 3) bv = xv;
+    }
+    auto expected = t.land(t.eq(a, t.bv(av, 32)), t.eq(b, t.bv(bv, 32)));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  } while (std::next_permutation(order.begin(), order.end()));
+  assert(schedules == 6);
+
+  // Two alternative outer ends model branch-specific exits. Either one may
+  // close the region, or neither may execute in a stopped prefix. Enumerate
+  // all relative orders, including placement of the disabled instructions.
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    std::array<unsigned, 6> order{0, 1, 2, 3, 4, 5};
+    do {
+      auto pos = [&](unsigned event) {
+        return std::find(order.begin(), order.end(), event) - order.begin();
+      };
+      if (!(pos(0) < pos(1) && pos(1) < pos(2) && pos(2) < pos(3) && pos(4) < pos(5)))
+        continue;
+      camada::BitwuzlaSolver s;
+      encode::Terms t(s);
+      Events ledger;
+      auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+      ledger.initial = {{x, t.bv(0, 32), 32}};
+      for (unsigned i = 0; i < 6; ++i) {
+        auto kind = i == 0 ? Event::AtomicBegin : i == 1 ? Event::Write :
+                    i < 4 ? Event::AtomicEnd : i == 4 ? Event::Read : Event::Local;
+        bool enabled = i == 2 ? mode == 0 : i == 3 ? mode == 1 : true;
+        ledger.events.push_back({kind, i < 4 ? 0u : 1u, i, t.boolean(enabled),
+            t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+            x, i == 4 ? read : t.bv(1, 32), 32});
+      }
+      for (unsigned i = 1; i < 6; ++i)
+        t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
+                              ledger.events[order[i]].clock));
+      concurrency::sequentiallyConsistent(t, ledger);
+      bool valid = true;
+      for (unsigned foreign : {4, 5})
+        if (pos(foreign) > pos(0) && (mode == 2 || pos(foreign) < pos(mode + 2)))
+          valid = false;
+      if (!valid) {
+        assert(encode::checked(s, s.checkSatAssuming({})) == camada::CheckResult::UNSAT);
+        continue;
+      }
+      auto expected = t.eq(read, t.bv(pos(4) > pos(1) ? 1 : 0, 32));
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+             camada::CheckResult::SAT);
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+             camada::CheckResult::UNSAT);
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+}

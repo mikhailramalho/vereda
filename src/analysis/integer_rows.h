@@ -45,6 +45,52 @@ inline void primitive(std::vector<APInt> &row) {
     x = gcd.isOne() ? compact(x) : compact(x.sext(w).sdiv(gcd));
 }
 
+inline APInt quotient(const APInt &x, const APInt &y) {
+  unsigned width = std::max(x.getBitWidth(), y.getBitWidth()) + 1;
+  return compact(x.sext(width).sdiv(y.sext(width)));
+}
+
+inline void subtractMultiple(std::vector<APInt> &row, const std::vector<APInt> &other,
+                             const APInt &factor) {
+  if (!factor.isZero())
+    for (unsigned j = 0; j < row.size(); ++j)
+      if (!other[j].isZero())
+        row[j] = sum(row[j], negative(product(factor, other[j])));
+}
+
+// Row Hermite reduction with rightmost pivots. This keeps the free
+// coordinates in input order for the capped path proposals. Reduce each
+// later row to a centered residue in the pivot column. Swaps, sign changes
+// and integer shears preserve the full relation lattice.
+inline void reduceBasis(std::vector<std::vector<APInt>> &basis, unsigned columns) {
+  unsigned end = basis.size();
+  for (unsigned col = columns; end && col-- > 0;) {
+    unsigned p = end - 1;
+    for (unsigned i = 0; i < p; ++i)
+      while (!basis[i][col].isZero()) {
+        subtractMultiple(basis[p], basis[i], quotient(basis[p][col], basis[i][col]));
+        std::swap(basis[p], basis[i]);
+      }
+    if (basis[p][col].isZero())
+      continue;
+    if (basis[p][col].isNegative())
+      for (auto &x : basis[p])
+        x = negative(x);
+    const APInt &pivot = basis[p][col];
+    for (unsigned i = end; i < basis.size(); ++i) {
+      const APInt &x = basis[i][col];
+      if (x.isZero())
+        continue;
+      // floor((x + floor(pivot/2)) / pivot), including negative x.
+      APInt shifted = sum(x, pivot.lshr(1));
+      if (shifted.isNegative())
+        shifted = sum(shifted, sum(negative(pivot), APInt(2, 1)));
+      subtractMultiple(basis[i], basis[p], quotient(shifted, pivot));
+    }
+    --end;
+  }
+}
+
 // Restrict Z^columns by each equation in turn. Euclidean column operations
 // are unimodular: they preserve the entire integer lattice, rather than just
 // its rational span. Once the coefficient vector is (g,0,...), discarding
@@ -73,22 +119,17 @@ kernel(const std::vector<std::vector<APInt>> &rows, unsigned columns) {
     unsigned p = first - coefficients.begin();
     for (unsigned i = p + 1; i < basis.size(); ++i) {
       while (!coefficients[i].isZero()) {
-        unsigned w = std::max(coefficients[p].getBitWidth(),
-                              coefficients[i].getBitWidth()) +
-                     1;
-        APInt q =
-            compact(coefficients[p].sext(w).sdiv(coefficients[i].sext(w)));
+        APInt q = quotient(coefficients[p], coefficients[i]);
         coefficients[p] =
             sum(coefficients[p], negative(product(q, coefficients[i])));
-        for (unsigned j = 0; j < columns; ++j)
-          if (!basis[i][j].isZero())
-            basis[p][j] = sum(basis[p][j], negative(product(q, basis[i][j])));
+        subtractMultiple(basis[p], basis[i], q);
         std::swap(coefficients[p], coefficients[i]);
         std::swap(basis[p], basis[i]);
       }
     }
     basis.erase(basis.begin() + p);
   }
+  reduceBasis(basis, columns);
   for (auto &v : basis) {
     auto first = llvm::find_if(v, [](const APInt &x) { return !x.isZero(); });
     if (first != v.end() && first->isNegative())

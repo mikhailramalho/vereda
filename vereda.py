@@ -698,6 +698,8 @@ def write_witness_declarations(cmd, path, source):
     Preserve compilation-unit and linkage identity across llvm-link renaming.
     Omit potential local conflicts even when optimization erased their IR.
     """
+    # Use syntax-only commands independently of the compilation output format.
+    cmd = [arg for arg in cmd if arg not in ("-c", "-S", "-emit-llvm")]
     try:
         # A declaration alone cannot make an object-like macro safe to
         # spell. Clang's -dD emits definitions even when later undefined.
@@ -783,7 +785,8 @@ def compile_and_link(args, flags, inputs, tmp, run):
             cmd = rustc + ["--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), "-o", ir]
         else:
             compiled, mapping = physical_lines(source, tmp)
-            cmd = clang_command(args, flags, mapping) + textual + [compiled, "-o", ir]
+            clang = clang_command(args, flags, mapping)
+            cmd = clang + textual + [compiled, "-o", ir]
         if run(cmd) != 0:
             return None
         if args.witness_names and source.endswith((".c", ".i")):

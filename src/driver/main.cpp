@@ -727,7 +727,7 @@ static bool strengthenStep(const StepInputs &inputs,
                         (c.modulus || !coefficient.isAllOnes())))
             return false;
           found = true;
-        } else if (isa<GlobalVariable, AllocaInst>(v) ||
+        } else if (prior.cell(v) || isa<GlobalVariable, AllocaInst>(v) ||
                    (isa<PHINode>(v) && cast<PHINode>(v)->getParent() == c.header)) {
           return false;
         }
@@ -1921,7 +1921,7 @@ static int run(int argc, char **argv) {
       (property == Property::All || property == Property::UnreachCall ||
        (property == Property::NoOverflow && hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
-      if (Error e = vereda::ir::separateInductionCalls(*f)) {
+      if (Error e = vereda::ir::separateInductionCalls(*f, property == Property::UnreachCall)) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }

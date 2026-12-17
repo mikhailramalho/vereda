@@ -6,6 +6,12 @@
 
 namespace vereda::analysis {
 
+// The store puts the same representation byte back at its source.
+bool selfByteCopy(const llvm::StoreInst &store);
+
+// Modeled declarations that leave existing memory untouched.
+bool writesNothing(llvm::StringRef name, unsigned args);
+
 // Safety steps and transitions share this upper bound on all earlier writes.
 // Roots refer only to values available in the header frame.
 // An unknown destination includes private addresses passed through callers.

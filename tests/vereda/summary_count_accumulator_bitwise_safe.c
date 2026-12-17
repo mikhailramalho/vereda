@@ -22,6 +22,3 @@ int main(void) {
                     u == k * (2 * k - 10 + tag));
   return 0;
 }
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
