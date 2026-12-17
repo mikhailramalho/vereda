@@ -475,6 +475,8 @@ public:
     llvm::DenseMap<uint64_t, Entry> live, rooted, lost;
     llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Entry>> from;
   };
+  // Declared pointer locations for decoding roots from an SC snapshot.
+  std::vector<encode::Term> rootSlots(encode::Term base, llvm::Type *fallback = nullptr);
   bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
                   llvm::ArrayRef<encode::Term> roots,
                   llvm::ArrayRef<encode::Term> stackRoots);
