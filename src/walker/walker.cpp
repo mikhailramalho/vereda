@@ -7543,12 +7543,13 @@ private:
       return t.land(guard, holds);
     }
     // An element count whose byte extent cannot fit any addressable object,
-    // or (selector 2, ir's checkIndexWraps) an index whose scaled offset cannot.
+    // an index whose scaled offset cannot (2), or a constant subscript
+    // outside the declared bounds before clang folds the address (3).
     // This is an access bound, not unsigned arithmetic overflow. Like the
     // bulk-memory length checks, recording it does not restrict later paths.
     if (name == "__vereda_check_memory_extent") {
       auto *kind = c.arg_size() == 2 ? dyn_cast<ConstantInt>(c.getArgOperand(1)) : nullptr;
-      if (!kind || kind->getValue().ugt(2))
+      if (!kind || kind->getValue().ugt(3))
         throw Unsupported("invalid memory extent check selector");
       if (accessChecked()) {
         Term fits = enc.isTrue(c.getArgOperand(0));
@@ -7556,11 +7557,12 @@ private:
         Term violated = t.land(guard, t.lnot(fits));
         if (!t.isFalse(violated))
           assertion(c.getDebugLoc() || !site ? c : *site, violated,
-                    what == 2   ? "array bounds violated: pointer arithmetic overflow"
+                    what == 3   ? "array bounds violated: constant index outside array bounds"
+                    : what == 2 ? "array bounds violated: pointer arithmetic overflow"
                     : what == 1 ? "dereference failure: memset length exceeds object bounds"
                                 : "dereference failure: memcpy length exceeds object bounds",
                     "", nullptr,
-                    what == 2   ? checks::Property::ArrayBounds
+                    what >= 2   ? checks::Property::ArrayBounds
                     : what == 1 ? checks::Property::MemsetBounds
                                 : checks::Property::MemcpyBounds);
       }

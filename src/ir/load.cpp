@@ -114,6 +114,62 @@ static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = n
   }
 }
 
+// Clang folds a constant global subscript into a byte offset modulo the
+// pointer width. Its array-bounds guard still sees the source index. Keep
+// a failed guard when the resulting address is inside a global, where the
+// ordinary memory check cannot see the bad index. Leave GEP instructions
+// and ordinary out-of-object accesses to their existing checks.
+static bool foldedGlobalAddress(BasicBlock *cont, const DataLayout &dl) {
+  auto next = cont->getFirstNonPHIOrDbgOrLifetime();
+  for (Value *operand : next->operands()) {
+    if (!isa<Constant>(operand) || !operand->getType()->isPointerTy())
+      continue;
+    int64_t offset = 0;
+    auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(operand, offset, dl));
+    if (g && offset >= 0 && g->getValueType()->isSized() &&
+        uint64_t(offset) < dl.getTypeAllocSize(g->getValueType()).getKnownMinValue())
+      return true;
+  }
+  return false;
+}
+
+// -fno-sanitize-merge gives each subscript its own trap block. Undo
+// these splits before loop recognition and remove dead guard arithmetic.
+static void lowerArrayGuards(Module &m, bool enabled) {
+  auto *trap = m.getFunction("llvm.ubsantrap");
+  if (!trap)
+    return;
+  SmallVector<CondBrInst *> guards;
+  for (auto *u : trap->users()) {
+    auto *call = dyn_cast<CallInst>(u);
+    auto *code = call ? dyn_cast<ConstantInt>(call->getArgOperand(0)) : nullptr;
+    if (!code || !code->equalsInt(18)) // OutOfBounds
+      continue;
+    auto *block = call->getParent();
+    auto *pred = block->getSinglePredecessor();
+    auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+    if (br && br->getSuccessor(1) == block && br->hasMetadata(LLVMContext::MD_nosanitize) &&
+        block->size() == 2 && isa<UnreachableInst>(block->getTerminator()))
+      guards.push_back(br);
+  }
+  for (auto *br : guards) {
+    auto *cont = br->getSuccessor(0), *block = br->getSuccessor(1);
+    Value *cond = br->getCondition();
+    if (enabled && match(cond, PatternMatch::m_Zero()) &&
+        foldedGlobalAddress(cont, m.getDataLayout())) {
+      IRBuilder<> b(br);
+      auto check = m.getOrInsertFunction("__vereda_check_memory_extent", b.getVoidTy(),
+                                         b.getInt32Ty(), b.getInt32Ty());
+      b.CreateCall(check, {b.getInt32(0), b.getInt32(3)});
+    }
+    UncondBrInst::Create(cont, br->getIterator())->setDebugLoc(br->getDebugLoc());
+    br->eraseFromParent();
+    DeleteDeadBlock(block);
+    RecursivelyDeleteTriviallyDeadInstructions(cond);
+    MergeBlockIntoPredecessor(cont);
+  }
+}
+
 // C17 6.5.6p8 leaves pointer arithmetic that goes outside the array undefined,
 // which clang states with a getelementptr's nusw (inbounds implies it) and nuw
 // flags: an index times its element size, and the sum of those offsets, do
@@ -6209,6 +6265,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     return parsed.takeError();
   auto module = std::move(*parsed);
   sourceNonnull(*module, derefCheck);
+  if (compiledByClang(*module))
+    lowerArrayGuards(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.

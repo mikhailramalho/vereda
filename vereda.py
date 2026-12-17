@@ -1007,6 +1007,10 @@ def main():
         # Recoverable checks keep both paths: filtering pointer properties must
         # not turn the nonnull contract into an assumption.
         flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
+        # Clang checks the original subscript before folding a constant
+        # global address. The loader strips the redundant dynamic guards.
+        flags += ["-fsanitize=array-bounds", "-fsanitize-trap=array-bounds",
+                  "-fsanitize-debug-trap-reasons=none"]
 
     os.environ.pop("VEREDA_WITNESS_DECLS", None)
     args.declarations = None
