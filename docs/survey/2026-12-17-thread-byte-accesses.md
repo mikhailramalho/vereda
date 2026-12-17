@@ -1,56 +1,86 @@
 # Threaded byte transfers and handle storage
 
-## Admission
+Issue #2116 lists three kinds of program the thread encoding refused:
+atomic instructions, the mem*/str* library calls, and pthread handles at
+symbolic addresses.
 
-The nine libvsync failures first stopped at empty compiler barriers. The SC
-walker already implements system-scope sequentially consistent loads, stores,
-read-modify-write and compare-exchange. Let the existing inline assembly pass
-remove empty void statements without operands after the optimizer has seen
-their clobbers. The order checks still reject weaker orders, including a weak
-failure order on compare-exchange.
+## Atomics
 
-Walk string models and volatile byte loops for memory transfers. An entire
-range at one clock would miss interleavings inside a call. The copy loops
-carry pointer provenance with each observed byte. Moving backwards when the
-destination is higher protects overlapping ranges. Sequential execution
-retains its range summaries.
+The SC walker already encodes system-scope seq_cst loads, stores,
+read-modify-writes and compare-exchanges; weaker orders and every fence stay
+refused, including a weaker failure order on compare-exchange. The libvsync
+tasks still stopped at their empty compiler barriers
+(`asm volatile("" ::: "memory")`). Such a barrier has no effect on a
+sequentially consistent machine, and every shared access is already volatile
+in threaded programs, so the loader now keeps it until the inline assembly
+pass removes it instead of refusing the program.
 
-Prove private handle bounds under the create guard and use the existing
-shared access checks for heap handles. A read of a heap handle must follow a
-create in that cell. The opaque identity audit still rejects partial
-overwrites, numeric observations and unresolved aliases.
+## Byte transfers
 
-Check releases against all allocations, including those in workers built
-later. With a single allocation there is no second allocation to reuse its
-address. Multiple allocations with observable reuse still require refusal.
-For memory safety an invalid release or access is a property violation.
-Other properties require proof that the lifetime is valid.
+memcpy, memmove and memset get models that copy one volatile byte at a time,
+linked only into threaded programs; sequential programs keep the walker's
+range summaries. The string models (strlen, strcmp, strncpy, strcat, strncat,
+memcmp, bcmp, bzero) were already byte loops. In threaded programs the walker
+enters these models instead of summarising them, so each byte is its own SC
+event: another thread can see a copy half done. Treating a whole call as one
+event would hide such states and could prove a racy program safe. The memory
+intrinsics clang emits become calls to the same models before optimisation.
+Copy loops carry each byte's pointer provenance from load to store, so a
+pointer copied with memcpy still points to its object.
+
+The models copy forward (memmove backward when the destination is above the
+source). A real library may copy in another order or in wider words, so a
+property that depends on the order in which a racy copy becomes visible is
+checked for this order only.
+
+## Handle storage
+
+pthread_create no longer needs its handle at a constant object and offset.
+For a private handle array the walker proves at the create guard that the
+cell is aligned and in bounds; a shared handle goes through the existing
+shared-access ledger checks. A heap handle may be read only after a create
+in that cell on every path that reads it. The audit that keeps thread
+identities opaque now also matches loads at a symbolic offset in a handle's
+object.
+
+## free
+
+free in threaded programs was refused unless the property was memory safety.
+It is now admitted for every property: under valid-memsafety an invalid free
+is a property violation, otherwise its possibility refuses the encoding.
+Every shared access is checked against the frees in the complete ledger, and
+a program with a free and more than one allocation is still refused when
+freed addresses may be reused.
 
 ## Measurements
 
-The 21 original task and property combinations and two additional libvsync
-cases from the diagnostic run give 23 rows. Each run used incremental BMC
-with induction enabled, the declared data model and property, and a
-60-second limit. The driver selects bounded SC exploration for threads.
+The 20 tasks the issue names, every property they declare except no-overflow
+and valid-memcleanup (36 runs), with the BenchExec options (incremental BMC
+and k-induction, the task's data model and property file), 60 s each, before
+and after this change on main of the same day.
 
-| Result | Diagnostic baseline | With these changes |
+| Result | Before | After |
 | --- | ---: | ---: |
-| Correct TRUE | 3 | 4 |
+| Correct TRUE | 5 | 6 |
 | Correct FALSE | 0 | 3 |
-| UNKNOWN | 20 | 7 |
-| Timeout | 0 | 9 |
+| Wrong | 0 | 0 |
+| UNKNOWN | 31 | 9 |
+| Timeout | 0 | 18 |
 
-The ILP32 malloc-long-array succeeds. The LP64 variant writes past the
-allocation. In atomic-gcc-2 the handle array size wraps to zero before the
-first create. In per-thread-struct-in-array-race two workers write the same
-array element. All nine libvsync rows now enter SC exploration and exhaust
-the limit. The seven remaining refusals involve mutex storage or identity
-(three), handle bounds or join provenance (three), and thread-local storage
-(one).
+New correct answers: pthread-ilp32-twins/malloc-long-array-ilp32
+(valid-memsafety TRUE), pthread-lp64/malloc-long-array (valid-memsafety
+FALSE, a write past the allocation), pthread-race-challenges/atomic-gcc-2
+(valid-memsafety FALSE: the handle array size wraps to zero before the first
+create) and pthread-race-challenges/per-thread-struct-in-array-race
+(no-data-race FALSE). The six libvsync tasks now enter SC exploration and run
+out of time at all three properties. The remaining refusals are mutex storage
+or identity (the ldv-races pair and per-thread-array-join-counter-race, see
+#2121), a handle index read from a shared global (reorder_c11_good-20), a
+heap handle joined through a list node (slot-table) and thread-local storage
+(thread-local-value-dynamic).
 
-Native ASan and UBSan runs on both widths replayed each safe and failing
-pair. The failing memory-safety case produced a heap buffer overflow.
-Separate double-free and use-after-free probes produced ASan diagnostics
-and stayed UNKNOWN under the reachability property.
+Native ASan and UBSan runs at both widths agree with every test pair. The
+torn-copy false twins need a schedule inside the copy that the native replay
+harness cannot force; their native runs are clean.
 
-Follow-up issues: #2116
+Follow-up issues: none

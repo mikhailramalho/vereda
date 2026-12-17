@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include <string.h>

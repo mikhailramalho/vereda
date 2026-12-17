@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^FALSE_DEREF$
 #include <pthread.h>
 #include <stdint.h>

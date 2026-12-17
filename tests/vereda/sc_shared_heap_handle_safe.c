@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp --force-malloc-success
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --force-malloc-success
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include "../concurrency_native.h"
