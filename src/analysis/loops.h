@@ -47,6 +47,10 @@ struct Summary {
   llvm::PHINode *fold = nullptr;
   llvm::Value *addend = nullptr;
   bool subtract = false;
+  // An overflow-checked fold: every addend lies in [low, high], signed or
+  // unsigned as its check, which bounds each partial total.
+  bool checked = false, checkSigned = false;
+  llvm::APInt low, high;
   // Exact final state for a pure loop with a constant transition count.
   llvm::ValueToSCEVMapTy finalValues;
   // AddRecs of this loop for header phis whose update crosses a completed
