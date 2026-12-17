@@ -26,6 +26,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/mpor_nested_deref_race
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// MODE: CORE
+// Vereda: verdict FAILED

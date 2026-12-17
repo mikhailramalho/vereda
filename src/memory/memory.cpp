@@ -694,6 +694,7 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::convertAddress(Term a) {
+  if (deferAddress) return deferAddress(a);
   if (hasHistory()) {
     // An integer can encode a previous generation no longer represented
     // by a concrete layout row. Keep the normal decode as an alternative.
@@ -707,7 +708,7 @@ Term Memory::convertAddress(Term a) {
     }
     return p;
   }
-  if (!slotAddresses) {
+  if (!slotAddresses || addressExists) {
     unsigned budget = 32;
     llvm::DenseMap<const void *, Term> memo;
     return fromAddress(a, budget, memo);
@@ -806,7 +807,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         if (d >= 0)
           within = t.boolean(d);
       }
-      Term inside = t.land(o.exists, within);
+      Term exists = addressExists ? addressExists(*id, o.exists) : o.exists;
+      Term inside = t.land(exists, within);
       if (wins(*id) && (t.isTrue(inside) || addressEntails(inside))) {
         memo[a.id()] = ptr(t.bv(*id, ObjBits), x);
         continue;
@@ -925,8 +927,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
         matchedWithin = within;
       }
-      Term inside = t.land(o.exists, within);
-      Term matchedInside = t.land(o.exists, matchedWithin);
+      Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
+      Term inside = t.land(exists, within);
+      Term matchedInside = t.land(exists, matchedWithin);
       if (wins(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
@@ -5449,6 +5452,16 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
     st.data = after.data, st.prov = after.prov;
   }
   return nullptr;
+}
+
+std::vector<State::Cell> Memory::eventBytes(State &st, Term p, uint64_t n) {
+  prepare(st, p);
+  return readBytes(st, p, n);
+}
+
+void Memory::eventBytes(State &st, Term p, std::vector<State::Cell> bytes) {
+  prepare(st, p);
+  writeBytes(st, p, std::move(bytes));
 }
 
 std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {

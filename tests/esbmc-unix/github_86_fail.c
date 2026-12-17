@@ -18,7 +18,5 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/github_86_fail
 // RUN: --memory-leak-check --force-malloc-success
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: forgotten memory
-// Vereda: verdict UNKNOWN

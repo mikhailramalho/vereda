@@ -1,11 +1,47 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
+#include <unordered_map>
 #include <algorithm>
 #include <bit>
 
 namespace vereda::concurrency {
 void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
-  const auto &events = ledger.events;
+  auto events = ledger.events;
+  // When all byte ranges are concrete and every overlap is a whole-cell
+  // overlap, their bytes necessarily have the same latest source. Coalesce
+  // those cells without changing clocks, indices or lifecycle edges. Any
+  // symbolic location or partial overlap retains the general byte encoding.
+  std::vector<std::pair<size_t, size_t>> cells;
+  std::unordered_map<const void *, std::pair<Term, size_t>> owners;
+  bool wholeCells = true;
+  for (size_t i = 0; i < events.size() && wholeCells;) {
+    if (!events[i].memory) { ++i; continue; }
+    size_t end = i + 1;
+    while (end < events.size() && events[end].memory &&
+           events[end].clock == events[i].clock) ++end;
+    for (size_t b = i; b < end; ++b) {
+      if (!t.constant(events[b].object)) { wholeCells = false; break; }
+      auto cell = std::make_pair(events[i].object, end - i);
+      auto [it, inserted] = owners.emplace(events[b].object.id(), cell);
+      if (!inserted && it->second != cell) { wholeCells = false; break; }
+    }
+    cells.emplace_back(i, end);
+    i = end;
+  }
+  if (wholeCells)
+    for (auto [begin, end] : cells) {
+      auto &first = events[begin];
+      for (size_t b = begin + 1; b < end; ++b) {
+        auto &byte = events[b];
+        first.value = t.concat(byte.value, first.value);
+        if (first.initialValue)
+          first.initialValue = t.concat(byte.initialValue, first.initialValue);
+        if (first.readValue)
+          first.readValue = t.concat(byte.readValue, first.readValue);
+        byte.kind = Event::Local;
+      }
+      first.width = first.value.width();
+    }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
   // Clocks express order only. Rank-compress any satisfying assignment,
   // including disabled events in the program-order chains, to at most one
@@ -67,8 +103,9 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
             t.lor(t.ult(e.clock, region.clock), ended[region.thread]));
     }
   }
-  auto compatible = [](const Event &a, const Event &b) {
-    return a.object == b.object && a.width == b.width;
+  auto alias = [&](const Event &a, const Event &b) {
+    if (a.memory != b.memory || a.width != b.width) return t.boolean(false);
+    return a.memory ? t.eq(a.object, b.object) : t.boolean(a.object == b.object);
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &r = events[i];
@@ -81,8 +118,8 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       // Program order already orders distinct same-thread instruction clocks.
       if (r.thread != w.thread &&
           (r.kind == Event::Write || r.kind == Event::RMW ||
-           w.kind == Event::Write || w.kind == Event::RMW) && compatible(r, w))
-        require(t.land(r.guard, w.guard), t.lnot(t.eq(r.clock, w.clock)));
+           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
+        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
     }
     if (r.kind == Event::Write)
       continue;
@@ -104,17 +141,17 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       const auto &w = events[j];
       if (w.thread == r.thread && j < i && w.kind == Event::AtomicEnd)
         endedAfter = t.lor(endedAfter, w.guard);
-      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || !compatible(r, w))
+      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(alias(r, w)))
         continue;
       // Program order excludes future local sources. Of the preceding local
-      // writes, only the last enabled one can source the read or supply the
+      // writes, only the last enabled aliasing one can source the read or supply the
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
       if (local && (j > i || w.clock == r.clock)) continue;
-      Term enabled = w.guard;
+      Term enabled = t.land(w.guard, alias(r, w));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
-        laterLocal = t.lor(laterLocal, w.guard);
+        laterLocal = t.lor(laterLocal, t.land(w.guard, alias(r, w)));
         // A last local write inside an unclosed balanced region must supply
         // this observation: no foreign instruction can intervene. Keep the
         // ordinary SC constraints too; this entailed data equality avoids
@@ -129,8 +166,11 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
       require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : t.ult(w.clock, r.clock))),
               t.ule(w.clock, source));
     }
+    if (r.initialValue)
+      choices = t.lor(choices, t.land(t.lnot(laterLocal),
+          t.land(t.eq(source, t.bv(0, 64)), matches(r.initialValue))));
     for (const auto &init : ledger.initial)
-      if (init.object == r.object && init.width == r.width)
+      if (!r.memory && init.object == r.object && init.width == r.width)
         choices = t.lor(choices, t.land(t.lnot(laterLocal),
             t.land(t.eq(source, t.bv(0, 64)), matches(init.value))));
     require(r.guard, t.land(choices, t.ult(source, r.clock)));

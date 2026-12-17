@@ -223,6 +223,10 @@ public:
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
   encode::Term convertAddress(encode::Term a); // fromAddress, before the maps
+  // A concurrent walk can defer decoding until future allocations are known.
+  std::function<encode::Term(encode::Term)> deferAddress;
+  // Allocation visibility at the deferred conversion's event clock.
+  std::function<encode::Term(uint64_t, encode::Term)> addressExists;
   // fromAddress of a fresh address from the environment, constrained to be
   // null or past the first page.
   encode::Term outsideAddress(encode::Term a);
@@ -253,6 +257,9 @@ public:
   State merge(llvm::ArrayRef<std::pair<encode::Term, const State *>> arms);
   // Loads and stores of integers (i1 as a byte) and pointers.
   encode::Term load(State &st, encode::Term p, llvm::Type *ty);
+  // Byte events carry the same data and pointer provenance as ordinary memory.
+  std::vector<State::Cell> eventBytes(State &st, encode::Term p, uint64_t n);
+  void eventBytes(State &st, encode::Term p, std::vector<State::Cell> bytes);
   // Whether later allocations leave this pointer load unchanged when
   // the slot itself is invariant.
   bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,

@@ -43,7 +43,7 @@ def check_oom(run, mb):
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / "big.c"
     source.write_text(PROGRAM)
-    subprocess.run([sys.executable, frontend, "--clang", clang, "--keep-ir", "--dump-ir-only",
+    subprocess.run([sys.executable, frontend, "--bin", binary, "--clang", clang, "--keep-ir", "--dump-ir-only",
                     str(source)], check=True, capture_output=True)
     out_of_memory = 0
     dump_checked = False

@@ -6367,7 +6367,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
                                       "pthread_cond_signal", "pthread_cond_broadcast",
                                       "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
-            is_contained<StringRef>({"malloc", "calloc", "realloc", "free", "alloca",
+            is_contained<StringRef>({"realloc", "free", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
                                      "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
