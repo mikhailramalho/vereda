@@ -28,7 +28,7 @@ Base 10ecaa66 and the change ran on all 165 unreach-call tasks in the four
 directories at sv-benchmarks eb5dbd4c217. Each run used the YAML data model,
 --property-file unreach-call.prp --incremental-bmc --k-induction
 --max-k-step 2049, a 3 GiB address limit and 10 s wall limit including
-compilation. Ten workers shared CPUs 0–9. Builds or tests overlapped parts
+compilation. Ten workers ran at once. Builds or tests overlapped parts
 of the runs, so wall times show the observed cost under load and cannot
 establish a speedup. Each count gives TRUE / FALSE / UNKNOWN / timeout.
 All definitive verdicts agreed with the task metadata.
