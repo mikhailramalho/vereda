@@ -5204,8 +5204,6 @@ private:
   // assertions. Comparing final values would miss unchanged writes.
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
                    const Arrival &entry, Term k, Term lower, Term trips, Term &start) {
-    if (iterating || opts.induction || opts.property == Property::Termination)
-      return false;
     SmallVector<Access, 8> effects;
     {
       // Probe with private arrivals, trace, claims and candidate state.
@@ -5223,6 +5221,14 @@ private:
       Trace ignored;
       Function *f = l->getHeader()->getParent();
       Walk trial(*f->getParent(), opts, enc, mem, scratch, ignored, incremental);
+      // The entry guard already carries the step context. Walk the body
+      // concretely, without selecting a header or publishing inner cuts.
+      trial.opts.induction = 0;
+      trial.opts.inductionHeader = nullptr;
+      trial.opts.abstractInner.clear();
+      trial.opts.innerCuts = nullptr;
+      trial.opts.partialInner = nullptr;
+      trial.opts.witnessRanges = nullptr;
       trial.opts.showIterations = false;
       trial.opts.candidates = nullptr;
       trial.opts.candidateTransition = nullptr;
@@ -5392,9 +5398,11 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    // The dynamic frame proof refuses induction and transition walks.
-    // Refuse before evaluating indices or changing range-analysis caches.
-    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+    // A preceding writer needs one frame proof per step. Inside the
+    // selected loop each visit would need a fresh proof under its guard.
+    // Keep the transition there before changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.property == Property::Termination ||
+                           (opts.induction && innerInvocation(l))))
       return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
