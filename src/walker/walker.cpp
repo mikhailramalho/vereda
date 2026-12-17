@@ -644,6 +644,26 @@ public:
     return t.land(guard, valid);
   }
 
+  // Resolve just the selected subobject, even for a large array. A byte
+  // offset into padding or the middle of a mutex cannot name a lock.
+  uint64_t mutexExtent(Type *ty, uint64_t offset) {
+    const auto &layout = mem.layout();
+    while (offset < layout.getTypeAllocSize(ty).getFixedValue()) {
+      if (mutexType(ty))
+        return offset ? 0 : layout.getTypeAllocSize(ty).getFixedValue();
+      if (auto *array = dyn_cast<ArrayType>(ty)) {
+        ty = array->getElementType();
+        offset %= layout.getTypeAllocSize(ty).getFixedValue();
+      } else if (auto *record = dyn_cast<StructType>(ty); record && !record->isPacked()) {
+        const auto *fields = layout.getStructLayout(record);
+        unsigned i = fields->getElementContainingOffset(offset);
+        offset -= fields->getElementOffset(i);
+        ty = record->getElementType(i);
+      } else break;
+    }
+    return 0;
+  }
+
   Term mutexCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
       throw Unsupported("invalid mutex signature");
@@ -660,10 +680,18 @@ public:
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
       }
+    // Explicit initialization exposes additional addresses. SC still
+    // checks that the selected lock was initialized on this execution.
+    for (auto [p, bytes] : mutexRanges) {
+      Term selected = mem.equal(pointer, p);
+      if (t.isFalse(selected)) continue;
+      candidates.push_back(p);
+      domain = t.lor(domain, selected);
+    }
     if (candidates.empty() ||
         encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(t.lnot(domain))})) !=
             camada::CheckResult::UNSAT)
-      throw Unsupported("mutex identity outside initialized scalar-object domain");
+      throw Unsupported("mutex identity outside known mutex domain");
     Term continued = t.boolean(false), result;
     for (Term p : candidates) {
       Term selected = mem.equal(pointer, p);
@@ -682,19 +710,32 @@ public:
         (init && !isa<ConstantPointerNull>(c.getArgOperand(1))))
       throw Unsupported("mutex attributes or invalid mutex signature");
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    bool field = any_of(stackMutexes, [&](auto range) { return range.first == p; });
-    if (!object || !offset || (!field && !offset->isZero()))
+    bool field = any_of(mutexRanges, [&](auto range) { return range.first == p; });
+    if (!object || !offset)
       throw Unsupported("mutex identity needs a resolved mutex object");
     const GlobalVariable *global = nullptr;
-    for (const GlobalVariable &g : c.getModule()->globals())
-      if (mem.globalIfAny(&g) == p) global = &g;
+    for (const GlobalVariable &g : c.getModule()->globals()) {
+      Term base = mem.globalIfAny(&g);
+      if (!base || mem.object(base) != mem.object(p)) continue;
+      if (base == p && ir::defaultMutex(g)) {
+        global = &g;
+      } else if (!field && g.hasInitializer() && !g.isConstant() &&
+                 !g.isThreadLocal() && !g.isExternallyInitialized() && !ir::globalMutex(g)) {
+        if (uint64_t bytes = mutexExtent(g.getValueType(), offset->getZExtValue())) {
+          mutexRanges.emplace_back(p, bytes);
+          field = true;
+        }
+      }
+      if (!global && !field)
+        throw Unsupported("mutex needs a default static initializer or a mutex subobject");
+      break;
+    }
+    if (!field && !offset->isZero())
+      throw Unsupported("mutex identity needs a resolved mutex object");
     auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
-    if (global) {
-      if (!ir::defaultMutex(*global))
-        throw Unsupported("mutex needs a default static initializer");
-    } else if (field) {
+    if (field) {
       stackMutexUses.push_back({p, guard, trace.clock});
-    } else if (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init) {
+    } else if (!global && (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init)) {
       // Later operations on a dynamically initialized private mutex are
       // recognized by object identity even through helper arguments.
       if (none_of(mutexObjects, [&](auto pair) { return pair.first == p; }))
@@ -1056,7 +1097,7 @@ public:
   };
   DenseSet<const AllocaInst *> sharedSites;
   std::vector<ThreadStack> sharedStack;
-  std::vector<std::pair<Term, uint64_t>> stackMutexes;
+  std::vector<std::pair<Term, uint64_t>> mutexRanges;
 
   // Walk backwards from spawn arguments before any initializer is encoded.
   // Missing a source is conservative. Each actual publication still has to
@@ -1091,7 +1132,7 @@ public:
   // pointer used to reach it. Keep the rest of a record in byte memory.
   void collectMutexFields(Type *ty, Term p) {
     if (mutexType(ty)) {
-      stackMutexes.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
+      mutexRanges.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
     } else if (auto *record = dyn_cast<StructType>(ty)) {
       auto *layout = mem.layout().getStructLayout(record);
       for (unsigned i = 0; i < record->getNumElements(); ++i)
@@ -1221,10 +1262,10 @@ public:
             if (auto *target = ir::calledFunction(*call); target &&
                 (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
                 getUnderlyingObject(call->getArgOperand(0)) == base) return true;
-    // Shared stack fields are checked by byte range after SC resolution.
+    // Mutex subobjects are checked by byte range after SC resolution.
     return any_of(mutexObjects, [&](auto pair) {
       return mem.object(pair.first) == mem.object(p) &&
-          none_of(stackMutexes, [&](auto range) { return range.first == pair.first; });
+          none_of(mutexRanges, [&](auto range) { return range.first == pair.first; });
     });
   }
 
@@ -2055,9 +2096,9 @@ public:
         valid = t.land(valid, t.lnot(overlap));
       }
       for (auto [mutex, identity] : mutexObjects)
-        if (none_of(stackMutexes, [&](auto range) { return range.first == mutex; }))
+        if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
           valid = t.land(valid, t.lnot(t.eq(object, mem.object(mutex))));
-      for (auto [mutex, bytes] : stackMutexes) {
+      for (auto [mutex, bytes] : mutexRanges) {
         Term begin = mem.offset(mutex), off = mem.offset(access.pointer);
         Term overlap = t.land(t.eq(object, mem.object(mutex)),
             t.land(t.ult(off, t.add(begin, t.bv(bytes, mem.pointerBits()))),
