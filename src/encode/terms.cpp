@@ -633,7 +633,8 @@ void Terms::constrainDivisions() {
 camada::SMTExprRef Terms::build(const Node &n) {
   camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
   if (divisionAbstraction && (n.op == Op::UDiv || n.op == Op::SDiv ||
-                             n.op == Op::URem || n.op == Op::SRem)) {
+                             n.op == Op::URem || n.op == Op::SRem) &&
+      !(constant(n.b) && constant(n.b)->isPowerOf2())) {
     // One function per operation and width; two operations sharing one would
     // equate their results, which no longer over-approximates them.
     static_assert(unsigned(Op::SDiv) == unsigned(Op::UDiv) + 1 &&
@@ -2797,13 +2798,19 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
       continue;
     switch (n->op) {
     case Op::Mul: case Op::UMulO: case Op::SMulO: {
-      const APInt *a = constant(n->a), *b = constant(n->b);
-      if (!((a && a->isPowerOf2()) || (b && b->isPowerOf2())))
+      auto shiftScale = [](const APInt *c) {
+        return c && (c->isPowerOf2() || (-*c).isPowerOf2());
+      };
+      if (!shiftScale(constant(n->a)) && !shiftScale(constant(n->b)))
         return false;
       break;
     }
-    case Op::UDiv: case Op::SDiv: case Op::URem: case Op::SRem:
-      return false;
+    case Op::UDiv: case Op::SDiv: case Op::URem: case Op::SRem: {
+      const APInt *d = constant(n->b);
+      if (!d || !d->isPowerOf2())
+        return false;
+      break;
+    }
     case Op::Shl: case Op::LShr: case Op::AShr:
       if (!constant(n->b))
         return false;
