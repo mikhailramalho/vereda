@@ -369,6 +369,8 @@ public:
   std::vector<LoopScalarObject> loopScalarObjects(
       const State &st, llvm::ArrayRef<encode::Term> roots, encode::Term guard,
       const std::function<int(const encode::Term &)> &invariantCondition = {});
+  // Include all objects an address passed as an integer may name.
+  void appendExposedObjects(llvm::SmallVectorImpl<encode::Term> &roots);
   // Guard-independent finite closure using the bodyless-call candidate and
   // stored-pointer rules. Havoc may redistribute any ID in the closure;
   // therefore subsequent calls cannot enlarge it without another pointer

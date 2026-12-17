@@ -220,6 +220,11 @@ int main() {
     // of any observed release. Earlier integer bits may also name a site.
     mem.havocHeader(st, {}, false, 2, true);
     Term p = mem.headerPointer(), q = mem.headerPointer();
+    // A header pointer can retain a historical target even though its
+    // tag also includes the integer case handled by address decoding.
+    auto all = mem.loopCallObjects(st, {p});
+    assert(llvm::any_of(all, [&](Term obj) { return t.isTrue(mem.historical(obj)); }));
+    assert(llvm::is_contained(all, root));
     possible(t.land(mem.historical(p), t.land(mem.historical(q),
                     t.lnot(t.eq(mem.object(p), mem.object(q))))));
     possible(mem.historical(mem.fromAddress(t.bv(16, bits))));
