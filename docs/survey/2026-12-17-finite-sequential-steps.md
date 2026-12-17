@@ -28,7 +28,7 @@ I repeated the comparison on copies giving thr1 and thr2 each one unused
 `void *` argument. Both builds reached an inconclusive step on every copy.
 The baseline already retries inner transitions, so the original construction
 refusal no longer reproduces. The table gives verifier total seconds and
-peak MB from one concurrent run of all eight jobs on CPUs 10–19. The
+peak MB from one concurrent run of all eight jobs. The
 timings include contention and Lamport took longer with the change.
 
 | Input | Main seconds | Changed seconds | Main MB | Changed MB |
