@@ -71,11 +71,16 @@ int main() {
     assert(t.decide(borrow, {}) == -1);
     enc.facts = {};
     enc.learn(t.ule(v, other), enc.facts);
+    auto prefix = enc.facts;
+    assert(enc.assuming(borrow) == borrow);
     enc.learn(t.ule(other, u), enc.facts);
     assert(t.isFalse(enc.assuming(borrow)));
+    // The opposite branch removes the premise that closed the chain.
+    enc.facts = prefix;
+    enc.learn(t.lnot(t.ule(other, u)), enc.facts);
+    assert(enc.assuming(borrow) == borrow);
     enc.facts = parent;
     assert(enc.assuming(borrow) == borrow);
-
   }
   // Exhaust every pair of order facts, including repetitions (a single
   // fact), in both polarities. Use concrete arithmetic as the oracle.

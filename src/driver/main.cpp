@@ -1507,10 +1507,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
-  // on code beyond them. Advance a no-overflow base with no pending program
+  // on code beyond them. Advance a safety base with no pending program
   // checks through finite cuts; reconsider as soon as another check or an
   // unbounded cut appears. Candidate obligations cannot give a program verdict.
-  if (finiteBase && property == Property::NoOverflow && hasOpenUnwind && !hasNonConstAssert) {
+  if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
+      hasOpenUnwind && !hasNonConstAssert) {
     *finiteBase = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
              c.unwindsAt > bound;
@@ -2381,7 +2382,8 @@ static int run(int argc, char **argv) {
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
-    bool linearOnly = finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
+    bool linearOnly = property == Property::NoOverflow && finiteBase &&
+                      (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
