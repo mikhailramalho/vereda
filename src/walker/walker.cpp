@@ -6384,7 +6384,7 @@ private:
 
   memory::Memory::HeaderStore headerStore(const analysis::HeaderWrites::Assignment &store) {
     Term slot = mem.advance(enc.value(store.base), t.bv(store.offset, mem.pointerBits()));
-    return {slot, isa<CallBase>(store.value) ? Term{} : enc.value(store.value)};
+    return {slot, store.origins.empty() ? enc.value(store.value) : Term{}};
   }
 
   // Preserve the prefix's SSA bindings and memory outside the complete
@@ -6510,9 +6510,17 @@ private:
             Term slot = mem.advance(value, t.bv(delta, mem.pointerBits()));
             auto snapshot = st;
             Term loaded = mem.load(snapshot, slot, base->getType());
+            SmallVector<unsigned, 4> writers;
             if (!mem.stablePointerSource(snapshot, slot, loaded, mem.getContext()) ||
-                !mem.possibleStores(slot, stores, next))
+                !mem.possibleStores(slot, stores, writers))
               return false;
+            // A writer whose value is unknown (a fresh allocation) leaves
+            // the closure without a finite alphabet.
+            for (unsigned writer : writers) {
+              if (!stores[writer].value)
+                return false;
+              next.push_back(stores[writer].value);
+            }
             sources.push_back(slot);
             next.push_back(loaded);
           }
@@ -6565,6 +6573,34 @@ private:
     return pre;
   }
 
+  // On success every generation starts at offset zero. The complete
+  // write inventory must exclude both mutations and lifetime changes.
+  // Check every possible next load, including those on other branches.
+  bool nullSuccessors(const analysis::HeaderWrites &effects,
+                      const analysis::HeaderWrites::Assignment &store,
+                      ArrayRef<APInt> offsets) {
+    unsigned bits = mem.pointerBits();
+    for (const CallBase *site : store.origins) {
+      const Function *f = ir::calledFunction(*site);
+      if (!f || !f->isDeclaration() || f->getName() != "calloc" ||
+          effects.modifiedSites.contains(site))
+        return false;
+      auto *n = dyn_cast<ConstantInt>(site->getArgOperand(0));
+      auto *size = dyn_cast<ConstantInt>(site->getArgOperand(1));
+      if (!n || !size)
+        return false;
+      bool overflow;
+      APInt bytes = n->getValue().zextOrTrunc(bits).umul_ov(
+          size->getValue().zextOrTrunc(bits), overflow);
+      if (overflow || bytes.ult(bits / 8))
+        return false;
+      for (const APInt &offset : offsets)
+        if (offset.ugt(bytes - bits / 8))
+          return false;
+    }
+    return !store.origins.empty();
+  }
+
   // Certify complete pointer choices from the cut before header havoc.
   // A link rank also requires every back edge to advance toward null.
   SmallVector<Term, 2> boundedRemainder(Frame &frame, FunctionInfo &fi, Loop *l,
@@ -6585,6 +6621,7 @@ private:
         for (const auto &assignment : effects.assignments)
           assignments.push_back(headerStore(assignment));
     }
+    SmallPtrSet<const PHINode *, 2> withHistory;
     bool pointerPhi = false;
     struct LoadedSlot {
       Term pointer, value;
@@ -6764,14 +6801,25 @@ private:
             Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
-            SmallVector<Term, 4> alternatives;
+            SmallVector<unsigned, 4> alternatives;
             if (!assignments.empty() && !mem.possibleStores(slot, assignments, alternatives))
               throw Unsupported("a pointer load without complete store alternatives");
             if (alternatives.empty())
               linkSlots.push_back({slot, value, phi.getType()});
             else if (!mem.stablePointerSource(copy, slot, value, guard))
               throw Unsupported("a pointer load with allocation-dependent provenance");
-            for (Term alternative : alternatives) {
+            for (unsigned writer : alternatives) {
+              Term alternative = assignments[writer].value;
+              if (!alternative) {
+                const auto &effects = headerEffects(fi, l);
+                if (!rank || !nullSuccessors(effects, effects.assignments[writer], offsets))
+                  throw Unsupported("a fresh pointer without certified successors");
+                // Failure goes straight to null. On success contract the
+                // extra edge through a fresh leaf for cycle detection only.
+                // The arbitrary iteration must still cover that leaf.
+                withHistory.insert(&phi);
+                alternative = mem.null();
+              }
               if (rank)
                 graph.edge(p, alternative);
               include(alternative, "stored pointer");
@@ -6951,6 +6999,13 @@ private:
     }
     memory::State after = st;
     auto pre = headerState(fi, l, after, &facts);
+    // Only now does the provenance alphabet include the new history
+    // tags. Give each affected phi an independent arbitrary pointer so
+    // the rank proof never equates generations or removes the null exit.
+    if (!withHistory.empty())
+      for (auto [index, phi] : llvm::enumerate(header->phis()))
+        if (withHistory.contains(&phi))
+          pre[index] = mem.headerPointer();
     // Slots without a complete set of alternative values must survive
     // shared header havoc unchanged, including field aliases and calls.
     for (const LoadedSlot &slot : linkSlots) {

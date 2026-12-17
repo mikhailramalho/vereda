@@ -18,6 +18,7 @@ bool writesNothing(llvm::StringRef name, unsigned args);
 struct HeaderWrites {
   llvm::SmallSetVector<const llvm::Value *, 4> roots;
   llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
+  llvm::SmallSetVector<const llvm::CallBase *, 2> modifiedSites;
   // Speculative invariant pointer loads. All their sources must be
   // disjoint from the final destination union, including their own targets.
   struct Slot {
@@ -32,6 +33,7 @@ struct HeaderWrites {
     const llvm::GlobalVariable *base;
     uint64_t offset;
     const llvm::Value *value;
+    llvm::SmallVector<const llvm::CallBase *, 2> origins;
   };
   llvm::SmallVector<Assignment, 4> assignments;
   struct Range {
