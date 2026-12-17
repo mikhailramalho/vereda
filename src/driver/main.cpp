@@ -143,7 +143,7 @@ static cl::opt<bool> noReachableMemoryLeak(
     "no-reachable-memory-leak",
     cl::desc("With --memory-leak-check, check only unreachable heap objects"));
 static cl::opt<bool> ubDataRaceCheck(
-    "ub-data-race-check", cl::desc("Check for data races (not implemented)"));
+    "ub-data-race-check", cl::desc("Check for data races under sequential consistency"));
 static cl::opt<bool> deadlockCheck(
     "deadlock-check", cl::desc("Check for global deadlock under sequential consistency"));
 static cl::opt<bool> vlaSizeCheck(
@@ -216,6 +216,7 @@ static cl::opt<Property> property(
     cl::values(clEnumValN(Property::All, "all", "every check (default)"),
                clEnumValN(Property::UnreachCall, "unreach-call",
                           "a call to reach_error, whose body is not walked"),
+               clEnumValN(Property::NoDataRace, "no-data-race", "conflicting concurrent accesses"),
                clEnumValN(Property::NoOverflow, "no-overflow", "a clang sanitizer check"),
                clEnumValN(Property::ValidFree, "valid-free",
                           "a free of a pointer no allocator returned, or already freed"),
@@ -312,6 +313,7 @@ static std::optional<vereda::witness::Specification> specification() {
   using vereda::witness::Specification;
   switch (property) {
   case Property::UnreachCall: return Specification::UnreachCall;
+  case Property::NoDataRace: return Specification::NoDataRace;
   case Property::NoOverflow: return Specification::NoOverflow;
   case Property::Termination: return Specification::Termination;
   case Property::ValidMemSafety: return Specification::ValidMemSafety;
@@ -320,10 +322,10 @@ static std::optional<vereda::witness::Specification> specification() {
   }
 }
 
-// Only a call to reach_error has a violation witness; under the default
-// property every check is on, reach_error's included.
+// Under the default property we can emit either kind of violation.
 static bool violationWitnesses() {
-  return property == Property::All || property == Property::UnreachCall;
+  return property == Property::All || property == Property::UnreachCall ||
+         property == Property::NoDataRace;
 }
 
 // Set by a walk that left a check it could not make exactly
@@ -412,6 +414,8 @@ static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = n
 static std::string checkFamilies(const Module &m) {
   bool all = property == Property::All;
   SmallVector<StringRef, 12> on;
+  if (property == Property::NoDataRace || (all && ubDataRaceCheck))
+    on.push_back("data race");
   if (deadlockCheck)
     on.push_back("deadlock");
   if (all && !noAssertions)
@@ -1416,6 +1420,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
     walkOpts.deadlockCheck = deadlockCheck;
+    walkOpts.dataRaceCheck = property == Property::NoDataRace || (property == Property::All && ubDataRaceCheck);
     walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
@@ -1829,6 +1834,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     };
     svcomp(verdict.check->property == vereda::checks::Property::NonTermination ? "FALSE_TERMINATION"
            : !bug || property == Property::Termination ? "UNKNOWN"
+           : property == Property::NoDataRace ? "FALSE_DATARACE"
            : property == Property::UnreachCall ? "FALSE_REACH"
            : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
            : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
@@ -1861,10 +1867,6 @@ static int run(int argc, char **argv) {
   }
   if (noReachableMemoryLeak && !memoryLeakCheck) {
     errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
-    return ErrorExit;
-  }
-  if (ubDataRaceCheck) {
-    errs() << "vereda: --ub-data-race-check is not implemented\n";
     return ErrorExit;
   }
   if (deadlockCheck && property != Property::All) {

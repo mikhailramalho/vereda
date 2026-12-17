@@ -448,7 +448,8 @@ public:
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads) {
       if (opts.property != Property::All && opts.property != Property::UnreachCall &&
-          opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
+          opts.property != Property::NoOverflow && opts.property != Property::NoDataRace &&
+          opts.property != Property::ValidMemSafety)
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       threadInitial = st;
@@ -1025,6 +1026,27 @@ public:
                 &threadMemoryAdmission, checks::Property::InvalidPointer);
     }
     threadMemoryAdmission.push_back({p, guard, trace.clock, n, write, invalid});
+    if (opts.dataRaceCheck) {
+      auto &access = threadMemoryAdmission.back();
+      access.inst = &i;
+      access.event = currentEvent;
+      if (i.isAtomic() || atomicBalanced) {
+        access.atomic = t.boolean(i.isAtomic() || atomicDepth.lookup(&i) ||
+            any_of(callStack, [&](const Caller &c) { return atomicDepth.lookup(c.state.call); }));
+      } else {
+        // Split or path-dependent regions use the verifier lock. Observe
+        // its owner here instead of only checking permission to execute.
+        auto &gate = events.events[atomicGate];
+        gate.kind = concurrency::Event::Read;
+        access.atomic = t.eq(t.extract(gate.value, 63, 32), t.bv(trace.thread + 1, 32));
+        threadRequire(gate.guard, t.lor(access.atomic, t.eq(gate.value, t.bv(0, 64))));
+      }
+      // Use only locally proved ownership. Conditional acquisitions still
+      // participate in the full SC check if this filter cannot settle them.
+      for (const auto &cert : mutexCertificates)
+        if (cert.thread == trace.thread && !t.isFalse(cert.held) && threadProves(guard, cert.held))
+          access.locks.push_back(cert.identity);
+    }
   }
 
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
@@ -1069,6 +1091,7 @@ public:
 
   void threadAtomicWrite(Type *ty, Term old, Term value, Term written = {}) {
     threadMemoryAdmission.back().write = true;
+    threadMemoryAdmission.back().written = written;
     if (ty->isPointerTy())
       threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value);
     // The read and every byte written by an RMW retain one instruction clock.
@@ -1417,6 +1440,59 @@ public:
           {threadMain, &lockWaits});
   }
 
+  // An access can start just after its previous instruction (or its
+  // creator), and finishes at its SC clock. Overlapping these intervals
+  // models a shadow flag held across the access. Both guards must hold in
+  // the same schedule. A join or lock handoff between the two necessarily
+  // places the later interval after the earlier access has finished.
+  void checkDataRaces() {
+    auto start = [&](size_t index) {
+      unsigned thread = events.events[index].thread;
+      if (index && events.events[index - 1].thread == thread)
+        return events.events[index - 1].clock;
+      return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
+    };
+    for (const auto &a : threadMemoryAdmission) {
+      for (const auto &b : threadMemoryAdmission) {
+        if (&a == &b) break;
+        unsigned later = events.events[a.event].thread;
+        unsigned earlier = events.events[b.event].thread;
+        if (later == earlier || (!a.write && !b.write)) continue;
+        Term bothAtomic = t.land(a.atomic, b.atomic);
+        if (t.isTrue(bothAtomic)) continue;
+        // Workers follow their creators in collection order. Every ancestor
+        // access up to and including the create precedes the whole subtree.
+        unsigned child = later;
+        while (child && workers[child - 1].parent != earlier)
+          child = workers[child - 1].parent;
+        if (child && b.event <= workers[child - 1].create) continue;
+        if (any_of(a.locks, [&](Term lock) { return is_contained(b.locks, lock); }))
+          continue;
+        Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
+        if (t.isFalse(alias)) continue;
+        Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
+        Term overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, y.width())),
+                             t.ult(t.sub(y, x), t.bv(a.bytes, x.width())));
+        if (t.isFalse(overlap)) continue;
+        Term conflict = t.land(t.land(a.guard, b.guard), t.land(alias, overlap));
+        // A failed compare-exchange only reads.
+        auto writes = [&](const auto &access) {
+          return access.written ? access.written : t.boolean(access.write);
+        };
+        conflict = t.land(conflict, t.land(t.lnot(bothAtomic), t.lor(writes(a), writes(b))));
+        conflict = t.land(conflict, t.land(t.ult(start(a.event), b.clock),
+                                           t.ult(start(b.event), a.clock)));
+        auto other = ir::location(*b.inst);
+        unsigned slot = claim(
+            checks::Property::DataRace, ir::location(*a.inst),
+            "data race with " + other.function + " at " + other.file + ":" +
+                std::to_string(other.line),
+            "", 0, conflict, {a.inst, b.inst});
+        trace.racePeers.try_emplace(slot, std::move(other));
+      }
+    }
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
@@ -1745,6 +1821,8 @@ public:
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
+    if (opts.dataRaceCheck)
+      checkDataRaces();
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
@@ -2723,12 +2801,14 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            // The dereference helper checks metadata and cannot put pointers
-            // into the object. Direct stores retain this call even when IR
-            // preparation folds their global pointer slot to its initializer.
-            if (marksOnly(c) || (ir::calledFunction(*c) &&
-                                 ir::calledFunction(*c)->isDeclaration() &&
-                                 ir::calledFunction(*c)->getName() == "__vereda_check_deref"))
+            // The dereference and offset helpers check metadata and cannot
+            // put pointers into the object. Direct stores retain this call even
+            // when IR preparation folds their global pointer slot to its
+            // initializer.
+            const Function *callee = ir::calledFunction(*c);
+            if (marksOnly(c) || (callee && callee->isDeclaration() &&
+                                 (callee->getName() == "__vereda_check_deref" ||
+                                  callee->getName() == "__vereda_check_offset")))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -2740,7 +2820,6 @@ private:
                 continue;
               }
             }
-            const Function *callee = ir::calledFunction(*c);
             if (callee && !callee->isDeclaration()) {
               bool passed = false, supported = true;
               for (const Use &use : c->operands())
@@ -7459,12 +7538,9 @@ private:
     // given its pointer operands: the objects they point into become
     // unknown, and so do the globals the program declares without defining,
     // memory outside the program and what pointers stored in any of them
-    // reach; and each global its text names, which a call cannot do. An asm
-    // has no other way to an object of the program but an address it is
-    // given as an integer, and is refused when it is: making every global
-    // unknown made the kernel's port and hypervisor calls, which have the
-    // clobber and no pointer, reach errors no run reaches. Under memory-safety
-    // checking such an asm stays refused: making an object unknown does not
+    // reach. Also include each global its text names and every exposed data
+    // object, whose address the asm may read as an integer. Under memory-safety
+    // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
@@ -7493,18 +7569,20 @@ private:
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
         if (other) {
           written.clear();
-          // An integer as wide as a pointer may be the address of any object
-          // whose address the program took, and nothing here says which
-          // (#1444). A constant one is an address outside the program.
-          unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
-          for (Value *a : c.args()) {
+          for (Value *a : c.args())
             if (a->getType()->isPointerTy())
               written.push_back(enc.value(a));
-            else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
-                     a->getType()->getIntegerBitWidth() >= width)
-              throw Unsupported("inline asm that may write memory at " +
-                                ir::location(c).display());
+          // A clobber can read an address from integer bytes anywhere
+          // in its input graph, including external memory. Pointer edges
+          // omit those bytes. Even a narrow register can hold a low
+          // address, so neither operand type nor width limits exposure.
+          if (opts.induction && mem.hasHistory()) {
+            // A single historical tag represents multiple earlier objects.
+            claim(checks::Property::Unwinding, ir::location(c),
+                  "historical allocation reachable by inline asm", "", 0, guard, {&c, &historyCheck});
+            return t.boolean(false);
           }
+          mem.appendExposedObjects(written);
           SmallVector<StringRef, 8> names;
           ir::asmNames(ia->getAsmString(), names);
           for (StringRef name : names)
@@ -8155,6 +8233,27 @@ private:
                     what >= 2   ? checks::Property::ArrayBounds
                     : what == 1 ? checks::Property::MemsetBounds
                                 : checks::Property::MemcpyBounds);
+      }
+      return guard;
+    }
+    // A getelementptr's offset from a root, the third argument added to the
+    // second (ir's checkIndexWraps): neither that sum nor the root's own
+    // offset plus it may wrap. Null stands for a root whose offset ir added
+    // in. The root's offset counts only in the objects whose accesses are
+    // bounds checked (Memory::checked): a wrap elsewhere, as in object 0,
+    // where the offset is an address, hides from no check.
+    if (name == "__vereda_check_offset") {
+      if (accessChecked()) {
+        Term p = enc.value(c.getArgOperand(0));
+        Term a = enc.value(c.getArgOperand(1)), b = enc.value(c.getArgOperand(2));
+        Term into = mem.checked(p), sum = t.saddo(a, b);
+        Term violated = t.land(
+            guard, t.lor(t.decide(sum, {}) == 0 ? t.boolean(false) : sum, // the ranges fit
+                         t.land(into, t.saddo(mem.offset(p), t.add(a, b)))));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    "array bounds violated: pointer arithmetic overflow", "", nullptr,
+                    checks::Property::ArrayBounds);
       }
       return guard;
     }
@@ -10519,16 +10618,16 @@ private:
   // One claim per source construct, keyed by its instruction or loop and
   // what it checks there: reaching it again, in another iteration or
   // context, ORs into the check.
-  void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
-             std::string expr, unsigned index, Term violated, ClaimKey key) {
+  unsigned claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
+                 std::string expr, unsigned index, Term violated, ClaimKey key) {
     // Only program checks and cuts stop folded base unrolling. A failed
     // candidate (e.g. i < n on the exit visit at i == n) only refutes
     // that hypothesis. Keep recording it in claimCandidate.
     if (!t.isFalse(violated))
       ++openClaims;
     auto [it, inserted] = claims.try_emplace(key, checks.size());
-    recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
-                inserted);
+    return recordClaim(property, loc, std::move(comment), std::move(expr), index, violated,
+                       it->second, inserted);
   }
 
   // Keyed by the candidate's stable id rather than its address in the list,
@@ -11718,7 +11817,16 @@ private:
   std::vector<Term> mainThreadExits;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
-  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; Term invalid; };
+  struct ThreadMemoryAccess {
+    Term pointer, guard, clock;
+    uint64_t bytes;
+    bool write;
+    Term invalid;
+    const Instruction *inst = nullptr;
+    size_t event = 0;
+    Term written, atomic;
+    SmallVector<Term, 1> locks;
+  };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
   std::vector<std::pair<Term, Term>> threadPointers;

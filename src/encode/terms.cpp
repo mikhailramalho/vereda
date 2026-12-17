@@ -2436,6 +2436,8 @@ Ref Terms::uaddo(const Ref &a, const Ref &b) {
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
+  if ((ca && ca->isZero()) || (cb && cb->isZero()))
+    return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {

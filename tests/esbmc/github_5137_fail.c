@@ -21,9 +21,9 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5137_fail
-// Needs: --ub-data-race-check --context-bound 2
+// Needs: --context-bound 2
 // RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^.*W/W data race on c:@arr.*$
+// EXPECT: data race with
 // MODE: FUTURE
 // Vereda: verdict none

@@ -26,7 +26,7 @@ int main() {
     return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_1456
-// Needs: --ub-data-race-check --context-bound 4
+// Needs: --context-bound 4
 // RUN: --ub-data-race-check --context-bound 4
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
