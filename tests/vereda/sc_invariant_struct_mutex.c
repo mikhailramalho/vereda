@@ -1,8 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: Thread invariant excludes all error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// The thread encoding refuses a mutex inside a struct; the proof does not
-// need it and still sees the lock protect x.
+// A mutex inside a struct protects x.
 #include "sc_posix_review.h"
 struct lock {
   pthread_mutex_t mutex;

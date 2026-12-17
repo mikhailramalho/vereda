@@ -67,6 +67,10 @@ UNKNOWN or timed out (all five `13-privatized` ones, the rest drawn from
 | 13-privatized_52-refine-protected-loop2-small_true | timeout | TRUE, 0.3 s |
 | other 28 | 18 timeouts, 10 UNKNOWN | unchanged |
 
+Main has since learned to encode a mutex inside a struct, so it now proves
+`struct_nr` itself; against current main the sample gain is the one task
+`52-refine-protected-loop2-small`.
+
 A static run of the analysis alone over all 259 such tasks proves four:
 the two above and `pthread-wmm/rfi002_tso` and `rfi002_power...` (38-56
 thousand control states), whose bound-1 walk does not end within 60 s, so
@@ -82,13 +86,13 @@ runs only after an inconclusive bound-1 walk, costs no FALSE answer there.
 
 Tests: twins for atomic sections, `pthread_mutex_init`, nondet values,
 `exit` with equality refinement, `pthread_exit`, `atomicrmw` and a mutex
-inside a struct, plus the earlier condition-wait and lock-reset tests. Main
+inside a struct (main now proves the safe one itself), plus the earlier condition-wait and lock-reset tests. Main
 times out on each new safe twin. The native suite runs them all under ASan
 and UBSan: each false twin reaches `reach_error` (a forced join gives the
 struct-mutex schedule), each safe one exits cleanly, with a mutex standing
-in for the atomic section. Four tests the SC walk refuses
-(`sc_posix_cond_binding_unknown`, `sc_sync_reinit_unknown`,
-`sc_unsupported_loop`, `sc_unsupported_recursion`) call no error function;
-they now answer TRUE instead of UNKNOWN.
+in for the atomic section. Five tests the SC walk refuses
+(`sc_destroy_unknown`, `sc_posix_cond_binding_unknown`,
+`sc_sync_reinit_unknown`, `sc_unsupported_loop`, `sc_unsupported_recursion`)
+call no error function; they now answer TRUE instead of UNKNOWN.
 
 Follow-up issues: none
