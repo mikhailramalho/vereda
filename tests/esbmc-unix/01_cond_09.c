@@ -48,8 +48,8 @@ int main()
   pthread_exit(0);
 }
 // Imported from ESBMC regression/esbmc-unix/01_cond_09
-// Needs: --deadlock-check
 // RUN: --deadlock-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

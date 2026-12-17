@@ -72,7 +72,7 @@ int main()
   return 0;  
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_09
-// Needs: --deadlock-check --context-bound 3
+// Needs: --context-bound 3
 // RUN: --deadlock-check --context-bound 3
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$

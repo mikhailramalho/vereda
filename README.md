@@ -175,7 +175,7 @@ The main verifier flags:
 | `--ub-signed-overflow-check`, `--unsigned-overflow-check`, `--ub-shift-check`, `--overflow-check` | On IR input, `=false` leaves out the sanitizer traps of that kind compiled into the IR, and a branch that also checks a kind still on keeps its trap; `--overflow-check` stands for both overflow flags, and the later flag decides. With none of them every trap is checked |
 | `--memory-leak-check` | Request leak checking; currently errors because it is not implemented |
 | `--ub-data-race-check` | Request data-race checking; currently errors because it is not implemented |
-| `--deadlock-check` | Request deadlock checking; currently errors because it is not implemented |
+| `--deadlock-check` | Check global deadlock for finite SC programs with mutexes and joins under `--property all`. Enabled threads prevent deadlock. Other synchronization and atomic regions give UNKNOWN. |
 | `--vla-size-check` | Report zero or negative VLA dimensions (undefined behaviour), and stack allocations above `PTRDIFF_MAX` (an implementation limit; their paths still end at the allocation). Default on under standard checks; `=false` disables both. |
 | `--unlimited-scanf-check` | Report a `%s` or `%[` of no width that `scanf` or `fscanf` reads, since some input overflows any object (default on; `=false` disables) |
 | `--solver bitwuzla\|z3\|cvc5` | SMT solver |

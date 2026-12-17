@@ -399,7 +399,7 @@ public:
         trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
-    threads = hasThreads(m) && !opts.sequentialThreadPrefix;
+    threads = (opts.deadlockCheck || hasThreads(m)) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -456,6 +456,8 @@ public:
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
+      if (opts.deadlockCheck && atomicRegions)
+        throw Unsupported("deadlock checking inside atomic regions");
       if (atomicRegions)
         for (Function &fn : m)
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
@@ -565,16 +567,39 @@ public:
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
   // A constant initializer can give a global an anonymous LLVM aggregate.
-  // Follow source aliases and qualifiers, never pointers or aggregate members.
+  // Follow aliases, qualifiers and wrappers occupying one whole object.
   static bool globalMutex(const GlobalVariable &g) {
-    if (mutexType(g.getValueType())) return true;
+    Type *storage = g.getValueType();
+    // A sole field at offset zero occupies the same opaque object. Never
+    // admit adjacent fields, whose ordinary accesses need separate ranges.
+    while (auto *wrapper = dyn_cast<StructType>(storage)) {
+      if (mutexType(storage)) return true;
+      if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
+        break;
+      storage = wrapper->getElementType(0);
+    }
     if (!g.getValueType()->isStructTy()) return false;
     SmallVector<DIGlobalVariableExpression *, 1> vars;
     g.getDebugInfo(vars);
     if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
     const DIType *type = vars.front()->getVariable()->getType();
     bool mutex = false;
-    while (auto *derived = dyn_cast_or_null<DIDerivedType>(type)) {
+    SmallPtrSet<const DIType *, 8> seen;
+    while (type && seen.insert(type).second) {
+      if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
+        if (mutex) break;
+        if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
+            wrapper->getElements().size() != 1)
+          return false;
+        auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
+        if (!member || member->getTag() != dwarf::DW_TAG_member ||
+            member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
+          return false;
+        type = member->getBaseType();
+        continue;
+      }
+      auto *derived = dyn_cast<DIDerivedType>(type);
+      if (!derived) return false;
       switch (derived->getTag()) {
       case dwarf::DW_TAG_typedef:
         mutex |= derived->getName() == "pthread_mutex_t";
@@ -587,7 +612,7 @@ public:
       }
       type = derived->getBaseType();
     }
-    return mutex && type && type->getSizeInBits() ==
+    return mutex && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() ==
         g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
   }
 
@@ -747,13 +772,20 @@ public:
     Term valid = t.boolean(true);
     if (!init && !global && !threadProves(guard, certificate->initialized))
       valid = t.lnot(t.eq(old, t.bv(uint64_t(-1), 64)));
+    bool destroy = name == "pthread_mutex_destroy";
+    if (destroy) valid = free;
     bool unlock = name == "pthread_mutex_unlock";
     bool owns = unlock && threadProves(guard, certificate->held);
     if (unlock && !owns) valid = t.eq(old, t.bv(trace.thread + 1, 64));
     if (!init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
     e.kind = concurrency::Event::RMW;
     e.readValue = old;
-    if (init || (unlock && owns)) {
+    if (destroy) {
+      // Keep destruction observable even when the mutex is busy. The
+      // admission check rejects that execution and any later use.
+      e.kind = concurrency::Event::Read;
+      mutexDestructions.push_back(index);
+    } else if (init || (unlock && owns)) {
       // Initialization is checked to be first. A local prefix certificate
       // proves ownership at a matching unlock, so neither needs a read.
       e.kind = concurrency::Event::Write;
@@ -765,10 +797,13 @@ public:
       // acquisition is also a legal safety prefix; no blocked run completes.
       e.guard = t.land(guard, t.land(valid, free));
       e.value = t.bv(trace.thread + 1, 64);
+      if (opts.deadlockCheck)
+        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(e.guard)), &c});
     } else {
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
     }
     mutexUses.push_back({index, init});
+    mutexAttempts.push_back({identity, guard, trace.clock});
     Term result = t.bv(0, c.getType()->getIntegerBitWidth());
     if (name == "pthread_mutex_trylock")
       result = t.ite(free, result, t.bv(16, c.getType()->getIntegerBitWidth())); // Linux EBUSY
@@ -783,6 +818,8 @@ public:
   // Opaque POSIX objects use the same SC state namespace as mutexes.
   // Invalid uses are admission obligations, never assumptions of validity.
   Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (opts.deadlockCheck)
+      throw Unsupported("deadlock checking supports mutexes and joins only");
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
         !c.getType()->isIntegerTy(32))
       throw Unsupported("invalid synchronization signature");
@@ -863,7 +900,7 @@ public:
         if (event.object == p)
           throw Unsupported("raw synchronization storage access before first operation");
       Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
-      syncObjects.push_back({mem.object(p), identity, family.str(), 0, bytes});
+      syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes});
       found = std::prev(syncObjects.end());
     }
     if (found->family != family)
@@ -883,12 +920,12 @@ public:
       return guard;
     }
     if (barrier && init) {
-      const APInt *count = t.constant(enc.value(c.getArgOperand(2)));
-      if (!count || count->isZero() || count->getLimitedValue() > INT32_MAX)
-        throw Unsupported("barrier needs a positive concrete count");
-      if (found->count && found->count != count->getZExtValue())
+      Term count = enc.value(c.getArgOperand(2));
+      if (count.width() != 32 || !threadProves(guard, t.sgt(count, t.bv(0, 32))))
+        throw Unsupported("barrier needs a positive count");
+      if (found->count && found->count != count)
         throw Unsupported("barrier count changes");
-      found->count = count->getZExtValue();
+      found->count = count;
     }
     if (barrier && !found->count)
       throw Unsupported("barrier needs initialization before construction of waits");
@@ -897,8 +934,8 @@ public:
       Term complete = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_barrier_complete");
       Term choice = enc.fresh(Type::getInt32Ty(c.getContext()), "sc_barrier_serial");
       barrierResumes.push_back({identity, ticket, t.land(guard, complete), trace.clock, choice, found->count});
-      threadRequire(t.land(guard, complete), t.ult(choice, t.bv(found->count, 32)));
-      Term serial = t.eq(t.urem(ticket, t.bv(found->count, 32)), choice);
+      threadRequire(t.land(guard, complete), t.ult(choice, found->count));
+      Term serial = t.eq(t.urem(ticket, found->count), choice);
       enc.bind(&c, t.ite(serial, t.bv(uint32_t(-1), 32), t.bv(0, 32)));
       return t.land(guard, complete);
     }
@@ -1167,7 +1204,7 @@ public:
             f && f->getName() == "pthread_once")
           throw Unsupported("pthread_exit from a once initializer requires control reset");
     if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
-                                 "pthread_mutex_unlock", "pthread_mutex_trylock"}, name))
+                                 "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_mutex_destroy"}, name))
       return mutexCall(c, name, guard, st);
     if (name == "pthread_create") {
       if (c.arg_size() != 4)
@@ -1318,9 +1355,75 @@ public:
       }
   }
 
+  // A prefix can stop anywhere. Only a genuine wait in the final state
+  // disables a live thread. In particular a failed acquisition's SC read
+  // is unconstrained, so consult the owners after *all* successful events.
+  void checkDeadlock() {
+    Term savedClock = trace.clock;
+    unsigned savedThread = trace.thread;
+    auto restore = llvm::scope_exit([&] {
+      trace.clock = savedClock;
+      trace.thread = savedThread;
+    });
+    std::vector<Term> blocked(workers.size() + 1, t.boolean(false));
+    // These are observations of the final state, after every event clock.
+    trace.clock = t.bv(UINT64_MAX, 64);
+    auto record = [&](unsigned thread, Term guard, const CallBase &call) {
+      blocked[thread] = t.lor(blocked[thread], guard);
+      trace.thread = thread;
+      trace.add(Step::Blocked, guard, ir::location(call), ir::calledFunction(call)->getName());
+    };
+    for (const auto &wait : lockWaits) {
+      Term held = t.boolean(false);
+      for (const auto &owner : mutexCertificates)
+        if (owner.identity == wait.identity)
+          held = t.lor(held, owner.held);
+      record(wait.thread, t.land(wait.guard, held), *wait.call);
+    }
+    for (const auto &join : joins) {
+      unsigned thread = events.events[join.event].thread;
+      Term pending = t.boolean(false);
+      for (unsigned i = 0; i < workers.size(); ++i) {
+        if (thread == i + 1) continue;
+        Term selected = t.eq(join.handle, t.bv(i + 1, join.handle.width()));
+        Term live = t.land(workers[i].guard, t.lnot(events.events[workers[i].end].guard));
+        pending = t.lor(pending, t.land(selected, live));
+      }
+      Term waiting = t.land(join.attempt, t.land(t.lnot(join.guard), pending));
+      record(thread, waiting, *join.call);
+      // Concurrent joins of a single target are outside the admitted dialect.
+      for (const auto &other : joins)
+        if (other.event != join.event)
+          synchronizationInvalid.push_back(t.land(waiting, t.land(other.attempt,
+              t.eq(join.handle, other.handle))));
+    }
+
+    Term stopped = t.lor(mainExited, blocked[0]), any = blocked[0];
+    for (unsigned i = 0; i < workers.size(); ++i) {
+      const auto &worker = workers[i];
+      Term inactive = t.lor(t.lnot(worker.guard), events.events[worker.end].guard);
+      stopped = t.land(stopped, t.lor(inactive, blocked[i + 1]));
+      any = t.lor(any, blocked[i + 1]);
+    }
+    for (size_t exit : processExits)
+      stopped = t.land(stopped, t.lnot(events.events[exit].guard));
+    trace.thread = 0;
+    ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
+    if (auto *scope = threadMain->getSubprogram()) {
+      loc.file = ir::fileName(scope->getFile(), scope);
+      loc.line = scope->getLine();
+    }
+    claim(checks::Property::Deadlock, loc,
+          "deadlock: every live thread is blocked", "", 0, t.land(stopped, any),
+          {threadMain, &lockWaits});
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
+    mainExited = t.boolean(false);
+    for (const auto &r : threadReturns)
+      mainExited = t.lor(mainExited, r.guard);
     threadReturns.clear();
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
@@ -1502,18 +1605,18 @@ public:
       for (size_t index : barrierArrivals) {
         const auto &arrival = events.events[index];
         if (arrival.object != resume.identity) continue;
-        Term last = t.eq(t.urem(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)),
-                         t.bv(resume.count - 1, 32));
-        Term group = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
-                         t.udiv(t.extract(arrival.readValue, 31, 0), t.bv(resume.count, 32)));
+        Term last = t.eq(t.urem(t.extract(arrival.readValue, 31, 0), resume.count),
+                         t.sub(resume.count, t.bv(1, 32)));
+        Term group = t.eq(t.udiv(resume.ticket, resume.count),
+                         t.udiv(t.extract(arrival.readValue, 31, 0), resume.count));
         complete = t.lor(complete, t.land(arrival.guard,
             t.land(last, t.land(group, t.ult(arrival.clock, resume.clock)))));
       }
       threadRequire(resume.guard, complete);
       for (const auto &other : barrierResumes)
         if (other.identity == resume.identity) {
-          Term same = t.eq(t.udiv(resume.ticket, t.bv(resume.count, 32)),
-                           t.udiv(other.ticket, t.bv(resume.count, 32)));
+          Term same = t.eq(t.udiv(resume.ticket, resume.count),
+                           t.udiv(other.ticket, resume.count));
           threadRequire(t.land(resume.guard, t.land(other.guard, same)),
                         t.eq(resume.choice, other.choice));
         }
@@ -1527,6 +1630,14 @@ public:
         if (other != index && before.object == e.object)
           synchronizationInvalid.push_back(t.land(e.guard, t.land(before.guard,
                                                     t.ult(before.clock, e.clock))));
+      }
+    }
+    for (size_t index : mutexDestructions) {
+      const auto &destroy = events.events[index];
+      for (const auto &use : mutexAttempts) {
+        if (use.identity == destroy.object && use.clock != destroy.clock)
+          synchronizationInvalid.push_back(t.land(destroy.guard, t.land(use.guard,
+              t.lnot(t.ult(use.clock, destroy.clock)))));
       }
     }
     for (auto [index, init] : mutexUses) {
@@ -1633,13 +1744,15 @@ public:
     for (auto [guard, pointer] : threadPointers)
       synchronizationInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
+    if (opts.deadlockCheck)
+      checkDeadlock();
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
       for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
     if (!t.isFalse(invalid) && encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) !=
                                 camada::CheckResult::UNSAT)
-      throw Unsupported("invalid shared storage, mutex ownership, initialization or atomic end");
+      throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -2923,6 +3036,11 @@ private:
     if (threads) return; // Shared event locations stay in source object/offset space.
     if (unsigned bits = ownsArrays(v, dl)) {
       mem.own(st, p, bits);
+      // An arbitrary header pointer can name even an unexposed array
+      // at any byte offset. Keep the source storage intact for those
+      // indirect reads and writes throughout the inductive step.
+      if (opts.induction)
+        return;
       if (const FieldLayout *fields = fieldLayout(v, dl))
         mem.ownFields(st, p, fields->stride, fields->fields);
     }
@@ -3637,8 +3755,8 @@ private:
       bool inside = depth != 0;
       // A static local of a function called from the loop is made after the
       // arbitrary header state and dies at the return. When neither its
-      // address nor its provenance leaves the call (only unread private
-      // storage, no return or capturing call, bounded local integer casts),
+      // address nor its provenance leaves the call (only unobserved
+      // private links, ignored arguments, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
       // it. Dynamic allocas,
       // those of the loop's own function and captured ones remain refused.
@@ -4830,7 +4948,7 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    unsigned awaitReads = !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
+    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -5142,14 +5260,18 @@ private:
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
       Term obj = mem.object(start), c, x, y;
-      if (t.projectedChoice(obj, c, x, y)) {
+      // Ask the solver only when its answer can give a constant object:
+      // each query is a reachability check of the whole path so far.
+      if (!t.constant(mem.offset(start)))
+        return false;
+      if (t.projectedChoice(obj, c, x, y) && (t.constant(x) || t.constant(y))) {
         if (unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
         else if (unreachable(t.land(entry.guard, c)))
           obj = y;
         start = mem.ptr(obj, mem.offset(start));
       }
-      if (!t.constant(obj) || !t.constant(mem.offset(start)))
+      if (!t.constant(obj))
         return false;
     }
     unsigned bits = mem.pointerBits();
@@ -6974,12 +7096,7 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      // Like a phi, a pointer select or freeze forwards the entire pointer
-      // term, including its history tag. Check the selected generation
-      // when it is observed, under the guard of that use.
-      bool forwardsPointer = inst.getType()->isPointerTy() &&
-                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
-      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
+      if (opts.induction && mem.hasHistory() && !coversHistory(inst)) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split
@@ -7031,6 +7148,47 @@ private:
           break;
       }
     }
+  }
+
+  bool coversHistory(Instruction &inst) {
+    // These carry the tag and update at most the offset. Historical
+    // offsets are relative to the tag's base, so the address remains
+    // exact even when two generations have the same tag.
+    if (inst.getType()->isPointerTy() && isa<SelectInst, FreezeInst, GetElementPtrInst>(inst))
+      return true;
+    if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
+      return false;
+    if (isa<PtrToIntInst, PtrToAddrInst>(inst))
+      return true;
+    // Ordered comparisons use addresses. A historical tag is never
+    // null. Other equality tests can distinguish generations.
+    if (auto *cmp = dyn_cast<ICmpInst>(&inst); cmp && cmp->getOperand(0)->getType()->isPointerTy())
+      return !cmp->isEquality() || isa<ConstantPointerNull>(cmp->getOperand(0)) ||
+             isa<ConstantPointerNull>(cmp->getOperand(1));
+    if (auto *ret = dyn_cast<ReturnInst>(&inst))
+      return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
+    if (auto *l = dyn_cast<LoadInst>(&inst))
+      return l->isSimple() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+    // Concrete destinations keep both address and provenance. Stores
+    // to a summary row cannot constrain a later historical read.
+    if (auto *w = dyn_cast<StoreInst>(&inst)) {
+      Type *ty = w->getValueOperand()->getType();
+      return w->isSimple() && (ty->isIntegerTy() || ty->isPointerTy());
+    }
+    // An ordinary call binds the exact arguments. Check the first
+    // observation in its body. By-value copies read memory at entry.
+    if (auto *c = dyn_cast<CallBase>(&inst)) {
+      auto *callee = c->getCalledFunction();
+      return callee && !callee->isDeclaration() && callee->getSubprogram() &&
+             !callee->isIntrinsic() && !c->hasOperandBundles() &&
+             c->arg_size() >= callee->arg_size() &&
+             none_of(c->args(), [&](const Use &arg) {
+               return c->isByValArgument(c->getArgOperandNo(&arg)) ||
+                      (containsPointer(arg->getType()) && !arg->getType()->isPointerTy());
+             }) &&
+             none_of(callee->args(), [](const Argument &a) { return a.getParamByValType(); });
+    }
+    return false;
   }
 
   // A debug record's value for the trace, or null when it has none yet.
@@ -7428,6 +7586,52 @@ private:
       return guard;
     }
     if (threads) {
+      if (callee->isDeclaration() && name.starts_with("__vereda_unknown_target")) {
+        // A shared function pointer gets its value only after SC reads
+        // are linked. Reject the encoding if any prefix reaches this arm.
+        synchronizationInvalid.push_back(guard);
+        if (!c.getType()->isVoidTy())
+          enc.bind(&c, enc.fresh(c.getType(), "unresolved"));
+        return t.boolean(false);
+      }
+      if (callee->isDeclaration() && name == "sleep" && c.arg_size() == 1 &&
+          c.getArgOperand(0)->getType()->isIntegerTy(32) && c.getType()->isIntegerTy(32)) {
+        // With no signal delivery or wall clock, any delay is scheduling.
+        enc.bind(&c, t.bv(0, 32));
+        return guard;
+      }
+      if (callee->isDeclaration() && name == "printf" && c.use_empty() &&
+          c.getType()->isIntegerTy(32) && !c.arg_empty() &&
+          c.getArgOperand(0)->getType()->isPointerTy()) {
+        // Scalar output cannot modify a user object. In particular, do
+        // not skip a %n store or a load through a string argument.
+        StringRef format;
+        if (getConstantStringInfo(c.getArgOperand(0), format) &&
+            all_of(drop_begin(c.args()), [](Value *arg) {
+              return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
+            })) {
+          auto fields = formatArguments(format, false);
+          if (fields && *fields < c.arg_size())
+            return guard;
+        }
+      }
+      if (callee->isDeclaration() &&
+          is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
+          c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
+          c.arg_size() >= 2 && c.getArgOperand(0)->getType()->isPointerTy()) {
+        // Reuse the sequential summary only for immutable formats and
+        // thread-private destinations. Shared writes require SC events.
+        StringRef format;
+        if (getConstantStringInfo(c.getArgOperand(0), format) &&
+            formatArguments(format, true).value_or(UINT_MAX) < c.arg_size() &&
+            all_of(drop_begin(c.args()), [&](Value *arg) {
+              return arg->getType()->isPointerTy() && privateAddress(enc.value(arg)) &&
+                     !mutexStorage(arg, enc.value(arg));
+            }) && all_of(conversions(format), [](const Conversion &cv) {
+              return !cv.alloc && StringRef("diouxX").contains(cv.conv);
+            }))
+          return scan(c, format, name, "scanf", guard, st);
+      }
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
         processExits.push_back(currentEvent);
         return t.boolean(false);
@@ -7479,7 +7683,7 @@ private:
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
-          name != "reach_error" && !syncModel)
+          name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel)
         throw Unsupported("library model outside threaded memory domain: " + name.str());
       if (name.starts_with("llvm.mem") || name.starts_with("llvm.va"))
         throw Unsupported("aggregate memory in threaded program");
@@ -7658,7 +7862,7 @@ private:
       for (unsigned i : ir::stringArrayOperands(c))
         stringArrayRead(c, guard, c.getArgOperand(i), st);
     }
-    if (!callee->getSubprogram())
+    if (callee->getMetadata("vereda.closed.formatter"))
       if (auto formatted = bufferedIntegers(c, name, guard, st))
         return *formatted;
     if (!callee->isDeclaration())
@@ -10528,7 +10732,19 @@ private:
           t.constant(mem.object(p)) && t.constant(mem.offset(p)) &&
           !is_contained(rankReads, std::make_pair(p, l->getType())))
         rankReads.emplace_back(p, l->getType());
-      enc.bind(l, enc.fromBits(enc.assuming(bits), l->getType()));
+      Term value = enc.fromBits(enc.assuming(bits), l->getType());
+      // The tag's bytes cannot stand for the bytes of every generation.
+      // Forget them on each observation, including after stores. A link
+      // may point to any concrete object or historical site, recursively.
+      if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old)) {
+          Term any = l->getType()->isPointerTy() ? mem.headerPointer()
+                                                 : enc.fresh(l->getType(), "history.read");
+          value = t.ite(old, any, value);
+        }
+      }
+      enc.bind(l, value);
       return true;
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
@@ -11439,15 +11655,21 @@ private:
   std::vector<std::pair<Term, Term>> mutexObjects;
   struct MutexCertificate { unsigned thread; Term identity, held, initialized; };
   std::vector<MutexCertificate> mutexCertificates;
+  struct LockWait { unsigned thread; Term identity, guard; CallBase *call; };
+  std::vector<LockWait> lockWaits;
+  Term mainExited;
   std::vector<std::pair<size_t, bool>> mutexUses;
-  struct SyncObject { Term object, identity; std::string family; uint64_t count, bytes; };
+  std::vector<size_t> mutexDestructions;
+  struct MutexAttempt { Term identity, guard, clock; };
+  std::vector<MutexAttempt> mutexAttempts;
+  struct SyncObject { Term object, identity; std::string family; Term count; uint64_t bytes; };
   std::vector<SyncObject> syncObjects;
   std::vector<std::pair<size_t, bool>> syncUses;
   struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
   std::vector<CondWait> condWaits;
   DenseSet<const Loop *> conditionWaitLoops;
   std::vector<size_t> barrierArrivals;
-  struct BarrierResume { Term identity, ticket, guard, clock, choice; uint64_t count; };
+  struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid;
   Function *threadMain = nullptr;

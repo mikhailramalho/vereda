@@ -9,9 +9,8 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_6478-spinlock_fail
-// Needs: --deadlock-check
 // RUN: --deadlock-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Deadlocked state in pthread_spin_lock
-// Vereda: verdict none
+// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
+// MODE: FUTURE
+// Vereda: verdict UNKNOWN

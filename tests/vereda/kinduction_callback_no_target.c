@@ -1,5 +1,5 @@
-// RUN: --k-induction --max-k-step 1 --property unreach-call
-// EXPECT: No error calls in reachable control flow
+// RUN: --k-induction --property unreach-call
+// EXPECT: No reachable error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);

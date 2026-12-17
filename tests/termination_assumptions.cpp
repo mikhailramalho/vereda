@@ -69,6 +69,41 @@ int main() {
       }
     }
   }
+  // A bounded entry value identifies a stable cell. Equal known bits
+  // alone must not merge two different indices. Even a read can alias.
+  for (unsigned bits : {32u, 64u}) {
+    auto indexed = [&](unsigned mask, bool independent, unsigned column, bool read) {
+      std::string ir = "target datalayout = \"e-p:" + std::to_string(bits) +
+                       ":" + std::to_string(bits) + "\"\n";
+      ir += R"(
+        define void @main(i32 %x, i32 %y) {
+        entry:
+          %a = alloca [8 x i32]
+          %i = and i32 %x, )" + std::to_string(mask) + R"(
+          %j = and i32 %y, 6
+          %init = getelementptr i32, ptr %a, i32 %i
+          store i32 0, ptr %init
+          br label %loop
+        loop:
+          %ptr = getelementptr i32, ptr %a, i32 )" + (independent ? "%j" : "%i") + R"(
+          %counter = load i32, ptr %ptr
+          %more = icmp ne i32 %counter, 100
+          br i1 %more, label %body, label %exit
+        body:
+          %next = add i32 %counter, 2
+          store i32 %next, ptr %ptr
+          %other = getelementptr i32, ptr %a, i32 )" + std::to_string(column) + "\n";
+      ir += read ? "%read = load i32, ptr %other\n" : "store i32 0, ptr %other\n";
+      ir += "br label %loop\nexit:\nret void\n}";
+      check(ir, mask == 6 && !independent && column == 1);
+    };
+    for (bool read : {false, true}) {
+      indexed(6, false, 1, read);
+      indexed(6, false, 0, read);
+      indexed(6, true, 1, read);
+      indexed(14, false, 1, read);
+    }
+  }
   // There is no argument rank to try: in particular the direction/index
   // iteration must not evaluate an argument-index remainder with divisor 0.
   check(R"(

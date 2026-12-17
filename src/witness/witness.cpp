@@ -464,7 +464,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     }
     bool isCheck = step.kind == walker::Step::Check;
     if ((isCheck && step.check != violated) || step.kind == walker::Step::Assignment ||
-        step.kind == walker::Step::Assumption)
+        step.kind == walker::Step::Blocked || step.kind == walker::Step::Assumption)
       return false;
     const APInt *reached = model.value(step.guard);
     if (!reached) {
@@ -573,7 +573,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
            ++iteration) {
         for (size_t i = summary.begin; i < summary.end; ++i) {
           walker::Step step = trace[i];
-          if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Assumption ||
+          if (step.kind == walker::Step::Assignment || step.kind == walker::Step::Blocked || step.kind == walker::Step::Assumption ||
               (step.kind == walker::Step::Check && step.check != violated))
             continue;
           step.guard = model.atIteration(step.guard, summary.index, iteration);

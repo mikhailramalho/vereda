@@ -30,7 +30,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_6480_deepening
-// Needs: --deadlock-check --incremental-context-bound
+// Needs: --incremental-context-bound
 // RUN: --deadlock-check --incremental-context-bound
 // MODE: FUTURE
 // EXPECT: ^Context bound \d+ covered every interleaving

@@ -20,6 +20,7 @@
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Support/MathExtras.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -285,12 +286,39 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
   return true;
 }
 
+// Use only bitvector transfers. General value tracking can also use facts
+// such as pointer alignment or the impossibility of a poison shift.
+static KnownBits indexBits(Value *v, unsigned depth = 0) {
+  unsigned width = v->getType()->getIntegerBitWidth();
+  if (auto *c = dyn_cast<ConstantInt>(v))
+    return KnownBits::makeConstant(c->getValue());
+  auto *i = dyn_cast<Instruction>(v);
+  if (!i || depth == 8)
+    return KnownBits(width);
+  auto operand = [&](unsigned n) { return indexBits(i->getOperand(n), depth + 1); };
+  switch (i->getOpcode()) {
+  case Instruction::ZExt: return operand(0).zext(width);
+  case Instruction::SExt: return operand(0).sext(width);
+  case Instruction::Trunc: return operand(0).trunc(width);
+  case Instruction::And: return operand(0) & operand(1);
+  case Instruction::Or: return operand(0) | operand(1);
+  case Instruction::Xor: return operand(0) ^ operand(1);
+  case Instruction::Add: return KnownBits::add(operand(0), operand(1));
+  case Instruction::Sub: return KnownBits::sub(operand(0), operand(1));
+  case Instruction::Mul: return KnownBits::mul(operand(0), operand(1));
+  case Instruction::Shl:
+    if (auto *count = dyn_cast<ConstantInt>(i->getOperand(1));
+        count && count->getValue().ult(width))
+      return KnownBits::shl(operand(0), operand(1));
+    break;
+  }
+  return KnownBits(width);
+}
+
 // A private array can hold both the counter and its limit. Account for every
-// use, including variable GEPs. A variable address is a constant plus multiples
-// of 2^k, modulo the pointer index width. Equal-width aligned integer accesses
-// with different residues cannot overlap, even when an index wraps or is out
-// of bounds. This uses neither LLVM alias promises nor UB-based elimination.
-static bool promoteFixedCells(Function &f) {
+// use. Equal-width aligned accesses with conflicting known offset bits cannot
+// overlap, even when an index wraps or is out of bounds.
+static bool promoteInvariantCells(Function &f) {
   const DataLayout &dl = f.getDataLayout();
   // The walker advances offsets at pointer width. Do not mix that arithmetic
   // with a different GEP index width in this proof.
@@ -307,42 +335,77 @@ static bool promoteFixedCells(Function &f) {
     auto size = a->getAllocationSize(dl);
     if (!size || size->isScalable())
       continue;
+    unsigned bits = dl.getIndexSizeInBits(0);
+    // Retain the exact expression separately from its known bits. Clang
+    // often emits a fresh extension of the same index at each access.
+    struct Term {
+      Value *base;
+      unsigned cast;
+      unsigned width;
+      APInt stride;
+      bool operator==(const Term &) const = default;
+    };
+    struct Address {
+      Value *ptr;
+      APInt constant;
+      KnownBits offset;
+      SmallVector<Term, 2> terms;
+      bool invariant = true;
+    };
     struct Cell {
+      Address address;
       SmallVector<LoadInst *, 4> loads;
       SmallVector<StoreInst *, 4> stores;
       SmallVector<StoreInst *, 2> partial;
     };
-    SmallDenseMap<uint64_t, Cell, 4> cells;
+    SmallVector<Cell, 8> cells;
+    SmallDenseMap<uint64_t, unsigned, 4> fixed;
+    SmallVector<unsigned, 4> variable;
     SmallVector<std::pair<uint64_t, StoreInst *>, 8> fixedStores;
-    unsigned bits = dl.getIndexSizeInBits(0);
-    struct Address {
-      Value *ptr;
-      APInt offset;
-      // bits means a constant address; otherwise the variable part is a
-      // multiple of 2^variableBits. Losing correlations only rejects proofs.
-      unsigned variableBits;
+    auto fixedCell = [&](uint64_t pos) -> Cell & {
+      auto [it, inserted] = fixed.try_emplace(pos, cells.size());
+      if (inserted) {
+        APInt value(bits, pos);
+        cells.push_back({{a, value, KnownBits::makeConstant(value), {}}, {}, {}, {}});
+      }
+      return cells[it->second];
     };
-    SmallVector<Address, 8> variableAccesses;
     SmallVector<Instruction *, 2> starts, ends;
     Type *type = nullptr;
-    SmallVector<Address, 8> addresses{{a, APInt(bits, 0), bits}};
+    SmallVector<Address, 8> addresses{
+        {a, APInt(bits, 0), KnownBits::makeConstant(APInt(bits, 0)), {}}};
     auto collect = [&](const Address &address) {
-      auto [ptr, offset, variableBits] = address;
+      Value *ptr = address.ptr;
+      const KnownBits &offset = address.offset;
       for (User *user : ptr->users()) {
         if (auto *gep = dyn_cast<GetElementPtrInst>(user)) {
           APInt delta(bits, 0);
           SmallMapVector<Value *, APInt, 4> variables;
-          if (gep->getPointerOperand() != ptr ||
+          if (gep->getType()->isVectorTy() || gep->getPointerOperand() != ptr ||
               !gep->collectOffset(dl, bits, variables, delta))
             return false;
-          unsigned nextBits = variableBits;
-          for (const auto &[index, stride] : variables)
-            nextBits = std::min(nextBits, stride.countr_zero());
-          APInt nextOffset = offset + delta;
-          if (nextBits == bits &&
-              (nextOffset.isNegative() || nextOffset.getLimitedValue() > size->getFixedValue()))
+          Address next = address;
+          next.ptr = gep;
+          next.constant += delta;
+          next.offset = KnownBits::add(offset, KnownBits::makeConstant(delta));
+          for (const auto &[index, stride] : variables) {
+            KnownBits value = indexBits(index).sextOrTrunc(bits);
+            next.offset = KnownBits::add(
+                next.offset, KnownBits::mul(value, KnownBits::makeConstant(stride)));
+            Value *base = index;
+            unsigned op = 0;
+            if (isa<ZExtInst, SExtInst, TruncInst>(index)) {
+              op = cast<Instruction>(index)->getOpcode();
+              base = cast<Instruction>(index)->getOperand(0);
+            }
+            next.terms.push_back({base, op, index->getType()->getIntegerBitWidth(), stride});
+            auto *inst = dyn_cast<Instruction>(base);
+            next.invariant &= isa<Argument>(base) || (inst && inst->getParent() == &f.getEntryBlock());
+          }
+          if (next.offset.isConstant() &&
+              (next.offset.isNegative() || next.offset.One.ugt(size->getFixedValue())))
             return false;
-          addresses.push_back({gep, nextOffset, nextBits});
+          addresses.push_back(std::move(next));
           continue;
         }
         if (auto *call = dyn_cast<CallInst>(user); call && ptr == a &&
@@ -357,38 +420,52 @@ static bool promoteFixedCells(Function &f) {
             return false;
           continue;
         }
-        Type *access;
-        if (auto *load = dyn_cast<LoadInst>(user); load && load->isSimple()) {
-          access = load->getType();
-          if (variableBits == bits)
-            cells[offset.getZExtValue()].loads.push_back(load);
-          else
-            variableAccesses.push_back(address);
-        } else if (auto *store = dyn_cast<StoreInst>(user);
-                   store && store->getPointerOperand() == ptr && store->isSimple()) {
-          access = store->getValueOperand()->getType();
-          if (variableBits == bits)
-            fixedStores.emplace_back(offset.getZExtValue(), store);
-          else
-            variableAccesses.push_back(address);
-        } else {
+        auto *load = dyn_cast<LoadInst>(user);
+        auto *store = dyn_cast<StoreInst>(user);
+        if (!(load && load->isSimple()) &&
+            !(store && store->getPointerOperand() == ptr && store->isSimple()))
           return false;
-        }
+        Type *access = load ? load->getType() : store->getValueOperand()->getType();
         if (!access->isIntegerTy() || access->getIntegerBitWidth() % 8)
           return false;
         // Loads and variable accesses determine the cell width. Classify
         // fixed stores once that width is known, independent of use order.
-        if (variableBits != bits || isa<LoadInst>(user)) {
+        if (load || !offset.isConstant()) {
           if (type && type != access)
             return false;
           type = access;
         }
         uint64_t bytes = access->getIntegerBitWidth() / 8;
-        if (offset.urem(bytes))
+        if (bytes > size->getFixedValue())
           return false;
-        if (variableBits == bits ? bytes > size->getFixedValue() - offset.getZExtValue()
-                                 : !isPowerOf2_64(bytes) || Log2_64(bytes) > variableBits)
+        if (offset.isConstant()) {
+          uint64_t pos = offset.One.getZExtValue();
+          if (pos % bytes || bytes > size->getFixedValue() - pos)
+            return false;
+          if (load)
+            fixedCell(pos).loads.push_back(load);
+          else
+            fixedStores.emplace_back(pos, store);
+          continue;
+        }
+        unsigned id = cells.size();
+        if (!isPowerOf2_64(bytes) || Log2_64(bytes) > offset.countMinTrailingZeros())
           return false;
+        for (unsigned other : variable) {
+          const Address &prior = cells[other].address;
+          if (address.constant == prior.constant && address.terms == prior.terms) {
+            id = other;
+            break;
+          }
+        }
+        if (id == cells.size())
+          variable.push_back(id);
+        if (id == cells.size())
+          cells.push_back({address, {}, {}, {}});
+        if (load)
+          cells[id].loads.push_back(load);
+        else
+          cells[id].stores.push_back(store);
       }
       return true;
     };
@@ -407,7 +484,7 @@ static bool promoteFixedCells(Function &f) {
         valid = false;
         break;
       }
-      Cell &cell = cells[offset - within];
+      Cell &cell = fixedCell(offset - within);
       if (bytes == width)
         cell.stores.push_back(store);
       else
@@ -415,14 +492,23 @@ static bool promoteFixedCells(Function &f) {
     }
     if (!valid)
       continue;
-    for (auto &[offset, cell] : cells) {
-      // Variable accesses span exactly one aligned cell. A matching residue
-      // may alias: retain that cell in memory. Include reads, since they must
-      // still observe writes to the cell. A different residue proves
-      // disjointness for every value of every variable index.
-      if (any_of(variableAccesses, [&](const Address &access) {
-            return (access.offset - APInt(bits, offset)).countr_zero() >= access.variableBits;
-          }))
+    for (Cell &cell : cells) {
+      const Address &address = cell.address;
+      const KnownBits &offset = address.offset;
+      // A variable address must denote one cell throughout this invocation.
+      // Unbounded addresses still participate in the alias audit below.
+      if (!offset.isConstant() &&
+          (!address.invariant || offset.getMaxValue().isNegative() ||
+           offset.getMaxValue().ugt(size->getFixedValue() - width)))
+        continue;
+      // Include reads too. An unredirected alias would see stale memory.
+      auto overlaps = [&](unsigned id) {
+        const KnownBits &other = cells[id].address.offset;
+        return &cells[id] != &cell && !(offset.One.intersects(other.Zero) ||
+                                        offset.Zero.intersects(other.One));
+      };
+      if (any_of(variable, overlaps) ||
+          (!offset.isConstant() && any_of(fixed, [&](auto &item) { return overlaps(item.second); })))
         continue;
       // Every read must follow a write in the same lifetime. Reject a
       // possible path from an end to a read, even across a loop backedge.
@@ -779,7 +865,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     });
   };
   if (all_of(reached, definedOperands)) {
-    // Promote disjoint fixed stack cells on an independent copy.
+    // Promote disjoint invariant stack cells on an independent copy.
     ValueToValueMapTy map;
     auto loopCopy = CloneModule(*copy, map);
     MDNode *loopOrigin = MDNode::getDistinct(copy->getContext(), {});
@@ -791,7 +877,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
           cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
       copyValid = definedOperands(g);
       if (copyValid) {
-        loopPromoted |= promoteFixedCells(*g);
+        loopPromoted |= promoteInvariantCells(*g);
         copyValid = definedOperands(g);
       }
       if (!copyValid)
