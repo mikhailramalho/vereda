@@ -3955,6 +3955,34 @@ static bool canCheckOverflow(const Instruction &i) {
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
 }
 
+// Search a subset of executions on the private lasso copy. Exclude whole
+// basic blocks so that argument evaluation (including loads through unknown
+// pointers) cannot contribute values to a surviving execution.
+static void restrictLassoCalls(Function &entry) {
+  Module &m = *entry.getParent();
+  if (entry.isDeclaration() || entry.hasPersonalityFn() ||
+      any_of(entry, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
+    return;
+  // Every execution needs the entry block. Its initialisation calls and
+  // all remaining code must still pass the ordinary recurrent-state audit.
+  for (BasicBlock &bb : drop_begin(entry)) {
+    if (none_of(bb, [](Instruction &inst) {
+          auto *call = dyn_cast<CallInst>(&inst);
+          if (!call)
+            return false;
+          Function *f = calledFunction(*call);
+          return !f || (!f->isIntrinsic() && !f->getName().starts_with("__VERIFIER_") &&
+                        !recurrentEnd(*f, call->arg_size()));
+        }))
+      continue;
+    Instruction *first = &*bb.getFirstNonPHIIt();
+    IRBuilder<> b(first);
+    b.CreateCall(m.getOrInsertFunction("abort", b.getVoidTy()));
+    changeToUnreachable(first);
+  }
+  EliminateUnreachableBlocks(entry);
+}
+
 // Materialise the promises before any pass can consume them. An overflow
 // ends this path; it must never be usable to close a recurrent-state cycle.
 static void endOverflowPaths(Module &m) {
@@ -6345,7 +6373,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine) {
+                                       std::function<void(Module &)> beforeCombine, bool restrictCalls) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6481,6 +6509,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
+  if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
+    if (Function *f = module->getFunction(entry))
+      restrictLassoCalls(*f);
   if (endOverflows)
     endOverflowPaths(*module);
 

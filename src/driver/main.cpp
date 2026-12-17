@@ -1895,6 +1895,7 @@ static int run(int argc, char **argv) {
     unchecked.insert("vla-bound");
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
+  std::string callbackRefusal;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1915,7 +1916,7 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       });
+                       }, !callbackRefusal.empty());
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -2012,9 +2013,11 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen] =
+    auto [unbounded, unseen, callback] =
         vereda::analysis::termination(*fn, proveLoop);
-    if (!unseen.empty())
+    if (callback)
+      callbackRefusal = unseen;
+    else if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
@@ -2033,7 +2036,7 @@ static int run(int argc, char **argv) {
   std::unique_ptr<Module> checkedModule;
   std::unique_ptr<BMCState> checkedState;
   bool checkedUnavailable = property != Property::Termination || dumpSMTOnly ||
-      !fn->hasFnAttribute("vereda.recurrent.checked");
+      (callbackRefusal.empty() && !fn->hasFnAttribute("vereda.recurrent.checked"));
   auto addFalse = [&](unsigned bound) {
     if (checkedUnavailable)
       return false;
@@ -2073,6 +2076,15 @@ static int run(int argc, char **argv) {
       return false;
     }
   };
+
+  // A short cycle can bypass every opaque call. Only a checked repeated
+  // state on the restricted copy can change the original UNKNOWN verdict.
+  if (!callbackRefusal.empty()) {
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    if (bound && addFalse(std::min(bound, 2u)))
+      return finish(1);
+    return finish(unknown(callbackRefusal));
+  }
 
   if (!threaded && property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();

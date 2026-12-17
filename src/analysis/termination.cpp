@@ -595,9 +595,12 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // A bodyless function that does not return blocks, which does not violate
   // termination (sv-benchmarks' properties/termination.md); one that calls
   // back into the program might run a loop of it.
-  if (callbacks && !callee->isIntrinsic() && !callsNothing(callee->getName()))
+  if (callbacks && !callee->isIntrinsic() && !callsNothing(callee->getName())) {
+    if (result.unseen.empty())
+      result.callback = true;
     note(result.unseen, "call to " + demangle(callee->getName()) + at +
                             ", which may call a function whose address is taken");
+  }
 }
 
 // Whether l terminates without a ranking: SCEV counts it.
