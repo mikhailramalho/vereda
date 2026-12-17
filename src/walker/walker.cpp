@@ -2801,12 +2801,14 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            // The dereference helper checks metadata and cannot put pointers
-            // into the object. Direct stores retain this call even when IR
-            // preparation folds their global pointer slot to its initializer.
-            if (marksOnly(c) || (ir::calledFunction(*c) &&
-                                 ir::calledFunction(*c)->isDeclaration() &&
-                                 ir::calledFunction(*c)->getName() == "__vereda_check_deref"))
+            // The dereference and offset helpers check metadata and cannot
+            // put pointers into the object. Direct stores retain this call even
+            // when IR preparation folds their global pointer slot to its
+            // initializer.
+            const Function *callee = ir::calledFunction(*c);
+            if (marksOnly(c) || (callee && callee->isDeclaration() &&
+                                 (callee->getName() == "__vereda_check_deref" ||
+                                  callee->getName() == "__vereda_check_offset")))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -2818,7 +2820,6 @@ private:
                 continue;
               }
             }
-            const Function *callee = ir::calledFunction(*c);
             if (callee && !callee->isDeclaration()) {
               bool passed = false, supported = true;
               for (const Use &use : c->operands())
@@ -8224,6 +8225,27 @@ private:
                     what >= 2   ? checks::Property::ArrayBounds
                     : what == 1 ? checks::Property::MemsetBounds
                                 : checks::Property::MemcpyBounds);
+      }
+      return guard;
+    }
+    // A getelementptr's offset from a root, the third argument added to the
+    // second (ir's checkIndexWraps): neither that sum nor the root's own
+    // offset plus it may wrap. Null stands for a root whose offset ir added
+    // in. The root's offset counts only in the objects whose accesses are
+    // bounds checked (Memory::checked): a wrap elsewhere, as in object 0,
+    // where the offset is an address, hides from no check.
+    if (name == "__vereda_check_offset") {
+      if (accessChecked()) {
+        Term p = enc.value(c.getArgOperand(0));
+        Term a = enc.value(c.getArgOperand(1)), b = enc.value(c.getArgOperand(2));
+        Term into = mem.checked(p), sum = t.saddo(a, b);
+        Term violated = t.land(
+            guard, t.lor(t.decide(sum, {}) == 0 ? t.boolean(false) : sum, // the ranges fit
+                         t.land(into, t.saddo(mem.offset(p), t.add(a, b)))));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    "array bounds violated: pointer arithmetic overflow", "", nullptr,
+                    checks::Property::ArrayBounds);
       }
       return guard;
     }
