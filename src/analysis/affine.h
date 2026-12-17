@@ -1,4 +1,4 @@
-// Stage analysis: Karr affine hull candidates over integer loop-header phis and fixed global cells.
+// Stage analysis: Karr affine hull candidates over integer loop-header phis and fixed memory cells.
 #pragma once
 #include "analysis/candidates.h"
 #include <cstddef>

@@ -35,16 +35,28 @@ namespace vereda::analysis {
 const LoadInst *candidateCell(const Value *value) {
   auto *load = dyn_cast<LoadInst>(value);
   if (!load || !load->isSimple() || !load->getType()->isIntegerTy() ||
-      load->getPointerAddressSpace() || !isa<Constant>(load->getPointerOperand()))
+      load->getPointerAddressSpace())
     return nullptr;
   const DataLayout &dl = load->getModule()->getDataLayout();
   int64_t offset = 0;
-  auto *global = dyn_cast<GlobalVariable>(
-      GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, dl));
-  if (!global || !global->hasInitializer() || offset < 0 ||
-      dl.getTypeAllocSize(global->getValueType()).isScalable())
+  auto *base = GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, dl);
+  if (offset < 0)
     return nullptr;
-  uint64_t size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+  uint64_t size;
+  if (auto *slot = dyn_cast<AllocaInst>(base)) {
+    if (!slot->isStaticAlloca())
+      return nullptr;
+    auto allocation = slot->getAllocationSize(dl);
+    if (!allocation || allocation->isScalable())
+      return nullptr;
+    size = allocation->getFixedValue();
+  } else {
+    auto *global = dyn_cast<GlobalVariable>(base);
+    if (!global || !global->hasInitializer() ||
+        dl.getTypeAllocSize(global->getValueType()).isScalable())
+      return nullptr;
+    size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+  }
   uint64_t bytes = dl.getTypeStoreSize(load->getType()).getFixedValue();
   return uint64_t(offset) <= size && bytes <= size - uint64_t(offset) ? load : nullptr;
 }
