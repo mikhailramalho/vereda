@@ -1159,7 +1159,11 @@ HeaderWrites headerWrites(const Loop &loop) {
         bool fallback = suffix.consume_front("__vereda_unknown_target") &&
                         (suffix.empty() || (suffix.consume_front(".") && !suffix.empty() &&
                                             suffix.find_first_not_of("0123456789") == StringRef::npos));
-        writes.implicitWrites |= !fallback;
+        if (auto *roots = c->getMetadata("vereda.write.roots")) {
+          for (const MDOperand &root : roots->operands())
+            arguments.insert(cast<ValueAsMetadata>(root.get())->getValue());
+        } else if (!fallback)
+          writes.implicitWrites = true;
         for (unsigned a = 0; a < c->arg_size(); ++a)
           if (pointer(a))
             arguments.insert(c->getArgOperand(a));
