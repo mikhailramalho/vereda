@@ -31,7 +31,7 @@ The memory unit also checks mixed byte tags and partial overlaps.
 I also compared all 10 C files in ntdrivers-simplified and all 19
 preprocessed files in termination-memory-linkedlists at ILP32, termination,
 unwind three. Every driver stayed TRUE and every linked-list task stayed
-UNKNOWN. Wall times varied with concurrent tests. Alternating the order
+UNKNOWN. Alternating the order
 of the binaries by input and repetition, median total CPU seconds over
 three runs including the front end went from 1.84 to 1.82 for the drivers
 and from 3.38 to 3.40 for the linked-list tasks.
