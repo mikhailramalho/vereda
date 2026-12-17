@@ -2125,11 +2125,21 @@ static int run(int argc, char **argv) {
   // Leave requested unwinding checks and formula dumps to the walk.
   if (property == Property::UnreachCall && !multiProperty &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
-      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty() &&
-      vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC)) {
-    results();
-    info() << "Invariant global loads exclude all error calls\n";
-    return finish(successful());
+      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
+    using vereda::analysis::Exclusion;
+    std::vector<const Instruction *> unknownTargets;
+    auto proof = vereda::analysis::excludesErrorCalls(*fn, !incrementalBMC, unknownTargets);
+    // Keep explicit induction limits and their step diagnostics intact.
+    bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
+    if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
+      for (const auto *site : unknownTargets)
+        vereda::util::warning("call through a pointer to no function of the program at " +
+                              vereda::ir::location(*site).display());
+      results();
+      info() << (proof == Exclusion::Invariant ? "Invariant global loads exclude all error calls\n"
+                                              : "No reachable error calls\n");
+      return finish(successful());
+    }
   }
   if (!incrementalBMC)
     return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);

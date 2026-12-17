@@ -5458,6 +5458,44 @@ static bool privatePrintFormat(Value *v, SmallPtrSetImpl<Value *> &active) {
   return result;
 }
 
+// A linked formatter writes through its arguments but cannot name a private
+// scalar. Audit its helpers too, since a program can override vsnprintf or
+// another dependency. Never extend this summary to an arbitrary declaration.
+static bool closedFormatter(Function &root, const SmallPtrSetImpl<Function *> &linked) {
+  SmallVector<Function *, 8> pending{&root};
+  SmallPtrSet<Function *, 8> seen;
+  while (!pending.empty()) {
+    Function *f = pending.pop_back_val();
+    if (!seen.insert(f).second)
+      continue;
+    if (!linked.contains(f))
+      return false;
+    for (Instruction &i : instructions(f)) {
+      auto *call = dyn_cast<CallBase>(&i);
+      if (!call)
+        continue;
+      Function *callee = call->getCalledFunction();
+      if (!callee || !isa<CallInst>(i) || call->hasOperandBundles())
+        return false;
+      StringRef name = callee->getName();
+      if (name == "reach_error" || name == "__vereda_error_label")
+        return false;
+      if (!callee->isDeclaration())
+        pending.push_back(callee);
+      else if (name != "__vereda_format_unsupported" &&
+               callee->getIntrinsicID() != Intrinsic::vastart &&
+               callee->getIntrinsicID() != Intrinsic::vaend &&
+               !(callee->isIntrinsic() && call->onlyReadsMemory()) &&
+               name != "__VERIFIER_assume" && name != "__vereda_object_size" &&
+               name != "__vereda_c_locale" && !name.starts_with("__vereda_check_") &&
+               name != "__VERIFIER_nondet_char" && name != "__VERIFIER_nondet_int" &&
+               name != "__VERIFIER_nondet_uint" && name != "__VERIFIER_nondet_ulong")
+        return false;
+    }
+  }
+  return true;
+}
+
 // Links the models a module calls without defining, after its passes, so
 // that calls the passes created (bcmp from memcmp) find theirs too. The
 // models went through the same passes when built; calls into them whose
@@ -5500,6 +5538,7 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   for (Function &f : m)
     if (!f.isDeclaration() && !own.contains(&f)) {
       linked.insert(&f);
+      f.setMetadata("vereda.linked.model", MDNode::get(m.getContext(), {}));
       // Inlined model helpers can leave constant-false allocation branches.
       // Remove only unreachable blocks before auditing their call graphs;
       // broader CFG canonicalisation can invent extra unreachable checks.
@@ -5519,6 +5558,10 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   if (derefCheck)
     checkDereferences(m, &linked);
   lowerCalls(m, derefCheck, entry);
+  for (Function *f : linked)
+    if ((f->getName() == "sprintf" || f->getName() == "snprintf") &&
+        closedFormatter(*f, linked))
+      f->setMetadata("vereda.closed.formatter", MDNode::get(m.getContext(), {}));
   stripUBAssumptions(m);
   return Error::success();
 }
@@ -6531,12 +6574,15 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         CallInst::Create(marker, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
     }
   }
-  for (Function &f : *module)
+  for (Function &f : *module) {
+    f.setMetadata("vereda.linked.model", nullptr);
+    f.setMetadata("vereda.closed.formatter", nullptr);
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
       i.setMetadata("vereda.write.roots", nullptr);
       i.setMetadata("vereda.indirect", nullptr);
     }
+  }
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");

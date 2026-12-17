@@ -7726,7 +7726,7 @@ private:
       for (unsigned i : ir::stringArrayOperands(c))
         stringArrayRead(c, guard, c.getArgOperand(i), st);
     }
-    if (!callee->getSubprogram())
+    if (callee->getMetadata("vereda.closed.formatter"))
       if (auto formatted = bufferedIntegers(c, name, guard, st))
         return *formatted;
     if (!callee->isDeclaration())
