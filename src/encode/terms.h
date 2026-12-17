@@ -359,10 +359,15 @@ public:
     using Edges = llvm::DenseMap<const void *,
                                 llvm::SmallVector<std::pair<const void *, bool>, 2>>;
     Edges unsignedEdges, signedEdges;
+    // x + offset < y - distance, indexed by x and y. Check wrap at use.
+    struct Limit {
+      uint64_t offset, distance;
+    };
+    llvm::DenseMap<std::pair<const void *, const void *>, llvm::SmallVector<Limit, 2>> limits;
   };
   // Read a Boolean fact by its term id, as persistent fact maps key it.
   void addOrderFact(OrderRelations &relations, const void *id, bool holds) const;
-  int orderTruth(const OrderRelations &relations, const Ref &condition) const;
+  int orderTruth(const OrderRelations &relations, const Ref &condition, Known known = {}) const;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
   // interval, as in value-set analysis). Known for constants, symbols given
@@ -543,6 +548,7 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *node(const Ref &e) const;
+  std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
