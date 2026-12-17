@@ -11,6 +11,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
@@ -179,8 +180,19 @@ static void lowerArrayGuards(Module &m, bool enabled) {
 // getelementptr). An offset that wraps can land back inside the object, where
 // no bounds check sees it, and once stripUBAssumptions has dropped the flags
 // the passes fold the wrap away. So before that, each flagged getelementptr
-// whose offset may wrap gets a __vereda_check_memory_extent(fits, 2). The
-// sum of the offset and the base pointer's own is not checked.
+// whose offset may wrap gets a __vereda_check_memory_extent(fits, 2).
+//
+// The offset must not wrap either when added to the base pointer's own
+// (LangRef's last rule for nusw): a[i][j] with i = -2^59 and j = -2^61 has
+// two offsets of -2^63 that sum to 0. A nusw getelementptr's offset is
+// added to the sum of the chain of nusw getelementptrs it is based on, down
+// to a root that is not one, in a __vereda_check_offset(root, sum, offset):
+// sum plus offset must not wrap, nor the root's own offset plus that. A root
+// into an alloca or a global at a constant offset puts that offset in the
+// sum and passes null, and the call goes only where the addition may wrap.
+// Any other root, whose offset only the walker knows, gets the call where
+// the result is not constant: a constant one wraps only from a pointer
+// already far outside every object.
 static void checkIndexWraps(Module &m) {
   const DataLayout &dl = m.getDataLayout();
   LLVMContext &ctx = m.getContext();
@@ -190,13 +202,19 @@ static void checkIndexWraps(Module &m) {
           .getCallee());
   check->setDoesNotThrow(); // as the dereference check
   check->setOnlyAccessesInaccessibleMemory();
+  Function *offsetCheck = nullptr;
+  // A processed nusw getelementptr: its chain's root, null for an alloca or
+  // a global, and its offset from it.
+  DenseMap<Value *, std::pair<Value *, Value *>> chains;
   SmallVector<GetElementPtrInst *, 16> geps;
   for (Function &f : m)
-    for (Instruction &i : instructions(f))
-      if (auto *g = dyn_cast<GetElementPtrInst>(&i);
-          g && !g->getType()->isVectorTy() &&
-          (g->hasNoUnsignedSignedWrap() || g->hasNoUnsignedWrap()))
-        geps.push_back(g);
+    if (!f.isDeclaration()) // dominating bases first
+      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(&f))
+        for (Instruction &i : *block)
+          if (auto *g = dyn_cast<GetElementPtrInst>(&i);
+              g && !g->getType()->isVectorTy() &&
+              (g->hasNoUnsignedSignedWrap() || g->hasNoUnsignedWrap()))
+            geps.push_back(g);
   for (GetElementPtrInst *g : geps) {
     bool nusw = g->hasNoUnsignedSignedWrap(), nuw = g->hasNoUnsignedWrap();
     unsigned bits = dl.getIndexTypeSizeInBits(g->getType());
@@ -264,7 +282,38 @@ static void checkIndexWraps(Module &m) {
       }
       add(b.CreateMul(x, b.getInt(scale)));
     }
-    if (!sized || !fits)
+    if (!sized)
+      continue;
+    if (nusw) {
+      Value *base = g->getPointerOperand(), *offset = sum ? sum : b.getInt(APInt(bits, 0));
+      APInt constant(bits, 0);
+      Value *root = base->stripAndAccumulateInBoundsConstantOffsets(dl, constant);
+      if (auto it = chains.find(base); it != chains.end()) {
+        std::tie(root, sum) = it->second;
+      } else {
+        sum = b.getInt(constant);
+        if (isa<AllocaInst, Constant>(root))
+          root = nullptr;
+      }
+      Value *total = b.CreateAdd(sum, offset);
+      chains[g] = {root, total};
+      if ((root && !isa<Constant>(total)) ||
+          computeOverflowForSignedAdd(sum, offset, SimplifyQuery(dl, g)) !=
+              OverflowResult::NeverOverflows) {
+        if (!offsetCheck) {
+          offsetCheck = cast<Function>(
+              m.getOrInsertFunction("__vereda_check_offset", Type::getVoidTy(ctx),
+                                    PointerType::getUnqual(ctx), index, index)
+                  .getCallee());
+          offsetCheck->setDoesNotThrow();
+          offsetCheck->setOnlyAccessesInaccessibleMemory();
+          offsetCheck->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+        }
+        Value *null = ConstantPointerNull::get(PointerType::getUnqual(ctx));
+        b.CreateCall(offsetCheck, {root ? root : null, sum, offset});
+      }
+    }
+    if (!fits)
       continue;
     if (auto *c = dyn_cast<ConstantInt>(fits); c && c->isOne())
       continue;
@@ -281,7 +330,8 @@ static void checkIndexWraps(Module &m) {
 // read.
 static void dropProvenIndexChecks(Module &m) {
   Function *check = m.getFunction("__vereda_check_memory_extent");
-  if (!check)
+  Function *offsetCheck = m.getFunction("__vereda_check_offset");
+  if (!check && !offsetCheck)
     return;
   TargetLibraryInfoImpl tlii(m.getTargetTriple());
   for (Function &f : m) {
@@ -289,7 +339,9 @@ static void dropProvenIndexChecks(Module &m) {
       continue;
     SmallVector<CallInst *, 8> calls;
     for (Instruction &i : instructions(f))
-      if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() == check)
+      if (auto *c = dyn_cast<CallInst>(&i);
+          c && c->getCalledFunction() && (c->getCalledFunction() == check ||
+                                          c->getCalledFunction() == offsetCheck))
         calls.push_back(c);
     if (calls.empty())
       continue;
@@ -309,6 +361,18 @@ static void dropProvenIndexChecks(Module &m) {
                                         se.getSCEV(cmp->getOperand(1)));
     };
     for (CallInst *c : calls) {
+      if (c->getCalledFunction() == offsetCheck) {
+        // An offset from an alloca or a global (a null root) that SCEV
+        // shows does not wrap.
+        Value *a = c->getArgOperand(1), *b = c->getArgOperand(2);
+        if (!isa<ConstantPointerNull>(c->getArgOperand(0)) ||
+            !se.willNotOverflow(Instruction::Add, true, se.getSCEV(a), se.getSCEV(b)))
+          continue;
+        c->eraseFromParent();
+        RecursivelyDeleteTriviallyDeadInstructions(a);
+        RecursivelyDeleteTriviallyDeadInstructions(b);
+        continue;
+      }
       Value *fits = c->getArgOperand(0);
       if (!proven(proven, fits))
         continue;
@@ -316,8 +380,9 @@ static void dropProvenIndexChecks(Module &m) {
       RecursivelyDeleteTriviallyDeadInstructions(fits);
     }
   }
-  if (check->use_empty())
-    check->eraseFromParent();
+  for (Function *f : {check, offsetCheck})
+    if (f && f->use_empty())
+      f->eraseFromParent();
 }
 
 // C17 6.5.8p5 defines <, <=, > and >= on pointers only into one object, or
