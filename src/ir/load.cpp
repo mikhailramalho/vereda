@@ -6245,6 +6245,18 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
   return !promoted.empty();
 }
 
+// Under no-overflow the walker checks Clang's sanitizer traps and handlers
+// and Rust's overflow panics. Conservatively count every Rust mangled name.
+bool hasOverflowChecks(const Module &m) {
+  for (const Function &f : m) {
+    StringRef n = f.getName();
+    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+                           n.starts_with("_R") || n.starts_with("_ZN")))
+      return true;
+  }
+  return false;
+}
+
 static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {
   SMDiagnostic diag;
   std::unique_ptr<Module> module = parseIRFile(path, diag, ctx);
@@ -6393,11 +6405,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine, bool restrictCalls) {
+                                       std::function<void(Module &)> beforeCombine, bool restrictCalls,
+                                       bool *inputHasOverflowChecks) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
   auto module = std::move(*parsed);
+  if (inputHasOverflowChecks)
+    *inputHasOverflowChecks = hasOverflowChecks(*module);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
