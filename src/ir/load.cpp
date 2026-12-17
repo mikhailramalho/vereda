@@ -3952,11 +3952,9 @@ static bool checkedCycleCandidate(Module &m) {
       continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
-    if (std::distance(loops.begin(), loops.end()) == 1) {
-      Loop &loop = **loops.begin();
-      if (loop.getSubLoops().empty() && !checkedProgress(loop, dt))
+    for (Loop *loop : loops)
+      if (!checkedProgress(*loop, dt))
         return true;
-    }
   }
   return false;
 }
@@ -4190,8 +4188,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
-// header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited function, join the back
+// header phi as it is (a `continue`), into nested loops. A cycle in the
+// new inner loop would escape the outer check. Join the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);

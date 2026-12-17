@@ -17,7 +17,3 @@ int main(void) {
   }
   return 0;
 }
-
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

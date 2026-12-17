@@ -320,8 +320,9 @@ public:
   // division or remainder occurs outside array reads, including in guards.
   // The same summary is cached for later arithmetic() queries.
   bool guardStrides(const Ref &e, bool guard = false, bool *hasArithmetic = nullptr);
-  // Syntactic step-query class: no products except power-of-two scaling,
-  // division, remainder or variable shifts. Reads are opaque, as in guardStrides.
+  // Early step queries admit constant shifts, multiplication by signed
+  // powers of two and division or remainder by single-bit constants.
+  // Reads are opaque, as in guardStrides.
   // This selects work order, never proves a term or changes its encoding.
   bool linearStep(llvm::ArrayRef<Ref> roots) const;
 
