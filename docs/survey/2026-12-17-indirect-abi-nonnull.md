@@ -15,7 +15,7 @@ for hidden returns, by-value arguments and length-checked memory operations.
 The verified IR contains no probe bodies. Unmatched names, unprintable
 prototypes and failed probe compilations retain the prior behavior.
 
-On CPUs 30–39, 11 alternating pairs of front-end runs with --multi-property
+Eleven alternating pairs of front-end runs with --multi-property
 and the same Release binary gave these median end-to-end times in ms.
 The baseline script came from 1ee3c4ce3.
 
