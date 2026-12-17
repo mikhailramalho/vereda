@@ -28,6 +28,30 @@ smaller formulas. The table uses the first tagged baseline run. In a
 repeat under heavier load, mix001.oepc hit the limit and the other five
 mix runs took 68 to 87 seconds.
 
+## Paired comparison with rank ordering
+
+Compare main 6bb71b89c merged with the rank comparisons from #2085
+at 674f7f001 against the same combination with clock sharing and the
+race fix at 70563e6d5. Use ILP32, unreach-call and unwind three for
+both versions, with a 180 second limit per run. Run the six pairs in
+parallel, one version at a time within each pair. Alternate which
+version runs first down the table. Wall seconds include compilation.
+
+| Task | First | Tagged | Shared |
+| --- | --- | ---: | ---: |
+| mix001.oepc | Tagged | 69.49 | 20.63 |
+| mix001.opt | Shared | 41.65 | 17.93 |
+| mix002.oepc | Tagged | 52.17 | 16.13 |
+| mix002.opt | Shared | 46.96 | 17.73 |
+| mix003.oepc | Tagged | 34.94 | 14.42 |
+| mix003_power.opt_pso.opt_rmo.opt_tso.opt | Shared | 48.56 | 17.52 |
+
+All twelve runs found the expected counterexample. Sharing clocks was
+faster in each pair. This is one sample per task and version. The three
+slowdowns above came from the earlier encoding and separate batches.
+
+## Clock boundaries
+
 Keep one pending clock across local calculations and private memory.
 Use it for the next observation, then start another.
 A local-only tail keeps its pending clock. A separate marker carries the
