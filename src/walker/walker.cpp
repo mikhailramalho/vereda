@@ -1655,14 +1655,11 @@ public:
     }
     // Worker construction order says nothing about allocation order. Resolve
     // the predicates recorded at each instruction against the complete ledger.
-    // SC permits tied clocks for unrelated instructions. A release conflicts
-    // with all uses and other releases of the same allocation.
-    auto released = [&](Term p, Term guard, Term clock) {
+    auto released = [&](Term p, Term clock) {
       Term dead = t.boolean(false);
       for (const auto &f : threadFrees) {
         if (clock == f.clock) continue;
         Term match = t.land(f.guard, t.eq(p, f.pointer));
-        threadRequire(t.land(guard, match), t.lnot(t.eq(f.clock, clock)));
         dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
       }
       return dead;
@@ -1672,7 +1669,7 @@ public:
       for (const auto &heap : threadHeap) {
         Term matches = t.land(heap.guard, t.eq(heap.pointer, f.pointer));
         Term live = t.land(t.ult(heap.clock, f.clock),
-                           t.lnot(released(heap.pointer, t.land(f.guard, matches), f.clock)));
+                           t.lnot(released(heap.pointer, f.clock)));
         valid = t.lor(valid, t.land(matches, live));
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
@@ -1684,7 +1681,7 @@ public:
       for (const auto &heap : threadHeap) {
         for (size_t index : processExits) {
           const auto &exit = events.events[index];
-          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.guard, exit.clock)));
+          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.clock)));
           unresolved = t.lor(unresolved, t.land(exit.guard, live));
         }
         for (Term ended : mainThreadExits)
@@ -1709,7 +1706,7 @@ public:
         Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
         if (access.invalid) {
           admitted = t.lor(admitted, matches);
-          Term dead = released(pointer, t.land(access.guard, matches), access.clock);
+          Term dead = released(pointer, access.clock);
           fits = t.land(fits, t.lnot(dead));
         }
         valid = t.lor(valid, t.land(matches, fits));

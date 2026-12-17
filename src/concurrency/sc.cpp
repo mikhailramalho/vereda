@@ -1,5 +1,6 @@
 // Stage concurrency: eager SC read-from and from-read via a source clock.
 #include "concurrency/events.h"
+#include "util/unsupported.h"
 #include <algorithm>
 #include <bit>
 #include <unordered_map>
@@ -48,12 +49,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // Rank all distinct instruction clocks from one, preserving ties across
-  // threads. Along a thread the rank of instruction i is i plus a
-  // nondecreasing gap bounded by the number of foreign instructions. This
-  // keeps long local chains out of the strict-order search. Conversely,
-  // adding the ordinal to such gaps gives strictly increasing clocks, all
-  // at most count. Include disabled instructions to preserve prefix order.
+  // Number instructions in any interleaving from one, including disabled
+  // instructions for prefix order. The rank of instruction i in its chain
+  // is i plus the number of preceding foreign instructions. These gaps
+  // never decrease. Conversely, any such gaps give strict local order.
+  // Append the thread id to break rank ties without pairwise constraints.
+  // Every interleaving still has a representation using distinct ranks.
   std::vector<std::vector<Term>> clocks;
   size_t count = 0;
   for (const auto &e : events) {
@@ -65,20 +66,28 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       ++count;
     }
   }
-  const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count)));
+  const unsigned rankBits = std::max(1u, unsigned(std::bit_width(count)));
+  const unsigned threadBits = clocks.empty() ? 0 : std::bit_width(clocks.size() - 1);
+  const unsigned clockBits = rankBits + threadBits;
+  // Zero denotes initialization and UINT64_MAX denotes the final state.
+  if (clockBits >= 64)
+    throw Unsupported("SC clock too wide for thread and rank");
   size_t index = 0;
-  for (const auto &chain : clocks) {
+  for (size_t thread = 0; thread < clocks.size(); ++thread) {
+    const auto &chain = clocks[thread];
     size_t foreign = count - chain.size();
     unsigned bits = std::bit_width(foreign);
     Term previous;
     for (size_t i = 0; i < chain.size(); ++i) {
       Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
-                      : t.bv(0, 64);
+                      : t.bv(0, rankBits);
       if (previous)
         t.addConstraint(t.ule(previous, gap));
       previous = gap;
-      Term offset = bits ? t.zext(gap, 64 - bits) : gap;
-      t.addConstraint(t.eq(chain[i], t.add(t.bv(i + 1, 64), offset)));
+      Term offset = bits ? t.zext(gap, rankBits - bits) : gap;
+      Term rank = t.add(t.bv(i + 1, rankBits), offset);
+      Term clock = threadBits ? t.concat(rank, t.bv(thread, threadBits)) : rank;
+      t.addConstraint(t.eq(chain[i], t.zext(clock, 64 - clockBits)));
     }
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
@@ -191,18 +200,6 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       }
       continue;
     }
-    // Same-object communication events need distinct positions. Independent
-    // events may tie; breaking such ties gives an SC linearization.
-    for (size_t j : cell.accesses) {
-      if (j >= i) break;
-      const auto &w = events[j];
-      // Program order already orders distinct same-thread instruction clocks.
-      if (r.thread != w.thread &&
-          (r.kind == Event::Write || r.kind == Event::RMW ||
-           w.kind == Event::Write || w.kind == Event::RMW) && !t.isFalse(alias(r, w)))
-        require(t.land(alias(r, w), t.land(r.guard, w.guard)), t.lnot(t.eq(r.clock, w.clock)));
-    }
-
     if (r.kind == Event::Write)
       continue;
     Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
