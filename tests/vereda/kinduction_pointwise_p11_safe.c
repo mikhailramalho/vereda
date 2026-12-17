@@ -1,7 +1,8 @@
-// RUN: -m32 --incremental-bmc --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
-// RUN: -m64 --incremental-bmc --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --no-summarize-array-loops --incremental-bmc --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --no-summarize-array-loops --incremental-bmc --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
+// Disable summaries so the proof still exercises the written prefix.
 // A prefix writer must not expand this unrelated chain of sixteen squares.
 // EXPECT: Loop invariant candidate written prefix
 #define BUG 0
