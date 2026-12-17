@@ -23,9 +23,12 @@ coverage query. No safety property uses the fairness condition.
 
 A reachable globally blocked state violates `F end`. The same predicate as
 `--deadlock-check` requires a live process with at least one live thread
-and every live thread blocked in the final state. Vereda cannot emit a
-stuttering lasso for this state. The [nontermination witness semantics](https://www.fi.muni.cz/~xstrejc/publications/ase2025preprint.pdf)
-require at least one program transition in the loop. A deadlock therefore
+and every live thread blocked in the final state. Each cycle segment
+of a witness must match a non-empty part of the execution. The lasso loop
+has “at least one transition” (Ádám, Ayaziová, Bajczi, Beyer, Jankola,
+Lingsch-Rosenfeld, Strejček, “[Non-termination Witnesses and Their Validation](https://www.sosy-lab.org/research/pub/2025-ASE.Non-termination_Witnesses_and_Their_Validation.pdf)”,
+ASE 2025, pp. 2–3). In a deadlocked state no step can repeat, so a lasso
+cannot witness the deadlock. A deadlock therefore
 prevents TRUE and gives UNKNOWN unless an executing cycle certifies FALSE.
 
 Weak fairness allows a thread spinning through lock and unlock to starve
