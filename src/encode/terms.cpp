@@ -356,6 +356,35 @@ bool Terms::oppositeBranches(llvm::ArrayRef<Ref> guards) const {
   return opposite;
 }
 
+// Try the largest signed input at each width. Only offer a subquery
+// when constant folding already witnesses the local failure. The solver
+// still has to validate it against all constraints.
+Ref Terms::overflowExample(const Ref &claim) {
+  if (!within(claim, 128) || linearStep({claim}))
+    return {};
+  llvm::SmallVector<Ref, 8> work{claim}, inputs;
+  llvm::DenseSet<const void *> seen;
+  while (!work.empty()) {
+    Ref x = work.pop_back_val();
+    if (!x || !seen.insert(x.id()).second)
+      continue;
+    if (const Node *n = node(x))
+      work.append({n->a, n->b, n->c});
+    else if (symbols.count(x.id()) && x.isBV()) {
+      if (inputs.size() == 8)
+        return {};
+      inputs.push_back(x);
+    }
+  }
+  Ref test = claim, example = boolean(true);
+  for (const Ref &x : inputs) {
+    Ref value = bv(APInt::getSignedMaxValue(x.width()));
+    test = substitute(test, x, value);
+    example = land(example, eq(x, value));
+  }
+  return isTrue(test) && !inputs.empty() ? land(example, claim) : Ref();
+}
+
 Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const {
   const Node *n = node(e);
   if (!n || n->op != Op::And)

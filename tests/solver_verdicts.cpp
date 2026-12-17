@@ -185,6 +185,27 @@ int main() {
     assert(reports == 1 && Counting::calls == (excludeFirst ? 2 : 1));
   }
 
+  // The largest signed byte overflows when squared. If a separate
+  // constraint excludes that trial, the original checks must still run.
+  for (int fixed : {-1, 12, 10}) {
+    Counting s;
+    Counting::calls = 0;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(8));
+    if (fixed >= 0)
+      t.addConstraint(t.eq(x, t.bv(fixed, 8)));
+    auto wide = t.sext(x, 8);
+    auto first = t.smulo(wide, wide);
+    auto second = t.smulo(x, x);
+    checks::Checks checks{{checks::Property::ArithmeticOverflow, {}, "", "", 1, first},
+                          {checks::Property::ArithmeticOverflow, {}, "", "", 2, second}};
+    auto v = solver::decide(t, checks, false, true, [](const auto &, solver::Model &) {});
+    assert(Counting::calls == (fixed < 0 ? 1 : 3));
+    assert(v.status[0] == (fixed < 0 ? Status::NotChecked : Status::Holds));
+    assert(v.kind == (fixed == 10 ? Verdict::Safe : Verdict::Violated));
+    assert(v.check == (fixed == 10 ? nullptr : &checks[1]));
+  }
+
   // Inspect the query itself so this regression is independent of how
   // long the solver takes to bit-blast the other arm (#1415).
   for (bool constrained : {false, true}) {

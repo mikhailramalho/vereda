@@ -262,11 +262,29 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       return false;
     };
 
-    // Always keep the same individual assumptions and order as sequential
-    // BMC. A joint OR alone can block even the first counterexample by
-    // bit-blasting unrelated cones (#1415). Search it in a snapshot only
-    // for opposite branches, and only while the primary solve is pending.
     if (!all) {
+      // A later overflow can have a concrete witness while an earlier
+      // nonlinear query is expensive to refute. Try at most one such
+      // assignment. Neither UNSAT nor UNKNOWN discharges any check.
+      if (incrementalBMC && !unwinding && groups.size() > 1) {
+        for (const Group &g : ArrayRef(groups).take_front(16)) {
+          const auto &check = checks[g.indices.front()];
+          if (check.property != checks::Property::ArithmeticOverflow)
+            continue;
+          auto example = t.overflowExample(check.violated);
+          if (!example)
+            continue;
+          if (encode::checked(s, s.checkSatAssuming({t.solverTerm(example)})) ==
+              camada::CheckResult::SAT) {
+            reportFirst(g.indices.front());
+            return v;
+          }
+          break;
+        }
+      }
+      // A joint OR alone can block even the first counterexample by
+      // bit-blasting unrelated cones (#1415). Search it in a snapshot only
+      // for opposite branches, and only while the primary solve is pending.
       if (parallelWitness && incrementalBMC && !unwinding && groups.size() > 1) {
         SmallVector<encode::Term, 16> guards;
         for (const Group &g : groups)
