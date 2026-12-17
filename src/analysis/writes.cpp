@@ -1279,17 +1279,22 @@ HeaderWrites headerWrites(const Loop &loop) {
         !store->getPointerAddressSpace() &&
         (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
          allocation(store->getValueOperand()))) {
-      int64_t off;
-      auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(dest, off, dl));
-      if (g && !g->getAddressSpace() && !g->isDeclaration() && !g->isConstant() &&
-          g->getValueType()->isSized() && off >= 0) {
-        auto size = dl.getTypeAllocSize(g->getValueType());
-        if (!size.isScalable() && uint64_t(off) <= size.getFixedValue() &&
-            dl.getPointerSize() <= size.getFixedValue() - off) {
-          writes.assignments.push_back({g, uint64_t(off), store->getValueOperand()});
-          continue;
-        }
-      }
+      // A helper can assign the same pointer through several actual
+      // slots. Keep the complete set or fall back to ordinary roots.
+      auto before = writes.assignments.size();
+      if (resolve(dest, [&](const Value *base, uint64_t offset) {
+            auto *g = dyn_cast<GlobalVariable>(base);
+            if (!g || g->isDeclaration() || g->isConstant() || !g->getValueType()->isSized())
+              return false;
+            auto size = dl.getTypeAllocSize(g->getValueType());
+            if (size.isScalable() || offset > size.getFixedValue() ||
+                dl.getPointerSize() > size.getFixedValue() - offset)
+              return false;
+            writes.assignments.push_back({g, offset, store->getValueOperand()});
+            return true;
+          }))
+        continue;
+      writes.assignments.resize(before);
     }
     auto before = writes.ranges.size();
     if (store->isSimple() && ty->isIntegerTy() &&

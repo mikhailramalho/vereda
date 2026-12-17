@@ -18,10 +18,10 @@
 using namespace llvm;
 using vereda::analysis::LoopWrites;
 
-static void inspect(const std::string &definitions, const std::string &body,
-                    std::function<void(const LoopWrites &, Function &, Module &)> check,
-                    const std::string &signature = "ptr %p, ptr %q",
-                    const std::string &entry = "") {
+static void inspectLoop(const std::string &definitions, const std::string &body,
+                        std::function<void(const Loop &, Function &, Module &)> check,
+                        const std::string &signature = "ptr %p, ptr %q",
+                        const std::string &entry = "") {
   LLVMContext ctx;
   SMDiagnostic diagnostic;
   auto m = parseAssemblyString(R"(
@@ -47,8 +47,16 @@ exit:
   DominatorTree dt(owner);
   LoopInfo li(dt);
   assert(!li.empty());
-  auto writes = vereda::analysis::loopWrites(**li.begin());
-  check(writes, owner, *m);
+  check(**li.begin(), owner, *m);
+}
+
+static void inspect(const std::string &definitions, const std::string &body,
+                    std::function<void(const LoopWrites &, Function &, Module &)> check,
+                    const std::string &signature = "ptr %p, ptr %q",
+                    const std::string &entry = "") {
+  inspectLoop(definitions, body, [&](const Loop &loop, Function &owner, Module &m) {
+    check(vereda::analysis::loopWrites(loop), owner, m);
+  }, signature, entry);
 }
 
 static void rejects(const std::string &defs, const std::string &body,
@@ -68,6 +76,32 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  const std::string assign = R"(
+    @slots = global [2 x ptr] zeroinitializer
+    define void @assign(ptr %dest) {
+      store ptr @g, ptr %dest
+      ret void
+    }
+  )";
+  inspectLoop(assign, R"(
+    call void @assign(ptr @slots)
+    call void @assign(ptr getelementptr (ptr, ptr @slots, i64 1))
+  )", [](const Loop &loop, auto &, Module &m) {
+    auto w = vereda::analysis::headerWrites(loop);
+    assert(!w.unknown && w.roots.empty() && w.assignments.size() == 2);
+    for (auto a : w.assignments)
+      assert(a.base == m.getNamedGlobal("slots") && a.value == m.getNamedGlobal("g"));
+    assert(w.assignments[0].offset + w.assignments[1].offset == 8);
+  });
+  // The worklist visits the global before the unresolved owner argument.
+  inspectLoop(assign, R"(
+    call void @assign(ptr %p)
+    call void @assign(ptr @slots)
+  )", [](const Loop &loop, Function &f, Module &m) {
+    auto w = vereda::analysis::headerWrites(loop);
+    assert(w.assignments.empty() && w.roots.contains(f.getArg(0)) &&
+           w.roots.contains(m.getNamedGlobal("slots")));
+  });
   inspect("declare i32 @external()", "%ignored = call i32 @external()",
           [](auto &w, auto &, auto &) {
     assert(w.externalEffects && !w.directStoresOnly && w.objects.empty());
