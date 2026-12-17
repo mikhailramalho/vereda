@@ -1,4 +1,5 @@
-// RUN: --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include "sc_posix_review.h"
 pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c=PTHREAD_COND_INITIALIZER; int go, woke;
