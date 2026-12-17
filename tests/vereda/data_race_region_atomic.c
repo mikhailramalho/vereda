@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/no-data-race.prp
+// EXPECT: Static race check
 // EXPECT: ^TRUE$
 // Each access is atomic, even though they use different mechanisms.
 #include <pthread.h>

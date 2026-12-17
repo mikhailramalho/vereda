@@ -7,6 +7,7 @@
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/reachability.h"
+#include "analysis/race.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -2004,6 +2005,12 @@ static int run(int argc, char **argv) {
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
   const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
+  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+      vereda::analysis::provesRaceFreedom(*fn)) {
+    results();
+    outs() << "\nStatic race check proved every shared access pair safe\n\n";
+    return finish(successful());
+  }
   if (!threaded && property == Property::Termination) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
