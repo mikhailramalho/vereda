@@ -1,5 +1,6 @@
 // RUN: --property termination --unwind 3
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION UNKNOWN: deadlock: every live thread is blocked$
+// EXPECT-NOT: ^TRUE$
 #include <pthread.h>
 
 pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;

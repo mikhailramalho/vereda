@@ -1,5 +1,6 @@
 // RUN: --property termination --unwind 3
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: ^VERIFICATION UNKNOWN: deadlock: every live thread is blocked$
+// EXPECT-NOT: ^TRUE$
 // A single acquisition changes ownership. A second acquisition blocks.
 #include <pthread.h>
 

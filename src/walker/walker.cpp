@@ -1560,6 +1560,11 @@ public:
       trace.thread = savedThread;
     });
     std::vector<Term> blocked(workers.size() + 1, t.boolean(false));
+    // Deadlock needs simultaneous blocking at the end of the prefix.
+    // Weak fairness can use a different blocking instant for each waiter.
+    std::vector<Term> disabled;
+    if (fairTermination())
+      disabled = blocked;
     // These are observations of the final state, after every event clock.
     trace.clock = t.bv(UINT64_MAX, 64);
     auto record = [&](unsigned thread, Term guard, const CallBase &call) {
@@ -1572,13 +1577,15 @@ public:
       for (const auto &owner : mutexCertificates)
         if (owner.identity == wait.identity)
           held = t.lor(held, owner.held);
-      if (fairTermination())
+      record(wait.thread, t.land(wait.guard, held), *wait.call);
+      if (fairTermination()) {
         for (const auto &use : mutexUses) {
           const auto &e = events.events[use.first];
           if (e.object == wait.identity && e.kind != concurrency::Event::Read)
             held = t.lor(held, t.land(inCycle(e), t.lnot(t.eq(e.value, t.bv(0, 64)))));
         }
-      record(wait.thread, t.land(wait.guard, held), *wait.call);
+        disabled[wait.thread] = t.lor(disabled[wait.thread], t.land(wait.guard, held));
+      }
     }
     for (const auto &join : joins) {
       unsigned thread = events.events[join.event].thread;
@@ -1591,7 +1598,8 @@ public:
       }
       Term waiting = t.land(join.attempt, t.land(t.lnot(join.guard), pending));
       if (fairTermination())
-        waiting = t.land(waiting, t.ult(events.events[join.event].clock, cycleCut()));
+        disabled[thread] = t.lor(disabled[thread],
+            t.land(waiting, t.ult(events.events[join.event].clock, cycleCut())));
       record(thread, waiting, *join.call);
       // Concurrent joins of a single target are outside the admitted dialect.
       for (const auto &other : joins)
@@ -1600,10 +1608,8 @@ public:
               t.eq(join.handle, other.handle))));
     }
 
-    if (fairTermination()) {
-      checkFairCycle(blocked);
-      return;
-    }
+    if (fairTermination())
+      checkFairCycle(disabled);
     Term stopped = t.lor(mainExited, blocked[0]), any = blocked[0];
     for (unsigned i = 0; i < workers.size(); ++i) {
       const auto &worker = workers[i];
@@ -1614,9 +1620,12 @@ public:
     for (size_t exit : processExits)
       stopped = t.land(stopped, t.lnot(events.events[exit].guard));
     trace.thread = 0;
-    claim(checks::Property::Deadlock, progressLocation(),
-          "deadlock: every live thread is blocked", "", 0, t.land(stopped, any),
-          {threadMain, &lockWaits});
+    // A deadlock refutes F end, but a stuttering suffix has no program
+    // transition for a nontermination lasso. Keep it as a coverage
+    // obligation so a genuine executing cycle can still take precedence.
+    claim(fairTermination() ? checks::Property::Unwinding : checks::Property::Deadlock,
+          progressLocation(), "deadlock: every live thread is blocked", "", 0,
+          t.land(stopped, any), {threadMain, &lockWaits});
   }
 
   // An access can start just after its previous instruction (or its
