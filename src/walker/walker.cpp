@@ -210,6 +210,7 @@ struct Frame {
     Term entered;
     size_t claimsBefore;
     uint64_t cutsAtEntry;
+    size_t symbolsAtEntry;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -3068,8 +3069,8 @@ private:
     return true;
   }
 
-  // Back-edge count up to which a constant-count loop skips unreachable()
-  // during unrolling without --unwind, letting term folding end it instead.
+  // Small exact counts can skip feasibility queries without --unwind
+  // or use the shared extra iterations during incremental base walks.
   static constexpr uint64_t SmallConstantLoop = 64;
   static constexpr uint64_t MaxBoundedInsts = 16384;
 
@@ -4757,15 +4758,17 @@ private:
     // is symbolic. Past the bound, unreachable() still runs in case folding
     // did not settle the exit condition.
     uint64_t knownBackedges = 0;
-    if (!unwind)
+    bool allowExact = incremental && !opts.induction && !closed && !pragma &&
+                      set == opts.loopBounds.end() && foldBudget;
+    if (!unwind || allowExact)
       if (auto *n = dyn_cast<SCEVConstant>(
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
         if (n->getAPInt().ule(SmallConstantLoop))
           knownBackedges = n->getAPInt().getZExtValue();
     // A finite tail fitting the next scheduled window belongs to this step.
-    // maximum authorizes ordinary guarded execution, never an assumed exit.
+    // A maximum authorizes ordinary guarded execution, never an assumed exit.
     // Calls and nested cuts retain their ordinary checks and checkpoints.
-    // Candidate-collecting base walks keep their bound aligned with induction.
+    // Candidate-collecting bases cannot use this separate window.
     const SCEVConstant *finiteBackedges = nullptr;
     if (incremental && !opts.induction && !opts.candidates && !closed && !pragma &&
         set == opts.loopBounds.end())
@@ -4814,7 +4817,7 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0)
-        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
+        frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
       if (i == 1 && awaitReads == 2) {
         // Retain the test after the representative release/reacquire, but
         // discard its failed continuation before creating any more events.
@@ -4865,15 +4868,25 @@ private:
         if (opts.induction)
           folded &= inner && i <= maxBackedges;
         // Keep every check and path guard, even when an assertion aborts.
-        // Finite rounds do not consume or depend on the folding allowance.
+        // Rounds inside the finite window do not use the folding allowance.
         // Include the final header test. This uses the driver's existing
         // next bound, not a separate loop-size or shared-work allowance.
         bool guarded = finiteBackedges && finiteWindow &&
                        finiteBackedges->getAPInt().uge(i) &&
                        finiteBackedges->getAPInt().ult(finiteWindow);
-        if (unwind && i >= unwind && folded && !guarded)
+        // A small exact count lets us spend the shared folding budget
+        // despite symbolic checks or a changed guard. Execute every round,
+        // including its checks, and cut normally if nested work exhausts it.
+        // A nested cut can become a suffix summary on resume at a larger
+        // bound. Keep its checkpoint. With fresh symbolic inputs each round
+        // the search space can grow with the count, so keep the normal
+        // bound schedule and give induction a chance to run.
+        bool exact = allowExact && pathCuts == cutsAtEntry &&
+                     t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
+                     knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
+        if (unwind && i >= unwind && (folded || exact) && !guarded)
           --foldBudget;
-        if (!awaitReads && ((unwind && i >= unwind && !folded && !guarded) ||
+        if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
@@ -11221,7 +11234,7 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
-  // Shared extra iterations for the pre-existing folding permission.
+  // Shared extra iterations for folded paths and small exact counts.
   unsigned foldBudget = opts.maxBoundedUnroll;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
