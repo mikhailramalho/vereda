@@ -5,9 +5,9 @@
 // RUN: -m32 -DCASE=2 --property termination --max-k-step 4
 // RUN: -m64 -DCASE=2 --property termination --max-k-step 4
 // EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: repeated loop-header state
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
-// MODE: KNOWNBUG
-// Vereda: verdict UNKNOWN
 #define FLOOR 0
 #define RESET 0
 #define TOGGLE 2
