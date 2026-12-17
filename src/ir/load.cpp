@@ -1901,12 +1901,16 @@ static bool guardsMemoryOperation(const CallInst &handler) {
 static void sourceNonnull(Module &m, bool enabled) {
   if (!enabled)
     return;
-  for (Function &f : m)
-    if (!f.isDeclaration() && !f.isIntrinsic())
-      for (Argument &arg : f.args())
-        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
-            !arg.hasByValAttr() && !arg.hasStructRetAttr())
-          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+  for (Function &f : m) {
+    if (f.isIntrinsic() || lengthCheckedMemory(f, f.arg_size()))
+      continue;
+    for (Argument &arg : f.args()) {
+      bool declared = f.getAttributes().hasParamAttr(arg.getArgNo(), "vereda.source.nonnull");
+      if (arg.getType()->isPointerTy() && !arg.hasByValAttr() && !arg.hasStructRetAttr() &&
+          (declared || (!f.isDeclaration() && arg.hasNonNullAttr())))
+        arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+    }
+  }
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
