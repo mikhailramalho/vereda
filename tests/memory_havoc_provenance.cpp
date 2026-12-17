@@ -98,6 +98,15 @@ int main() {
     assert(changes(st, a) == camada::CheckResult::SAT);
     assert(changes(st, b) == camada::CheckResult::SAT);
     assert(changes(st, other) == camada::CheckResult::UNSAT);
+    // Following a callback argument through a slot does not write
+    // its intermediate pointee. An alias with a writer invalidates
+    // the closure and requires full havoc, including unrelated data.
+    auto chain = entry;
+    assert(mem.havocHeader(chain, {a}, false, 0, false, {}, {}, {{p, b}}, {p}));
+    assert(changes(chain, b) == camada::CheckResult::UNSAT);
+    auto alias = entry;
+    assert(!mem.havocHeader(alias, {p}, false, 0, false, {}, {}, {}, {p}));
+    assert(changes(alias, other) == camada::CheckResult::SAT);
     // A one-byte overlap, an indirect write to a slot or a new target
     // aliasing a slot must all invalidate the precise union.
     auto fallback = [&](Term root, Term slot, Term value) {

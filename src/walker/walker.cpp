@@ -6024,7 +6024,7 @@ private:
         writes.unknown = true;
         break;
       }
-      if (facts && writes.slots.empty())
+      if (facts && writes.slots.empty() && !writes.external)
         if (auto it = facts->prefixes.find(root); it != facts->prefixes.end()) {
           narrowed.emplace_back(p, it->second);
           continue;
@@ -6056,7 +6056,7 @@ private:
     SmallVector<Term, 4> slots;
     SmallVector<memory::Memory::HeaderStore, 4> stores;
     for (const auto &assignment : writes.assignments) {
-      if (writes.external || writes.releases || opts.uninitCheck)
+      if (writes.releases || opts.uninitCheck)
         roots.push_back(enc.value(assignment.base));
       else
         stores.push_back(headerStore(assignment));
@@ -6090,24 +6090,54 @@ private:
     // transitively. If any pointer could be introduced by another
     // source, fall back to every ID.
     SmallVector<Term, 8> closure;
+    SmallVector<Term, 4> sources;
     if (writes.external && !writes.unknown && !writes.addsEdges &&
         writes.sites.empty() && !mem.hasHistory()) {
       SmallVector<Term, 8> args{mem.outside()};
       for (auto *g : externs)
         args.push_back(mem.global(g));
-      for (auto *v : writes.arguments) {
-        if (isa<GlobalVariable, Function>(v))
-          args.push_back(enc.value(v));
-        else if (auto *a = dyn_cast<AllocaInst>(v);
-                 a && a->isStaticAlloca() && a->getFunction() == l->getHeader()->getParent() &&
-                 current(fi.li, a, l) && fi.dt.dominates(a, l->getHeader()))
-          args.push_back(enc.value(a));
-        else {
-          args.clear();
-          break;
+      // Expand whole-slot assignments at each hop. Only the final
+      // pointer values are arguments. Intermediate slots must stay
+      // disjoint from all ordinary and callback writes.
+      auto collect = [&](const analysis::HeaderWrites::ArgumentPath &path) {
+        auto *base = path.base;
+        Term p = isa<GlobalVariable, Function, ConstantPointerNull>(base) ? enc.value(base)
+                 : isa<Argument>(base) ? enc.bound(base) : binding(base);
+        if (!p || !t.constant(mem.object(p)))
+          return false;
+        SmallVector<Term, 4> values{p};
+        for (uint64_t delta : llvm::reverse(path.offsets)) {
+          SmallVector<Term, 4> next;
+          DenseSet<const void *> seen;
+          for (Term value : values) {
+            if (!seen.insert(value.id()).second)
+              continue;
+            auto *id = t.constant(mem.object(value));
+            auto *offset = t.constant(mem.offset(value));
+            if (!id || id->isZero() || !offset)
+              return false;
+            auto *size = t.constant(mem.size(mem.object(value)));
+            if (!size || size->ult(*offset))
+              return false;
+            auto remaining = size->getZExtValue() - offset->getZExtValue();
+            if (delta > remaining || remaining - delta < mem.pointerBits() / 8)
+              return false;
+            Term slot = mem.advance(value, t.bv(delta, mem.pointerBits()));
+            auto snapshot = st;
+            Term loaded = mem.load(snapshot, slot, base->getType());
+            if (!mem.stablePointerSource(snapshot, slot, loaded, mem.getContext()) ||
+                !mem.possibleStores(slot, stores, next))
+              return false;
+            sources.push_back(slot);
+            next.push_back(loaded);
+          }
+          values = std::move(next);
         }
-      }
-      if (!args.empty())
+        args.append(values);
+        return true;
+      };
+      if (!writes.releases && (writes.assignments.empty() || !opts.uninitCheck) &&
+          llvm::all_of(writes.arguments, collect))
         try {
           closure = mem.loopCallObjects(st, args);
         } catch (const Unsupported &) {
@@ -6123,9 +6153,10 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
-    mem.havocHeader(st, roots, writes.unknown || opaque,
-                    writes.sites.size(), writes.releases, slots, ranges, stores);
-    if (!closure.empty() && !opts.uninitCheck)
+    bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
+                                   writes.releases, slots, ranges, stores, sources);
+    bool fixedArguments = sources.empty() && stores.empty();
+    if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
     if (!writes.unknown && !opaque)
       for (auto [root, prefixes] : narrowed)
