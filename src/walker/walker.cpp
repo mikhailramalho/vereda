@@ -1439,8 +1439,12 @@ public:
 
   // Preserve missing-result provenance through SSA copies and private reads.
   // A cleanup phi can carry a missing result on an edge that never
-  // returns it. Capture definedness on the same edges as the SSA values.
-  DenseMap<const PHINode *, Term> threadPhiDefined;
+  // returns it. Capture definedness on the same edges as the SSA values,
+  // and use it only while the phi keeps the value it was recorded with.
+  DenseMap<const PHINode *, std::pair<Term, Term>> threadPhiDefined;
+  void recordPhiDefined(const PHINode &phi, Term defined) {
+    if (defined) threadPhiDefined[&phi] = {enc.bound(&phi), defined};
+  }
   Term threadResultDefined(const Value *value) {
     Term defined = t.boolean(true);
     SmallVector<const Value *, 8> pending{value};
@@ -1450,8 +1454,9 @@ public:
       if (!seen.insert(v).second) continue;
       if (threadUninitialized(v)) return t.boolean(false);
       if (const auto *phi = dyn_cast<PHINode>(v))
-        if (Term incoming = threadPhiDefined.lookup(phi)) {
-          defined = t.land(defined, incoming);
+        if (auto it = threadPhiDefined.find(phi);
+            it != threadPhiDefined.end() && it->second.first == enc.bound(phi)) {
+          defined = t.land(defined, it->second.second);
           continue;
         }
       if (const auto *call = dyn_cast<CallBase>(v)) {
@@ -7739,16 +7744,18 @@ private:
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
-      if (threads && trace.thread) {
-        Term defined = t.boolean(true);
+      Term defined;
+      if (threads && trace.thread &&
+          all_of(arrivals, [&](const Arrival &a) { return p < a.phiDefined.size(); })) {
+        defined = t.boolean(true);
         for (const auto &a : arrivals)
           defined = t.land(defined, t.lor(t.lnot(a.guard), a.phiDefined[p]));
-        threadPhiDefined[&phi] = defined;
       }
       // Small choices and bitvector joins retain their solver-friendly
       // shape; balancing five or more FP arrivals helps larger choices.
       if (phi.getType()->isFloatingPointTy() && arrivals.size() > 4) {
         enc.bind(&phi, balancedPhi(arrivals, guard, p));
+        recordPhiDefined(phi, defined);
         ++p;
         continue;
       }
@@ -7759,6 +7766,7 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      recordPhiDefined(phi, defined);
       // Normalize around this iteration's counter, even when its current
       // value is the preceding counter plus one. Its square must remain
       // the same monomial as a prefix instantiated at that counter.
@@ -8019,11 +8027,10 @@ private:
         if (threads && trace.thread)
           defined.push_back(threadResultDefined(incoming));
       }
-      if (threads && trace.thread)
-        for (auto [phi, d] : zip(succ->phis(), defined))
-          threadPhiDefined[&phi] = d;
       for (auto [phi, v] : zip(succ->phis(), values))
         enc.bind(&phi, v);
+      for (auto [phi, d] : zip(succ->phis(), defined))
+        recordPhiDefined(phi, d);
       memory::State at = st;
       walkInstructions(frame, succ->begin(), guard, at);
       enc.facts = std::move(facts);
