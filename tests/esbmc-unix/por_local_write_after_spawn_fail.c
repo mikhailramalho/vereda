@@ -21,6 +21,3 @@ int main()
 }
 // Imported from ESBMC regression/esbmc-unix/por_local_write_after_spawn_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

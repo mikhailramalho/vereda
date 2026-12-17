@@ -49,6 +49,39 @@ int main() {
                    t.eq(mem.load(st, b, word), t.bv(55, 32))), camada::CheckResult::SAT);
     }
 
+  // A deep choice of destinations must lose no arm. The union must
+  // still preserve a separate object absent from every choice.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    auto cell = [&] {
+      Term p = mem.allocate(t.bv(1, bits), 1, t.boolean(true), false);
+      mem.store(st, p, t.bv(0, 8), byte);
+      return p;
+    };
+    Term untouched = cell(), root;
+    std::vector<Term> targets;
+    for (unsigned i = 0; i < 300; ++i) {
+      Term p = cell();
+      targets.push_back(p);
+      root = root ? t.ite(t.symbol("choice" + std::to_string(i), (*solver)->mkBoolSort()),
+                          p, root) : p;
+    }
+    mem.havocHeader(st, {root}, false, 0, false);
+    Term changed = t.boolean(true);
+    for (Term p : targets)
+      changed = t.land(changed, t.eq(mem.load(st, p, byte), t.bv(1, 8)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
+    Term same = t.eq(mem.load(st, untouched, byte), t.bv(0, 8));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) == camada::CheckResult::UNSAT);
+  }
+
   // Whole-slot stores choose independently. Every target of a later
   // indirect store can change, including an address absent at entry.
   for (unsigned bits : {32u, 64u}) {
@@ -220,6 +253,11 @@ int main() {
     // of any observed release. Earlier integer bits may also name a site.
     mem.havocHeader(st, {}, false, 2, true);
     Term p = mem.headerPointer(), q = mem.headerPointer();
+    // A header pointer can retain a historical target even though its
+    // tag also includes the integer case handled by address decoding.
+    auto all = mem.loopCallObjects(st, {p});
+    assert(llvm::any_of(all, [&](Term obj) { return t.isTrue(mem.historical(obj)); }));
+    assert(llvm::is_contained(all, root));
     possible(t.land(mem.historical(p), t.land(mem.historical(q),
                     t.lnot(t.eq(mem.object(p), mem.object(q))))));
     possible(mem.historical(mem.fromAddress(t.bv(16, bits))));

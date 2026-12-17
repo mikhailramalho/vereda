@@ -448,9 +448,11 @@ public:
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads) {
       if (opts.property != Property::All && opts.property != Property::UnreachCall &&
-          opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
+          opts.property != Property::NoOverflow && opts.property != Property::NoDataRace &&
+          opts.property != Property::ValidMemSafety)
         throw Unsupported("unsupported thread property");
       threadMain = &f;
+      findSharedLocals(m);
       threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
@@ -733,8 +735,9 @@ public:
         (init && !isa<ConstantPointerNull>(c.getArgOperand(1))))
       throw Unsupported("mutex attributes or invalid mutex signature");
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    if (!object || !offset || !offset->isZero())
-      throw Unsupported("mutex identity needs a resolved whole object");
+    bool field = any_of(stackMutexes, [&](auto range) { return range.first == p; });
+    if (!object || !offset || (!field && !offset->isZero()))
+      throw Unsupported("mutex identity needs a resolved mutex object");
     const GlobalVariable *global = nullptr;
     for (const GlobalVariable &g : c.getModule()->globals())
       if (mem.globalIfAny(&g) == p) global = &g;
@@ -742,21 +745,23 @@ public:
     if (global) {
       if (!defaultMutex(*global))
         throw Unsupported("mutex needs a default static initializer");
+    } else if (field) {
+      stackMutexUses.push_back({p, guard, trace.clock});
     } else if (!local || !mutexType(local->getAllocatedType()) || !privateAddress(p) || !init) {
       // Later operations on a dynamically initialized private mutex are
       // recognized by object identity even through helper arguments.
-      if (none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }))
+      if (none_of(mutexObjects, [&](auto pair) { return pair.first == p; }))
         throw Unsupported("mutex needs initialized live storage");
     }
     uint64_t bytes = global ? mem.layout().getTypeAllocSize(global->getValueType()).getFixedValue()
-                            : local ? mem.layout().getTypeAllocSize(local->getAllocatedType()).getFixedValue() : 0;
+                            : local && !field ? mem.layout().getTypeAllocSize(local->getAllocatedType()).getFixedValue() : 0;
     if (bytes && !threadProves(guard, mem.readable(st, p, bytes)))
       throw Unsupported("mutex storage is not live");
-    auto found = llvm::find_if(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+    auto found = llvm::find_if(mutexObjects, [&](auto pair) { return pair.first == p; });
     Term identity;
     if (found == mutexObjects.end()) {
       identity = t.symbol("sc_mutex_" + std::to_string(mutexObjects.size()), s.mkBVSort(64));
-      mutexObjects.emplace_back(mem.object(p), identity);
+      mutexObjects.emplace_back(p, identity);
     } else identity = found->second;
     auto certificate = llvm::find_if(mutexCertificates, [&](const auto &cert) {
       return cert.thread == trace.thread && cert.identity == identity;
@@ -775,7 +780,9 @@ public:
     if (destroy) valid = free;
     bool unlock = name == "pthread_mutex_unlock";
     bool owns = unlock && threadProves(guard, certificate->held);
-    if (unlock && !owns) valid = t.eq(old, t.bv(trace.thread + 1, 64));
+    // An ownership certificate also proves initialization. A certified
+    // release is a pure write, with no old owner to constrain.
+    if (unlock) valid = owns ? t.boolean(true) : t.eq(old, t.bv(trace.thread + 1, 64));
     if (!init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
     e.kind = concurrency::Event::RMW;
     e.readValue = old;
@@ -792,12 +799,19 @@ public:
     } else if (unlock) {
       e.value = t.bv(0, 64);
     } else if (name == "pthread_mutex_lock") {
-      // Only successful acquisitions are events. Stopping before a free
-      // acquisition is also a legal safety prefix; no blocked run completes.
-      e.guard = t.land(guard, t.land(valid, free));
-      e.value = t.bv(trace.thread + 1, 64);
+      // A blocked acquisition cannot continue.
+      Term acquired = t.land(guard, t.land(valid, free));
+      if (field) {
+        // A different thread may have initialized this mutex. Keep the
+        // attempted read observable even on a blocked prefix so that its
+        // initialization check cannot see an unconstrained owner.
+        e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
+      } else {
+        e.guard = acquired;
+        e.value = t.bv(trace.thread + 1, 64);
+      }
       if (opts.deadlockCheck)
-        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(e.guard)), &c});
+        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(acquired)), &c});
     } else {
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
     }
@@ -1018,8 +1032,70 @@ public:
     return t.land(guard, valid);
   }
 
-  // Private automatic objects cannot escape. Shared accesses use the ordinary
-  // byte representation, including the object provenance of stored pointers.
+  struct ThreadStack {
+    Term pointer, guard, clock;
+    unsigned owner;
+    SmallVector<std::pair<Term, Term>, 2> ends;
+  };
+  DenseSet<const AllocaInst *> sharedSites;
+  std::vector<ThreadStack> sharedStack;
+  std::vector<std::pair<Term, uint64_t>> stackMutexes;
+
+  // Walk backwards from spawn arguments before any initializer is encoded.
+  // Missing a source is conservative. Each actual publication still has to
+  // name an admitted object, including after a pointer load or indirect call.
+  void findSharedLocals(llvm::Module &m) {
+    SmallVector<const Value *, 16> work;
+    for (Function &fn : m)
+      for (Instruction &i : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size() == 4 &&
+            ir::calledFunction(*call) == m.getFunction("pthread_create"))
+          work.push_back(call->getArgOperand(3));
+    SmallPtrSet<const Value *, 32> seen;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second) continue;
+      if (auto *a = dyn_cast<AllocaInst>(v))
+        sharedSites.insert(a);
+      else if (auto *arg = dyn_cast<Argument>(v)) {
+        for (const User *user : arg->getParent()->users())
+          if (auto *call = dyn_cast<CallBase>(user);
+              call && ir::calledFunction(*call) == arg->getParent() &&
+              arg->getArgNo() < call->arg_size())
+            work.push_back(call->getArgOperand(arg->getArgNo()));
+      } else if (isa<PHINode, SelectInst, GetElementPtrInst, BitCastInst, FreezeInst>(v)) {
+        for (const Value *operand : cast<Instruction>(v)->operands())
+          if (operand->getType()->isPointerTy()) work.push_back(operand);
+      }
+    }
+  }
+
+  // The LLVM layout fixes each opaque mutex extent independently of the
+  // pointer used to reach it. Keep the rest of a record in byte memory.
+  void collectMutexFields(Type *ty, Term p) {
+    if (mutexType(ty)) {
+      stackMutexes.emplace_back(p, mem.layout().getTypeAllocSize(ty).getFixedValue());
+    } else if (auto *record = dyn_cast<StructType>(ty)) {
+      auto *layout = mem.layout().getStructLayout(record);
+      for (unsigned i = 0; i < record->getNumElements(); ++i)
+        collectMutexFields(record->getElementType(i),
+            mem.advance(p, t.bv(layout->getElementOffset(i), mem.pointerBits())));
+    }
+  }
+
+  Term stackLive(const ThreadStack &local, Term clock) {
+    Term live = t.land(local.guard, t.ult(local.clock, clock));
+    for (auto [guard, end] : local.ends)
+      live = t.land(live, t.lor(t.lnot(guard), t.ult(clock, end)));
+    return live;
+  }
+
+  void endStack(Term p, Term guard) {
+    for (auto &local : sharedStack)
+      if (local.pointer == p)
+        local.ends.emplace_back(guard, trace.clock);
+  }
+
   static bool threadLocalType(Type *ty) {
     return ty->isSized();
   }
@@ -1032,6 +1108,27 @@ public:
                 &threadMemoryAdmission, checks::Property::InvalidPointer);
     }
     threadMemoryAdmission.push_back({p, guard, trace.clock, n, write, invalid});
+    if (opts.dataRaceCheck) {
+      auto &access = threadMemoryAdmission.back();
+      access.inst = &i;
+      access.event = currentEvent;
+      if (i.isAtomic() || atomicBalanced) {
+        access.atomic = t.boolean(i.isAtomic() || atomicDepth.lookup(&i) ||
+            any_of(callStack, [&](const Caller &c) { return atomicDepth.lookup(c.state.call); }));
+      } else {
+        // Split or path-dependent regions use the verifier lock. Observe
+        // its owner here instead of only checking permission to execute.
+        auto &gate = events.events[atomicGate];
+        gate.kind = concurrency::Event::Read;
+        access.atomic = t.eq(t.extract(gate.value, 63, 32), t.bv(trace.thread + 1, 32));
+        threadRequire(gate.guard, t.lor(access.atomic, t.eq(gate.value, t.bv(0, 64))));
+      }
+      // Use only locally proved ownership. Conditional acquisitions still
+      // participate in the full SC check if this filter cannot settle them.
+      for (const auto &cert : mutexCertificates)
+        if (cert.thread == trace.thread && !t.isFalse(cert.held) && threadProves(guard, cert.held))
+          access.locks.push_back(cert.identity);
+    }
   }
 
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
@@ -1076,6 +1173,7 @@ public:
 
   void threadAtomicWrite(Type *ty, Term old, Term value, Term written = {}) {
     threadMemoryAdmission.back().write = true;
+    threadMemoryAdmission.back().written = written;
     if (ty->isPointerTy())
       threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value);
     // The read and every byte written by an RMW retain one instruction clock.
@@ -1106,7 +1204,11 @@ public:
             if (auto *target = ir::calledFunction(*call); target &&
                 (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
                 getUnderlyingObject(call->getArgOperand(0)) == base) return true;
-    return any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); });
+    // Shared stack fields are checked by byte range after SC resolution.
+    return any_of(mutexObjects, [&](auto pair) {
+      return mem.object(pair.first) == mem.object(p) &&
+          none_of(stackMutexes, [&](auto range) { return range.first == pair.first; });
+    });
   }
 
   bool privateAddress(Term p) {
@@ -1223,9 +1325,6 @@ public:
                                   worker->getName()) ||
           !t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         throw Unsupported("unresolved worker or pthread attributes");
-      // Forwarded arguments may name globals or heap objects, never a creator's stack.
-      Term argument = enc.value(c.getArgOperand(3));
-      threadPointers.emplace_back(guard, argument);
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
       const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
@@ -1280,7 +1379,9 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
-      if (!trace.thread) mainThreadExits.push_back(guard);
+      for (auto &local : sharedStack)
+        if (local.owner == trace.thread)
+          local.ends.emplace_back(guard, trace.clock);
       Term result = enc.value(c.getArgOperand(0));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
@@ -1325,6 +1426,134 @@ public:
     }
   }
 
+  // At process termination all enabled writes and frees are final. In
+  // particular the last worker may finish after main called pthread_exit.
+  void threadLeaks() {
+    using Event = concurrency::Event;
+    auto finished = [&](unsigned except) {
+      Term done = except ? mainExited : t.boolean(true);
+      for (unsigned i = 0; i < workers.size(); ++i)
+        if (i + 1 != except)
+          done = t.land(done, t.implies(workers[i].guard, events.events[workers[i].end].guard));
+      return done;
+    };
+    Term complete = t.land(mainExited, finished(0)), ended = complete;
+    for (size_t i : processExits) {
+      const auto &exit = events.events[i];
+      ended = t.lor(ended, exit.guard);
+      complete = t.lor(complete, t.land(exit.guard, finished(exit.thread)));
+    }
+
+    memory::Memory::LeakGraph graph;
+    auto add = [&](auto &entry, Term condition) {
+      if (t.isFalse(condition)) return;
+      entry.singleGuard = t.boolean(true);
+      entry.predicate = entry.predicate ? t.lor(entry.predicate, condition) : condition;
+    };
+    auto id = [&](Term p) { return t.constant(mem.object(p))->getZExtValue(); };
+    for (const auto &heap : threadHeap) {
+      Term live = heap.guard;
+      for (const auto &f : threadFrees)
+        live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
+      add(graph.live[id(heap.pointer)], live);
+      add(graph.lost[id(heap.pointer)], live);
+    }
+    auto root = [&](Term guard, Term p) {
+      for (const auto &heap : threadHeap)
+        add(graph.rooted[id(heap.pointer)], t.land(guard, t.eq(mem.object(heap.pointer), mem.object(p))));
+    };
+    for (auto [guard, p] : threadExitRoots)
+      root(guard, p);
+
+    // Conflicting writes have distinct SC clocks. Mask a byte only where a
+    // later enabled write aliases that byte, including a conditional RMW.
+    struct FinalByte { Term address, value, guard; };
+    std::vector<const Event *> writes;
+    for (const auto &e : events.events)
+      if (e.memory && (e.kind == Event::Write || e.kind == Event::RMW))
+        writes.push_back(&e);
+    std::vector<FinalByte> bytes;
+    for (const Event *w : writes) {
+      Term last = w->guard;
+      for (const Event *other : writes) {
+        if (other->clock == w->clock) continue;
+        Term alias = t.eq(w->object, other->object);
+        if (t.isFalse(alias)) continue;
+        Term later = t.land(other->guard, t.ult(w->clock, other->clock));
+        last = t.land(last, t.lnot(t.land(alias, later)));
+      }
+      bytes.push_back({w->object, w->value, last});
+    }
+    // A pointer store is a single SC instruction. All its bytes share
+    // provenance and are either intact or replaced, unless another store
+    // overlaps only part of the representation. Do not infer reachability
+    // from surviving fragments, or a leak from their absence.
+    Term partial = t.boolean(false);
+    for (size_t begin = 0, end; begin < bytes.size(); begin = end) {
+      end = begin + 1;
+      while (end < bytes.size() && writes[end]->clock == writes[begin]->clock)
+        ++end;
+      Term any = bytes[begin].guard, all = any;
+      for (size_t i = begin + 1; i < end; ++i) {
+        any = t.lor(any, bytes[i].guard);
+        all = t.land(all, bytes[i].guard);
+      }
+      Term value = bytes[begin].value;
+      Term prov = t.extract(value, value.width() - 1, 8);
+      for (const auto &target : threadHeap) {
+        Term points = t.eq(prov, mem.object(target.pointer));
+        if (t.isFalse(points)) continue;
+        partial = t.lor(partial, t.land(points, t.land(any, t.lnot(all))));
+        for (const auto &source : threadHeap) {
+          if (&target == &source) continue;
+          Term in = t.eq(mem.object(bytes[begin].address), mem.object(source.pointer));
+          Term edge = t.land(all, t.land(points, in));
+          if (!t.isFalse(edge))
+            add(graph.from[id(target.pointer)][id(source.pointer)], edge);
+        }
+      }
+    }
+    // Declared globals hold roots only in pointer slots. Decode their
+    // final data and provenance with the same rules as an ordinary load.
+    auto *ty = PointerType::get(threadMain->getContext(), 0);
+    for (const GlobalVariable &g : threadMain->getParent()->globals()) {
+      if (!g.hasInitializer() || g.isConstant() || g.isThreadLocal()) continue;
+      Term base = mem.global(&g);
+      if (none_of(bytes, [&](const FinalByte &b) {
+            return !t.isFalse(t.eq(mem.object(base), mem.object(b.address)));
+          })) continue;
+      for (Term slot : mem.rootSlots(base, g.getValueType())) {
+        memory::State snapshot = threadInitial;
+        auto cells = mem.eventBytes(snapshot, slot, mem.pointerBits() / 8);
+        Term changed = t.boolean(false);
+        for (unsigned i = 0; i < cells.size(); ++i) {
+          Term at = mem.advance(slot, t.bv(i, mem.pointerBits()));
+          for (const auto &b : bytes) {
+            Term hit = t.land(b.guard, t.eq(at, b.address));
+            if (t.isFalse(hit)) continue;
+            changed = t.lor(changed, hit);
+            cells[i].data = t.ite(hit, t.extract(b.value, 7, 0), cells[i].data);
+            cells[i].prov = t.ite(hit, t.extract(b.value, b.value.width() - 1, 8), cells[i].prov);
+          }
+        }
+        if (t.isFalse(changed)) continue;
+        mem.eventBytes(snapshot, slot, std::move(cells));
+        root(changed, mem.load(snapshot, slot, ty));
+      }
+    }
+    Term lost = mem.untracked(graph);
+    Term known = t.land(complete, t.lnot(partial));
+    auto loc = ir::location(*threadMain->getEntryBlock().begin());
+    claim(checks::Property::MemoryLeak, loc, "dereference failure: forgotten memory", "", 0,
+          t.land(known, lost), {threadMain, &leakCheck});
+    // Live frames of interrupted threads may still own an otherwise
+    // untracked allocation. Shared reachability alone can prove safety.
+    claim(checks::Property::Unwinding, loc, "threaded memtrack requires intact pointers", "", 0,
+          t.land(ended, partial), {threadMain, &threadPointers});
+    claim(checks::Property::Unwinding, loc, "threaded memtrack requires suspended roots", "", 0,
+          t.land(t.land(ended, t.lnot(complete)), lost), {threadMain, &threadHeap});
+  }
+
   void resolveThreadMemory() {
     mem.deferAddress = {};
     auto known = std::move(mem.known);
@@ -1359,6 +1588,8 @@ public:
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
       }
+    if (opts.property == Property::ValidMemSafety && !threadHeap.empty())
+      threadLeaks();
   }
 
   // A prefix can stop anywhere. Only a genuine wait in the final state
@@ -1422,6 +1653,59 @@ public:
     claim(checks::Property::Deadlock, loc,
           "deadlock: every live thread is blocked", "", 0, t.land(stopped, any),
           {threadMain, &lockWaits});
+  }
+
+  // An access can start just after its previous instruction (or its
+  // creator), and finishes at its SC clock. Overlapping these intervals
+  // models a shadow flag held across the access. Both guards must hold in
+  // the same schedule. A join or lock handoff between the two necessarily
+  // places the later interval after the earlier access has finished.
+  void checkDataRaces() {
+    auto start = [&](size_t index) {
+      unsigned thread = events.events[index].thread;
+      if (index && events.events[index - 1].thread == thread)
+        return events.events[index - 1].clock;
+      return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
+    };
+    for (const auto &a : threadMemoryAdmission) {
+      for (const auto &b : threadMemoryAdmission) {
+        if (&a == &b) break;
+        unsigned later = events.events[a.event].thread;
+        unsigned earlier = events.events[b.event].thread;
+        if (later == earlier || (!a.write && !b.write)) continue;
+        Term bothAtomic = t.land(a.atomic, b.atomic);
+        if (t.isTrue(bothAtomic)) continue;
+        // Workers follow their creators in collection order. Every ancestor
+        // access up to and including the create precedes the whole subtree.
+        unsigned child = later;
+        while (child && workers[child - 1].parent != earlier)
+          child = workers[child - 1].parent;
+        if (child && b.event <= workers[child - 1].create) continue;
+        if (any_of(a.locks, [&](Term lock) { return is_contained(b.locks, lock); }))
+          continue;
+        Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
+        if (t.isFalse(alias)) continue;
+        Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
+        Term overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, y.width())),
+                             t.ult(t.sub(y, x), t.bv(a.bytes, x.width())));
+        if (t.isFalse(overlap)) continue;
+        Term conflict = t.land(t.land(a.guard, b.guard), t.land(alias, overlap));
+        // A failed compare-exchange only reads.
+        auto writes = [&](const auto &access) {
+          return access.written ? access.written : t.boolean(access.write);
+        };
+        conflict = t.land(conflict, t.land(t.lnot(bothAtomic), t.lor(writes(a), writes(b))));
+        conflict = t.land(conflict, t.land(t.ult(start(a.event), b.clock),
+                                           t.ult(start(b.event), a.clock)));
+        auto other = ir::location(*b.inst);
+        unsigned slot = claim(
+            checks::Property::DataRace, ir::location(*a.inst),
+            "data race with " + other.function + " at " + other.file + ":" +
+                std::to_string(other.line),
+            "", 0, conflict, {a.inst, b.inst});
+        trace.racePeers.try_emplace(slot, std::move(other));
+      }
+    }
   }
 
   void finishThreads() {
@@ -1684,23 +1968,28 @@ public:
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
     }
-    if (opts.property == Property::ValidMemSafety && !threadHeap.empty()) {
-      // No live heap suffices for memtrack. With a surviving allocation,
-      // per-thread snapshots cannot establish reachability through shared roots.
-      Term unresolved = t.boolean(false);
-      for (const auto &heap : threadHeap) {
-        for (size_t index : processExits) {
-          const auto &exit = events.events[index];
-          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.guard, exit.clock)));
-          unresolved = t.lor(unresolved, t.land(exit.guard, live));
-        }
-        for (Term ended : mainThreadExits)
-          unresolved = t.lor(unresolved, t.land(ended, heap.guard));
+    // Only spawn arguments may publish a stack pointer. Check every
+    // descendant separately. A join establishes the end clock even when
+    // the worker and the owner are built in the opposite order.
+    for (const auto &worker : workers) {
+      const auto &create = events.events[worker.create];
+      const auto &end = events.events[worker.end];
+      Term valid = threadResultAllowed(*threadMain->getEntryBlock().begin(), worker.argument);
+      for (const auto &local : sharedStack) {
+        Term same = t.eq(mem.object(worker.argument), mem.object(local.pointer));
+        if (t.isFalse(same)) continue;
+        Term live = t.land(stackLive(local, create.clock),
+            t.ule(mem.offset(worker.argument), mem.size(mem.object(local.pointer))));
+        for (auto [guard, expiry] : local.ends)
+          live = t.land(live, t.lor(t.lnot(guard), t.land(end.guard, t.ult(end.clock, expiry))));
+        valid = t.lor(valid, t.land(same, live));
       }
-      claim(checks::Property::Unwinding, ir::location(*threadMain->getEntryBlock().begin()),
-            "threaded memtrack requires shared heap reachability", "", 0,
-            unresolved, {threadMain, &threadHeap});
+      synchronizationInvalid.push_back(t.land(create.guard, t.lnot(valid)));
     }
+    for (const auto &use : stackMutexUses)
+      for (const auto &local : sharedStack)
+        if (mem.object(use.pointer) == mem.object(local.pointer))
+          synchronizationInvalid.push_back(t.land(use.guard, t.lnot(stackLive(local, use.clock))));
     // Keep unsupported storage outside the encoding. For valid-memsafety,
     // bounds and lifetime violations within that domain are property failures.
     // Other properties still require proof of safe access for admission.
@@ -1727,6 +2016,9 @@ public:
           include(mem.global(&g), t.boolean(true));
       for (const auto &heap : threadHeap)
         include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+      for (const auto &local : sharedStack)
+        if (!t.isFalse(t.eq(object, mem.object(local.pointer))))
+          include(local.pointer, stackLive(local, access.clock));
       if (access.invalid) {
         t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
         valid = admitted;
@@ -1741,8 +2033,16 @@ public:
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
         valid = t.land(valid, t.lnot(overlap));
       }
-      for (auto [object, identity] : mutexObjects)
-        valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object)));
+      for (auto [mutex, identity] : mutexObjects)
+        if (none_of(stackMutexes, [&](auto range) { return range.first == mutex; }))
+          valid = t.land(valid, t.lnot(t.eq(object, mem.object(mutex))));
+      for (auto [mutex, bytes] : stackMutexes) {
+        Term begin = mem.offset(mutex), off = mem.offset(access.pointer);
+        Term overlap = t.land(t.eq(object, mem.object(mutex)),
+            t.land(t.ult(off, t.add(begin, t.bv(bytes, mem.pointerBits()))),
+                   t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
+        valid = t.land(valid, t.lnot(overlap));
+      }
       for (const auto &object : syncObjects)
         valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       synchronizationInvalid.push_back(t.land(access.guard, t.lnot(valid)));
@@ -1752,6 +2052,8 @@ public:
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
+    if (opts.dataRaceCheck)
+      checkDataRaces();
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
@@ -2730,12 +3032,14 @@ private:
             continue;
           }
           if (auto *c = dyn_cast<CallBase>(u)) {
-            // The dereference helper checks metadata and cannot put pointers
-            // into the object. Direct stores retain this call even when IR
-            // preparation folds their global pointer slot to its initializer.
-            if (marksOnly(c) || (ir::calledFunction(*c) &&
-                                 ir::calledFunction(*c)->isDeclaration() &&
-                                 ir::calledFunction(*c)->getName() == "__vereda_check_deref"))
+            // The dereference and offset helpers check metadata and cannot
+            // put pointers into the object. Direct stores retain this call even
+            // when IR preparation folds their global pointer slot to its
+            // initializer.
+            const Function *callee = ir::calledFunction(*c);
+            if (marksOnly(c) || (callee && callee->isDeclaration() &&
+                                 (callee->getName() == "__vereda_check_deref" ||
+                                  callee->getName() == "__vereda_check_offset")))
               continue;
             bool isCopy = false;
             if (isMemoryCopyOrSet(c, isCopy)) {
@@ -2747,7 +3051,6 @@ private:
                 continue;
               }
             }
-            const Function *callee = ir::calledFunction(*c);
             if (callee && !callee->isDeclaration()) {
               bool passed = false, supported = true;
               for (const Use &use : c->operands())
@@ -4114,7 +4417,7 @@ private:
   // reaches satisfies a candidate that passes both
   // (docs/survey/2026-12-07-interval-candidates.md).
   void candidates(Loop *l, FunctionInfo &fi, SmallVectorImpl<Arrival> &arrivals, bool check,
-                  bool assume) {
+                  bool assume, bool inner = false) {
     if (!opts.candidates)
       return;
     bool base = !opts.induction && opts.candidates->observeBaseHeaders;
@@ -4237,7 +4540,9 @@ private:
       }
     };
     collect(opts.candidates->list, opts.candidates->checks, &opts.candidates->evidence);
-    if (is_contained(opts.candidateInner, l->getHeader()))
+    // A callee may also run sequentially. Only innerTransition proves
+    // the local hypotheses before assuming them.
+    if (inner)
       collect(opts.candidates->innerBounds, opts.candidates->innerChecks, nullptr);
     if (assume)
       for (auto [a, h] : zip(arrivals, all)) {
@@ -5211,8 +5516,6 @@ private:
   // assertions. Comparing final values would miss unchanged writes.
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
                    const Arrival &entry, Term k, Term lower, Term trips, Term &start) {
-    if (iterating || opts.induction || opts.property == Property::Termination)
-      return false;
     SmallVector<Access, 8> effects;
     {
       // Probe with private arrivals, trace, claims and candidate state.
@@ -5230,6 +5533,14 @@ private:
       Trace ignored;
       Function *f = l->getHeader()->getParent();
       Walk trial(*f->getParent(), opts, enc, mem, scratch, ignored, incremental);
+      // The entry guard already carries the step context. Walk the body
+      // concretely, without selecting a header or publishing inner cuts.
+      trial.opts.induction = 0;
+      trial.opts.inductionHeader = nullptr;
+      trial.opts.abstractInner.clear();
+      trial.opts.innerCuts = nullptr;
+      trial.opts.partialInner = nullptr;
+      trial.opts.witnessRanges = nullptr;
       trial.opts.showIterations = false;
       trial.opts.candidates = nullptr;
       trial.opts.candidateTransition = nullptr;
@@ -5399,12 +5710,16 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    // The dynamic frame proof refuses induction and transition walks.
-    // Refuse before evaluating indices or changing range-analysis caches.
-    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+    // A preceding writer needs one frame proof per step. Inside the
+    // selected loop each visit would need a fresh proof under its guard.
+    // Keep the transition there before changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.property == Property::Termination ||
+                           (opts.induction && innerInvocation(l))))
       return false;
     // Abstract totals are proof hypotheses, never base-case executions.
-    if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
+    if (sum.fold && (!opts.induction || begin ||
+                     (opts.property != Property::UnreachCall &&
+                      opts.property != Property::NoOverflow)))
       return false;
     if (!opts.summarise && !sum.fold)
       return false;
@@ -5510,7 +5825,7 @@ private:
     // values the exit takes from the header.
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
-    Term folded;
+    Term folded, partial, partialBound, exitBound;
     if (sum.fold) {
       Term guard = anyGuard(in->second);
       auto state = merged(in->second, guard);
@@ -5519,13 +5834,40 @@ private:
         return false;
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
+      // Before the first overflow, n checked updates have moved the total
+      // by n addends, each in [low, high], computed without wrapping. Bound
+      // the representative partial total and the exit's total so. An
+      // earlier overflow is the representative iteration's own check.
+      // Widening the bounds to powers of two keeps the products shifts.
+      if (sum.checked) {
+        partial = enc.fresh(sum.fold->getType(), "fold.partial");
+        unsigned w = partial.width(), wide = w + k.width() + 2;
+        auto ext = [&](const Term &x) {
+          return sum.checkSigned ? t.sext(x, wide - w) : t.zext(x, wide - w);
+        };
+        auto power = [&](APInt c, bool up) {
+          c = sum.checkSigned ? c.sext(wide) : c.zext(wide);
+          if (up ? c.isNonPositive() : c.isNonNegative())
+            return t.bv(APInt::getZero(wide));
+          APInt p = APInt::getOneBitSet(wide, c.abs().ceilLogBase2());
+          return t.bv(up ? p : -p);
+        };
+        auto moved = [&](const Term &total, const Term &n) {
+          Term d = sum.subtract ? t.sub(ext(initial), ext(total)) : t.sub(ext(total), ext(initial));
+          Term m = t.zext(n, wide - n.width());
+          return t.land(t.sle(t.mul(m, power(sum.low, false)), d),
+                        t.sle(d, t.mul(m, power(sum.high, true))));
+        };
+        partialBound = moved(partial, k);
+        exitBound = moved(folded, trips);
+      }
     }
     ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
-        return n == trips ? folded : t.bv(0, folded.width());
+        return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       return se.isSCEVable(v->getType())
                  ? evaluate(frame, fi,
                             SCEVParameterRewriter::rewrite(se.getSCEV(v), se, recurrences),
@@ -5567,6 +5909,8 @@ private:
       // every effect before begin, including its checks and nondet bindings.
       Term inRange = t.land(t.lnot(t.ult(k, lower)), t.ult(k, trips));
       body = t.land(guard, inRange);
+      if (partialBound)
+        body = t.land(body, partialBound);
       enc.learn(inRange, inside);
       // Every term with k counts only under body, or as a suffix element
       // the loop wrote. The memory lambda substitutes begin + n for k,
@@ -5636,7 +5980,7 @@ private:
     for (auto &[v, term] : last)
       enc.bind(v, term);
     enc.facts = facts;
-    arrive(frame, header, sum.exit, guard, st);
+    arrive(frame, header, sum.exit, exitBound ? t.land(guard, exitBound) : guard, st);
     summarised.insert(l);
     return true;
   }
@@ -5654,7 +5998,7 @@ private:
     // rebuilds the step, including every transition that assumed it.
     bool refine = is_contained(opts.candidateInner, l->getHeader());
     if (refine)
-      candidates(l, fi, arrivals, true, false);
+      candidates(l, fi, arrivals, true, false, /*inner=*/true);
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
     mem.setContext(guard);
@@ -5690,7 +6034,7 @@ private:
     // arrivals (including short exits) out of the hypothesis walks.
     SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     if (refine)
-      candidates(l, fi, visits, false, true);
+      candidates(l, fi, visits, false, true, /*inner=*/true);
     if (k) {
       decltype(frame.arrivals) pending;
       pending.swap(frame.arrivals);
@@ -5703,7 +6047,7 @@ private:
         frame.arrivals.clear();
         // Prove preservation before filtering the first back edge.
         if (!i && refine)
-          candidates(l, fi, visits, true, false);
+          candidates(l, fi, visits, true, false, /*inner=*/true);
         for (auto &a : visits)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
       }
@@ -5714,7 +6058,7 @@ private:
     if (!frame.arrivals[header].empty())
       visit();
     if (!k && refine)
-      candidates(l, fi, frame.arrivals[header], true, false);
+      candidates(l, fi, frame.arrivals[header], true, false, /*inner=*/true);
     frame.arrivals.erase(header);
     assumedViolations = violations;
     assumingIteration = assuming;
@@ -7370,8 +7714,10 @@ private:
       // An automatic object ends with its invocation even when the IR has
       // no lifetime markers. Keep object identities, since recursive calls
       // and renewed loop locals rebind the same alloca instruction.
-      for (Term p : frame.locals)
+      for (Term p : frame.locals) {
+        if (threads) endStack(p, guard);
         mem.setLive(returned, p, false);
+      }
       frame.returns.push_back({guard, v ? enc.value(v) : Term(), v ? shadows.lookup(v) : Shadow(),
                                std::move(returned), enc.facts});
       if (stack.size() == 1 || tracksLeaks())
@@ -7458,12 +7804,9 @@ private:
     // given its pointer operands: the objects they point into become
     // unknown, and so do the globals the program declares without defining,
     // memory outside the program and what pointers stored in any of them
-    // reach; and each global its text names, which a call cannot do. An asm
-    // has no other way to an object of the program but an address it is
-    // given as an integer, and is refused when it is: making every global
-    // unknown made the kernel's port and hypervisor calls, which have the
-    // clobber and no pointer, reach errors no run reaches. Under memory-safety
-    // checking such an asm stays refused: making an object unknown does not
+    // reach. Also include each global its text names and every exposed data
+    // object, whose address the asm may read as an integer. Under memory-safety
+    // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
@@ -7492,18 +7835,20 @@ private:
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
         if (other) {
           written.clear();
-          // An integer as wide as a pointer may be the address of any object
-          // whose address the program took, and nothing here says which
-          // (#1444). A constant one is an address outside the program.
-          unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
-          for (Value *a : c.args()) {
+          for (Value *a : c.args())
             if (a->getType()->isPointerTy())
               written.push_back(enc.value(a));
-            else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
-                     a->getType()->getIntegerBitWidth() >= width)
-              throw Unsupported("inline asm that may write memory at " +
-                                ir::location(c).display());
+          // A clobber can read an address from integer bytes anywhere
+          // in its input graph, including external memory. Pointer edges
+          // omit those bytes. Even a narrow register can hold a low
+          // address, so neither operand type nor width limits exposure.
+          if (opts.induction && mem.hasHistory()) {
+            // A single historical tag represents multiple earlier objects.
+            claim(checks::Property::Unwinding, ir::location(c),
+                  "historical allocation reachable by inline asm", "", 0, guard, {&c, &historyCheck});
+            return t.boolean(false);
           }
+          mem.appendExposedObjects(written);
           SmallVector<StringRef, 8> names;
           ir::asmNames(ia->getAsmString(), names);
           for (StringRef name : names)
@@ -7649,13 +7994,16 @@ private:
       }
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
         processExits.push_back(currentEvent);
+        if (opts.property == Property::ValidMemSafety &&
+            !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
+          throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
       }
       if (name == "__vereda_uninitialised" && c.arg_size() == 1 &&
           c.getArgOperand(0)->getType()->isPointerTy()) {
         Term p = enc.value(c.getArgOperand(0));
         if (privateAddress(p) && mutexStorage(c.getArgOperand(0), p) &&
-            none_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) &&
+            none_of(mutexObjects, [&](auto pair) { return mem.object(pair.first) == mem.object(p); }) &&
             none_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); }))
           return guard;
       }
@@ -7724,7 +8072,10 @@ private:
             live = t.ite(t.land(guard, t.eq(mem.object(p), mem.object(local))),
                          t.boolean(start), live);
         }
-        if (!accessChecked() || !a || !mortal(*a))
+        bool shared = a && sharedSites.contains(a);
+        if (shared && name.starts_with("llvm.lifetime.end"))
+          endStack(enc.value(a), guard);
+        if (!shared && (!accessChecked() || !a || !mortal(*a)))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -8155,6 +8506,27 @@ private:
                     what >= 2   ? checks::Property::ArrayBounds
                     : what == 1 ? checks::Property::MemsetBounds
                                 : checks::Property::MemcpyBounds);
+      }
+      return guard;
+    }
+    // A getelementptr's offset from a root, the third argument added to the
+    // second (ir's checkIndexWraps): neither that sum nor the root's own
+    // offset plus it may wrap. Null stands for a root whose offset ir added
+    // in. The root's offset counts only in the objects whose accesses are
+    // bounds checked (Memory::checked): a wrap elsewhere, as in object 0,
+    // where the offset is an address, hides from no check.
+    if (name == "__vereda_check_offset") {
+      if (accessChecked()) {
+        Term p = enc.value(c.getArgOperand(0));
+        Term a = enc.value(c.getArgOperand(1)), b = enc.value(c.getArgOperand(2));
+        Term into = mem.checked(p), sum = t.saddo(a, b);
+        Term violated = t.land(
+            guard, t.lor(t.decide(sum, {}) == 0 ? t.boolean(false) : sum, // the ranges fit
+                         t.land(into, t.saddo(mem.offset(p), t.add(a, b)))));
+        if (!t.isFalse(violated))
+          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+                    "array bounds violated: pointer arithmetic overflow", "", nullptr,
+                    checks::Property::ArrayBounds);
       }
       return guard;
     }
@@ -10269,7 +10641,7 @@ private:
     if (cleansLeaks())
       lost = mem.leaked(st);
     else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+      lost = captureLeakRoots(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
     if (opts.induction)
@@ -10299,9 +10671,15 @@ private:
   // SSA values used after the suspended instruction remain roots independently.
   // Main's return has no active-frame roots. Recursive frames or pointer-valued
   // aggregates that cannot be recovered conservatively suppress the check.
-  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
-                 Term guard, memory::Memory::LeakGraph *graph) {
+  Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
+                        Term guard, memory::Memory::LeakGraph *graph) {
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (threads) {
+        if (!stackRoots.empty()) return t.boolean(false);
+        for (Term p : roots)
+          threadExitRoots.emplace_back(guard, p);
+        return t.boolean(true);
+      }
       if (opts.induction) {
         memory::Memory::LeakGraph goal;
         if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
@@ -10328,8 +10706,15 @@ private:
       }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
-      for (auto [p, live] : f.leakLocals)
-        stackRoots.push_back(t.ite(live, p, mem.null()));
+      for (auto [p, live] : f.leakLocals) {
+        if (threads) {
+          memory::State snapshot = st;
+          for (Term slot : mem.rootSlots(p))
+            threadExitRoots.emplace_back(t.land(guard, live),
+                mem.load(snapshot, slot, PointerType::get(inst.getContext(), 0)));
+        } else
+          stackRoots.push_back(t.ite(live, p, mem.null()));
+      }
     };
     if (!returning)
       addLocals(frame);
@@ -10519,16 +10904,16 @@ private:
   // One claim per source construct, keyed by its instruction or loop and
   // what it checks there: reaching it again, in another iteration or
   // context, ORs into the check.
-  void claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
-             std::string expr, unsigned index, Term violated, ClaimKey key) {
+  unsigned claim(checks::Property property, const ir::SourceLoc &loc, std::string comment,
+                 std::string expr, unsigned index, Term violated, ClaimKey key) {
     // Only program checks and cuts stop folded base unrolling. A failed
     // candidate (e.g. i < n on the exit visit at i == n) only refutes
     // that hypothesis. Keep recording it in claimCandidate.
     if (!t.isFalse(violated))
       ++openClaims;
     auto [it, inserted] = claims.try_emplace(key, checks.size());
-    recordClaim(property, loc, std::move(comment), std::move(expr), index, violated, it->second,
-                inserted);
+    return recordClaim(property, loc, std::move(comment), std::move(expr), index, violated,
+                       it->second, inserted);
   }
 
   // Keyed by the candidate's stable id rather than its address in the list,
@@ -10611,7 +10996,11 @@ private:
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
-    if (threads)
+    if (threads && sharedSites.contains(&a)) {
+      sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
+      collectMutexFields(a.getAllocatedType(), p);
+      mem.markGarbage(threadInitial, p);
+    } else if (threads)
       threadLocals.emplace_back(trace.thread, mem.object(p));
     mem.setRootType(p, a.getAllocatedType(),
                     ir::declaredVariable(a) ? ir::declaredVariable(a)->getType() : nullptr);
@@ -10630,7 +11019,7 @@ private:
     enc.bind(&a, p);
     if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
-    if ((threads && stack.size() > 1) || (accessChecked() && mortal(a)))
+    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) || (accessChecked() && mortal(a)))
       frame.locals.push_back(p);
   }
 
@@ -10786,11 +11175,16 @@ private:
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
       Term p = enc.value(w->getPointerOperand());
+      // The synthetic nondeterministic leaf stores are already represented
+      // by the allocation's initial bytes, including opaque record fields.
+      if (threads && threadUninitialized(v) && isa<Instruction>(v) &&
+          any_of(sharedStack, [&](const auto &local) { return mem.object(local.pointer) == mem.object(p); }))
+        return true;
       if (threads) threadStores.emplace_back(w, p);
       if (threads && mutexStorage(w->getPointerOperand(), p)) {
         // Local storage initialization, including the IR preparer's nondet
         // leaf stores, precedes dynamic init and supplies no mutex state.
-        bool initialized = any_of(mutexObjects, [&](auto pair) { return pair.first == mem.object(p); }) ||
+        bool initialized = any_of(mutexObjects, [&](auto pair) { return mem.object(pair.first) == mem.object(p); }) ||
             any_of(syncObjects, [&](const auto &o) { return o.object == mem.object(p); });
         uint64_t bytes = mem.layout().getTypeStoreSize(v->getType()).getFixedValue();
         if (initialized || !privateAddress(p) ||
@@ -11711,14 +12105,23 @@ private:
   Function *threadMain = nullptr;
   Term threadAttempt;
   memory::State threadInitial;
-  struct ThreadHeap { Term pointer, guard, clock; };
-  std::vector<ThreadHeap> threadHeap;
+  struct TimedPointer { Term pointer, guard, clock; };
+  std::vector<TimedPointer> threadHeap, stackMutexUses;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
-  std::vector<Term> mainThreadExits;
+  std::vector<std::pair<Term, Term>> threadExitRoots;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
-  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; Term invalid; };
+  struct ThreadMemoryAccess {
+    Term pointer, guard, clock;
+    uint64_t bytes;
+    bool write;
+    Term invalid;
+    const Instruction *inst = nullptr;
+    size_t event = 0;
+    Term written, atomic;
+    SmallVector<Term, 1> locks;
+  };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
   std::vector<std::pair<Term, Term>> threadPointers;

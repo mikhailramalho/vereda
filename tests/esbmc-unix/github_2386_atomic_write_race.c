@@ -28,7 +28,7 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_2386_atomic_write_race
-// Needs: --ub-data-race-check --context-bound 2
+// Needs: --context-bound 2
 // RUN: --ub-data-race-check --context-bound 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE

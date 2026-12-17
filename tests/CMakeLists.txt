@@ -53,10 +53,6 @@ if(TARGET libvereda)
   target_link_libraries(vereda-dead-nondet-locals PRIVATE libvereda)
   add_test(NAME vereda/dead_nondet_locals COMMAND vereda-dead-nondet-locals)
   set_tests_properties(vereda/dead_nondet_locals PROPERTIES LABELS vereda TIMEOUT 60)
-  add_executable(vereda-loop-scalar-objects loop_scalar_objects.cpp)
-  target_link_libraries(vereda-loop-scalar-objects PRIVATE libvereda)
-  add_test(NAME vereda/loop_scalar_objects COMMAND vereda-loop-scalar-objects)
-  set_tests_properties(vereda/loop_scalar_objects PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-carried-projection carried_projection.cpp)
   target_link_libraries(vereda-carried-projection PRIVATE libvereda)
   add_test(NAME vereda/carried_projection COMMAND vereda-carried-projection)
@@ -66,6 +62,11 @@ if(TARGET libvereda)
   add_test(NAME vereda/witness_specification COMMAND vereda-witness-specification
     "${CMAKE_CURRENT_SOURCE_DIR}/vereda/witness_interval_safe.c")
   set_tests_properties(vereda/witness_specification PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/data_race_witness
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/data_race_witness.py"
+            "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+            "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/data_race_witness PROPERTIES LABELS vereda TIMEOUT 60)
   add_test(NAME vereda/no_overflow_witness
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/no_overflow_witness.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>

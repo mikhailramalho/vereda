@@ -495,8 +495,8 @@
   {
     "name": "candidate-inner-entry",
     "file": "src/walker/walker.cpp",
-    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false);",
-    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false);",
+    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false, /*inner=*/true);",
+    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false, /*inner=*/true);",
     "test": "tests/vereda/kinduction_inner_comparison_false.c",
     "baseline": "UNKNOWN"
   },

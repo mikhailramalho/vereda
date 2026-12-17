@@ -1,9 +1,7 @@
 // RUN: -m64 --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN: unsupported: inline asm that may write memory at
-// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
-// An inline asm with a "memory" clobber may write through an address it is
-// given as an integer, here in a register: nothing says which object that
-// is, so the asm is refused (#1444).
+// EXPECT: ^VERIFICATION FAILED$
+// EXPECT: ^FALSE_REACH$
+// The address reaches the memory clobber as an integer (#1455).
 #include <stdint.h>
 #include <stdlib.h>
 void reach_error(void) { abort(); }
