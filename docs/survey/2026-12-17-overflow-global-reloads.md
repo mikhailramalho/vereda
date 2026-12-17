@@ -69,3 +69,5 @@ writes the counter directly or through a pointer. A seventh test covers
 an LP64 callee writing the global by name in inline assembly. An early
 prototype only stopped at inline assembly in the immediate function
 and missed this overflow. The module-wide exclusion preserves it.
+
+Follow-up issues: none
