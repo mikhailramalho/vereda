@@ -38,8 +38,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4431_atomic_ptr_norace
-// Needs: --ub-data-race-check
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict none

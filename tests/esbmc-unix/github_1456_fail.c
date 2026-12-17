@@ -27,8 +27,5 @@ int main() {
 }
 
 // Imported from ESBMC regression/esbmc-unix/github_1456_fail
-// Needs: --ub-data-race-check
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict none

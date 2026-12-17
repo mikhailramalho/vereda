@@ -28,6 +28,7 @@ bool hasThreads(const llvm::Module &module);
 // property. A failure that does not count ends its path, as the abort it is.
 enum class Property {
   All,
+  NoDataRace,
   UnreachCall, // a call to reach_error, whose body is not walked
   NoOverflow,  // a clang sanitizer check
   ValidFree,   // a free of a pointer no allocator returned, or already freed
@@ -201,6 +202,7 @@ struct Options {
   // Set only after the schedule encoding and semantic admission checks finish.
   bool *allSchedules = nullptr;
   bool deadlockCheck = false;
+  bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
 };
