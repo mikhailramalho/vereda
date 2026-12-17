@@ -706,9 +706,9 @@ Term Encoder::toBits(Term root, Type *ty) {
       memo[v.id()] = b;
       continue;
     }
-    Term b = t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v)));
-    if (ty->isX86_FP80Ty())
-      b = ieee79ToFP80(b);
+    Term b = ty->isX86_FP80Ty()
+                 ? ieee79ToFP80(t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))))
+                 : t.floatingBits(v);
     bitsFloat.try_emplace({b.id(), sem}, v);
     memo[v.id()] = b;
   }

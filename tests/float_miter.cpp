@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
+#include "solver/model.h"
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <cassert>
@@ -120,6 +121,26 @@ int main() {
       if (!bv) {
         Term x = t.symbol("x" + std::to_string(width), sort);
         Term y = t.symbol("y" + std::to_string(width), sort);
+        // Storing and reassembling a float leaves the solver model live.
+        // A partial read must use the same exact bits across a pop.
+        Term sum = enc.fpBinary(llvm::Instruction::FAdd, x, y, ty);
+        auto one = t.solverTerm(t.bv(width == 32 ? 0x3f800000ULL : 0x3ff0000000000000ULL, width));
+        auto value = s.mkBVToIEEEFP(one, sort);
+        assert(s.checkSatAssuming({s.mkEqual(t.solverTerm(sum), value)}) ==
+               camada::CheckResult::SAT);
+        Term spill = enc.toBits(sum, ty);
+        Term high = t.extract(spill, width - 1, width - 8);
+        Term low = t.extract(spill, width - 9, 0);
+        assert(enc.fromBits(t.concat(high, low), ty) == sum);
+        vereda::solver::Model model(s, t);
+        assert(model.value(high) && model.value(high)->getZExtValue() == 0x3f);
+        assert(model.value(spill) && model.value(spill)->getBitWidth() == width);
+        s.push();
+        auto byte = t.solverTerm(high);
+        s.pop();
+        assert(s.checkSatAssuming({s.mkEqual(t.solverTerm(sum), value),
+                                   s.mkNot(s.mkEqual(byte, t.solverTerm(t.bv(0x3f, 8))))}) ==
+               camada::CheckResult::UNSAT);
         Term bits = t.ite(c, enc.toBits(x, ty), enc.toBits(y, ty));
         Term recovered = enc.fromBits(bits, ty);
         assert(recovered == t.ite(c, x, y));

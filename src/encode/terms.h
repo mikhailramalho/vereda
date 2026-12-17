@@ -10,8 +10,8 @@
 // never folds a term here: decide answers for that path alone.
 //
 // The terms it hands out are its own type, Term, which camada does not take:
-// a bit-vector constant stays Terms' own value until the solver needs it,
-// and solverTerm then makes the solver's term for it. Most constants fold
+// constants and stored native floats stay local until the solver needs them,
+// and solverTerm then materializes them. Most constants fold
 // away without ever getting one.
 #pragma once
 #include "util/unsupported.h"
@@ -38,24 +38,38 @@
 
 namespace vereda::encode {
 
-// A term of Terms: a bit-vector constant it interned, or a term of the
-// solver. It does not convert to camada's handle, so every term that goes
-// to camada passes through Terms::solverTerm. It is one pointer, the
-// solver's handle or, with the low bit set, the constant's entry, so its
-// identity is that pointer: copies of a term compare equal, and maps key a
-// term by id().
+// One pointer, tagged 0 for a solver handle, 1 for a constant and 2 for
+// a deferred slice of a native float. Entries stay put after materialization
+// so equality and maps keyed by id() keep the same identity.
 class Term {
 public:
   Term() = default;
   explicit operator bool() const { return bits; }
   const void *id() const { return reinterpret_cast<const void *>(bits); }
   bool operator==(const Term &o) const { return bits == o.bits; }
-  bool isBool() const { return bits && !entry() && ref()->isBoolSort(); }
-  bool isBV() const { return entry() || (bits && ref()->isBVSort()); }
-  unsigned width() const { return entry() ? entry()->value.getBitWidth() : ref()->getWidth(); }
+  bool isBool() const { return bits && !(bits & 3) && ref()->isBoolSort(); }
+  bool isBV() const { return (bits & 3) || (bits && ref()->isBVSort()); }
+  unsigned width() const {
+    if (auto *d = deferred())
+      return d->width;
+    return entry() ? entry()->value.getBitWidth() : ref()->getWidth();
+  }
 
 private:
   friend class Terms;
+  // All slices share the same conversion, including the choice of NaN bits.
+  struct NativeBits {
+    camada::SMTExprRef fp, bits;
+  };
+  struct Deferred {
+    NativeBits *source;
+    unsigned width, low;
+    mutable camada::SMTExprRef term;
+  };
+  explicit Term(const Deferred *d) : bits(reinterpret_cast<uintptr_t>(d) | 2) {}
+  const Deferred *deferred() const {
+    return bits & 2 ? reinterpret_cast<const Deferred *>(bits - 2) : nullptr;
+  }
   struct Constant {
     llvm::APInt value;
     mutable camada::SMTExprRef term; // the solver's, once made
@@ -71,17 +85,31 @@ private:
   const Constant *entry() const {
     return bits & 1 ? reinterpret_cast<const Constant *>(bits - 1) : nullptr;
   }
-  // The solver's term; null for a constant.
+  // Null for either kind of local entry.
   camada::SMTExprRef ref() const {
-    return bits & 1 ? camada::SMTExprRef() : std::bit_cast<camada::SMTExprRef>(bits);
+    return bits & 3 ? camada::SMTExprRef() : std::bit_cast<camada::SMTExprRef>(bits);
   }
 
-  uintptr_t bits = 0; // both an entry and a solver term are aligned
+  static_assert(alignof(camada::SMTExpr) >= 4 && alignof(Deferred) >= 4 &&
+                alignof(Constant) >= 4);
+  uintptr_t bits = 0;
 };
 
 class Terms {
 public:
   using Ref = Term;
+  // A float spill can split into bytes and reassemble without any solver
+  // use of the bits. Only a surviving bit operation needs a conversion.
+  Ref floatingBits(Ref fp);
+  // A fresh conversion could assert a tie and destroy the current model.
+  // Read the existing representation and slice it outside the solver.
+  Ref modelSource(Ref e, unsigned &low) const {
+    if (auto *d = e.deferred(); d && !d->term) {
+      low = d->low;
+      return Ref(d->source->bits ? d->source->bits : d->source->fp);
+    }
+    return {};
+  }
   explicit Terms(camada::SMTSolver &s);
   Terms(const Terms &) = delete; // its terms point into it
   camada::SMTSolver &solver() { return s; }
@@ -648,6 +676,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     uint32_t order, birth;
   };
   llvm::DenseMap<const void *, Symbol> symbols;
+  std::deque<Term::NativeBits> nativeBits;
+  std::deque<Term::Deferred> deferred;
+  llvm::DenseMap<const void *, Ref> floating;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;
   llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;

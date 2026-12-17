@@ -84,7 +84,31 @@ Ref Terms::bv(const APInt &v) {
 
 Ref Terms::boolean(bool b) { return bools[b]; }
 
+Ref Terms::floatingBits(Ref fp) {
+  // Preserve direct bitcasts and constant payloads. Camada already knows
+  // their exact bits and can return them without an extra solver assertion.
+  auto kind = fp.ref()->getKind();
+  if (kind == camada::SMTExprKind::BVToIEEEFP || kind == camada::SMTExprKind::FPConst)
+    return fromSolver(s.mkIEEEFPToBV(fp.ref()));
+  auto [it, fresh] = floating.try_emplace(fp.id());
+  if (fresh) {
+    auto &source = nativeBits.emplace_back(Term::NativeBits{fp.ref(), {}});
+    it->second = Ref(&deferred.emplace_back(Term::Deferred{&source, fp.width(), 0, {}}));
+  }
+  return it->second;
+}
+
 camada::SMTExprRef Terms::solverTerm(const Ref &e) {
+  if (auto *d = e.deferred()) {
+    if (!d->term) {
+      auto &bits = d->source->bits;
+      if (!bits)
+        bits = s.mkIEEEFPToBV(d->source->fp);
+      d->term = d->width == bits->getWidth() ? bits :
+                s.mkBVExtract(d->low + d->width - 1, d->low, bits);
+    }
+    return d->term;
+  }
   const Term::Constant *c = e.entry();
   if (!c)
     return e.ref();
@@ -194,6 +218,7 @@ void Terms::releaseWalkTables() {
   memoCount = 0;
   decltype(nodes)().swap(nodes);
   decltype(symbols)().swap(symbols);
+  decltype(floating)().swap(floating);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
@@ -392,7 +417,7 @@ bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
       return false;
     if (const Node *n = node(x)) {
       auto symbol = [](const Ref &v) {
-        return v && !v.entry() && v.isBV() &&
+        return v && !v.entry() && !v.deferred() && v.isBV() &&
                v.ref()->getKind() == camada::SMTExprKind::Symbol;
       };
       if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
@@ -536,7 +561,12 @@ Ref Terms::make(Node n) {
         return entries[b.idx].self;
     }
   }
-  Ref r(build(n));
+  Ref r;
+  if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
+    r = Ref(&deferred.emplace_back(Term::Deferred{
+        d->source, n.x - n.y + 1, d->low + n.y, {}}));
+  else
+    r = Ref(build(n));
   // Constant stores cache a parent entry; this metadata is not part of the key.
   if (n.op == Op::Store && constant(n.b)) {
     auto it = nodes.find(n.a.id());
