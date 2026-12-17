@@ -142,6 +142,8 @@ static cl::opt<bool> memoryLeakCheck(
 static cl::opt<bool> noReachableMemoryLeak(
     "no-reachable-memory-leak",
     cl::desc("With --memory-leak-check, check only unreachable heap objects"));
+static cl::opt<std::string> memoryModel(
+    "memory-model", cl::desc("Thread memory model (sc or tso)"), cl::init("sc"));
 static cl::opt<bool> ubDataRaceCheck(
     "ub-data-race-check", cl::desc("Check for data races under sequential consistency"));
 static cl::opt<bool> deadlockCheck(
@@ -1419,6 +1421,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (candidates && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    walkOpts.tso = memoryModel == "tso";
     walkOpts.deadlockCheck = deadlockCheck;
     walkOpts.dataRaceCheck = property == Property::NoDataRace || (property == Property::All && ubDataRaceCheck);
     walkOpts.allSchedules = &state->allSchedules;
@@ -1441,7 +1444,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       if (threaded && property != Property::Termination) {
         info() << "Thread encoding unavailable: " << toString(std::move(e))
                << "; checking sequential prefixes before spawn\n";
-        // A failed SC construction may contain unconstrained shared reads.
+        // A failed thread construction may contain unconstrained shared reads.
         // Discard it completely before querying the independent prefix walk.
         state.reset();
         incomplete.clear();
@@ -1452,7 +1455,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
   if (sequentialThreadPrefix && incomplete.empty())
-    incomplete = "thread program outside the supported finite SC class";
+    incomplete = "thread program outside the supported finite class";
   state->observeOutputs();
   if (!state->resumable()) {
     state->walk.reset();
@@ -1869,6 +1872,10 @@ static int run(int argc, char **argv) {
     errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
     return ErrorExit;
   }
+  if (memoryModel != "sc" && memoryModel != "tso") {
+    errs() << "vereda: --memory-model requires sc or tso\n";
+    return ErrorExit;
+  }
   if (deadlockCheck && property != Property::All) {
     errs() << "vereda: --deadlock-check requires --property all\n";
     return ErrorExit;
@@ -1954,7 +1961,8 @@ static int run(int argc, char **argv) {
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
                        }, !callbackRefusal.empty(),
-                       property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
+                       property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr,
+                       memoryModel == "tso");
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -1962,10 +1970,11 @@ static int run(int argc, char **argv) {
     return ErrorExit;
   }
   // Sequential candidates can read loop-header memory directly. Only the
-  // SC base walk accounts for intervening writes by other threads.
+  // threaded base walk accounts for intervening writes by other threads.
   const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
   if (kInduction && !sequentialInduction)
-    info() << "Threads detected, using bounded SC exploration without induction\n";
+    info() << "Threads detected, using bounded " << (memoryModel == "tso" ? "TSO" : "SC")
+           << " exploration without induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
   // frames. Keep the original calls for the memory properties.
   if (sequentialInduction && !memoryLeakCheck &&

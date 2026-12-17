@@ -26,7 +26,7 @@ int main() {
           t.boolean(i != 1 || overwrite),
           t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
           x, i == 2 ? read : t.bv(i == 3 ? 99 : i + 1, 32), 32});
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::consistent(t, ledger);
     auto expected = t.eq(read, t.bv(overwrite ? 2 : 1, 32));
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
            camada::CheckResult::SAT);
@@ -51,7 +51,7 @@ int main() {
         {Event::Write, 1, 2, t.boolean(true), c, y, t.bv(9, 32), 32}};
     ledger.events.front().readValue = before;
     t.addConstraint(t.eq(a, c));
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::consistent(t, ledger);
     auto expected = t.eq(after, t.bv(enabled ? 8 : 7, 32));
     if (enabled) expected = t.land(expected, t.eq(before, t.bv(7, 32)));
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
@@ -79,7 +79,7 @@ int main() {
     for (unsigned i = 1; i < 5; ++i)
       t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
                             ledger.events[order[i]].clock));
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::consistent(t, ledger);
     auto expected = t.eq(read, t.bv(2, 32));
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
            camada::CheckResult::SAT);
@@ -108,7 +108,7 @@ int main() {
       for (unsigned i = 1; i < 5; ++i)
         t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
                               ledger.events[order[i]].clock));
-      concurrency::sequentiallyConsistent(t, ledger);
+      concurrency::consistent(t, ledger);
       if (foreignPosition != 0 && !(closed && foreignPosition == 4)) {
         assert(encode::checked(s, s.checkSatAssuming({})) == camada::CheckResult::UNSAT);
         continue;
@@ -127,7 +127,7 @@ int main() {
     for (unsigned i = 0; i < count; ++i)
       ledger.events.push_back({Event::Local, 0, i, t.boolean(i == 0 || i + 1 == count),
           t.symbol("clock_" + std::to_string(i), s.mkBVSort(64))});
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::consistent(t, ledger);
     assert(encode::checked(s, s.checkSatAssuming({})) == camada::CheckResult::SAT);
   }
 
@@ -157,7 +157,7 @@ int main() {
     for (unsigned i = 1; i < 4; ++i)
       t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
                             ledger.events[order[i]].clock));
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::consistent(t, ledger);
     unsigned xv = 0, yv = 0, av = 0, bv = 0;
     for (unsigned event : order) {
       if (event == 0) xv = 1;
@@ -200,7 +200,7 @@ int main() {
       for (unsigned i = 1; i < 6; ++i)
         t.addConstraint(t.ult(ledger.events[order[i - 1]].clock,
                               ledger.events[order[i]].clock));
-      concurrency::sequentiallyConsistent(t, ledger);
+      concurrency::consistent(t, ledger);
       bool valid = true;
       for (unsigned foreign : {4, 5})
         if (pos(foreign) > pos(0) && (mode == 2 || pos(foreign) < pos(mode + 2)))
