@@ -46,8 +46,8 @@ includes the exact equations. Step equations keep their temporary scope.
 
 ## Measurements
 
-Release, LLVM 23, Bitwuzla 0.11.1, sv-benchmarks eb5dbd4c217, .i files,
-CPUs 0–9. Each invocation used -m32 --property unreach-call --k-induction
+Release, LLVM 23, Bitwuzla 0.11.1, sv-benchmarks eb5dbd4c217, .i files.
+Each invocation used -m32 --property unreach-call --k-induction
 --max-k-step 3 --dump-smt-too and a 60 second process limit.
 
 I ran the two baseline and two patched tasks simultaneously while the
@@ -68,8 +68,7 @@ baseline, both tasks sometimes reached the step before timing out.
 
 The original ten-case list was unavailable, as recorded in the December 8
 remeasurement. I also ran the eight named amount500 inputs from the
-December 12 joined-reads survey. With four concurrent verifiers and a
-build sharing the CPUs, the abstract base discharged the safety checks
+December 12 joined-reads survey. The abstract base discharged the safety checks
 on files 5, 38, 56 and 98. Files 19, 77, 137 and 175 required exact retries.
 All eight reached the step. Only file 98 finished within 60 seconds,
 proving safety in 54 seconds. The other seven timed out in the step.
