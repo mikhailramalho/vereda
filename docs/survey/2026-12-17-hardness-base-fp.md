@@ -36,42 +36,62 @@ abstraction before the ordinary solve. The exact functions satisfy the
 abstract equations. UNSAT therefore discharges the corresponding checks.
 The solver checks program failures and unsupported executions before
 bound cuts. An abstractly reachable bound cut can conservatively keep
-a loop open. All other SAT answers and unknown answers require an exact
-retry. Only the exact query can publish a counterexample.
+a loop open. A potential violation outside an unwinding check triggers
+one refinement if there are pending NaN equations. Both base and step
+retry the abstract query with
+the exact NaN conditions. A remaining potential failure needs exact
+arithmetic. Unknown base answers also fall back to exact arithmetic.
+Only the exact query can publish a counterexample.
 
 The base records the exact equations as persistent definitions before
 extending the prefix or solving candidates. This also preserves those
 definitions across rollback and solver renewal. Each standalone dump
 includes the exact equations. Step equations keep their temporary scope.
 
+## Softsign regression
+
+In the first safe softsign base, the only check asks whether a loop is
+still open. Applying the abstraction to 15 products by zero and 15 by
+one introduced 30 unknown function applications and 90 occurrences of
+the NaN predicate. The exact product already has simple operands.
+Keeping multiplication by either sign of zero or one exact avoids the
+unknown applications. It also preserves negative zero and the invalid
+product of zero and infinity. The first base and step dumps with
+--dump-smt-only --max-k-step 1 are byte-identical to main.
+
+For the remaining abstract operations, the initial query uses the existing
+one-way NaN propagation. The additional classification equations stay out
+of the solver until a possible violation calls for refinement. An open
+bound alone never triggers that extra solve.
+
 ## Measurements
 
-Release, LLVM 23, Bitwuzla 0.11.1, sv-benchmarks eb5dbd4c217, .i files.
-Each invocation used -m32 --property unreach-call --k-induction
---max-k-step 3 --dump-smt-too and a 60 second process limit.
+The baseline is b14991e8f. The two amount500 inputs from sv-benchmarks
+eb5dbd4c217 used -m32 --property unreach-call --k-induction --max-k-step 3
+--dump-smt-too with a 60 second limit.
 
-I ran the two baseline and two patched tasks simultaneously while the
-induction tests were running. This was a loaded machine. Times in seconds
-describe these runs and are sensitive to contention.
+Both main runs timed out during the step. Both revised runs proved safety
+by induction at bound one. Times below are seconds.
 
-| File | Baseline base | Baseline result | Patched base | Patched step | Patched total |
-| --- | ---: | --- | ---: | ---: | ---: |
-| 125 | 58.561 | step timeout | 11.465 | 45.883 | 58.510 |
-| 97 | timeout | base timeout | 18.685 | 28.793 | 48.427 |
+| File | Main base | Revised base | Revised step | Revised total |
+| --- | ---: | ---: | ---: | ---: |
+| 125 | 17.990 | 4.391 | 17.220 | 21.946 |
+| 97 | 27.433 | 5.873 | 9.763 | 15.907 |
 
-Both patched runs proved safety by induction at bound one. In an earlier
-run with the build sharing the machine, the patched first-bound algorithm
-finished in 29.1 and 20.1 seconds. With the same NaN rules only in the
-step, both tasks also finished in a separate run, in 32.0 and 37.3 seconds,
-of which the exact base solves took 18.0 and 28.5 seconds. Even on the
-baseline, both tasks sometimes reached the step before timing out.
+The original list of ten timeouts was unavailable, as recorded in the
+December 8 remeasurement. An earlier trial with eager classification on
+1ae21e21d also covered the eight amount500 cases in the December 12
+joined-reads survey. All eight reached the step. Only file 98 completed
+in 60 seconds. These runs predate the lazy refinement change.
 
-The original ten-case list was unavailable, as recorded in the December 8
-remeasurement. I also ran the eight named amount500 inputs from the
-December 12 joined-reads survey. The abstract base discharged the safety checks
-on files 5, 38, 56 and 98. Files 19, 77, 137 and 175 required exact retries.
-All eight reached the step. Only file 98 finished within 60 seconds,
-proving safety in 54 seconds. The other seven timed out in the step.
-These diagnostic runs do not establish a speedup for that group.
+Paired regression runs used the same source and RUN flags for both binaries.
+The first safe configuration uses sequential induction. The second safe
+configuration and the false case use parallel induction.
 
-Follow-up issues: #1095 tracks the remaining Hardness proofs.
+| Softsign case | Main wall s | Revised wall s | Main peak MB | Revised peak MB |
+| --- | ---: | ---: | ---: | ---: |
+| safe | 26.68 | 26.54 | 1045 | 1044 |
+| safe@run2 | 37.69 | 37.16 | 1905 | 1906 |
+| false@run2 | 65.43 | 64.15 | 2726 | 2756 |
+
+Follow-up issues: none

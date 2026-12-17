@@ -149,12 +149,15 @@ public:
                                   const camada::SMTExprRef &exact);
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
+  // Strengthen the abstract query only after a possible violation.
+  bool refineFloatingPointNaNs();
   // A retained base prefix must stay exact across renewal and rollback.
   void finishBaseFloatingPoint() {
     fpAbstraction = false;
     for (const auto &[result, exact] : fpDefinitions)
       addDefinition(fromSolver(s.mkEqual(result, exact)));
     fpDefinitions.clear();
+    pendingNaNs.clear();
   }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
@@ -653,6 +656,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
   bool fpAbstraction = false;
+  std::vector<camada::SMTExprRef> pendingNaNs;
   struct FPFunction {
     FPOp op;
     std::vector<camada::SMTSortRef> domain;

@@ -1068,6 +1068,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         return result;
       };
       auto verdict = decideStep(/*exact=*/false);
+      if (verdict.kind == vereda::solver::Verdict::Violated && !verdict.check->isUnwinding() &&
+          state.terms.refineFloatingPointNaNs())
+        verdict = decideStep(/*exact=*/false);
       bool hasAbstract = state.terms.hasAbstractDivisions() || state.terms.hasAbstractFloatingPoint();
       if (hasAbstract) {
         if (verdict.kind == vereda::solver::Verdict::Violated) {
@@ -1652,9 +1655,16 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   auto decideBase = [&] {
     using vereda::solver::Verdict;
     std::optional<Verdict> trial;
-    if (terms.hasAbstractFloatingPoint())
-      trial = vereda::solver::decide(terms, checks, false, incrementalBMC,
-                                     [](const auto &, auto &) {});
+    if (terms.hasAbstractFloatingPoint()) {
+      auto attempt = [&] {
+        return vereda::solver::decide(terms, checks, false, incrementalBMC,
+                                      [](const auto &, auto &) {});
+      };
+      trial = attempt();
+      if (trial->kind == Verdict::Violated && !trial->check->isUnwinding() &&
+          terms.refineFloatingPointNaNs())
+        trial = attempt();
+    }
     terms.finishBaseFloatingPoint();
     if (trial) {
       if (trial->kind == Verdict::Safe ||
