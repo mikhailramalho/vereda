@@ -18,6 +18,150 @@ using namespace llvm;
 namespace vereda::walker {
 
 namespace {
+// Compute a disjunction of simultaneous ranges at each block entry.
+// Forget definitions inside the loop being ranked. This covers all finite
+// exits from it without having to bound its iterations or assume progress.
+// Only use the result after every edge is closed, including outer backedges.
+static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
+                        ArrayRef<Value *> inputs, function_ref<bool(Instruction &)> total) {
+  using State = DenseMap<Value *, ConstantRange>;
+  auto &f = *loop.getHeader()->getParent();
+  if (inputs.empty() || !loop.getParentLoop() || f.getInstructionCount() > 128)
+    return;
+  for (auto &i : instructions(f)) {
+    if (total(i))
+      continue;
+    if (!i.isShift() || !i.getType()->isIntegerTy() ||
+        !isa<Instruction, Argument, ConstantInt>(i.getOperand(0)))
+      return;
+    auto *count = dyn_cast<ConstantInt>(i.getOperand(1));
+    if (!count || count->getValue().uge(i.getType()->getIntegerBitWidth()))
+      return;
+  }
+
+  // Project away unrelated recurrences such as a long-running counter.
+  // An omitted operand is always read as the full range. Direct comparisons
+  // may still refine a tracked operand on either outgoing edge.
+  DenseSet<Value *> tracked;
+  SmallVector<Value *> pending(inputs);
+  while (!pending.empty()) {
+    auto *v = pending.pop_back_val();
+    if (!isa<Instruction, Argument>(v) || !loop.isLoopInvariant(v) ||
+        !tracked.insert(v).second)
+      continue;
+    if (auto *i = dyn_cast<Instruction>(v))
+      pending.append(i->op_begin(), i->op_end());
+  }
+
+  auto get = [](const State &state, Value *v) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return ConstantRange(c->getValue());
+    auto it = state.find(v);
+    return it == state.end() ? ConstantRange::getFull(v->getType()->getIntegerBitWidth())
+                             : it->second;
+  };
+  auto filter = [&](State &state, Value *condition, bool taken) {
+    if (!get(state, condition).contains(APInt(1, taken)))
+      return false;
+    auto *cmp = dyn_cast<ICmpInst>(condition);
+    if (!cmp || loop.contains(cmp))
+      return true;
+    auto pred = taken ? cmp->getPredicate() : cmp->getInversePredicate();
+    for (unsigned k : {0u, 1u}) {
+      auto *v = cmp->getOperand(k);
+      auto allowed = ConstantRange::makeAllowedICmpRegion(pred, get(state, cmp->getOperand(1 - k)));
+      auto range = get(state, v).intersectWith(allowed);
+      if (range.isEmptySet())
+        return false;
+      if (tracked.contains(v))
+        state.insert_or_assign(v, range);
+      pred = CmpInst::getSwappedPredicate(pred);
+    }
+    return true;
+  };
+  auto evaluate = [&](const State &state, Instruction &i) {
+    unsigned width = i.getType()->getIntegerBitWidth();
+    if (auto *op = dyn_cast<BinaryOperator>(&i))
+      return get(state, op->getOperand(0)).binaryOp(op->getOpcode(), get(state, op->getOperand(1)));
+    if (auto *cast = dyn_cast<CastInst>(&i))
+      return get(state, cast->getOperand(0)).castOp(cast->getOpcode(), width);
+    if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
+      auto a = get(state, cmp->getOperand(0)), b = get(state, cmp->getOperand(1));
+      if (a.icmp(cmp->getPredicate(), b))
+        return ConstantRange(APInt(1, 1));
+      if (a.icmp(cmp->getInversePredicate(), b))
+        return ConstantRange(APInt(1, 0));
+    }
+    if (auto *sel = dyn_cast<SelectInst>(&i)) {
+      auto result = ConstantRange::getEmpty(width);
+      for (bool taken : {true, false}) {
+        State arm = state;
+        if (filter(arm, sel->getCondition(), taken))
+          result = result.unionWith(get(arm, taken ? sel->getTrueValue() : sel->getFalseValue()));
+      }
+      return result;
+    }
+    return ConstantRange::getFull(width);
+  };
+
+  DenseMap<BasicBlock *, std::vector<State>> seen;
+  SmallVector<std::pair<BasicBlock *, unsigned>> work;
+  auto enqueue = [&](BasicBlock *block, State state) {
+    auto &states = seen[block];
+    if (!is_contained(states, state)) {
+      work.emplace_back(block, states.size());
+      states.push_back(std::move(state));
+    }
+  };
+  enqueue(&f.getEntryBlock(), State{});
+  unsigned budget = 1024;
+  while (!work.empty()) {
+    if (!budget--)
+      return;
+    auto [block, index] = work.pop_back_val();
+    State state = seen[block][index];
+    if (!loop.contains(block))
+      for (auto &i : *block)
+        if (!isa<PHINode>(i) && tracked.contains(&i))
+          state.insert_or_assign(&i, evaluate(state, i));
+    auto *term = block->getTerminator();
+    for (unsigned k = 0; k < term->getNumSuccessors(); ++k) {
+      State edge = state;
+      if (auto *br = dyn_cast<CondBrInst>(term))
+        if (!filter(edge, br->getCondition(), k == 0))
+          continue;
+      auto *dest = term->getSuccessor(k);
+      State next = edge;
+      if (!loop.contains(dest))
+        for (auto &phi : dest->phis())
+          if (tracked.contains(&phi))
+            next.insert_or_assign(&phi, get(edge, phi.getIncomingValueForBlock(block)));
+      enqueue(dest, std::move(next));
+    }
+  }
+
+  auto &t = enc.terms();
+  auto invariant = t.boolean(false);
+  for (const State &state : seen[loop.getHeader()]) {
+    auto clause = t.boolean(true);
+    for (auto *v : inputs) {
+      auto range = get(state, v);
+      if (range.isFullSet())
+        continue;
+      auto x = enc.bound(v);
+      if (x && x.isBool())
+        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
+      if (!x || !x.isBV())
+        continue;
+      auto lo = t.bv(range.getLower());
+      auto size = t.bv(range.getUpper() - range.getLower());
+      clause = t.land(clause, t.ult(t.sub(x, lo), size));
+    }
+    invariant = t.lor(invariant, clause);
+  }
+  tr.next = t.land(tr.next, invariant);
+}
+
 // A finite dataflow proof over SSA definitions. A bit denotes a possible
 // sign of *any* dynamic instance, including later enclosing iterations.
 // Start with no instances and add signs until every incoming edge and
@@ -340,7 +484,7 @@ public:
   }
 
   void constrain(Loop &loop, Transition &tr, encode::Encoder &enc,
-                 memory::Memory &mem, bool prefix) const {
+                 memory::Memory &mem, bool prefix, function_ref<bool(Instruction &)> total) const {
     auto &t = enc.terms();
     BasicBlock *header = loop.getHeader();
     auto restrict = [&](unsigned mask, encode::Term x) {
@@ -375,13 +519,17 @@ public:
     if (prefix)
       return;
     DenseSet<Value *> seen;
+    SmallVector<Value *> inputs;
     for (BasicBlock *b : loop.blocks())
       for (Instruction &i : *b)
         for (Value *v : i.operands())
           if (v->getType()->isIntegerTy() && isa<Instruction, Argument>(v) &&
               loop.isLoopInvariant(v) && dt.dominates(v, header->getTerminator()) &&
-              seen.insert(v).second)
+              seen.insert(v).second) {
             restrict(at(v, header), enc.bound(v));
+            inputs.push_back(v);
+          }
+    entryRanges(loop, tr, enc, inputs, total);
   }
 };
 
@@ -767,7 +915,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix);
+  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix, total);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {
