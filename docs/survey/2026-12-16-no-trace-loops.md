@@ -45,4 +45,14 @@ recursive prefix.
 Static mutex initializers at -m32 lose the pthread_mutex_t type and are
 refused, so the condition-wait twins run at -m64 only.
 
+Sequential synchronization loops now share the read-only loop nontermination
+claim when checking termination without threads. After the representative
+release/reacquire, only the failed header-test continuation guards that claim;
+a successful exit does not trigger it. New unlock/lock false and safe twins
+and a sequential condition-wait false twin cover both -m32 and -m64. Both
+false programs remain blocked in native -m64 runs with a two-second timeout;
+native -m32 execution is unavailable here (the processes receive SIGSYS).
+The rebuilt no_trace, sc_, termination and kinduction selection completed
+with 2,337 passing tests, 220 skipped tests and no failures.
+
 Follow-up issues: #1977

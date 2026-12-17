@@ -4590,6 +4590,13 @@ private:
     // A call suspends loop() and resumes it at the next iteration. A cut
     // in the callee still belongs to this invocation of the enclosing loop.
     uint64_t cutsAtEntry = start ? frame.unrolled.lookup(l).cutsAtEntry : pathCuts;
+    auto blockedAwait = [&](Term reached) {
+      if (!threads && opts.property == Property::Termination) {
+        static const char awaitClaim = 0;
+        claim(checks::Property::NonTermination, loopLocation(l),
+              "no-trace loop remains blocked", "", 0, reached, {l, &awaitClaim});
+      }
+    };
     for (unsigned i = start;; ++i) {
       auto it = frame.arrivals.find(header);
       if (it == frame.arrivals.end() || it->second.empty()) {
@@ -4614,8 +4621,11 @@ private:
         // discard its failed continuation before creating any more events.
         frame.iteration[l] = i;
         block(frame, *header);
-        for (BasicBlock *bb : l->blocks())
+        for (BasicBlock *bb : l->blocks()) {
+          if (bb != header)
+            blockedAwait(anyGuard(frame.arrivals[bb]));
           frame.arrivals.erase(bb);
+        }
         return;
       }
       if (i > 0) {
@@ -4625,11 +4635,7 @@ private:
           // A failed visit has no effects, so additional failed visits cannot
           // enable a new safety violation. In a sequential program the same
           // state repeats forever; concurrency permits this thread to block.
-          if (!threads && opts.property == Property::Termination) {
-            static const char awaitClaim = 0;
-            claim(checks::Property::NonTermination, loopLocation(l),
-                  "no-trace loop remains blocked", "", 0, reached, {l, &awaitClaim});
-          }
+          blockedAwait(reached);
           it->second.clear();
           return;
         }
