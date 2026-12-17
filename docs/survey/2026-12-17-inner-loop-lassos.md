@@ -38,7 +38,9 @@ pass. These timings are descriptive only.
 | UNKNOWN | 20 | 6 |
 
 Outside this matrix, explicit_nested_cycle.ll from #1790 also gains a
-FALSE_TERMINATION witness at its existing bound one.
+FALSE_TERMINATION witness at its existing bound one. The full suite also
+exposed six more witnesses at bound two across both widths for an
+unrestricted inner stutter, a later zero step and a wrapped byte step.
 
 The six remaining unknowns are the terminating relational twins. Their
 proof needs facts about all entries. Follow-up issues: #1714.
