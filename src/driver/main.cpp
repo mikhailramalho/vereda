@@ -2125,7 +2125,7 @@ static int run(int argc, char **argv) {
     auto proof = vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC);
     // Keep ordinary BMC on its existing path for target-free graphs.
     if (proof == ErrorExclusion::Invariant ||
-        (proof == ErrorExclusion::ControlFlow && kInduction)) {
+        (proof == ErrorExclusion::Recursive && kInduction)) {
       results();
       info() << (proof == ErrorExclusion::Invariant
                      ? "Invariant global loads exclude all error calls\n"

@@ -3,6 +3,8 @@
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -150,10 +152,16 @@ static ErrorExclusion excludes(Function &entry, bool pragmaBounds, GlobalVariabl
     for (BasicBlock *succ : successors(block))
       enqueue(&succ->front(), value);
   }
-  // With no branch pruned, the reachable control flow itself is a
-  // certificate. The worklist follows every call and every continuation,
-  // including recursive edges, independently of memory and return values.
-  return pruned ? ErrorExclusion::Invariant : ErrorExclusion::ControlFlow;
+  if (pruned)
+    return ErrorExclusion::Invariant;
+  // The worklist has excluded every target without pruning a branch.
+  // Use this certificate to cover recursion of unbounded depth. Keep
+  // acyclic calls on the ordinary induction and witness paths.
+  CallGraph graph(*entry.getParent());
+  for (auto it = scc_begin(graph[&entry]); !it.isAtEnd(); ++it)
+    if (it.hasCycle())
+      return ErrorExclusion::Recursive;
+  return ErrorExclusion::None;
 }
 
 ErrorExclusion excludesErrorCalls(Function &entry, bool pragmaBounds) {

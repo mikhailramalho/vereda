@@ -9,8 +9,11 @@ Their callback cycles can still exhaust any finite recursion bound.
 The reachability worklist already follows every defined call and its
 continuation in its first pass, including edges back to visited functions.
 A fixed point without any error call proves the property even when
-invariant loads prune no branch. Use that result in k-induction with
-ordinary correctness witness generation. Keep existing refusals for
+invariant loads prune no branch. Use that result in k-induction when
+a call cycle is reachable from the entry. Applying it to acyclic graphs
+skipped 29 checks of induction, unsupported cases and witness contents
+across the regression shards. Acyclic calls keep the ordinary proof and
+witness paths. Keep existing refusals for
 unsupported calls and thread creation. The ordinary walk still handles
 explicit bounds and formula dumps. Two slot tests and a witness test
 now call reach_error on an incorrect load as well as checking the

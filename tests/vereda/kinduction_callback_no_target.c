@@ -4,8 +4,13 @@
 extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);
 void unused(void) { reach_error(); }
-static unsigned callback(void) {
-  return __VERIFIER_nondet_int() ? 1 + callback() : 0;
+static volatile unsigned returns;
+static void callback(void) {
+  if (__VERIFIER_nondet_int()) {
+    callback();
+    // Keep the call recursive through tail-call elimination.
+    ++returns;
+  }
 }
 int main(void) {
   while (__VERIFIER_nondet_int())
