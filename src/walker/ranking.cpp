@@ -161,6 +161,7 @@ static void entryRanges(Loop &loop, Transition &tr, encode::Encoder &enc,
   }
   tr.next = t.land(tr.next, invariant);
 }
+} // namespace
 
 // A finite dataflow proof over SSA definitions. A bit denotes a possible
 // sign of *any* dynamic instance, including later enclosing iterations.
@@ -532,6 +533,8 @@ public:
     entryRanges(loop, tr, enc, inputs, total);
   }
 };
+
+namespace {
 
 static bool sameObject(ICmpInst *cmp) {
   // Do not let an order chosen for laying out unrelated allocations
@@ -915,7 +918,9 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, total).constrain(target, tr, enc, mem, prefix, total);
+  if (!analysis->entrySigns)
+    analysis->entrySigns = std::make_shared<EntrySigns>(analysis->dt, total);
+  analysis->entrySigns->constrain(target, tr, enc, mem, prefix, total);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {

@@ -5,6 +5,7 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Analysis/LoopInfo.h>
 namespace vereda::walker {
+class EntrySigns;
 // Reused only while the prover's analyses of this unchanged function live.
 struct RankingAnalysis {
   llvm::DominatorTree &dt;
@@ -12,6 +13,7 @@ struct RankingAnalysis {
   analysis::Loops &loops;
   std::shared_ptr<TransitionAnalysis> transition;
   std::optional<bool> totalFunction;
+  std::shared_ptr<EntrySigns> entrySigns;
   RankingAnalysis(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
                   analysis::Loops &loops)
       : dt(dt), li(li), loops(loops), transition(transitionAnalysis(f, dt, li, loops)) {}
