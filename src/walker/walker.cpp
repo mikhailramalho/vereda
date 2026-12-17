@@ -2196,7 +2196,7 @@ public:
         for (const auto &use : fieldUses) {
           if (use.pointer != p) continue;
           Term live = t.land(heap.guard, t.ult(heap.clock, use.clock));
-          live = t.land(live, t.lnot(released(heap.pointer, use.guard, use.clock)));
+          live = t.land(live, t.lnot(released(heap.pointer, use.clock)));
           synchronizationInvalid.push_back(t.land(use.guard, t.lnot(t.land(live, fits))));
         }
       }
