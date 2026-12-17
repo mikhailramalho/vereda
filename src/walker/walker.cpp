@@ -448,7 +448,8 @@ public:
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads) {
       if (opts.property != Property::All && opts.property != Property::UnreachCall &&
-          opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
+          opts.property != Property::NoOverflow && opts.property != Property::NoDataRace &&
+          opts.property != Property::ValidMemSafety)
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       threadInitial = st;
@@ -994,6 +995,18 @@ public:
                 &threadMemoryAdmission, checks::Property::InvalidPointer);
     }
     threadMemoryAdmission.push_back({p, guard, trace.clock, n, write, invalid});
+    if (opts.dataRaceCheck) {
+      auto &access = threadMemoryAdmission.back();
+      access.inst = &i;
+      access.event = currentEvent;
+      access.inRegion = atomicBalanced && (atomicDepth.lookup(&i) ||
+          any_of(callStack, [&](const Caller &c) { return atomicDepth.lookup(c.state.call); }));
+      // Use only locally proved ownership. Conditional acquisitions still
+      // participate in the full SC check if this filter cannot settle them.
+      for (const auto &cert : mutexCertificates)
+        if (cert.thread == trace.thread && !t.isFalse(cert.held) && threadProves(guard, cert.held))
+          access.locks.push_back(cert.identity);
+    }
   }
 
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
@@ -1038,6 +1051,7 @@ public:
 
   void threadAtomicWrite(Type *ty, Term old, Term value, Term written = {}) {
     threadMemoryAdmission.back().write = true;
+    threadMemoryAdmission.back().written = written;
     if (ty->isPointerTy())
       threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value);
     // The read and every byte written by an RMW retain one instruction clock.
@@ -1386,6 +1400,57 @@ public:
           {threadMain, &lockWaits});
   }
 
+  // An access can start just after its previous instruction (or its
+  // creator), and finishes at its SC clock. Overlapping these intervals
+  // models a shadow flag held across the access. Both guards must hold in
+  // the same schedule. A join or lock handoff between the two necessarily
+  // places the later interval after the earlier access has finished.
+  void checkDataRaces() {
+    auto start = [&](size_t index) {
+      unsigned thread = events.events[index].thread;
+      if (index && events.events[index - 1].thread == thread)
+        return events.events[index - 1].clock;
+      return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
+    };
+    for (const auto &a : threadMemoryAdmission) {
+      for (const auto &b : threadMemoryAdmission) {
+        if (&a == &b) break;
+        unsigned later = events.events[a.event].thread;
+        unsigned earlier = events.events[b.event].thread;
+        if (later == earlier || (!a.write && !b.write) || (a.inRegion && b.inRegion) ||
+            (a.inst->isAtomic() && b.inst->isAtomic()))
+          continue;
+        // Workers follow their creators in collection order. Every ancestor
+        // access up to and including the create precedes the whole subtree.
+        unsigned child = later;
+        while (child && workers[child - 1].parent != earlier)
+          child = workers[child - 1].parent;
+        if (child && b.event <= workers[child - 1].create) continue;
+        if (any_of(a.locks, [&](Term lock) { return is_contained(b.locks, lock); }))
+          continue;
+        Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
+        if (t.isFalse(alias)) continue;
+        Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
+        Term overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, y.width())),
+                             t.ult(t.sub(y, x), t.bv(a.bytes, x.width())));
+        if (t.isFalse(overlap)) continue;
+        Term conflict = t.land(t.land(a.guard, b.guard), t.land(alias, overlap));
+        // A failed compare-exchange only reads.
+        auto writes = [&](const auto &access) {
+          return access.written ? access.written : t.boolean(access.write);
+        };
+        conflict = t.land(conflict, t.lor(writes(a), writes(b)));
+        conflict = t.land(conflict, t.land(t.ult(start(a.event), b.clock),
+                                           t.ult(start(b.event), a.clock)));
+        auto other = ir::location(*b.inst);
+        claim(checks::Property::DataRace, ir::location(*a.inst),
+              "data race with " + other.function + " at " + other.file + ":" +
+                  std::to_string(other.line),
+              "", 0, conflict, {a.inst, b.inst});
+      }
+    }
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
@@ -1706,6 +1771,8 @@ public:
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
+    if (opts.dataRaceCheck)
+      checkDataRaces();
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
@@ -11588,7 +11655,17 @@ private:
   std::vector<Term> mainThreadExits;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
-  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; Term invalid; };
+  struct ThreadMemoryAccess {
+    Term pointer, guard, clock;
+    uint64_t bytes;
+    bool write;
+    Term invalid;
+    const Instruction *inst = nullptr;
+    size_t event = 0;
+    Term written;
+    bool inRegion = false;
+    SmallVector<Term, 1> locks;
+  };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
   std::vector<std::pair<Term, Term>> threadPointers;

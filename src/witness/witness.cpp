@@ -330,6 +330,7 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
   SmallVector<StringRef, 3> formulas;
   switch (specification) {
   case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
+  case Specification::NoDataRace: formulas = {"G ! data-race"}; break;
   case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
   case Specification::Termination: formulas = {"F end"}; break;
   case Specification::ValidMemSafety:

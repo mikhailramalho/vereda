@@ -74,16 +74,16 @@ SANITIZERS = {
 # float-to-integer conversions instead (tests/import_esbmc.py maps it).
 OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
 # --ub-checks: every opt-in undefined-behaviour check, two of the above and
-# four of the binary's. Unsigned overflow is defined and data races are not
-# implemented, so neither is one.
+# five of the binary's. Unsigned overflow is defined.
 UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
-             "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check")
+             "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check", "--ub-data-race-check")
 # SV-COMP property formula -> (the binary's --property, sanitizers). Signed
 # overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
 # into or past its sign bit (byte_add, soft_float, display-bit), and on the
 # non-Juliet NoOverflows tasks clang's whole shift check, negative operands
 # and amounts included, adds no wrong FALSE (#664).
 PROPERTIES = {
+    "G ! data-race": ("no-data-race", []),
     "G ! call(reach_error())": ("unreach-call", []),
     "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
     "F end": ("termination", []),
@@ -158,7 +158,7 @@ def read_property(path):
     formula = next(iter(formulas)) if len(formulas) == 1 else formulas
     if formula not in PROPERTIES:
         fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup")
+             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup, no-data-race")
     return (checks[0].group(1),) + PROPERTIES[formula]
 
 
@@ -888,7 +888,7 @@ def main():
     parser.add_argument("--keep-ir", action="store_true",
                         help="write the IR handed to the binary next to the input as <input>.ll")
     parser.add_argument("--property-file",
-                        help="SV-COMP property file: unreach-call, no-overflow or termination")
+                        help="SV-COMP property file: unreach-call, no-overflow, no-data-race or termination")
     # Parsed below, since argparse takes no --flag=false; listed for -h.
     for flag, check in SANITIZERS.items():
         parser.add_argument(flag, action="store_true",

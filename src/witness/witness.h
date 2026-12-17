@@ -20,7 +20,7 @@ class Module;
 
 namespace vereda::witness {
 
-enum class Specification { UnreachCall, NoOverflow, Termination, ValidMemSafety, ValidMemCleanup };
+enum class Specification { UnreachCall, NoDataRace, NoOverflow, Termination, ValidMemSafety, ValidMemCleanup };
 
 // What violationWitness needs from the LLVM module, extracted before the
 // module is freed ahead of solving: compile-unit file paths, pointer
