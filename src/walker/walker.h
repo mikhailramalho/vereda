@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace llvm { class CallBase; class DominatorTree; class LoopInfo; }
+namespace llvm { class ConstantFP; class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -202,6 +202,9 @@ struct Options {
   bool *allSchedules = nullptr;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
+  // Only for an independent counterexample search. No safety or induction
+  // evidence can be taken from a walk with restricted inputs.
+  const llvm::ConstantFP *inputCandidate = nullptr;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

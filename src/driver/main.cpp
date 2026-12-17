@@ -1303,6 +1303,12 @@ static void reportProperties(vereda::checks::Checks &checks,
   outs() << "\n";
 }
 
+struct InputTrial {
+  const ConstantFP *value;
+  bool cut = false;
+  bool complete = false;
+};
+
 // Walks fn with the given bound, solves and prints the verdict; returns the
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
@@ -1317,7 +1323,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
+               bool *finiteBase = nullptr, bool sequentialThreadPrefix = false,
+               InputTrial *trial = nullptr) {
   const bool threaded = vereda::walker::hasThreads(*fn.getParent()) && !sequentialThreadPrefix;
   if (finiteBase)
     *finiteBase = false;
@@ -1353,7 +1360,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // The first phase keeps marked walk-query state unless --fresh-solver asks
   // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
   bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver);
-  progress((state->resumable() ? "Resuming " : "Walking ") + entry);
+  if (trial)
+    progress("Checking input candidate at bound " + std::to_string(bound));
+  else
+    progress((state->resumable() ? "Resuming " : "Walking ") + entry);
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
   auto &checks = state->checks;
@@ -1403,7 +1413,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       walkOpts.finishedLoops = &state->finishedLoops;
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
-    walkOpts.incomplete = &incomplete;
+    std::string trialIncomplete;
+    walkOpts.inputCandidate = trial ? trial->value : nullptr;
+    walkOpts.incomplete = trial ? &trialIncomplete : &incomplete;
     walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
@@ -1419,8 +1431,14 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     Error e = state->walk ? state->walk->advance(bound)
                           : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
+    if (trial && !e && !trialIncomplete.empty())
+      return BoundTooSmall;
     if (e) {
       walked();
+      if (trial) {
+        consumeError(std::move(e));
+        return BoundTooSmall;
+      }
       if (threaded && property != Property::Termination) {
         info() << "Thread encoding unavailable: " << toString(std::move(e))
                << "; checking sequential prefixes before spawn\n";
@@ -1432,6 +1450,24 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                    candidates, baseHolds, addFalse, checkedCandidate, finiteBase, true);
       }
       return finish(unknown(toString(std::move(e))));
+    }
+  }
+  // Only spend a solve on a concrete failure. A concrete cut requests
+  // another trial bound, while symbolic work belongs to the ordinary base.
+  if (trial) {
+    bool cut = false, failed = false;
+    for (const auto &c : checks) {
+      if (terms.isFalse(c.violated))
+        continue;
+      if (!terms.isTrue(c.violated) || (c.isUnwinding() && !c.boundCut))
+        return BoundTooSmall;
+      cut |= c.isUnwinding();
+      failed |= !c.isUnwinding();
+    }
+    if (!failed) {
+      trial->cut = cut;
+      trial->complete = !cut;
+      return BoundTooSmall;
     }
   }
   if (sequentialThreadPrefix && incomplete.empty())
@@ -1650,6 +1686,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                    !verdict.check->isUnwinding()))
     solvingTime();
 
+  if (trial && !traced)
+    return BoundTooSmall;
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
     if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
@@ -2122,6 +2160,28 @@ static int run(int argc, char **argv) {
   if (dumpSMTOnly && unlimitedKSteps)
     vereda::util::warning("--dump-smt-only with --unlimited-k-steps dumps a formula for every "
                           "bound and does not stop on its own");
+  // Try a concrete base before allocating induction states or splitting
+  // the process memory limit. Even in unlimited mode stop probing at the
+  // ordinary finite horizon. A completed trial suggests a starting bound
+  // only. Recheck it with unrestricted inputs and all proof obligations.
+  unsigned initialBase = 1;
+  if (property == Property::UnreachCall && !multiProperty && !dumpSMTOnly && !dumpSMTToo &&
+      !vereda::walker::hasThreads(*fn->getParent())) {
+    if (auto *endpoint = vereda::analysis::inputEndpoint(*fn)) {
+      progress("Checking base with a floating-point input candidate");
+      for (unsigned bound = 1; bound && bound <= maxKStep; bound = nextDoublingBound(bound)) {
+        InputTrial trial{endpoint};
+        int result = bmc(*fn, bound, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         {}, nullptr, nullptr, false, &trial);
+        if (result != BoundTooSmall)
+          return result;
+        if (trial.complete)
+          initialBase = bound;
+        if (!trial.cut)
+          break;
+      }
+    }
+  }
   // When bound k cuts a loop whose maximum trip count SCEV knows, the bounds
   // below the one that unwinds it only add iterations of that loop, and a bug
   // one of them finds, every larger bound finds too. Those bounds are skipped,
@@ -2225,8 +2285,9 @@ static int run(int argc, char **argv) {
       continue;
     // Extend the prefix stopped at the cut loop or recursive call when the walk
     // kept one (see walker::Incremental); otherwise start afresh.
-    if (!workers.step())
-      progress("Checking bound k = " + std::to_string(k));
+    unsigned baseBound = std::max(k, initialBase);
+    if (!workers.step() && k > walked)
+      progress("Checking bound k = " + std::to_string(baseBound));
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
     bool checkedCandidate = false;
@@ -2256,13 +2317,13 @@ static int run(int argc, char **argv) {
       baseHolds = latestBaseHolds;
       finiteBase = latestFiniteBase;
     } else {
-      if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
+      if (int r = bmc(*fn, baseBound, &*module, &unwindsAt, &retained,
                       kInduction ? &finishedLoops : nullptr,
                       kInduction ? &candidates : nullptr,
                       kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
                       kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
         return r;
-      walked = k;
+      walked = baseBound;
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
       latestFiniteBase = finiteBase;

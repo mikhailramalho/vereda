@@ -7535,6 +7535,8 @@ private:
                                                 enc.sort(c.getType()))),
                          summary->index)
               : enc.fresh(c.getType(), nondet.tag, true);
+      if (opts.inputCandidate && opts.inputCandidate->getType() == c.getType())
+        v = enc.value(opts.inputCandidate);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without

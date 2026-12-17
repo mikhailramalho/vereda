@@ -1,6 +1,7 @@
 #include "analysis/reachability.h"
 #include "analysis/writes.h"
 #include "ir/callee.h"
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
@@ -9,6 +10,28 @@
 using namespace llvm;
 
 namespace vereda::analysis {
+
+// A batch of floating inputs often has a common domain checked after
+// storing the values. Try a comparison boundary even when the comparisons
+// use reloads. The walk still executes every guard on those inputs.
+const ConstantFP *inputEndpoint(Function &entry) {
+  DenseMap<Type *, unsigned> inputs;
+  for (auto &block : entry)
+    for (auto &inst : block) {
+      if (auto *call = dyn_cast<CallBase>(&inst)) {
+        auto *fn = ir::calledFunction(*call);
+        if (fn && fn->isDeclaration() && fn->getName().starts_with("__VERIFIER_nondet_") &&
+            call->getType()->isFloatingPointTy())
+          ++inputs[call->getType()];
+      }
+      if (auto *cmp = dyn_cast<FCmpInst>(&inst))
+        for (auto &operand : cmp->operands())
+          if (auto *c = dyn_cast<ConstantFP>(operand))
+            if (c->getValueAPF().isFinite() && inputs.lookup(c->getType()) > 1)
+              return c;
+    }
+  return nullptr;
+}
 
 // A defined object's address is private to the memory model until exposed.
 // A global used exclusively by direct, ordinary loads cannot be reached
