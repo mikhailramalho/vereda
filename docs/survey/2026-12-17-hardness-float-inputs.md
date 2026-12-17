@@ -11,7 +11,7 @@ do not isolate an ESBMC rewrite responsible for the difference.
 
 I ran those same 72 inputs locally from sv-benchmarks eb5dbd4c2 with
 LLVM 23, Release, -m32 --property unreach-call --incremental-bmc
---k-induction and a 60 s wall limit on CPUs 20–29. Up to ten tasks ran at
+--k-induction and a 60 s wall limit. Up to ten tasks ran at
 once. Times are single verifier totals on shared cores.
 
 | Build | Proved | Timed out |
