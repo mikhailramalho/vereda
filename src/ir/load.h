@@ -71,7 +71,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool witnessLocals = false,
                                                    std::function<void(llvm::Module &)> beforeCombine = {},
                                                    bool restrictCalls = false,
-                                                   bool *inputHasOverflowChecks = nullptr);
+                                                   bool *inputHasOverflowChecks = nullptr,
+                                                   bool tso = false);
 
 // Checks visible to the no-overflow property. The optional load output
 // records this result on the parsed module before any transformation.

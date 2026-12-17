@@ -19,6 +19,8 @@ struct Event {
   bool memory = false; // Byte locations use symbolic object/offset equality.
   Term initialValue;
   Term readValue; // RMW observes before, then writes at the same clock.
+  bool buffered = false; // Ordinary TSO store, one flush per instruction.
+  bool drain = false; // Earlier local stores must already be visible.
 };
 
 // Collection owns identities and guards; a consistency backend only consumes
@@ -32,5 +34,5 @@ struct Events {
 };
 // Scheduling coverage is independent of the cuts used to build the ledger.
 enum class ScheduleCoverage { Partial, Complete };
-ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &);
+ScheduleCoverage consistent(encode::Terms &, const Events &);
 } // namespace vereda::concurrency

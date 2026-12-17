@@ -1,4 +1,4 @@
-// Stage concurrency: eager SC read-from and from-read via a source clock.
+// Stage concurrency: SC and FIFO TSO read-from and from-read via a source clock.
 #include "concurrency/events.h"
 #include <algorithm>
 #include <bit>
@@ -6,7 +6,7 @@
 #include <unordered_set>
 
 namespace vereda::concurrency {
-ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
+ScheduleCoverage consistent(encode::Terms &t, const Events &ledger) {
   auto events = ledger.events;
   // Cut every concrete access at every access boundary. Between cuts the
   // same instructions touch every byte, so one latest source suffices for
@@ -65,6 +65,16 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       ++count;
     }
   }
+  // Reserve a distinct rank for every possible flush. These ranks can
+  // occupy gaps in any instruction chain, including the issuing thread's.
+  size_t flushes = 0;
+  Term previousStore;
+  for (const auto &e : events)
+    if (e.buffered && e.clock != previousStore) {
+      ++flushes;
+      previousStore = e.clock;
+    }
+  count += flushes;
   const unsigned clockBits = std::max(1u, unsigned(std::bit_width(count)));
   size_t index = 0;
   for (const auto &chain : clocks) {
@@ -87,6 +97,28 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     const auto &a = events[edge.from], &b = events[edge.to];
     require(b.guard, a.guard);
     require(b.guard, t.ult(a.clock, b.clock));
+  }
+  // Program order and spawn edges use issue clocks. For memory visibility
+  // replace each buffered store clock with its flush clock. Pending writes
+  // at a prefix cut may always flush in FIFO order after the last instruction.
+  if (flushes) {
+    std::vector<Term> tail(clocks.size(), t.bv(0, 64));
+    Term issue, flush;
+    for (auto &e : events) {
+      auto &last = tail[e.thread];
+      if (e.drain || e.kind == Event::End || e.kind == Event::Create || e.kind == Event::Join ||
+          (!e.memory && (e.kind == Event::Read || e.kind == Event::Write || e.kind == Event::RMW)))
+        require(e.guard, t.ult(last, e.clock));
+      if (!e.buffered) continue;
+      if (issue != e.clock) {
+        issue = e.clock;
+        flush = t.zext(t.symbol("tso_flush_" + std::to_string(e.position),
+                                t.solver().mkBVSort(clockBits)), 64 - clockBits);
+        require(e.guard, t.land(t.ult(issue, flush), t.ult(last, flush)));
+        last = t.ite(e.guard, flush, last);
+      }
+      e.clock = flush;
+    }
   }
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
@@ -210,6 +242,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term choices = t.boolean(false);
     Term laterLocal = t.boolean(false);
     Term endedAfter = t.boolean(false);
+    Term forwarded = t.boolean(false);
     for (size_t k = regions.empty() ? cell.accesses.size() : events.size(); k-- > 0;) {
       size_t j = regions.empty() ? cell.accesses[k] : k;
       const auto &w = events[j];
@@ -226,6 +259,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
         laterLocal = t.lor(laterLocal, t.land(w.guard, alias(r, w)));
+        // A pending local store outranks all visible foreign writes.
+        // Its flush may tie the load (linearize the load first) or follow it.
+        if (w.buffered)
+          forwarded = t.lor(forwarded, t.land(enabled, t.eq(source, w.clock)));
         // A last local write inside an unclosed balanced region must supply
         // this observation: no foreign instruction can intervene. Keep the
         // ordinary SC constraints too; this entailed data equality avoids
@@ -247,7 +284,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (!r.memory && init.object == r.object && init.width == r.width)
         choices = t.lor(choices, t.land(t.lnot(laterLocal),
             t.land(t.eq(source, t.bv(0, 64)), matches(init.value))));
-    require(r.guard, t.land(choices, t.ult(source, r.clock)));
+    require(r.guard, t.land(choices, t.lor(forwarded, t.ult(source, r.clock))));
   }
   // Rank compression above preserves every order. No round or context cap.
   return ScheduleCoverage::Complete;

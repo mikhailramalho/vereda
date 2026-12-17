@@ -6529,7 +6529,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
                                        std::function<void(Module &)> beforeCombine, bool restrictCalls,
-                                       bool *inputHasOverflowChecks) {
+                                       bool *inputHasOverflowChecks, bool tso) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6599,7 +6599,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (auto *s = dyn_cast<StoreInst>(&i);
             s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
           s->setVolatile(true);
-        bool atomic = isa<FenceInst>(i);
+        bool atomic = false;
+        if (auto *fence = dyn_cast<FenceInst>(&i))
+          atomic = !tso || fence->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
+                   fence->getSyncScopeID() != SyncScope::System;
         if (auto *a = dyn_cast<AtomicRMWInst>(&i))
           atomic |= a->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
                     a->getSyncScopeID() != SyncScope::System;

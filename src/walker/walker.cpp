@@ -456,6 +456,8 @@ public:
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
+      if (opts.tso && (opts.deadlockCheck || opts.dataRaceCheck || atomicRegions))
+        throw Unsupported("TSO with race checks, deadlock checks or verifier atomic regions");
       if (opts.deadlockCheck && atomicRegions)
         throw Unsupported("deadlock checking inside atomic regions");
       if (atomicRegions)
@@ -486,12 +488,13 @@ public:
   // Every instruction can be the last instruction of a finite safety prefix.
   // Branch arrivals carry this guard, so stops never resume on a later path.
   void threadInstruction(Instruction &i, Term &guard) {
-    if (isa<FenceInst>(i))
+    if (!opts.tso && isa<FenceInst>(i))
       throw Unsupported("LLVM fences in threaded programs");
     auto sc = [](AtomicOrdering order, SyncScope::ID scope) {
       if (order != AtomicOrdering::SequentiallyConsistent || scope != SyncScope::System)
         throw Unsupported("non-seq_cst atomic in threaded program");
     };
+    if (auto *f = dyn_cast<FenceInst>(&i)) sc(f->getOrdering(), f->getSyncScopeID());
     if (auto *a = dyn_cast<AtomicRMWInst>(&i)) sc(a->getOrdering(), a->getSyncScopeID());
     if (auto *a = dyn_cast<AtomicCmpXchgInst>(&i)) {
       sc(a->getSuccessOrdering(), a->getSyncScopeID());
@@ -516,6 +519,7 @@ public:
     currentEvent = events.events.size();
     events.events.push_back({concurrency::Event::Local, trace.thread,
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
+    events.events.back().drain = opts.tso && (i.isAtomic() || isa<FenceInst>(i));
     if (!atomicRegions || atomicBalanced) return;
     if (!atomicObject)
       atomicObject = t.symbol("sc_atomic_lock", s.mkBVSort(64));
@@ -1068,6 +1072,7 @@ public:
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
       e.memory = true;
+      e.buffered = opts.tso && write && isa<StoreInst>(i) && !i.isAtomic();
       events.events.push_back(e);
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
@@ -1696,7 +1701,7 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
-    auto coverage = concurrency::sequentiallyConsistent(t, events);
+    auto coverage = concurrency::consistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
