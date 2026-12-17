@@ -51,9 +51,6 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_4715_rwset_fail
-// Needs: --ub-data-race-check
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^.*data race on .*$
-// MODE: FUTURE
-// Vereda: verdict none
+// EXPECT: data race with

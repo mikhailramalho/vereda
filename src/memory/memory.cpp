@@ -40,6 +40,12 @@ static const int64_t NoObjectProvenance = -4;
 // an integer's (Memory::runtimePointers).
 static const int64_t RuntimeProvenance = -5;
 
+static bool provenanceTag(uint64_t id) {
+  return id == uint32_t(IntProvenance) || id == uint32_t(GarbageProvenance) ||
+         id == uint32_t(EnvProvenance) || id == uint32_t(NoObjectProvenance) ||
+         id == uint32_t(RuntimeProvenance);
+}
+
 static unsigned storeBits(const DataLayout &dl, Type *ty) {
   return 8 * dl.getTypeStoreSize(ty).getFixedValue();
 }
@@ -165,9 +171,7 @@ Term Memory::base(Term obj) {
   bool unknown = false;
   auto ids = candidates(obj, true, &unknown);
   for (uint64_t id : ids)
-    if (id >= objects.size() && id != uint32_t(IntProvenance) &&
-        id != uint32_t(GarbageProvenance) && id != uint32_t(EnvProvenance) &&
-        id != uint32_t(NoObjectProvenance) && id != uint32_t(RuntimeProvenance))
+    if (id >= objects.size() && !provenanceTag(id))
       unknown = true;
   if (!bases) {
     // Preserve the exposed-object layout policy; only row publication is
@@ -1272,6 +1276,14 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term size = this->size(obj), len = t.bv(n, ptrBits);
   Term fits = t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
   return t.land(real, t.lnot(fits));
+}
+
+Term Memory::checked(Term p) {
+  Term obj = object(p), into = t.boolean(false);
+  for (uint64_t o : candidates(p, /*integers=*/false))
+    if (o != 0 && o < objects.size() && !objects[o].unchecked)
+      into = t.lor(into, t.eq(obj, t.bv(o, ObjBits)));
+  return into;
 }
 
 Term Memory::readable(const State &st, Term p, uint64_t n) {
@@ -4300,6 +4312,12 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
   return walk(obj);
 }
 
+void Memory::appendExposedObjects(llvm::SmallVectorImpl<Term> &roots) {
+  for (uint64_t id = 1; id < objects.size(); ++id)
+    if (objects[id].exposed && objects[id].kind != Kind::Code)
+      roots.push_back(ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)));
+}
+
 llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Term> roots) {
   auto edges = pointers(st);
   llvm::DenseSet<uint64_t> seen;
@@ -4311,6 +4329,10 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
   SmallVector<Term, 8> result;
   while (!pending.empty()) {
     uint64_t id = pending.pop_back_val();
+    // Candidates include the raw tags behind a guarded pointer decode.
+    // Only the decoded alternatives name objects in the graph.
+    if (provenanceTag(id))
+      continue;
     if (id >= objects.size())
       throw Unsupported("a loop asm write into an unknown object");
     // Field storage shares its containing object's pointer edges. Include

@@ -23,14 +23,8 @@ with tempfile.TemporaryDirectory() as directory:
     source = tmp / "main.c"
     ir = tmp / "main.ll"
     ir.write_text("define i32 @main() { ret i32 0 }\n")
-    for flag in ("--ub-data-race-check",):
-        for prefix in ([binary], command):
-            output = check(prefix + [str(ir), flag], 6, "is not implemented")
-            assert "VERIFICATION" not in output, output
-        # Reject the request before trying to load even a nonexistent input.
-        check([binary, str(tmp / "missing.ll"), flag], 6, "is not implemented")
-
     for prefix in ([binary], command):
+        check(prefix + [str(ir), "--ub-data-race-check"], 0, "VERIFICATION SUCCESSFUL")
         check(prefix + [str(ir), "--deadlock-check"], 0, "VERIFICATION SUCCESSFUL")
         for flags in (["--memory-leak-check"],
                       ["--memory-leak-check", "--no-reachable-memory-leak"]):
@@ -311,7 +305,7 @@ with tempfile.TemporaryDirectory() as directory:
     check(command + [str(source), "--overflow-check"], 0, "VERIFICATION SUCCESSFUL")
 
     # --ub-checks finds one violation of each opt-in family, and stands for
-    # the six flags in its place: the last flag naming a check decides it.
+    # the flags in its place: the last flag naming a check decides it.
     source.write_text("extern int __VERIFIER_nondet_int(void);\n"
                       "extern double __VERIFIER_nondet_double(void);\n"
                       "int main(void) {\n"
