@@ -3353,12 +3353,12 @@ bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term gu
 }
 
 bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
-                            SmallVectorImpl<Term> &values) {
+                            SmallVectorImpl<unsigned> &indices) {
   auto src = key(slot);
   if (!src || fieldOwners.count(src->first))
     return false;
-  for (auto [dest, value] : stores) {
-    auto dst = key(dest);
+  for (auto [index, store] : enumerate(stores)) {
+    auto dst = key(store.slot);
     if (!dst || fieldOwners.count(dst->first))
       return false;
     if (dst->first != src->first)
@@ -3368,9 +3368,9 @@ bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
     auto [lo, hi] = std::minmax(src->second, dst->second);
     if (hi - lo >= ptrBits / 8)
       continue;
-    if (hi != lo || !value)
+    if (hi != lo)
       return false;
-    values.push_back(value);
+    indices.push_back(index);
   }
   return true;
 }

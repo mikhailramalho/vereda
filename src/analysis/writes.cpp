@@ -1352,28 +1352,41 @@ HeaderWrites headerWrites(const Loop &loop) {
   };
   // Every alternative must be the direct result of a new allocation
   // in this iteration, possibly forwarded through a wrapper.
-  auto allocation = [&](const Value *value) {
+  auto allocation = [&](const Value *value, SmallVectorImpl<const CallBase *> &origins) {
     if (writes.sites.empty())
       return false;
     SmallVector<const Value *, 4> work{value};
     SmallPtrSet<const Value *, 8> seen;
-    bool found = false;
     while (!work.empty()) {
-      auto *c = dyn_cast<CallBase>(work.pop_back_val());
+      auto *i = dyn_cast<Instruction>(work.pop_back_val());
       // The same wrapper may have run before this loop. Its earlier
       // result denotes a concrete object rather than a new generation.
-      if (!c || (c->getFunction() == owner && !loop.contains(c)))
+      if (!i || (i->getFunction() == owner && !loop.contains(i)))
         return false;
-      if (!seen.insert(c).second)
+      if (!seen.insert(i).second)
         continue;
+      // A common return block can merge several allocation sites.
+      if (auto *phi = dyn_cast<PHINode>(i)) {
+        for (const Value *incoming : phi->incoming_values())
+          work.push_back(incoming);
+        continue;
+      }
+      if (auto *select = dyn_cast<SelectInst>(i)) {
+        work.append({select->getTrueValue(), select->getFalseValue()});
+        continue;
+      }
+      auto *c = dyn_cast<CallBase>(i);
+      if (!c)
+        return false;
       if (writes.sites.contains(c))
-        found = true;
+        origins.push_back(c);
       else if (!returns(*c, work))
         return false;
     }
-    return found;
+    return !origins.empty();
   };
   for (auto *store : stores) {
+    SmallVector<const CallBase *, 2> origins;
     auto *dest = store->getPointerOperand();
     auto *ty = store->getValueOperand()->getType();
     // A pointer value written to an entire slot has two possible
@@ -1382,7 +1395,7 @@ HeaderWrites headerWrites(const Loop &loop) {
     if (store->isSimple() && ty->isPointerTy() && !ty->getPointerAddressSpace() &&
         !store->getPointerAddressSpace() &&
         (isa<GlobalVariable, ConstantPointerNull>(store->getValueOperand()) ||
-         allocation(store->getValueOperand()))) {
+         allocation(store->getValueOperand(), origins))) {
       // A helper can assign the same pointer through several actual
       // slots. Keep the complete set or fall back to ordinary roots.
       auto before = writes.assignments.size();
@@ -1394,7 +1407,7 @@ HeaderWrites headerWrites(const Loop &loop) {
             if (size.isScalable() || offset > size.getFixedValue() ||
                 dl.getPointerSize() > size.getFixedValue() - offset)
               return false;
-            writes.assignments.push_back({g, offset, store->getValueOperand()});
+            writes.assignments.push_back({g, offset, store->getValueOperand(), origins});
             return true;
           }))
         continue;
@@ -1468,7 +1481,7 @@ HeaderWrites headerWrites(const Loop &loop) {
                load && load->isSimple() && !load->getPointerAddressSpace())
         writes.unknown = !slots(load);
       else if (auto *call = dyn_cast<CallBase>(i); call && writes.sites.contains(call))
-        continue; // Each historical site is independently havocked.
+        writes.modifiedSites.insert(call);
       else if (auto *call = dyn_cast<CallBase>(i))
         writes.unknown = !returns(*call, roots);
       else

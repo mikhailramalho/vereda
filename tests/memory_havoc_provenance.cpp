@@ -114,11 +114,10 @@ int main() {
     bytes.back().prov = mem.object(b);
     mem.eventBytes(mixed, p, bytes);
     assert(!mem.stablePointerSource(mixed, p, mem.load(mixed, p, ptr)));
-    llvm::SmallVector<Term, 2> values;
-    assert(mem.possibleStores(p, {{p, b}, {q, a}}, values));
-    assert(values.size() == 1 && values.front() == b);
-    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, values));
-    assert(!mem.possibleStores(p, {{p, {}}}, values));
+    llvm::SmallVector<unsigned, 2> indices;
+    assert(mem.possibleStores(p, {{p, b}, {q, a}, {p, {}}}, indices));
+    assert(indices.size() == 2 && indices[0] == 0 && indices[1] == 2);
+    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, indices));
     auto entry = st;
     mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
     Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);

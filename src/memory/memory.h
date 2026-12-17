@@ -368,9 +368,10 @@ public:
     encode::Term slot, value;
   };
   // Enumerate complete last writers of a concrete pointer slot. Refuse
-  // partial overlaps, projected storage and unconstrained writers.
+  // partial overlaps and projected storage. Return indices so the caller
+  // can distinguish fresh origins even for coincident destinations.
   bool possibleStores(encode::Term slot, llvm::ArrayRef<HeaderStore> stores,
-                      llvm::SmallVectorImpl<encode::Term> &values);
+                      llvm::SmallVectorImpl<unsigned> &indices);
   void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
                    llvm::ArrayRef<HeaderRange> ranges = {},
