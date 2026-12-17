@@ -18,7 +18,3 @@ inner:
 done:
   ret i32 0
 }
-
-; Vereda: unmet EXPECT: ^FALSE_TERMINATION$
-; MODE: FUTURE
-; Vereda: verdict UNKNOWN

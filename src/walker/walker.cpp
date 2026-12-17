@@ -3216,15 +3216,15 @@ private:
   }
 
   // Audit the entire reachable prefix from the entry, including every caller.
-  // The candidate is one unnested loop in its function; visits and snapshots
-  // belong to one Frame, so distinct calls can never close a cycle together.
+  // Only close cycles in leaf loops. A bounded outer prefix can reach a
+  // later activation of the same leaf with different invariant inputs.
   bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
         (!stack.front()->hasFnAttribute("vereda.recurrent.registers") &&
          !(opts.checkedLassoCandidates &&
            stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
         !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        l->getParentLoop() || !l->getSubLoops().empty()) {
+        !l->getSubLoops().empty()) {
       if (opts.checkedLassoIncomplete)
         *opts.checkedLassoIncomplete = true;
       return false;
@@ -3364,6 +3364,11 @@ private:
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
                       std::vector<Term> *equalities = nullptr) {
     Term reached = anyGuard(arrivals);
+    // A Frame spans all outer iterations. On each fresh entry discard both
+    // saved snapshots and diagnostic candidates. Only a backedge within
+    // this activation can close a cycle with the same SSA live-ins.
+    if (!iteration && l->getParentLoop())
+      frame.recurrent.erase(l);
     RecurrentState &state = frame.recurrent[l];
     // A resumed bound replays its cut header. That is the same visit,
     // not a nonempty cycle, and its snapshot and claim already exist.
