@@ -1296,7 +1296,6 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
-      if (!trace.thread) mainThreadExits.push_back(guard);
       Term result = enc.value(c.getArgOperand(0));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
@@ -1341,6 +1340,134 @@ public:
     }
   }
 
+  // At process termination all enabled writes and frees are final. In
+  // particular the last worker may finish after main called pthread_exit.
+  void threadLeaks() {
+    using Event = concurrency::Event;
+    auto finished = [&](unsigned except) {
+      Term done = except ? mainExited : t.boolean(true);
+      for (unsigned i = 0; i < workers.size(); ++i)
+        if (i + 1 != except)
+          done = t.land(done, t.implies(workers[i].guard, events.events[workers[i].end].guard));
+      return done;
+    };
+    Term complete = t.land(mainExited, finished(0)), ended = complete;
+    for (size_t i : processExits) {
+      const auto &exit = events.events[i];
+      ended = t.lor(ended, exit.guard);
+      complete = t.lor(complete, t.land(exit.guard, finished(exit.thread)));
+    }
+
+    memory::Memory::LeakGraph graph;
+    auto add = [&](auto &entry, Term condition) {
+      if (t.isFalse(condition)) return;
+      entry.singleGuard = t.boolean(true);
+      entry.predicate = entry.predicate ? t.lor(entry.predicate, condition) : condition;
+    };
+    auto id = [&](Term p) { return t.constant(mem.object(p))->getZExtValue(); };
+    for (const auto &heap : threadHeap) {
+      Term live = heap.guard;
+      for (const auto &f : threadFrees)
+        live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
+      add(graph.live[id(heap.pointer)], live);
+      add(graph.lost[id(heap.pointer)], live);
+    }
+    auto root = [&](Term guard, Term p) {
+      for (const auto &heap : threadHeap)
+        add(graph.rooted[id(heap.pointer)], t.land(guard, t.eq(mem.object(heap.pointer), mem.object(p))));
+    };
+    for (auto [guard, p] : threadExitRoots)
+      root(guard, p);
+
+    // Conflicting writes have distinct SC clocks. Mask a byte only where a
+    // later enabled write aliases that byte, including a conditional RMW.
+    struct FinalByte { Term address, value, guard; };
+    std::vector<const Event *> writes;
+    for (const auto &e : events.events)
+      if (e.memory && (e.kind == Event::Write || e.kind == Event::RMW))
+        writes.push_back(&e);
+    std::vector<FinalByte> bytes;
+    for (const Event *w : writes) {
+      Term last = w->guard;
+      for (const Event *other : writes) {
+        if (other->clock == w->clock) continue;
+        Term alias = t.eq(w->object, other->object);
+        if (t.isFalse(alias)) continue;
+        Term later = t.land(other->guard, t.ult(w->clock, other->clock));
+        last = t.land(last, t.lnot(t.land(alias, later)));
+      }
+      bytes.push_back({w->object, w->value, last});
+    }
+    // A pointer store is a single SC instruction. All its bytes share
+    // provenance and are either intact or replaced, unless another store
+    // overlaps only part of the representation. Do not infer reachability
+    // from surviving fragments, or a leak from their absence.
+    Term partial = t.boolean(false);
+    for (size_t begin = 0, end; begin < bytes.size(); begin = end) {
+      end = begin + 1;
+      while (end < bytes.size() && writes[end]->clock == writes[begin]->clock)
+        ++end;
+      Term any = bytes[begin].guard, all = any;
+      for (size_t i = begin + 1; i < end; ++i) {
+        any = t.lor(any, bytes[i].guard);
+        all = t.land(all, bytes[i].guard);
+      }
+      Term value = bytes[begin].value;
+      Term prov = t.extract(value, value.width() - 1, 8);
+      for (const auto &target : threadHeap) {
+        Term points = t.eq(prov, mem.object(target.pointer));
+        if (t.isFalse(points)) continue;
+        partial = t.lor(partial, t.land(points, t.land(any, t.lnot(all))));
+        for (const auto &source : threadHeap) {
+          if (&target == &source) continue;
+          Term in = t.eq(mem.object(bytes[begin].address), mem.object(source.pointer));
+          Term edge = t.land(all, t.land(points, in));
+          if (!t.isFalse(edge))
+            add(graph.from[id(target.pointer)][id(source.pointer)], edge);
+        }
+      }
+    }
+    // Declared globals hold roots only in pointer slots. Decode their
+    // final data and provenance with the same rules as an ordinary load.
+    auto *ty = PointerType::get(threadMain->getContext(), 0);
+    for (const GlobalVariable &g : threadMain->getParent()->globals()) {
+      if (!g.hasInitializer() || g.isConstant() || g.isThreadLocal()) continue;
+      Term base = mem.global(&g);
+      if (none_of(bytes, [&](const FinalByte &b) {
+            return !t.isFalse(t.eq(mem.object(base), mem.object(b.address)));
+          })) continue;
+      for (Term slot : mem.rootSlots(base, g.getValueType())) {
+        memory::State snapshot = threadInitial;
+        auto cells = mem.eventBytes(snapshot, slot, mem.pointerBits() / 8);
+        Term changed = t.boolean(false);
+        for (unsigned i = 0; i < cells.size(); ++i) {
+          Term at = mem.advance(slot, t.bv(i, mem.pointerBits()));
+          for (const auto &b : bytes) {
+            Term hit = t.land(b.guard, t.eq(at, b.address));
+            if (t.isFalse(hit)) continue;
+            changed = t.lor(changed, hit);
+            cells[i].data = t.ite(hit, t.extract(b.value, 7, 0), cells[i].data);
+            cells[i].prov = t.ite(hit, t.extract(b.value, b.value.width() - 1, 8), cells[i].prov);
+          }
+        }
+        if (t.isFalse(changed)) continue;
+        mem.eventBytes(snapshot, slot, std::move(cells));
+        root(changed, mem.load(snapshot, slot, ty));
+      }
+    }
+    Term lost = mem.untracked(graph);
+    Term known = t.land(complete, t.lnot(partial));
+    auto loc = ir::location(*threadMain->getEntryBlock().begin());
+    claim(checks::Property::MemoryLeak, loc, "dereference failure: forgotten memory", "", 0,
+          t.land(known, lost), {threadMain, &leakCheck});
+    // Live frames of interrupted threads may still own an otherwise
+    // untracked allocation. Shared reachability alone can prove safety.
+    claim(checks::Property::Unwinding, loc, "threaded memtrack requires intact pointers", "", 0,
+          t.land(ended, partial), {threadMain, &threadPointers});
+    claim(checks::Property::Unwinding, loc, "threaded memtrack requires suspended roots", "", 0,
+          t.land(t.land(ended, t.lnot(complete)), lost), {threadMain, &threadHeap});
+  }
+
   void resolveThreadMemory() {
     mem.deferAddress = {};
     auto known = std::move(mem.known);
@@ -1375,6 +1502,8 @@ public:
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
       }
+    if (opts.property == Property::ValidMemSafety && !threadHeap.empty())
+      threadLeaks();
   }
 
   // A prefix can stop anywhere. Only a genuine wait in the final state
@@ -1752,23 +1881,6 @@ public:
         valid = t.lor(valid, t.land(matches, live));
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
-    }
-    if (opts.property == Property::ValidMemSafety && !threadHeap.empty()) {
-      // No live heap suffices for memtrack. With a surviving allocation,
-      // per-thread snapshots cannot establish reachability through shared roots.
-      Term unresolved = t.boolean(false);
-      for (const auto &heap : threadHeap) {
-        for (size_t index : processExits) {
-          const auto &exit = events.events[index];
-          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.guard, exit.clock)));
-          unresolved = t.lor(unresolved, t.land(exit.guard, live));
-        }
-        for (Term ended : mainThreadExits)
-          unresolved = t.lor(unresolved, t.land(ended, heap.guard));
-      }
-      claim(checks::Property::Unwinding, ir::location(*threadMain->getEntryBlock().begin()),
-            "threaded memtrack requires shared heap reachability", "", 0,
-            unresolved, {threadMain, &threadHeap});
     }
     // Keep unsupported storage outside the encoding. For valid-memsafety,
     // bounds and lifetime violations within that domain are property failures.
@@ -7759,6 +7871,9 @@ private:
       }
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
         processExits.push_back(currentEvent);
+        if (opts.property == Property::ValidMemSafety &&
+            !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
+          throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
       }
       if (name == "__vereda_uninitialised" && c.arg_size() == 1 &&
@@ -10399,7 +10514,7 @@ private:
     if (cleansLeaks())
       lost = mem.leaked(st);
     else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
-      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+      lost = captureLeakRoots(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
     if (opts.induction)
@@ -10429,9 +10544,15 @@ private:
   // SSA values used after the suspended instruction remain roots independently.
   // Main's return has no active-frame roots. Recursive frames or pointer-valued
   // aggregates that cannot be recovered conservatively suppress the check.
-  Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
-                 Term guard, memory::Memory::LeakGraph *graph) {
+  Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
+                        Term guard, memory::Memory::LeakGraph *graph) {
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (threads) {
+        if (!stackRoots.empty()) return t.boolean(false);
+        for (Term p : roots)
+          threadExitRoots.emplace_back(guard, p);
+        return t.boolean(true);
+      }
       if (opts.induction) {
         memory::Memory::LeakGraph goal;
         if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
@@ -10458,8 +10579,15 @@ private:
       }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
-      for (auto [p, live] : f.leakLocals)
-        stackRoots.push_back(t.ite(live, p, mem.null()));
+      for (auto [p, live] : f.leakLocals) {
+        if (threads) {
+          memory::State snapshot = st;
+          for (Term slot : mem.rootSlots(p))
+            threadExitRoots.emplace_back(t.land(guard, live),
+                mem.load(snapshot, slot, PointerType::get(inst.getContext(), 0)));
+        } else
+          stackRoots.push_back(t.ite(live, p, mem.null()));
+      }
     };
     if (!returning)
       addLocals(frame);
@@ -11845,7 +11973,7 @@ private:
   std::vector<ThreadHeap> threadHeap;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
-  std::vector<Term> mainThreadExits;
+  std::vector<std::pair<Term, Term>> threadExitRoots;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
   struct ThreadMemoryAccess {
