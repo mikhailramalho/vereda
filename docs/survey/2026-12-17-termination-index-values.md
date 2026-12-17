@@ -36,4 +36,4 @@ checks that the original module remains unchanged.
 The focused CTest selection for termination cells, indices and assumptions
 had 51 passes and two existing skips for termination_private_cell_assume_safe.
 
-Follow-up issues: #1831 (broader memory support), #1879 (partial initialization).
+Follow-up issues: #1831 (broader memory support).
