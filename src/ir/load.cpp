@@ -16,6 +16,7 @@
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/Analysis/CycleAnalysis.h>
 #include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
@@ -1520,6 +1521,85 @@ static Function *keepSanitizerContinuations(Module &m) {
   return identity;
 }
 
+// The walker does not expose the address of a scalar whose only uses are
+// direct loads and stores. A call can therefore change it only by reaching
+// one of those stores. Use the reaching SSA value for overflow operands
+// across straight-line CFG edges. Other uses keep their original loads.
+static void forwardOverflowInputs(Function &f) {
+  DenseMap<GlobalVariable *, SmallPtrSet<Function *, 4>> writers;
+  auto eligible = [&](GlobalVariable *g) {
+    if (!g || !g->hasInitializer() || !g->getValueType()->isIntegerTy() ||
+        g->isThreadLocal() || g->isExternallyInitialized() || g->hasSection() ||
+        g->getName().starts_with("__vereda_") ||
+        !(g->hasLocalLinkage() || g->hasExternalLinkage()))
+      return false;
+    if (writers.contains(g))
+      return true;
+    if (PointerMayBeCaptured(g, true))
+      return false;
+    SmallVector<Function *, 8> work;
+    for (User *u : g->users()) {
+      if (auto *l = dyn_cast<LoadInst>(u); l && l->isSimple() && l->getType() == g->getValueType())
+        continue;
+      auto *s = dyn_cast<StoreInst>(u);
+      if (!s || !s->isSimple() || s->getPointerOperand() != g ||
+          s->getValueOperand()->getType() != g->getValueType())
+        return false;
+      work.push_back(s->getFunction());
+    }
+    // Close the writer set over callers. An indirect use of any writer
+    // would leave its callers unknown, so give up on that global.
+    SmallPtrSet<Function *, 4> seen;
+    while (!work.empty()) {
+      Function *callee = work.pop_back_val();
+      if (!seen.insert(callee).second)
+        continue;
+      for (Use &u : callee->uses()) {
+        auto *c = dyn_cast<CallBase>(u.getUser());
+        if (!c || !c->isCallee(&u))
+          return false;
+        work.push_back(c->getFunction());
+      }
+    }
+    writers.try_emplace(g, std::move(seen));
+    return true;
+  };
+  for (Instruction &i : instructions(f)) {
+    auto *wo = dyn_cast<WithOverflowInst>(&i);
+    if (!wo)
+      continue;
+    for (Use &arg : wo->args()) {
+      auto *l = dyn_cast<LoadInst>(arg.get());
+      auto *g = l ? dyn_cast<GlobalVariable>(l->getPointerOperand()) : nullptr;
+      if (!eligible(g))
+        continue;
+      // Bound the local search even on unreachable CFG cycles.
+      auto it = l->getIterator();
+      for (unsigned budget = 32; budget; --budget) {
+        if (it == it->getParent()->begin()) {
+          BasicBlock *pred = it->getParent()->getSinglePredecessor();
+          if (!pred)
+            break;
+          it = pred->end();
+        }
+        Instruction &prev = *--it;
+        if (auto *c = dyn_cast<CallBase>(&prev);
+            c && (!c->getCalledFunction() || writers[g].contains(c->getCalledFunction())))
+          break;
+        if (auto *s = dyn_cast<StoreInst>(&prev); s && s->getPointerOperand() == g) {
+          if (!isa<UndefValue>(s->getValueOperand()))
+            arg.set(s->getValueOperand());
+          break;
+        }
+        if (auto *read = dyn_cast<LoadInst>(&prev); read && read->getPointerOperand() == g) {
+          arg.set(read);
+          break;
+        }
+      }
+    }
+  }
+}
+
 // An overflow check is settled when the ranges its operands have at the call,
 // as the branch conditions on the way bound them (a counter under its loop's
 // guard, say), cannot overflow: its overflow bit is then false, and the trap
@@ -1546,14 +1626,18 @@ static void settleOverflowChecks(Module &m) {
   // observable event to the walker, regardless of LLVM's memory effects.
   AttributeMask callAttrs;
   callAttrs.addAttribute(Attribute::WillReturn);
+  // Even a nested callee can name a global in assembly without an IR use.
+  bool forward = m.getModuleInlineAsm().empty() && !m.getFunction("pthread_create");
   // Removing willreturn suffices to prevent unused-call deletion. Keep
   // memory effects: the walker uses them to bound bodyless calls' writes.
   for (Function &f : m) {
     if (!f.isIntrinsic())
       f.removeFnAttrs(callAttrs);
     for (Instruction &i : instructions(f))
-      if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c))
+      if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c)) {
+        forward &= !c->isInlineAsm() && !c->hasFnAttr(Attribute::ReturnsTwice);
         c->removeFnAttrs(callAttrs);
+      }
   }
   LoopAnalysisManager lam;
   FunctionAnalysisManager fam;
@@ -1625,6 +1709,8 @@ static void settleOverflowChecks(Module &m) {
           }
         }))
       continue;
+    if (forward)
+      forwardOverflowInputs(f);
     LazyValueInfo lvi(&f, &ac);
     DominatorTree rangeDT(f);
     // LVI can lose a loop-invariant operand's entry constraint while solving
