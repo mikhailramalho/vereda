@@ -78,6 +78,3 @@ module_exit:
 }
 // Imported from ESBMC regression/esbmc-unix/github_397_4
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
