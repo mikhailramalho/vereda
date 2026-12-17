@@ -99,11 +99,24 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term y = t.extract(b.clock, clockBits - 1, threadBits);
     return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
   };
-  for (auto edge : ledger.edges) {
+  std::vector<const Events::Edge *> creation(clocks.size());
+  for (const auto &edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
+    if (a.kind == Event::Create) creation[b.thread] = &edge;
     require(b.guard, a.guard);
     require(b.guard, precedes(a, b));
   }
+  // The creator up to and including the create clock precedes the child
+  // from its first event onwards. The edge is guarded by that first event,
+  // so only use it when the child access implies the edge guard.
+  auto beforeCreation = [&](size_t parent, size_t child) {
+    const auto &a = events[parent], &b = events[child];
+    const auto *edge = creation[b.thread];
+    if (!edge || child < edge->to) return false;
+    const auto &create = events[edge->from];
+    return a.thread == create.thread && (parent <= edge->from || a.clock == create.clock) &&
+           t.entails(b.guard, events[edge->to].guard);
+  };
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
   // other threads. Scan backwards so each begin sees precisely the later
@@ -226,6 +239,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
       if (local && (j > i || w.clock == r.clock)) continue;
+      if (!local && beforeCreation(i, j)) continue;
       Term enabled = t.land(w.guard, alias(r, w));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
@@ -241,7 +255,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
+      bool ordered = local || beforeCreation(j, i);
+      require(t.land(r.guard, t.land(enabled, ordered ? t.boolean(true) : precedes(w, r))),
               t.ule(w.clock, source));
     }
     if (r.initialValue)

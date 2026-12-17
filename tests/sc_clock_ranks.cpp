@@ -13,6 +13,35 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // Test both directions across a creation edge. With an independent
+  // start guard the edge may be inactive, so the child can run first in
+  // this synthetic ledger. The parent access shares the create clock.
+  for (bool childReads : {false, true}) for (bool started : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    auto a = t.symbol("create", s.mkBVSort(64));
+    auto b = t.symbol("start", s.mkBVSort(64));
+    auto c = t.symbol("access", s.mkBVSort(64));
+    auto value = t.bv(7, 32);
+    ledger.initial = {{x, t.bv(0, 32), 32}};
+    ledger.events = {
+        {Event::Create, 0, 0, t.boolean(true), a},
+        {childReads ? Event::Write : Event::Read, 0, 0, t.boolean(true), a,
+         x, childReads ? value : read, 32},
+        {Event::Local, 1, 2, t.boolean(started), b},
+        {childReads ? Event::Read : Event::Write, 1, 3, t.boolean(true), c,
+         x, childReads ? read : value, 32}};
+    ledger.edges.push_back({0, 2});
+    if (!started) t.addConstraint(t.ult(c, a));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(read, t.bv(childReads == started ? 7 : 0, 32));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
   // Initialization and overwritten/future writes are impossible sources even
   // when an intervening write is conditional. Check both control-flow arms.
   for (bool overwrite : {false, true}) {
