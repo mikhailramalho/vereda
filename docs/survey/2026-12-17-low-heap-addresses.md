@@ -14,6 +14,11 @@ advances neither sequence. A low integer loaded as a pointer can denote
 a heap object, so the invalid-address check now consults its decoded
 object. The environment still generates null or ordinary addresses.
 
+The boundary is the unsigned maximum of 4095 and a symbolic value.
+An unconditional lower-bound assertion changed the constraint epoch
+even for induction walks that never observe addresses. Taking the
+maximum admits the same boundaries and leaves those walks unchanged.
+
 ## DeviceDriversLinux64
 
 Of the 31 expected FALSE tasks solved only by ESBMC in the 49d1f9767
@@ -33,6 +38,8 @@ per task. Both runs used the original programs.
 Both s3c-hwmon runs timed out before the change. With low addresses
 commit-tester reached ldv_error at bound 1 in 1.71 seconds and the
 validator variant at bound 3 in 27.55 seconds, including compilation.
+After switching to the maximum expression, both variants again reached
+the same errors at the same bounds in 0.81 and 25.95 seconds respectively.
 The other three low-bound cases reached bound 3 and timed out. The
 ten unsigned -4095 controls kept nine timeouts and one UNKNOWN for an
 unsupported global alias.

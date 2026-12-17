@@ -52,8 +52,10 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   // The low range includes the first page and can grow to fit a heap
   // object crossing its boundary. Ordinary layouts can still start at 4096.
   lowEnd = t.bv(0, ptrBits);
-  end = lowLimit = t.symbol("heap.low.limit", s.mkBVSort(ptrBits));
-  t.addLayout(t.uge(lowLimit, t.bv(FirstPage - 1, ptrBits)));
+  // Keep construction constraint-free for walks that never observe layout.
+  Term limit = t.symbol("heap.low.limit", s.mkBVSort(ptrBits));
+  Term minimum = t.bv(FirstPage - 1, ptrBits);
+  end = lowLimit = t.ite(t.ult(limit, minimum), minimum, limit);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
