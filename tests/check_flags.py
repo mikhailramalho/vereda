@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as directory:
     source = tmp / "main.c"
     ir = tmp / "main.ll"
     ir.write_text("define i32 @main() { ret i32 0 }\n")
-    for flag in ("--ub-data-race-check", "--deadlock-check"):
+    for flag in ("--ub-data-race-check",):
         for prefix in ([binary], command):
             output = check(prefix + [str(ir), flag], 6, "is not implemented")
             assert "VERIFICATION" not in output, output
@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory() as directory:
         check([binary, str(tmp / "missing.ll"), flag], 6, "is not implemented")
 
     for prefix in ([binary], command):
+        check(prefix + [str(ir), "--deadlock-check"], 0, "VERIFICATION SUCCESSFUL")
         for flags in (["--memory-leak-check"],
                       ["--memory-leak-check", "--no-reachable-memory-leak"]):
             check(prefix + [str(ir)] + flags, 0, "VERIFICATION SUCCESSFUL")

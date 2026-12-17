@@ -20,7 +20,7 @@ struct Step {
   // ir::branchSite) taken one way, for the witness.
   // ScalarSummary: an unreplayed scalar loop precedes the remaining trace.
   // Its guard says the loop executes, independently of its symbolic index.
-  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary } kind;
+  enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary, Blocked } kind;
   bool isUnsigned = false; // from the debug type; bitvectors carry no sign
   bool isFloat = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits
