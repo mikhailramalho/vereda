@@ -12,14 +12,14 @@
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 #include <cassert>
-#include <functional>
 #include <string>
 
 using namespace llvm;
-using vereda::analysis::LoopWrites;
+using vereda::analysis::headerWrites;
 
+template <auto analyze = vereda::analysis::loopWrites, typename Check>
 static void inspect(const std::string &definitions, const std::string &body,
-                    std::function<void(const LoopWrites &, Function &, Module &)> check,
+                    Check check,
                     const std::string &signature = "ptr %p, ptr %q",
                     const std::string &entry = "") {
   LLVMContext ctx;
@@ -47,7 +47,7 @@ exit:
   DominatorTree dt(owner);
   LoopInfo li(dt);
   assert(!li.empty());
-  auto writes = vereda::analysis::loopWrites(**li.begin());
+  auto writes = analyze(**li.begin());
   check(writes, owner, *m);
 }
 
@@ -82,11 +82,11 @@ int main() {
           [](auto &w, auto &, auto &) {
     assert(w.externalEffects && !w.pointerRoots.empty());
   });
-  inspect("declare void @external()", R"(call void @external()
+  inspect<headerWrites>("declare void @external()", R"(call void @external()
     %address = ptrtoint ptr %p to i32
     %offset = add i32 %address, 1
     store i32 %offset, ptr @g)", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.scalarOnly && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
   });
   const std::string scalarForwarding = R"(
   declare i32 @__VERIFIER_nondet_int()
@@ -99,44 +99,45 @@ int main() {
     call void @record(i32 %value)
     ret void
   })";
-  inspect(scalarForwarding, R"(
+  inspect<headerWrites>(scalarForwarding, R"(
     %fresh = call i32 @__VERIFIER_nondet_int()
     %masked = and i32 %fresh, 1
     call void @forward(i32 %masked)
     call void @record(i32 0)
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+    assert(w.external && !w.addsEdges);
   });
   // Every site matters, including one reached after a proved scalar site.
   for (const std::string &value : {
            std::string("%value = ptrtoint ptr %p to i32"),
            std::string("%value = load i32, ptr %p")})
-    inspect(scalarForwarding, R"(
+    inspect<headerWrites>(scalarForwarding, R"(
       call void @forward(i32 0)
       )" + value + R"(
       call void @forward(i32 %value)
       call void @external())", [](auto &w, auto &, auto &) {
-      assert(w.externalEffects && w.mayStoreProvenance);
+      assert(w.external && w.addsEdges);
     });
-  inspect(scalarForwarding, R"(
+  inspect<headerWrites>(scalarForwarding, R"(
     call void @forward(i32 %value)
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
   }, "i32 %value");
   const std::string identity = R"(
     define i32 @identity(i32 %x) {
       ret i32 %x
     })";
-  inspect(identity + R"(
+  inspect<headerWrites>(identity + R"(
     declare i32 @__vereda_unknown_target.1(ptr)
   )", R"(
     %fresh = call i32 @__vereda_unknown_target.1(ptr %p)
     %value = call i32 @identity(i32 %fresh)
     store i32 %value, ptr @g)", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && !w.pointerRoots.empty() && !w.mayStoreProvenance);
+    // The owner formal has no callers in the loop. Its target stays unknown.
+    assert(w.external && w.unknown && !w.addsEdges);
   });
   // One pointer-derived return is enough, even after a constant return.
-  inspect(R"(
+  inspect<headerWrites>(R"(
     declare void @external()
     define i32 @choose(i1 %cond, ptr %p) {
       br i1 %cond, label %plain, label %address
@@ -149,25 +150,25 @@ int main() {
     %value = call i32 @choose(i1 %cond, ptr %p)
     store i32 %value, ptr @g
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
   }, "i1 %cond, ptr %p");
   // The entry call is outside the set of scanned actuals.
-  inspect(identity + "\ndeclare void @external()", R"(
+  inspect<headerWrites>(identity + "\ndeclare void @external()", R"(
     %unused = call i32 @identity(i32 0)
     store i32 %value, ptr @g
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
   }, "ptr %p", R"(
     %bits = ptrtoint ptr %p to i32
     %value = call i32 @identity(i32 %bits))");
   // A scalar result from an ordinary call has not been proved provenance-free.
-  inspect(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
+  inspect<headerWrites>(scalarForwarding + "\ndeclare i32 @ordinary()", R"(
     %value = call i32 @ordinary()
     call void @forward(i32 %value)
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
   });
-  inspect(R"(
+  inspect<headerWrites>(R"(
     declare float @__VERIFIER_nondet_float()
     declare void @external()
     @scalar_float = global float 0.0
@@ -175,9 +176,9 @@ int main() {
     %value = call float @__VERIFIER_nondet_float()
     store float %value, ptr @scalar_float
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.scalarOnly && !w.mayStoreProvenance);
+    assert(w.external && !w.addsEdges);
   });
-  inspect(R"(
+  inspect<headerWrites>(R"(
     declare void @external()
     define i32 @__VERIFIER_nondet_defined(ptr %p) {
       %bits = ptrtoint ptr %p to i32
@@ -187,7 +188,17 @@ int main() {
     %value = call i32 @__VERIFIER_nondet_defined(ptr %p)
     store i32 %value, ptr @g
     call void @external())", [](auto &w, auto &, auto &) {
-    assert(w.externalEffects && w.mayStoreProvenance);
+    assert(w.external && w.addsEdges);
+  });
+  inspect<headerWrites>(R"(
+    declare void @external()
+    @bits = global double 0.0
+  )", R"(
+    %address = ptrtoint ptr %p to i64
+    %value = bitcast i64 %address to double
+    store double %value, ptr @bits
+    call void @external())", [](auto &w, auto &, auto &) {
+    assert(w.external && w.addsEdges);
   });
   // Allocation is excluded even when its declaration promises no memory writes.
   inspect("declare ptr @malloc(i64) memory(none)",
@@ -210,7 +221,7 @@ int main() {
   })";
   inspect(integerLocal, "call void @integer_local(ptr %p, i64 3)",
           [](auto &w, auto &owner, auto &m) {
-    assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());
+    assert(w.usesMappedRoots && w.objects.empty());
     assert(w.pointerRoots.size() == 1 && w.pointerRoots.contains(owner.getArg(0)));
     auto &f = *m.getFunction("integer_local");
     auto *a = cast<AllocaInst>(&f.getEntryBlock().front());
@@ -257,7 +268,7 @@ int main() {
   rejects(truncated, "call void @fixed()", "foreign callee pointer");
   inspect(Step, "call void @step(ptr %p)\ncall void @step(ptr %q)",
           [](auto &w, auto &f, auto &) {
-    assert(w.usesMappedRoots && w.scalarOnly && w.objects.empty());
+    assert(w.usesMappedRoots && w.objects.empty());
     assert(w.pointerRoots.size() == 2 && w.pointerRoots.contains(f.getArg(0)) &&
            w.pointerRoots.contains(f.getArg(1)));
   });
@@ -289,7 +300,7 @@ int main() {
     store i32 %v, ptr %p
     ret void
   })", "call void @copy(ptr @g, i32 1)", [](auto &w, auto &, auto &) {
-    assert(w.usesMappedRoots && w.pointerRoots.empty() && w.mayCopyInitialisation);
+    assert(w.usesMappedRoots && w.pointerRoots.empty());
   });
   inspect(Step + R"(define void @private(ptr %p) {
     %local = alloca i32
