@@ -6537,6 +6537,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
                             : nullptr;
         StringRef name = callee ? callee->getName() : StringRef();
+        // Walk strcpy's byte loop as ordinary shared accesses. InstCombine
+        // could otherwise replace it with one indivisible wide store.
+        if (name == "strcpy" && callee->isDeclaration())
+          call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
         // lowers field GEPs to byte offsets. Only this typed case can skip
         // an unused default initialization in a pre-spawn query.
@@ -6556,14 +6560,15 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
                                       "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
-                                      "pthread_cond_init", "pthread_cond_wait", "pthread_cond_timedwait",
+                                      "pthread_mutex_destroy", "pthread_cond_init",
+                                      "pthread_cond_wait", "pthread_cond_timedwait",
                                       "pthread_cond_signal", "pthread_cond_broadcast",
                                       "pthread_barrier_init", "pthread_barrier_wait", "pthread_once"}, name)) ||
             (name == "free" && !memtrack) ||
             is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory",
                                      "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
-                                     "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
+                                     "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
           unsupported.push_back(&i);
       }
     }
