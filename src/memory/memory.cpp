@@ -3285,16 +3285,41 @@ bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term gu
     return true;
   // load() may have selected the non-null arm of a stored allocation
   // result. Compare its tag under the same header guard.
-  Term tag = readByte(st, slot).prov, c, x, y;
-  while (!t.isTrue(t.eq(tag, object(value)))) {
-    if (!guard || !t.projectedChoice(tag, c, x, y))
+  for (unsigned i = 0; i < ptrBits / 8; ++i) {
+    Term tag = readByte(st, bytePtr(slot, i)).prov, c, x, y;
+    while (!t.isTrue(t.eq(tag, object(value)))) {
+      if (!guard || !t.projectedChoice(tag, c, x, y))
+        return false;
+      if (t.entails(guard, c))
+        tag = x;
+      else if (t.entails(guard, t.lnot(c)))
+        tag = y;
+      else
+        return false;
+    }
+  }
+  return true;
+}
+
+bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
+                            SmallVectorImpl<Term> &values) {
+  auto src = key(slot);
+  if (!src || fieldOwners.count(src->first))
+    return false;
+  for (auto [dest, value] : stores) {
+    auto dst = key(dest);
+    if (!dst || fieldOwners.count(dst->first))
       return false;
-    if (t.entails(guard, c))
-      tag = x;
-    else if (t.entails(guard, t.lnot(c)))
-      tag = y;
-    else
+    if (dst->first != src->first)
+      continue;
+    if (fieldStorage.count(dst->first) || shifts.lookup(dst->first))
       return false;
+    auto [lo, hi] = std::minmax(src->second, dst->second);
+    if (hi - lo >= ptrBits / 8)
+      continue;
+    if (hi != lo || !value)
+      return false;
+    values.push_back(value);
   }
   return true;
 }

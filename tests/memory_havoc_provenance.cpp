@@ -74,6 +74,18 @@ int main() {
     mem.store(st, a, t.bv(0, 32), word);
     mem.store(st, b, t.bv(0, 32), word);
     mem.store(st, other, t.bv(0, 32), word);
+    // A later byte can lose provenance without changing the address.
+    assert(mem.stablePointerSource(st, p, a));
+    auto mixed = st;
+    auto bytes = mem.eventBytes(mixed, p, bits / 8);
+    bytes.back().prov = mem.object(b);
+    mem.eventBytes(mixed, p, bytes);
+    assert(!mem.stablePointerSource(mixed, p, mem.load(mixed, p, ptr)));
+    llvm::SmallVector<Term, 2> values;
+    assert(mem.possibleStores(p, {{p, b}, {q, a}}, values));
+    assert(values.size() == 1 && values.front() == b);
+    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, values));
+    assert(!mem.possibleStores(p, {{p, {}}}, values));
     auto entry = st;
     mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
     Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);

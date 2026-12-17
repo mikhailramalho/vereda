@@ -388,6 +388,10 @@ public:
   struct HeaderStore {
     encode::Term slot, value;
   };
+  // Enumerate complete last writers of a concrete pointer slot. Refuse
+  // partial overlaps, projected storage and unconstrained writers.
+  bool possibleStores(encode::Term slot, llvm::ArrayRef<HeaderStore> stores,
+                      llvm::SmallVectorImpl<encode::Term> &values);
   void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
                    llvm::ArrayRef<HeaderRange> ranges = {},

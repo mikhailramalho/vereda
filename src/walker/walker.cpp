@@ -144,6 +144,7 @@ struct FunctionInfo {
   DenseMap<std::pair<const Loop *, const BasicBlock *>, unsigned> regionIndex;
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
+  DenseMap<const Loop *, std::unique_ptr<analysis::HeaderWrites>> headerEffects;
   DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
   DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
   std::optional<DenseSet<const DILocalVariable *>> pointerHolders;
@@ -5679,6 +5680,20 @@ private:
     }
   }
 
+  // The IR effect inventory is independent of the cut. Bind addresses
+  // and check their contents anew on every entry, including after failure.
+  const analysis::HeaderWrites &headerEffects(FunctionInfo &fi, Loop *l) {
+    auto &cached = fi.headerEffects[l];
+    if (!cached)
+      cached = std::make_unique<analysis::HeaderWrites>(analysis::headerWrites(*l));
+    return *cached;
+  }
+
+  memory::Memory::HeaderStore headerStore(const analysis::HeaderWrites::Assignment &store) {
+    Term slot = mem.advance(enc.value(store.base), t.bv(store.offset, mem.pointerBits()));
+    return {slot, isa<CallBase>(store.value) ? Term{} : enc.value(store.value)};
+  }
+
   // Preserve the prefix's SSA bindings and memory outside the complete
   // may-write set. Speculate on fixed slots only if the memory stage
   // validates disjointness from the complete union before any havoc.
@@ -5687,7 +5702,7 @@ private:
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
-    auto writes = analysis::headerWrites(*l);
+    auto writes = headerEffects(fi, l);
     SmallVector<Term, 8> roots;
     SmallVector<std::pair<Term, ArrayRef<Prefix>>, 2> narrowed;
     for (const Value *root : writes.roots) {
@@ -5732,13 +5747,11 @@ private:
     }
     SmallVector<Term, 4> slots;
     SmallVector<memory::Memory::HeaderStore, 4> stores;
-    for (auto [base, offset, value] : writes.assignments) {
+    for (const auto &assignment : writes.assignments) {
       if (writes.external || writes.releases || opts.uninitCheck)
-        roots.push_back(enc.value(base));
-      else {
-        Term slot = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
-        stores.push_back({slot, isa<CallBase>(value) ? Term{} : enc.value(value)});
-      }
+        roots.push_back(enc.value(assignment.base));
+      else
+        stores.push_back(headerStore(assignment));
     }
     for (auto [base, offset, load] : writes.slots) {
       Term slot;
@@ -5837,6 +5850,17 @@ private:
     if (opts.induction && !requireLinkRank)
       return headerState(fi, l, st);
     DenseMap<const PHINode *, SmallVector<Term, 4>> pointerValues;
+    // A complete set of whole-slot assignments bounds every intermediate
+    // read, even when a branch skips a store or stores precede the read.
+    SmallVector<memory::Memory::HeaderStore, 4> assignments;
+    if (requireLinkRank) {
+      const auto &effects = headerEffects(fi, l);
+      if (!effects.unknown && !effects.external && !effects.releases &&
+          !effects.implicitWrites && effects.roots.empty() && effects.slots.empty() &&
+          effects.ranges.empty())
+        for (const auto &assignment : effects.assignments)
+          assignments.push_back(headerStore(assignment));
+    }
     bool pointerPhi = false;
     struct LoadedSlot {
       Term pointer, value;
@@ -6016,7 +6040,18 @@ private:
             Term slot = mem.ptr(mem.object(p), t.bv(start.trunc(bits)));
             memory::State copy = st;
             Term value = mem.load(copy, slot, phi.getType());
-            linkSlots.push_back({slot, value, phi.getType()});
+            SmallVector<Term, 4> alternatives;
+            if (!assignments.empty() && !mem.possibleStores(slot, assignments, alternatives))
+              throw Unsupported("a pointer load without complete store alternatives");
+            if (alternatives.empty())
+              linkSlots.push_back({slot, value, phi.getType()});
+            else if (!mem.stablePointerSource(copy, slot, value, guard))
+              throw Unsupported("a pointer load with allocation-dependent provenance");
+            for (Term alternative : alternatives) {
+              if (rank)
+                graph.edge(p, alternative);
+              include(alternative, "stored pointer");
+            }
             if (rank)
               graph.edge(p, value);
             include(value, "loaded link");
@@ -6091,12 +6126,12 @@ private:
           }
     }
     analysis::LoopWrites writes = analysis::loopWrites(*l);
-    // Escaping storage still needs the concrete unwinding check. A fixed
-    // pointer assignment to an unexposed slot can use shared header havoc.
+    // Exposure alone cannot add writers when the complete effect set
+    // consists of assignments to fixed global slots and fresh storage.
     for (const Value *object : writes.objects) {
       if (auto *a = dyn_cast<AllocaInst>(object); a && !current(fi.li, a, l))
         throw Unsupported("a loop transition writing an alloca made in another loop");
-      if (exposed(object))
+      if (assignments.empty() && exposed(object))
         throw Unsupported("a loop transition writing an exposed object");
     }
     HeaderRefinements facts;
@@ -6192,8 +6227,8 @@ private:
     }
     memory::State after = st;
     auto pre = headerState(fi, l, after, &facts);
-    // Validate complete link pointers against all shared header effects,
-    // including field aliases and calls, before using the certificate.
+    // Slots without a complete set of alternative values must survive
+    // shared header havoc unchanged, including field aliases and calls.
     for (const LoadedSlot &slot : linkSlots) {
       memory::State copy = after;
       if ((nullableLinks || requireLinkRank) &&
