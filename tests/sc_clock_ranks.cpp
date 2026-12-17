@@ -34,7 +34,7 @@ int main() {
            camada::CheckResult::UNSAT);
   }
   // A thread-exclusive RMW reads the previous enabled value before
-  // updating it. A foreign access to a different cell may tie its clock.
+  // updating it. A foreign access to a different cell may tie its rank.
   for (bool enabled : {false, true}) {
     camada::BitwuzlaSolver s;
     encode::Terms t(s);
@@ -50,10 +50,48 @@ int main() {
         {Event::Read, 0, 1, t.boolean(true), b, x, after, 32},
         {Event::Write, 1, 2, t.boolean(true), c, y, t.bv(9, 32), 32}};
     ledger.events.front().readValue = before;
-    t.addConstraint(t.eq(a, c));
+    t.addConstraint(t.eq(t.extract(a, 63, 1), t.extract(c, 63, 1)));
     concurrency::sequentiallyConsistent(t, ledger);
-    auto expected = t.eq(after, t.bv(enabled ? 8 : 7, 32));
+    auto expected = t.land(t.ult(a, c), t.eq(after, t.bv(enabled ? 8 : 7, 32)));
     if (enabled) expected = t.land(expected, t.eq(before, t.bv(7, 32)));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
+  // A write at the same rank blocks initialization exactly when its
+  // thread id is lower. Force both directions of the tie.
+  for (unsigned writer : {0u, 1u}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    ledger.initial = {{x, t.bv(0, 32), 32}};
+    ledger.events = {
+        {Event::Write, writer, 0, t.boolean(true), t.bv(2 + writer, 64), x, t.bv(7, 32), 32},
+        {Event::Read, 1 - writer, 1, t.boolean(true), t.bv(3 - writer, 64), x, read, 32}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(read, t.bv(writer == 0 ? 7 : 0, 32));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
+  // Three threads need two tag bits. Force the source to the top rank
+  // and let the reader follow at the same rank, ordered by its tag.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    for (unsigned i = 0; i < 3; ++i)
+      ledger.events.push_back({i == 0 ? Event::Local : i == 1 ? Event::Write : Event::Read,
+          i, i, t.boolean(true), t.symbol("clock_" + std::to_string(i), s.mkBVSort(64)),
+          x, i == 2 ? read : t.bv(7, 32), 32});
+    t.addConstraint(t.eq(ledger.events[1].clock, t.bv(13, 64)));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.land(t.eq(ledger.events[2].clock, t.bv(14, 64)),
+                           t.eq(read, t.bv(7, 32)));
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
            camada::CheckResult::SAT);
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
