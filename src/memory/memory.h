@@ -2,18 +2,17 @@
 // section 4.4). A pointer is one bitvector: a 32-bit object id above a
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
-// Each object has a symbolic base address, above the previous object's end
-// with a gap of at least one byte; addresses matter only for ptrtoint,
+// Each symbolic base is above the previous object's one-past address in
+// its range. Addresses matter only for ptrtoint,
 // inttoptr, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
 //
 // Object 0, at base 0, is null at offset 0 and the memory outside the
-// program at any other (issue #137): its offset is the address. No object
-// and no address Vereda makes up for the outside lies in the first page,
-// below FirstPage, so an access there, at an address the program made from
-// an integer, is invalid (garbage). A pointer
-// the program did not make (a call without a body returns one, main gets
+// program at any other (issue #137): its offset is the address. Only heap objects
+// can start in the first page. An address there that decodes to object 0
+// is invalid for dereference. A pointer the program did not make
+// (a call without a body returns one, main gets
 // argv, a nondet or undef pointer) is an integer address converted to a
 // pointer, and fromAddress gives an object only if the program exposed its
 // address (stored it, passed it on, converted it to an integer, compared it:
@@ -127,7 +126,7 @@ public:
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
   struct LayoutMark {
-    encode::Term end, bases, sizes;
+    encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
@@ -416,7 +415,7 @@ public:
   };
   InvalidFree invalidFree(const State &st, encode::Term p);
   // Where p was read from bytes of a heap or stack object that nothing
-  // wrote and is not null, or is in the first page but not null, or is a
+  // wrote and is not null, or names no object in the first page, or is a
   // program-supplied address naming no object: dereferencing it is undefined.
   encode::Term garbage(encode::Term p);
   bool mayHoldGarbage(uint64_t o) const;
@@ -686,6 +685,8 @@ private:
     const llvm::DIType *rootDebugType = nullptr;
   };
 
+  void place(const Object &o, encode::Term reused, encode::Term past = {});
+
   encode::Terms &t;
   camada::SMTSolver &s;
   const llvm::DataLayout &dl;
@@ -697,7 +698,8 @@ private:
   bool allBaseRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
-  encode::Term end;      // first address after the last object
+  encode::Term end, lowEnd; // one past the last object in each range
+  encode::Term firstHigh, emptyHigh; // first ordinary base and whether absent
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
@@ -773,11 +775,11 @@ private:
   // observing their identity requires a separate coverage obligation.
   llvm::SmallVector<uint64_t, 2> history;
   encode::Term headerTag(encode::Term choice);
-  // A pointer a load or outsideAddress made -> where it is in the first
-  // page, which they know: the environment's never is, nor a stored null.
+  // Cached firstPage conditions for loaded and outside pointers.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> firstPageOf;
   // Where p is a nonnull address supplied by the program that names no
-  // object, or is in the first page. With noObjectOnly, only the former.
+  // object, or an unmatched nonzero address in the first page. With
+  // noObjectOnly, only the former.
   encode::Term firstPage(encode::Term p, bool noObjectOnly = false);
   // The no-object condition from address decoding, kept through arithmetic,
   // stores and rewrites. Addresses need not be literals.

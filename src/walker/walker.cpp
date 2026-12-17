@@ -1940,6 +1940,8 @@ public:
     // Keep unsupported storage outside the encoding. For valid-memsafety,
     // bounds and lifetime violations within that domain are property failures.
     // Other properties still require proof of safe access for admission.
+    std::vector<Term> heapInvalid;
+    auto &accessInvalid = threadHeap.empty() ? synchronizationInvalid : heapInvalid;
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
       Term object = mem.object(access.pointer);
@@ -1992,22 +1994,31 @@ public:
       }
       for (const auto &object : syncObjects)
         valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
-      synchronizationInvalid.push_back(t.land(access.guard, t.lnot(valid)));
+      accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
     for (auto [guard, pointer] : threadPointers)
-      synchronizationInvalid.push_back(t.land(guard,
+      accessInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
     if (opts.dataRaceCheck)
       checkDataRaces();
+    auto rejectInvalid = [&](Term invalid) {
+      if (t.isFalse(invalid)) return;
+      if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
+        throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+    };
+    // Heap accesses can share a symbolic address and allocation clock.
+    // Prove their admission conditions separately in the same solver so
+    // it need not search a disjunction of unrelated offsets. Start with
+    // pointer escapes and work back through the accesses producing them.
+    for (Term condition : llvm::reverse(heapInvalid))
+      rejectInvalid(condition);
     Term invalid = t.boolean(false);
     for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
     if (!atomicBalanced)
       for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
-    if (!t.isFalse(invalid) && encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) !=
-                                camada::CheckResult::UNSAT)
-      throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+    rejectInvalid(invalid);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
