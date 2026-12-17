@@ -2544,7 +2544,8 @@ static int run(int argc, char **argv) {
           llvm::any_of(retired, [](bool done) { return !done; }) &&
           hasSafetyStep()) {
         additionalRecurrences = true;
-        auto extra = vereda::analysis::reachableCandidates(*fn, true);
+        auto extra = vereda::analysis::reachableCandidates(
+            *fn, true, false, {property == Property::UnreachCall, multiProperty});
         auto relevantHeader = [&](const auto &c) {
           for (size_t j = 0; j < stepHeaders.size(); ++j)
             if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&

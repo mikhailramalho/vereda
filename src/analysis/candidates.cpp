@@ -20,6 +20,7 @@
 #include <llvm/IR/DebugProgramInstruction.h>
 #include <llvm/Support/KnownBits.h>
 #include <llvm/Support/Path.h>
+#include <map>
 #include <tuple>
 #include <set>
 
@@ -628,14 +629,14 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   // eligibility for globals and phis. These scalar proposals select operands
   // only: they are never assumed here or by the reachable base check.
   SmallPtrSet<const Value *, 16> bounded;
-  std::set<std::pair<const BasicBlock *, const Value *>> varyingAtHeader;
+  std::map<std::pair<const BasicBlock *, const Value *>, const Candidate *> varyingAtHeader;
   for (const Candidate &c : scalarCandidates)
     if (c.terms.size() == 1 && c.terms.front().second.isOne() &&
         !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
         !c.allowed.front().isFullSet()) {
       bounded.insert(c.terms.front().first);
       if (c.allowed.size() > 1 || !c.allowed.front().isSingleElement())
-        varyingAtHeader.emplace(c.header, c.terms.front().first);
+        varyingAtHeader.try_emplace({c.header, c.terms.front().first}, &c);
     }
   SmallPtrSet<Function *, 16> reachable;
   SmallVector<Function *, 16> work{&entry};
@@ -775,17 +776,36 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
           pairs.emplace(a, b);
   }
   std::vector<Candidate> out;
+  std::set<std::tuple<const BasicBlock *, const Value *, const Value *>> exclusions;
   auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
                      const std::vector<APInt> &constants) {
-    if (nestedHeaders.contains(header) ||
-        !varyingAtHeader.contains({header, left}) ||
-        !varyingAtHeader.contains({header, right}) ||
+    auto a = varyingAtHeader.find({header, left});
+    auto b = varyingAtHeader.find({header, right});
+    if (nestedHeaders.contains(header) || a == varyingAtHeader.end() || b == varyingAtHeader.end() ||
         (isa<PHINode>(left) && !live.contains(left)) ||
         (isa<PHINode>(right) && !live.contains(right)))
       return;
     unsigned width = left->getType()->isIntegerTy()
                          ? left->getType()->getIntegerBitWidth()
                          : cast<GlobalVariable>(left)->getValueType()->getIntegerBitWidth();
+    // Independent exclusions can survive even when a joint interval
+    // includes an unreachable component. Check each literal separately
+    // and test whether the two cells can coincide under wrapping.
+    APInt one(width, 1);
+    if (exclusions.emplace(header, left, nullptr).second)
+      for (const APInt &c : constants)
+        out.push_back({header, {{left, one}}, {ConstantRange(c).inverse()}});
+    if (!exclusions.contains({header, right, left})) {
+      exclusions.emplace(header, left, right);
+      // Avoid checking a redundant disequality for disjoint scalar ranges.
+      if (any_of(a->second->allowed, [&](const ConstantRange &l) {
+            return any_of(b->second->allowed, [&](const ConstantRange &r) {
+              return !l.intersectWith(r).isEmptySet();
+            });
+          }))
+        out.push_back({header, {{left, one}, {right, -one}},
+                       {ConstantRange(APInt(width, 0)).inverse()}});
+    }
     APInt low = constants.front(), high = constants.back();
     if (high.isMaxSignedValue())
       return;
