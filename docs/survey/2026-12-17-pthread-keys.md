@@ -8,6 +8,12 @@ walked, each use must follow a matching creation and precede deletion in
 the sequentially consistent schedule. A possible invalid use makes the
 encoding unavailable. Deletion itself never invokes the destructor.
 
+Each creation chooses zero, EAGAIN (11) or ENOMEM (12). Only success
+writes the destination and starts a key lifetime. Each assignment
+chooses zero or ENOMEM and updates the association only on success.
+These positive errors are returned directly. Both calls use the same
+choice for the return value and the effect of that invocation.
+
 A worker return or `pthread_exit` starts cleanup before the thread ends,
 so a join observes callback effects. Ordinary return from main ends the
 process without cleanup. Each pass chooses a permutation of keys with
@@ -22,24 +28,33 @@ All four ILP32 checks finished within the 60 second limit.
 
 | Task | Property | Before | After | Seconds |
 | --- | --- | --- | --- | --- |
-| tls_basic | unreach-call | UNKNOWN | TRUE | 0.145 |
-| tls_destructor_worker | unreach-call | UNKNOWN | FALSE_REACH | 0.065 |
-| tls_destructor_worker | no-data-race | UNKNOWN | TRUE | 0.065 |
-| tls_destructor_worker | valid-memsafety | UNKNOWN | TRUE | 0.083 |
+| tls_basic | unreach-call | UNKNOWN | FALSE_REACH | 0.083 |
+| tls_destructor_worker | unreach-call | UNKNOWN | FALSE_REACH | 0.036 |
+| tls_destructor_worker | no-data-race | UNKNOWN | TRUE | 0.038 |
+| tls_destructor_worker | valid-memsafety | UNKNOWN | TRUE | 0.055 |
 
-The 74 focused thread regressions passed. Both pairs of safe and failing
-tests agreed with native ASan and UBSan runs at both widths, including
-variants exchanging worker return and `pthread_exit`. Each assertion
-requiring one particular order has a counterexample in the model.
-The native runs observed creation order. A separate use after deletion
-gave UNKNOWN.
+The last three results agree with the expected verdicts. The first
+differs from the expected TRUE. The source asserts success for creation
+and both assignments. The trace reaches the first error check with
+ENOMEM from creation. Native ILP32 execution passed normally and reached
+the error when a linker wrapper forced either creation error or ENOMEM
+on the second assignment. Benchmark metadata is unchanged.
+
+All 397 focused thread and SC regressions passed.
+All eight TLS fixtures agreed with native ASan and UBSan runs at 32 and
+64 bits. The three failure-only tests passed with ordinary calls and
+failed at the intended assertion with each corresponding error forced.
+The safe fixture checked private and shared output preservation and
+confirmed that after a failed replacement both the getter and destructor
+saw the old value. Order and iteration tests assume successful calls
+explicitly. The existing setup regression now proves that creation
+returns only one of the three permitted codes.
 
 ## Limits
 
-The model assumes successful allocation with fresh opaque 32-bit keys
-and successful assignment. It does not simulate resource exhaustion or
-numeric key recycling. Dynamic destructor targets, creation during
-cleanup, recursive thread exit and uses of keys whose creators have yet
-to be walked remain outside the encoding.
+Successful creations receive fresh opaque 32-bit keys. The model does
+not recycle numeric identities. Dynamic destructor targets, creation
+during cleanup, recursive thread exit and uses of keys whose creators
+have yet to be walked remain outside the encoding.
 
 Follow-up issues: #2118

@@ -1325,7 +1325,7 @@ public:
   // Key identities are process-wide. Only the guarded value is reset when
   // the walker advances to the next thread.
   struct SpecificKey {
-    Term id, value;
+    Term id, value, created;
     size_t creation;
     Function *destructor;
   };
@@ -1347,7 +1347,7 @@ public:
       for (size_t i = 0; i < use.known; ++i) {
         const auto &created = events.events[keys[i].creation];
         live = t.lor(live, t.land(t.eq(use.id, keys[i].id),
-            t.land(created.guard, t.ult(created.clock, at.clock))));
+            t.land(keys[i].created, t.ult(created.clock, at.clock))));
       }
       for (auto &del : keyUses) {
         if (!del.erase || del.event == use.event) continue;
@@ -1375,6 +1375,18 @@ public:
       throw Unsupported("invalid pthread key signature");
     Term arg = enc.value(c.getArgOperand(0));
     Term result = get ? mem.null() : t.bv(0, 32);
+    // One outcome per call controls both the return code and all effects.
+    // pthread errors are positive Linux ABI values, independent of errno.
+    Term success = t.boolean(true);
+    if (create || set) {
+      success = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_success");
+      Term error = t.bv(12, 32); // ENOMEM
+      if (create)
+        error = t.ite(enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_eagain"),
+                      t.bv(11, 32), error); // EAGAIN
+      result = t.ite(success, result, error);
+    }
+    Term update = t.land(guard, success);
     if (create) {
       auto *callback = c.getArgOperand(1)->stripPointerCasts();
       auto *fn = dyn_cast<Function>(callback);
@@ -1384,16 +1396,21 @@ public:
         throw Unsupported("dynamic pthread key destructor or creation during cleanup");
       Term id = enc.fresh(type, "sc_key");
       for (auto &key : keys) t.addConstraint(t.lnot(t.eq(id, key.id)));
-      keys.push_back({id, mem.null(), currentEvent, fn});
-      accessChecks(c, guard, arg, type, st);
-      if (privateAddress(arg)) mem.store(st, arg, id, type);
-      else threadAccess(c, arg, type, id, true, guard, st);
+      keys.push_back({id, mem.null(), update, currentEvent, fn});
+      accessChecks(c, update, arg, type, st);
+      if (privateAddress(arg)) {
+        memory::State written = st;
+        mem.store(written, arg, id, type);
+        st = mem.merge({{success, &written}, {t.lnot(success), &st}});
+      } else {
+        threadAccess(c, arg, type, id, true, update, st);
+      }
     } else {
       keyUses.push_back({arg, {}, currentEvent, keys.size(), !get && !set});
       for (auto &key : keys) {
         Term same = t.eq(arg, key.id);
         if (get) result = t.ite(same, key.value, result);
-        if (set) key.value = t.ite(t.land(guard, same), enc.value(c.getArgOperand(1)), key.value);
+        if (set) key.value = t.ite(t.land(update, same), enc.value(c.getArgOperand(1)), key.value);
       }
       specificWritten |= set;
     }

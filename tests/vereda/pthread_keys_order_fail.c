@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <pthread.h>
 
+extern void __VERIFIER_assume(int);
+
 static pthread_key_t a, b;
 static int first, second, order;
 
@@ -13,15 +15,15 @@ static void cleanup(void *value) {
 }
 
 static void *worker(void *arg) {
-  pthread_setspecific(a, &first);
-  pthread_setspecific(b, &second);
+  __VERIFIER_assume(pthread_setspecific(a, &first) == 0);
+  __VERIFIER_assume(pthread_setspecific(b, &second) == 0);
   return 0;
 }
 
 int main(void) {
   pthread_t t;
-  pthread_key_create(&a, cleanup);
-  pthread_key_create(&b, cleanup);
+  __VERIFIER_assume(pthread_key_create(&a, cleanup) == 0);
+  __VERIFIER_assume(pthread_key_create(&b, cleanup) == 0);
   pthread_create(&t, 0, worker, 0);
   pthread_join(t, 0);
   assert(order == 21);

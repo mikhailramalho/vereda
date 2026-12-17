@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// An unsupported TLS return must not become an invented assertion failure.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// Key creation returns zero or one of the two resource errors.
 #include <pthread.h>
 #include <errno.h>
 #include "../concurrency_native.h"
