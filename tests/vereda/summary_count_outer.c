@@ -13,6 +13,3 @@ int main(void) {
   __VERIFIER_assert(i == n);
   return 0;
 }
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

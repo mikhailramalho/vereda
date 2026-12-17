@@ -5275,6 +5275,16 @@ private:
     if (!sum.element && !sum.fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
+    // With no store, no load or call (they have checks) and no exit but
+    // the header's, an iteration has nothing to walk: the loop is only its
+    // header's values after the last one. Its inner loops are not walked
+    // either: they need only end, after the count SCEV used for those values.
+    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
+                any_of(l->blocks(), [](BasicBlock *bb) {
+                  return any_of(*bb, [](Instruction &i) {
+                    return isa<LoadInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
+                  });
+                });
     SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
     for (Function *f : sum.nestedCallees)
       for (Loop *inner : info(*f).li)
@@ -5285,6 +5295,12 @@ private:
       // the representative index that can be reused at every element.
       if (is_contained(opts.abstractInner, sub->getHeader()))
         return false;
+      if (!walk) {
+        if (isa<SCEVCouldNotCompute>(loops.scev().getBackedgeTakenCount(sub)))
+          return false;
+        nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
+        continue;
+      }
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
@@ -5342,15 +5358,6 @@ private:
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
     if (const APInt *n = t.constant(trips); !sum.element && !sum.fold && n && n->ule(UnrolledChecks))
       return false;
-    // With no store, no call (every check is one) and no exit but the
-    // header's, an iteration has nothing to walk: the loop is only its
-    // header's values after the last one.
-    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
-                any_of(l->blocks(), [](BasicBlock *bb) {
-                  return any_of(*bb, [](Instruction &i) {
-                    return isa<CallBase>(i) && !isa<IntrinsicInst>(i);
-                  });
-                });
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
@@ -5370,13 +5377,17 @@ private:
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
     }
+    ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if (v == sum.fold)
         return n == trips ? folded : t.bv(0, folded.width());
-      return se.isSCEVable(v->getType()) ? evaluate(frame, fi, se.getSCEV(v), l, n)
-                                      : Term();
+      return se.isSCEVable(v->getType())
+                 ? evaluate(frame, fi,
+                            SCEVParameterRewriter::rewrite(se.getSCEV(v), se, recurrences),
+                            l, n)
+                 : Term();
     };
     for (PHINode &phi : header->phis()) {
       if (walk)
@@ -6467,26 +6478,29 @@ private:
           auto it = frame.iteration.find(ar->getLoop());
           n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
         }
-        if (ar->getNumOperands() > 3 || !n || (pointer && !ar->isAffine()))
+        if (!n || (pointer && !ar->isAffine()))
           return {};
         Term start = ops[0], step = ops[1];
         if (pointer)
           res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
         else {
           res = t.add(start, t.mul(step, enc.resize(n, w, false)));
-          if (ar->getNumOperands() == 3) {
-            // C(n,2) needs one more bit of n than its result: truncating n
-            // to w bits first loses the high bit after division by two.
-            // Divide the even factor before multiplying, so multiplication
-            // may wrap without changing the low w bits of the exact sum.
-            Term wide = enc.resize(n, w + 1, false);
-            Term prev = t.sub(wide, t.bv(1, w + 1));
-            Term two = t.bv(2, w + 1);
-            Term even = t.eq(t.urem(wide, two), t.bv(0, w + 1));
-            Term a = t.ite(even, t.udiv(wide, two), wide);
-            Term b = t.ite(even, prev, t.udiv(prev, two));
-            Term choose = enc.resize(t.mul(a, b), w, false);
-            res = t.add(res, t.mul(ops[2], choose));
+          // Operand j weighs C(n,j), as in ScalarEvolution's
+          // BinomialCoefficient: the product n(n-1)...(n-j+1) needs one more
+          // bit of n than its result for each factor 2 of j!; shift those
+          // out, then multiply by the inverse of j!'s odd part mod 2^w.
+          for (unsigned j = 2; j < ops.size(); ++j) {
+            APInt odd(w, 1);
+            unsigned twos = 0;
+            for (unsigned f = 2; f <= j; ++f) {
+              twos += countr_zero(f);
+              odd *= f >> countr_zero(f);
+            }
+            Term wide = enc.resize(n, w + twos, false), product = wide;
+            for (unsigned f = 1; f < j; ++f)
+              product = t.mul(product, t.sub(wide, t.bv(f, w + twos)));
+            Term choose = t.extract(product, w + twos - 1, twos);
+            res = t.add(res, t.mul(ops[j], t.mul(choose, t.bv(odd.multiplicativeInverse()))));
           }
         }
         break;
