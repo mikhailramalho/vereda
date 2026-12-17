@@ -310,8 +310,10 @@ static bool promoteFixedCells(Function &f) {
     struct Cell {
       SmallVector<LoadInst *, 4> loads;
       SmallVector<StoreInst *, 4> stores;
+      SmallVector<StoreInst *, 2> partial;
     };
     SmallDenseMap<uint64_t, Cell, 4> cells;
+    SmallVector<std::pair<uint64_t, StoreInst *>, 8> fixedStores;
     unsigned bits = dl.getIndexSizeInBits(0);
     struct Address {
       Value *ptr;
@@ -366,17 +368,22 @@ static bool promoteFixedCells(Function &f) {
                    store && store->getPointerOperand() == ptr && store->isSimple()) {
           access = store->getValueOperand()->getType();
           if (variableBits == bits)
-            cells[offset.getZExtValue()].stores.push_back(store);
+            fixedStores.emplace_back(offset.getZExtValue(), store);
           else
             variableAccesses.push_back(address);
         } else {
           return false;
         }
-        if ((type && type != access) || !access->isIntegerTy() ||
-            access->getIntegerBitWidth() % 8)
+        if (!access->isIntegerTy() || access->getIntegerBitWidth() % 8)
           return false;
-        type = access;
-        uint64_t bytes = type->getIntegerBitWidth() / 8;
+        // Loads and variable accesses determine the cell width. Classify
+        // fixed stores once that width is known, independent of use order.
+        if (variableBits != bits || isa<LoadInst>(user)) {
+          if (type && type != access)
+            return false;
+          type = access;
+        }
+        uint64_t bytes = access->getIntegerBitWidth() / 8;
         if (offset.urem(bytes))
           return false;
         if (variableBits == bits ? bytes > size->getFixedValue() - offset.getZExtValue()
@@ -390,10 +397,26 @@ static bool promoteFixedCells(Function &f) {
       Address address = addresses.pop_back_val();
       valid = collect(address);
     }
+    if (!valid || !type)
+      continue;
+    uint64_t width = type->getIntegerBitWidth() / 8;
+    for (auto [offset, store] : fixedStores) {
+      uint64_t bytes = store->getValueOperand()->getType()->getIntegerBitWidth() / 8;
+      uint64_t within = offset % width;
+      if (bytes > width - within) {
+        valid = false;
+        break;
+      }
+      Cell &cell = cells[offset - within];
+      if (bytes == width)
+        cell.stores.push_back(store);
+      else
+        cell.partial.push_back(store);
+    }
     if (!valid)
       continue;
     for (auto &[offset, cell] : cells) {
-      // All accesses have the same width and alignment. A matching residue
+      // Variable accesses span exactly one aligned cell. A matching residue
       // may alias: retain that cell in memory. Include reads, since they must
       // still observe writes to the cell. A different residue proves
       // disjointness for every value of every variable index.
@@ -404,7 +427,14 @@ static bool promoteFixedCells(Function &f) {
       // Every read must follow a write in the same lifetime. Reject a
       // possible path from an end to a read, even across a loop backedge.
       if (cell.loads.empty() || !any_of(cell.stores, [&](StoreInst *store) {
-            return all_of(starts, [&](Instruction *s) { return dt.dominates(s, store); }) &&
+            // If the full store does not dominate a partial write, some path
+            // reaches that write without it. Every continuation to a load
+            // must therefore cross the full store, which dominates the load.
+            // Leave these unobservable partial writes on the original object.
+            return all_of(cell.partial, [&](StoreInst *part) {
+                     return dt.isReachableFromEntry(part->getParent()) && !dt.dominates(store, part);
+                   }) &&
+                   all_of(starts, [&](Instruction *s) { return dt.dominates(s, store); }) &&
                    all_of(cell.loads, [&](LoadInst *load) { return dt.dominates(store, load); });
           }) || any_of(ends, [&](Instruction *end) {
             return any_of(cell.loads, [&](LoadInst *load) {
