@@ -28,3 +28,5 @@ Times and peak memory are single verifier readings.
 
 The interior byte reset in termination_private_cell_interior_false
 keeps the loop running on both targets. Both versions return UNKNOWN.
+
+Follow-up issues: none
