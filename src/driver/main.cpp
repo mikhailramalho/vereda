@@ -465,6 +465,7 @@ static std::string checkFamilies(const Module &m) {
 }
 
 struct BMCState {
+  bool allSchedules = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
@@ -1316,8 +1317,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, bool sequentialThreadPrefix = false) {
-  const Function *spawn = fn.getParent()->getFunction("pthread_create");
-  const bool threaded = spawn && !spawn->use_empty() && !sequentialThreadPrefix;
+  const bool threaded = vereda::walker::hasThreads(*fn.getParent()) && !sequentialThreadPrefix;
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1403,6 +1403,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     if (kInduction && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
+    walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
     // checks to request another bound; explicit bounded prefix walks assume it.
@@ -1418,9 +1419,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     symbols = enc.symbolCount();
     if (e) {
       walked();
-      const Function *create = fn.getParent()->getFunction("pthread_create");
-      if (!sequentialThreadPrefix && create && !create->use_empty() &&
-          property != Property::Termination) {
+      if (threaded && property != Property::Termination) {
         info() << "Thread encoding unavailable: " << toString(std::move(e))
                << "; checking sequential prefixes before spawn\n";
         // A failed SC construction may contain unconstrained shared reads.
@@ -1741,10 +1740,16 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     return BoundTooSmall;
   }
 
-  // A threaded bound exit is a coverage obligation, never a counterexample.
-  // Explicit bounds must retain the same safety rule as incremental BMC.
-  if (!incrementalBMC && threaded && verdict.check && !bug)
-    return finish(unknown("incomplete finite thread-program coverage"));
+  // A complete schedule encoding proves safety only for its ledger. Require
+  // positive evidence for every admission and bound check, even when no
+  // failing check was selected. Reachable incremental cuts deepened above.
+  if (threaded && !bug) {
+    if (!state->allSchedules)
+      return finish(unknown("incomplete thread schedule coverage"));
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (checks[i].isUnwinding() && verdict.status[i] != Status::Holds)
+        return finish(unknown("incomplete finite thread-program coverage"));
+  }
 
   if (!incrementalBMC && verdict.check &&
       verdict.check->property != vereda::checks::Property::NonTermination &&
@@ -1951,7 +1956,9 @@ static int run(int argc, char **argv) {
     return ErrorExit;
   }
 
-  if (property == Property::Termination) {
+  // Sequential proofs cannot discharge the concurrent ledger's obligations.
+  const bool threaded = vereda::walker::hasThreads(**module);
+  if (!threaded && property == Property::Termination) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
@@ -2060,7 +2067,7 @@ static int run(int argc, char **argv) {
     }
   };
 
-  if (property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+  if (!threaded && property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();
     outs() << "\nNo overflow check is left after IR preparation\n\n";
     successful();

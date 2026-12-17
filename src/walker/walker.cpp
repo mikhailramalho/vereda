@@ -46,6 +46,11 @@ using vereda::Unsupported;
 
 namespace vereda::walker {
 
+bool hasThreads(const llvm::Module &module) {
+  const llvm::Function *spawn = module.getFunction("pthread_create");
+  return spawn && !spawn->use_empty();
+}
+
 namespace {
 
 // Test an interval on each possible value of a merged cell. Literal
@@ -392,8 +397,7 @@ public:
         trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
-    const Function *create = m.getFunction("pthread_create");
-    threads = create && !create->use_empty() && !opts.sequentialThreadPrefix;
+    threads = hasThreads(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -1470,7 +1474,7 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
-    concurrency::sequentiallyConsistent(t, events);
+    auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -1538,6 +1542,8 @@ public:
     if (!t.isFalse(invalid) && encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) !=
                                 camada::CheckResult::UNSAT)
       throw Unsupported("invalid shared storage, mutex ownership, initialization or atomic end");
+    if (opts.allSchedules)
+      *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
 
   // The arrivals already captured their roots and graph predicates. Build

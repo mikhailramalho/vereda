@@ -5,7 +5,7 @@
 #include <bit>
 
 namespace vereda::concurrency {
-void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
+ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
   auto events = ledger.events;
   // When all byte ranges are concrete and every overlap is a whole-cell
   // overlap, their bytes necessarily have the same latest source. Coalesce
@@ -175,5 +175,7 @@ void sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
             t.land(t.eq(source, t.bv(0, 64)), matches(init.value))));
     require(r.guard, t.land(choices, t.ult(source, r.clock)));
   }
+  // Rank compression above preserves every order. No round or context cap.
+  return ScheduleCoverage::Complete;
 }
 } // namespace vereda::concurrency
