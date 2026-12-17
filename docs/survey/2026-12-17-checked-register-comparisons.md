@@ -39,8 +39,7 @@ with a 25 second wall limit per run including compilation. Neither
 revision proved any. Cambridge and Needham gave UNKNOWN on both.
 On main all five CAL runs reached the limit during affine analysis.
 With the change cal136 and cal137 returned UNKNOWN and cal97, cal122
-and cal80 reached the limit during affine analysis. The machine also
-ran builds during this sample, so the timeout differences give no
+and cal80 reached the limit during affine analysis. These timeouts give no
 speed comparison. The completed hardware runs logged no new register
 comparisons. This producer relies on a comparison in the prepared IR.
 
