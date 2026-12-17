@@ -194,6 +194,11 @@ struct RecurrentState {
 
 struct Frame {
   DenseMap<const Loop *, RecurrentState> recurrent;
+  struct CycleStart {
+    Term selected;
+    SmallVector<Term, 2> phis;
+  };
+  DenseMap<const Loop *, CycleStart> cycleStarts;
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
@@ -449,15 +454,15 @@ public:
     if (threads) {
       if (opts.property != Property::All && opts.property != Property::UnreachCall &&
           opts.property != Property::NoOverflow && opts.property != Property::NoDataRace &&
-          opts.property != Property::ValidMemSafety)
+          opts.property != Property::ValidMemSafety && !fairTermination())
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
-      if (opts.deadlockCheck && atomicRegions)
-        throw Unsupported("deadlock checking inside atomic regions");
+      if (progressCheck() && atomicRegions)
+        throw Unsupported("thread progress checking inside atomic regions");
       if (atomicRegions)
         for (Function &fn : m)
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
@@ -482,6 +487,9 @@ public:
     if (threads)
       finishThreads();
   }
+
+  bool fairTermination() const { return threads && opts.property == Property::Termination; }
+  bool progressCheck() const { return opts.deadlockCheck || fairTermination(); }
 
   // Every instruction can be the last instruction of a finite safety prefix.
   // Branch arrivals carry this guard, so stops never resume on a later path.
@@ -516,6 +524,31 @@ public:
     currentEvent = events.events.size();
     events.events.push_back({concurrency::Event::Local, trace.thread,
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
+    if (fairTermination()) {
+      // Within the repeated suffix, private state lives in SSA. Keep
+      // allocations, private updates and unmodelled call effects in the stem.
+      bool stem = isa<AllocaInst>(i);
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        const Function *callee = ir::calledFunction(*call);
+        stem = !callee || !(ir::recurrentOverflow(call) ||
+            (callee->isDeclaration() && call->arg_empty() &&
+             callee->getName().starts_with("__VERIFIER_nondet_")) ||
+            is_contained<StringRef>({"pthread_mutex_lock", "pthread_mutex_unlock",
+                                    "pthread_mutex_trylock", "__VERIFIER_assume"},
+                                   callee->getName()));
+      }
+      if (stem)
+        stemOnly.push_back(currentEvent);
+      if (auto *op = dyn_cast<BinaryOperator>(&i)) {
+        if (op->isIntDivRem() && !ir::recurrentDivision(i))
+          excludedSteps.push_back(guard);
+        if (op->isShift()) {
+          Term count = enc.value(op->getOperand(1));
+          excludedSteps.push_back(t.land(guard, t.lnot(t.ult(count,
+              t.bv(count.width(), count.width())))));
+        }
+      }
+    }
     if (!atomicRegions || atomicBalanced) return;
     if (!atomicObject)
       atomicObject = t.symbol("sc_atomic_lock", s.mkBVSort(64));
@@ -797,7 +830,7 @@ public:
       // acquisition is also a legal safety prefix; no blocked run completes.
       e.guard = t.land(guard, t.land(valid, free));
       e.value = t.bv(trace.thread + 1, 64);
-      if (opts.deadlockCheck)
+      if (progressCheck())
         lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(e.guard)), &c});
     } else {
       e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
@@ -818,8 +851,8 @@ public:
   // Opaque POSIX objects use the same SC state namespace as mutexes.
   // Invalid uses are admission obligations, never assumptions of validity.
   Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
-    if (opts.deadlockCheck)
-      throw Unsupported("deadlock checking supports mutexes and joins only");
+    if (progressCheck())
+      throw Unsupported("thread progress checking supports mutexes and joins only");
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
         !c.getType()->isIntegerTy(32))
       throw Unsupported("invalid synchronization signature");
@@ -1377,10 +1410,149 @@ public:
       }
   }
 
+  Term cycleBoundary;
+  std::vector<size_t> stemOnly;
+  std::vector<Term> excludedSteps;
+  std::vector<std::pair<unsigned, Term>> cycleEnds;
+
+  Term cycleCut() {
+    if (!cycleBoundary)
+      cycleBoundary = t.symbol("sc_cycle_boundary", s.mkBVSort(64));
+    return cycleBoundary;
+  }
+
+  Term inCycle(const concurrency::Event &e) {
+    return t.land(e.guard, t.ule(cycleCut(), e.clock));
+  }
+
+  // The first clock on or beyond the common cut must be a header
+  // marker for every moving thread. Even disabled clocks are strictly
+  // ordered within each thread. Thus at most one snapshot is selected.
+  void cycleVisit(Frame &frame, Loop *l, unsigned iteration, MutableArrayRef<Arrival> arrivals) {
+    if (!iteration)
+      frame.cycleStarts.erase(l);
+    for (const auto &phi : l->getHeader()->phis())
+      if (!phi.getType()->isIntegerTy() && !phi.getType()->isPointerTy())
+        return;
+    auto &start = frame.cycleStarts[l];
+    Term reached = anyGuard(arrivals);
+    Term clock = enc.fresh(Type::getInt64Ty(threadMain->getContext()), "sc_header");
+    Term select = t.land(reached, t.ule(cycleCut(), clock));
+    if (!events.events.empty() && events.events.back().thread == trace.thread)
+      select = t.land(select, t.ult(events.events.back().clock, cycleCut()));
+    events.events.push_back({concurrency::Event::Local, trace.thread, events.events.size(),
+                             reached, clock});
+    Term closes = start.selected ? t.land(start.selected, reached) : t.boolean(false);
+    unsigned i = 0;
+    for (const auto &phi : l->getHeader()->phis()) {
+      (void)phi;
+      Term value = balancedPhi(arrivals, reached, i);
+      if (!start.selected)
+        start.phis.push_back(value);
+      else {
+        closes = t.land(closes, t.eq(start.phis[i], value));
+        start.phis[i] = t.ite(select, value, start.phis[i]);
+      }
+      ++i;
+    }
+    start.selected = start.selected ? t.lor(start.selected, select) : select;
+    // Stop explicitly on a later visit in this activation, before a
+    // possible unwind cut. A cut itself never supplies a cycle endpoint.
+    if (!t.isFalse(closes)) {
+      Term stop = t.land(closes, enc.fresh(Type::getInt1Ty(threadMain->getContext()), "sc_close"));
+      cycleEnds.emplace_back(trace.thread, stop);
+      for (auto &arrival : arrivals)
+        arrival.guard = t.land(arrival.guard, t.lnot(stop));
+    }
+  }
+
+  // Only written locations can differ. Find the last enabled write
+  // before each boundary, using the same alias relation as SC. Byte
+  // values include pointer provenance. Mutex values encode ownership.
+  Term restored(const concurrency::Event &cell) {
+    using E = concurrency::Event;
+    Term initial;
+    if (cell.memory) {
+      auto byte = mem.eventBytes(threadInitial, cell.object, 1).front();
+      initial = t.concat(byte.prov, byte.data);
+    } else {
+      for (const auto &entry : events.initial)
+        if (entry.object == cell.object)
+          initial = entry.value;
+    }
+    if (!initial)
+      return t.boolean(false);
+    Term before = initial, after = initial;
+    Term first = t.bv(0, 64), last = first;
+    for (const auto &w : events.events) {
+      if ((w.kind != E::Write && w.kind != E::RMW) || w.memory != cell.memory)
+        continue;
+      Term alias = cell.memory ? t.eq(cell.object, w.object) : t.boolean(cell.object == w.object);
+      Term active = t.land(w.guard, alias);
+      if (t.isFalse(active))
+        continue;
+      auto update = [&](Term guard, Term &time, Term &value) {
+        Term newer = t.land(guard, t.ult(time, w.clock));
+        value = t.ite(newer, w.value, value);
+        time = t.ite(newer, w.clock, time);
+      };
+      update(t.land(active, t.ult(w.clock, cycleCut())), first, before);
+      update(active, last, after);
+    }
+    return t.eq(before, after);
+  }
+
+  ir::SourceLoc progressLocation() {
+    ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
+    if (auto *scope = threadMain->getSubprogram()) {
+      loc.file = ir::fileName(scope->getFile(), scope);
+      loc.line = scope->getLine();
+    }
+    return loc;
+  }
+
+  void checkFairCycle(ArrayRef<Term> blocked) {
+    if (cycleEnds.empty())
+      return;
+    std::vector<Term> moving(blocked.size(), t.boolean(false));
+    Term any = t.boolean(false);
+    for (auto [id, stop] : cycleEnds) {
+      moving[id] = t.lor(moving[id], stop);
+      any = t.lor(any, stop);
+    }
+    Term valid = any;
+    for (unsigned id = 0; id < blocked.size(); ++id) {
+      Term inactive = id ? t.lor(t.lnot(workers[id - 1].guard),
+                                  events.events[workers[id - 1].end].guard) : mainExited;
+      valid = t.land(valid, t.lor(moving[id], t.lor(inactive, blocked[id])));
+    }
+    for (size_t exit : processExits)
+      valid = t.land(valid, t.lnot(events.events[exit].guard));
+    for (const auto &check : checks)
+      if (check.isUnwinding())
+        valid = t.land(valid, t.lnot(check.violated));
+    for (Term excluded : excludedSteps)
+      valid = t.land(valid, t.lnot(excluded));
+    for (size_t index : stemOnly)
+      valid = t.land(valid, t.lnot(inCycle(events.events[index])));
+    DenseSet<const void *> seen;
+    for (const auto &e : events.events) {
+      valid = t.land(valid, t.lor(moving[e.thread], t.lnot(inCycle(e))));
+      if ((e.kind == concurrency::Event::Write || e.kind == concurrency::Event::RMW) &&
+          seen.insert(e.object.id()).second)
+        valid = t.land(valid, restored(e));
+    }
+    trace.thread = 0;
+    claim(checks::Property::NonTermination, progressLocation(),
+          "weakly fair repeated SC state", "", 0, valid, {threadMain, &cycleEnds});
+  }
+
   // A prefix can stop anywhere. Only a genuine wait in the final state
   // disables a live thread. In particular a failed acquisition's SC read
   // is unconstrained, so consult the owners after *all* successful events.
-  void checkDeadlock() {
+  // Weak fairness also permits intermittent availability. A mutex held
+  // anywhere in the cycle disables the pending acquisition once per lap.
+  void checkProgress() {
     Term savedClock = trace.clock;
     unsigned savedThread = trace.thread;
     auto restore = llvm::scope_exit([&] {
@@ -1400,6 +1572,12 @@ public:
       for (const auto &owner : mutexCertificates)
         if (owner.identity == wait.identity)
           held = t.lor(held, owner.held);
+      if (fairTermination())
+        for (const auto &use : mutexUses) {
+          const auto &e = events.events[use.first];
+          if (e.object == wait.identity && e.kind != concurrency::Event::Read)
+            held = t.lor(held, t.land(inCycle(e), t.lnot(t.eq(e.value, t.bv(0, 64)))));
+        }
       record(wait.thread, t.land(wait.guard, held), *wait.call);
     }
     for (const auto &join : joins) {
@@ -1412,6 +1590,8 @@ public:
         pending = t.lor(pending, t.land(selected, live));
       }
       Term waiting = t.land(join.attempt, t.land(t.lnot(join.guard), pending));
+      if (fairTermination())
+        waiting = t.land(waiting, t.ult(events.events[join.event].clock, cycleCut()));
       record(thread, waiting, *join.call);
       // Concurrent joins of a single target are outside the admitted dialect.
       for (const auto &other : joins)
@@ -1420,6 +1600,10 @@ public:
               t.eq(join.handle, other.handle))));
     }
 
+    if (fairTermination()) {
+      checkFairCycle(blocked);
+      return;
+    }
     Term stopped = t.lor(mainExited, blocked[0]), any = blocked[0];
     for (unsigned i = 0; i < workers.size(); ++i) {
       const auto &worker = workers[i];
@@ -1430,12 +1614,7 @@ public:
     for (size_t exit : processExits)
       stopped = t.land(stopped, t.lnot(events.events[exit].guard));
     trace.thread = 0;
-    ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
-    if (auto *scope = threadMain->getSubprogram()) {
-      loc.file = ir::fileName(scope->getFile(), scope);
-      loc.line = scope->getLine();
-    }
-    claim(checks::Property::Deadlock, loc,
+    claim(checks::Property::Deadlock, progressLocation(),
           "deadlock: every live thread is blocked", "", 0, t.land(stopped, any),
           {threadMain, &lockWaits});
   }
@@ -1819,8 +1998,8 @@ public:
     for (auto [guard, pointer] : threadPointers)
       synchronizationInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
-    if (opts.deadlockCheck)
-      checkDeadlock();
+    if (progressCheck())
+      checkProgress();
     if (opts.dataRaceCheck)
       checkDataRaces();
     Term invalid = t.boolean(false);
@@ -5021,7 +5200,7 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
+    unsigned awaitReads = !progressCheck() && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -5058,7 +5237,7 @@ private:
     // the 2026-12-05 termination policy). This does not permit UB-dependent
     // transitions: both input and prepared-IR audits still reject partial
     // operations and wrapping signed arithmetic in the proof itself.
-    bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
+    bool recurrent = !threads && opts.property == Property::Termination && recurrentRegisters(l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
     // A path a cut stops inside the body (an inner loop's or a callee's)
@@ -5087,6 +5266,8 @@ private:
         observeRanges(*l, fi, it->second);
       if (baseCandidates)
         candidates(l, fi, it->second, true, false);
+      if (fairTermination())
+        cycleVisit(frame, l, i, it->second);
       if (recurrent)
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
@@ -10890,6 +11071,7 @@ private:
         return true; // Opaque bytes are overwritten by pthread_mutex_init.
       }
       bool shared = threads && !privateAddress(p);
+      if (fairTermination() && !shared) stemOnly.push_back(currentEvent);
       if (shared)
         threadAccess(inst, p, v->getType(), enc.toBits(enc.value(v), v->getType()), true, guard, st);
       if (accesses)
@@ -10950,6 +11132,7 @@ private:
       accessChecks(inst, guard, p, ty, st);
       checkInitRead(p, cx->getPointerOperand(), ty);
       bool shared = threads && !privateAddress(p);
+      if (fairTermination() && !shared) stemOnly.push_back(currentEvent);
       Term old = shared ? threadAtomicRead(*cx, p, ty, guard, st) : enc.fromBits(mem.load(st, p, ty), ty);
       Term expected = enc.value(cx->getCompareOperand());
       // Pointers compare as icmp eq compares them; i1 compares as BV1.
@@ -11151,6 +11334,7 @@ private:
       throw Unsupported("instruction " + encode::describe(&rmw));
     Term p = enc.value(rmw.getPointerOperand());
     bool shared = threads && !privateAddress(p);
+    if (fairTermination() && !shared) stemOnly.push_back(currentEvent);
     Term old = shared ? threadAtomicRead(rmw, p, ty, guard, st)
                       : enc.fromBits(mem.load(st, p, ty), ty);
     Term v = enc.value(rmw.getValOperand());

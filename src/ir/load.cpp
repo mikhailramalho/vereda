@@ -6680,7 +6680,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
     if (Function *f = module->getFunction(entry))
       restrictLassoCalls(*f);
-  if (endOverflows)
+  // The SC ledger checks recurrence on the primary graph. Preserve
+  // no-wrap promises there before the ordinary UB cleanup strips them.
+  Function *spawn = module->getFunction("pthread_create");
+  if (endOverflows || (recurrentStates && spawn && !spawn->use_empty()))
     endOverflowPaths(*module);
 
   // Never trust an input-supplied admission marker.

@@ -1,0 +1,49 @@
+# Weakly fair SC thread recurrence
+
+For #2016 the termination walk uses the existing finite SC ledger. It keeps
+all instruction prefixes and all ordinary coverage obligations. A separate
+claim searches for a schedule and a common clock boundary. Every moving
+thread must enter the repeated suffix at a loop header and stop explicitly
+at a later visit in the same activation with equal integer and pointer
+phis. This fixes the suspended callers and other live-ins. Allocations,
+private writes, thread lifecycle changes, and calls outside the admitted
+mutex and scalar operations must precede the boundary. Shared byte values
+including provenance and mutex owners are reconstructed from the latest
+enabled aliasing writes before each boundary. Input no-wrap arithmetic
+uses the existing overflow path checks.
+
+Every created thread outside the cycle must have ended or be waiting by
+the boundary. An uncompleted join needs a live worker. A pending lock
+needs an owner at some point during the cycle. Intermittent availability
+does not imply continuous enabledness. At least one thread must execute a
+backedge. Process exits and violated coverage checks exclude a candidate.
+The resulting segment can be replayed indefinitely with the same choices.
+The optional stops leave every original finite execution available to the
+coverage query. No safety property uses the fairness condition.
+
+A fully covered finite program can prove termination, including a globally
+blocked program with no infinite execution. A reachable cut without a
+certified cycle gives UNKNOWN. The search can miss cycles requiring other
+control points or mutable private storage. Atomic regions and additional
+synchronization families stay outside this progress dialect.
+
+## Measurements
+
+A single run of each SV-Benchmarks pthread input with the termination
+property and unwind three gave the following verifier totals. These are
+termination probes, independent of the tasks' safety specifications.
+The baseline rejected the property on all four inputs.
+
+| Input | Result | Seconds | Peak MB |
+| --- | --- | ---: | ---: |
+| butterfly | TRUE | 1.002 | 103 |
+| bigshot_s | UNKNOWN, incomplete coverage | 1.807 | 78 |
+| bigshot_p | UNKNOWN, incomplete coverage | 4.781 | 97 |
+| fib_safe-5 | UNKNOWN, atomic regions | 0.044 | 37 |
+
+Regression controls cover two moving threads, a pending join with a
+periodic writer, a transient before a three-step cycle, intermittent lock
+availability, a self-lock, a join deadlock, worker starvation, process
+return, changing private and shared counters and a one-step cut.
+
+Follow-up issues: none
