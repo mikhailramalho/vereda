@@ -22,6 +22,8 @@ struct Termination {
   // see (a callback from a bodyless function, a constructor, inline
   // assembly); empty when the walk sees every loop and call.
   std::string unseen;
+  // The first refusal is a possible callback from a bodyless call.
+  bool callback = false;
 };
 
 // The optional client proves otherwise unbounded loops on the original IR

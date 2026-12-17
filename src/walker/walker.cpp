@@ -3216,15 +3216,15 @@ private:
   }
 
   // Audit the entire reachable prefix from the entry, including every caller.
-  // The candidate is one unnested loop in its function; visits and snapshots
-  // belong to one Frame, so distinct calls can never close a cycle together.
-  bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
+  // Each top-level loop has its own snapshot in this frame. An inner loop
+  // could be entered again with different live-ins, so compare only outer
+  // visits, including any completed child iterations between them.
+  bool recurrentRegisters(Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
         (!stack.front()->hasFnAttribute("vereda.recurrent.registers") &&
          !(opts.checkedLassoCandidates &&
            stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
-        !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        l->getParentLoop() || !l->getSubLoops().empty()) {
+        !stack.front()->arg_empty() || l->getParentLoop()) {
       if (opts.checkedLassoIncomplete)
         *opts.checkedLassoIncomplete = true;
       return false;
@@ -3259,6 +3259,13 @@ private:
     SmallPtrSet<BasicBlock *, 32> reachable;
     for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
       reachable.insert(bb);
+    // Folding can merge several checked results before extracting a
+    // field. Every input must itself be a total overflow intrinsic.
+    auto overflowResult = [](Value *v) {
+      auto *phi = dyn_cast<PHINode>(v);
+      return ir::recurrentOverflow(v) ||
+             (phi && all_of(phi->incoming_values(), ir::recurrentOverflow));
+    };
     for (Instruction &inst : instructions(f)) {
       if (!reachable.contains(inst.getParent()))
         continue;
@@ -3284,7 +3291,7 @@ private:
              !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
+          !inst.getType()->isPointerTy() && !overflowResult(&inst))
         return false;
       switch (inst.getOpcode()) {
       case Instruction::Alloca:
@@ -3319,7 +3326,7 @@ private:
       case Instruction::Ret:
         break;
       case Instruction::ExtractValue:
-        if (!ir::recurrentOverflowField(inst))
+        if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
           return false;
         break;
       case Instruction::Call: {
@@ -4569,14 +4576,27 @@ private:
         return;
       }
     }
-    // A deterministic read-only fold covers every finite iteration, even
-    // when this header is a sequential induction cut. Keep ordinary scalar
-    // and writing summaries disabled in the induction step.
-    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+    // A completed prefix feeds the selected header. A nested loop feeds
+    // the rest of its enclosing iteration. Leave later sequential loops
+    // to their own steps instead of replaying them at every selected exit.
+    // Only a read-only fold can replace the selected obligation itself.
+    bool writer = opts.induction && opts.summarise && !selected &&
+                  (!checkingInduction || innerInvocation(l));
+    // A constant written-prefix candidate already supplies the writer's
+    // pointwise value at its exit. Keep its ordinary transition so that
+    // candidate preservation is checked, rather than replacing it with a
+    // second array encoding of the same constant stores.
+    if (writer && !innerInvocation(l) && opts.candidates &&
+        any_of(opts.candidates->list, [&](const auto &c) {
+          auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore);
+          return c.header == header && store && isa<ConstantInt>(store->getValueOperand());
+        }))
+      writer = false;
+    if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
       const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
-      if (candidate && candidate->fold) {
+      if (candidate && ((!iterating && candidate->fold) || (writer && candidate->element))) {
         bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
         // The selected loop and its suffix are obligations. Leaving the
         // prefix's assumption mode active would assume the final assertion.
@@ -4679,8 +4699,8 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
-    if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
+    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
+        summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -4740,7 +4760,7 @@ private:
     // the 2026-12-05 termination policy). This does not permit UB-dependent
     // transitions: both input and prepared-IR audits still reject partial
     // operations and wrapping signed arithmetic in the proof itself.
-    bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
+    bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
     // A path a cut stops inside the body (an inner loop's or a callee's)
@@ -5133,6 +5153,10 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // The dynamic frame proof refuses induction and transition walks.
+    // Refuse before evaluating indices or changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+      return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
       return false;
@@ -5154,6 +5178,10 @@ private:
         nested.push_back(inner);
     while (!nested.empty()) {
       Loop *sub = nested.pop_back_val();
+      // An abstract child supplies an arbitrary exit, not a function of
+      // the representative index that can be reused at every element.
+      if (is_contained(opts.abstractInner, sub->getHeader()))
+        return false;
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
@@ -6781,7 +6809,12 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      if (opts.induction && mem.hasHistory()) {
+      // Like a phi, a pointer select or freeze forwards the entire pointer
+      // term, including its history tag. Check the selected generation
+      // when it is observed, under the guard of that use.
+      bool forwardsPointer = inst.getType()->isPointerTy() &&
+                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
+      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split

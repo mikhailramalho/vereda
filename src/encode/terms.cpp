@@ -633,7 +633,8 @@ void Terms::constrainDivisions() {
 camada::SMTExprRef Terms::build(const Node &n) {
   camada::SMTExprRef a = solverTerm(n.a), b = solverTerm(n.b), c = solverTerm(n.c);
   if (divisionAbstraction && (n.op == Op::UDiv || n.op == Op::SDiv ||
-                             n.op == Op::URem || n.op == Op::SRem)) {
+                             n.op == Op::URem || n.op == Op::SRem) &&
+      !(constant(n.b) && constant(n.b)->isPowerOf2())) {
     // One function per operation and width; two operations sharing one would
     // equate their results, which no longer over-approximates them.
     static_assert(unsigned(Op::SDiv) == unsigned(Op::UDiv) + 1 &&
@@ -1291,6 +1292,26 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+    }
+    // In modular arithmetic (x - y) * z = -((y - x) * z), even at
+    // signed minima. Reuse a multiplier already built in either order.
+    if (!ca && !cb) {
+      auto opposite = [this](const Ref &diff, const Ref &factor) -> Ref {
+        const Node *n = node(diff);
+        if (!n || n->op != Op::Sub)
+          return {};
+        Ref rev = memoFind({Op::Sub, n->b.id(), n->a.id(), nullptr, 0, 0});
+        if (!rev)
+          return {};
+        if (Ref r = memoFind({Op::Mul, rev.id(), factor.id(), nullptr, 0, 0}))
+          return r;
+        return memoFind({Op::Mul, factor.id(), rev.id(), nullptr, 0, 0});
+      };
+      Ref product = opposite(a, b);
+      if (!product)
+        product = opposite(b, a);
+      if (product)
+        return sub(bv(0, a.width()), product);
     }
     if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
       return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
@@ -2797,13 +2818,19 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
       continue;
     switch (n->op) {
     case Op::Mul: case Op::UMulO: case Op::SMulO: {
-      const APInt *a = constant(n->a), *b = constant(n->b);
-      if (!((a && a->isPowerOf2()) || (b && b->isPowerOf2())))
+      auto shiftScale = [](const APInt *c) {
+        return c && (c->isPowerOf2() || (-*c).isPowerOf2());
+      };
+      if (!shiftScale(constant(n->a)) && !shiftScale(constant(n->b)))
         return false;
       break;
     }
-    case Op::UDiv: case Op::SDiv: case Op::URem: case Op::SRem:
-      return false;
+    case Op::UDiv: case Op::SDiv: case Op::URem: case Op::SRem: {
+      const APInt *d = constant(n->b);
+      if (!d || !d->isPowerOf2())
+        return false;
+      break;
+    }
     case Op::Shl: case Op::LShr: case Op::AShr:
       if (!constant(n->b))
         return false;

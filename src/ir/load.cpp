@@ -1901,12 +1901,16 @@ static bool guardsMemoryOperation(const CallInst &handler) {
 static void sourceNonnull(Module &m, bool enabled) {
   if (!enabled)
     return;
-  for (Function &f : m)
-    if (!f.isDeclaration() && !f.isIntrinsic())
-      for (Argument &arg : f.args())
-        if (arg.getType()->isPointerTy() && arg.hasNonNullAttr() &&
-            !arg.hasByValAttr() && !arg.hasStructRetAttr())
-          arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+  for (Function &f : m) {
+    if (f.isIntrinsic() || lengthCheckedMemory(f, f.arg_size()))
+      continue;
+    for (Argument &arg : f.args()) {
+      bool declared = f.getAttributes().hasParamAttr(arg.getArgNo(), "vereda.source.nonnull");
+      if (arg.getType()->isPointerTy() && !arg.hasByValAttr() && !arg.hasStructRetAttr() &&
+          (declared || (!f.isDeclaration() && arg.hasNonNullAttr())))
+        arg.addAttr(Attribute::get(m.getContext(), "vereda.nonnull"));
+    }
+  }
 }
 
 // The stream argument of the C library calls that dereference it, as glibc's
@@ -3955,6 +3959,34 @@ static bool canCheckOverflow(const Instruction &i) {
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
 }
 
+// Search a subset of executions on the private lasso copy. Exclude whole
+// basic blocks so that argument evaluation (including loads through unknown
+// pointers) cannot contribute values to a surviving execution.
+static void restrictLassoCalls(Function &entry) {
+  Module &m = *entry.getParent();
+  if (entry.isDeclaration() || entry.hasPersonalityFn() ||
+      any_of(entry, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
+    return;
+  // Every execution needs the entry block. Its initialisation calls and
+  // all remaining code must still pass the ordinary recurrent-state audit.
+  for (BasicBlock &bb : drop_begin(entry)) {
+    if (none_of(bb, [](Instruction &inst) {
+          auto *call = dyn_cast<CallInst>(&inst);
+          if (!call)
+            return false;
+          Function *f = calledFunction(*call);
+          return !f || (!f->isIntrinsic() && !f->getName().starts_with("__VERIFIER_") &&
+                        !recurrentEnd(*f, call->arg_size()));
+        }))
+      continue;
+    Instruction *first = &*bb.getFirstNonPHIIt();
+    IRBuilder<> b(first);
+    b.CreateCall(m.getOrInsertFunction("abort", b.getVoidTy()));
+    changeToUnreachable(first);
+  }
+  EliminateUnreachableBlocks(entry);
+}
+
 // Materialise the promises before any pass can consume them. An overflow
 // ends this path; it must never be usable to close a recurrent-state cycle.
 static void endOverflowPaths(Module &m) {
@@ -4038,11 +4070,9 @@ static bool checkedCycleCandidate(Module &m) {
       continue;
     DominatorTree dt(f);
     LoopInfo loops(dt);
-    if (std::distance(loops.begin(), loops.end()) == 1) {
-      Loop &loop = **loops.begin();
-      if (loop.getSubLoops().empty() && !checkedProgress(loop, dt))
+    for (Loop *loop : loops)
+      if (!checkedProgress(*loop, dt))
         return true;
-    }
   }
   return false;
 }
@@ -4276,8 +4306,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
-// header phi as it is (a `continue`), into nested loops, which the
-// recurrent-state proof does not admit. In an audited function, join the back
+// header phi as it is (a `continue`), into nested loops. A cycle in the
+// new inner loop would escape the outer check. Join the back
 // edges in one latch first, as loop-simplify does when it does not nest.
 static void joinLatches(Function &f) {
   DominatorTree dt(f);
@@ -6345,7 +6375,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine) {
+                                       std::function<void(Module &)> beforeCombine, bool restrictCalls) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
     return parsed.takeError();
@@ -6481,6 +6511,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
+  if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
+    if (Function *f = module->getFunction(entry))
+      restrictLassoCalls(*f);
   if (endOverflows)
     endOverflowPaths(*module);
 

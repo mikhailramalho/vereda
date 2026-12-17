@@ -121,6 +121,29 @@ void Memory::pinBase(uint64_t id) {
   }
 }
 
+// A load can join the ids and addresses of several objects under the
+// same guards. Check every pair before folding the offset to zero, even
+// when base(obj) needs a symbolic table lookup.
+bool Memory::matchingBases(Term obj, Term bits) {
+  SmallVector<std::pair<Term, Term>, 8> work{{obj, bits}};
+  llvm::SmallDenseSet<std::pair<const void *, const void *>, 8> seen;
+  while (!work.empty()) {
+    auto [id, addr] = work.pop_back_val();
+    if (!seen.insert({id.id(), addr.id()}).second)
+      continue;
+    if (const APInt *o = t.constant(id)) {
+      if (o->uge(objects.size()) || objects[o->getZExtValue()].base != addr)
+        return false;
+      continue;
+    }
+    Term c, x, y, d, a, b;
+    if (!t.choice(id, c, x, y) || !t.choice(addr, d, a, b) || c != d)
+      return false;
+    work.append({{x, a}, {y, b}});
+  }
+  return true;
+}
+
 Term Memory::base(Term obj) {
   Term c, x, y;
   if (t.split(obj, c, x, y))
@@ -3178,7 +3201,14 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // again (#75). Null keeps object 0 and is never converted. The test is
     // on the offset, which, unlike the address, folds on each side of
     // ite(ok, p, null).
-    Term obj = object(v);
+    // If the store guard picks the object, use it for both the address and
+    // the provenance. A discarded null arm with a nonzero offset would
+    // otherwise introduce an unreachable integer provenance on every load.
+    Term obj = object(v), guard, yes, no;
+    if (t.split(obj, guard, yes, no)) {
+      if (int pick = side(guard); pick >= 0)
+        obj = pick ? yes : no;
+    }
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
     // An integer address that names no object keeps
     // that mark, on the paths where it is one: where an object may lie at
@@ -3187,7 +3217,8 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     Term none = firstPage(v, true);
     Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
     noObjectStored |= !t.isFalse(t.land(made, none));
-    storeBytes(st, p, address(v), t.ite(made, madeProv, obj));
+    Term bits = obj == object(v) ? address(v) : t.add(base(obj), offset(v));
+    storeBytes(st, p, bits, t.ite(made, madeProv, obj));
     return;
   }
   if (!ty->isIntegerTy() && !ty->isFloatingPointTy()) // a float is its bits
@@ -3406,9 +3437,14 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
-      Term r = t.isTrue(isInt)  ? conv
-               : t.isFalse(isInt) ? ptr(obj, t.sub(bits, base(obj)))
-                                  : t.ite(isInt, conv, ptr(obj, t.sub(bits, base(obj))));
+      Term r = conv;
+      if (!t.isTrue(isInt)) {
+        Term b = base(obj);
+        Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
+        r = ptr(obj, off);
+        if (conv)
+          r = t.ite(isInt, conv, r);
+      }
       // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids
       // both fromAddress(a) and select(bases, obj), while still
       // distinguishing a wild out-of-bounds pointer (obj != 0, bits == 0)
