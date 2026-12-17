@@ -1798,19 +1798,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   return finish(successful());
 }
 
-// Under no-overflow the walker checks only clang's sanitizer traps and
-// handlers, and Rust's overflow panics. LLVM folds away the checks it
-// proves, so with none of them left no bound can fail one (#870).
-static bool hasOverflowChecks(const Module &m) {
-  for (const Function &f : m) {
-    StringRef n = f.getName();
-    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
-                           n.starts_with("_R") || n.starts_with("_ZN")))
-      return true;
-  }
-  return false;
-}
-
 static int run(int argc, char **argv) {
   cl::SetVersionPrinter(printVersion);
   // With an error stream, a bad option returns false instead of exiting with 1.
@@ -1897,6 +1884,7 @@ static int run(int argc, char **argv) {
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
   std::string callbackRefusal;
+  bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1917,7 +1905,8 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       }, !callbackRefusal.empty());
+                       }, !callbackRefusal.empty(),
+                       property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -1933,7 +1922,7 @@ static int run(int argc, char **argv) {
   // frames. Keep the original calls for the memory properties.
   if (sequentialInduction && !memoryLeakCheck &&
       (property == Property::All || property == Property::UnreachCall ||
-       (property == Property::NoOverflow && hasOverflowChecks(**module))))
+       (property == Property::NoOverflow && vereda::ir::hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
       if (Error e = vereda::ir::separateInductionCalls(*f, property == Property::UnreachCall)) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
@@ -2087,9 +2076,13 @@ static int run(int argc, char **argv) {
     return finish(unknown(callbackRefusal));
   }
 
-  if (!threaded && property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+  // A pass may remove a check using facts invalidated by another thread.
+  // In that case only the absence of checks before preparation is conclusive.
+  if (property == Property::NoOverflow && (!threaded || !inputHasOverflowChecks) &&
+      !vereda::ir::hasOverflowChecks(**module)) {
     results();
-    outs() << "\nNo overflow check is left after IR preparation\n\n";
+    outs() << (threaded ? "\nNo overflow check in threaded input or prepared IR\n\n"
+                        : "\nNo overflow check is left after IR preparation\n\n");
     successful();
     return finish(0);
   }
