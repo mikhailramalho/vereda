@@ -52,3 +52,5 @@ The interference tests exercise a symbolic byte overwrite of an earlier
 whole-word store, a write between successive loop reads (the native replay
 forces observations 2, 7, 7), and a joined array scan whose first bound
 leaves an open check. They require SUCCESSFUL, FAILED and UNKNOWN respectively.
+
+Follow-up issues: none
