@@ -24,6 +24,38 @@ void __vereda_havoc(void *p);
 // Checks an access extent before converting an element count to bytes.
 void __vereda_check_memory_extent(int fits, int padding);
 
+// Linked only for threaded programs. Each
+// iteration is an ordinary pair of SC byte accesses, even for overlap.
+void *memcpy(void *dst, const void *src, size_t n) {
+  volatile unsigned char *d = dst;
+  const volatile unsigned char *s = src;
+  for (size_t i = 0; i < n; ++i)
+    d[i] = s[i];
+  return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+  volatile unsigned char *d = dst;
+  const volatile unsigned char *s = src;
+  if ((uintptr_t)d > (uintptr_t)s) {
+    while (n) {
+      --n;
+      d[n] = s[n];
+    }
+  } else {
+    for (size_t i = 0; i < n; ++i)
+      d[i] = s[i];
+  }
+  return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+  volatile unsigned char *d = dst;
+  for (size_t i = 0; i < n; ++i)
+    d[i] = (unsigned char)c;
+  return dst;
+}
+
 size_t strlen(const char *s) {
   size_t n = 0;
   while (s[n])

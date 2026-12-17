@@ -1,6 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// Reached excluded construct: heap. Native execution completes without an assertion violation.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x = 0;

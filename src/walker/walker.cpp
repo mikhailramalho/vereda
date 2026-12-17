@@ -1158,6 +1158,9 @@ public:
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
+    if (write && isa<StoreInst>(i))
+      if (Term tag = copiedProvenance.lookup(i.getOperand(0)))
+        bytes.front().prov = tag;
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
       Term v = write ? t.concat(bytes[b].prov, bytes[b].data)
@@ -1346,13 +1349,14 @@ public:
         throw Unsupported("unresolved worker or pthread attributes");
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
-      const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
-      if (!t.constant(mem.object(handle)) || !t.constant(mem.offset(handle)) ||
-          !handleSize ||
-          t.constant(mem.offset(handle))->getLimitedValue() % (mem.pointerBits() / 8) ||
-          t.constant(mem.offset(handle))->getLimitedValue() > handleSize->getLimitedValue() ||
-          handleSize->getLimitedValue() - t.constant(mem.offset(handle))->getLimitedValue() < mem.pointerBits() / 8)
-        throw Unsupported("aliased pthread handles");
+      // Shared bounds and lifetime are checked against the complete SC
+      // ledger. Private arrays need a proof at the actual create guard.
+      unsigned bytes = mem.pointerBits() / 8;
+      Term aligned = t.eq(t.bvand(mem.offset(handle), t.bv(bytes - 1, mem.pointerBits())),
+                          t.bv(0, mem.pointerBits()));
+      if (!threadProves(guard, aligned) ||
+          (privateAddress(handle) && !threadProves(guard, mem.readable(st, handle, bytes))))
+        throw Unsupported("invalid pthread handle storage");
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       unsigned depth = 0;
@@ -1372,6 +1376,7 @@ public:
       else {
         // The handle write is an ordinary shared observation as well as a
         // spawn. It uses the create clock and guard.
+        handleCreates.push_back({handle, guard, trace.clock});
         threadAccess(c, handle, type, t.bv(id, mem.pointerBits()), true, guard, st);
       }
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
@@ -1769,7 +1774,11 @@ public:
     do {
       changed = false;
       for (auto [load, address] : threadLoads)
-        if (is_contained(threadHandles, address) && !seen.contains(load)) {
+        if (!seen.contains(load) && any_of(threadHandles, [&](Term handle) {
+              return handle == address ||
+                     (mem.object(handle) == mem.object(address) &&
+                      (!t.constant(mem.offset(handle)) || !t.constant(mem.offset(address))));
+            })) {
           auditHandle(load, seen);
           changed = true;
         }
@@ -1778,8 +1787,21 @@ public:
       bool storage = any_of(threadLocals, [&](auto local) { return local.second == mem.object(handle); });
       for (const GlobalVariable &g : threadMain->getParent()->globals())
         storage |= mem.object(handle) == mem.object(mem.global(&g));
-      if (!storage)
-        throw Unsupported("pthread handle storage needs private or global initialization provenance");
+      if (storage) continue;
+      // A heap cell can initially contain arbitrary bytes. Require an
+      // earlier create at this cell on every path that reads it. No other
+      // write may manufacture an opaque identity, even via an alias.
+      for (const auto &access : threadMemoryAdmission) {
+        if (access.pointer != handle) continue;
+        Term initialized = t.boolean(false);
+        for (const auto &create : handleCreates) {
+          if (create.pointer != handle) continue;
+          Term ordered = access.write ? t.boolean(create.clock == access.clock)
+                                      : t.ult(create.clock, access.clock);
+          initialized = t.lor(initialized, t.land(create.guard, ordered));
+        }
+        synchronizationInvalid.push_back(t.land(access.guard, t.lnot(initialized)));
+      }
     }
     auto handleValue = [&](const Value *value) {
       const auto *constant = dyn_cast<ConstantInt>(value);
@@ -1977,6 +1999,10 @@ public:
       }
       return dead;
     };
+    // A released address can only be reused by a distinct allocation.
+    // Check the completed ledger, including allocations in later workers.
+    if (mem.reuseFreed && !threadFrees.empty() && threadHeap.size() > 1)
+      throw Unsupported("threaded heap address reuse");
     for (const auto &f : threadFrees) {
       Term valid = mem.equal(f.pointer, mem.null());
       for (const auto &heap : threadHeap) {
@@ -2024,11 +2050,9 @@ public:
         Term size = mem.size(mem.object(pointer));
         Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
         Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
-        if (access.invalid) {
-          admitted = t.lor(admitted, matches);
-          Term dead = released(pointer, t.land(access.guard, matches), access.clock);
-          fits = t.land(fits, t.lnot(dead));
-        }
+        if (access.invalid) admitted = t.lor(admitted, matches);
+        Term dead = released(pointer, t.land(access.guard, matches), access.clock);
+        fits = t.land(fits, t.lnot(dead));
         valid = t.lor(valid, t.land(matches, fits));
       };
       for (const GlobalVariable &g : threadMain->getParent()->globals())
@@ -8164,15 +8188,18 @@ private:
           throw Unsupported("invalid verifier atomic marker signature");
         return atomicTransition(c, name == "__VERIFIER_atomic_begin", guard);
       }
-      if (name == "free" && callee->isDeclaration() && opts.property == Property::ValidMemSafety) {
+      if (name == "free" && callee->isDeclaration()) {
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
-            !c.getType()->isVoidTy() || mem.reuseFreed)
-          throw Unsupported("threaded free signature or address reuse");
+            !c.getType()->isVoidTy())
+          throw Unsupported("threaded free signature");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
         trace.heapAliases = false;
-        assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
-                  &threadFrees, checks::Property::InvalidFree);
+        if (opts.property == Property::ValidMemSafety)
+          assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
+                    &threadFrees, checks::Property::InvalidFree);
+        else
+          synchronizationInvalid.push_back(t.land(guard, invalid));
         return t.land(guard, t.lnot(invalid));
       }
       if ((name.starts_with("__VERIFIER_atomic_") && callee->isDeclaration()) ||
@@ -8189,6 +8216,11 @@ private:
                                     "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
+      // Walk linked byte loops directly. Sequential range summaries read
+      // a private snapshot and would bypass shared events and race checks.
+      if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
+          ir::threadByteModel(name))
+        return enter(frame, c, *callee, guard, st);
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
           name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel)
@@ -11272,13 +11304,23 @@ private:
         guard = t.boolean(false);
         return true;
       }
+      // The transfer models feed each volatile byte load straight into
+      // its store. Carry the pointer tag alongside the observed data.
+      bool copy = threads && l->getType()->isIntegerTy(8) &&
+                  l->getFunction()->getMetadata("vereda.linked.model") &&
+                  is_contained<StringRef>({"memcpy", "memmove"}, l->getFunction()->getName());
       if (threads) threadLoads.emplace_back(l, p);
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
         Term bits = threadAccess(inst, p, ty, {}, false, guard, st);
+        if (copy) {
+          Term byte = events.events[threadMemoryEvents.front()].value;
+          copiedProvenance[l] = t.extract(byte, byte.width() - 1, 8);
+        }
         enc.bind(l, enc.fromBits(bits, ty));
         return true;
       }
+      if (copy) copiedProvenance[l] = mem.eventBytes(st, p, 1).front().prov;
       if (threads)
         threadReadAdmission.push_back({l, guard, threadAttempt,
             mem.isInitialised(st, p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue())});
@@ -11350,6 +11392,9 @@ private:
       bool unchanged = !threads && analysis::selfByteCopy(*w);
       if (!shared && !unchanged)
         mem.store(st, p, bits, v->getType());
+      if (threads && !shared)
+        if (Term tag = copiedProvenance.lookup(v))
+          mem.eventBytes(st, p, std::vector<memory::State::Cell>{{bits, tag}});
       if (threads && !shared && threadUninitialized(v))
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
@@ -12253,7 +12298,7 @@ private:
   Term threadAttempt;
   memory::State threadInitial;
   struct TimedPointer { Term pointer, guard, clock; };
-  std::vector<TimedPointer> threadHeap, stackMutexUses;
+  std::vector<TimedPointer> threadHeap, stackMutexUses, handleCreates;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
   std::vector<std::pair<Term, Term>> threadExitRoots;
@@ -12271,6 +12316,7 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
+  DenseMap<const Value *, Term> copiedProvenance;
   std::vector<std::pair<Term, Term>> threadPointers;
 
   struct Worker {
