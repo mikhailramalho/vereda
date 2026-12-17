@@ -6756,7 +6756,12 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      if (opts.induction && mem.hasHistory()) {
+      // Like a phi, a pointer select or freeze forwards the entire pointer
+      // term, including its history tag. Check the selected generation
+      // when it is observed, under the guard of that use.
+      bool forwardsPointer = inst.getType()->isPointerTy() &&
+                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
+      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split
