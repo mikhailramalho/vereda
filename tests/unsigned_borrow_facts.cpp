@@ -27,6 +27,27 @@ int main() {
     enc.facts = {};
     assert(enc.assuming(borrow) == borrow);
     auto parent = enc.facts;
+    Term carry = t.uaddo(u, v);
+    for (Term safe : {t.ule(u, t.bvnot(v)), t.ult(v, t.bvnot(u)),
+                      t.eq(t.bvnot(u), v), t.lnot(t.ult(t.bvnot(v), u))}) {
+      enc.facts = parent;
+      enc.learn(safe, enc.facts);
+      assert(t.isFalse(enc.assuming(carry)));
+    }
+    enc.facts = parent;
+    enc.learn(t.ult(t.bvnot(u), v), enc.facts);
+    assert(t.isTrue(enc.assuming(carry)));
+    enc.facts = parent;
+    assert(enc.assuming(carry) == carry);
+    enc.learn(t.ule(t.bvnot(v), u), enc.facts);
+    assert(enc.assuming(carry) == carry);
+    enc.facts = parent;
+    enc.learn(t.sle(u, t.bvnot(v)), enc.facts);
+    assert(enc.assuming(carry) == carry);
+    enc.facts = parent;
+    enc.learn(t.ule(u, t.bvnot(other)), enc.facts);
+    assert(enc.assuming(carry) == carry);
+    enc.facts = parent;
     for (Term safe : {t.ule(v, u), t.uge(u, v), t.lnot(t.ult(u, v))}) {
       enc.facts = parent;
       enc.learn(safe, enc.facts);
@@ -60,6 +81,40 @@ int main() {
   // fact), in both polarities. Use concrete arithmetic as the oracle.
   auto small = (*solver)->mkBVSort(3);
   Term a = t.symbol("relation_a", small), b = t.symbol("relation_b", small);
+  // Each complemented comparison partitions the 64 assignments into
+  // sums below, equal to, or above 7. Test all pairs and polarities.
+  std::vector<Term> guards;
+  for (auto [u, v] : {std::pair(a, b), std::pair(b, a)}) {
+    Term limit = t.bvnot(v);
+    guards.insert(guards.end(), {t.ult(u, limit), t.ule(u, limit), t.eq(u, limit),
+                                 t.ule(limit, u), t.ult(limit, u)});
+  }
+  std::vector<uint64_t> guardModels(guards.size());
+  uint64_t carries = 0;
+  for (unsigned x = 0; x < 8; ++x)
+    for (unsigned y = 0; y < 8; ++y) {
+      auto bit = uint64_t{1} << (8 * x + y);
+      if (x + y > 7)
+        carries |= bit;
+      bool values[] = {x < 7 - y, x <= 7 - y, x == 7 - y, 7 - y <= x, 7 - y < x};
+      for (unsigned q = 0; q < guards.size(); ++q)
+        if (values[q % std::size(values)])
+          guardModels[q] |= bit;
+    }
+  for (unsigned i = 0; i < guards.size(); ++i)
+    for (unsigned j = i; j < guards.size(); ++j)
+      for (bool first : {false, true})
+        for (bool second : {false, true}) {
+          uint64_t path = (first ? guardModels[i] : ~guardModels[i]) &
+                          (second ? guardModels[j] : ~guardModels[j]);
+          if (!path)
+            continue;
+          auto truth = [&](const Term &x) {
+            return x == guards[i] ? int(first) : x == guards[j] ? int(second) : -1;
+          };
+          uint64_t yes = path & carries;
+          assert(t.decide(t.uaddo(a, b), {}, truth) == (!yes ? 0 : yes == path ? 1 : -1));
+        }
   std::vector<Term> orders{t.ult(a, b), t.ule(a, b), t.ult(b, a), t.ule(b, a),
                            t.slt(a, b), t.sle(a, b), t.slt(b, a), t.sle(b, a),
                            t.eq(a, b), t.usubo(a, b), t.usubo(b, a)};

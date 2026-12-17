@@ -9,5 +9,4 @@ int main(void)
 }
 // Imported from ESBMC regression/z3/github_9229
 // RUN: --ub-signed-overflow-check --unsigned-overflow-check --ub-shift-check --solver z3
-// EXPECT: ^  SUCCESS .*line +7  arithmetic overflow on add$
 // EXPECT: ^VERIFICATION SUCCESSFUL$

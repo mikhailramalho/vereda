@@ -3525,17 +3525,27 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       if (d >= 0)
         possible &= d ? mask : (All ^ mask);
     };
-    restrict(eq(a, b), Equal);
-    restrict(ult(a, b), ULess);
-    restrict(ule(a, b), ULess | Equal);
-    restrict(ult(b, a), UGreater);
-    restrict(ule(b, a), UGreater | Equal);
-    restrict(slt(a, b), SLess);
-    restrict(sle(a, b), SLess | Equal);
-    restrict(slt(b, a), SGreater);
-    restrict(sle(b, a), SGreater | Equal);
-    restrict(usubo(a, b), ULess);
-    restrict(usubo(b, a), UGreater);
+    auto unsignedOrder = [&](const Ref &x, const Ref &y) {
+      restrict(eq(x, y), Equal);
+      restrict(ult(x, y), ULess);
+      restrict(ule(x, y), ULess | Equal);
+      restrict(ult(y, x), UGreater);
+      restrict(ule(y, x), UGreater | Equal);
+    };
+    if (n->op == Op::UAddO) {
+      // a + b overflows iff a > ~b. Comparing b with ~a gives
+      // the same unsigned order, including equality at UINT_MAX.
+      unsignedOrder(a, bvnot(b));
+      unsignedOrder(b, bvnot(a));
+    } else {
+      unsignedOrder(a, b);
+      restrict(slt(a, b), SLess);
+      restrict(sle(a, b), SLess | Equal);
+      restrict(slt(b, a), SGreater);
+      restrict(sle(b, a), SGreater | Equal);
+      restrict(usubo(a, b), ULess);
+      restrict(usubo(b, a), UGreater);
+    }
     return possible ? possible : All;
   };
   auto relation = [&](unsigned accepts) {
@@ -3627,6 +3637,9 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
   case Op::UAddO:
   case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
+    if (n->op == Op::UAddO)
+      if (int d = relation(UGreater); d >= 0)
+        return d;
     // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
     // facts without resetting this decision's shared work budget.
     if (n->op == Op::USubO && truth) {
