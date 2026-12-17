@@ -6,6 +6,6 @@ namespace llvm { class Function; }
 
 namespace vereda::analysis {
 
-bool excludesErrorCalls(llvm::Function &entry);
+bool excludesErrorCalls(llvm::Function &entry, bool pragmaBounds);
 
 } // namespace vereda::analysis

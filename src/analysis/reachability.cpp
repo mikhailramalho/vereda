@@ -2,6 +2,7 @@
 #include "analysis/writes.h"
 #include "ir/callee.h"
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
 
@@ -34,7 +35,7 @@ static ConstantInt *invariantValue(Value *v) {
 // never happen. No information from one iteration is needed on the next.
 // Unknown conditions add both edges. A reachable target or a call outside
 // the audited closure leaves the ordinary walk in charge.
-bool excludesErrorCalls(Function &entry) {
+bool excludesErrorCalls(Function &entry, bool pragmaBounds) {
   SmallVector<BasicBlock *, 32> pending{&entry.getEntryBlock()};
   SmallPtrSet<BasicBlock *, 32> seen;
   bool pruned = false;
@@ -42,6 +43,11 @@ bool excludesErrorCalls(Function &entry) {
     BasicBlock *block = pending.pop_back_val();
     if (!seen.insert(block).second)
       continue;
+    if (pragmaBounds) {
+      if (auto *id = block->getTerminator()->getMetadata(LLVMContext::MD_loop))
+        if (findOptionMDForLoopID(id, "llvm.loop.unroll.count"))
+          return false;
+    }
     for (Instruction &i : *block) {
       auto *call = dyn_cast<CallBase>(&i);
       if (!call)

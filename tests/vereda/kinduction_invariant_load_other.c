@@ -1,4 +1,5 @@
 // RUN: --property unreach-call --k-induction --max-k-step 3
+// RUN: --property unreach-call --no-incremental-bmc
 // EXPECT-NOT: Invariant global loads exclude
 // EXPECT: ^VERIFICATION FAILED$
 extern void reach_error(void);

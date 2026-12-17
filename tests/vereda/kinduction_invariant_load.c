@@ -1,4 +1,5 @@
 // RUN: --property unreach-call --k-induction --max-k-step 1
+// RUN: --property unreach-call --k-induction-parallel --max-k-step 1
 // EXPECT: Invariant global loads exclude all error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>

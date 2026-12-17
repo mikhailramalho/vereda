@@ -2090,23 +2090,25 @@ static int run(int argc, char **argv) {
                << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
-    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
-  }
-  if (!kStep) {
+  } else if (!kStep) {
     errs() << argv[0] << ": --k-step must be at least 1\n";
     return ErrorExit;
-  }
-  if (unwind || !loopBounds.empty()) {
+  } else if (unwind || !loopBounds.empty()) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
-  if (kInduction && property == Property::UnreachCall && !multiProperty &&
+  // This proof needs neither an induction step nor a particular bound.
+  // Leave requested unwinding checks and formula dumps to the walk.
+  if (property == Property::UnreachCall && !multiProperty &&
+      !unwind.getNumOccurrences() && loopBounds.empty() &&
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty() &&
-      vereda::analysis::excludesErrorCalls(*fn)) {
+      vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC)) {
     results();
     info() << "Invariant global loads exclude all error calls\n";
     return finish(successful());
   }
+  if (!incrementalBMC)
+    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
