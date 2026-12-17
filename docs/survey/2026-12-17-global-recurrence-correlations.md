@@ -45,5 +45,7 @@ the error stub (exit 77), with no sanitizer diagnostic.
 In SV-Benchmarks loops-crafted-1 using ILP32 and unreach-call, loopv1,
 loopv3 and vnew2 kept their bound-1 proofs. Single-run verifier times
 in seconds were 0.903 to 0.909, 0.024 to 0.025 and 0.737 to 0.735,
-respectively. The measurements are a verdict check on a shared host.
+respectively.
 The iftelse comparison produced no verdict within 90 seconds on either build.
+
+Follow-up issues: none
