@@ -16,7 +16,7 @@ matter as much as the back edge.
 ## Candidate and proof
 
 When the first refusal is a potential callback, try one private checked
-lasso search up to bound two, respecting smaller requested bounds. Stop
+lasso search up to bound two, respecting smaller given bounds. Stop
 paths at the beginning of each non-entry block of the entry function
 containing an ordinary call. Keep intrinsics, verifier builtins and
 recognized run ends for the usual audit. This drops whole paths including
