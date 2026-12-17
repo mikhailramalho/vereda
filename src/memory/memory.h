@@ -549,6 +549,7 @@ private:
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
   encode::Term base(encode::Term obj);
+  bool matchingBases(encode::Term obj, encode::Term bits);
   encode::Term isNull(encode::Term p);
   // p as a load or store through it sees it: an access through null is
   // undefined (the dereference check reports it), so a choice with null
