@@ -7,6 +7,7 @@
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/reachability.h"
+#include "analysis/race.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -486,6 +487,7 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
+  std::map<size_t, vereda::walker::Candidates::EntryBound> entryChecks;
   bool partialInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
@@ -531,6 +533,68 @@ struct BMCState {
 
   bool resumable() const { return walk && walk->resumable(); }
 };
+
+static vereda::analysis::WitnessDeclarations witnessDeclarations() {
+  if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
+    if (auto buffer = MemoryBuffer::getFile(path))
+      return vereda::analysis::WitnessDeclarations((*buffer)->getBuffer());
+  return {};
+}
+
+static std::vector<vereda::witness::LoopInvariant>
+scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
+                 const vereda::ir::WitnessBits &bits) {
+  if (facts.empty())
+    return {};
+  auto declarations = witnessDeclarations();
+  std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
+  for (const auto &[header, global, value] : facts) {
+    vereda::analysis::Candidate candidate{
+        header, {{global, APInt(value->getBitWidth(), 1)}}, {ConstantRange(value->getValue())}};
+    if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits))
+      mapped.push_back({header, {source->first, source->second}});
+  }
+  if (mapped.empty())
+    return {};
+
+  // The fixed point covers every visit but may include infeasible paths.
+  // Use a fresh base prefix only for arrival evidence. Failure to obtain
+  // evidence omits the annotation without changing the static verdict.
+  try {
+    auto created = vereda::solver::create(solverKind, true);
+    if (!created) {
+      consumeError(created.takeError());
+      return {};
+    }
+    BMCState state(std::move(*created), fn);
+    vereda::walker::Options options;
+    options.unwind = 1;
+    options.property = Property::UnreachCall;
+    options.forceMallocSuccess = forceMallocSuccess;
+    options.showIterations = false;
+    options.pragmaBounds = false;
+    options.summarise = false;
+    options.reachedHeaders = &state.reachedHeaders;
+    if (Error e = vereda::walker::walk(fn, options, *state.encoder, *state.memory,
+                                       state.checks, state.trace)) {
+      consumeError(std::move(e));
+      return {};
+    }
+    state.observeOutputs();
+    std::vector<vereda::witness::LoopInvariant> result;
+    std::map<const BasicBlock *, bool> reached;
+    for (auto &[header, invariant] : mapped) {
+      auto [it, inserted] = reached.try_emplace(header);
+      if (inserted)
+        it->second = state.reachedHeader(header);
+      if (it->second)
+        result.push_back(std::move(invariant));
+    }
+    return result;
+  } catch (const vereda::Unsupported &) {
+    return {};
+  }
+}
 
 enum class LassoResult { Open, Finished, Proven };
 
@@ -770,8 +834,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
                                     bool witnessReplay = false,
-                                    function_ref<bool()> advanceBase = {},
-                                    std::vector<InnerRefinement> *hints = nullptr) {
+                                    function_ref<bool(bool)> advanceBase = {},
+                                    std::vector<InnerRefinement> *hints = nullptr,
+                                    unsigned yieldAt = 0) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -853,13 +918,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
     candidates.checks.clear();
     retained.reset();
   };
+  struct BaseFinished {};
   try {
     bool advance = false;
     for (;;) {
       // Refining an arbitrary-state transition supplies no base execution.
       // Give the reachable prefix one bound between retries, retaining every
       // step obligation. Only a terminal base verdict can end this step early.
-      if (advance && advanceBase && advanceBase())
+      if (advance && advanceBase && advanceBase(false))
         return false;
       advance = false;
       if (!retained || !retained->resumable()) {
@@ -922,12 +988,25 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (tryPartial && initialQuery)
         opts.partialInner = &state.partialInner;
       initialQuery = false;
+      opts.entryChecks = &state.entryChecks;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
       vereda::util::Stopwatch walkTime;
-      if (Error e = state.walk->advance(k)) {
+      // An inner loop may fold past the current depth. When it reaches
+      // the next base bound, let the reachable walk catch up. Give the
+      // first walk one such yield, retaining every step obligation.
+      auto onFold = [&](unsigned iteration) {
+        if (yieldAt && iteration >= yieldAt) {
+          yieldAt = 0;
+          if (advanceBase(true))
+            throw BaseFinished{};
+        }
+      };
+      Error e = yieldAt ? state.walk->advance(k, onFold) : state.walk->advance(k);
+      yieldAt = 0;
+      if (e) {
         unavailable = abstractInner.empty();
         stepInfo() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
         retained.reset();
@@ -976,6 +1055,10 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         if (dumpSMTOnly)
           return false;
       }
+      auto candidateCheck = [&](size_t i) {
+        return state.entryChecks.contains(i) || is_contained(candidates.checks, i) ||
+               is_contained(candidates.innerChecks, i);
+      };
       // When finite base progress is available, first try the step only when
       // its safety goals are in the syntactic linear class. Candidate and cut
       // obligations still use the ordinary solver and refinement protocol.
@@ -983,8 +1066,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (linearOnly) {
         SmallVector<vereda::encode::Term, 16> roots;
         for (size_t i = 0; i < state.checks.size(); ++i)
-          if (!state.checks[i].isUnwinding() &&
-              !is_contained(candidates.checks, i) && !is_contained(candidates.innerChecks, i))
+          if (!state.checks[i].isUnwinding() && !candidateCheck(i))
             roots.push_back(state.checks[i].violated);
         if (state.terms.hasAbstractFloatingPoint() || state.terms.hasAbstractDivisions() ||
             !state.terms.linearStep(roots)) {
@@ -1058,9 +1140,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
             vereda::checks::Checks properties;
             std::vector<size_t> positions;
             for (size_t i = 0; i < state.checks.size(); ++i)
-              if (!state.checks[i].isUnwinding() &&
-                  !is_contained(candidates.checks, i) &&
-                  !is_contained(candidates.innerChecks, i)) {
+              if (!state.checks[i].isUnwinding() && !candidateCheck(i)) {
                 properties.push_back(state.checks[i]);
                 positions.push_back(i);
               }
@@ -1100,9 +1180,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           vereda::checks::Checks selected;
           std::vector<size_t> indices;
           for (size_t i = 0; i < state.checks.size(); ++i) {
-            bool candidate = is_contained(candidates.checks, i) ||
-                             is_contained(candidates.innerChecks, i);
-            unsigned group = candidate ? 1 : state.checks[i].isUnwinding() ? 2 : 0;
+            unsigned group = candidateCheck(i) ? 1 : state.checks[i].isUnwinding() ? 2 : 0;
             if (group == phase) {
               selected.push_back(state.checks[i]);
               indices.push_back(i);
@@ -1142,6 +1220,15 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       state.transition.samples.reset();
       stepInfo() << "Inductive step solving time: " << solveTime.elapsed()
              << " (peak memory " << vereda::util::peakMemory() << ")\n";
+      if (verdict.kind == vereda::solver::Verdict::Violated) {
+        auto it = state.entryChecks.find(verdict.check - state.checks.data());
+        if (it != state.entryChecks.end()) {
+          stepInfo() << "Dropped unsigned entry bound on " << it->second.second->getName() << "\n";
+          candidates.rejectedEntryBounds.insert(it->second);
+          retained.reset();
+          continue;
+        }
+      }
       if (state.partialInner) {
         // Only a violated property can end this round early. A safe
         // fragment proves nothing about other visits, candidate checks
@@ -1298,6 +1385,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         restore();
       return holds;
     }
+  } catch (BaseFinished) {
+    retained.reset();
+    return false;
   } catch (const vereda::Unsupported &e) {
     unavailable = abstractInner.empty();
     retained.reset();
@@ -2046,6 +2136,12 @@ static int run(int argc, char **argv) {
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
   const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
+  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+      vereda::analysis::provesRaceFreedom(*fn)) {
+    results();
+    outs() << "\nStatic race check proved every shared access pair safe\n\n";
+    return finish(successful());
+  }
   if (!threaded && property == Property::Termination) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
@@ -2213,7 +2309,9 @@ static int run(int argc, char **argv) {
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;
     std::vector<const Instruction *> unknownTargets;
-    auto proof = vereda::analysis::excludesErrorCalls(*fn, !incrementalBMC, unknownTargets);
+    std::vector<vereda::analysis::ScalarFact> facts;
+    auto proof = vereda::analysis::excludesErrorCalls(
+        *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
@@ -2223,7 +2321,7 @@ static int run(int argc, char **argv) {
       results();
       info() << (proof == Exclusion::Invariant ? "Invariant global loads exclude all error calls\n"
                                               : "No reachable error calls\n");
-      return finish(successful());
+      return finish(successful(scalarInvariants(*fn, facts, witnessBits)));
     }
   }
   if (!incrementalBMC)
@@ -2328,6 +2426,7 @@ static int run(int argc, char **argv) {
   std::vector<const BasicBlock *> latestFinished;
   std::vector<bool> latestBaseHolds;
   bool latestFiniteBase = false;
+  bool firstWalk = true;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
@@ -2513,14 +2612,14 @@ static int run(int argc, char **argv) {
         do {
           bool usedInner = false;
           std::optional<int> baseResult;
-          auto advanceBase = [&] {
+          auto advanceBase = [&](bool duringWalk) {
             if (workers.step() || !incomplete.empty())
               return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
             progress("Checking base bound k = " + std::to_string(next) +
-                     " between inductive retries");
+                     (duringWalk ? " during inductive walk" : " between inductive retries"));
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
@@ -2536,13 +2635,17 @@ static int run(int argc, char **argv) {
           // Leave resumable walks and diagnostic queries alone.
           bool resume = retainedSteps[j] && retainedSteps[j]->resumable();
           auto *hints = dumpSMTOnly || dumpSMTToo || linearOnly || resume ? nullptr : &refinements;
+          unsigned yieldAt = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
+                                 ? nextDoublingBound(walked) : 0;
+          firstWalk = false;
           auto runStep = [&] {
             return inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
                                  additionalHypotheses && stepHeaders.size() > 1,
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
-                                 /*witnessReplay=*/false, advanceBase, hints);
+                                 /*witnessReplay=*/false, advanceBase, hints,
+                                 std::exchange(yieldAt, 0));
           };
           ++invocation;
           std::optional<vereda::walker::Candidates> saved;
@@ -2902,12 +3005,7 @@ static int run(int argc, char **argv) {
           if (holds)
             witnessReplays.push_back(std::move(replay));
         }
-        std::unique_ptr<MemoryBuffer> declarations;
-        if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
-          if (auto buffer = MemoryBuffer::getFile(path))
-            declarations = std::move(*buffer);
-        vereda::analysis::WitnessDeclarations declarationEvidence(
-            declarations ? declarations->getBuffer() : StringRef());
+        auto declarationEvidence = witnessDeclarations();
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;

@@ -29,7 +29,7 @@ namespace llvm { class GlobalVariable; }
 
 namespace vereda::analysis {
 
-// A load used as a fixed global-cell descriptor reads the arrival snapshot,
+// A load used as a fixed cell descriptor reads the arrival snapshot,
 // never the SSA result of executing that instruction.
 const llvm::LoadInst *candidateCell(const llvm::Value *value);
 

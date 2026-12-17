@@ -57,6 +57,7 @@ struct ProofProperties {
 // check; SIZE_MAX for one it did not check. Evidence distinguishes the entry
 // obligation from the step obligation when exporting proved candidates.
 struct Candidates {
+  using EntryBound = std::pair<const llvm::BasicBlock *, const llvm::GlobalVariable *>;
   std::vector<analysis::Candidate> list;
   std::vector<size_t> checks;
   struct Evidence {
@@ -67,6 +68,7 @@ struct Candidates {
   // Refined inner headers have their own proposals and rejection history.
   std::vector<analysis::Candidate> innerBounds;
   std::vector<size_t> innerChecks;
+  std::set<EntryBound> rejectedEntryBounds;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
   std::vector<const llvm::BasicBlock *> relationalHeaders;
@@ -175,6 +177,8 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // Local proof obligations belong to this solver, including on resume.
+  std::map<size_t, Candidates::EntryBound> *entryChecks = nullptr;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
   // Header candidates: checked without assumptions at every base visit,
@@ -296,7 +300,9 @@ public:
   ~Incremental();
   // Bounds must not decrease while the walk is resumable. An inconclusive
   // walk may resume at the same bound after candidate lists change.
-  llvm::Error advance(unsigned bound);
+  // Report the iteration before folding beyond the ordinary unwind bound.
+  // The callback is borrowed for this advance only, including on resume.
+  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {});
   bool resumable() const;
 
 private:

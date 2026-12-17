@@ -1,0 +1,67 @@
+// Stage ir: recognize statically initialized POSIX mutex and rwlock storage.
+#pragma once
+
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/Module.h>
+
+namespace vereda::ir {
+// A constant initializer can give a global an anonymous LLVM aggregate.
+// Follow aliases, qualifiers and wrappers occupying one whole object.
+inline bool globalMutex(const llvm::GlobalVariable &g,
+                        llvm::StringRef typedefName = "pthread_mutex_t") {
+  using namespace llvm;
+  Type *storage = g.getValueType();
+  // A sole field at offset zero occupies the same opaque object. Never
+  // admit adjacent fields, whose ordinary accesses need separate ranges.
+  while (auto *wrapper = dyn_cast<StructType>(storage)) {
+    if (wrapper->hasName() && wrapper->getName().ends_with(typedefName)) return true;
+    if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
+      break;
+    storage = wrapper->getElementType(0);
+  }
+  if (!g.getValueType()->isStructTy()) return false;
+  SmallVector<DIGlobalVariableExpression *, 1> vars;
+  g.getDebugInfo(vars);
+  if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
+  const DIType *type = vars.front()->getVariable()->getType();
+  bool mutex = false;
+  SmallPtrSet<const DIType *, 8> seen;
+  while (type && seen.insert(type).second) {
+    if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
+      if (mutex) break;
+      if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
+          wrapper->getElements().size() != 1)
+        return false;
+      auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
+      if (!member || member->getTag() != dwarf::DW_TAG_member ||
+          member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
+        return false;
+      type = member->getBaseType();
+      continue;
+    }
+    auto *derived = dyn_cast<DIDerivedType>(type);
+    if (!derived) return false;
+    switch (derived->getTag()) {
+    case dwarf::DW_TAG_typedef:
+      mutex |= derived->getName() == typedefName;
+      break;
+    case dwarf::DW_TAG_const_type:
+    case dwarf::DW_TAG_volatile_type:
+      break;
+    default:
+      return false;
+    }
+    type = derived->getBaseType();
+  }
+  return mutex && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() ==
+      g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
+}
+
+inline bool defaultMutex(const llvm::GlobalVariable &g) {
+  return g.hasInitializer() && g.getInitializer()->isNullValue() &&
+         !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() && globalMutex(g);
+}
+
+} // namespace vereda::ir

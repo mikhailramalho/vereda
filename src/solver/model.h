@@ -26,6 +26,14 @@ public:
       return c;
     auto [it, fresh] = values.try_emplace(e.id());
     if (fresh) {
+      unsigned low;
+      if (auto source = terms.modelSource(e, low)) {
+        auto x = terms.solverTerm(source);
+        if (auto bits = x->isFPSort() ? s.getFPInBin(x) : s.getBVInBin(x))
+          it->second = llvm::APInt(bits.value().size(), bits.value(), 2)
+                           .extractBits(e.width(), low);
+        return it->second ? &*it->second : nullptr;
+      }
       camada::SMTExprRef x = terms.solverTerm(e);
       if (x->isBoolSort()) {
         if (auto b = s.getBool(x))

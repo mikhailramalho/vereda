@@ -51,7 +51,13 @@ struct HeaderWrites {
   bool implicitWrites = false;
   // A closure can bound the alphabet of opaque-call *provenance* only
   // when all other writes can remove edges but cannot introduce any.
-  llvm::SmallSetVector<const llvm::Value *, 4> arguments;
+  // An argument starts at a saved header value. Follow the offsets in
+  // reverse order, loading a pointer at each step.
+  struct ArgumentPath {
+    const llvm::Value *base;
+    llvm::SmallVector<uint64_t, 2> offsets;
+  };
+  llvm::SmallVector<ArgumentPath, 4> arguments;
   bool addsEdges = false;
 };
 
