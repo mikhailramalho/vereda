@@ -755,6 +755,60 @@ def write_witness_declarations(cmd, path, source):
         return False
 
 
+def declaration_contracts(clang, source, ir):
+    """Ask Clang to lower nonnull on address-taken external declarations.
+
+    Clang drops the contract on declarations but retains it on definitions.
+    Compile empty definitions separately and accept only exact ABI matches.
+    The probe's bodies and other attributes never enter the verified module.
+    """
+    with open(ir, "rb") as stream:
+        text = stream.read()
+    taken = set(re.findall(rb"@([\w.$]+)(?![\w.$(])", text))
+    declarations = re.compile(rb"^declare .*?@(\w+)\((.*)\)(?= [#!]|$)", re.M)
+    targets = {m[1] for m in declarations.finditer(text) if m[1] in taken and b"ptr" in m[2]}
+    if not targets:
+        return
+
+    syntax = [a for a in clang if a not in ("-c", "-emit-llvm")]
+    ast = subprocess.run(syntax + ["-fsyntax-only", "-Xclang", "-ast-print", source],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    probes = {}
+    for line in ast.stdout.splitlines():
+        if line.startswith(b" ") or not line.endswith(b";") or b"nonnull" not in line:
+            continue
+        for name in re.findall(rb"\b(\w+)\(", line):
+            if name in targets:
+                probes[name] = line[:-1] + b" {}"
+    if not probes:
+        return
+
+    cmd = clang + ["-include", os.path.abspath(source), "-x", "c", "-", "-o", "-"]
+    result = subprocess.run(cmd, input=b"\n".join(probes.values()), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    if result.returncode:
+        return
+    contracts = {}
+    for name, params in re.findall(rb"^define .*?@(\w+)\((.*)\) .*?\{", result.stdout, re.M):
+        if name in probes:
+            contracts[name] = re.sub(rb" %[\w.$-]+(?=,|$)", b"", params)
+
+    def mark(match):
+        params = contracts.get(match[1])
+        if not params:
+            return match[0]
+        # Definitions can add noalias to hidden returns and restrict parameters.
+        if b" noalias" not in match[2]:
+            params = params.replace(b" noalias", b"")
+        if params.replace(b" nonnull", b"") != match[2]:
+            return match[0]
+        return match[0][:match.start(2) - match.start()] + params.replace(
+            b" nonnull", b' "vereda.source.nonnull"') + b")"
+
+    with open(ir, "wb") as stream:
+        stream.write(declarations.sub(mark, text))
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -769,6 +823,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
             continue
         print(tag, "Compiling", source)
         ir = os.path.join(tmp, str(index) + "-" + os.path.basename(source) + ext)
+        contracts = False
         if source.endswith(".rs"):
             rustc = [args.rustc, "--edition=2024", "--crate-type=bin", "-C", "panic=abort",
                      "-C", "opt-level=0", "-C", "overflow-checks=on", "-g", source]
@@ -786,9 +841,15 @@ def compile_and_link(args, flags, inputs, tmp, run):
         else:
             compiled, mapping = physical_lines(source, tmp)
             clang = clang_command(args, flags, mapping)
-            cmd = clang + textual + [compiled, "-o", ir]
+            contracts = "-fsanitize=nonnull-attribute" in flags
+            if contracts:
+                ir = os.path.splitext(ir)[0] + ".ll"
+                clang[clang.index("-c")] = "-S"
+            cmd = clang + ([] if contracts else textual) + [compiled, "-o", ir]
         if run(cmd) != 0:
             return None
+        if contracts:
+            declaration_contracts(clang, compiled, ir)
         if args.witness_names and source.endswith((".c", ".i")):
             evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
             if evidence:
