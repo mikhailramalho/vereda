@@ -4192,6 +4192,13 @@ private:
       if (coefficient.getBitWidth() != w)
         return false;
       if (auto *cell = c.cell(v)) {
+        int64_t offset = 0;
+        auto *base = GetPointerBaseWithConstantOffset(cell->getPointerOperand(), offset,
+                                                      cell->getDataLayout());
+        if (auto *a = dyn_cast<AllocaInst>(base))
+          if (a->getFunction() != c.header->getParent() || l->contains(a) ||
+              !fi.dt.dominates(a, c.header))
+            return false;
         if (!fits(cell->getType()))
           return false;
         continue;
@@ -4218,6 +4225,16 @@ private:
         return false;
     }
     return true;
+  }
+
+  // The descriptor's GEP may be in the loop body. Only its fixed base
+  // needs to exist on entry, so rebuild the address in this frame.
+  Term readCell(memory::State &st, const LoadInst &cell) {
+    int64_t offset = 0;
+    auto *base = GetPointerBaseWithConstantOffset(cell.getPointerOperand(), offset,
+                                                  cell.getDataLayout());
+    Term ptr = mem.advance(enc.value(base), t.bv(offset, mem.pointerBits()));
+    return mem.load(st, ptr, cell.getType());
   }
 
   // Whether c holds at an arrival on its header, read under the arrival's
@@ -4247,7 +4264,7 @@ private:
         x = a.phiValues[p];
       } else if (auto *cell = c.cell(v)) {
         memory::State st = a.mem;
-        x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
+        x = readCell(st, *cell);
       } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
         memory::State st = a.mem;
         x = mem.load(st, mem.global(g), g->getValueType());
@@ -4472,7 +4489,7 @@ private:
               x = a.phiValues[p];
             } else if (auto *cell = c.cell(value)) {
               memory::State st = a.mem;
-              x = mem.load(st, enc.value(cell->getPointerOperand()), cell->getType());
+              x = readCell(st, *cell);
             } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
               memory::State st = a.mem;
               x = mem.load(st, mem.global(g), g->getValueType());

@@ -202,7 +202,90 @@ loopCells(Loop &loop, const DenseSet<const Value *> *needed, Writers &writers) {
   return descriptors;
 }
 
+// A separate speculative transfer uses values from indexed writes in
+// earlier loops. These are hints only. Bounds, coverage, aliasing, later
+// writes and narrow counter wrap are all checked on the original transition.
+struct RegionHints {
+  DenseMap<const Value *, ConstantInt *> constants;
+  SmallVector<const PHINode *> counters;
+
+  RegionHints(Loop &loop, LoopInfo &li, DominatorTree &dt) {
+    const auto &dl = loop.getHeader()->getDataLayout();
+    SmallVector<Instruction *> work;
+    for (auto *block : loop.blocks())
+      for (auto &inst : *block) {
+        auto *load = dyn_cast<LoadInst>(&inst);
+        if (!load || !load->isSimple() || !load->getType()->isIntegerTy())
+          continue;
+        auto *ptr = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+        if (!ptr || ptr->getNumIndices() != 1)
+          continue;
+        auto *base = ptr->getPointerOperand();
+        if (!isa<AllocaInst, GlobalVariable>(base))
+          continue;
+        Value *index = ptr->getOperand(1);
+        if (isa<SExtInst, ZExtInst>(index))
+          index = cast<Instruction>(index)->getOperand(0);
+        auto *phi = dyn_cast<PHINode>(index);
+        if (!phi || phi->getParent() != loop.getHeader())
+          continue;
+        ConstantInt *fill = nullptr;
+        bool ambiguous = false;
+        for (auto *user : base->users()) {
+          auto *gep = dyn_cast<GetElementPtrInst>(user);
+          if (!gep || gep->getFunction() != load->getFunction() ||
+              gep->getSourceElementType() != ptr->getSourceElementType() ||
+              gep->getNumIndices() != 1 || isa<Constant>(gep->getOperand(1)))
+            continue;
+          for (auto *access : gep->users()) {
+            auto *store = dyn_cast<StoreInst>(access);
+            if (!store || store->getValueOperand()->getType() != load->getType())
+              continue;
+            auto *writer = li.getLoopFor(store->getParent());
+            if (!writer || writer == &loop ||
+                !dt.dominates(writer->getHeader(), loop.getHeader()))
+              continue;
+            if (auto *c = dyn_cast<ConstantInt>(store->getValueOperand())) {
+              if (fill && c != fill)
+                ambiguous = true;
+              fill = c;
+            }
+          }
+        }
+        if (fill && !ambiguous) {
+          constants[load] = fill;
+          work.push_back(load);
+          if (!llvm::is_contained(counters, phi))
+            counters.push_back(phi);
+        }
+      }
+    while (!work.empty())
+      for (auto *user : work.pop_back_val()->users()) {
+        auto *i = dyn_cast<Instruction>(user);
+        if (!i || !loop.contains(i) || constants.contains(i) ||
+            !i->getType()->isIntegerTy() || !isa<BinaryOperator, ICmpInst, CastInst>(i))
+          continue;
+        SmallVector<Constant *> ops;
+        for (Value *v : i->operands()) {
+          auto *c = dyn_cast<ConstantInt>(v);
+          if (!c)
+            c = constants.lookup(v);
+          if (!c)
+            break;
+          ops.push_back(c);
+        }
+        if (ops.size() == i->getNumOperands())
+          if (auto *c = dyn_cast_or_null<ConstantInt>(ConstantFoldInstOperands(i, ops, dl))) {
+            constants[i] = c;
+            work.push_back(i);
+          }
+      }
+  }
+};
+
 struct Hull {
+  const RegionHints *region;
+  DenseSet<const PHINode *> widened;
   Loop &loop;
   unsigned width;
   DenseSet<const Value *> needed;
@@ -252,8 +335,8 @@ struct Hull {
   }
   Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection,
        ArrayRef<const LoadInst *> descriptors, const Writers &writers,
-       bool entry)
-      : loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
+       bool entry, const RegionHints *region = nullptr)
+      : region(region), loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
         writers(writers), entryFunction(entry) {
     // Only coordinates read by a retained transfer can affect the header
     // projection. Unsupported instructions introduce independent directions;
@@ -309,6 +392,13 @@ struct Hull {
     }
     for (auto &p : l.getHeader()->phis())
       add(&p);
+    if (region)
+      for (auto *p : region->counters)
+        if (p->getType()->getIntegerBitWidth() < width && !p->getType()->isIntegerTy(1)) {
+          widened.insert(p);
+          index[p] = values.size();
+          values.push_back(p);
+        }
     phiEnd = values.size();
     for (auto *load : descriptors) {
       auto &j = cells.at(address(load->getPointerOperand(), dl));
@@ -481,13 +571,11 @@ struct Hull {
   void write(Space &state, const Instruction &i, const CallBase *site) const {
     auto *store = dyn_cast<StoreInst>(&i);
     Address dest = store ? address(store->getPointerOperand(), dl, site) : Address{};
-    if (isa_and_nonnull<AllocaInst>(dest.first))
-      return;
     Type *ty = store ? store->getValueOperand()->getType() : nullptr;
     uint64_t bytes = ty && !dl.getTypeStoreSize(ty).isScalable()
                          ? dl.getTypeStoreSize(ty).getFixedValue() : UINT64_MAX;
     for (auto [cell, j] : cells) {
-      if (isa_and_nonnull<GlobalVariable>(dest.first)) {
+      if (isa_and_nonnull<GlobalVariable, AllocaInst>(dest.first)) {
         if (cell.first != dest.first)
           continue;
         if (dest.second <= cell.second
@@ -524,6 +612,11 @@ struct Hull {
     if (it == index.end())
       return;
     unsigned j = it->second;
+    if (region)
+      if (auto *c = region->constants.lookup(&i)) {
+        assign(state, {{j, expression(c)}});
+        return;
+      }
     if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple()) {
       auto cell = cells.find(address(load->getPointerOperand(), dl, site));
       if (cell != cells.end()) {
@@ -577,8 +670,8 @@ struct Hull {
       return;
     for (auto [cell, j] : cells) {
       std::optional<Row> init;
-      if (pred->isEntryBlock() && entryFunction) {
-        auto *global = cast<GlobalVariable>(cell.first);
+      if (auto *global = dyn_cast<GlobalVariable>(cell.first);
+          global && pred->isEntryBlock() && entryFunction) {
         auto *constant = ConstantFoldLoadFromConst(
             const_cast<Constant *>(global->getInitializer()), values[j]->getType(),
             APInt(dl.getIndexSizeInBits(0), cell.second), dl);
@@ -592,12 +685,28 @@ struct Hull {
         write(state, i, nullptr);
   }
 
+  std::optional<Row> incoming(const PHINode &p, const BasicBlock *pred) const {
+    auto *v = p.getIncomingValueForBlock(pred);
+    if (!widened.contains(&p))
+      return expression(v);
+    Row r = zero(values.size() + 1);
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      r.back() = compact(c->getValue().zext(width + 1));
+    else if (auto *add = dyn_cast<BinaryOperator>(v);
+             add && add->getOpcode() == Instruction::Add && add->getOperand(0) == &p &&
+             isa<ConstantInt>(add->getOperand(1))) {
+      r[index.lookup(&p)] = APInt(2, 1);
+      r.back() = compact(cast<ConstantInt>(add->getOperand(1))->getValue().sext(width + 1));
+    } else
+      return std::nullopt;
+    return r;
+  }
+
   void phis(Space &s, const BasicBlock *dest, const BasicBlock *pred) const {
     std::vector<std::pair<unsigned, std::optional<Row>>> updates;
     for (auto &p : dest->phis())
       if (auto it = index.find(&p); it != index.end())
-        updates.push_back(
-            {it->second, expression(p.getIncomingValueForBlock(pred))});
+        updates.push_back({it->second, incoming(p, pred)});
     assign(s, updates);
   }
   void projectHeader(Space &s) const {
@@ -648,6 +757,11 @@ struct Hull {
           transfer(state, i);
       for (auto *dest : successors(block))
         if (loop.contains(dest)) {
+          if (region)
+            if (auto *br = dyn_cast<CondBrInst>(block->getTerminator()))
+              if (auto *c = region->constants.lookup(br->getCondition()))
+                if (br->getSuccessor(c->isZero()) != dest)
+                  continue;
           Space edge = state;
           phis(edge, dest, block);
           if (dest == header)
@@ -678,6 +792,7 @@ struct Hull {
         APInt coefficient = e[j].sextOrTrunc(width);
         if (coefficient.isZero())
           continue;
+        c.zeroExtendTerms |= !values[j]->getType()->isIntegerTy(width);
         hasState |= j < headerSize;
         if (j >= phiEnd && j < headerSize)
           c.memoryTerms.push_back(values[j]);
@@ -706,6 +821,7 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
     for (auto &[w, loads] : descriptors)
       if (!llvm::is_contained(widths, w))
         widths.push_back(w);
+    RegionHints region(*loop, li, dt);
     for (unsigned w : widths) {
       Hull hull(*loop, w, needed, descriptors[w], writers, entry);
       if (stats) {
@@ -713,6 +829,16 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
         stats->coordinates += hull.values.size();
       }
       auto cs = hull.run();
+      if (!region.constants.empty()) {
+        Hull specialized(*loop, w, needed, descriptors[w], writers, entry, &region);
+        if (stats) {
+          ++stats->hulls;
+          stats->coordinates += specialized.values.size();
+        }
+        for (auto &c : specialized.run())
+          if (!llvm::is_contained(cs, c))
+            cs.push_back(std::move(c));
+      }
       out.insert(out.end(), std::make_move_iterator(cs.begin()),
                  std::make_move_iterator(cs.end()));
     }
