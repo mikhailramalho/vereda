@@ -13,16 +13,19 @@ enclosing SSA live-ins can change on re-entry. Within an activation they
 stay fixed. A checkpoint resumed at a later iteration keeps the earlier
 visits and still ignores the duplicate visit to the cut header. The
 terminating regression revisits x = 3 with alternating steps 2 and 1.
-It requires the repeated-state check to run and pass.
+The ranking proof on main handles that case directly. A nonlinear twin
+with steps 2, 3 and 7 requires the repeated-state check to run and pass.
 
-Both the ordinary walk and the overflow-checked replay consider leaf loops
-in a single top-level loop nest. The latter tests progress on the leaf
-itself. A bounded outer counter says nothing about progress inside it.
+After integration with #1995, both the ordinary walk and overflow-checked
+replay consider every top-level header as well as nested leaves. Each
+top-level loop keeps its own history across completed child iterations.
+Replay tests progress separately at each eligible header. A bounded outer
+counter says nothing about progress inside it.
 Matching signext and zeroext on integer nondeterministic results describe
 ABI extension and leave every value of the IR width available. The input
 audit still rejects additional promises such as range.
 
-## Measurement
+## Measurement before integration with main
 
 I ran every RUN line of ranking_select_reset_{false,safe} and
 ranking_relational_reentry_{false,safe} in sequence with Release builds
@@ -42,5 +45,7 @@ FALSE_TERMINATION witness at its existing bound one. The full suite also
 exposed six more witnesses at bound two across both widths for an
 unrestricted inner stutter, a later zero step and a wrapped byte step.
 
-The six remaining unknowns are the terminating relational twins. Their
-proof needs facts about all entries. Follow-up issues: #1714.
+The six unknowns in that comparison were the terminating relational
+twins. Subsequent changes on main include relational entry proofs
+(#2024) and outer-header witnesses for explicit_nested_cycle.ll (#1995).
+Follow-up issues: #1714.

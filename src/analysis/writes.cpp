@@ -1090,6 +1090,7 @@ HeaderWrites headerWrites(const Loop &loop) {
   SmallVector<const Value *, 8> roots;
   Callers callers;
   SmallVector<const StoreInst *, 8> stores;
+  SmallSetVector<const Value *, 4> arguments;
   auto scan = [&](const Instruction &i) {
     if (auto *s = dyn_cast<StoreInst>(&i)) {
       if (selfByteCopy(*s))
@@ -1151,10 +1152,21 @@ HeaderWrites headerWrites(const Loop &loop) {
         writes.external = true;
         writes.changesLocale |=
             !f->isIntrinsic() && !c->hasFnAttr("vereda.preserves_locale");
-        writes.implicitWrites = true;
+        // The fallback for a lowered indirect call uses exactly the
+        // ordinary argument, external storage and errno effects. A
+        // library model may also write through implicit arguments.
+        StringRef suffix = n;
+        bool fallback = suffix.consume_front("__vereda_unknown_target") &&
+                        (suffix.empty() || (suffix.consume_front(".") && !suffix.empty() &&
+                                            suffix.find_first_not_of("0123456789") == StringRef::npos));
+        if (auto *roots = c->getMetadata("vereda.write.roots")) {
+          for (const MDOperand &root : roots->operands())
+            arguments.insert(cast<ValueAsMetadata>(root.get())->getValue());
+        } else if (!fallback)
+          writes.implicitWrites = true;
         for (unsigned a = 0; a < c->arg_size(); ++a)
           if (pointer(a))
-            writes.arguments.insert(getUnderlyingObject(c->getArgOperand(a)));
+            arguments.insert(c->getArgOperand(a));
       }
     } else if (!isa<LoadInst>(i) && i.mayWriteToMemory())
       writes.unknown = true;
@@ -1200,6 +1212,22 @@ HeaderWrites headerWrites(const Loop &loop) {
     }
     return found;
   };
+  // Wait until all call sites are known. A wrapper can pass different
+  // objects to the same callback, including on earlier iterations.
+  for (const Value *arg : arguments)
+    if (!resolve(arg, [&](const Value *base, uint64_t) {
+          writes.arguments.insert(base);
+          return true;
+        })) {
+      writes.unknown = true;
+      break;
+    }
+  if (writes.external && !writes.addsEdges)
+    for (auto *s : stores)
+      if (storedProvenance(s->getValueOperand(), owner, callers)) {
+        writes.addsEdges = true;
+        break;
+      }
   auto invariant = [&](const Value *base) {
     auto *i = dyn_cast<Instruction>(base);
     return i && !isa<AllocaInst>(i) && i->getFunction() == owner && !loop.contains(i);

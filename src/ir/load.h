@@ -44,6 +44,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
 // optimisation for witness candidate binding, without adding checks or assumptions.
 // With endOverflows, replaces scalar no-wrap add/sub/mul with checked arithmetic
 // and abort edges before any pass, for FALSE-only termination proofs.
+// With restrictCalls, the private checked lasso candidate also excludes blocks
+// containing calls outside the entry block. The original graph is unchanged.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
 // beforeCombine observes promoted IR before the first InstCombine. The
@@ -67,7 +69,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    bool endOverflows = false,
                                                    WitnessBits *bits = nullptr,
                                                    bool witnessLocals = false,
-                                                   std::function<void(llvm::Module &)> beforeCombine = {});
+                                                   std::function<void(llvm::Module &)> beforeCombine = {},
+                                                   bool restrictCalls = false);
 
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls

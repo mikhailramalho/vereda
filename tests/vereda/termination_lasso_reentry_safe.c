@@ -1,7 +1,7 @@
 // RUN: --property termination --unwind 5
 // RUN: --property termination --max-k-step 5
 // EXPECT: ^TRUE$
-// EXPECT: repeated loop-header state
+// EXPECT: A linear ranking bounds every continuing iteration
 // EXPECT-NOT: ^FALSE_TERMINATION$
 // Each entry repeats the initial inner phi. The step is an
 // invariant of one activation, but changes across the outer backedge.

@@ -3216,15 +3216,14 @@ private:
   }
 
   // Audit the entire reachable prefix from the entry, including every caller.
-  // Only close cycles in leaf loops. A bounded outer prefix can reach a
-  // later activation of the same leaf with different invariant inputs.
-  bool recurrentRegisters(FunctionInfo &fi, Loop *l) {
+  // Each top-level header keeps its own snapshots across completed child
+  // iterations. Nested leaves compare visits only within one activation.
+  bool recurrentRegisters(Loop *l) {
     if (summary || iterating || transitions || opts.induction || stack.empty() ||
         (!stack.front()->hasFnAttribute("vereda.recurrent.registers") &&
          !(opts.checkedLassoCandidates &&
            stack.front()->hasFnAttribute("vereda.recurrent.checked"))) ||
-        !stack.front()->arg_empty() || std::distance(fi.li.begin(), fi.li.end()) != 1 ||
-        !l->getSubLoops().empty()) {
+        !stack.front()->arg_empty() || (l->getParentLoop() && !l->getSubLoops().empty())) {
       if (opts.checkedLassoIncomplete)
         *opts.checkedLassoIncomplete = true;
       return false;
@@ -3259,6 +3258,26 @@ private:
     SmallPtrSet<BasicBlock *, 32> reachable;
     for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
       reachable.insert(bb);
+    // Folding a proven-safe operation can rebuild its result pair with
+    // insertvalue. Only the overwritten field may be poison or undef.
+    auto rebuiltPair = [](Value *v) {
+      auto *insert = dyn_cast<InsertValueInst>(v);
+      if (!insert || insert->getNumIndices() != 1)
+        return false;
+      auto *ty = dyn_cast<StructType>(insert->getType());
+      auto *base = dyn_cast<Constant>(insert->getAggregateOperand());
+      Value *field = insert->getInsertedValueOperand();
+      if (!ty || ty->getNumElements() != 2 || !base || !field->getType()->isIntegerTy() ||
+          (isa<Constant>(field) && !isa<ConstantInt>(field)))
+        return false;
+      unsigned other = 1 - *insert->idx_begin();
+      return isa_and_nonnull<ConstantInt>(base->getAggregateElement(other));
+    };
+    auto pair = [&](Value *v) { return ir::recurrentOverflow(v) || rebuiltPair(v); };
+    auto overflowResult = [&](Value *v) {
+      auto *phi = dyn_cast<PHINode>(v);
+      return pair(v) || (phi && all_of(phi->incoming_values(), pair));
+    };
     for (Instruction &inst : instructions(f)) {
       if (!reachable.contains(inst.getParent()))
         continue;
@@ -3278,13 +3297,15 @@ private:
       };
       if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
         continue;
+      if (rebuiltPair(&inst))
+        continue;
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
              !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
           return false;
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
+          !inst.getType()->isPointerTy() && !overflowResult(&inst))
         return false;
       switch (inst.getOpcode()) {
       case Instruction::Alloca:
@@ -3293,6 +3314,11 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
+      case Instruction::SDiv:
+      case Instruction::UDiv:
+        if (!ir::recurrentDivision(inst))
+          return false;
+        break;
       case Instruction::Shl:
       case Instruction::LShr:
       case Instruction::AShr: {
@@ -3319,7 +3345,7 @@ private:
       case Instruction::Ret:
         break;
       case Instruction::ExtractValue:
-        if (!ir::recurrentOverflowField(inst))
+        if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
           return false;
         break;
       case Instruction::Call: {
@@ -4549,14 +4575,52 @@ private:
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })));
-    // A deterministic read-only fold covers every finite iteration, even
-    // when this header is a sequential induction cut. Keep ordinary scalar
-    // and writing summaries disabled in the induction step.
-    if (opts.induction && !start && !opts.uninitCheck && !iterating &&
+    // Keep the joint exit state of short finite loops, including memory
+    // that a scalar transition cannot havoc. SCEV only budgets the work.
+    // Every back edge must disappear under ordinary guarded execution.
+    if (opts.inductionHeader && !start &&
+        (exactNest || (!checkingInduction && !innerInvocation(l)))) {
+      uint64_t work = 0;
+      if (uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work)) {
+        if (selected) {
+          checkingInduction = true;
+          assumingIteration = false;
+        }
+        bool outer = std::exchange(exactNest, true);
+        size_t depth = callStack.size();
+        for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
+          if (i > limit)
+            throw Unsupported("finite induction loop still has a back edge");
+          if (selected)
+            candidates(l, fi, frame.arrivals[header], true, false);
+          region(frame, fi, l);
+          drive(frame, l, depth);
+        }
+        exactNest = outer;
+        return;
+      }
+    }
+    // A completed prefix feeds the selected header. A nested loop feeds
+    // the rest of its enclosing iteration. Leave later sequential loops
+    // to their own steps instead of replaying them at every selected exit.
+    // Only a read-only fold can replace the selected obligation itself.
+    bool writer = opts.induction && opts.summarise && !selected &&
+                  (!checkingInduction || innerInvocation(l));
+    // A constant written-prefix candidate already supplies the writer's
+    // pointwise value at its exit. Keep its ordinary transition so that
+    // candidate preservation is checked, rather than replacing it with a
+    // second array encoding of the same constant stores.
+    if (writer && !innerInvocation(l) && opts.candidates &&
+        any_of(opts.candidates->list, [&](const auto &c) {
+          auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore);
+          return c.header == header && store && isa<ConstantInt>(store->getValueOperand());
+        }))
+      writer = false;
+    if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
       const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
-      if (candidate && candidate->fold) {
+      if (candidate && ((!iterating && candidate->fold) || (writer && candidate->element))) {
         bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
         // The selected loop and its suffix are obligations. Leaving the
         // prefix's assumption mode active would assume the final assertion.
@@ -4659,8 +4723,8 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
-    if (!pragma && opts.summarise && !opts.uninitCheck &&
-        !(opts.induction && innerInvocation(l)) && summarise(frame, fi, l, start)) {
+    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
+        summarise(frame, fi, l, start)) {
       uncheckedCandidates(l);
       return;
     }
@@ -4720,7 +4784,7 @@ private:
     // the 2026-12-05 termination policy). This does not permit UB-dependent
     // transitions: both input and prepared-IR audits still reject partial
     // operations and wrapping signed arithmetic in the proof itself.
-    bool recurrent = opts.property == Property::Termination && recurrentRegisters(fi, l);
+    bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
     // A path a cut stops inside the body (an inner loop's or a callee's)
@@ -5113,6 +5177,10 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    // The dynamic frame proof refuses induction and transition walks.
+    // Refuse before evaluating indices or changing range-analysis caches.
+    if (sum.proveFrame && (iterating || opts.induction || opts.property == Property::Termination))
+      return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin || opts.property != Property::UnreachCall))
       return false;
@@ -5134,6 +5202,10 @@ private:
         nested.push_back(inner);
     while (!nested.empty()) {
       Loop *sub = nested.pop_back_val();
+      // An abstract child supplies an arbitrary exit, not a function of
+      // the representative index that can be reused at every element.
+      if (is_contained(opts.abstractInner, sub->getHeader()))
+        return false;
       auto *owner = sub->getHeader()->getParent();
       auto &nestedInfo = info(*owner);
       // Only a bound is needed here. boundedBackedges also estimates
@@ -6761,7 +6833,12 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
-      if (opts.induction && mem.hasHistory()) {
+      // Like a phi, a pointer select or freeze forwards the entire pointer
+      // term, including its history tag. Check the selected generation
+      // when it is observed, under the guard of that use.
+      bool forwardsPointer = inst.getType()->isPointerTy() &&
+                             (isa<SelectInst>(inst) || isa<FreezeInst>(inst));
+      if (opts.induction && mem.hasHistory() && !forwardsPointer) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
         // bytes, size or dead bit of one generation as another's. Split
@@ -9793,16 +9870,7 @@ private:
     if (cleansLeaks())
       lost = mem.leaked(st);
     else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
-      if (opts.induction) {
-        // Debug variables and active register roots can depend on iterations
-        // before the arbitrary header. Prove reachability from persistent
-        // roots alone. Removing roots can only enlarge the set of leaks.
-        memory::Memory::LeakGraph graph;
-        if (!mem.trackLeaks(graph, guard, st, {}, {}))
-          throw Unsupported("unavailable induction leak graph");
-        lost = mem.untracked(graph);
-      } else
-        lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
+      lost = untracked(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
     if (opts.induction)
@@ -9835,6 +9903,12 @@ private:
   Term untracked(const Frame &frame, const Instruction &inst, const memory::State &st,
                  Term guard, memory::Memory::LeakGraph *graph) {
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
+      if (opts.induction) {
+        memory::Memory::LeakGraph goal;
+        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
+          throw Unsupported("unavailable induction leak graph");
+        return mem.untracked(goal);
+      }
       if (!graph)
         return mem.untracked(st, roots, stackRoots);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
@@ -9867,11 +9941,19 @@ private:
     SmallPtrSet<const Function *, 8> seen;
     for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
       const Function *f = stack[k];
-      if (!seen.insert(f).second)
+      if (!seen.insert(f).second) {
+        if (opts.induction)
+          throw Unsupported("recursive induction leak roots");
         return t.boolean(false);
+      }
       const Frame &active = k + 1 == stack.size() ? frame : callStack[k].frame;
+      // The lifetime audit preserves stack scope across arbitrary headers.
+      // Debug updates have no such guarantee. A skipped iteration could
+      // have overwritten a variable even when its SSA binding survives.
+      const RootValues &values = rootValues(*f);
       for (const auto &[variable, p] : active.namedRoots)
-        roots.push_back(p);
+        if (!values.loopAssigned.contains(variable))
+          roots.push_back(p);
       // Where f stopped, and the blocks reachable from there.
       SmallVector<const Instruction *, 2> at;
       if (k + 1 == stack.size())
@@ -9903,7 +9985,6 @@ private:
                  });
         });
       };
-      const RootValues &values = rootValues(*f);
       SmallPtrSet<const Value *, 16> named;
       const auto &precise = preciseRootVariables(*f);
       for (const auto &[variable, v] : values.named)
@@ -9916,11 +9997,22 @@ private:
         Term p = enc.bound(v);
         if (!p || !(named.count(v) || usedAfter(*v)))
           continue;
+        // A binding from another path or an earlier iteration need not
+        // describe the value at this suspension point.
+        if (opts.induction) {
+          if (auto *def = dyn_cast<Instruction>(v)) {
+            auto &fi = info(*const_cast<Function *>(f));
+            const Loop *loop = fi.li.getLoopFor(def->getParent());
+            if (def == at.front() || !fi.dt.dominates(def, at.front()) ||
+                (loop && !loop->contains(at.front())))
+              continue;
+          }
+        }
         if (ty->isPointerTy())
           roots.push_back(p);
         else if (ty->isStructTy())
           append_range(roots, mem.valueRoots(p, ty));
-        else
+        else if (!opts.induction)
           return t.boolean(false);
       }
     }
@@ -9931,6 +10023,7 @@ private:
   // debug root records name, each with its variable.
   struct RootValues {
     std::vector<const Value *> pointers;
+    DenseSet<ir::DebugRootVariable> loopAssigned;
     std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
   };
 
@@ -9944,10 +10037,13 @@ private:
           values.pointers.push_back(&a);
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
-          if (auto r = ir::debugRootRecord(d))
+          if (auto r = ir::debugRootRecord(d)) {
+            if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
+              values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
               if (hasPointer(v->getType()))
                 values.named.push_back({r->variable, v});
+          }
         if (hasPointer(i.getType()))
           values.pointers.push_back(&i);
       }
@@ -11306,6 +11402,7 @@ private:
   DenseSet<Loop *> inductionInnerLoops;
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
+  bool exactNest = false;
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;

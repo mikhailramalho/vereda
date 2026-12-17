@@ -4,6 +4,7 @@
 #include "ir/debug.h"
 #include "ir/load.h"
 #include "util/assert.h"
+#include "util/log.h"
 
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -38,6 +39,7 @@ struct Prover {
   bool callbacks;
   DenseMap<const Function *, bool> visited{}; // false while on the call stack
   Termination result{};
+  unsigned reentrySites = 0;
   bool countLoops = true;
   MDNode *verifierOrigin = nullptr;
   function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &, bool)> proveLoop = {};
@@ -592,12 +594,23 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
     callees.push_back(callee);
     return;
   }
+  // On the original walk, show possible re-entry even when an earlier
+  // refusal already determines the verdict. Bound output on large modules.
+  if (!countLoops && callbacks && reentrySites < 8 && !callee->isIntrinsic() &&
+      !callsNothing(callee->getName()) && c.getFunction()->hasAddressTaken()) {
+    ++reentrySites;
+    util::info() << "Possible callback re-entry into " << demangle(c.getFunction()->getName())
+                 << " via " << demangle(callee->getName()) << at << "\n";
+  }
   // A bodyless function that does not return blocks, which does not violate
   // termination (sv-benchmarks' properties/termination.md); one that calls
   // back into the program might run a loop of it.
-  if (callbacks && !callee->isIntrinsic() && !callsNothing(callee->getName()))
+  if (callbacks && !callee->isIntrinsic() && !callsNothing(callee->getName())) {
+    if (result.unseen.empty())
+      result.callback = true;
     note(result.unseen, "call to " + demangle(callee->getName()) + at +
                             ", which may call a function whose address is taken");
+  }
 }
 
 // Whether l terminates without a ranking: SCEV counts it.

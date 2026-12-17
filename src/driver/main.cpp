@@ -6,6 +6,7 @@
 #include "analysis/affine.h"
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
+#include "analysis/reachability.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -844,7 +845,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
-      opts.summarise = false;
+      opts.summarise = !noSummarizeArrayLoops;
       opts.pointerCheck = ubPointerCheck;
       opts.memoryLeakCheck = memoryLeakCheck;
       opts.noReachableMemoryLeak = noReachableMemoryLeak;
@@ -1400,7 +1401,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       walkOpts.candidates = &state->baseCandidates;
     if (finishedLoops)
       walkOpts.finishedLoops = &state->finishedLoops;
-    if (kInduction && witnessInfo && property == Property::UnreachCall)
+    if (candidates && witnessInfo && property == Property::UnreachCall)
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
     walkOpts.allSchedules = &state->allSchedules;
@@ -1506,10 +1507,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
-  // on code beyond them. Advance a no-overflow base with no pending program
+  // on code beyond them. Advance a safety base with no pending program
   // checks through finite cuts; reconsider as soon as another check or an
   // unbounded cut appears. Candidate obligations cannot give a program verdict.
-  if (finiteBase && property == Property::NoOverflow && hasOpenUnwind && !hasNonConstAssert) {
+  if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
+      hasOpenUnwind && !hasNonConstAssert) {
     *finiteBase = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
              c.unwindsAt > bound;
@@ -1894,6 +1896,7 @@ static int run(int argc, char **argv) {
     unchecked.insert("vla-bound");
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
+  std::string callbackRefusal;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1914,16 +1917,21 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       });
+                       }, !callbackRefusal.empty());
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // Sequential candidates can read loop-header memory directly. Only the
+  // SC base walk accounts for intervening writes by other threads.
+  const bool sequentialInduction = kInduction && !vereda::walker::hasThreads(**module);
+  if (kInduction && !sequentialInduction)
+    info() << "Threads detected, using bounded SC exploration without induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
   // frames. Keep the original calls for the memory properties.
-  if (kInduction && !memoryLeakCheck &&
+  if (sequentialInduction && !memoryLeakCheck &&
       (property == Property::All || property == Property::UnreachCall ||
        (property == Property::NoOverflow && hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
@@ -2006,9 +2014,11 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen] =
+    auto [unbounded, unseen, callback] =
         vereda::analysis::termination(*fn, proveLoop);
-    if (!unseen.empty())
+    if (callback)
+      callbackRefusal = unseen;
+    else if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
@@ -2027,7 +2037,7 @@ static int run(int argc, char **argv) {
   std::unique_ptr<Module> checkedModule;
   std::unique_ptr<BMCState> checkedState;
   bool checkedUnavailable = property != Property::Termination || dumpSMTOnly ||
-      !fn->hasFnAttribute("vereda.recurrent.checked");
+      (callbackRefusal.empty() && !fn->hasFnAttribute("vereda.recurrent.checked"));
   auto addFalse = [&](unsigned bound) {
     if (checkedUnavailable)
       return false;
@@ -2068,6 +2078,15 @@ static int run(int argc, char **argv) {
     }
   };
 
+  // A short cycle can bypass every opaque call. Only a checked repeated
+  // state on the restricted copy can change the original UNKNOWN verdict.
+  if (!callbackRefusal.empty()) {
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    if (bound && addFalse(std::min(bound, 2u)))
+      return finish(1);
+    return finish(unknown(callbackRefusal));
+  }
+
   if (!threaded && property == Property::NoOverflow && !hasOverflowChecks(**module)) {
     results();
     outs() << "\nNo overflow check is left after IR preparation\n\n";
@@ -2097,16 +2116,25 @@ static int run(int argc, char **argv) {
                << " needs incremental BMC, which --no-incremental-bmc and --unwind turn off\n";
         return ErrorExit;
       }
-    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
-  }
-  if (!kStep) {
+  } else if (!kStep) {
     errs() << argv[0] << ": --k-step must be at least 1\n";
     return ErrorExit;
-  }
-  if (unwind || !loopBounds.empty()) {
+  } else if (unwind || !loopBounds.empty()) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  // This proof needs neither an induction step nor a particular bound.
+  // Leave requested unwinding checks and formula dumps to the walk.
+  if (property == Property::UnreachCall && !multiProperty &&
+      !unwind.getNumOccurrences() && loopBounds.empty() &&
+      !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty() &&
+      vereda::analysis::excludesErrorCalls(*fn, /*pragmaBounds=*/!incrementalBMC)) {
+    results();
+    info() << "Invariant global loads exclude all error calls\n";
+    return finish(successful());
+  }
+  if (!incrementalBMC)
+    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
@@ -2121,8 +2149,8 @@ static int run(int argc, char **argv) {
   unsigned unwindsAt = 0, walked = 0;
   std::unique_ptr<BMCState> retained;
   vereda::walker::InductionCalls calls;
-  auto stepHeaders = kInduction ? vereda::walker::inductionHeaders(*fn, &calls)
-                               : std::vector<const BasicBlock *>{};
+  auto stepHeaders = sequentialInduction ? vereda::walker::inductionHeaders(*fn, &calls)
+                                        : std::vector<const BasicBlock *>{};
   if (stepHeaders.empty())
     stepHeaders.push_back(nullptr);
   std::vector<vereda::walker::InductionCalls::Path> firstPaths(stepHeaders.size());
@@ -2162,11 +2190,11 @@ static int run(int argc, char **argv) {
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
   std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates candidates;
-  if (kInduction)
+  if (sequentialInduction)
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
-  if (kInduction && !invariantMarkers.empty()) {
+  if (sequentialInduction && !invariantMarkers.empty()) {
     size_t before = candidates.list.size();
     for (const auto &spec : invariantMarkers) {
       auto [origin, path] = StringRef(spec).split(':');
@@ -2247,10 +2275,10 @@ static int run(int argc, char **argv) {
       finiteBase = latestFiniteBase;
     } else {
       if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
-                      kInduction ? &finishedLoops : nullptr,
-                      kInduction ? &candidates : nullptr,
-                      kInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      kInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+                      sequentialInduction ? &finishedLoops : nullptr,
+                      sequentialInduction ? &candidates : nullptr,
+                      sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
+                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
         return r;
       walked = k;
       latestFinished = finishedLoops;
@@ -2271,7 +2299,8 @@ static int run(int argc, char **argv) {
       workers.publish(data);
       continue;
     }
-    if (kInductionParallel && !workers.step() && !dumpSMTOnly && maxInductiveStep &&
+    if (sequentialInduction && kInductionParallel && !workers.step() && !dumpSMTOnly &&
+        maxInductiveStep &&
         incomplete.empty() && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep) &&
         hasSafetyStep()) {
       outs().flush();
@@ -2353,7 +2382,8 @@ static int run(int argc, char **argv) {
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
-    bool linearOnly = finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
+    bool linearOnly = property == Property::NoOverflow && finiteBase &&
+                      (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared
@@ -2369,7 +2399,8 @@ static int run(int argc, char **argv) {
       retry = false;
       // If every loop retired, the base case must give the verdict: it may
       // still have an open recursion obligation, which loop retirement cannot prove.
-      stepsHold = kInduction && depth != 0 && llvm::any_of(retired, [](bool done) { return !done; });
+      stepsHold = sequentialInduction && depth != 0 &&
+                  llvm::any_of(retired, [](bool done) { return !done; });
       for (size_t offset = 0; stepsHold && offset < stepHeaders.size(); ++offset) {
         size_t j = (firstStep + offset) % stepHeaders.size();
         if (retired[j])
@@ -2519,11 +2550,11 @@ static int run(int argc, char **argv) {
           for (size_t i = 0; i < stepHeaders.size(); ++i)
             if (!stepSettled[i])
               solvedDepth[i] = 0;
-          stepsHold = kInduction;
+          stepsHold = sequentialInduction;
           offset = SIZE_MAX; // the loop's increment restarts the round
         }
       }
-      if (!stepsHold && kInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
+      if (!stepsHold && sequentialInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
           llvm::any_of(retired, [](bool done) { return !done; }) &&
           hasSafetyStep()) {
         additionalRecurrences = true;

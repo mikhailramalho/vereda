@@ -1,7 +1,8 @@
 ; From #1790
 ; RUN: --property termination --max-k-step 1
 ; EXPECT: ^FALSE_TERMINATION$
-; The inner loop cycles for input 1. Other inputs exit or return to the outer loop.
+; Choosing 2 on every visit returns to the same outer state in one step.
+; Choosing 1 instead cycles in the inner loop.
 declare i32 @__VERIFIER_nondet_uint()
 define i32 @main() {
 entry:

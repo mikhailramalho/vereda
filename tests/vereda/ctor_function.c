@@ -1,7 +1,8 @@
-// RUN: -m32 --entry=chosen --property-file %S/properties/ctor-chosen.prp
-// RUN: -m64 --entry=chosen --property-file %S/properties/ctor-chosen.prp
-// RUN: -m32 --function=chosen --property-file %S/properties/ctor-chosen.prp
-// RUN: -m64 --function=chosen --property-file %S/properties/ctor-chosen.prp
+// RUN: -m32 --entry=chosen --property-file %S/properties/ctor-chosen.prp --multi-property
+// RUN: -m64 --entry=chosen --property-file %S/properties/ctor-chosen.prp --multi-property
+// RUN: -m32 --function=chosen --property-file %S/properties/ctor-chosen.prp --multi-property
+// RUN: -m64 --function=chosen --property-file %S/properties/ctor-chosen.prp --multi-property
+// Keep the entry selection visible even when constant propagation proves safety.
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Walking chosen
 extern void reach_error(void);
