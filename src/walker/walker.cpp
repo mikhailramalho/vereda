@@ -5125,6 +5125,17 @@ private:
         return false;
     }
 
+    // Frame inference is optional. When a query pulls in a large part
+    // of the preceding execution, leave the loop to the ordinary unwinder.
+    auto excludes = [&](Term condition) {
+      constexpr unsigned MaxFrameQueryNodes = 4096;
+      return t.within(condition, MaxFrameQueryNodes) && unreachable(condition);
+    };
+    auto concreteObject = [&](Term object) {
+      const APInt *id = t.constant(object);
+      return id && !id->isZero();
+    };
+
     // A callee's element address need not have a recurrence in the
     // caller. Substitute the first index for a concrete proposal only.
     // Every reachable write, including that first one, must agree.
@@ -5136,14 +5147,17 @@ private:
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
       Term obj = mem.object(start), c, x, y;
+      Term offset = mem.offset(start);
+      if (!t.constant(offset))
+        return false;
       if (t.projectedChoice(obj, c, x, y)) {
-        if (unreachable(t.land(entry.guard, t.lnot(c))))
+        if (concreteObject(x) && excludes(t.land(entry.guard, t.lnot(c))))
           obj = x;
-        else if (unreachable(t.land(entry.guard, c)))
+        else if (concreteObject(y) && excludes(t.land(entry.guard, c)))
           obj = y;
-        start = mem.ptr(obj, mem.offset(start));
+        start = mem.ptr(obj, offset);
       }
-      if (!t.constant(obj) || !t.constant(mem.offset(start)))
+      if (!concreteObject(obj))
         return false;
     }
     unsigned bits = mem.pointerBits();
@@ -5176,7 +5190,7 @@ private:
       }
       violation = t.lor(violation, t.land(guard, bad));
     }
-    return unreachable(violation);
+    return excludes(violation);
   }
 
   // Walks the suffix of loop l at one nondet absolute index begin <= k < trips.
