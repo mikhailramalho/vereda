@@ -618,6 +618,7 @@ public:
     auto *type = dyn_cast<StructType>(ty);
     return type && type->hasName() &&
         (type->getName().ends_with("pthread_mutex_t") ||
+         type->getName().ends_with("pthread_mutexattr_t") ||
          type->getName().ends_with("pthread_cond_t") ||
          type->getName().ends_with("pthread_barrier_t") ||
          type->getName().ends_with("sem_t"));
@@ -688,6 +689,114 @@ public:
     e.value = t.ite(valid, e.value, old);
     return t.land(guard, valid);
   }
+
+  struct SyncObject {
+    Term object, identity;
+    std::string family;
+    Term count;
+    uint64_t bytes;
+    Term field{};
+  };
+
+  SyncObject *synchronizationObject(CallBase &c, Term p, StringRef family, bool init,
+                                    Term guard, memory::State &st) {
+    bool once = family == "once", cond = family == "pthread_cond_t";
+    if (cond) p = heapSyncPointer(p, guard);
+    const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
+    if (!object || !offset || (!cond && !offset->isZero()))
+      throw Unsupported("synchronization needs resolved whole-object storage");
+    const GlobalVariable *global = nullptr;
+    for (const GlobalVariable &g : c.getModule()->globals())
+      if (mem.globalIfAny(&g) == p) global = &g;
+    const AllocaInst *local = nullptr;
+    if (!global)
+      for (const Function &f : *c.getModule())
+        for (const Instruction &i : instructions(f))
+          if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p) local = a;
+    auto found = llvm::find_if(syncObjects, [&](const auto &o) {
+      return o.field ? o.field == p : o.object == mem.object(p);
+    });
+    if (cond && init && found == syncObjects.end()) {
+      uint64_t bytes = heapSyncExtent(c, p);
+      for (const auto &g : c.getModule()->globals()) {
+        Term base = mem.globalIfAny(&g);
+        if (base && mem.object(base) == mem.object(p) && g.hasInitializer() &&
+            !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() &&
+            !namedSyncType(g.getValueType(), family))
+          bytes = syncExtent(g.getValueType(), offset->getZExtValue(), family);
+      }
+      for (auto [address, size] : stackConditions)
+        if (address == p) bytes = size;
+      if (bytes) {
+        Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+        syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes, p});
+        found = std::prev(syncObjects.end());
+      }
+    }
+    if (found == syncObjects.end()) {
+      if (!offset->isZero())
+        throw Unsupported("uninitialized synchronization field");
+      Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
+      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
+          (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
+                      global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
+          (!global && (!privateAddress(p) || (!init && !once))))
+        throw Unsupported("synchronization storage outside initialized scalar domain");
+      uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
+      if (!threadProves(guard, mem.readable(st, p, bytes)))
+        throw Unsupported("synchronization storage is not live");
+      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
+        throw Unsupported("once control needs PTHREAD_ONCE_INIT");
+      for (const auto &event : events.events)
+        if (event.object == p)
+          throw Unsupported("raw synchronization storage access before first operation");
+      Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+      syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes});
+      found = std::prev(syncObjects.end());
+    }
+    if (found->family != family)
+      throw Unsupported("overlapping synchronization object types");
+    if (found->field)
+      fieldUses.push_back({p, guard, trace.clock});
+    else if (!threadProves(guard, mem.readable(st, p, found->bytes)))
+      throw Unsupported("synchronization storage is no longer live");
+    return &*found;
+  }
+
+  // Linux mutex types are NORMAL (0), RECURSIVE (1) and ERRORCHECK (2).
+  // A fourth state represents storage before init or after destroy.
+  Term mutexAttribute(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    bool init = name == "pthread_mutexattr_init";
+    bool set = name == "pthread_mutexattr_settype";
+    bool snapshot = name == "pthread_mutex_init";
+    unsigned arg = snapshot ? 1 : 0;
+    if (!c.getType()->isIntegerTy(32) || c.arg_size() != (set || snapshot ? 2u : 1u) ||
+        !c.getArgOperand(arg)->getType()->isPointerTy() ||
+        (set && !c.getArgOperand(1)->getType()->isIntegerTy(32)))
+      throw Unsupported("invalid mutex attribute signature");
+    Term p = enc.value(c.getArgOperand(arg));
+    auto *attr = synchronizationObject(c, p, "pthread_mutexattr_t", init, guard, st);
+    Term dead = t.bv(3, 64);
+    size_t index = syncRead(attr->identity, dead, guard, trace.clock);
+    auto &e = events.events[index];
+    Term old = e.value;
+    Term valid = t.eq(old, dead);
+    if (!init) valid = t.lnot(valid);
+    synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
+    if (snapshot) return t.extract(old, 1, 0);
+    e.kind = concurrency::Event::RMW;
+    e.readValue = old;
+    e.value = init ? t.bv(0, 64) : dead;
+    if (set) {
+      Term kind = enc.value(c.getArgOperand(1));
+      if (!threadProves(guard, t.ule(kind, t.bv(2, 32))))
+        throw Unsupported("unsupported mutex type");
+      e.value = t.zext(kind, 32);
+    }
+    enc.bind(&c, t.bv(0, 32));
+    return guard;
+  }
+
 
   // Resolve just the selected subobject, even for a large array. A byte
   // offset into padding or the middle of a mutex cannot name a lock.
@@ -781,8 +890,11 @@ public:
     bool init = name == "pthread_mutex_init";
     if (!c.getType()->isIntegerTy(32) || c.arg_size() != (init ? 2u : 1u) ||
         !c.getArgOperand(0)->getType()->isPointerTy() ||
-        (init && !isa<ConstantPointerNull>(c.getArgOperand(1))))
-      throw Unsupported("mutex attributes or invalid mutex signature");
+        (init && !c.getArgOperand(1)->getType()->isPointerTy()))
+      throw Unsupported("invalid mutex signature");
+    Term initialType = t.bv(0, 2);
+    if (init && !isa<ConstantPointerNull>(c.getArgOperand(1)))
+      initialType = mutexAttribute(c, name, guard, st);
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
     bool field = any_of(mutexRanges, [&](auto range) { return range.first == p; });
     if (!object || !offset)
@@ -839,17 +951,41 @@ public:
     }
     size_t index = syncRead(identity, t.bv(global ? 0 : uint64_t(-1), 64), guard, trace.clock);
     auto &e = events.events[index];
-    Term old = e.value, free = t.eq(old, t.bv(0, 64));
+    // Keep the original owner-only encoding for programs without typed
+    // mutexes. Otherwise store type, recursion depth and owner in one RMW.
+    bool typed = c.getModule()->getFunction("pthread_mutexattr_settype");
+    Term old = e.value, zero = t.bv(0, 64), mine = t.bv(trace.thread + 1, 64);
+    Term free = t.eq(old, zero), self = t.eq(old, mine);
+    Term recursive = t.boolean(false), checked = t.boolean(false);
+    Term acquire = mine, release = zero;
+    if (typed) {
+      Term kind = t.extract(old, 63, 62), depth = t.extract(old, 61, 30);
+      Term owner = t.extract(old, 29, 0), me = t.bv(trace.thread + 1, 30);
+      free = t.eq(owner, t.bv(0, 30));
+      self = t.eq(owner, me);
+      recursive = t.eq(kind, t.bv(1, 2));
+      checked = t.eq(kind, t.bv(2, 2));
+      acquire = t.concat(kind, t.concat(t.add(depth, t.bv(1, 32)), me));
+      release = t.ite(t.eq(depth, t.bv(1, 32)), t.concat(kind, t.bv(0, 62)),
+                      t.sub(old, t.bv(1ULL << 30, 64)));
+    }
+    Term available = t.lor(free, t.land(self, recursive));
+    Term denied = t.land(t.lnot(self), t.lor(recursive, checked));
+    Term deadlock = t.land(self, checked);
     Term valid = t.boolean(true);
     if (!init && !global && !threadProves(guard, certificate->initialized))
       valid = t.lnot(t.eq(old, t.bv(uint64_t(-1), 64)));
     bool destroy = name == "pthread_mutex_destroy";
     if (destroy) valid = free;
     bool unlock = name == "pthread_mutex_unlock";
-    bool owns = unlock && threadProves(guard, certificate->held);
+    bool owns = unlock && !typed && threadProves(guard, certificate->held);
+    // The condition wait wrapper assumes a successful release. Reject
+    // non-owner waits instead of silently swallowing their EPERM.
+    if (unlock && c.getFunction()->getName() == "pthread_cond_wait")
+      denied = t.boolean(false);
     // An ownership certificate also proves initialization. A certified
     // release is a pure write, with no old owner to constrain.
-    if (unlock) valid = owns ? t.boolean(true) : t.eq(old, t.bv(trace.thread + 1, 64));
+    if (unlock) valid = owns ? t.boolean(true) : t.lor(self, denied);
     if (!init) synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
     e.kind = concurrency::Event::RMW;
     e.readValue = old;
@@ -858,40 +994,46 @@ public:
       // admission check rejects that execution and any later use.
       e.kind = concurrency::Event::Read;
       mutexDestructions.push_back(index);
-    } else if (init || (unlock && owns)) {
+    } else if (init || owns) {
       // Initialization is checked to be first. A local prefix certificate
       // proves ownership at a matching unlock, so neither needs a read.
       e.kind = concurrency::Event::Write;
-      e.value = t.bv(0, 64);
+      e.value = t.concat(initialType, t.bv(0, 62));
     } else if (unlock) {
-      e.value = t.bv(0, 64);
+      e.value = typed ? t.ite(self, release, old) : zero;
     } else if (name == "pthread_mutex_lock") {
       // A blocked acquisition cannot continue.
-      Term acquired = t.land(guard, t.land(valid, free));
-      if (field) {
-        // A different thread may have initialized this mutex. Keep the
-        // attempted read observable even on a blocked prefix so that its
-        // initialization check cannot see an unconstrained owner.
-        e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
+      Term acquired = t.land(guard, t.land(valid, available));
+      if (field || typed) {
+        // A blocked prefix must still read the initialization state and
+        // type, which decide whether the call blocks or returns an error.
+        e.value = t.ite(available, acquire, old);
       } else {
         e.guard = acquired;
         e.value = t.bv(trace.thread + 1, 64);
       }
       if (opts.deadlockCheck)
-        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(acquired)), &c});
+        lockWaits.push_back({trace.thread, identity, t.land(guard, t.lnot(t.lor(acquired, deadlock))), &c});
     } else {
-      e.value = t.ite(free, t.bv(trace.thread + 1, 64), old);
+      e.value = t.ite(available, acquire, old);
     }
     mutexUses.push_back({index, init});
     mutexAttempts.push_back({identity, guard, trace.clock});
-    Term result = t.bv(0, c.getType()->getIntegerBitWidth());
+    Term result = t.bv(0, 32);
     if (name == "pthread_mutex_trylock")
-      result = t.ite(free, result, t.bv(16, c.getType()->getIntegerBitWidth())); // Linux EBUSY
+      result = t.ite(available, result, t.bv(16, 32)); // Linux EBUSY
+    if (name == "pthread_mutex_lock") {
+      result = t.ite(deadlock, t.bv(35, 32), result); // Linux EDEADLK
+      valid = t.land(valid, t.lor(available, deadlock));
+    }
+    if (unlock) result = t.ite(denied, t.bv(1, 32), result); // Linux EPERM
     enc.bind(&c, result);
     if (init) certificate->initialized = t.lor(certificate->initialized, guard);
-    else if (unlock) certificate->held = t.land(certificate->held, t.lnot(guard));
-    else certificate->held = t.lor(certificate->held, t.land(guard, t.land(valid, free)));
-    if (name == "pthread_mutex_lock") valid = t.land(valid, free);
+    else if (unlock) {
+      Term retained = typed ? t.land(self, t.ugt(t.extract(old, 61, 30), t.bv(1, 32))) : t.boolean(false);
+      certificate->held = t.ite(guard, retained, certificate->held);
+    } else if (!destroy)
+      certificate->held = t.lor(certificate->held, t.land(guard, t.land(valid, available)));
     return t.land(guard, valid);
   }
 
@@ -1020,68 +1162,9 @@ public:
         (init && !sem && !threadProves(guard, mem.equal(enc.value(c.getArgOperand(1)), mem.null()))) ||
         (init && sem && !threadProves(guard, t.eq(enc.value(c.getArgOperand(1)), t.bv(0, 32)))))
       throw Unsupported("synchronization attributes or signature");
-    Term p = enc.value(c.getArgOperand(0));
-    if (cond) p = heapSyncPointer(p, guard);
-    const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
-    if (!object || !offset || (!cond && !offset->isZero()))
-      throw Unsupported("synchronization needs resolved whole-object storage");
-    const GlobalVariable *global = nullptr;
-    for (const GlobalVariable &g : c.getModule()->globals())
-      if (mem.globalIfAny(&g) == p) global = &g;
-    const AllocaInst *local = nullptr;
-    if (!global)
-      for (const Function &f : *c.getModule())
-        for (const Instruction &i : instructions(f))
-          if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) == p) local = a;
-    auto found = llvm::find_if(syncObjects, [&](const auto &o) {
-      return o.field ? o.field == p : o.object == mem.object(p);
-    });
     StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
-    if (cond && init && found == syncObjects.end()) {
-      uint64_t bytes = heapSyncExtent(c, p);
-      for (const auto &g : c.getModule()->globals()) {
-        Term base = mem.globalIfAny(&g);
-        if (base && mem.object(base) == mem.object(p) && g.hasInitializer() &&
-            !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() &&
-            !namedSyncType(g.getValueType(), family))
-          bytes = syncExtent(g.getValueType(), offset->getZExtValue(), family);
-      }
-      for (auto [address, size] : stackConditions)
-        if (address == p) bytes = size;
-      if (bytes) {
-        Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
-        syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes, p});
-        found = std::prev(syncObjects.end());
-      }
-    }
-    if (found == syncObjects.end()) {
-      if (!offset->isZero())
-        throw Unsupported("uninitialized synchronization field");
-      Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
-      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
-          (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
-                      global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
-          (!global && (!privateAddress(p) || (!init && !once))))
-        throw Unsupported("synchronization storage outside initialized scalar domain");
-      uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
-      if (!threadProves(guard, mem.readable(st, p, bytes)))
-        throw Unsupported("synchronization storage is not live");
-      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
-        throw Unsupported("once control needs PTHREAD_ONCE_INIT");
-      for (const auto &event : events.events)
-        if (event.object == p)
-          throw Unsupported("raw synchronization storage access before first operation");
-      Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
-      syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes});
-      found = std::prev(syncObjects.end());
-    }
-    if (found->family != family)
-      throw Unsupported("overlapping synchronization object types");
+    auto *found = synchronizationObject(c, enc.value(c.getArgOperand(0)), family, init, guard, st);
     Term identity = found->identity;
-    if (found->field)
-      fieldUses.push_back({p, guard, trace.clock});
-    else if (!threadProves(guard, mem.readable(st, p, found->bytes)))
-      throw Unsupported("synchronization storage is no longer live");
     if (condResume) {
       const APInt *ticket = t.constant(enc.value(c.getArgOperand(1)));
       if (!ticket || ticket->getLimitedValue() >= condWaits.size())
@@ -1490,6 +1573,9 @@ public:
         if (const Function *f = ir::calledFunction(*caller.state.call);
             f && f->getName() == "pthread_once")
           throw Unsupported("pthread_exit from a once initializer requires control reset");
+    if (is_contained<StringRef>({"pthread_mutexattr_init", "pthread_mutexattr_settype",
+                                 "pthread_mutexattr_destroy"}, name))
+      return mutexAttribute(c, name, guard, st);
     if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
                                  "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_mutex_destroy"}, name))
       return mutexCall(c, name, guard, st);
@@ -5356,7 +5442,9 @@ private:
         return 0;
     }
     if (!sync.empty()) {
-      if (cas) return 0;
+      // A recursive unlock need not release the mutex, and an
+      // error-checking unlock can fail. Walk these loops normally.
+      if (cas || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
       auto globalArg = [](CallBase *c, unsigned n) {
         return c->arg_size() > n && isa<GlobalVariable>(c->getArgOperand(n));
@@ -12527,13 +12615,6 @@ private:
   std::vector<size_t> mutexDestructions;
   struct MutexAttempt { Term identity, guard, clock; };
   std::vector<MutexAttempt> mutexAttempts;
-  struct SyncObject {
-    Term object, identity;
-    std::string family;
-    Term count;
-    uint64_t bytes;
-    Term field{};
-  };
   std::vector<SyncObject> syncObjects;
   std::vector<std::pair<size_t, bool>> syncUses;
   struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
