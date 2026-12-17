@@ -286,8 +286,8 @@ exit:
 }
 
 static void nestedCellRelations() {
-  // Both CFG nesting and nesting across several calls exclude the entire
-  // component. An independent flat loop still gets the original family.
+  // Only paired resets preserving the initial difference qualify in a
+  // nested component. A separate flat loop keeps its original family.
   for (bool throughCalls : {false, true}) {
     std::string ir = R"(
 @x = global i32 0
@@ -335,15 +335,27 @@ exit:
   ret void
 }
 )";
-    auto module = parse(ir);
-    unsigned relations = 0;
-    for (const auto &c : reachableCandidates(*module->getFunction("main"), true))
-      if (c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
-          isa<GlobalVariable>(c.terms[1].first)) {
-        assert(c.header->getName() == "flat");
-        ++relations;
+    for (bool paired : {true, false}) {
+      auto text = ir;
+      if (!paired)
+        text.replace(text.find("store i32 2, ptr @y"), 11, "store i32 3");
+      auto module = parse(text);
+      unsigned flat = 0, nested = 0;
+      for (const auto &c : reachableCandidates(*module->getFunction("main"), true)) {
+        if (c.terms.size() != 2 || !isa<GlobalVariable>(c.terms[0].first) ||
+            !isa<GlobalVariable>(c.terms[1].first))
+          continue;
+        if (c.header->getName() == "flat") {
+          ++flat;
+          continue;
+        }
+        assert(c.terms[0].second.isOne() && c.terms[1].second.isAllOnes());
+        assert(c.allowed.front() == ConstantRange(APInt(32, 0)));
+        ++nested;
       }
-    assert(relations == 4);
+      assert(flat == (paired ? 4u : 6u));
+      assert(nested == (paired ? 2u : 0u));
+    }
   }
 }
 

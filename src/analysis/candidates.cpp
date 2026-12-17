@@ -6,6 +6,7 @@
 #include "analysis/intervals.h"
 #include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -20,6 +21,8 @@
 #include <llvm/IR/DebugProgramInstruction.h>
 #include <llvm/Support/KnownBits.h>
 #include <llvm/Support/Path.h>
+#include <array>
+#include <map>
 #include <tuple>
 #include <set>
 
@@ -609,6 +612,75 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
   return out;
 }
 
+// In a nested component, look for a common wrapping difference at entry
+// and after every block writing either cell. A sequence of such blocks
+// suggests the same relation on exit, including a zero-trip exit. Calls and
+// intermediate states still go through the ordinary induction checks.
+static std::optional<APInt> storedDifference(GlobalVariable &x, GlobalVariable &y,
+                                             const SmallPtrSetImpl<Function *> &reachable) {
+  if (!x.hasInitializer() || !y.hasInitializer())
+    return std::nullopt;
+  auto *a = dyn_cast<ConstantInt>(x.getInitializer());
+  auto *b = dyn_cast<ConstantInt>(y.getInitializer());
+  if (!a || !b)
+    return std::nullopt;
+  APInt delta = a->getValue() - b->getValue();
+  std::map<const BasicBlock *, std::array<const ConstantInt *, 2>> writes;
+  auto collect = [&](GlobalVariable &g, unsigned side) {
+    for (User *u : g.users()) {
+      auto *store = dyn_cast<StoreInst>(u);
+      if (!store || !reachable.contains(store->getFunction()))
+        continue;
+      auto &slot = writes[store->getParent()][side];
+      auto *literal = dyn_cast<ConstantInt>(store->getValueOperand());
+      if (slot || !literal)
+        return false;
+      slot = literal;
+    }
+    return true;
+  };
+  if (!collect(x, 0) || !collect(y, 1))
+    return std::nullopt;
+  for (const auto &[block, values] : writes) {
+    auto [left, right] = values;
+    if (!left || !right || left->getValue() - right->getValue() != delta)
+      return std::nullopt;
+  }
+  return delta;
+}
+
+// Scalar replacement expresses the same updates as paired phis. Follow
+// matching predecessor edges through exit phis and around cycles, requiring
+// at least one literal pair and agreement at every leaf.
+static std::optional<APInt> carriedDifference(const PHINode *x, const PHINode *y) {
+  using Pair = std::pair<const Value *, const Value *>;
+  DenseSet<Pair> seen;
+  SmallVector<Pair> work{{x, y}};
+  std::optional<APInt> delta;
+  while (!work.empty()) {
+    auto [left, right] = work.pop_back_val();
+    if (!seen.insert({left, right}).second)
+      continue;
+    if (auto *a = dyn_cast<ConstantInt>(left)) {
+      auto *b = dyn_cast<ConstantInt>(right);
+      if (!b)
+        return std::nullopt;
+      APInt d = a->getValue() - b->getValue();
+      if (delta && *delta != d)
+        return std::nullopt;
+      delta = d;
+      continue;
+    }
+    auto *a = dyn_cast<PHINode>(left), *b = dyn_cast<PHINode>(right);
+    if (!a || !b || a->getParent() != b->getParent())
+      return std::nullopt;
+    for (unsigned i = 0; i < a->getNumIncomingValues(); ++i)
+      work.emplace_back(a->getIncomingValue(i),
+                        b->getIncomingValueForBlock(a->getIncomingBlock(i)));
+  }
+  return delta;
+}
+
 // A deliberately finite proposal family, not a relational abstract interpreter.
 // Direct stores in one function establish locality; constants written to or
 // compared with each cell supply scales and endpoints. Ignore large writers
@@ -648,13 +720,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         if (Function *callee = ir::calledFunction(*call))
           work.push_back(callee);
   }
-  // This family uses one-iteration checks. A nested loop (also through a
-  // call) instead needs an exit relation: assuming header correlations
-  // there triggers the inner-transition refinement machinery and its much
-  // larger obligations. Keep these templates in flat loop components.
-  // This is a CFG/call-graph test, independent of task size or solve time.
-  // Mark descendants too: proposing at the inner header would reintroduce
-  // the same obligations into its enclosing step.
+  // The general templates describe one iteration. For nested components,
+  // including loops reached through calls, require a relation that survives
+  // the writes on the way out of the inner loop as well.
   SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
   for (Function *f : reachable) {
     DominatorTree dt(*f);
@@ -774,11 +842,16 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         if (a != b && cells[a].global->getValueType() == cells[b].global->getValueType())
           pairs.emplace(a, b);
   }
+  std::map<std::pair<unsigned, unsigned>, APInt> differences;
+  if (!nestedHeaders.empty())
+    for (auto [a, b] : pairs)
+      if (a < b)
+        if (auto delta = storedDifference(*cells[a].global, *cells[b].global, reachable))
+          differences.emplace(std::pair{a, b}, *delta);
   std::vector<Candidate> out;
   auto propose = [&](const BasicBlock *header, const Value *left, const Value *right,
                      const std::vector<APInt> &constants) {
-    if (nestedHeaders.contains(header) ||
-        !varyingAtHeader.contains({header, left}) ||
+    if (!varyingAtHeader.contains({header, left}) ||
         !varyingAtHeader.contains({header, right}) ||
         (isa<PHINode>(left) && !live.contains(left)) ||
         (isa<PHINode>(right) && !live.contains(right)))
@@ -801,8 +874,10 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
     DominatorTree dt(*f);
     LoopInfo li(dt);
     for (Loop *loop : li.getLoopsInPreorder()) {
-      for (auto [a, b] : pairs)
-        propose(loop->getHeader(), cells[a].global, cells[b].global, cells[a].constants);
+      auto *header = loop->getHeader();
+      if (!nestedHeaders.contains(header))
+        for (auto [a, b] : pairs)
+          propose(header, cells[a].global, cells[b].global, cells[a].constants);
       // Scalar replacement can turn private global cells into header phis.
       // Keep that representation in the same finite family. Constants on
       // their incoming expressions and comparisons supply the vocabulary.
@@ -810,6 +885,24 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       for (const PHINode &phi : loop->getHeader()->phis())
         if (phi.getType()->isIntegerTy() && bounded.contains(&phi))
           phis.push_back(&phi);
+      if (nestedHeaders.contains(header)) {
+        auto add = [&](const Value *x, const Value *y, const APInt &delta) {
+          if (varyingAtHeader.contains({header, x}) && varyingAtHeader.contains({header, y}))
+            out.push_back({header, {{x, APInt(delta.getBitWidth(), 1)},
+                                    {y, APInt::getAllOnes(delta.getBitWidth())}},
+                           {ConstantRange(delta)}});
+        };
+        for (const auto &[pair, delta] : differences)
+          add(cells[pair.first].global, cells[pair.second].global, delta);
+        if (phis.size() <= maxCellsPerWriter)
+          for (unsigned i = 0; i < phis.size(); ++i)
+            for (unsigned j = 0; j < i; ++j)
+              if (live.contains(phis[i]) && live.contains(phis[j]) &&
+                  phis[i]->getType() == phis[j]->getType())
+                if (auto delta = carriedDifference(phis[j], phis[i]))
+                  add(phis[j], phis[i], *delta);
+        continue;
+      }
       if (phis.size() > maxCellsPerWriter)
         continue;
       for (const PHINode *phi : phis) {
