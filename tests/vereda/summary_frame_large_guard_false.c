@@ -1,10 +1,10 @@
 // RUN: -m32 --unwind 810
 // RUN: -m64 --unwind 810
-// EXPECT-NOT: Summarised
+// EXPECT: Summarised 1 array loop
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// A long prefix feeds the choice of allocation. If proving the writer's
-// frame would require solving that prefix, unwind and keep the final check.
+// A long prefix alone should not disqualify a valid frame proof.
+// The final check must still see the summarised writes.
 #include <stdlib.h>
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

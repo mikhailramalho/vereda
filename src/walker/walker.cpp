@@ -5125,12 +5125,6 @@ private:
         return false;
     }
 
-    // Frame inference is optional. When a query pulls in a large part
-    // of the preceding execution, leave the loop to the ordinary unwinder.
-    auto excludes = [&](Term condition) {
-      constexpr unsigned MaxFrameQueryNodes = 4096;
-      return t.within(condition, MaxFrameQueryNodes) && unreachable(condition);
-    };
     auto concreteObject = [&](Term object) {
       const APInt *id = t.constant(object);
       return id && !id->isZero();
@@ -5151,9 +5145,9 @@ private:
       if (!t.constant(offset))
         return false;
       if (t.projectedChoice(obj, c, x, y)) {
-        if (concreteObject(x) && excludes(t.land(entry.guard, t.lnot(c))))
+        if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
-        else if (concreteObject(y) && excludes(t.land(entry.guard, c)))
+        else if (concreteObject(y) && unreachable(t.land(entry.guard, c)))
           obj = y;
         start = mem.ptr(obj, offset);
       }
@@ -5190,7 +5184,7 @@ private:
       }
       violation = t.lor(violation, t.land(guard, bad));
     }
-    return excludes(violation);
+    return unreachable(violation);
   }
 
   // Walks the suffix of loop l at one nondet absolute index begin <= k < trips.
