@@ -1,6 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN: unbounded condition-wait loop: spurious wakeups require a loop invariant$
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include "sc_posix_review.h"
 pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c=PTHREAD_COND_INITIALIZER; int ready, data;
 void *p(void *a){ pthread_mutex_lock(&m); data=42; ready=1; pthread_cond_signal(&c); pthread_mutex_unlock(&m); return 0; }

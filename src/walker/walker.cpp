@@ -4309,6 +4309,78 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // A deliberately syntactic certificate: all failing paths preserve memory
+  // and header registers. Direct scalar globals have stable storage even when
+  // another thread changes their values. No potentially failing body operation
+  // is admitted unless its failure path preserves memory and lock ownership.
+  static unsigned noTraceReads(Loop *l) {
+    if (!l->getSubLoops().empty() || l->getExitingBlock() != l->getHeader())
+      return false;
+    for (PHINode &phi : l->getHeader()->phis())
+      for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n)
+        if (l->contains(phi.getIncomingBlock(n)) && phi.getIncomingValue(n) != &phi)
+          return false;
+    bool reads = false;
+    SmallVector<CallBase *, 2> sync;
+    AtomicCmpXchgInst *cas = nullptr;
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &i : *bb) {
+        if (auto *load = dyn_cast<LoadInst>(&i)) {
+          reads = true;
+          auto *global = dyn_cast<GlobalVariable>(load->getPointerOperand());
+          if (!global || !global->hasInitializer() ||
+              !global->getValueType()->isIntegerTy() ||
+              load->getType() != global->getValueType() ||
+              !isa<ConstantInt>(global->getInitializer()))
+            return false;
+        } else if (auto *call = dyn_cast<CallBase>(&i)) {
+          if (!call->use_empty() || !call->getCalledFunction() ||
+              bb == l->getHeader() || l->getNumBlocks() != 2)
+            return 0;
+          sync.push_back(call);
+        } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) {
+          auto *g = dyn_cast<GlobalVariable>(cx->getPointerOperand());
+          if (cas || cx->isVolatile() || !g || !g->hasInitializer() ||
+              !isa<ConstantInt>(g->getInitializer()) ||
+              !g->getValueType()->isIntegerTy() ||
+              cx->getCompareOperand()->getType() != g->getValueType())
+            return 0;
+          cas = cx;
+          reads = true;
+        } else if (auto *extract = dyn_cast<ExtractValueInst>(&i)) {
+          if (!isa<AtomicCmpXchgInst>(extract->getAggregateOperand()) ||
+              extract->getNumIndices() != 1 || *extract->idx_begin() != 1)
+            return 0;
+        } else if (!isa<PHINode, ICmpInst, UncondBrInst, CondBrInst, CastInst, FreezeInst>(&i)) {
+          return false;
+        }
+      }
+    if (cas) {
+      auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
+      auto *success = br ? dyn_cast<ExtractValueInst>(br->getCondition()) : nullptr;
+      if (!success || success->getAggregateOperand() != cas ||
+          l->contains(br->getSuccessor(0)) || !l->contains(br->getSuccessor(1)))
+        return 0;
+    }
+    if (!sync.empty()) {
+      if (cas) return 0;
+      auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
+      auto globalArg = [](CallBase *c, unsigned n) {
+        return c->arg_size() > n && isa<GlobalVariable>(c->getArgOperand(n));
+      };
+      bool wait = sync.size() == 1 && name(sync[0]) == "pthread_cond_wait" &&
+                  globalArg(sync[0], 0) && globalArg(sync[0], 1);
+      bool pair = sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
+                  name(sync[1]) == "pthread_mutex_lock" && globalArg(sync[0], 0) &&
+                  sync[0]->getArgOperand(0) == sync[1]->getArgOperand(0);
+      if (!wait && !pair) return 0;
+      // One release/reacquire represents all failed iterations: the entire
+      // environment prefix can run while this thread has released the lock.
+      return reads ? 2 : 0;
+    }
+    return reads ? 1 : 0;
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.reachedHeaders && !start && !summary && !iterating) {
@@ -4457,6 +4529,7 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
+    unsigned awaitReads = !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -4519,9 +4592,31 @@ private:
         entryGuard = anyGuard(it->second);
       if (i == 0)
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry};
+      if (i == 1 && awaitReads == 2) {
+        // Retain the test after the representative release/reacquire, but
+        // discard its failed continuation before creating any more events.
+        frame.iteration[l] = i;
+        block(frame, *header);
+        for (BasicBlock *bb : l->blocks())
+          frame.arrivals.erase(bb);
+        return;
+      }
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (i == 1 && stateless(l)) {
+        if (awaitReads && i >= awaitReads) {
+          // The first visit retains the load checks and every finite exit.
+          // A failed visit has no effects, so additional failed visits cannot
+          // enable a new safety violation. In a sequential program the same
+          // state repeats forever; concurrency permits this thread to block.
+          if (!threads && opts.property == Property::Termination) {
+            static const char awaitClaim = 0;
+            claim(checks::Property::NonTermination, loopLocation(l),
+                  "no-trace loop remains blocked", "", 0, reached, {l, &awaitClaim});
+          }
+          it->second.clear();
+          return;
+        }
+        if (!awaitReads && i == 1 && stateless(l)) {
           // Keep the reachable cut. This reduction cannot discharge an
           // unwinding assertion or certify a finite trip count.
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
@@ -4556,8 +4651,8 @@ private:
                        finiteBackedges->getAPInt().ult(finiteWindow);
         if (unwind && i >= unwind && folded && !guarded)
           --foldBudget;
-        if ((unwind && i >= unwind && !folded && !guarded) ||
-            (!unwind && conditionWaitLoops.contains(l))) {
+        if (!awaitReads && ((unwind && i >= unwind && !folded && !guarded) ||
+            (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
