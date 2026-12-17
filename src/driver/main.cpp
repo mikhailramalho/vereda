@@ -847,7 +847,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
-      opts.summarise = false;
+      opts.summarise = !noSummarizeArrayLoops;
       opts.pointerCheck = ubPointerCheck;
       opts.memoryLeakCheck = memoryLeakCheck;
       opts.noReachableMemoryLeak = noReachableMemoryLeak;
@@ -1511,10 +1511,11 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
-  // on code beyond them. Advance a no-overflow base with no pending program
+  // on code beyond them. Advance a safety base with no pending program
   // checks through finite cuts; reconsider as soon as another check or an
   // unbounded cut appears. Candidate obligations cannot give a program verdict.
-  if (finiteBase && property == Property::NoOverflow && hasOpenUnwind && !hasNonConstAssert) {
+  if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
+      hasOpenUnwind && !hasNonConstAssert) {
     *finiteBase = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
              c.unwindsAt > bound;
@@ -1801,19 +1802,6 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   return finish(successful());
 }
 
-// Under no-overflow the walker checks only clang's sanitizer traps and
-// handlers, and Rust's overflow panics. LLVM folds away the checks it
-// proves, so with none of them left no bound can fail one (#870).
-static bool hasOverflowChecks(const Module &m) {
-  for (const Function &f : m) {
-    StringRef n = f.getName();
-    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
-                           n.starts_with("_R") || n.starts_with("_ZN")))
-      return true;
-  }
-  return false;
-}
-
 static int run(int argc, char **argv) {
   cl::SetVersionPrinter(printVersion);
   // With an error stream, a bad option returns false instead of exiting with 1.
@@ -1900,6 +1888,8 @@ static int run(int argc, char **argv) {
     unchecked.insert("vla-bound");
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
+  std::string callbackRefusal;
+  bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
                        ubDivByZeroCheck && property == Property::All,
@@ -1920,7 +1910,8 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       });
+                       }, !callbackRefusal.empty(),
+                       property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -1936,7 +1927,7 @@ static int run(int argc, char **argv) {
   // frames. Keep the original calls for the memory properties.
   if (sequentialInduction && !memoryLeakCheck &&
       (property == Property::All || property == Property::UnreachCall ||
-       (property == Property::NoOverflow && hasOverflowChecks(**module))))
+       (property == Property::NoOverflow && vereda::ir::hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
       if (Error e = vereda::ir::separateInductionCalls(*f, property == Property::UnreachCall)) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
@@ -2017,9 +2008,11 @@ static int run(int argc, char **argv) {
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen] =
+    auto [unbounded, unseen, callback] =
         vereda::analysis::termination(*fn, proveLoop);
-    if (!unseen.empty())
+    if (callback)
+      callbackRefusal = unseen;
+    else if (!unseen.empty())
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
@@ -2038,7 +2031,7 @@ static int run(int argc, char **argv) {
   std::unique_ptr<Module> checkedModule;
   std::unique_ptr<BMCState> checkedState;
   bool checkedUnavailable = property != Property::Termination || dumpSMTOnly ||
-      !fn->hasFnAttribute("vereda.recurrent.checked");
+      (callbackRefusal.empty() && !fn->hasFnAttribute("vereda.recurrent.checked"));
   auto addFalse = [&](unsigned bound) {
     if (checkedUnavailable)
       return false;
@@ -2079,9 +2072,22 @@ static int run(int argc, char **argv) {
     }
   };
 
-  if (!threaded && property == Property::NoOverflow && !hasOverflowChecks(**module)) {
+  // A short cycle can bypass every opaque call. Only a checked repeated
+  // state on the restricted copy can change the original UNKNOWN verdict.
+  if (!callbackRefusal.empty()) {
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    if (bound && addFalse(std::min(bound, 2u)))
+      return finish(1);
+    return finish(unknown(callbackRefusal));
+  }
+
+  // A pass may remove a check using facts invalidated by another thread.
+  // In that case only the absence of checks before preparation is conclusive.
+  if (property == Property::NoOverflow && (!threaded || !inputHasOverflowChecks) &&
+      !vereda::ir::hasOverflowChecks(**module)) {
     results();
-    outs() << "\nNo overflow check is left after IR preparation\n\n";
+    outs() << (threaded ? "\nNo overflow check in threaded input or prepared IR\n\n"
+                        : "\nNo overflow check is left after IR preparation\n\n");
     successful();
     return finish(0);
   }
@@ -2374,7 +2380,8 @@ static int run(int argc, char **argv) {
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = std::min(k, unsigned(maxInductiveStep));
-    bool linearOnly = finiteBase && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
+    bool linearOnly = property == Property::NoOverflow && finiteBase &&
+                      (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
     // its own, which their steps check. A changed candidate list is shared

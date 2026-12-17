@@ -1,5 +1,6 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
+// RUN: --property unreach-call -m32 --k-induction --max-k-step 8 --multi-property
 // RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// On 32-bit targets LLVM forwards the constant to state. Keep the step visible.
 // A callee local of a size known only at run time stays outside the step.
 // EXPECT: k-induction with allocation in the loop or its calls
 // EXPECT: ^VERIFICATION UNKNOWN

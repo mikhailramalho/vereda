@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "memory/memory.h"
 #include "solver/solver.h"
+#include <llvm/IR/DerivedTypes.h>
 #include <cassert>
 
 using vereda::encode::Term;
@@ -15,6 +16,26 @@ struct MemoryNullMemoTest {
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     Memory mem(t, dl);
+    Term x = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+    Term y = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+    Term c = t.symbol("guard", (*solver)->mkBoolSort());
+    Term d = t.symbol("other", (*solver)->mkBoolSort());
+    Term ids = t.ite(c, mem.object(x), mem.object(y));
+    assert(mem.matchingBases(ids, t.ite(c, mem.address(x), mem.address(y))));
+    assert(!mem.matchingBases(ids, t.ite(d, mem.address(x), mem.address(y))));
+    assert(!mem.matchingBases(ids, t.ite(c, mem.address(y), mem.address(x))));
+    // The nonzero offset on the discarded null arm must not turn a
+    // guarded store into a possible integer address.
+    llvm::LLVMContext ctx;
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto st = mem.initial();
+    Term delta = t.bv(4, bits);
+    Term v = mem.ptr(t.ite(c, mem.object(y), mem.object(mem.null())), delta);
+    mem.setContext(c);
+    mem.store(st, x, v, ptr);
+    mem.setContext({});
+    assert(mem.load(st, x, ptr) == mem.advance(y, delta));
+
     Term a = t.symbol("address", (*solver)->mkBVSort(bits));
     Term special = mem.fromAddress(a);
     assert(mem.nullEq.count(special.id()));
