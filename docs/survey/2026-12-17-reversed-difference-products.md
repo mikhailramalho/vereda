@@ -20,3 +20,5 @@ reported an inconclusive first step and timed out solving the second
 base case. Sharing reduced the first base dump from two `bvmul` occurrences
 to one. The division abstraction proved the first inductive step and
 the verifier reported success in 0.067 s total with 48 MB peak memory.
+
+Follow-up issues: none
