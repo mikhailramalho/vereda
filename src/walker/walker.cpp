@@ -3253,12 +3253,25 @@ private:
     SmallPtrSet<BasicBlock *, 32> reachable;
     for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
       reachable.insert(bb);
-    // Folding can merge several checked results before extracting a
-    // field. Every input must itself be a total overflow intrinsic.
-    auto overflowResult = [](Value *v) {
+    // Folding a proven-safe operation can rebuild its result pair with
+    // insertvalue. Only the overwritten field may be poison or undef.
+    auto rebuiltPair = [](Value *v) {
+      auto *insert = dyn_cast<InsertValueInst>(v);
+      if (!insert || insert->getNumIndices() != 1)
+        return false;
+      auto *ty = dyn_cast<StructType>(insert->getType());
+      auto *base = dyn_cast<Constant>(insert->getAggregateOperand());
+      Value *field = insert->getInsertedValueOperand();
+      if (!ty || ty->getNumElements() != 2 || !base || !field->getType()->isIntegerTy() ||
+          (isa<Constant>(field) && !isa<ConstantInt>(field)))
+        return false;
+      unsigned other = 1 - *insert->idx_begin();
+      return isa_and_nonnull<ConstantInt>(base->getAggregateElement(other));
+    };
+    auto pair = [&](Value *v) { return ir::recurrentOverflow(v) || rebuiltPair(v); };
+    auto overflowResult = [&](Value *v) {
       auto *phi = dyn_cast<PHINode>(v);
-      return ir::recurrentOverflow(v) ||
-             (phi && all_of(phi->incoming_values(), ir::recurrentOverflow));
+      return pair(v) || (phi && all_of(phi->incoming_values(), pair));
     };
     for (Instruction &inst : instructions(f)) {
       if (!reachable.contains(inst.getParent()))
@@ -3279,6 +3292,8 @@ private:
       };
       if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
         continue;
+      if (rebuiltPair(&inst))
+        continue;
       for (Value *v : inst.operands())
         if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
@@ -3294,6 +3309,11 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
+      case Instruction::SDiv:
+      case Instruction::UDiv:
+        if (!ir::recurrentDivision(inst))
+          return false;
+        break;
       case Instruction::Shl:
       case Instruction::LShr:
       case Instruction::AShr: {
