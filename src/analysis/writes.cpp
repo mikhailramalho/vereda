@@ -1199,7 +1199,8 @@ HeaderWrites headerWrites(const Loop &loop) {
       // Scalar stores still need a provenance proof after collecting all
       // callers. A float bitcast from pointer bits can carry an edge too.
       Type *type = s->getValueOperand()->getType();
-      writes.addsEdges |= !type->isIntegerTy() && !type->isFloatingPointTy();
+      writes.addsEdges |=
+          !type->isIntegerTy() && !type->isFloatingPointTy() && !type->isPointerTy();
     } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
       roots.push_back(r->getPointerOperand());
       writes.addsEdges = true;
@@ -1281,7 +1282,7 @@ HeaderWrites headerWrites(const Loop &loop) {
   // offset for the same formal may be a recursive shift. In that case
   // fall back to whole objects instead of choosing one address.
   const auto &dl = owner->getDataLayout();
-  auto resolve = [&](const Value *address, auto visit) {
+  auto resolve = [&](const Value *address, auto visit, bool bindOwner = false) {
     SmallVector<std::pair<const Value *, uint64_t>, 4> work{{address, 0}};
     DenseMap<const Argument *, uint64_t> offsets;
     bool found = false;
@@ -1294,7 +1295,7 @@ HeaderWrites headerWrites(const Loop &loop) {
       if (off < 0 || uint64_t(off) > UINT64_MAX - delta || base->getType()->getPointerAddressSpace())
         return false;
       delta += off;
-      if (auto *arg = dyn_cast<Argument>(base)) {
+      if (auto *arg = dyn_cast<Argument>(base); arg && (!bindOwner || arg->getParent() != owner)) {
         auto [it, first] = offsets.try_emplace(arg, delta);
         if (it->second != delta || arg->getParent() == owner || arg->hasByValAttr())
           return false;
@@ -1318,20 +1319,51 @@ HeaderWrites headerWrites(const Loop &loop) {
   };
   // Wait until all call sites are known. A wrapper can pass different
   // objects to the same callback, including on earlier iterations.
-  for (const Value *arg : arguments)
-    if (!resolve(arg, [&](const Value *base, uint64_t) {
-          writes.arguments.insert(base);
-          return true;
-        })) {
-      writes.unknown = true;
-      break;
-    }
-  if (writes.external && !writes.addsEdges)
-    for (auto *s : stores)
-      if (storedProvenance(s->getValueOperand(), owner, callers)) {
-        writes.addsEdges = true;
-        break;
+  // Walk backwards from a call to its saved header values. Reuse
+  // shared suffixes of a path. A cycle adding another dereference
+  // or shifting a slot cannot be described by a fixed sequence.
+  for (const Value *arg : arguments) {
+    using Path = HeaderWrites::ArgumentPath;
+    SmallVector<Path, 4> work{{arg, {}}};
+    DenseMap<const Value *, SmallVector<uint64_t, 2>> seen;
+    auto before = writes.arguments.size();
+    while (!work.empty() && !writes.unknown) {
+      auto [v, path] = work.pop_back_val();
+      auto [it, first] = seen.try_emplace(v, path);
+      if (!first) {
+        writes.unknown = it->second != path;
+        continue;
       }
+      writes.unknown = !resolve(v, [&](const Value *base, uint64_t off) {
+        auto offsets = path;
+        // The final argument's object is enough for the callback
+        // closure. Every intermediate slot needs an exact address.
+        if (!offsets.empty()) {
+          if (off > UINT64_MAX - offsets.back())
+            return false;
+          offsets.back() += off;
+        }
+        auto *i = dyn_cast<Instruction>(base);
+        if (!i || (i->getFunction() == owner && !loop.contains(i))) {
+          writes.arguments.push_back({base, std::move(offsets)});
+        } else if (auto *phi = dyn_cast<PHINode>(i)) {
+          for (const Value *incoming : phi->incoming_values())
+            work.push_back({incoming, offsets});
+        } else if (auto *select = dyn_cast<SelectInst>(i)) {
+          work.push_back({select->getTrueValue(), offsets});
+          work.push_back({select->getFalseValue(), offsets});
+        } else if (auto *load = dyn_cast<LoadInst>(i);
+                   load && load->isSimple() && !load->getPointerAddressSpace()) {
+          offsets.push_back(0);
+          work.push_back({load->getPointerOperand(), std::move(offsets)});
+        } else
+          return false;
+        return true;
+      }, true);
+    }
+    if (writes.arguments.size() == before)
+      writes.unknown = true;
+  }
   auto invariant = [&](const Value *base) {
     auto *i = dyn_cast<Instruction>(base);
     return i && !isa<AllocaInst>(i) && i->getFunction() == owner && !loop.contains(i);
@@ -1400,6 +1432,10 @@ HeaderWrites headerWrites(const Loop &loop) {
         continue;
       writes.assignments.resize(before);
     }
+    // Whole-slot assignments above have an explicit last-writer set.
+    // Every other store must be unable to introduce a pointer edge.
+    if (writes.external && !writes.addsEdges)
+      writes.addsEdges = ty->isPointerTy() || storedProvenance(store->getValueOperand(), owner, callers);
     auto before = writes.ranges.size();
     if (store->isSimple() && ty->isIntegerTy() &&
         resolve(dest, [&](const Value *base, uint64_t delta) {

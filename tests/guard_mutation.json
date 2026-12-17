@@ -473,7 +473,7 @@
   {
     "name": "header-opaque-closure",
     "file": "src/walker/walker.cpp",
-    "anchor": "if (!closure.empty() && !opts.uninitCheck)",
+    "anchor": "if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)",
     "replacement": "if (false)",
     "test": "tests/vereda/kinduction_external_forward_safe.c"
   },

@@ -371,10 +371,12 @@ public:
   // partial overlaps, projected storage and unconstrained writers.
   bool possibleStores(encode::Term slot, llvm::ArrayRef<HeaderStore> stores,
                       llvm::SmallVectorImpl<encode::Term> &values);
-  void havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
+  // Return false if a failed alias check required full havoc.
+  bool havocHeader(State &st, llvm::ArrayRef<encode::Term> roots, bool unknown,
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
                    llvm::ArrayRef<HeaderRange> ranges = {},
-                   llvm::ArrayRef<HeaderStore> stores = {});
+                   llvm::ArrayRef<HeaderStore> stores = {},
+                   llvm::ArrayRef<encode::Term> callSources = {});
   encode::Term headerPointer();
   bool hasHistory() const { return !history.empty(); }
   encode::Term historical(encode::Term p);
