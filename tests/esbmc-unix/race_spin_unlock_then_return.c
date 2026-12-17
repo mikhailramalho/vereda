@@ -31,8 +31,7 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/race_spin_unlock_then_return
-// Needs: --ub-data-race-check
 // RUN: --ub-data-race-check --no-assertions
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
-// Vereda: verdict none
+// Vereda: verdict UNKNOWN

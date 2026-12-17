@@ -17,9 +17,9 @@ for flag in import_esbmc.IGNORED_WITH_VALUE:
                                     argument + ' --ub-data-race-check --32', [], '.', [])
         assert '// RUN: --ub-data-race-check -m32' in lines, lines
 assert import_esbmc.translate('--32 --64 --data-races-check', '.') == (
-    ['-m32', '-m64'], [], ['--ub-data-race-check'])
+    ['-m32', '-m64', '--ub-data-race-check'], [], [])
 assert import_esbmc.translate('--data-races-check=false', '.') == (
-    [], [], ['--ub-data-race-check=false'])
+    ['--ub-data-race-check=false'], [], [])
 assert import_esbmc.translate('--func work --unlimited-k-step --no-unwinding-assertion '
                              '--no-standard-check', '.') == (
     ['--entry', 'work', '--unlimited-k-steps', '--ub-pointer-check=false', '--ub-div-by-zero-check=false', '--vla-size-check=false'],
@@ -83,10 +83,10 @@ for flag in ignored:
         assert import_esbmc.translate(token + " --z3", ".") == (["--solver", "z3"], [], [])
         lines = import_esbmc.header("suite/internal_flag", "CORE", token, [], ".", [])
         assert not any(s.startswith(("// RUN:", "// Needs:", "// MODE:")) for s in lines), lines
-        args = f"'{token}' --ub-data-race-check -DMSG='keep {flag} text'"
+        args = f"'{token}' --unsupported-check -DMSG='keep {flag} text'"
         lines = import_esbmc.header("suite/unsupported", "CORE", args, [], ".", [])
-        assert "// Needs: --ub-data-race-check" in lines, lines
-        assert f"// RUN: --ub-data-race-check -DMSG='keep {flag} text'" in lines, lines
+        assert "// Needs: --unsupported-check" in lines, lines
+        assert f"// RUN: --unsupported-check -DMSG='keep {flag} text'" in lines, lines
 lines = import_esbmc.header("suite/internal_flags", "CORE", " ".join(ignored) + " --z3",
                            [], ".", ["__ESBMC_forall"])
 assert "// RUN: --solver z3" in lines, lines
@@ -216,16 +216,16 @@ assert import_esbmc.as_vereda("PASSED message") == "PASSED message"
 
 assert import_esbmc.translate("--floatbv --fixedbv --z3 --32", ".") == (
     ["--solver", "z3", "-m32"], [], [])
-lines = import_esbmc.header("suite/unsupported", "CORE", "--floatbv --fixedbv --ub-data-race-check",
+lines = import_esbmc.header("suite/unsupported", "CORE", "--floatbv --fixedbv --unsupported-check",
                            [], ".", [])
-assert "// RUN: --ub-data-race-check" in lines, lines
-lines = import_esbmc.header("suite/macro", "CORE", "-DMSG='keep --floatbv text' --ub-data-race-check",
+assert "// RUN: --unsupported-check" in lines, lines
+lines = import_esbmc.header("suite/macro", "CORE", "-DMSG='keep --floatbv text' --unsupported-check",
                            [], ".", [])
-assert "// RUN: -DMSG='keep --floatbv text' --ub-data-race-check" in lines, lines
-assert "// Needs: --ub-data-race-check" in lines, lines
-lines = import_esbmc.header("suite/quoted", "CORE", "'--floatbv' \"--fixedbv\" --ub-data-race-check",
+assert "// RUN: -DMSG='keep --floatbv text' --unsupported-check" in lines, lines
+assert "// Needs: --unsupported-check" in lines, lines
+lines = import_esbmc.header("suite/quoted", "CORE", "'--floatbv' \"--fixedbv\" --unsupported-check",
                            [], ".", [])
-assert "// RUN: --ub-data-race-check" in lines, lines
+assert "// RUN: --unsupported-check" in lines, lines
 lines = import_esbmc.header("floats/precision", "CORE", "--floatbv --z3 --32",
                            ["REQUIRES arch32"], ".", [])
 assert "// RUN: --solver z3 -m32" in lines, lines
@@ -249,16 +249,16 @@ for name in ("array_loop_summary_decrement", "array_loop_summary_decrement_fail"
         runs = [line.partition(":")[2].strip() for line in lines if line.startswith("// RUN:")]
         assert runs == [flags, (flags + " --no-summarize-array-loops").strip()], runs
 
-for flag in ('--data-races-check',):
+for flag in ('--unsupported-check',):
     lines = import_esbmc.header('suite/semantic', 'CORE', flag, [], '.', [])
     assert '// MODE: FUTURE' in lines, lines
     assert any(line.startswith('// Needs:') for line in lines), lines
 # A FUTURE test's RUN line has --no-standard-checks translated too.
-lines = import_esbmc.header('suite/standard', 'CORE', '--no-standard-checks --ub-data-race-check',
+lines = import_esbmc.header('suite/standard', 'CORE', '--no-standard-checks --unsupported-check',
                             [], '.', [])
-assert '// Needs: --ub-data-race-check' in lines, lines
+assert '// Needs: --unsupported-check' in lines, lines
 assert ('// RUN: --ub-pointer-check=false --ub-div-by-zero-check=false '
-        '--vla-size-check=false --ub-data-race-check') in lines, lines
+        '--vla-size-check=false --unsupported-check') in lines, lines
 assert import_esbmc.translate('--cvc5 -D__builtin_unreachable()', '.') == (
     ['--solver', 'cvc5', '-D__builtin_unreachable()'], [], [])
 for args, expected in (('--gcse --z3', '--solver z3'),
@@ -271,15 +271,15 @@ for args, expected in (('--gcse --z3', '--solver z3'),
 
 # A FUTURE test's RUN line keeps its flags, but not those translate() drops.
 for args, run in (
-        ("--overflow-check --no-fp-conversion-check --no-bounds-check -Wno-error --ub-data-race-check",
-         "--ub-signed-overflow-check --ub-shift-check --ub-data-race-check"),
-        ("--ub-data-race-check --no-fp-conversion-check --overflow-check --no-slice",
-         "--ub-data-race-check --ub-signed-overflow-check --ub-shift-check"),
-        ("--overflow-check --ub-data-race-check",
-         "--ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --ub-data-race-check")):
+        ("--overflow-check --no-fp-conversion-check --no-bounds-check -Wno-error --unsupported-check",
+         "--ub-signed-overflow-check --ub-shift-check --unsupported-check"),
+        ("--unsupported-check --no-fp-conversion-check --overflow-check --no-slice",
+         "--unsupported-check --ub-signed-overflow-check --ub-shift-check"),
+        ("--overflow-check --unsupported-check",
+         "--ub-signed-overflow-check --ub-shift-check --ub-float-cast-overflow-check --unsupported-check")):
     lines = import_esbmc.header("suite/raw_flags", "CORE", args, [], ".", [])
     assert "// RUN: " + run in lines, lines
-    assert "// Needs: --ub-data-race-check" in lines, lines
+    assert "// Needs: --unsupported-check" in lines, lines
 
 # Output-only and scheduling flags are dropped, --i386-macos is -m32, and a bare
 # "-" (stdin or stdout) goes with the flag before it, never into a Needs line.
@@ -288,17 +288,17 @@ assert import_esbmc.translate("--smt-model --memstats --interactive-ileaves --sc
 assert import_esbmc.translate("--claim-fingerprint-dump - --multi-property", ".") == (
     ["--multi-property"], [], [])
 for args, needs, run in (
-        ("--witness-output-yaml - --ub-data-race-check", "--witness-output-yaml --ub-data-race-check",
-         "--witness-output-yaml - --ub-data-race-check"),
-        ("--claim-fingerprint-dump - --ub-data-race-check", "--ub-data-race-check", "--ub-data-race-check"),
-        ("--schedule --ub-data-race-check --i386-macos", "--ub-data-race-check", "--ub-data-race-check -m32")):
+        ("--witness-output-yaml - --unsupported-check", "--witness-output-yaml --unsupported-check",
+         "--witness-output-yaml - --unsupported-check"),
+        ("--claim-fingerprint-dump - --unsupported-check", "--unsupported-check", "--unsupported-check"),
+        ("--schedule --unsupported-check --i386-macos", "--unsupported-check", "--unsupported-check -m32")):
     lines = import_esbmc.header("suite/dash", "CORE", args, [], ".", [])
     assert "// Needs: " + needs in lines and "// RUN: " + run in lines, lines
 # --timeout and its value go: run.py sets the time limit.
 assert import_esbmc.translate("--timeout 60s --unwind 2", ".") == ([], [], [])
-assert import_esbmc.translate("--timeout=30 --ub-data-race-check", ".") == ([], [], ["--ub-data-race-check"])
-lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --ub-data-race-check", [], ".", [])
-assert "// Needs: --ub-data-race-check" in lines and "// RUN: --ub-data-race-check" in lines, lines
+assert import_esbmc.translate("--timeout=30 --unsupported-check", ".") == ([], [], ["--unsupported-check"])
+lines = import_esbmc.header("suite/timeout", "CORE", "--timeout 60s --unsupported-check", [], ".", [])
+assert "// Needs: --unsupported-check" in lines and "// RUN: --unsupported-check" in lines, lines
 
 # These ESBMC driver restrictions do not apply to Vereda's base worker.
 for suffix, flags in (

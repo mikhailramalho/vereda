@@ -466,7 +466,8 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   const checks::Check &c = checks[violated];
   os << "\nViolated property:\n  ";
   writeLoc(c.loc);
-  if (trace.clock && c.property != checks::Property::Deadlock)
+  if (trace.clock && c.property != checks::Property::Deadlock &&
+      c.property != checks::Property::DataRace)
     os << " thread " << violationThread;
   os << "\n  " << c.comment << "\n";
   if (!c.expr.empty())

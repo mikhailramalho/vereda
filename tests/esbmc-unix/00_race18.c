@@ -32,7 +32,7 @@ int main() {
 
 
 // Imported from ESBMC regression/esbmc-unix/00_race18
-// Needs: --ub-data-race-check --context-bound 3
+// Needs: --context-bound 3
 // RUN: --ub-data-race-check --context-bound 3
 // EXPECT: ^VERIFICATION FAILED$
 // MODE: FUTURE
