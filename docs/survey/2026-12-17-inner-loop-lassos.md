@@ -26,7 +26,7 @@ audit still rejects additional promises such as range.
 
 I ran every RUN line of ranking_select_reset_{false,safe} and
 ranking_relational_reentry_{false,safe} in sequence with Release builds
-of 9fdca4d2b and this change, using LLVM 23.1.6 on CPUs 20–29. Each run
+of 9fdca4d2b and this change, using LLVM 23.1.6. Each run
 used its original 32- or 64-bit model and maximum bound four. Total wall
 time including the front end was 4.28 s and 4.46 s respectively in one
 pass. These timings are descriptive only.
