@@ -1,21 +1,34 @@
 # Integer addresses and inline assembly
 
-For #1455, a memory clobber with a nonliteral integer operand at least as
-wide as a pointer now includes all exposed data objects in the ordinary
-opaque-call write set. The walker already computes exposure for integer
-address decoding. Using that set covers addresses transported through
-arithmetic or storage, including constant expressions involving symbols.
-Following stored pointers preserves indirect effects. A literal number alone
-does not trigger this widening. Memory-safety checks still refuse an
-unbounded assembly write. An induction step with historical allocations
-keeps an unwinding obligation because a single tag can represent many
-earlier objects.
+For #1455, every memory clobber now includes all exposed data objects
+in the ordinary opaque-call write set. The walker already computes
+exposure for integer address decoding. An assembly instruction can load
+an integer address through a pointer operand, a memory constraint, a
+named global or external storage. The stored-pointer graph omits integer
+bytes, and a narrow register can also hold a low address. Checking only
+the width of direct integer operands therefore missed writes. The walker
+now includes exposed roots independently of operand types and follows
+stored pointers from them as usual.
+
+Memory-safety checks still refuse an unbounded assembly write. An
+induction step with historical allocations keeps an unwinding obligation
+because a single tag can represent many earlier objects.
 
 The exposed set is conservative. An exploratory control with a volatile
 global lost its value because capture analysis includes it. An ordinary
 global and a volatile stack local whose addresses stay private retain
 their values. Separate regressions detect writes through global and stack
 addresses passed as integers.
+
+Four additional controls cover an integer stored on the stack, passed
+through a memory constraint, read via a global symbol and carried by a
+32-bit register. Before the correction all four returned TRUE at 64 bits.
+At 32 bits only the register case detected the write. All eight cases now
+report FALSE_REACH. Native 64-bit builds with ASan, UBSan and disabled PIE
+reached the abort in each control without a sanitizer diagnostic.
+Each control has a safe twin in which the stored integer is the address
+of another object and the checked variable's address is never taken.
+All eight twin runs report TRUE, and native builds exit normally.
 
 The opaque-call closure also saw reserved byte-provenance tags among
 the alternatives of decoded header pointers. These tags have no storage.
@@ -30,12 +43,17 @@ sections. Register results remain unconstrained. Truncated encodings,
 memory operands, REX in 32-bit mode and a trailing indirect call all
 retain the refusal.
 
+All 427 assembly, provenance and memory tests passed, and so did the
+complete Vereda suite of 7,649 tests apart from its expected skips.
+A rerun of the seven inputs below with the corrected model kept the
+Linux 3.0 sm_ftl TRUE; the other six still time out.
+
 ## Reachability measurements
 
 The four assembly diagnostics in the 49d1f9767 driver reruns selected the
 first four rows. Xen comes from #1455 and the last two inputs from #1961.
-The comparison used main d157e5a35 and the assembly changes before rebasing
-onto 42236e456. Each run used the task input, Clang 23, LP64, incremental
+The comparison used main d157e5a35 and the corrected assembly model
+on 42236e456. Each run used the task input, Clang 23, LP64, incremental
 BMC with k-induction, unreach-call, a 60 second wall limit and an 8 GiB
 address-space limit.
 
