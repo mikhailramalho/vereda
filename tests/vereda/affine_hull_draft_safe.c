@@ -1,5 +1,4 @@
 // From #1809 (work/1736); control for #1812.
-// MODE: FUTURE
 // RUN: -m32 --incremental-bmc --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --incremental-bmc --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
@@ -24,5 +23,3 @@ int main(void) {
     reach_error();
   return 0;
 }
-
-// Vereda: verdict UNKNOWN

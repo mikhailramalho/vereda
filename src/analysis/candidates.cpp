@@ -7,6 +7,7 @@
 #include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallSet.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -1083,7 +1084,7 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
 }
 
 static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
-                             std::vector<Candidate> &out) {
+                             std::vector<Candidate> &out, bool reduction = false) {
   BasicBlock *entry = loop.getLoopPreheader();
   if (!entry)
     return;
@@ -1102,6 +1103,8 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
     }
     if (!loop.isLoopInvariant(limit) || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
       continue;
+    if (reduction && isa<SExtInst, ZExtInst>(tested))
+      tested = cast<Instruction>(tested)->getOperand(0);
     Value *counter = tested;
     if (auto *inc = dyn_cast<BinaryOperator>(tested); inc && inc->getOpcode() == Instruction::Add)
       if (auto *stride = dyn_cast<ConstantInt>(inc->getOperand(1)); stride && stride->isOne())
@@ -1113,20 +1116,26 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
     if (!start)
       continue;
     auto receivers = receivingCounters(phi, tested, loop, loops);
-    if (receivers.empty())
+    // A fill and a reduction can restart their counters independently.
+    // Each exit still needs its own cursor <= limit claim.
+    if (receivers.empty() && !reduction)
       continue;
     auto step = constantStep(*phi, loop);
-    if (!step || !step->isOne())
+    if ((!step || !step->isOne()) && !reduction)
       continue;
-    APInt one = *step;
+    APInt one(phi->getType()->getIntegerBitWidth(), 1);
     auto propose = [&](PHINode *value, ICmpInst::Predicate upper) {
       BasicBlock *header = value->getParent();
       out.push_back({header, {{value, one}},
                      {ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_SGE, start->getValue())}});
       if (auto *def = dyn_cast<Instruction>(limit); def && !dt.properlyDominates(def->getParent(), header))
         return;
-      out.push_back({header, {{value, one}, {limit, -one}},
-                     {ConstantRange::makeExactICmpRegion(upper, APInt(one.getBitWidth(), 0))}});
+      unsigned width = limit->getType()->getIntegerBitWidth();
+      APInt unit(width, 1);
+      Candidate c{header, {{value, unit}, {limit, -unit}},
+                  {ConstantRange::makeExactICmpRegion(upper, APInt(width, 0))}};
+      c.zeroExtendTerms = width != one.getBitWidth();
+      out.push_back(std::move(c));
     };
     // A test of the increment can keep the source strictly below the
     // limit. Its exit value, or a later header value, may equal the limit.
@@ -1136,9 +1145,11 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   }
 }
 
+using Fills = DenseMap<const Value *, std::pair<const BasicBlock *, const ConstantInt *>>;
+
 // Only propose a single pointwise store indexed by the sole header phi.
 // A conditional store is a proposal too. Preservation has to rule out holes.
-static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
+static void writtenPrefix(Loop &loop, Fills &fills, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
       !hasSingleElement(header->phis()))
@@ -1168,8 +1179,115 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
       header->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != bits / 8)
     return;
   Candidate c{header, {}, {}};
+  if (auto *value = dyn_cast<ConstantInt>(store->getValueOperand()))
+    fills.try_emplace(gep->getPointerOperand(), header, value);
   c.prefixStore = store;
   out.push_back(std::move(c));
+}
+
+// A previous fill suggests a stride for a scan, even if the load and
+// update are conditional. Dominance and matching indices are heuristics.
+// Only preservation through the actual branches and memory can justify it.
+static void affineReduction(Loop &loop, DominatorTree &dt, const Fills &fills,
+                            SmallPtrSetImpl<const BasicBlock *> &ranges,
+                            std::vector<Candidate> &out) {
+  if (!loop.getSubLoops().empty() || !loop.getLoopPredecessor())
+    return;
+  auto *header = loop.getHeader();
+  for (BasicBlock *block : loop.blocks())
+    for (Instruction &i : *block) {
+      auto *op = dyn_cast<BinaryOperator>(&i);
+      if (!op || (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub) ||
+          !op->getType()->isIntegerTy())
+        continue;
+      unsigned width = op->getType()->getIntegerBitWidth();
+      if (width < 8 || width > 64 || !isPowerOf2_32(width))
+        continue;
+      // Commuted addition is equivalent. Subtraction needs the load
+      // on the right to leave the accumulator's coefficient at one.
+      for (unsigned side : {1u, 0u}) {
+        if (!side && op->getOpcode() == Instruction::Sub)
+          continue;
+        Value *term = op->getOperand(side);
+        bool sign = isa<SExtInst>(term);
+        if (sign || isa<ZExtInst, TruncInst>(term))
+          term = cast<Instruction>(term)->getOperand(0);
+        auto *load = dyn_cast<LoadInst>(term);
+        if (!load || !load->isSimple() || !loop.contains(load))
+          continue;
+        auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+        if (!gep || gep->getNumIndices() != 1)
+          continue;
+        Value *index = gep->getOperand(1);
+        if (isa<SExtInst, ZExtInst, TruncInst>(index))
+          index = cast<Instruction>(index)->getOperand(0);
+        auto *counter = dyn_cast<PHINode>(index);
+        if (!counter || counter->getParent() != header || !counter->getType()->isIntegerTy())
+          continue;
+        unsigned bits = counter->getType()->getIntegerBitWidth();
+        if (bits < 8 || bits > 64)
+          continue;
+        Value *sum = op->getOperand(1 - side);
+        if (auto *old = dyn_cast<LoadInst>(sum)) {
+          auto *slot = dyn_cast<AllocaInst>(old->getPointerOperand());
+          if (!old->isSimple() || !slot || !slot->isStaticAlloca())
+            continue;
+          Type *ty = slot->getAllocatedType();
+          if (auto *a = dyn_cast<ArrayType>(ty); a && a->getNumElements() == 1)
+            ty = a->getElementType();
+          if (ty != old->getType())
+            continue;
+          sum = slot;
+        } else if (!isa<PHINode>(sum) || cast<PHINode>(sum)->getParent() != header ||
+                   sum == counter)
+          continue;
+
+        auto [writer, c] = fills.lookup(gep->getPointerOperand());
+        if (!c || c->getType() != load->getType() || !dt.properlyDominates(writer, header))
+          continue;
+        auto contribution = [&](const ConstantInt &value) {
+          APInt x = sign ? value.getValue().sextOrTrunc(width) : value.getValue().zextOrTrunc(width);
+          return op->getOpcode() == Instruction::Sub ? -x : x;
+        };
+        APInt delta = contribution(*c);
+        Candidate candidate{header, {}, {}};
+        auto form = std::make_shared<Candidate::Snapshot>();
+        form->push_back({sum, APInt(width, 1)});
+        form->push_back({counter, -delta});
+        // A constant overwrite changes the offset once the cursor passes
+        // its index. Walk dominators backwards so the latest store wins.
+        const auto &dl = header->getDataLayout();
+        unsigned bytes = c->getBitWidth() / 8;
+        SmallSet<int64_t, 4> seen;
+        for (auto *node = dt[header]->getIDom(); node && node->getBlock() != writer;
+             node = node->getIDom())
+          for (Instruction &inst : reverse(*node->getBlock())) {
+            auto *store = dyn_cast<StoreInst>(&inst);
+            if (!store || !store->isSimple() || store->getValueOperand()->getType() != c->getType())
+              continue;
+            int64_t offset = 0;
+            if (GetPointerBaseWithConstantOffset(store->getPointerOperand(), offset, dl) !=
+                    gep->getPointerOperand() || offset < 0 || offset % bytes ||
+                !seen.insert(offset).second)
+              continue;
+            auto *value = dyn_cast<ConstantInt>(store->getValueOperand());
+            if (!value)
+              continue;
+            APInt updated = contribution(*value);
+            if (updated != delta)
+              form->push_back({counter, delta - updated, APInt(bits, offset / bytes)});
+          }
+        candidate.snapshot = std::move(form);
+        out.push_back(std::move(candidate));
+        ranges.insert(header);
+        ranges.insert(writer);
+        // A bounded enclosing loop can then discharge its own step by
+        // exhaustion, with each inner invocation checked independently.
+        for (Loop *parent = loop.getParentLoop(); parent; parent = parent->getParentLoop())
+          ranges.insert(parent->getHeader());
+        break;
+      }
+    }
 }
 
 // A store through an opaque address can introduce an object missing
@@ -1434,9 +1552,18 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         unsignedGuardBounds(*loop, loops, out);
         sequentialRanges(*loop, loops, dt, out);
       }
+      Fills fills;
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
-        writtenPrefix(*loop, out);
+        writtenPrefix(*loop, fills, out);
+      }
+      if (!fills.empty()) {
+        SmallPtrSet<const BasicBlock *, 8> ranges;
+        for (Loop *loop : loops.getLoopsInPreorder())
+          affineReduction(*loop, dt, fills, ranges, out);
+        for (Loop *loop : loops.getLoopsInPreorder())
+          if (ranges.contains(loop->getHeader()))
+            sequentialRanges(*loop, loops, dt, out, true);
       }
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));

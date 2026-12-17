@@ -4029,13 +4029,84 @@ private:
       }
   }
 
-  // Each use gets its own entry snapshot and checks, even in a transition
-  // through a writer that the base case already finished. Only data changes.
-  // Equality claims also check the frame, including the unwritten suffix,
-  // so a same-index update can use the element as it was on entry.
   using PrefixCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
-  PrefixCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
-                            memory::State snapshot, Arrival &pre) {
+  // Anchor the form at the actual entry, which can carry a previous
+  // loop's exit value. The snapshot is local to this invocation.
+  PrefixCheck snapshotEquality(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre,
+                               const analysis::Candidate &c, size_t n) {
+    // Multiple distinct entries would need separate guarded snapshots.
+    if (entry.size() != 1)
+      return {};
+    auto read = [this, form = c.snapshot, l](Arrival &a) {
+      std::swap(enc.facts, a.facts);
+      Term context = mem.getContext();
+      mem.setContext(a.guard);
+      llvm::scope_exit restore([&] {
+        mem.setContext(context);
+        std::swap(enc.facts, a.facts);
+      });
+      unsigned width = form->front().coefficient.getBitWidth();
+      Term result = t.bv(0, width);
+      for (const auto &[v, coefficient, threshold] : *form) {
+        Term x;
+        if (isa<PHINode>(v)) {
+          unsigned p = 0;
+          for (auto &phi : l->getHeader()->phis()) {
+            if (&phi == v) {
+              x = a.phiValues[p];
+              break;
+            }
+            ++p;
+          }
+        } else {
+          auto state = a.mem;
+          x = mem.load(state, enc.value(v), IntegerType::get(v->getContext(), width));
+        }
+        if (threshold)
+          x = t.ite(t.ult(t.bv(*threshold), x), t.bv(1, width), t.bv(0, width));
+        else
+          x = enc.resize(x, width, false);
+        result = t.add(result, t.mul(t.bv(coefficient), x));
+      }
+      return result;
+    };
+    Term initial = read(entry.front());
+    auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
+      Term bad = t.boolean(false);
+      for (Arrival &a : arrivals)
+        bad = t.lor(bad, t.land(a.guard, t.lnot(t.eq(read(a), initial))));
+      auto &cs = *opts.candidates;
+      cs.checks.resize(cs.list.size(), SIZE_MAX);
+      bool was = std::exchange(assumingIteration, false);
+      cs.checks[n] = claimCandidate(loopLocation(l), "affine reduction", bad, cs.list[n], l);
+      assumingIteration = was;
+    };
+    check(entry);
+    pre.guard = t.land(pre.guard, t.eq(read(pre), initial));
+    return check;
+  }
+
+  PrefixCheck snapshotEqualities(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre) {
+    if (!opts.induction || !opts.candidates || opts.uninitCheck)
+      return {};
+    auto &list = opts.candidates->list;
+    SmallVector<PrefixCheck, 2> checks;
+    for (size_t n = 0; n < list.size(); ++n)
+      if (list[n].header == l->getHeader() && list[n].snapshot)
+        if (auto check = snapshotEquality(l, entry, pre, list[n], n))
+          checks.push_back(std::move(check));
+    if (!checks.empty())
+      return [checks = std::move(checks)](SmallVectorImpl<Arrival> &back) {
+        for (auto &check : checks)
+          check(back);
+      };
+    return {};
+  }
+
+  // Pointwise claims additionally check the frame, including the unwritten
+  // suffix, so a same-index update can use the element as it was on entry.
+  PrefixCheck snapshotClaims(Loop *l, SmallVectorImpl<Arrival> &entry,
+                             memory::State snapshot, Arrival &pre) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
     auto &list = opts.candidates->list;
@@ -4043,7 +4114,7 @@ private:
       return c.header == l->getHeader() && c.prefixStore;
     });
     if (it == list.end())
-      return {};
+      return snapshotEqualities(l, entry, pre);
     auto *store = cast<StoreInst>(it->prefixStore);
     auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
     auto *phi = &*l->getHeader()->phis().begin();
@@ -4244,7 +4315,7 @@ private:
           pre[index] = choice;
         }
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
-      prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+      prefix = snapshotClaims(l, arrivals, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
     bool simple = opts.simplePath && opts.property == Property::UnreachCall &&
@@ -4551,7 +4622,12 @@ private:
         !getOptionalIntLoopAttribute(l, "llvm.loop.unroll.count") &&
         !getBooleanLoopAttribute(l, "llvm.loop.unroll.enable")) {
       const auto *candidate = loopsFor(fi, *header->getParent()).summary(l);
-      if (candidate && candidate->fold) {
+      // A fold can hide the loop header needed to prove an entry-relative
+      // equality. Give a requested candidate retry its ordinary step.
+      if (candidate && candidate->fold &&
+          !(opts.candidates && any_of(opts.candidates->list, [&](const auto &c) {
+              return c.header == header && c.snapshot;
+            }))) {
         bool wasChecking = checkingInduction, wasAssuming = assumingIteration;
         // The selected loop and its suffix are obligations. Leaving the
         // prefix's assumption mode active would assume the final assertion.
@@ -5361,13 +5437,18 @@ private:
       drive(frame, l, depth);
     };
 
+    SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
+    PrefixCheck snapshotCheck;
+    if (refine)
+      snapshotCheck = snapshotEqualities(l, arrivals, visits.front());
+
     // The enclosing step may start after an arbitrarily long prefix. Its
     // inner entries need their own base case, even in an assumed iteration.
     // Make the two sets of exits disjoint for the ordinary LCSSA/memory join.
     unsigned k = opts.inductInner && !stateless(l) ? opts.induction : 0;
     if (k) {
       Term prefix = enc.fresh(Type::getInt1Ty(header->getContext()), "inner.prefix");
-      guard = t.land(guard, t.lnot(prefix));
+      visits.front().guard = t.land(visits.front().guard, t.lnot(prefix));
       for (auto &a : arrivals)
         a.guard = t.land(a.guard, prefix);
       frame.arrivals[header] = std::move(arrivals);
@@ -5378,7 +5459,6 @@ private:
 
     // Only the checked visit can continue after the loop. Keep pending
     // arrivals (including short exits) out of the hypothesis walks.
-    SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     if (refine)
       candidates(l, fi, visits, false, true);
     if (k) {
@@ -5392,6 +5472,8 @@ private:
         visits = std::move(frame.arrivals[header]);
         frame.arrivals.clear();
         // Prove preservation before filtering the first back edge.
+        if (!i && snapshotCheck)
+          snapshotCheck(visits);
         if (!i && refine)
           candidates(l, fi, visits, true, false);
         for (auto &a : visits)
@@ -5403,6 +5485,8 @@ private:
     assumingIteration = false;
     if (!frame.arrivals[header].empty())
       visit();
+    if (!k && snapshotCheck)
+      snapshotCheck(frame.arrivals[header]);
     if (!k && refine)
       candidates(l, fi, frame.arrivals[header], true, false);
     frame.arrivals.erase(header);
@@ -5436,7 +5520,7 @@ private:
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
     PrefixCheck prefix;
     if (opts.inductionHeader)
-      prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+      prefix = snapshotClaims(l, arrivals, snapshot, frame.arrivals[header].front());
     // A loop before the sequential step's loop: its candidates hold at every
     // header a run reaches, justified by its step or its completed base walk.
     if (opts.inductionHeader)

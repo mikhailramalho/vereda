@@ -2328,9 +2328,9 @@ static int run(int argc, char **argv) {
     // No step checks scalar candidates at a retired loop's header. Keep
     // only those the base case proved at every visit.
     auto atRetired = [&](const auto &c) {
-      // A prefix is checked again inside each preceding-loop transition,
+      // A snapshot claim is checked again inside each preceding-loop transition,
       // including when a base summary skipped the writer's header visits.
-      if (c.prefixStore)
+      if (c.prefixStore || c.snapshot)
         return false;
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         if (retired[j] && c.header == stepHeaders[j]) {

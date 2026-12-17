@@ -84,6 +84,18 @@ struct Candidate {
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
 
+  // A modular linear form equal to its entry value. A threshold turns a
+  // coordinate into the indicator that its unsigned value exceeds that
+  // threshold. Such terms allow different offsets on adjacent intervals.
+  struct Coordinate {
+    const llvm::Value *value;
+    llvm::APInt coefficient;
+    std::optional<llvm::APInt> threshold = std::nullopt;
+    bool operator==(const Coordinate &) const = default;
+  };
+  using Snapshot = std::vector<Coordinate>;
+  std::shared_ptr<const Snapshot> snapshot = nullptr;
+
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
   // A pointer phi or a pointer loaded from a fixed static slot belongs
@@ -112,6 +124,7 @@ struct Candidate {
 
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           (snapshot == other.snapshot || (snapshot && other.snapshot && *snapshot == *other.snapshot)) &&
            memoryTerms == other.memoryTerms &&
            zeroExtendTerms == other.zeroExtendTerms &&
            objectsOnly == other.objectsOnly &&
@@ -144,6 +157,23 @@ struct Candidate {
       for (auto *v : *addresses) {
         os << " ";
         v->printAsOperand(os, false, slots);
+      }
+      return out;
+    }
+    if (snapshot) {
+      os << "affine reduction at ";
+      header->printAsOperand(os, false, slots);
+      os << " i" << snapshot->front().coefficient.getBitWidth();
+      for (const auto &[v, coefficient, threshold] : *snapshot) {
+        os << " ";
+        coefficient.print(os, true);
+        os << (threshold ? "*(" : "*");
+        v->printAsOperand(os, false, slots);
+        if (threshold) {
+          os << " >u ";
+          threshold->print(os, false);
+          os << ")";
+        }
       }
       return out;
     }
