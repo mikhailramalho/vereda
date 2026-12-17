@@ -59,6 +59,24 @@ int main() {
     assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
            camada::CheckResult::UNSAT);
   }
+  // A write at the same rank blocks initialization exactly when its
+  // thread id is lower. Force both directions of the tie.
+  for (unsigned writer : {0u, 1u}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), read = t.symbol("read", s.mkBVSort(32));
+    ledger.initial = {{x, t.bv(0, 32), 32}};
+    ledger.events = {
+        {Event::Write, writer, 0, t.boolean(true), t.bv(2 + writer, 64), x, t.bv(7, 32), 32},
+        {Event::Read, 1 - writer, 1, t.boolean(true), t.bv(3 - writer, 64), x, read, 32}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto expected = t.eq(read, t.bv(writer == 0 ? 7 : 0, 32));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(expected)})) ==
+           camada::CheckResult::SAT);
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+  }
   // Three threads need two tag bits. Force the source to the top rank
   // and let the reader follow at the same rank, ordered by its tag.
   {

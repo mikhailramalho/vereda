@@ -92,10 +92,17 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
+  // When both thread ids are known, they decide whether equal ranks
+  // satisfy strict clock order. A symbolic source still needs every bit.
+  auto precedes = [&](const Event &a, const Event &b) {
+    Term x = t.extract(a.clock, clockBits - 1, threadBits);
+    Term y = t.extract(b.clock, clockBits - 1, threadBits);
+    return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
+  };
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
     require(b.guard, a.guard);
-    require(b.guard, t.ult(a.clock, b.clock));
+    require(b.guard, precedes(a, b));
   }
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
@@ -126,10 +133,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (region.thread == e.thread) continue;
       if (region.kind == Event::AtomicEnd)
         ended[region.thread] = t.lor(ended[region.thread],
-            t.land(region.guard, t.ult(region.clock, e.clock)));
+            t.land(region.guard, precedes(region, e)));
       if (region.kind == Event::AtomicBegin)
         require(t.land(region.guard, e.guard),
-            t.lor(t.ult(e.clock, region.clock), ended[region.thread]));
+            t.lor(precedes(e, region), ended[region.thread]));
     }
   }
   auto alias = [&](const Event &a, const Event &b) {
@@ -234,7 +241,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : t.ult(w.clock, r.clock))),
+      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
               t.ule(w.clock, source));
     }
     if (r.initialValue)
