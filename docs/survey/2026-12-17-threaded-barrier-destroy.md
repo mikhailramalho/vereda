@@ -36,9 +36,9 @@ reaches the error on every run.
 | --- | --- | --- | --- |
 | phase-sum | true | UNKNOWN | true, 0.1 s |
 
-No other verdict changed. Seven tasks ran close to 60 seconds on a busy
-machine. I ran them again with the two binaries in turn. The two
-binaries gave the same verdicts, and each was sometimes the faster one.
+No other verdict changed. Seven tasks ran close to 60 seconds. I ran them
+again with the two binaries in turn. The two binaries gave the same
+verdicts, and each was sometimes the faster one.
 
 ## Remaining refusals
 
