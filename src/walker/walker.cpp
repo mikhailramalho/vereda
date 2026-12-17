@@ -445,8 +445,9 @@ public:
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads) {
-      if (opts.property != Property::All && opts.property != Property::UnreachCall)
-        throw Unsupported("concurrency milestone supports assertion reachability only");
+      if (opts.property != Property::All && opts.property != Property::UnreachCall &&
+          opts.property != Property::NoOverflow && opts.property != Property::ValidMemSafety)
+        throw Unsupported("unsupported thread property");
       threadMain = &f;
       threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
@@ -977,12 +978,22 @@ public:
     return ty->isSized();
   }
 
+  void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
+    Term invalid;
+    if (opts.property == Property::ValidMemSafety) {
+      invalid = enc.fresh(Type::getInt1Ty(i.getContext()), "sc_invalid_access");
+      assertion(i, t.land(guard, invalid), "dereference failure: invalid shared access", "",
+                &threadMemoryAdmission, checks::Property::InvalidPointer);
+    }
+    threadMemoryAdmission.push_back({p, guard, trace.clock, n, write, invalid});
+  }
+
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
                     Term guard, memory::State &st) {
     if (!ty->isIntegerTy() && !ty->isFloatingPointTy() && !ty->isPointerTy())
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
-    threadMemoryAdmission.push_back({p, guard, trace.clock, n, write});
+    threadAccessCheck(i, p, n, write, guard);
     if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
@@ -1223,6 +1234,7 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
+      if (!trace.thread) mainThreadExits.push_back(guard);
       Term result = enc.value(c.getArgOperand(0));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
@@ -1528,23 +1540,77 @@ public:
                                                     t.ult(before.clock, e.clock))));
       }
     }
-    // Object membership, bounds and heap creation must hold in every admitted
-    // prefix. Unmodelled storage and lifetime cases refuse rather than prove.
+    // Worker construction order says nothing about allocation order. Resolve
+    // the predicates recorded at each instruction against the complete ledger.
+    // SC permits tied clocks for unrelated instructions. A release conflicts
+    // with all uses and other releases of the same allocation.
+    auto released = [&](Term p, Term guard, Term clock) {
+      Term dead = t.boolean(false);
+      for (const auto &f : threadFrees) {
+        if (clock == f.clock) continue;
+        Term match = t.land(f.guard, t.eq(p, f.pointer));
+        threadRequire(t.land(guard, match), t.lnot(t.eq(f.clock, clock)));
+        dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
+      }
+      return dead;
+    };
+    for (const auto &f : threadFrees) {
+      Term valid = mem.equal(f.pointer, mem.null());
+      for (const auto &heap : threadHeap) {
+        Term matches = t.land(heap.guard, t.eq(heap.pointer, f.pointer));
+        Term live = t.land(t.ult(heap.clock, f.clock),
+                           t.lnot(released(heap.pointer, t.land(f.guard, matches), f.clock)));
+        valid = t.lor(valid, t.land(matches, live));
+      }
+      t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
+    }
+    if (opts.property == Property::ValidMemSafety && !threadHeap.empty()) {
+      // No live heap suffices for memtrack. With a surviving allocation,
+      // per-thread snapshots cannot establish reachability through shared roots.
+      Term unresolved = t.boolean(false);
+      for (const auto &heap : threadHeap) {
+        for (size_t index : processExits) {
+          const auto &exit = events.events[index];
+          Term live = t.land(heap.guard, t.lnot(released(heap.pointer, exit.guard, exit.clock)));
+          unresolved = t.lor(unresolved, t.land(exit.guard, live));
+        }
+        for (Term ended : mainThreadExits)
+          unresolved = t.lor(unresolved, t.land(ended, heap.guard));
+      }
+      claim(checks::Property::Unwinding, ir::location(*threadMain->getEntryBlock().begin()),
+            "threaded memtrack requires shared heap reachability", "", 0,
+            unresolved, {threadMain, &threadHeap});
+    }
+    // Keep unsupported storage outside the encoding. For valid-memsafety,
+    // bounds and lifetime violations within that domain are property failures.
+    // Other properties still require proof of safe access for admission.
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
-      auto fits = [&](Term pointer) {
+      Term object = mem.object(access.pointer);
+      Term admitted = t.eq(object, mem.object(mem.null()));
+      auto include = [&](Term pointer, Term exists) {
+        Term matches = t.land(exists, t.eq(object, mem.object(pointer)));
+        if (t.isFalse(matches)) return;
         Term size = mem.size(mem.object(pointer));
         Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
-        return t.land(t.eq(mem.object(access.pointer), mem.object(pointer)),
-                      t.land(t.ule(n, size), t.ule(off, t.sub(size, n))));
+        Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
+        if (access.invalid) {
+          admitted = t.lor(admitted, matches);
+          Term dead = released(pointer, t.land(access.guard, matches), access.clock);
+          fits = t.land(fits, t.lnot(dead));
+        }
+        valid = t.lor(valid, t.land(matches, fits));
       };
       for (const GlobalVariable &g : threadMain->getParent()->globals())
         if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
             (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
-          valid = t.lor(valid, fits(mem.global(&g)));
+          include(mem.global(&g), t.boolean(true));
       for (const auto &heap : threadHeap)
-        valid = t.lor(valid, t.land(fits(heap.pointer),
-            t.land(heap.guard, t.ult(heap.clock, access.clock))));
+        include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+      if (access.invalid) {
+        t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
+        valid = admitted;
+      }
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
       for (Term handle : threadHandles) {
@@ -7307,13 +7373,25 @@ private:
           throw Unsupported("invalid verifier atomic marker signature");
         return atomicTransition(c, name == "__VERIFIER_atomic_begin", guard);
       }
+      if (name == "free" && callee->isDeclaration() && opts.property == Property::ValidMemSafety) {
+        if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
+            !c.getType()->isVoidTy() || mem.reuseFreed)
+          throw Unsupported("threaded free signature or address reuse");
+        Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
+        threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
+        trace.heapAliases = false;
+        assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
+                  &threadFrees, checks::Property::InvalidFree);
+        return t.land(guard, t.lnot(invalid));
+      }
       if ((name.starts_with("__VERIFIER_atomic_") && callee->isDeclaration()) ||
           name == "__VERIFIER_nondet_memory" ||
           is_contained<StringRef>({"realloc", "free", "alloca",
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc"}, name) &&
+          !is_contained<StringRef>({"malloc", "calloc", "__ubsan_handle_divrem_overflow_abort",
+                                   "__ubsan_handle_nonnull_arg"}, name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
           !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
@@ -7785,8 +7863,11 @@ private:
     // for the number of bytes the second argument says.
     if (name == "__vereda_check_access") {
       uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
-      accessChecks(c, guard, enc.value(c.getArgOperand(0)),
-                   Type::getIntNTy(c.getContext(), 8 * bytes), st);
+      Term p = enc.value(c.getArgOperand(0));
+      if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+        threadAccessCheck(c, p, bytes, false, guard);
+      else
+        accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
       return guard;
     }
     // A load or store through c's pointer argument follows (ir's
@@ -9738,7 +9819,8 @@ private:
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
   void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
-    if (!accessChecked())
+    if (!accessChecked() ||
+        (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
@@ -9855,6 +9937,8 @@ private:
   // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
+    if (threads && opts.property == Property::ValidMemSafety)
+      return; // Only the completed event ledger knows which allocations survive.
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     // An assumed iteration needs no leak hypothesis. In particular the
     // stronger check below must never constrain a back edge. A shared exit
@@ -11292,9 +11376,12 @@ private:
   memory::State threadInitial;
   struct ThreadHeap { Term pointer, guard, clock; };
   std::vector<ThreadHeap> threadHeap;
+  struct ThreadFree { Term pointer, guard, clock, invalid; };
+  std::vector<ThreadFree> threadFrees;
+  std::vector<Term> mainThreadExits;
   struct ThreadAddress { Term address, pointer, clock; };
   std::vector<ThreadAddress> threadAddresses;
-  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; };
+  struct ThreadMemoryAccess { Term pointer, guard, clock; uint64_t bytes; bool write; Term invalid; };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
   std::vector<std::pair<Term, Term>> threadPointers;
