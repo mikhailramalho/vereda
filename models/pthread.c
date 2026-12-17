@@ -11,6 +11,7 @@ int __vereda_sync_once_done(pthread_once_t *);
 int __vereda_sync_barrier_init(pthread_barrier_t *, const pthread_barrierattr_t *, unsigned);
 int __vereda_sync_barrier_arrive(pthread_barrier_t *);
 int __vereda_sync_barrier_resume(pthread_barrier_t *, int);
+int __vereda_sync_barrier_destroy(pthread_barrier_t *);
 int __vereda_sync_cond_check(pthread_cond_t *, pthread_mutex_t *);
 int __vereda_sync_cond_resume(pthread_cond_t *, int);
 int __vereda_sync_cond_timeout(const struct timespec *);
@@ -68,4 +69,8 @@ int pthread_barrier_wait(pthread_barrier_t *barrier) {
   return PTHREAD_BARRIER_SERIAL_THREAD;
 }
 
-int pthread_barrier_destroy(pthread_barrier_t *barrier) { return 0; }
+int pthread_barrier_destroy(pthread_barrier_t *barrier) {
+  if (__vereda_threaded())
+    return __vereda_sync_barrier_destroy(barrier);
+  return 0;
+}
