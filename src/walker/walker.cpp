@@ -479,6 +479,9 @@ public:
       mem.deferAddress = [&](Term address) {
         Term pointer = t.symbol("sc_address_" + std::to_string(threadAddresses.size()), mem.pointerSort());
         threadAddresses.push_back({address, pointer, trace.clock ? trace.clock : t.bv(0, 64)});
+        // Decoding can also happen inside a local operation. A foreign
+        // allocation may intervene between this lookup and the next event.
+        pendingLocal = false;
         return pointer;
       };
     function(f, t.boolean(true), st);
@@ -486,8 +489,21 @@ public:
       finishThreads();
   }
 
-  // Every instruction can be the last instruction of a finite safety prefix.
-  // Branch arrivals carry this guard, so stops never resume on a later path.
+  // Local steps commute with foreign actions. Give a run of them the
+  // clock of its next observation, even if that observation is disabled.
+  // Calls can synchronize, assume, change heap lifetime or exit. Address
+  // decoding can observe which allocations have already happened.
+  bool threadObservation(Instruction &i) {
+    if (isa<LoadInst, StoreInst>(i)) {
+      Value *address = isa<LoadInst>(i) ? cast<LoadInst>(i).getPointerOperand()
+                                        : cast<StoreInst>(i).getPointerOperand();
+      Term p = enc.bound(address);
+      return !p || !privateAddress(p);
+    }
+    return isa<CallBase, AtomicRMWInst, AtomicCmpXchgInst, IntToPtrInst>(i) ||
+           (isa<ReturnInst>(i) && stack.size() == 1);
+  }
+
   void threadInstruction(Instruction &i, Term &guard) {
     if (isa<FenceInst>(i))
       throw Unsupported("LLVM fences in threaded programs");
@@ -511,11 +527,31 @@ public:
         a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
           !namedSyncType(a->getAllocatedType(), "timespec"))))
       throw Unsupported("non-scalar local allocation in threaded program");
+    bool first = events.events.empty() || events.events.back().thread != trace.thread;
+    bool reuse = !first && pendingLocal;
+    if (!reuse)
+      trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
+    bool observation = threadObservation(i);
+    pendingLocal = !observation;
     if (auto *cast = dyn_cast<PtrToIntInst>(&i))
       threadPointers.emplace_back(guard, enc.value(cast->getPointerOperand()));
     threadAttempt = guard;
-    guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
-    trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
+    // A prefix may leave a worker unstarted or cut before a new clock or an
+    // observation. Branch arrivals propagate the cut, so later paths cannot
+    // resume. A marker sharing its predecessor's guard made admission proofs
+    // several times slower.
+    if (!reuse || observation)
+      guard = t.land(guard, enc.fresh(Type::getInt1Ty(i.getContext()), "sc_continue"));
+    if (reuse && !observation) {
+      // Alternative paths can reach different locals. Keep one marker
+      // for their union so even a prefix stopping before the observation
+      // respects create, process exit and open atomic regions.
+      auto &marker = events.events[currentEvent];
+      marker.guard = t.lor(marker.guard, guard);
+      if (atomicRegions && !atomicBalanced)
+        events.events[atomicGate].guard = marker.guard;
+      return;
+    }
     currentEvent = events.events.size();
     events.events.push_back({concurrency::Event::Local, trace.thread,
                              currentEvent, guard, trace.clock, {}, {}, 0, trace.size()});
@@ -1715,16 +1751,22 @@ public:
           {threadMain, &lockWaits});
   }
 
-  // An access can start just after its previous instruction (or its
+  // An access can start just after its previous distinct clock (or its
   // creator), and finishes at its SC clock. Overlapping these intervals
   // models a shadow flag held across the access. Both guards must hold in
   // the same schedule. A join or lock handoff between the two necessarily
   // places the later interval after the earlier access has finished.
   void checkDataRaces() {
     auto start = [&](size_t index) {
-      unsigned thread = events.events[index].thread;
-      if (index && events.events[index - 1].thread == thread)
-        return events.events[index - 1].clock;
+      const auto &access = events.events[index];
+      unsigned thread = access.thread;
+      // A local marker or another part of this operation can share its
+      // clock. Starting there would make the access interval empty.
+      while (index && events.events[index - 1].thread == thread) {
+        const auto &previous = events.events[--index];
+        if (previous.clock != access.clock)
+          return previous.clock;
+      }
       return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
     };
     for (const auto &a : threadMemoryAdmission) {
@@ -2006,14 +2048,11 @@ public:
     }
     // Worker construction order says nothing about allocation order. Resolve
     // the predicates recorded at each instruction against the complete ledger.
-    // SC permits tied clocks for unrelated instructions. A release conflicts
-    // with all uses and other releases of the same allocation.
-    auto released = [&](Term p, Term guard, Term clock) {
+    auto released = [&](Term p, Term clock) {
       Term dead = t.boolean(false);
       for (const auto &f : threadFrees) {
         if (clock == f.clock) continue;
         Term match = t.land(f.guard, t.eq(p, f.pointer));
-        threadRequire(t.land(guard, match), t.lnot(t.eq(f.clock, clock)));
         dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
       }
       return dead;
@@ -2023,7 +2062,7 @@ public:
       for (const auto &heap : threadHeap) {
         Term matches = t.land(heap.guard, t.eq(heap.pointer, f.pointer));
         Term live = t.land(t.ult(heap.clock, f.clock),
-                           t.lnot(released(heap.pointer, t.land(f.guard, matches), f.clock)));
+                           t.lnot(released(heap.pointer, f.clock)));
         valid = t.lor(valid, t.land(matches, live));
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
@@ -2067,7 +2106,7 @@ public:
         Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
         if (access.invalid) {
           admitted = t.lor(admitted, matches);
-          Term dead = released(pointer, t.land(access.guard, matches), access.clock);
+          Term dead = released(pointer, access.clock);
           fits = t.land(fits, t.lnot(dead));
         }
         valid = t.lor(valid, t.land(matches, fits));
@@ -11375,9 +11414,17 @@ private:
         enc.bind(l, enc.fromBits(bits, ty));
         return true;
       }
-      if (threads)
-        threadReadAdmission.push_back({l, guard, threadAttempt,
-            mem.isInitialised(st, p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue())});
+      if (threads) {
+        // A private load can block admission if it turns out to read a
+        // pthread handle. A known initialized load never needs this cut.
+        auto bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
+        Term initialized = mem.isInitialised(st, p, bytes);
+        if (!t.isTrue(initialized)) {
+          guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
+          mem.setContext(guard);
+        }
+        threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
+      }
       if (accesses)
         accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
       accessChecks(inst, guard, p, l->getType(), st);
@@ -12317,6 +12364,7 @@ private:
   bool threads = false;
   SmallVector<std::pair<Term, uint64_t>, 4> prefixOpaqueObjects;
   concurrency::Events events;
+  bool pendingLocal = false;
   size_t currentEvent = 0, atomicGate = 0;
   Term atomicObject;
   bool atomicRegions = false, atomicBalanced = true;
