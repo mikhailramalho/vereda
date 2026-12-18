@@ -27,7 +27,7 @@ hmcslock under valid-memsafety aborted at bound 15 in camada with "mkIte: sort
 at each point where an SC prefix may stop, and the values live there included
 a pointer cmpxchg's `{ ptr, i1 }` result. `Memory::valueRoots` takes each field
 out of the packed aggregate, where an i1 field is a one-bit bit-vector, and then
-used that bit as an ite condition. It now zero-extends the bit. Before #2153 the
+used that bit as an ite condition. #2184 now zero-extends such a bit. Before #2153 the
 task was refused before any aggregate reached this code. The regression
 `thread_cmpxchg_pointer_roots.c` aborts the same way at both widths without the
 fix and is TRUE with it; ASan and UBSan run it cleanly.
