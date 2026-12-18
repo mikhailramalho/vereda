@@ -3,11 +3,13 @@
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
 
 using namespace llvm;
 
@@ -312,10 +314,12 @@ static bool simpleFormat(CallBase &call, Function &f) {
 }
 
 static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate,
-                          std::vector<const Instruction *> &unknownTargets) {
+                          std::vector<const Instruction *> &unknownTargets,
+                          std::vector<ScalarFact> *facts) {
   unknownTargets.clear();
   SmallPtrSet<const Instruction *, 4> warned;
   GlobalVariable *tracked = candidate;
+  SmallSetVector<GlobalVariable *, 4> immutable;
   DenseMap<Instruction *, ConstantInt *> inputs;
   DenseMap<Function *, ConstantInt *> returns;
   DenseMap<Function *, SmallPtrSet<Instruction *, 4>> continuations;
@@ -399,7 +403,11 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
     auto known = [&](Value *operand) {
       if (auto *c = loads.lookup(operand))
         return c;
-      return invariantValue(operand, candidate);
+      auto *constant = invariantValue(operand, candidate);
+      if (facts && constant)
+        if (auto *load = dyn_cast<LoadInst>(operand))
+          immutable.insert(cast<GlobalVariable>(load->getPointerOperand()));
+      return constant;
     };
     if (auto *branch = dyn_cast<CondBrInst>(block->getTerminator())) {
       if (auto *cmp = dyn_cast<ICmpInst>(branch->getCondition())) {
@@ -416,17 +424,38 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
     for (BasicBlock *succ : successors(block))
       enqueue(&succ->front(), value);
   }
+  // A back edge or another caller can take away a constant. Publish only
+  // the final input at the header, never a load or a call continuation.
+  if (facts && pruned && (tracked || !immutable.empty())) {
+    for (Function &f : *entry.getParent()) {
+      if (f.isDeclaration() || !inputs.contains(&f.getEntryBlock().front()))
+        continue;
+      DominatorTree dt(f);
+      LoopInfo loops(dt);
+      for (Loop *loop : loops.getLoopsInPreorder()) {
+        auto *header = loop->getHeader();
+        auto input = inputs.find(&header->front());
+        if (input == inputs.end())
+          continue;
+        if (tracked && input->second)
+          facts->push_back({header, tracked, input->second});
+        for (auto *global : immutable)
+          facts->push_back({header, global, cast<ConstantInt>(global->getInitializer())});
+      }
+    }
+  }
   return pruned ? Exclusion::Invariant : Exclusion::NoTarget;
 }
 
 Exclusion excludesErrorCalls(Function &entry, bool pragmaBounds,
-                             std::vector<const Instruction *> &unknownTargets) {
+                             std::vector<const Instruction *> &unknownTargets,
+                             std::vector<ScalarFact> *facts) {
   // Try the read-only proof first. Limit the retry to one compared
   // scalar to bound the additional work.
   GlobalVariable *candidate = nullptr;
-  auto result = excludes(entry, pragmaBounds, candidate, unknownTargets);
+  auto result = excludes(entry, pragmaBounds, candidate, unknownTargets, facts);
   if (result == Exclusion::None && candidate)
-    return excludes(entry, pragmaBounds, candidate, unknownTargets);
+    return excludes(entry, pragmaBounds, candidate, unknownTargets, facts);
   return result;
 }
 

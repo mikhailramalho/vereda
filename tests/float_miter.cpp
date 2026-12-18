@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "encode/encoder.h"
 #include "solver/solver.h"
+#include "solver/model.h"
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <cassert>
@@ -24,6 +25,14 @@ int main() {
                       camada::RM::ROUND_TO_PLUS_INF, camada::RM::ROUND_TO_MINUS_INF,
                       camada::RM::ROUND_TO_ZERO}) {
       auto rm = s.mkRM(mode, encoding);
+      // SMT equality distinguishes the zero signs and admits NaN.
+      if (native && (mode == camada::RM::ROUND_TO_EVEN || mode == camada::RM::ROUND_TO_AWAY ||
+                     mode == camada::RM::ROUND_TO_ZERO)) {
+        auto before = s.mkFPToIntegral(s.mkFPNeg(a), rm);
+        auto after = s.mkFPNeg(s.mkFPToIntegral(a, rm));
+        assert(s.checkSatAssuming({s.mkNot(s.mkEqual(before, after))}) ==
+               camada::CheckResult::UNSAT);
+      }
       auto folded = native ? s.mkFPAdd(a,
           s.mkFPNeg(b, camada::FPNegBehavior::PreserveNaNPayload), rm) : s.mkFPSub(a, b, rm);
       assert(s.checkSatAssuming({s.mkNot(s.mkEqual(folded, s.mkFPSub(a, b, rm)))}) ==
@@ -52,6 +61,9 @@ int main() {
     llvm::DataLayout dl("e-p:64:64");
     vereda::memory::Memory mem(t, dl);
     vereda::encode::Encoder enc(t, mem, bv);
+    // Deleted only after the loop: the encoder keeps bindings by address, and
+    // a constant made later could reuse a deleted value's address (#2139).
+    llvm::SmallVector<llvm::Value *, 4> made;
     for (auto *ty : {llvm::Type::getFloatTy(context), llvm::Type::getDoubleTy(context)}) {
       unsigned width = ty->isFloatTy() ? 32 : 64;
       Term a = enc.fromBits(t.symbol("bits-a" + std::to_string(width), s.mkBVSort(width)), ty);
@@ -100,8 +112,7 @@ int main() {
             assert(*t.solverTerm(sum) == *t.solverTerm(difference));
         }
       }
-      neg->deleteValue();
-      delete input;
+      made.append({neg, input});
       Term c = t.symbol("condition" + std::to_string(width), s.mkBoolSort());
       Term selected = t.ite(c, enc.toBits(a, ty), enc.toBits(b, ty));
       Term result = enc.fromBits(selected, ty);
@@ -120,6 +131,26 @@ int main() {
       if (!bv) {
         Term x = t.symbol("x" + std::to_string(width), sort);
         Term y = t.symbol("y" + std::to_string(width), sort);
+        // Storing and reassembling a float leaves the solver model live.
+        // A partial read must use the same exact bits across a pop.
+        Term sum = enc.fpBinary(llvm::Instruction::FAdd, x, y, ty);
+        auto one = t.solverTerm(t.bv(width == 32 ? 0x3f800000ULL : 0x3ff0000000000000ULL, width));
+        auto value = s.mkBVToIEEEFP(one, sort);
+        assert(s.checkSatAssuming({s.mkEqual(t.solverTerm(sum), value)}) ==
+               camada::CheckResult::SAT);
+        Term spill = enc.toBits(sum, ty);
+        Term high = t.extract(spill, width - 1, width - 8);
+        Term low = t.extract(spill, width - 9, 0);
+        assert(enc.fromBits(t.concat(high, low), ty) == sum);
+        vereda::solver::Model model(s, t);
+        assert(model.value(high) && model.value(high)->getZExtValue() == 0x3f);
+        assert(model.value(spill) && model.value(spill)->getBitWidth() == width);
+        s.push();
+        auto byte = t.solverTerm(high);
+        s.pop();
+        assert(s.checkSatAssuming({s.mkEqual(t.solverTerm(sum), value),
+                                   s.mkNot(s.mkEqual(byte, t.solverTerm(t.bv(0x3f, 8))))}) ==
+               camada::CheckResult::UNSAT);
         Term bits = t.ite(c, enc.toBits(x, ty), enc.toBits(y, ty));
         Term recovered = enc.fromBits(bits, ty);
         assert(recovered == t.ite(c, x, y));
@@ -128,5 +159,7 @@ int main() {
                camada::CheckResult::UNSAT);
       }
     }
+    for (llvm::Value *v : made)
+      v->deleteValue();
   }
 }

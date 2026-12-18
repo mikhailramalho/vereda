@@ -49,6 +49,39 @@ int main() {
                    t.eq(mem.load(st, b, word), t.bv(55, 32))), camada::CheckResult::SAT);
     }
 
+  // A deep choice of destinations must lose no arm. The union must
+  // still preserve a separate object absent from every choice.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    auto cell = [&] {
+      Term p = mem.allocate(t.bv(1, bits), 1, t.boolean(true), false);
+      mem.store(st, p, t.bv(0, 8), byte);
+      return p;
+    };
+    Term untouched = cell(), root;
+    std::vector<Term> targets;
+    for (unsigned i = 0; i < 300; ++i) {
+      Term p = cell();
+      targets.push_back(p);
+      root = root ? t.ite(t.symbol("choice" + std::to_string(i), (*solver)->mkBoolSort()),
+                          p, root) : p;
+    }
+    mem.havocHeader(st, {root}, false, 0, false);
+    Term changed = t.boolean(true);
+    for (Term p : targets)
+      changed = t.land(changed, t.eq(mem.load(st, p, byte), t.bv(1, 8)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
+    Term same = t.eq(mem.load(st, untouched, byte), t.bv(0, 8));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) == camada::CheckResult::UNSAT);
+  }
+
   // Whole-slot stores choose independently. Every target of a later
   // indirect store can change, including an address absent at entry.
   for (unsigned bits : {32u, 64u}) {
@@ -81,11 +114,10 @@ int main() {
     bytes.back().prov = mem.object(b);
     mem.eventBytes(mixed, p, bytes);
     assert(!mem.stablePointerSource(mixed, p, mem.load(mixed, p, ptr)));
-    llvm::SmallVector<Term, 2> values;
-    assert(mem.possibleStores(p, {{p, b}, {q, a}}, values));
-    assert(values.size() == 1 && values.front() == b);
-    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, values));
-    assert(!mem.possibleStores(p, {{p, {}}}, values));
+    llvm::SmallVector<unsigned, 2> indices;
+    assert(mem.possibleStores(p, {{p, b}, {q, a}, {p, {}}}, indices));
+    assert(indices.size() == 2 && indices[0] == 0 && indices[1] == 2);
+    assert(!mem.possibleStores(p, {{mem.advance(p, t.bv(1, bits)), a}}, indices));
     auto entry = st;
     mem.havocHeader(st, {a}, false, 0, false, {p}, {}, {{p, b}, {q, b}});
     Term x = mem.load(st, p, ptr), y = mem.load(st, q, ptr);
@@ -98,6 +130,15 @@ int main() {
     assert(changes(st, a) == camada::CheckResult::SAT);
     assert(changes(st, b) == camada::CheckResult::SAT);
     assert(changes(st, other) == camada::CheckResult::UNSAT);
+    // Following a callback argument through a slot does not write
+    // its intermediate pointee. An alias with a writer invalidates
+    // the closure and requires full havoc, including unrelated data.
+    auto chain = entry;
+    assert(mem.havocHeader(chain, {a}, false, 0, false, {}, {}, {{p, b}}, {p}));
+    assert(changes(chain, b) == camada::CheckResult::UNSAT);
+    auto alias = entry;
+    assert(!mem.havocHeader(alias, {p}, false, 0, false, {}, {}, {}, {p}));
+    assert(changes(alias, other) == camada::CheckResult::SAT);
     // A one-byte overlap, an indirect write to a slot or a new target
     // aliasing a slot must all invalidate the precise union.
     auto fallback = [&](Term root, Term slot, Term value) {

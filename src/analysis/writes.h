@@ -18,6 +18,7 @@ bool writesNothing(llvm::StringRef name, unsigned args);
 struct HeaderWrites {
   llvm::SmallSetVector<const llvm::Value *, 4> roots;
   llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
+  llvm::SmallSetVector<const llvm::CallBase *, 2> modifiedSites;
   // Speculative invariant pointer loads. All their sources must be
   // disjoint from the final destination union, including their own targets.
   struct Slot {
@@ -32,6 +33,7 @@ struct HeaderWrites {
     const llvm::GlobalVariable *base;
     uint64_t offset;
     const llvm::Value *value;
+    llvm::SmallVector<const llvm::CallBase *, 2> origins;
   };
   llvm::SmallVector<Assignment, 4> assignments;
   struct Range {
@@ -49,7 +51,13 @@ struct HeaderWrites {
   bool implicitWrites = false;
   // A closure can bound the alphabet of opaque-call *provenance* only
   // when all other writes can remove edges but cannot introduce any.
-  llvm::SmallSetVector<const llvm::Value *, 4> arguments;
+  // An argument starts at a saved header value. Follow the offsets in
+  // reverse order, loading a pointer at each step.
+  struct ArgumentPath {
+    const llvm::Value *base;
+    llvm::SmallVector<uint64_t, 2> offsets;
+  };
+  llvm::SmallVector<ArgumentPath, 4> arguments;
   bool addsEdges = false;
 };
 

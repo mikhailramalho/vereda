@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION UNKNOWN: incomplete: unsupported: excluded operation in threaded program .*; sequential prefix stopped at execution beyond unsupported call pthread_create$
 // Discard the failed SC encoding's fresh read; a prefix cannot pass the spawn.
 #include <pthread.h>
 #include <stdlib.h>
@@ -9,6 +9,7 @@ void *worker(void *a) {
   void *p = malloc(4);
   x = 1;
   free(p);
+  (void)pthread_self();
   return 0;
 }
 int main(void) {

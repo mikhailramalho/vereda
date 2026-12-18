@@ -473,7 +473,7 @@
   {
     "name": "header-opaque-closure",
     "file": "src/walker/walker.cpp",
-    "anchor": "if (!closure.empty() && !opts.uninitCheck)",
+    "anchor": "if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)",
     "replacement": "if (false)",
     "test": "tests/vereda/kinduction_external_forward_safe.c"
   },
@@ -495,8 +495,8 @@
   {
     "name": "candidate-inner-entry",
     "file": "src/walker/walker.cpp",
-    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false);",
-    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false);",
+    "anchor": "    if (refine)\n      candidates(l, fi, arrivals, true, false, /*inner=*/true);",
+    "replacement": "    if (refine)\n      candidates(l, fi, arrivals, false, false, /*inner=*/true);",
     "test": "tests/vereda/kinduction_inner_comparison_false.c",
     "baseline": "UNKNOWN"
   },
@@ -532,7 +532,7 @@
   {
     "name": "slot-assignment",
     "file": "src/analysis/writes.cpp",
-    "anchor": "writes.assignments.push_back({g, offset, store->getValueOperand()});",
+    "anchor": "writes.assignments.push_back({g, offset, store->getValueOperand(), origins});",
     "replacement": "(void)0;",
     "test": "tests/vereda/kinduction_header_slot_target_false.c",
     "baseline": "FAILED"

@@ -1,4 +1,5 @@
 // RUN: --property-file %S/properties/no-data-race.prp
+// EXPECT: Static race check
 // EXPECT: ^TRUE$
 #include <pthread.h>
 #include <stdatomic.h>

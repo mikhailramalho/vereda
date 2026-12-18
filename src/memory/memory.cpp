@@ -55,7 +55,9 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
-  end = t.bv(FirstPage - 1, ptrBits); // no object in the first page
+  end = t.bv(FirstPage - 1, ptrBits);
+  lowEnd = firstHigh = t.bv(0, ptrBits);
+  emptyHigh = t.boolean(true);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -105,17 +107,62 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
+// Each range grows independently, leaving one-past addresses unique.
+// A reused slot already fits its range and advances neither end.
+void Memory::place(const Object &o, Term reused, Term past) {
+  Term b = o.base;
+  Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
+  Term empty = emptyHigh;
+  Term room, lowPast;
+  // Before any ordinary base exists, a prior low object may extend
+  // above the page. The first ordinary base must also follow it.
+  auto ordinary = [&] {
+    Term after = t.ugt(b, end);
+    if (!t.isFalse(empty) && lowEnd != t.bv(0, ptrBits))
+      after = t.land(after, t.ugt(b, lowEnd));
+    return after;
+  };
+  if (o.kind == Kind::Heap) {
+    // Only the page offset contributes to the end of a low allocation.
+    Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
+    lowPast = t.add(within, o.size);
+    const APInt *size = t.constant(o.size);
+    bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
+    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits))) {
+      // Even one past the last aligned low start fits on the page.
+      // Compare once against the endpoint of the chosen range.
+      room = t.ugt(b, t.ite(low, lowEnd, end));
+    } else {
+      Term below = t.lor(empty, t.ult(lowPast, firstHigh));
+      room = t.ite(low, t.land(t.ugt(within, lowEnd), below), ordinary());
+    }
+  } else {
+    room = ordinary();
+  }
+  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
+  Term layout = t.lor(reused, fresh);
+  if (o.align > 1)
+    layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+  t.addLayout(t.implies(o.exists, layout));
+  if (!past)
+    past = t.add(b, o.size);
+  Term allocated = t.land(o.exists, t.lnot(reused));
+  if (lowPast)
+    lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
+  Term high = t.land(allocated, t.lnot(low));
+  if (!t.isFalse(empty)) {
+    firstHigh = t.ite(t.land(empty, high), b, firstHigh);
+    emptyHigh = t.land(empty, t.lnot(high));
+  }
+  end = t.ite(high, past, end);
+}
+
 void Memory::ensureLayout(uint64_t id) {
   if (id == 0 || id >= objects.size() || objects[id].laidOut)
     return;
   Object &o = objects[id];
   o.laidOut = true;
-  Term layout = t.land(t.ugt(o.base, end), t.lnot(t.uaddo(o.base, o.size)));
-  if (o.align > 1)
-    layout = t.land(layout, t.eq(t.bvand(o.base, t.bv(o.align - 1, ptrBits)),
-                                 t.bv(0, ptrBits)));
-  t.addLayout(layout);
-  end = t.add(o.base, o.size);
+  place(o, t.boolean(false));
   if (allBaseRows)
     pinBase(id);
 }
@@ -262,7 +309,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   t.layoutBase(b);
   baseToObj[b.id()] = id;
-  Term e = t.add(b, size);
+  // Build the endpoint alongside its base, keeping the term order of
+  // ordinary layouts independent of the low heap range.
+  Term past = t.add(b, size);
   if (kind != Kind::Code)
     for (Term a : codeAddresses)
       t.addConstraint(t.implies(exists,
@@ -318,26 +367,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // Bind their layouts before registering them as possible occupants.
     defer = false;
   }
-  auto occupy = [&] {
-    if (reuse) {
-      Term old = t.select(freed->heapLive, b);
-      freed->heapLive = t.store(freed->heapLive, b,
-          t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
-    }
-  };
-  if (!t.isFalse(reused)) {
-    Term layout = t.lor(reused, t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size))));
-    if (align > 1)
-      layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)), t.bv(0, ptrBits)));
-    t.addConstraint(unconditional ? layout : t.implies(exists, layout));
-    objects.push_back({b, size, exists, align, exposed, true, kind});
-    if (allBaseRows)
-      pinBase(id);
-    // One that takes a freed object's start takes no new space.
-    end = t.ite(t.land(exists, t.ugt(b, end)), e, end);
-    occupy();
-    return ptr(obj, t.bv(0, ptrBits));
-  }
   if (defer && (!bases || !exposed)) {
     // ensureLayout records this object's place in the chain when its
     // address is first constructed. Terms can still withhold the chain if
@@ -345,21 +374,20 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     objects.push_back({b, size, exists, align, exposed, false, kind});
     return ptr(obj, t.bv(0, ptrBits));
   }
-  Term layout = t.land(t.ugt(b, end), t.lnot(t.uaddo(b, size)));
-  if (align > 1)
-    layout = t.land(layout, t.eq(t.bvand(b, t.bv(align - 1, ptrBits)),
-                                       t.bv(0, ptrBits)));
-  t.addLayout(unconditional ? layout : t.implies(exists, layout));
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  place(objects.back(), reused, past);
   if (allBaseRows)
     pinBase(id);
-  end = unconditional ? e : t.ite(exists, e, end); // an object not allocated takes no space
-  occupy();
+  if (reuse) {
+    Term old = t.select(freed->heapLive, b);
+    freed->heapLive = t.store(freed->heapLive, b,
+        t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
+  }
   return ptr(obj, t.bv(0, ptrBits));
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -368,6 +396,9 @@ Memory::LayoutMark Memory::markLayout() const {
 void Memory::rollbackLayout(LayoutMark mark) {
   assert(objects.size() == mark.laidOut.size());
   end = mark.end;
+  lowEnd = mark.lowEnd;
+  firstHigh = mark.firstHigh;
+  emptyHigh = mark.emptyHigh;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
@@ -828,7 +859,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
                               : t.ite(f.cond, memo.lookup(f.left.id()), memo.lookup(f.right.id()));
       continue;
     }
-    // Address 0 is null: objects start above 0 (end starts at 1), so no
+    // Address 0 is null: objects start above 0, so no
     // allocated object can hold 0.
     if (const APInt *v = t.constant(a); v && v->isZero()) {
       memo[a.id()] = null();
@@ -1507,6 +1538,27 @@ Term Memory::leaked(const State &st) {
     if (objects[o].kind == Kind::Heap)
       any = t.lor(any, t.land(objects[o].exists, t.lnot(deadAt(st, o))));
   return any;
+}
+
+std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
+  std::vector<Term> slots;
+  auto k = key(base);
+  if (!k || k->second)
+    throw Unsupported("memtrack root with unresolved storage");
+  const Object &obj = objects[k->first];
+  Type *type = obj.rootType ? obj.rootType : fallback;
+  if (!hasRootPointers(type, obj.rootDebugType))
+    return slots;
+  const APInt *size = t.constant(obj.size);
+  if (!size)
+    throw Unsupported("memtrack root with a symbolic storage extent");
+  uint64_t n = size->getZExtValue();
+  DenseSet<uint64_t> seen;
+  pointerSlots(type, obj.rootDebugType, dl, 0, n, [&](uint64_t off) {
+    if (seen.insert(off).second && off <= n && ptrBits / 8 <= n - off)
+      slots.push_back(advance(base, t.bv(off, ptrBits)));
+  });
+  return slots;
 }
 
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
@@ -3243,7 +3295,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty) {
     // An integer address that names no object keeps
     // that mark, on the paths where it is one: where an object may lie at
     // that address, the mark is the condition that none does. One in the
-    // first page needs no mark, as a load finds it invalid from its bits.
+    // first page needs no mark, as a load decodes it again.
     Term none = firstPage(v, true);
     Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
     noObjectStored |= !t.isFalse(t.land(made, none));
@@ -3332,12 +3384,12 @@ bool Memory::stablePointerSource(const State &st, Term slot, Term value, Term gu
 }
 
 bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
-                            SmallVectorImpl<Term> &values) {
+                            SmallVectorImpl<unsigned> &indices) {
   auto src = key(slot);
   if (!src || fieldOwners.count(src->first))
     return false;
-  for (auto [dest, value] : stores) {
-    auto dst = key(dest);
+  for (auto [index, store] : enumerate(stores)) {
+    auto dst = key(store.slot);
     if (!dst || fieldOwners.count(dst->first))
       return false;
     if (dst->first != src->first)
@@ -3347,9 +3399,9 @@ bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
     auto [lo, hi] = std::minmax(src->second, dst->second);
     if (hi - lo >= ptrBits / 8)
       continue;
-    if (hi != lo || !value)
+    if (hi != lo)
       return false;
-    values.push_back(value);
+    indices.push_back(index);
   }
   return true;
 }
@@ -3481,7 +3533,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // which an object allocated since may now cover: the address is
       // converted now, as a fresh conversion would be (#75).
       // The environment's bytes read as the integer they hold, so that a
-      // union's two views agree: a small one is an invalid pointer.
+      // union's two views agree: a low one may name a heap object.
       // Only the provenances the bytes may hold are tested, so that a
       // program that never writes one pays nothing for it.
       auto is = [&](int64_t v) {
@@ -3510,8 +3562,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
                                           t.eq(bits, t.bv(0, ptrBits))))};
       if (Term o = object(r); trackGarbage && !t.constant(o))
         garbageOf.try_emplace(o.id(), o, wild);
-      // In the first page only as an integer's, the environment's or
-      // garbage's bytes: a stored null has provenance 0 and bits 0.
+      // A low address read from integer or environment bytes is invalid
+      // only when it decodes to no object. A stored heap pointer already
+      // carries its provenance.
       if (!t.constant(r)) {
         Term low = t.boolean(false);
         if (mayBe(obj, IntProvenance) || mayBe(obj, EnvProvenance) ||
@@ -3524,11 +3577,13 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (conv)
           decoded = t.land(t.eq(object(conv), t.bv(0, ObjBits)),
                            t.lnot(t.eq(bits, t.bv(0, ptrBits))));
+        if (decoded && anyHeap())
+          low = t.land(low, decoded);
         if (!t.isFalse(noObject))
           none = noObject = t.land(noObject, decoded);
         // Integer bytes, as a byte-wise copy of a pointer, decode against the
-        // objects present, as an inttoptr does (#1836); one in the first page
-        // is low already. Only the dereference sees it: stored again, the
+        // objects present, as an inttoptr does (#1836). The low-address
+        // check already covers unmatched addresses in the first page. Only the dereference sees it: stored again, the
         // bytes stay an integer's and decode again, and keeping it out of
         // noObjectOf keeps the stored provenance of programs with none of
         // them constant. Environment and runtime bytes stay open-world.
@@ -4105,177 +4160,6 @@ void Memory::havoc(State &st, Term p, std::optional<uint64_t> n, bool environmen
   havocWith(st, p, n, t.bv(environment ? EnvProvenance : IntProvenance, ObjBits), true);
 }
 
-std::vector<Memory::LoopScalarObject>
-Memory::loopScalarObjects(const State &st, ArrayRef<Term> ps, Term guard,
-                          const std::function<int(const Term &)> &invariantCondition) {
-  if (t.isFalse(guard))
-    return {};
-  // Use only facts common to every arrival when pruning choices: a branch
-  // visited first must not hide another arm of a shared DAG reached under
-  // another branch. The caller proves these facts invariant across the loop.
-  auto decided = [&](Term c) {
-    return invariantCondition ? invariantCondition(c) : -1;
-  };
-  auto alternatives = [&](Term e, SmallVectorImpl<Term> &work) {
-    Term c, x, y;
-    if (!t.projectedChoice(e, c, x, y))
-      return false;
-    int known = decided(c);
-    if (known == 1 || t.entails(guard, c))
-      work.push_back(x);
-    else if (known == 0 || t.entails(guard, t.lnot(c)))
-      work.push_back(y);
-    else {
-      work.push_back(y);
-      work.push_back(x);
-    }
-    return true;
-  };
-  std::set<uint64_t> ids;
-  for (Term p : ps) {
-    if (!p || p.width() != ptrBits + ObjBits)
-      throw Unsupported("a loop write without a bound pointer");
-    Term obj = object(p);
-    Term inProgram = t.lnot(t.eq(obj, t.bv(0, ObjBits)));
-    SmallVector<Term, 8> work{p}, arrays;
-    SmallPtrSet<const void *, 16> seen;
-    while (!work.empty() || !arrays.empty()) {
-      if (!arrays.empty()) {
-        Term a = arrays.pop_back_val(), base, index, value;
-        if (!seen.insert(a.id()).second)
-          continue;
-        if (Term v = t.filledWith(a))
-          work.push_back(v);
-        else if (t.stored(a, base, index, value)) {
-          arrays.push_back(base);
-          work.push_back(value);
-        } else if (!alternatives(a, arrays)) {
-          throw Unsupported("a loop write through unexplained pointer provenance");
-        }
-        continue;
-      }
-      Term e = work.pop_back_val(), a, index;
-      if (e.width() != ObjBits) {
-        if (fromInteger.count(object(e).id()))
-          throw Unsupported("a loop write through an integer-derived pointer");
-        if (alternatives(e, work))
-          continue;
-        e = object(e);
-      }
-      if (fromInteger.count(e.id()))
-        throw Unsupported("a loop write through an integer-derived pointer");
-      if (!seen.insert(e.id()).second)
-        continue;
-      if (const APInt *id = t.constant(e)) {
-        uint64_t o = id->getZExtValue();
-        if (!o) {
-          // Even a null invariant base can acquire nonzero offsets in a
-          // later iteration. Require invariant facts to exclude that arm.
-          if (!t.isTrue(inProgram) && decided(inProgram) != 1 && !t.entails(guard, inProgram))
-            throw Unsupported("a loop write whose base may be null or outside the program");
-        } else if (o >= objects.size() || objects[o].constant) {
-          throw Unsupported("a loop write into an unknown or constant object");
-        } else {
-          ids.insert(o);
-        }
-      } else if (alternatives(e, work)) {
-        continue;
-      } else if (t.selected(e, a, index)) {
-        arrays.push_back(a);
-      } else {
-        throw Unsupported("a loop write through unexplained pointer provenance");
-      }
-    }
-  }
-
-  // This is a structural proof, not absence of an edge in a reachability
-  // approximation. Unknown arrays fail rather than falling back to exposed
-  // objects; shared choices and copied provenance are walked as DAGs.
-  Term integer = t.bv(IntProvenance, ObjBits), garbage = t.bv(GarbageProvenance, ObjBits);
-  auto scalar = [&](Term root) {
-    bool hasGarbage = false;
-    SmallVector<Term, 8> work{root};
-    SmallPtrSet<const void *, 16> seen;
-    while (!work.empty()) {
-      Term e = work.pop_back_val();
-      if (!seen.insert(e.id()).second || e == integer || e == t.bv(EnvProvenance, ObjBits) ||
-          e == t.bv(NoObjectProvenance, ObjBits) || e == t.bv(RuntimeProvenance, ObjBits))
-        continue;
-      if (e == garbage)
-        hasGarbage = true;
-      else if (!alternatives(e, work))
-        throw Unsupported("a loop write into an object with pointer provenance");
-    }
-    return hasGarbage;
-  };
-  std::vector<LoopScalarObject> result;
-  for (uint64_t id : ids) {
-    bool hasGarbage = false;
-    SmallVector<uint64_t, 8> fields{id};
-    DenseSet<uint64_t> seenFields;
-    while (!fields.empty()) {
-      uint64_t o = fields.pop_back_val();
-      if (!seenFields.insert(o).second)
-        continue;
-      st.known.forEach([&](Key k, const State::Cell &c) {
-        if (k.first == o)
-          hasGarbage |= scalar(c.prov);
-      });
-      if (auto it = fieldStorage.find(o); it != fieldStorage.end())
-        for (const FieldStorage &field : it->second.fields)
-          fields.push_back(field.object);
-      const State::Cell *own = st.separate.find({o, 0});
-      if (own && shifts.count(o)) {
-        hasGarbage |= scalar(own->prov);
-        continue;
-      }
-      struct Array {
-        Term value;
-        uint64_t source;
-        bool byOffset;
-      };
-      SmallVector<Array, 8> work{{own ? own->prov : st.prov, o, own && owned.count(o)}};
-      DenseSet<std::pair<const void *, uint64_t>> seen;
-      while (!work.empty()) {
-        Array a = work.pop_back_val();
-        if (!seen.insert({a.value.id(), 2 * a.source + a.byOffset}).second)
-          continue;
-        Term base, index, value;
-        if (Term fill = t.filledWith(a.value)) {
-          hasGarbage |= scalar(fill);
-        } else if (t.stored(a.value, base, index, value)) {
-          Term elsewhere = a.byOffset ? t.boolean(false)
-                                      : t.lnot(t.eq(object(index), t.bv(a.source, ObjBits)));
-          if (!t.isTrue(elsewhere) && !t.entails(guard, elsewhere))
-            hasGarbage |= scalar(value);
-          work.push_back({base, a.source, a.byOffset});
-        } else {
-          SmallVector<Term, 2> sides;
-          if (alternatives(a.value, sides)) {
-            for (Term side : sides)
-              work.push_back({side, a.source, a.byOffset});
-          } else if (auto it = provBelow.find(a.value.id()); it != provBelow.end()) {
-            for (const ProvEdge &edge : it->second.second)
-              work.push_back({edge.array, edge.fromObject.value_or(a.source), edge.byOffset});
-          } else {
-            throw Unsupported("a loop write into memory with unexplained provenance");
-          }
-        }
-      }
-    }
-    LoopScalarObject plan{ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)), hasGarbage, {}};
-    if (trackInit) {
-      const APInt *size = t.constant(objects[id].size);
-      if (!size || size->ugt(MaxBytes))
-        throw Unsupported("a loop transition over a large object under --ub-uninit-check");
-      State copy = st;
-      plan.initialised = initBytes(copy, plan.pointer, size->getZExtValue());
-    }
-    result.push_back(std::move(plan));
-  }
-  return result;
-}
-
 std::vector<std::pair<const GlobalVariable *, Term>> Memory::readOnly(Term p) {
   std::vector<std::pair<const GlobalVariable *, Term>> r;
   for (uint64_t o : candidates(p, false))
@@ -4411,9 +4295,10 @@ Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
   return ptr({k->first, k->second + delta});
 }
 
-void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
+bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
-                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores) {
+                         ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
+                         ArrayRef<Term> callSources) {
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4485,6 +4370,14 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
         unknown = true;
     }
   }
+  // The walker has already enumerated the whole-slot writers of
+  // callback sources with possibleStores. A different writer can
+  // redirect any later call, invalidating even the provenance bound.
+  for (Term slot : callSources) {
+    auto src = key(slot);
+    if (!src || targets.contains(src->first) || !ranges.empty() || sites || releases)
+      unknown = true;
+  }
   // A failed allocator returns null. An unchecked write through that
   // result, including one reached through a wrapper, can hit object 0.
   if (sites)
@@ -4533,7 +4426,7 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       }
     }
   if (targets.empty() && ranges.empty() && !unknown)
-    return;
+    return true;
   // All partitions share this selector array, indexed by the full
   // (object, offset) pair. Different bytes never share a choice by fiat.
   std::string name = "pre.memory#" + std::to_string(fresh++);
@@ -4587,6 +4480,7 @@ void Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       });
     }
   }
+  return !unknown;
 }
 
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
@@ -5352,6 +5246,8 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  // As in writeBytes, the null arm cannot write any bytes.
+  p = nonNull(p);
   noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
@@ -5425,6 +5321,12 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  // Match readBytes and writeBytes before enumerating the source and
+  // destination objects. A null arm either copies zero bytes or fails
+  // the original dereference check. Keeping it here wraps shared memory
+  // in another copy even when only a fresh allocation can be written.
+  dst = nonNull(dst);
+  src = nonNull(src);
   noteWrite(dst);
   if (dst == src)
     return;
