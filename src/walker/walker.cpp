@@ -581,6 +581,16 @@ public:
       threadMain = &f;
       findSharedLocals(m);
       threadInitial = st;
+      // Each worker enters with a copy of threadInitial, never its creator's
+      // current state. The copies may use the same object number only when
+      // no pointer to one can be observed by a different thread.
+      if (threads)
+        for (const GlobalVariable &g : m.globals()) {
+          if (!g.isThreadLocal() || g.use_empty()) continue;
+          if (!g.hasInitializer() || g.isExternallyInitialized() || exposed(&g))
+            throw Unsupported("undefined or escaping thread-local storage");
+          threadLocalGlobals.push_back(mem.object(mem.global(&g)));
+        }
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
@@ -643,11 +653,6 @@ public:
     }
     if (auto *a = dyn_cast<LoadInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
     if (auto *a = dyn_cast<StoreInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
-    for (const Value *operand : i.operands())
-      if (operand->getType()->isPointerTy())
-        if (const auto *global = dyn_cast<GlobalVariable>(getUnderlyingObject(operand));
-            global && global->isThreadLocal())
-          throw Unsupported("thread-local storage in threaded program");
     // newLocal gives each execution its own storage. Dynamic private
     // arrays use the same checked extent as in a sequential frame.
     if (auto *a = dyn_cast<AllocaInst>(&i);
@@ -1828,6 +1833,8 @@ public:
   }
 
   bool privateAddress(Term p) {
+    if (!threadLocalGlobals.empty() && is_contained(threadLocalGlobals, mem.object(p)))
+      return true;
     for (auto [owner, object] : threadLocals)
       if (owner == trace.thread && object == mem.object(p))
         return true;
@@ -2093,6 +2100,16 @@ public:
     return guard;
   }
 
+  // Key destructors still execute in the exiting thread. Merge its private
+  // state across returns and pthread_exit, then carry it between callbacks.
+  void rememberThreadExit(Term guard, const memory::State &st) {
+    if (threadLocalGlobals.empty() || !specificWritten) return;
+    if (threadExitState)
+      *threadExitState = mem.ite(guard, st, *threadExitState);
+    else
+      threadExitState = st;
+  }
+
   Term destroyKeys(Term guard) {
     SmallVector<SpecificKey *, 4> callbacks;
     for (auto &key : keys)
@@ -2130,13 +2147,19 @@ public:
           auto mark = enc.markBindings();
           enc.facts = {};
           enc.bind(key.destructor->getArg(0), value);
-          Frame result = function(*key.destructor, invoke, threadInitial);
+          Frame result = function(*key.destructor, invoke,
+                                  threadExitState ? *threadExitState : threadInitial);
           enc.restoreBindings(mark);
           guard = t.land(guard, t.lnot(invoke));
-          for (auto &arrival : result.returns) guard = t.lor(guard, arrival.guard);
+          for (auto &arrival : result.returns) {
+            guard = t.lor(guard, arrival.guard);
+            if (threadExitState)
+              *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+          }
         }
       }
     }
+    threadExitState.reset();
     specificBlocks.clear();
     destroyingKeys = specificWritten = false;
     for (auto &key : keys) key.value = mem.null();
@@ -2270,6 +2293,7 @@ public:
       if (trace.thread)
         undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(c.getArgOperand(0)))));
+      rememberThreadExit(guard, st);
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
     }
@@ -2309,6 +2333,21 @@ public:
         continue;
       }
       throw Unsupported("pthread handle observed numerically");
+    }
+  }
+
+  void processExit(Term guard, const memory::State &st) {
+    processExits.push_back(currentEvent);
+    if (opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+    // The terminating thread's TLS is still live. Its private writes never
+    // enter the SC ledger, so record its final pointer slots on this path.
+    // An ordinary worker return or pthread_exit ends that thread's TLS.
+    memory::State snapshot = st;
+    auto *ty = PointerType::get(threadMain->getContext(), 0);
+    for (const GlobalVariable &g : threadMain->getParent()->globals()) {
+      if (!g.isThreadLocal() || !g.hasInitializer() || g.isConstant() || g.use_empty()) continue;
+      for (Term slot : mem.rootSlots(mem.global(&g), g.getValueType()))
+        threadExitRoots.emplace_back(guard, mem.load(snapshot, slot, ty));
     }
   }
 
@@ -2715,8 +2754,10 @@ public:
       if (start == events.events.size())
         throw Unsupported("empty worker event structure");
       events.edges.push_back({worker.create, start});
-      for (auto &arrival : result.returns)
+      for (auto &arrival : result.returns) {
+        rememberThreadExit(arrival.guard, arrival.mem);
         threadReturns.push_back({arrival.guard, arrival.value, events.events.size()});
+      }
       Term returned = t.boolean(false);
       Term value = t.symbol("sc_return_" + std::to_string(index), mem.pointerSort());
       for (auto &r : threadReturns) {
@@ -3142,9 +3183,13 @@ public:
     std::vector<Term> pointerInvalid;
     for (auto [guard, pointer, clock] : threadPointers) {
       Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      // A callback stored in shared memory has a permanent code address.
+      // Admit only the exact entry point. Dispatch still checks the target
+      // after reads have been linked to writes, and data accesses still
+      // require storage in the shared memory domain.
       for (const Function &fn : *threadMain->getParent())
-        if (Term address = mem.globalIfAny(&fn))
-          allowed = t.lor(allowed, t.eq(address, pointer));
+        if (Term code = mem.globalIfAny(&fn))
+          allowed = t.lor(allowed, mem.equal(pointer, code));
       for (const auto &local : sharedStack)
         allowed = t.lor(allowed, t.land(
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
@@ -3762,10 +3807,19 @@ private:
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
     struct Tracker : CaptureTracker {
-      bool local;
+      bool local, tls;
       bool exposed = false;
-      explicit Tracker(bool local) : local(local) {}
+      explicit Tracker(bool local, bool tls) : local(local), tls(tls) {}
       bool shouldExplore(const Use *u) override {
+        // Threaded IR marks observations volatile. An atomic access through
+        // a TLS pointer is still private, but storing the pointer can publish it.
+        if (tls) {
+          const User *user = u->getUser();
+          if (isa<LoadInst>(user) ||
+              (isa<StoreInst>(user) && u->getOperandNo() == StoreInst::getPointerOperandIndex()) ||
+              (isa<AtomicRMWInst, AtomicCmpXchgInst>(user) && u->getOperandNo() == 0))
+            return false;
+        }
         return !local || !analysis::volatileAddressUse(u);
       }
       SmallVector<const Value *, 8> work;
@@ -3809,7 +3863,8 @@ private:
     };
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker(isa<AllocaInst>(v));
+      auto *global = dyn_cast<GlobalVariable>(v);
+      Tracker tracker(isa<AllocaInst>(v), threads && global && global->isThreadLocal());
       tracker.work.push_back(v);
       while (!tracker.work.empty() && !tracker.exposed) {
         const Value *p = tracker.work.pop_back_val();
@@ -9306,7 +9361,7 @@ private:
         guard = t.land(guard, t.lnot(escaped));
       }
       if (threads && stack.size() == 1 && !destroyingKeys) {
-        if (!trace.thread) processExits.push_back(currentEvent);
+        if (!trace.thread) processExit(guard, st);
         else if (v) undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(v))));
       }
@@ -9742,7 +9797,7 @@ private:
           return scan(c, format, name, "scanf", guard, st);
       }
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
-        processExits.push_back(currentEvent);
+        processExit(guard, st);
         if (opts.property == Property::ValidMemSafety &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
@@ -13984,6 +14039,8 @@ private:
   Function *threadMain = nullptr;
   Term threadAttempt;
   memory::State threadInitial;
+  SmallVector<Term, 4> threadLocalGlobals;
+  std::optional<memory::State> threadExitState;
   struct TimedPointer { Term pointer, guard, clock; };
   std::vector<TimedPointer> threadHeap, fieldUses, handleCreates;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
