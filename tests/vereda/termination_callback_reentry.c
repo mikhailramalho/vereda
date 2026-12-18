@@ -6,9 +6,10 @@
 extern void install(void (*)(void));
 extern void invoke(void);
 
-static void handler(void) { invoke(); }
+// Both functions are retained, but only handler escapes to install.
+__attribute__((used)) static void handler(void) { invoke(); }
 
-int main(void) {
+__attribute__((used)) int main(void) {
   install(handler);
   handler();
 }

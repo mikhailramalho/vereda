@@ -88,11 +88,18 @@ static bool jumps(StringRef name) {
                                  name);
 }
 
+// llvm.used and llvm.compiler.used keep a function in the module without
+// passing its address to a potential caller.
+static bool callbackAddressTaken(const Function &f) {
+  return f.hasAddressTaken(nullptr, /*IgnoreCallbackUses=*/false, /*IgnoreAssumeLikeCalls=*/true,
+                           /*IgnoreLLVMUsed=*/true);
+}
+
 // Some defined function's address is taken in the IR, or in an inline asm's
 // text (mov f@GOTPCREL(%rip), %rdi), which ir keeps the named function for.
 static bool addressTaken(Module &m) {
   return any_of(m, [&m](Function &f) {
-    if (!f.isDeclaration() && f.hasAddressTaken())
+    if (!f.isDeclaration() && callbackAddressTaken(f))
       return true;
     return any_of(instructions(f), [&m](Instruction &inst) {
       auto *c = dyn_cast<CallBase>(&inst);
@@ -713,7 +720,7 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // On the original walk, show possible re-entry even when an earlier
   // refusal already determines the verdict. Bound output on large modules.
   if (!countLoops && callbacks && reentrySites < 8 && !callee->isIntrinsic() &&
-      !callsNothing(callee->getName()) && c.getFunction()->hasAddressTaken()) {
+      !callsNothing(callee->getName()) && callbackAddressTaken(*c.getFunction())) {
     ++reentrySites;
     util::info() << "Possible callback re-entry into " << demangle(c.getFunction()->getName())
                  << " via " << demangle(callee->getName()) << at << "\n";
