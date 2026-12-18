@@ -5663,11 +5663,11 @@ static void normalizeRecursiveReturns(Function &f) {
       calls.push_back(c);
   bool changed = false;
   for (CallInst *call : calls) {
-    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
-    if (!branch || !branch->isUnconditional())
+    auto *branch = dyn_cast_or_null<UncondBrInst>(call->getNextNode());
+    if (!branch)
       continue;
     BasicBlock *pred = call->getParent();
-    BasicBlock *block = branch->getSuccessor(0);
+    BasicBlock *block = branch->getSuccessor();
     SmallPtrSet<BasicBlock *, 8> visited;
     DenseMap<Value *, Value *> forwarded;
     ReturnInst *result = nullptr;
@@ -5681,7 +5681,7 @@ static void normalizeRecursiveReturns(Function &f) {
       }
       for (auto [phi, v] : incoming)
         forwarded[phi] = v;
-      Instruction *term = block->getFirstNonPHI();
+      Instruction *term = &*block->getFirstNonPHIIt();
       if (auto *ret = dyn_cast<ReturnInst>(term)) {
         Value *v = ret->getReturnValue();
         auto it = forwarded.find(v);
@@ -5691,15 +5691,15 @@ static void normalizeRecursiveReturns(Function &f) {
           result = ret;
         break;
       }
-      auto *next = dyn_cast<BranchInst>(term);
-      if (!next || !next->isUnconditional())
+      auto *next = dyn_cast<UncondBrInst>(term);
+      if (!next)
         break;
       pred = block;
-      block = next->getSuccessor(0);
+      block = next->getSuccessor();
     }
     if (!result)
       continue;
-    BasicBlock *successor = branch->getSuccessor(0);
+    BasicBlock *successor = branch->getSuccessor();
     auto *ret = ReturnInst::Create(f.getContext(),
                                   call->getType()->isVoidTy() ? nullptr : call,
                                   branch->getIterator());

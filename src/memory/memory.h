@@ -67,6 +67,7 @@
 // pointers, sizes and read-only checks still refer to the original object.
 // Its backing arrays retain padding and fields not accessed by the program.
 #pragma once
+#include <set>
 #include "encode/terms.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
@@ -113,6 +114,10 @@ struct State {
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
   encode::Term heapLive;
+  // Concrete SC agreement marks. Copies share an immutable set; semantic
+  // writes remove objects and path joins intersect the sets.
+  using SCForwarding = std::set<uint64_t>;
+  std::shared_ptr<const SCForwarding> scForwardable;
   // Proof-only cardinality of zero-valued whole elements in [0,end).
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
@@ -268,6 +273,9 @@ public:
   // Nondet contents: the environment's at the program's start, an
   // integer's for a pre-state left arbitrary.
   State initial(bool environment = true);
+  void beginSCForwarding(State &st);
+  void invalidateSCForwarding(State &st, encode::Term p);
+  bool scForwarding(const State &st, encode::Term p);
   State ite(encode::Term c, const State &a, const State &b);
   // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
   // disjunction holds; groups matching cell and array values with Terms::choose.
@@ -634,7 +642,7 @@ private:
   State::Cell partition(State &st, uint64_t object);
   // Record candidate destinations before flushing any bytes for a write.
   // Existing partitions remain valid and still receive symbolic writes.
-  void noteWrite(encode::Term p);
+  void noteWrite(State &st, encode::Term p);
   // Monotone across paths and bounds: forgetting a candidate could create
   // partitions again after an unresolved write. This affects storage only.
   llvm::DenseSet<uint64_t> unresolvedWrites;

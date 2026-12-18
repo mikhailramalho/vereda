@@ -1485,8 +1485,9 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // No C pointer slot can be recovered from a native FP/vector value.
       return;
     } else if (ty->isIntegerTy(1)) {
-      // Only an aggregate field reaches here, which packs i1 as one bit.
-      v = t.zext(v, 7);
+      // Extracting an i1 from a packed aggregate (such as the success
+      // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
+      v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
@@ -1804,6 +1805,7 @@ Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
+  invalidateSCForwarding(st, p);
   Term obj = object(p);
   uint64_t through = st.deadThrough;
   for (uint64_t id : candidates(p)) {
@@ -1853,6 +1855,7 @@ void Memory::markInitialisedObject(State &st, uint64_t o) {
 }
 
 void Memory::markGarbage(State &st, Term p) {
+  invalidateSCForwarding(st, p);
   std::optional<Key> k = key(p);
   if (trackGarbage && k && !st.separate.find({k->first, 0}))
     st.separate.set({k->first, 0},
@@ -2323,6 +2326,7 @@ bool Memory::mayHoldGarbage(uint64_t o) const {
 }
 
 void Memory::own(State &st, Term p, unsigned bits) {
+  invalidateSCForwarding(st, p);
   std::optional<Key> k = key(p);
   if (!k || k->first == 0)
     return;
@@ -2342,6 +2346,7 @@ void Memory::own(State &st, Term p, unsigned bits) {
 }
 
 void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Field> &fields) {
+  invalidateSCForwarding(st, p);
   uint64_t root = key(p)->first;
   unsigned shift = Log2_64(stride);
   Term count = isPowerOf2_64(stride)
@@ -2476,6 +2481,7 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
                        Iteration iteration) {
   st.predicateCounts.clear();
+  invalidateSCForwarding(st, first);
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
   if (mapped == first && fieldStorage.count(t.constant(object(first))->getZExtValue()))
     throw Unsupported("field array loop summary with an unresolved offset");
@@ -2537,7 +2543,7 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     auto [stored, v] = iteration(n);
     in = t.land(in, t.land(t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))), stored));
     if (ty->isIntegerTy(1))
-      v = t.zext(v, 7);
+      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
     else if (v.width() < bits)
       v = t.zext(v, bits - v.width());
     if (shift)
@@ -2599,7 +2605,42 @@ Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
   return {};
 }
 
-void Memory::noteWrite(Term p) {
+void Memory::beginSCForwarding(State &st) {
+  auto marked = std::make_shared<State::SCForwarding>();
+  for (uint64_t id = 1; id < objects.size(); ++id) marked->insert(id);
+  st.scForwardable = std::move(marked);
+}
+
+void Memory::invalidateSCForwarding(State &st, Term p) {
+  if (!st.scForwardable) return;
+  const APInt *id = t.constant(object(p));
+  if (!id) {
+    st.scForwardable.reset(); // An unresolved write may touch any marked object.
+  } else if (st.scForwardable->contains(id->getZExtValue())) {
+    auto marked = std::make_shared<State::SCForwarding>(*st.scForwardable);
+    marked->erase(id->getZExtValue());
+    st.scForwardable = std::move(marked);
+  }
+}
+
+bool Memory::scForwarding(const State &st, Term p) {
+  const APInt *id = t.constant(object(p));
+  return id && st.scForwardable && st.scForwardable->contains(id->getZExtValue());
+}
+
+static std::shared_ptr<const State::SCForwarding> intersectSCForwarding(
+    const State &a, const State &b) {
+  if (a.scForwardable == b.scForwardable) return a.scForwardable;
+  if (!a.scForwardable || !b.scForwardable) return {};
+  auto marked = std::make_shared<State::SCForwarding>();
+  std::set_intersection(a.scForwardable->begin(), a.scForwardable->end(),
+      b.scForwardable->begin(), b.scForwardable->end(),
+      std::inserter(*marked, marked->end()));
+  return marked;
+}
+
+void Memory::noteWrite(State &st, Term p) {
+  invalidateSCForwarding(st, p);
   if (!t.constant(object(p)))
     for (uint64_t o : candidates(p))
       unresolvedWrites.insert(o);
@@ -2910,6 +2951,7 @@ State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool
 }
 
 void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected) {
+  invalidateSCForwarding(st, at);
   if (!projected)
     if (const StructStorage *storage = nonPowerFields(at)) {
       Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
@@ -3011,6 +3053,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     State r{t.ite(c, a0.data, b0.data), t.ite(c, a0.prov, b0.prov), a0.known,
             mergeSeparate(c, a0, b0)};
     mergeInit(c, a0, b0, r);
+    r.scForwardable = intersectSCForwarding(a0, b0);
     r.dead = t.ite(c, a0.dead, b0.dead);
     r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
     r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
@@ -3077,6 +3120,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   State r{t.ite(c, a.data, b.data), t.ite(c, a.prov, b.prov), std::move(known),
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
+  r.scForwardable = intersectSCForwarding(a, b);
   r.dead = t.ite(c, a.dead, b.dead);
   r.freedCapacity = t.ite(c, a.freedCapacity, b.freedCapacity);
   r.heapLive = t.ite(c, a.heapLive, b.heapLive);
@@ -3107,7 +3151,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   const State &base = *arms[0].second;
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
-    if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+    if (s.scForwardable != base.scForwardable ||
+        s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
         s.deadThrough != base.deadThrough ||
         s.freedCapacity != base.freedCapacity || s.heapLive != base.heapLive ||
         !s.separate.same(base.separate))
@@ -3267,6 +3312,7 @@ Term Memory::nonNull(Term root) {
 
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].
 void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
+  invalidateSCForwarding(st, p);
   unsigned n = bits.width() / 8;
   if (std::optional<Key> k = key(p)) {
     // A constant address: the bytes' keys are integers, so no address term
@@ -3317,7 +3363,7 @@ void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner) {
     st.predicateCounts = std::move(counts);
   });
   p = nonNull(p);
-  noteWrite(p);
+  noteWrite(st, p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -4016,11 +4062,13 @@ bool Memory::fillObject(State &st, Term p, Term byte, uint64_t n) {
 
 void Memory::fill(State &st, Term p, Term byte) {
   st.predicateCounts.clear();
+  invalidateSCForwarding(st, p);
   fill(st, key(p)->first, byte);
 }
 
 void Memory::fill(State &st, uint64_t o, Term byte) {
   st.predicateCounts.clear();
+  invalidateSCForwarding(st, ptr({o, 0}));
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -4364,6 +4412,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
                          ArrayRef<Term> callSources) {
   st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4550,6 +4599,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
 
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
   st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   if (ps.empty())
     return;
   // A previous iteration may have skipped the asm, leaving some bytes
@@ -4608,6 +4658,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                        llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -4721,7 +4772,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
 void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
   st.predicateCounts.clear();
-  noteWrite(p);
+  noteWrite(st, p);
   Term c, x, y;
   if (n && t.split(p, c, x, y)) {
     if (int pick = side(c); pick >= 0) {
@@ -4787,6 +4838,7 @@ void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
 
 void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
   st.predicateCounts.clear();
+  invalidateSCForwarding(st, ptr({o, 0}));
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -5008,7 +5060,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
 
 void Memory::set(State &st, Term p, Term byte, uint64_t n) {
   st.predicateCounts.clear();
-  noteWrite(p);
+  noteWrite(st, p);
   if (trackInit)
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
@@ -5263,7 +5315,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 
 void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   st.predicateCounts.clear();
-  noteWrite(dst);
+  noteWrite(st, dst);
   if (!n || dst == src)
     return;
   if (trackInit)
@@ -5321,7 +5373,7 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
   st.predicateCounts.clear();
   // As in writeBytes, the null arm cannot write any bytes.
   p = nonNull(p);
-  noteWrite(p);
+  noteWrite(st, p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   State::Cell c{byte, t.bv(IntProvenance, ObjBits)};
@@ -5338,7 +5390,7 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
 void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
                    bool environment) {
   st.predicateCounts.clear();
-  noteWrite(p);
+  noteWrite(st, p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   Term bytes =
@@ -5360,6 +5412,7 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
 }
 
 void Memory::runtimePointers(State &st, Term p, Term len) {
+  invalidateSCForwarding(st, p);
   // Words of a fresh array, each null or past the first page, as a fresh
   // outside pointer is (outsideAddress); its bytes, little-endian.
   unsigned w = ptrBits / 8;
@@ -5402,7 +5455,7 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
   // in another copy even when only a fresh allocation can be written.
   dst = nonNull(dst);
   src = nonNull(src);
-  noteWrite(dst);
+  noteWrite(st, dst);
   if (dst == src)
     return;
   if (trackInit)
@@ -5539,6 +5592,7 @@ std::vector<State::Cell> Memory::eventBytes(State &st, Term p, uint64_t n) {
 
 void Memory::eventBytes(State &st, Term p, std::vector<State::Cell> bytes) {
   st.predicateCounts.clear();
+  invalidateSCForwarding(st, p);
   prepare(st, p);
   writeBytes(st, p, std::move(bytes));
 }
@@ -5564,6 +5618,7 @@ std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term len) {
+  invalidateSCForwarding(st, p);
   p = nonNull(p);
   if (len) {
     std::vector<State::Cell> old = readBytes(st, p, bytes.size());
@@ -5644,6 +5699,7 @@ static const Constant *splatElement(const Constant *c, uint64_t &count) {
 
 void Memory::storeConstant(State &st, Term p, const Constant *c,
                            const std::function<Term(const Constant *)> &valueOf) {
+  invalidateSCForwarding(st, p);
   Type *ty = c->getType();
   if (isa<UndefValue>(c)) // also poison: leave the contents nondet
     return;
