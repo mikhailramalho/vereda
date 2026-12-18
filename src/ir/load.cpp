@@ -2959,7 +2959,7 @@ static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
   SMDiagnostic diag;
   if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx))
     for (const Function &f : *models)
-      if (!f.isDeclaration())
+      if (!f.isDeclaration() && !is_contained<StringRef>({"memcpy", "memmove", "memset"}, f.getName()))
         names.insert(f.getName());
   return names;
 }
@@ -5596,6 +5596,11 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     return createStringError(inconvertibleErrorCode(), "cannot read " + path);
   models->setTargetTriple(m.getTargetTriple());
   models->setDataLayout(m.getDataLayout());
+  // Sequential memory transfers use the walker's range implementation.
+  if (Function *create = m.getFunction("pthread_create"); !create || create->use_empty())
+    for (StringRef name : {"memcpy", "memmove", "memset"})
+      if (Function *model = models->getFunction(name))
+        model->deleteBody();
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -6544,6 +6549,28 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // and writes using single-thread C assumptions. Locals still use mem2reg.
   if (Function *create = module->getFunction("pthread_create");
       create && !create->use_empty()) {
+    // Route ordinary address-space memory intrinsics through the same
+    // byte models as explicit calls before scalar optimizations run.
+    for (Function &f : *module)
+      for (Instruction &i : make_early_inc_range(instructions(f))) {
+        auto *op = dyn_cast<MemIntrinsic>(&i);
+        if (!op || op->getDestAddressSpace() ||
+            op->getLength()->getType()->getIntegerBitWidth() >
+                module->getDataLayout().getPointerSizeInBits())
+          continue;
+        bool fill = isa<MemSetInst>(op);
+        if (!fill && (!isa<MemTransferInst>(op) || cast<MemTransferInst>(op)->getSourceAddressSpace()))
+          continue;
+        StringRef name = fill ? "memset" : isa<MemMoveInst>(op) ? "memmove" : "memcpy";
+        if (Function *decl = module->getFunction(name); decl && !decl->isDeclaration()) continue;
+        IRBuilder<> b(op);
+        Value *arg = op->getArgOperand(1);
+        if (fill) arg = b.CreateZExt(arg, b.getInt32Ty());
+        Type *size = b.getIntPtrTy(module->getDataLayout());
+        auto fn = module->getOrInsertFunction(name, b.getPtrTy(), b.getPtrTy(), arg->getType(), size);
+        b.CreateCall(fn, {op->getRawDest(), arg, b.CreateZExtOrTrunc(op->getLength(), size)});
+        op->eraseFromParent();
+      }
     // Preserve atomic function boundaries through inlining and optimization.
     auto begin = module->getOrInsertFunction("__VERIFIER_atomic_begin", Type::getVoidTy(ctx));
     auto end = module->getOrInsertFunction("__VERIFIER_atomic_end", Type::getVoidTy(ctx));
@@ -6617,9 +6644,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         auto *callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts())
                             : nullptr;
         StringRef name = callee ? callee->getName() : StringRef();
-        // Walk strcpy's byte loop as ordinary shared accesses. InstCombine
-        // could otherwise replace it with one indivisible wide store.
-        if (name == "strcpy" && callee->isDeclaration())
+        // Keep the byte loops visible to the SC walker. InstCombine
+        // could otherwise replace a call with one indivisible wide store.
+        if (callee && callee->isDeclaration() && threadByteModel(name))
           call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
         // lowers field GEPs to byte offsets. Only this typed case can skip
@@ -6637,10 +6664,21 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
           }
         }
-        if (atomic || (call && call->isInlineAsm()) ||
+        // An empty compiler barrier has no machine-level effect. Keep it
+        // until lowerInlineAsm so the optimizer still sees its clobbers.
+        bool assembly = call && call->isInlineAsm() &&
+            !(isa<CallInst>(call) && call->arg_empty() && call->getType()->isVoidTy() &&
+              cast<InlineAsm>(call->getCalledOperand())->getAsmString().empty());
+        if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+                                      "pthread_attr_init", "pthread_attr_destroy",
+                                      "pthread_attr_setdetachstate", "pthread_attr_setscope",
+                                      "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
+                                      "pthread_attr_setstacksize",
+                                      "pthread_key_create", "pthread_key_delete",
+                                      "pthread_getspecific", "pthread_setspecific",
                                       "pthread_mutexattr_init", "pthread_mutexattr_settype",
                                       "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
@@ -6651,11 +6689,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_barrier_destroy", "pthread_once",
                                       "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
                                       "pthread_rwlock_unlock"}, name)) ||
-            (name == "free" && !memtrack) ||
             is_contained<StringRef>({"realloc", "alloca",
-                                     "__VERIFIER_nondet_memory",
-                                     "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero",
-                                     "strncpy", "strcat", "strncat", "strcmp", "strlen"}, name))
+                                     "__VERIFIER_nondet_memory"}, name))
           unsupported.push_back(&i);
       }
     }

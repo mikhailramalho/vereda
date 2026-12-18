@@ -40,7 +40,18 @@ inline uint64_t nextCandidateId() {
 
 // A scalar expression from the program or a witness module. Leaves refer to the verified
 // program. Evaluate in dependency order, checking reads in the arrival memory.
+struct ProposalInstructions {
+  std::vector<llvm::Instruction *> values;
+  std::vector<std::shared_ptr<llvm::Argument>> inputs;
+  ~ProposalInstructions() {
+    for (auto *i : values) i->dropAllReferences();
+    for (auto *i : values) i->deleteValue();
+  }
+};
+
 struct WitnessExpression {
+  // Own detached instructions synthesized by bounded proposal producers.
+  std::shared_ptr<ProposalInstructions> ownedInstructions;
   std::string origin;
   llvm::Value *result;
   bool negate = false;

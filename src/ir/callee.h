@@ -26,6 +26,15 @@ inline StringOperation stringOperation(llvm::StringRef name) {
       .Default(StringOperation::None);
 }
 
+// The threaded walker enters these byte loops even when a sequential
+// range summary would be available.
+inline bool threadByteModel(llvm::StringRef name) {
+  return llvm::StringSwitch<bool>(name)
+      .Cases({"memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero"}, true)
+      .Cases({"strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, true)
+      .Default(false);
+}
+
 // Old-style declarations and calls across modules can disagree on their
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {

@@ -159,6 +159,7 @@ struct Arrival {
   SmallVector<Term, 2> phiValues;
   memory::State mem;
   encode::Encoder::Facts facts;
+  SmallVector<Term, 0> phiDefined{};
 };
 
 // Under --ub-uninit-check, whether each byte of a value only copied
@@ -533,8 +534,34 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i))
-      threadPointers.emplace_back(guard, enc.value(cast->getPointerOperand()));
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+      // Recovering a joined integer does not publish a pointer. Its
+      // numeric address may coincide with an automatic object's storage.
+      Term pointer = enc.value(cast->getPointerOperand());
+      Term check = guard;
+      for (const auto &join : llvm::reverse(joins)) {
+        if (!join.observed || events.events[join.event].thread != trace.thread) continue;
+        // A private out-parameter read immediately following its join has
+        // exact result provenance, even when byte-array reads obscure term
+        // identity. Require one block and no intervening memory writer;
+        // otherwise retain the symbolic publication audit.
+        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
+        if (load && load->getParent() == join.call->getParent() &&
+            load->getPointerOperand()->stripPointerCasts() ==
+                join.call->getArgOperand(1)->stripPointerCasts() &&
+            join.call->comesBefore(load)) {
+          bool untouched = true;
+          for (auto it = std::next(join.call->getIterator()); it != load->getIterator(); ++it)
+            if (it->mayWriteToMemory()) { untouched = false; break; }
+          if (untouched) {
+            check = t.boolean(false);
+            break;
+          }
+        }
+        check = t.land(check, t.lnot(t.land(join.guard, t.eq(pointer, join.result))));
+      }
+      threadPointers.emplace_back(check, pointer, trace.clock);
+    }
     threadAttempt = guard;
     // A prefix may leave a worker unstarted or cut before a new clock or an
     // observation. Branch arrivals propagate the cut, so later paths cannot
@@ -610,6 +637,7 @@ public:
     return type && type->hasName() &&
         (type->getName().ends_with("pthread_mutex_t") ||
          type->getName().ends_with("pthread_mutexattr_t") ||
+         type->getName().ends_with("pthread_attr_t") ||
          type->getName().ends_with("pthread_cond_t") ||
          type->getName().ends_with("pthread_barrier_t") ||
          type->getName().ends_with("sem_t"));
@@ -754,6 +782,64 @@ public:
     return &*found;
   }
 
+  // Attribute state belongs to the creator's object, not to the worker.
+  // Keep lifetime in SC state so conditional init/destroy cannot be forgotten.
+  Term threadAttribute(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (!is_contained<StringRef>({"pthread_create", "pthread_attr_init", "pthread_attr_destroy",
+          "pthread_attr_setdetachstate", "pthread_attr_setscope", "pthread_attr_setinheritsched",
+          "pthread_attr_getstacksize", "pthread_attr_setstacksize"}, name))
+      throw Unsupported("unsupported thread attribute operation");
+    bool snapshot = name == "pthread_create";
+    bool init = name == "pthread_attr_init";
+    bool destroy = name == "pthread_attr_destroy";
+    bool get = name == "pthread_attr_getstacksize";
+    if (!c.getType()->isIntegerTy(32) ||
+        c.arg_size() != (snapshot ? 4u : init || destroy ? 1u : 2u) ||
+        !c.getArgOperand(snapshot ? 1 : 0)->getType()->isPointerTy() ||
+        (!snapshot && !init && !destroy &&
+         (get ? !c.getArgOperand(1)->getType()->isPointerTy()
+              : !c.getArgOperand(1)->getType()->isIntegerTy(
+                    name == "pthread_attr_setstacksize" ? mem.pointerBits() : 32))))
+      throw Unsupported("invalid thread attribute signature");
+    Term p = enc.value(c.getArgOperand(snapshot ? 1 : 0));
+    auto *attr = synchronizationObject(c, p, "pthread_attr_t", init, guard, st);
+    if (!defaultThreadStackSize)
+      defaultThreadStackSize = t.symbol("sc_default_stack_size", s.mkBVSort(mem.pointerBits()));
+    size_t index = syncRead(attr->identity, t.bv(0, 64), guard, trace.clock);
+    auto &e = events.events[index];
+    synchronizationInvalid.push_back(t.land(guard,
+        t.lnot(t.eq(e.value, t.bv(init ? 0 : 1, 64)))));
+    if (snapshot) return guard;
+    if (init || destroy) {
+      e.kind = concurrency::Event::RMW;
+      e.readValue = e.value;
+      e.value = t.bv(init ? 1 : 0, 64);
+    } else if (get) {
+      auto *ty = IntegerType::get(c.getContext(), mem.pointerBits());
+      Term output = enc.value(c.getArgOperand(1));
+      if (!privateAddress(output)) throw Unsupported("thread attribute output needs private storage");
+      for (const auto &object : syncObjects)
+        if (!threadProves(guard, t.lnot(t.eq(mem.object(output), object.object))))
+          throw Unsupported("thread attribute output overlaps opaque storage");
+      for (Term handle : threadHandles)
+        if (!threadProves(guard, t.lnot(t.eq(mem.object(output), mem.object(handle)))))
+          throw Unsupported("thread attribute output overlaps a pthread handle");
+      accessChecks(c, guard, output, ty, st);
+      Term size = defaultThreadStackSize;
+      t.addConstraint(t.ule(t.bv(16384, mem.pointerBits()), size));
+      mem.store(st, output, size, ty);
+    } else {
+      Term value = enc.value(c.getArgOperand(1));
+      Term expected = name == "pthread_attr_setstacksize"
+          ? defaultThreadStackSize
+          : t.bv(0, value.width());
+      if (!threadProves(guard, t.eq(value, expected)))
+        throw Unsupported("nondefault or unproven thread attribute value");
+    }
+    enc.bind(&c, t.bv(0, 32));
+    return guard;
+  }
+
   // Linux mutex types are NORMAL (0), RECURSIVE (1) and ERRORCHECK (2).
   // A fourth state represents storage before init or after destroy.
   Term mutexAttribute(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -844,8 +930,10 @@ public:
     Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard);
     if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
       return resolvedMutexCall(c, name, pointer, guard, st);
-    // Finite symbolic identities are split by pointer equality. Prove the
-    // domain first, without relying on any unfinished SC read constraints.
+    // Finite symbolic identities are split by pointer equality. Pointer
+    // fields loaded through SC memory acquire their domain only when the
+    // read-from constraints are complete. Audit the original call guard
+    // then, including executions outside every candidate branch.
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
@@ -862,11 +950,12 @@ public:
       candidates.push_back(p);
       domain = t.lor(domain, selected);
     }
-    if (candidates.empty() ||
-        encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(t.lnot(domain))})) !=
-            camada::CheckResult::UNSAT)
+    if (candidates.empty())
       throw Unsupported("mutex identity outside known mutex domain");
-    Term continued = t.boolean(false), result;
+    synchronizationInvalid.push_back(t.land(guard, t.lnot(domain)));
+    // Keep an out-of-domain execution alive so a later join or access
+    // cannot hide it before the admission audit rejects it.
+    Term continued = t.land(guard, t.lnot(domain)), result;
     for (Term p : candidates) {
       Term selected = mem.equal(pointer, p);
       continued = t.lor(continued, resolvedMutexCall(c, name, p, t.land(guard, selected), st));
@@ -1009,6 +1098,8 @@ public:
       e.value = t.ite(available, acquire, old);
     }
     mutexUses.push_back({index, init});
+    if (name == "pthread_mutex_lock") acquisitions.insert(index);
+    if (owns) releases.insert(index);
     mutexAttempts.push_back({identity, guard, trace.clock});
     Term result = t.bv(0, 32);
     if (name == "pthread_mutex_trylock")
@@ -1200,19 +1291,24 @@ public:
         synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
       }
       if (condStart) {
-        // Repeated spurious returns have no finite unwinding certificate.
-        // Record enclosing loops through helpers as well as direct calls.
-        // A known finite maximum still uses ordinary bound growth.
-        auto recordLoops = [&](const Instruction *site) {
+        // Only the innermost cycle can repeat this wait on a spurious
+        // return. Once its predicate succeeds, enclosing loops make a
+        // separate transition and need their own ordinary coverage check.
+        auto containingLoop = [&](const Instruction *site) {
           auto &fi = info(*const_cast<Function *>(site->getFunction()));
-          for (Loop *l = fi.li.getLoopFor(site->getParent()); l; l = l->getParentLoop())
-            if (!isa<SCEVConstant>(loopsFor(fi, *l->getHeader()->getParent())
-                                      .scev().getConstantMaxBackedgeTakenCount(l)))
-              conditionWaitLoops.insert(l);
+          return fi.li.getLoopFor(site->getParent());
         };
-        recordLoops(&c);
-        for (const Caller &caller : callStack)
-          recordLoops(caller.state.call);
+        Loop *cycle = containingLoop(&c);
+        for (const Caller &caller : reverse(callStack)) {
+          if (cycle)
+            break;
+          cycle = containingLoop(caller.state.call);
+        }
+        if (cycle) {
+          Function &f = *cycle->getHeader()->getParent();
+          if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(cycle)))
+            conditionWaitLoops.insert(cycle);
+        }
         Term mutex = enc.value(c.getArgOperand(1));
         result = t.bv(condWaits.size(), 32);
         condWaits.push_back({identity, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
@@ -1280,11 +1376,26 @@ public:
   std::vector<ThreadStack> sharedStack;
   std::vector<std::pair<Term, uint64_t>> mutexRanges, stackConditions;
 
-  // Walk backwards from spawn arguments before any initializer is encoded.
+  // Walk publication sources before any initializer is encoded.
   // Missing a source is conservative. Each actual publication still has to
   // name an admitted object, including after a pointer load or indirect call.
   void findSharedLocals(llvm::Module &m) {
     SmallVector<const Value *, 16> work;
+    // Globals are publication roots even when a callback receives null.
+    // This only selects allocation sites: dynamic object offsets and lifetime
+    // guards are still checked by the threaded memory admission machinery.
+    for (GlobalVariable &global : m.globals()) {
+      work.push_back(&global);
+      if (global.hasInitializer() && global.getInitializer()->getType()->isPointerTy())
+        work.push_back(global.getInitializer());
+    }
+    DenseMap<const Value *, SmallVector<const Value *, 4>> storedPointers;
+    for (Function &fn : m)
+      for (Instruction &i : instructions(fn))
+        if (auto *store = dyn_cast<StoreInst>(&i);
+            store && store->getValueOperand()->getType()->isPointerTy())
+          storedPointers[getUnderlyingObject(store->getPointerOperand())].push_back(
+              store->getValueOperand());
     for (Function &fn : m)
       for (Instruction &i : instructions(fn))
         if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size() == 4 &&
@@ -1294,6 +1405,27 @@ public:
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
       if (!seen.insert(v).second) continue;
+      // All fields may publish pointers. Keeping this closure at object
+      // granularity overapproximates aliases without discarding the offsets
+      // on the pointers that will actually be encoded.
+      const Value *root = getUnderlyingObject(v);
+      for (const Value *source : storedPointers.lookup(root)) work.push_back(source);
+      if (root != v) work.push_back(root);
+      if (auto *load = dyn_cast<LoadInst>(v)) {
+        // Publishing a loaded pointer publishes its pointee, not the cell
+        // containing it. Follow values stored in that cell without marking
+        // its address shared (notably a private pthread_join result slot).
+        for (const Value *source :
+             storedPointers.lookup(getUnderlyingObject(load->getPointerOperand())))
+          work.push_back(source);
+      }
+      for (const User *user : v->users()) {
+        if (isa<GetElementPtrInst, BitCastInst, FreezeInst>(user)) work.push_back(user);
+        if (auto *call = dyn_cast<CallBase>(user))
+          if (const Function *f = ir::calledFunction(*call); f && !f->isDeclaration())
+            for (unsigned n = 0; n < call->arg_size() && n < f->arg_size(); ++n)
+              if (call->getArgOperand(n) == v) work.push_back(f->getArg(n));
+      }
       if (auto *a = dyn_cast<AllocaInst>(v))
         sharedSites.insert(a);
       else if (auto *arg = dyn_cast<Argument>(v)) {
@@ -1378,10 +1510,13 @@ public:
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
-    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
+    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value, trace.clock);
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
+    if (write && isa<StoreInst>(i))
+      if (Term tag = copiedProvenance.lookup(i.getOperand(0)))
+        bytes.front().prov = tag;
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
       Term v = write ? t.concat(bytes[b].prov, bytes[b].data)
@@ -1416,7 +1551,7 @@ public:
     threadMemoryAdmission.back().write = true;
     threadMemoryAdmission.back().written = written;
     if (ty->isPointerTy())
-      threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value);
+      threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value, trace.clock);
     // The read and every byte written by an RMW retain one instruction clock.
     memory::State temporary = threadInitial;
     Term p = events.events[threadMemoryEvents.front()].object;
@@ -1512,7 +1647,13 @@ public:
   }
 
   // Preserve missing-result provenance through SSA copies and private reads.
-  // A merged undefined arm is conservatively unsupported when observed.
+  // A cleanup phi can carry a missing result on an edge that never
+  // returns it. Capture definedness on the same edges as the SSA values,
+  // and use it only while the phi keeps the value it was recorded with.
+  DenseMap<const PHINode *, std::pair<Term, Term>> threadPhiDefined;
+  void recordPhiDefined(const PHINode &phi, Term defined) {
+    if (defined) threadPhiDefined[&phi] = {enc.bound(&phi), defined};
+  }
   Term threadResultDefined(const Value *value) {
     Term defined = t.boolean(true);
     SmallVector<const Value *, 8> pending{value};
@@ -1521,6 +1662,12 @@ public:
       const Value *v = pending.pop_back_val();
       if (!seen.insert(v).second) continue;
       if (threadUninitialized(v)) return t.boolean(false);
+      if (const auto *phi = dyn_cast<PHINode>(v))
+        if (auto it = threadPhiDefined.find(phi);
+            it != threadPhiDefined.end() && it->second.first == enc.bound(phi)) {
+          defined = t.land(defined, it->second.second);
+          continue;
+        }
       if (const auto *call = dyn_cast<CallBase>(v)) {
         const Function *f = ir::calledFunction(*call);
         if (f && f->getName().starts_with("__VERIFIER_nondet_uninitialised."))
@@ -1546,7 +1693,222 @@ public:
     return allowed;
   }
 
+  // Key identities are process-wide. Only the guarded value is reset when
+  // the walker advances to the next thread.
+  struct SpecificKey {
+    Term id, value, created;
+    size_t creation;
+    Function *destructor;
+  };
+  struct KeyUse {
+    Term id, generation, live;
+    size_t event, known;
+    bool erase;
+  };
+  std::vector<SpecificKey> keys;
+  std::vector<KeyUse> keyUses;
+  std::vector<std::pair<Term, Term>> specificBlocks;
+  bool destroyingKeys = false, specificWritten = false;
+
+  // Creation and deletion across threads must be ordered by the schedule,
+  // even if the SC encoder otherwise permits tied instruction clocks.
+  void resolveKeys() {
+    SmallVector<const KeyUse *, 4> deletes;
+    for (auto &use : keyUses)
+      if (use.erase) deletes.push_back(&use);
+    auto ordered = [&](size_t a, size_t b) {
+      auto &x = events.events[a], &y = events.events[b];
+      if (x.thread != y.thread)
+        threadRequire(t.land(x.guard, y.guard), t.lnot(t.eq(x.clock, y.clock)));
+    };
+    auto alive = [&](const SpecificKey &key, size_t event) {
+      ordered(key.creation, event);
+      Term start = events.events[key.creation].clock, end = events.events[event].clock;
+      Term active = t.land(key.created, t.ult(start, end));
+      for (auto *del : deletes) {
+        if (del->event == event) continue;
+        const auto &removed = events.events[del->event];
+        Term between = t.land(t.ult(start, removed.clock), t.ult(removed.clock, end));
+        Term same = t.land(removed.guard, t.eq(key.id, del->id));
+        active = t.land(active, t.lnot(t.land(same, between)));
+      }
+      return active;
+    };
+
+    // With one allocator and no deletions the table is a dense prefix.
+    // Otherwise the lowest free index is unoccupied and equals the
+    // number of live slots below it. Slot 1024 denotes exhaustion.
+    // The prefix also covers deletions in workers spawned after setup.
+    size_t denseEnd = events.events.size();
+    if (!keys.empty()) {
+      unsigned owner = events.events[keys.front().creation].thread;
+      for (auto &key : keys)
+        if (events.events[key.creation].thread != owner) denseEnd = 0;
+      for (auto *del : deletes) {
+        size_t event = del->event;
+        unsigned thread = events.events[event].thread;
+        while (thread && thread != owner) {
+          event = workers[thread - 1].create;
+          thread = workers[thread - 1].parent;
+        }
+        denseEnd = thread == owner ? std::min(denseEnd, event) : 0;
+      }
+    }
+    Term count = t.bv(0, 32);
+    for (auto &key : keys) {
+      auto &at = events.events[key.creation];
+      if (key.creation < denseEnd) {
+        threadRequire(at.guard, t.eq(key.id, count));
+        count = t.ite(key.created, t.add(count, t.bv(1, 32)), count);
+        continue;
+      }
+      Term below = t.bv(0, 32);
+      threadRequire(at.guard, t.ule(key.id, t.bv(1024, 32)));
+      for (auto &other : keys) {
+        if (&other == &key) continue;
+        Term active = alive(other, key.creation);
+        threadRequire(t.land(at.guard, active), t.lnot(t.eq(key.id, other.id)));
+        Term lower = t.land(active, t.ult(other.id, key.id));
+        below = t.add(below, t.ite(lower, t.bv(1, 32), t.bv(0, 32)));
+      }
+      threadRequire(at.guard, t.eq(key.id, below));
+    }
+    for (auto &use : keyUses) {
+      const auto &at = events.events[use.event];
+      for (auto *del : deletes) ordered(use.event, del->event);
+      Term live = t.boolean(false);
+      for (size_t i = 0; i < use.known; ++i) {
+        Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
+        Term same = t.eq(use.generation, t.bv(i, 32));
+        if (!use.live) threadRequire(t.land(at.guard, match), same);
+        live = t.lor(live, t.land(match, same));
+      }
+      if (use.live)
+        threadRequire(at.guard, t.eq(use.live, live));
+      else
+        synchronizationInvalid.push_back(t.land(at.guard, t.lnot(live)));
+    }
+  }
+
+  Term keyCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    bool create = name == "pthread_key_create", set = name == "pthread_setspecific";
+    bool get = name == "pthread_getspecific";
+    auto *type = Type::getInt32Ty(c.getContext());
+    if (c.arg_size() != (create || set ? 2u : 1u) ||
+        !(get ? c.getType()->isPointerTy() : c.getType() == type) ||
+        !(create ? c.getArgOperand(0)->getType()->isPointerTy()
+                 : c.getArgOperand(0)->getType() == type) ||
+        ((create || set) && !c.getArgOperand(1)->getType()->isPointerTy()))
+      throw Unsupported("invalid pthread key signature");
+    Term arg = enc.value(c.getArgOperand(0));
+    Term result = get ? mem.null() : t.bv(0, 32);
+    // glibc embeds slots 0..31 in the thread descriptor. A non-null
+    // write to an absent second-level block can fail with ENOMEM. Blocks
+    // persist across key deletion and are private to the calling thread.
+    Term id, success = t.boolean(true);
+    if (create) {
+      id = enc.fresh(type, "sc_key");
+      success = t.ult(id, t.bv(1024, 32));
+      result = t.ite(success, result, t.bv(11, 32)); // EAGAIN
+    } else if (set) {
+      Term block = t.extract(arg, 31, 5);
+      Term present = t.ult(arg, t.bv(32, 32));
+      for (auto [other, allocated] : specificBlocks)
+        present = t.lor(present, t.land(allocated, t.eq(block, other)));
+      Term nonnull = t.lnot(mem.equal(enc.value(c.getArgOperand(1)), mem.null()));
+      Term need = t.land(nonnull, t.lnot(present));
+      success = t.lor(t.lnot(need), enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_alloc"));
+      specificBlocks.emplace_back(block, t.land(guard, t.land(need, success)));
+      result = t.ite(success, result, t.bv(12, 32)); // ENOMEM
+    }
+    Term update = t.land(guard, success);
+    if (create) {
+      auto *callback = c.getArgOperand(1)->stripPointerCasts();
+      auto *fn = dyn_cast<Function>(callback);
+      if (destroyingKeys || (!isa<ConstantPointerNull>(callback) &&
+          (!fn || fn->isDeclaration() || !fn->getReturnType()->isVoidTy() ||
+           fn->arg_size() != 1 || !fn->getArg(0)->getType()->isPointerTy())))
+        throw Unsupported("dynamic pthread key destructor or creation during cleanup");
+      keys.push_back({id, mem.null(), update, currentEvent, fn});
+      accessChecks(c, update, arg, type, st);
+      if (privateAddress(arg)) {
+        memory::State written = st;
+        mem.store(written, arg, id, type);
+        st = mem.merge({{success, &written}, {t.lnot(success), &st}});
+      } else {
+        threadAccess(c, arg, type, id, true, update, st);
+      }
+    } else {
+      Term generation = enc.fresh(type, "sc_key_generation");
+      keyUses.push_back({arg, generation, {}, currentEvent, keys.size(), !get && !set});
+      for (size_t i = 0; i < keys.size(); ++i) {
+        auto &key = keys[i];
+        Term same = t.eq(generation, t.bv(i, 32));
+        if (get) result = t.ite(same, key.value, result);
+        if (set) key.value = t.ite(t.land(update, same), enc.value(c.getArgOperand(1)), key.value);
+      }
+      specificWritten |= set;
+    }
+    enc.bind(&c, result);
+    return guard;
+  }
+
+  Term destroyKeys(Term guard) {
+    SmallVector<SpecificKey *, 4> callbacks;
+    for (auto &key : keys)
+      if (key.destructor) callbacks.push_back(&key);
+    destroyingKeys = true;
+    // POSIX leaves the order unspecified. A fresh permutation per pass
+    // visits each key once, reading its current value at the point of use.
+    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
+    auto &ctx = threadMain->getContext();
+    for (unsigned pass = 0; pass < 4 && specificWritten && !t.isFalse(guard); ++pass) {
+      specificWritten = false;
+      SmallVector<Term, 4> ranks;
+      for (size_t i = 0; i < callbacks.size(); ++i) {
+        Term rank = callbacks.size() == 1 ? t.bv(0, 32) :
+            enc.fresh(Type::getInt32Ty(ctx), "sc_key_rank");
+        t.addConstraint(t.ult(rank, t.bv(callbacks.size(), 32)));
+        for (Term other : ranks) t.addConstraint(t.lnot(t.eq(rank, other)));
+        ranks.push_back(rank);
+      }
+      for (size_t slot = 0; slot < callbacks.size(); ++slot) {
+        for (size_t i = 0; i < callbacks.size(); ++i) {
+          auto &key = *callbacks[i];
+          Term value = key.value;
+          Term visit = t.land(guard, t.land(t.eq(ranks[i], t.bv(slot, 32)),
+                                           t.lnot(mem.equal(value, mem.null()))));
+          if (t.isFalse(visit)) continue;
+          Term live = enc.fresh(Type::getInt1Ty(ctx), "sc_key_live");
+          size_t index = events.events.size();
+          keyUses.push_back({key.id, t.bv(&key - keys.data(), 32), live,
+                             index, keys.size(), false});
+          events.events.push_back({concurrency::Event::Local, trace.thread, index,
+              visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
+          Term invoke = t.land(visit, live);
+          key.value = t.ite(invoke, mem.null(), value);
+          auto mark = enc.markBindings();
+          enc.facts = {};
+          enc.bind(key.destructor->getArg(0), value);
+          Frame result = function(*key.destructor, invoke, threadInitial);
+          enc.restoreBindings(mark);
+          guard = t.land(guard, t.lnot(invoke));
+          for (auto &arrival : result.returns) guard = t.lor(guard, arrival.guard);
+        }
+      }
+    }
+    specificBlocks.clear();
+    destroyingKeys = specificWritten = false;
+    for (auto &key : keys) key.value = mem.null();
+    return guard;
+  }
+
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (is_contained<StringRef>({"pthread_key_create", "pthread_key_delete",
+                                 "pthread_getspecific", "pthread_setspecific"}, name))
+      return keyCall(c, name, guard, st);
+    if (name == "pthread_exit" && destroyingKeys)
+      throw Unsupported("pthread_exit during key destruction");
     if (name == "pthread_exit")
       for (const Caller &caller : callStack)
         if (const Function *f = ir::calledFunction(*caller.state.call);
@@ -1560,6 +1922,8 @@ public:
       return mutexCall(c, name, guard, st);
     if (name.starts_with("pthread_rwlock_"))
       return rwlockCall(c, name, guard);
+    if (name.starts_with("pthread_attr_"))
+      return threadAttribute(c, name, guard, st);
     if (name == "pthread_create") {
       if (c.arg_size() != 4)
         throw Unsupported("invalid pthread_create signature");
@@ -1568,18 +1932,20 @@ public:
           !worker->getArg(0)->getType()->isPointerTy() ||
           !worker->getReturnType()->isPointerTy() ||
           is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
-                                  worker->getName()) ||
-          !t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
+                                  worker->getName()))
         throw Unsupported("unresolved worker or pthread attributes");
+      if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
+        threadAttribute(c, name, guard, st);
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
-      const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
-      if (!t.constant(mem.object(handle)) || !t.constant(mem.offset(handle)) ||
-          !handleSize ||
-          t.constant(mem.offset(handle))->getLimitedValue() % (mem.pointerBits() / 8) ||
-          t.constant(mem.offset(handle))->getLimitedValue() > handleSize->getLimitedValue() ||
-          handleSize->getLimitedValue() - t.constant(mem.offset(handle))->getLimitedValue() < mem.pointerBits() / 8)
-        throw Unsupported("aliased pthread handles");
+      // Shared bounds and lifetime are checked against the complete SC
+      // ledger. Private arrays need a proof at the actual create guard.
+      unsigned bytes = mem.pointerBits() / 8;
+      Term aligned = t.eq(t.bvand(mem.offset(handle), t.bv(bytes - 1, mem.pointerBits())),
+                          t.bv(0, mem.pointerBits()));
+      if (!threadProves(guard, aligned) ||
+          (privateAddress(handle) && !threadProves(guard, mem.readable(st, handle, bytes))))
+        throw Unsupported("invalid pthread handle storage");
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       unsigned depth = 0;
@@ -1599,6 +1965,7 @@ public:
       else {
         // The handle write is an ordinary shared observation as well as a
         // spawn. It uses the create clock and guard.
+        handleCreates.push_back({handle, guard, trace.clock});
         threadAccess(c, handle, type, t.bv(id, mem.pointerBits()), true, guard, st);
       }
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
@@ -1629,6 +1996,9 @@ public:
         if (local.owner == trace.thread)
           local.ends.emplace_back(guard, trace.clock);
       Term result = enc.value(c.getArgOperand(0));
+      if (trace.thread)
+        undefinedThreadResult = t.lor(undefinedThreadResult,
+            t.land(guard, t.lnot(threadResultDefined(c.getArgOperand(0)))));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
     }
@@ -1960,6 +2330,94 @@ public:
     }
   }
 
+  // Move each enabled prefix left to its successful acquisition. No
+  // foreign successful acquire can intervene before release. Failed
+  // blocking calls have no state transition and deadlock observes final
+  // owners. Trylock, destruction and unchecked releases can observe or
+  // change ownership, so they invalidate this argument. Key creation,
+  // deletion and use order each other outside the byte audit.
+  void collapseMutexSections() {
+    if (acquisitions.empty() || releases.empty() || opts.dataRaceCheck || atomicRegions ||
+        !syncObjects.empty() || !threadHeap.empty() || !threadFrees.empty() || !keyUses.empty() ||
+        !keys.empty())
+      return;
+    const auto &log = events.events;
+    size_t spawn = log.size();
+    for (const auto &worker : workers) spawn = std::min(spawn, worker.create);
+    for (auto [i, init] : mutexUses)
+      if (!acquisitions.contains(i) && !releases.contains(i) && !(init && i < spawn))
+        return;
+
+    // Only uninterrupted pairs in the collected ledger. A conditional
+    // acquire may be bypassed, so prove every interior guard implies
+    // acquisition. Never require a release (or any continuation).
+    std::vector<concurrency::Events::Section> sections;
+    std::vector<Term> owner(log.size());
+    Term bad = t.boolean(false);
+    for (size_t n = 1; n < mutexUses.size(); ++n) {
+      size_t a = mutexUses[n - 1].first, b = mutexUses[n].first;
+      if (!acquisitions.contains(a) || !releases.contains(b) ||
+          log[a].thread != log[b].thread || log[a].object != log[b].object)
+        continue;
+      size_t first = a;
+      while (first && log[first - 1].clock == log[a].clock) --first;
+      // The call's marker, and one for local steps before it, share its clock.
+      if (any_of(make_range(log.begin() + first, log.begin() + a),
+                 [](const auto &e) { return e.kind != concurrency::Event::Local; }) ||
+          (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
+          any_of(processExits, [&](size_t i) { return first <= i && i <= b; }))
+        continue;
+      bool local = true;
+      for (size_t i = a + 1; i < b; ++i)
+        local &= log[i].memory || log[i].kind == concurrency::Event::Local;
+      if (!local) continue;
+      sections.push_back({first, b});
+      Term active = t.boolean(false);
+      for (size_t i = a + 1; i <= b; ++i) {
+        active = t.lor(active, log[i].guard);
+        owner[i] = log[a].object;
+      }
+      bad = t.lor(bad, t.land(active, t.lnot(log[a].guard)));
+    }
+    if (sections.empty()) return;
+
+    // Audit every possibly conflicting byte, including symbolic aliases
+    // and pointer provenance. A foreign access after joining this worker
+    // or before any spawn already lies outside the section.
+    bool concrete = true;
+    for (size_t i = spawn; i < log.size(); ++i)
+      if (log[i].memory && !t.constant(log[i].object)) {
+        concrete = false;
+        break;
+      }
+    DenseMap<const void *, SmallVector<size_t, 4>> cells;
+    for (size_t i = spawn; i < log.size(); ++i)
+      if (log[i].memory)
+        cells[concrete ? log[i].object.id() : nullptr].push_back(i);
+    for (size_t i = spawn; i < log.size(); ++i) {
+      const auto &a = log[i];
+      if (!a.memory || !owner[i]) continue;
+      for (size_t j : cells[concrete ? a.object.id() : nullptr]) {
+        const auto &b = log[j];
+        if (a.thread == b.thread || owner[i] == owner[j] ||
+            (a.kind == concurrency::Event::Read && b.kind == concurrency::Event::Read))
+          continue;
+        Term alias = t.eq(a.object, b.object);
+        if (t.isFalse(alias)) continue;
+        Term conflict = t.land(alias, t.land(a.guard, b.guard));
+        if (a.thread)
+          for (const auto &join : joins)
+            if (join.event < j && log[join.event].thread == b.thread)
+              conflict = t.land(conflict, t.lnot(t.land(join.guard,
+                  t.eq(join.handle, t.bv(a.thread, join.handle.width())))));
+        bad = t.lor(bad, conflict);
+      }
+    }
+    if (t.isFalse(bad) || encode::checked(s, s.checkSatAssuming({t.queryTerm(bad)})) ==
+                              camada::CheckResult::UNSAT)
+      events.sections = std::move(sections);
+  }
+
   void finishThreads() {
     // Workers are collected after their creators. Nested creates extend this
     // queue; identities are occurrences, not functions or handle addresses.
@@ -1967,6 +2425,7 @@ public:
     for (const auto &r : threadReturns)
       mainExited = t.lor(mainExited, r.guard);
     threadReturns.clear();
+    mainExited = destroyKeys(mainExited);
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
       trace.thread = index + 1;
@@ -1974,6 +2433,7 @@ public:
       auto mark = enc.markBindings();
       enc.bind(worker.function->getArg(0), worker.argument);
       size_t start = events.events.size();
+      threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
       Frame result = function(*worker.function, worker.guard, threadInitial);
       workers[index].defined = t.lnot(undefinedThreadResult);
@@ -1989,6 +2449,7 @@ public:
         t.addConstraint(t.lor(t.lnot(r.guard), t.eq(value, r.value)));
       }
       threadReturns.clear();
+      returned = destroyKeys(returned);
       size_t end = events.events.size();
       Term clock = enc.fresh(Type::getInt64Ty(worker.function->getContext()), "sc_end");
       events.events.push_back({concurrency::Event::End, trace.thread, end, returned, clock});
@@ -2002,7 +2463,11 @@ public:
     do {
       changed = false;
       for (auto [load, address] : threadLoads)
-        if (is_contained(threadHandles, address) && !seen.contains(load)) {
+        if (!seen.contains(load) && any_of(threadHandles, [&](Term handle) {
+              return handle == address ||
+                     (mem.object(handle) == mem.object(address) &&
+                      (!t.constant(mem.offset(handle)) || !t.constant(mem.offset(address))));
+            })) {
           auditHandle(load, seen);
           changed = true;
         }
@@ -2011,8 +2476,21 @@ public:
       bool storage = any_of(threadLocals, [&](auto local) { return local.second == mem.object(handle); });
       for (const GlobalVariable &g : threadMain->getParent()->globals())
         storage |= mem.object(handle) == mem.object(mem.global(&g));
-      if (!storage)
-        throw Unsupported("pthread handle storage needs private or global initialization provenance");
+      if (storage) continue;
+      // A heap cell can initially contain arbitrary bytes. Require an
+      // earlier create at this cell on every path that reads it. No other
+      // write may manufacture an opaque identity, even via an alias.
+      for (const auto &access : threadMemoryAdmission) {
+        if (access.pointer != handle) continue;
+        Term initialized = t.boolean(false);
+        for (const auto &create : handleCreates) {
+          if (create.pointer != handle) continue;
+          Term ordered = access.write ? t.boolean(create.clock == access.clock)
+                                      : t.ult(create.clock, access.clock);
+          initialized = t.lor(initialized, t.land(create.guard, ordered));
+        }
+        synchronizationInvalid.push_back(t.land(access.guard, t.lnot(initialized)));
+      }
     }
     auto handleValue = [&](const Value *value) {
       const auto *constant = dyn_cast<ConstantInt>(value);
@@ -2105,11 +2583,9 @@ public:
               t.land(t.eq(other.handle, t.bv(index + 1, other.handle.width())),
                      t.ult(prior.clock, event.clock)))));
         }
-        Term resultAllowed = join.observed
-            ? t.land(worker.defined, threadResultAllowed(*join.call, worker.result))
-            : t.boolean(true);
+        Term resultAllowed = join.observed ? worker.defined : t.boolean(true);
         claim(checks::Property::Unwinding, ir::location(*join.call),
-              "observed thread result must be defined and not escape private storage", "", 0,
+              "observed thread result must be defined", "", 0,
               t.land(join.attempt, t.land(selected,
                   t.land(end.guard, t.lnot(resultAllowed)))), {join.call, &worker});
         valid = t.lor(valid, t.land(selected, exists));
@@ -2163,6 +2639,8 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
+    resolveKeys();
+    collapseMutexSections();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
@@ -2207,6 +2685,10 @@ public:
       }
       return dead;
     };
+    // A released address can only be reused by a distinct allocation.
+    // Check the completed ledger, including allocations in later workers.
+    if (mem.reuseFreed && !threadFrees.empty() && threadHeap.size() > 1)
+      throw Unsupported("threaded heap address reuse");
     for (const auto &f : threadFrees) {
       Term valid = mem.equal(f.pointer, mem.null());
       for (const auto &heap : threadHeap) {
@@ -2217,8 +2699,9 @@ public:
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
     }
-    // Only spawn arguments may publish a stack pointer. Check every
-    // descendant separately. A join establishes the end clock even when
+    // Direct spawn arguments must stay live until their worker ends.
+    // Indirect publications are checked at each access below.
+    // A join establishes the end clock even when
     // the worker and the owner are built in the opposite order.
     for (const auto &worker : workers) {
       const auto &create = events.events[worker.create];
@@ -2282,11 +2765,9 @@ public:
         Term size = mem.size(mem.object(pointer));
         Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
         Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
-        if (access.invalid) {
-          admitted = t.lor(admitted, matches);
-          Term dead = released(pointer, access.clock);
-          fits = t.land(fits, t.lnot(dead));
-        }
+        if (access.invalid) admitted = t.lor(admitted, matches);
+        Term dead = released(pointer, access.clock);
+        fits = t.land(fits, t.lnot(dead));
         valid = t.lor(valid, t.land(matches, fits));
       };
       for (const GlobalVariable &g : threadMain->getParent()->globals())
@@ -2300,6 +2781,15 @@ public:
           include(local.pointer, stackLive(local, access.clock));
       if (access.invalid) {
         t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
+        // A worker's private objects are dead by the time its result
+        // can be read. Admit the expired identity for the property check
+        // without making any of its bytes valid shared storage.
+        for (auto [owner, id] : threadLocals) {
+          if (!owner) continue;
+          const auto &end = events.events[workers[owner - 1].end];
+          admitted = t.lor(admitted, t.land(t.eq(object, id),
+              t.land(end.guard, t.ult(end.clock, access.clock))));
+        }
         valid = admitted;
       }
       // Opaque pthread identities retain their existing exact-cell audit.
@@ -2327,9 +2817,14 @@ public:
           valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
-    for (auto [guard, pointer] : threadPointers)
-      accessInvalid.push_back(t.land(guard,
-          t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
+    std::vector<Term> pointerInvalid;
+    for (auto [guard, pointer, clock] : threadPointers) {
+      Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      for (const auto &local : sharedStack)
+        allowed = t.lor(allowed, t.land(
+            t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
+      pointerInvalid.push_back(t.land(guard, t.lnot(allowed)));
+    }
     if (opts.deadlockCheck)
       checkDeadlock();
     if (opts.dataRaceCheck)
@@ -2339,17 +2834,18 @@ public:
       if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
         throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
     };
-    // Heap accesses can share a symbolic address and allocation clock.
+    // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
-    // it need not search a disjunction of unrelated offsets. Start with
+    // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
+    for (Term condition : llvm::reverse(pointerInvalid))
+      rejectInvalid(condition);
     for (Term condition : llvm::reverse(heapInvalid))
       rejectInvalid(condition);
-    Term invalid = t.boolean(false);
-    for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
+    for (Term condition : llvm::reverse(synchronizationInvalid))
+      rejectInvalid(condition);
     if (!atomicBalanced)
-      for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
-    rejectInvalid(invalid);
+      for (Term condition : atomicInvalid) rejectInvalid(condition);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -5445,24 +5941,102 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // A wrapper may construct a private deadline and check the return
+  // value. Its calls must have no observable effect except the wait and
+  // checks, and every return must follow the wait. One invocation then
+  // covers every choice of timeout or spurious return, including errors.
+  GlobalVariable *transparentWaitMutex(Loop *l, CallBase &site) {
+    // An argument derived from a fresh predicate read could change a
+    // helper's assertion on a later failed test.
+    for (Value *arg : site.args())
+      if (!l->isLoopInvariant(arg))
+        return nullptr;
+    auto model = [](CallBase &call) {
+      Function *f = call.getCalledFunction();
+      return f && f->getMetadata("vereda.linked.model") &&
+             (f->getName() == "pthread_cond_wait" || f->getName() == "pthread_cond_timedwait");
+    };
+    CallBase *wait = &site;
+    if (!model(site)) {
+      Function &f = *site.getCalledFunction();
+      if (f.isDeclaration())
+        return nullptr;
+      wait = nullptr;
+      for (Instruction &i : instructions(f)) {
+        if (isa<ReturnInst, UncondBrInst, CondBrInst, ICmpInst, PHINode, CastInst, AllocaInst,
+                GetElementPtrInst>(&i))
+          continue;
+        if (auto *store = dyn_cast<StoreInst>(&i)) {
+          if (!store->isSimple() || !isa<AllocaInst>(getUnderlyingObject(store->getPointerOperand())))
+            return nullptr;
+          continue;
+        }
+        auto *call = dyn_cast<CallInst>(&i);
+        if (!call || !call->getCalledFunction())
+          return nullptr;
+        Function &target = *call->getCalledFunction();
+        if (call->isLifetimeStartOrEnd() &&
+            isa<AllocaInst>(getUnderlyingObject(call->getArgOperand(0))))
+          continue;
+        if (target.isDeclaration() && (target.getName() == "reach_error" ||
+                                       call->getMetadata("vereda.uninitialised")))
+          continue;
+        if (wait || !model(*call) || call->getParent() != &f.getEntryBlock())
+          return nullptr;
+        wait = call;
+      }
+      if (!wait || !info(f).li.empty())
+        return nullptr;
+    }
+    auto actual = [&](unsigned n) -> GlobalVariable * {
+      Value *arg = wait->getArgOperand(n);
+      if (wait != &site)
+        if (auto *formal = dyn_cast<Argument>(arg))
+          arg = site.getArgOperand(formal->getArgNo());
+      return dyn_cast<GlobalVariable>(arg);
+    };
+    return actual(0) ? actual(1) : nullptr;
+  }
+
+  // A probe may distinguish busy/free/busy/free across two failed
+  // tests. Inspect the whole module independently of thread walk order.
+  // Only direct probes on distinct global objects are disjoint. An
+  // address-taken probe or an unresolved mutex may observe this lock.
+  static bool hasMutexProbe(const GlobalVariable &mutex) {
+    for (StringRef name : {"pthread_mutex_trylock", "pthread_mutex_timedlock"})
+      if (auto *probe = mutex.getParent()->getNamedValue(name))
+        for (const Use &use : probe->uses()) {
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isCallee(&use) || call->arg_empty())
+            return true;
+          auto *other = dyn_cast<GlobalVariable>(call->getArgOperand(0));
+          if (!other || other == &mutex || other->isDeclaration() || mutex.isDeclaration())
+            return true;
+        }
+    return false;
+  }
+
   // A deliberately syntactic certificate: all failing paths preserve memory
   // and header registers. Direct scalar globals have stable storage even when
   // another thread changes their values. No potentially failing body operation
   // is admitted unless its failure path preserves memory and lock ownership.
-  static unsigned noTraceReads(Loop *l) {
-    if (!l->getSubLoops().empty() || l->getExitingBlock() != l->getHeader())
+  unsigned noTraceReads(Loop *l, bool &observableAwait) {
+    if (!l->getSubLoops().empty())
       return false;
     for (PHINode &phi : l->getHeader()->phis())
       for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n)
         if (l->contains(phi.getIncomingBlock(n)) && phi.getIncomingValue(n) != &phi)
           return false;
     bool reads = false;
+    BasicBlock *latch = l->getLoopLatch();
+    bool readsInLatch = false;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
       for (Instruction &i : *bb) {
         if (auto *load = dyn_cast<LoadInst>(&i)) {
           reads = true;
+          readsInLatch |= bb == latch;
           auto *global = dyn_cast<GlobalVariable>(load->getPointerOperand());
           if (!global || !global->hasInitializer() ||
               !global->getValueType()->isIntegerTy() ||
@@ -5471,7 +6045,8 @@ private:
             return false;
         } else if (auto *call = dyn_cast<CallBase>(&i)) {
           if (!call->use_empty() || !call->getCalledFunction() ||
-              bb == l->getHeader() || l->getNumBlocks() != 2)
+              bb == l->getHeader() || bb != latch ||
+              !isa<UncondBrInst>(bb->getTerminator()))
             return 0;
           sync.push_back(call);
         } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) {
@@ -5491,6 +6066,8 @@ private:
           return false;
         }
       }
+    if (sync.empty() && l->getExitingBlock() != l->getHeader())
+      return 0;
     if (cas) {
       auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
       auto *success = br ? dyn_cast<ExtractValueInst>(br->getCondition()) : nullptr;
@@ -5501,20 +6078,19 @@ private:
     if (!sync.empty()) {
       // A recursive unlock need not release the mutex, and an
       // error-checking unlock can fail. Walk these loops normally.
-      if (cas || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
+      if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
-      auto globalArg = [](CallBase *c, unsigned n) {
-        return c->arg_size() > n && isa<GlobalVariable>(c->getArgOperand(n));
-      };
-      bool wait = sync.size() == 1 && name(sync[0]) == "pthread_cond_wait" &&
-                  globalArg(sync[0], 0) && globalArg(sync[0], 1);
-      bool pair = sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
-                  name(sync[1]) == "pthread_mutex_lock" && globalArg(sync[0], 0) &&
-                  sync[0]->getArgOperand(0) == sync[1]->getArgOperand(0);
-      if (!wait && !pair) return 0;
-      // One release/reacquire represents all failed iterations: the entire
-      // environment prefix can run while this thread has released the lock.
-      return reads ? 2 : 0;
+      GlobalVariable *mutex = nullptr;
+      if (sync.size() == 1)
+        mutex = transparentWaitMutex(l, *sync[0]);
+      else if (sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
+               name(sync[1]) == "pthread_mutex_lock" && !sync[0]->arg_empty() &&
+               !sync[1]->arg_empty() && sync[0]->getArgOperand(0) == sync[1]->getArgOperand(0))
+        mutex = dyn_cast<GlobalVariable>(sync[0]->getArgOperand(0));
+      if (!mutex || !reads)
+        return 0;
+      observableAwait = hasMutexProbe(*mutex);
+      return 2;
     }
     return reads ? 1 : 0;
   }
@@ -5705,7 +6281,9 @@ private:
       }
     }
     unsigned number = fi.loopNumber.lookup(l);
-    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating ? noTraceReads(l) : 0;
+    bool observableAwait = false;
+    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating
+                              ? noTraceReads(l, observableAwait) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
@@ -5777,21 +6355,33 @@ private:
         entryGuard = anyGuard(it->second);
       if (i == 0)
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
-      if (i == 1 && awaitReads == 2) {
-        // Retain the test after the representative release/reacquire, but
-        // discard its failed continuation before creating any more events.
+      if (i == 1 && awaitReads == 2 && !observableAwait) {
+        // Header registers and lock ownership are restored, but shared
+        // reads must be fresh. Replay the entire predicate in CFG order,
+        // retaining every exit, including short-circuit exits. Only the
+        // unique latch performs synchronization. A path back to it can
+        // remain blocked or defer this wakeup until the last successful
+        // test, with the same environment prefix while unlocked.
         frame.iteration[l] = i;
-        block(frame, *header);
-        for (BasicBlock *bb : l->blocks()) {
-          if (bb != header)
-            blockedAwait(anyGuard(frame.arrivals[bb]));
-          frame.arrivals.erase(bb);
-        }
+        BasicBlock *latch = l->getLoopLatch();
+        for (BasicBlock *bb : fi.regionBlocks.find(l)->second)
+          if (bb != latch)
+            block(frame, *bb);
+        blockedAwait(anyGuard(frame.arrivals[latch]));
+        frame.arrivals.erase(latch);
         return;
       }
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        if (awaitReads && i >= awaitReads) {
+        if (observableAwait && i >= awaitReads && i >= unwind) {
+          // Keep the recheck and its real release/reacquisition, including
+          // any counterexamples in that prefix. Further cycles are visible,
+          // so a reachable continuation must prevent a safety proof.
+          unwound(Unwound::Loop, number, loopLocation(l), reached, l, true);
+          it->second.clear();
+          return;
+        }
+        if (!observableAwait && awaitReads && i >= awaitReads) {
           // The first visit retains the load checks and every finite exit.
           // A failed visit has no effects, so additional failed visits cannot
           // enable a new safety violation. In a sequential program the same
@@ -7647,7 +8237,7 @@ private:
   // The bound was hit with guard reachable: an unwinding assertion, or an
   // assumption that cuts the path. key is the loop or the recursive call.
   void unwound(Unwound kind, unsigned number, const ir::SourceLoc &loc, Term reached,
-               const void *key) {
+               const void *key, bool observableAwait = false) {
     if (!t.isFalse(reached))
       ++pathCuts;
     if (!opts.unwindingAssertions && !threads)
@@ -7662,7 +8252,10 @@ private:
         ? static_cast<const Loop *>(key)->getHeader()->getTerminator()
         : static_cast<const Instruction *>(key);
     cut.boundCut = true;
-    if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
+    if (observableAwait) {
+      cut.boundCut = false;
+      cut.comment = "mutex probe may observe repeated lock reacquisition";
+    } else if (isLoop && conditionWaitLoops.contains(static_cast<const Loop *>(key))) {
       // Keep the reachable cut as an obligation, without claiming that an
       // arbitrary number of spurious wakeups can be covered by a larger k.
       // The solver checks program violations first, then this coverage obligation.
@@ -7946,10 +8539,18 @@ private:
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
+      Term defined;
+      if (threads && trace.thread &&
+          all_of(arrivals, [&](const Arrival &a) { return p < a.phiDefined.size(); })) {
+        defined = t.boolean(true);
+        for (const auto &a : arrivals)
+          defined = t.land(defined, t.lor(t.lnot(a.guard), a.phiDefined[p]));
+      }
       // Small choices and bitvector joins retain their solver-friendly
       // shape; balancing five or more FP arrivals helps larger choices.
       if (phi.getType()->isFloatingPointTy() && arrivals.size() > 4) {
         enc.bind(&phi, balancedPhi(arrivals, guard, p));
+        recordPhiDefined(phi, defined);
         ++p;
         continue;
       }
@@ -7960,6 +8561,7 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      recordPhiDefined(phi, defined);
       // Normalize around this iteration's counter, even when its current
       // value is the preceding counter plus one. Its square must remain
       // the same monomial as a prefix instantiated at that counter.
@@ -8214,11 +8816,17 @@ private:
       encode::Encoder::Facts facts = enc.facts;
       if (edge)
         enc.learn(edge, enc.facts);
-      SmallVector<Term, 2> values;
-      for (PHINode &phi : succ->phis())
-        values.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+      SmallVector<Term, 2> values, defined;
+      for (PHINode &phi : succ->phis()) {
+        Value *incoming = phi.getIncomingValueForBlock(pred);
+        values.push_back(enc.value(incoming));
+        if (threads && trace.thread)
+          defined.push_back(threadResultDefined(incoming));
+      }
       for (auto [phi, v] : zip(succ->phis(), values))
         enc.bind(&phi, v);
+      for (auto [phi, d] : zip(succ->phis(), defined))
+        recordPhiDefined(phi, d);
       memory::State at = st;
       walkInstructions(frame, succ->begin(), guard, at);
       enc.facts = std::move(facts);
@@ -8228,8 +8836,12 @@ private:
     if (edge)
       enc.learn(edge, a.facts);
     std::swap(enc.facts, a.facts); // the phis take their values on the edge
-    for (PHINode &phi : succ->phis())
-      a.phiValues.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+    for (PHINode &phi : succ->phis()) {
+      Value *incoming = phi.getIncomingValueForBlock(pred);
+      a.phiValues.push_back(enc.value(incoming));
+      if (threads && trace.thread)
+        a.phiDefined.push_back(threadResultDefined(incoming));
+    }
     std::swap(enc.facts, a.facts);
     frame.arrivals[succ].push_back(std::move(a));
   }
@@ -8312,7 +8924,7 @@ private:
               t.land(guard, escaped), {ret, nullptr});
         guard = t.land(guard, t.lnot(escaped));
       }
-      if (threads && stack.size() == 1) {
+      if (threads && stack.size() == 1 && !destroyingKeys) {
         if (!trace.thread) processExits.push_back(currentEvent);
         else if (v) undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(v))));
@@ -8627,15 +9239,23 @@ private:
           throw Unsupported("invalid verifier atomic marker signature");
         return atomicTransition(c, name == "__VERIFIER_atomic_begin", guard);
       }
-      if (name == "free" && callee->isDeclaration() && opts.property == Property::ValidMemSafety) {
+      if (name == "free" && callee->isDeclaration()) {
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
-            !c.getType()->isVoidTy() || mem.reuseFreed)
-          throw Unsupported("threaded free signature or address reuse");
+            !c.getType()->isVoidTy())
+          throw Unsupported("threaded free signature");
+        // Only valid-memsafety's leak check reads the completed free
+        // ledger. The other leak checks read the walk's heap, which a
+        // threaded free leaves untouched.
+        if (opts.property != Property::ValidMemSafety && (cleansLeaks() || tracksLeaks()))
+          throw Unsupported("threaded free under a leak check");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
         trace.heapAliases = false;
-        assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
-                  &threadFrees, checks::Property::InvalidFree);
+        if (opts.property == Property::ValidMemSafety)
+          assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
+                    &threadFrees, checks::Property::InvalidFree);
+        else
+          synchronizationInvalid.push_back(t.land(guard, invalid));
         return t.land(guard, t.lnot(invalid));
       }
       if ((name.starts_with("__VERIFIER_atomic_") && callee->isDeclaration()) ||
@@ -8652,6 +9272,11 @@ private:
                                     "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
+      // Walk linked byte loops directly. Sequential range summaries read
+      // a private snapshot and would bypass shared events and race checks.
+      if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
+          ir::threadByteModel(name))
+        return enter(frame, c, *callee, guard, st);
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
           name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel)
@@ -8839,6 +9464,11 @@ private:
     if (callee->getMetadata("vereda.closed.formatter"))
       if (auto formatted = bufferedIntegers(c, name, guard, st))
         return *formatted;
+    // Only threaded walks enter the byte-loop transfer models. A sequential
+    // walk, the prefix before a refused thread included, keeps the summary.
+    if (!threads && callee->getMetadata("vereda.linked.model") &&
+        memoryFunction(c, name, guard, st))
+      return guard;
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
@@ -11735,13 +12365,23 @@ private:
         guard = t.boolean(false);
         return true;
       }
+      // The transfer models feed each volatile byte load straight into
+      // its store. Carry the pointer tag alongside the observed data.
+      bool copy = threads && l->getType()->isIntegerTy(8) &&
+                  l->getFunction()->getMetadata("vereda.linked.model") &&
+                  is_contained<StringRef>({"memcpy", "memmove"}, l->getFunction()->getName());
       if (threads) threadLoads.emplace_back(l, p);
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
         Term bits = threadAccess(inst, p, ty, {}, false, guard, st);
+        if (copy) {
+          Term byte = events.events[threadMemoryEvents.front()].value;
+          copiedProvenance[l] = t.extract(byte, byte.width() - 1, 8);
+        }
         enc.bind(l, enc.fromBits(bits, ty));
         return true;
       }
+      if (copy) copiedProvenance[l] = mem.eventBytes(st, p, 1).front().prov;
       if (threads) {
         // A private load can block admission if it turns out to read a
         // pthread handle. A known initialized load never needs this cut.
@@ -11822,6 +12462,9 @@ private:
       if (unchanged) st.predicateCounts.clear();
       if (!shared && !unchanged)
         mem.store(st, p, bits, v->getType(), reinterpret_cast<uintptr_t>(w));
+      if (threads && !shared)
+        if (Term tag = copiedProvenance.lookup(v))
+          mem.eventBytes(st, p, std::vector<memory::State::Cell>{{bits, tag}});
       if (threads && !shared && threadUninitialized(v))
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
@@ -12709,9 +13352,11 @@ private:
   std::vector<LockWait> lockWaits;
   Term mainExited;
   std::vector<std::pair<size_t, bool>> mutexUses;
+  DenseSet<size_t> acquisitions, releases;
   std::vector<size_t> mutexDestructions;
   struct MutexAttempt { Term identity, guard, clock; };
   std::vector<MutexAttempt> mutexAttempts;
+  Term defaultThreadStackSize;
   std::vector<SyncObject> syncObjects;
   std::vector<std::pair<size_t, bool>> syncUses;
   struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
@@ -12725,7 +13370,7 @@ private:
   Term threadAttempt;
   memory::State threadInitial;
   struct TimedPointer { Term pointer, guard, clock; };
-  std::vector<TimedPointer> threadHeap, fieldUses;
+  std::vector<TimedPointer> threadHeap, fieldUses, handleCreates;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
   std::vector<std::pair<Term, Term>> threadExitRoots;
@@ -12743,7 +13388,9 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
-  std::vector<std::pair<Term, Term>> threadPointers;
+  struct PublishedPointer { Term guard, pointer, clock; };
+  std::vector<PublishedPointer> threadPointers;
+  DenseMap<const Value *, Term> copiedProvenance;
 
   struct Worker {
     Function *function;

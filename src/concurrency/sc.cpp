@@ -49,54 +49,75 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       begin = end;
     }
   auto require = [&](Term g, Term c) { t.addConstraint(t.lor(t.lnot(g), c)); };
-  // Number event clocks in any interleaving from one, including disabled
-  // events for prefix order. The rank of event i in its chain
-  // is i plus the number of preceding foreign events. These gaps
-  // never decrease. Conversely, any such gaps give strict local order.
-  // Append the thread id to break rank ties without pairwise constraints.
-  // Every interleaving still has a representation using distinct ranks.
-  std::vector<std::vector<Term>> clocks;
-  size_t count = 0;
-  for (const auto &e : events) {
+  // Number event clocks in any interleaving, including disabled events
+  // for prefix order. A clock is a step rank above a fixed slot. A step
+  // is one instruction or a certified mutex section, whose instructions
+  // take consecutive slots in program order. Each thread owns a disjoint
+  // slot range, ordered by thread id, so equal ranks are ordered by thread
+  // without pairwise disequalities and never interleave section interiors.
+  // The rank of step i in its chain is i plus the number of preceding
+  // foreign steps. These gaps never decrease, and any such gaps give strict
+  // program order. Without sections each thread has a single slot.
+  struct Clock { Term time; size_t slot; };
+  struct Chain {
+    std::vector<Clock> clocks;
+    size_t steps = 0, longest = 0;
+  };
+  std::vector<Chain> clocks;
+  size_t count = 0, section = 0;
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto &e = events[i];
     if (clocks.size() <= e.thread)
       clocks.resize(e.thread + 1);
     auto &chain = clocks[e.thread];
-    if (chain.empty() || chain.back() != e.clock) {
-      chain.push_back(e.clock);
+    if (!chain.clocks.empty() && chain.clocks.back().time == e.clock) continue;
+    while (section < ledger.sections.size() && ledger.sections[section].last < i)
+      ++section;
+    size_t slot = 0;
+    if (section < ledger.sections.size() && ledger.sections[section].first < i) {
+      slot = chain.clocks.back().slot + 1;
+    } else {
+      ++chain.steps;
       ++count;
     }
+    chain.longest = std::max(chain.longest, slot + 1);
+    chain.clocks.push_back({e.clock, slot});
   }
+  size_t slots = 0;
+  for (const auto &chain : clocks) slots += chain.longest;
   const unsigned rankBits = std::max(1u, unsigned(std::bit_width(count)));
-  const unsigned threadBits = clocks.empty() ? 0 : std::bit_width(clocks.size() - 1);
-  const unsigned clockBits = rankBits + threadBits;
+  const unsigned slotBits = slots ? std::bit_width(slots - 1) : 0;
+  const unsigned clockBits = rankBits + slotBits;
   // Zero denotes initialization and UINT64_MAX denotes the final state.
   if (clockBits >= 64)
-    throw Unsupported("SC clock too wide for thread and rank");
-  size_t index = 0;
-  for (size_t thread = 0; thread < clocks.size(); ++thread) {
-    const auto &chain = clocks[thread];
-    size_t foreign = count - chain.size();
+    throw Unsupported("SC clock too wide for slot and rank");
+  size_t index = 0, base = 0;
+  for (const auto &chain : clocks) {
+    size_t foreign = count - chain.steps, ordinal = 0;
     unsigned bits = std::bit_width(foreign);
-    Term previous;
-    for (size_t i = 0; i < chain.size(); ++i) {
-      Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
-                      : t.bv(0, rankBits);
-      if (previous)
-        t.addConstraint(t.ule(previous, gap));
-      previous = gap;
-      Term offset = bits ? t.zext(gap, rankBits - bits) : gap;
-      Term rank = t.add(t.bv(i + 1, rankBits), offset);
-      Term clock = threadBits ? t.concat(rank, t.bv(thread, threadBits)) : rank;
-      t.addConstraint(t.eq(chain[i], t.zext(clock, 64 - clockBits)));
+    Term previous, rank;
+    for (auto [time, slot] : chain.clocks) {
+      if (!slot) {
+        Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
+                        : t.bv(0, rankBits);
+        if (previous)
+          t.addConstraint(t.ule(previous, gap));
+        previous = gap;
+        Term offset = bits ? t.zext(gap, rankBits - bits) : gap;
+        rank = t.add(t.bv(++ordinal, rankBits), offset);
+      }
+      Term clock = slotBits ? t.concat(rank, t.bv(base + slot, slotBits)) : rank;
+      t.addConstraint(t.eq(time, t.zext(clock, 64 - clockBits)));
     }
+    base += chain.longest;
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
-  // When both thread ids are known, they decide whether equal ranks
-  // satisfy strict clock order. A symbolic source still needs every bit.
+  // For events of different threads, slot ranges decide whether equal
+  // ranks satisfy strict clock order. A symbolic source still needs every bit.
   auto precedes = [&](const Event &a, const Event &b) {
-    Term x = t.extract(a.clock, clockBits - 1, threadBits);
-    Term y = t.extract(b.clock, clockBits - 1, threadBits);
+    Term x = t.extract(a.clock, clockBits - 1, slotBits);
+    Term y = t.extract(b.clock, clockBits - 1, slotBits);
     return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
   };
   for (auto edge : ledger.edges) {
