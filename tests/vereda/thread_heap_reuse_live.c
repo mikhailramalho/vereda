@@ -7,12 +7,12 @@ int main(void) {
   release_worker_block();
   void *p = malloc(8);
   void *q = malloc(8);
-  // Neither the worker's old capacity nor the later free allows overlap.
+  // A later free cannot allow overlapping live objects.
   if ((uintptr_t)p == (uintptr_t)q) reach_error();
   free(p);
+  void *r = malloc(64);
+  if ((uintptr_t)r == saved && (uintptr_t)q - saved <= 64) reach_error();
   free(q);
-  void *r = malloc(17);
-  if ((uintptr_t)r == saved) reach_error();
   free(r);
   return 0;
 }

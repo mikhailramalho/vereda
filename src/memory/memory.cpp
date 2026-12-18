@@ -109,9 +109,30 @@ Term Memory::bytePtr(Term p, uint64_t i) {
   return advance(p, t.bv(i, ptrBits));
 }
 // Each range grows independently, leaving one-past addresses unique.
-// A reused slot already fits its range and advances neither end.
-void Memory::place(const Object &o, Term reused, Term past) {
+// Reuse may extend beyond the original request. The ordered chain
+// separates fresh placements only, so check reused ranges explicitly.
+void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
+  Term reused = o.reused ? o.reused : t.boolean(false);
+  if (!past)
+    past = t.add(b, o.size);
+  if (reuseFreed && firstHeap < objects.size()) {
+    // Deferred placements can occur in either order. Check a pair when
+    // its second layout is bound, including stacks placed after a reuse.
+    for (size_t id = o.reused ? 1 : firstHeap; id < objects.size(); ++id) {
+      const Object &other = objects[id];
+      if (&other == &o || !other.laidOut || (!o.reused && !other.reused)) continue;
+      Term both = t.land(o.exists, other.exists);
+      if (o.kind == Kind::Heap && other.kind == Kind::Heap) {
+        // The threaded walker checks these pairs in schedule order.
+        if (!lifetimes) continue;
+        both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
+      }
+      Term either = other.reused ? t.lor(reused, other.reused) : reused;
+      Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
+      t.addLayout(t.implies(t.land(both, either), separate));
+    }
+  }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   Term empty = emptyHigh;
   Term room, lowPast;
@@ -140,13 +161,10 @@ void Memory::place(const Object &o, Term reused, Term past) {
   } else {
     room = ordinary();
   }
-  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
-  Term layout = t.lor(reused, fresh);
+  Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
-  if (!past)
-    past = t.add(b, o.size);
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
     lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
@@ -163,7 +181,7 @@ void Memory::ensureLayout(uint64_t id) {
     return;
   Object &o = objects[id];
   o.laidOut = true;
-  place(o, t.boolean(false));
+  place(o);
   if (allBaseRows)
     pinBase(id);
 }
@@ -351,9 +369,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
-  // Keep the vacancy summary in the path state. Each free extends the
-  // capacity array once, rather than rebuilding an offer per old object at
-  // every allocation. A live occupant blocks all offers at its start.
+  // Allocators may round requests up. The requested size of the old
+  // object does not bound what can be allocated at a vacant start.
   bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
   if (reuse && !freed)
     throw Unsupported("address-reusing allocation without a lifetime state");
@@ -364,9 +381,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     defer = false;
   }
   if (reuse) {
-    Term capacity = t.select(freed->freedCapacity, b);
-    Term need = t.add(t.zext(size, 1), t.bv(1, ptrBits + 1));
-    reused = t.land(t.ule(need, capacity),
+    reused = t.land(t.select(freed->freedStarts, b),
                     t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
   }
   if (defer && (!bases || !exposed)) {
@@ -377,7 +392,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
-  place(objects.back(), reused, past);
+  if (!t.isFalse(reused)) objects.back().reused = reused;
+  place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
     pinBase(id);
   if (reuse) {
@@ -1048,7 +1064,7 @@ State Memory::initial(bool environment) {
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
-  st.freedCapacity = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ptrBits + 1));
+  st.freedStarts = t.constArray(s.mkBVSort(ptrBits), t.boolean(false));
   st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
   return st;
 }
@@ -1830,10 +1846,8 @@ void Memory::setLive(State &st, Term p, bool live) {
     if (live)
       continue;
     objects[id].possiblyFreed = true;
-    Term old = t.select(st.freedCapacity, base);
-    Term capacity = t.add(t.zext(objects[id].size, 1), t.bv(1, ptrBits + 1));
-    st.freedCapacity = t.store(st.freedCapacity, base,
-        t.ite(t.land(chosen, t.ugt(capacity, old)), capacity, old));
+    Term old = t.select(st.freedStarts, base);
+    st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
   st.deadThrough = through;
   st.dead = t.store(st.dead, obj, t.boolean(!live));
@@ -3056,7 +3070,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     mergeInit(c, a0, b0, r);
     r.scForwardable = intersectSCForwarding(a0, b0);
     r.dead = t.ite(c, a0.dead, b0.dead);
-    r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
+    r.freedStarts = t.ite(c, a0.freedStarts, b0.freedStarts);
     r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
     r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
     mergePredicateCounts(t, c, a0, b0, r);
@@ -3123,7 +3137,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   mergeInit(c, a, b, r);
   r.scForwardable = intersectSCForwarding(a, b);
   r.dead = t.ite(c, a.dead, b.dead);
-  r.freedCapacity = t.ite(c, a.freedCapacity, b.freedCapacity);
+  r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
   r.heapLive = t.ite(c, a.heapLive, b.heapLive);
   r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
@@ -3155,7 +3169,7 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
     if (s.scForwardable != base.scForwardable ||
         s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
         s.deadThrough != base.deadThrough ||
-        s.freedCapacity != base.freedCapacity || s.heapLive != base.heapLive ||
+        s.freedStarts != base.freedStarts || s.heapLive != base.heapLive ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
@@ -4515,8 +4529,8 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
     }
     if (reuseFreed) {
-      st.freedCapacity = t.symbol("history.capacity#" + std::to_string(fresh++),
-                                  s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ptrBits + 1)));
+      st.freedStarts = t.symbol("history.freed#" + std::to_string(fresh++),
+                                s.mkArraySort(s.mkBVSort(ptrBits), s.mkBoolSort()));
       st.heapLive = t.symbol("history.live#" + std::to_string(fresh++),
                              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
     }

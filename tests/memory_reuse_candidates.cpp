@@ -1,4 +1,4 @@
-// Reuse pruning must retain conditional frees while blocking occupied or undersized starts.
+// Reuse pruning must retain conditional frees while blocking occupied starts.
 #undef NDEBUG
 #include "memory/memory.h"
 #include "solver/solver.h"
@@ -52,7 +52,7 @@ static void aliasesAndJoins(unsigned bits) {
   check(t.land(tookA, t.eq(mem.address(e), mem.address(a))),
         camada::CheckResult::SAT);
 }
-static void zeroCapacity(unsigned bits) {
+static void zeroRequest(unsigned bits) {
   auto solver = solver::create(camada::SolverKind::Bitwuzla);
   assert(solver);
   encode::Terms t(**solver);
@@ -74,12 +74,41 @@ static void zeroCapacity(unsigned bits) {
   auto same = [&](encode::Term p) {
     return t.solverTerm(t.eq(mem.address(p), mem.address(zero)));
   };
-  assert((*solver)->checkSatAssuming({same(larger)}) == camada::CheckResult::UNSAT);
+  assert((*solver)->checkSatAssuming({same(larger)}) == camada::CheckResult::SAT);
   auto reused = heap(0);
   assert((*solver)->checkSatAssuming({same(reused)}) == camada::CheckResult::SAT);
   auto next = heap(0);
   assert((*solver)->checkSatAssuming({t.solverTerm(
       t.eq(mem.address(next), mem.address(reused)))}) == camada::CheckResult::UNSAT);
+}
+static void growAcrossNeighbor(unsigned bits) {
+  auto solver = solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  encode::Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  memory::Memory mem(t, dl);
+  mem.reuseFreed = true;
+  auto st = mem.initial();
+  auto heap = [&](unsigned size) {
+    return mem.allocate(t.bv(size, bits), 16, t.boolean(true), true,
+                        memory::Memory::Kind::Heap, &st);
+  };
+  auto first = heap(16), neighbor = heap(16);
+  mem.free(st, first);
+  auto live = st;
+  auto release = t.symbol("release", (*solver)->mkBoolSort());
+  mem.free(st, neighbor);
+  st = mem.ite(release, st, live);
+  auto larger = heap(64);
+  auto near = t.eq(mem.address(neighbor), t.add(mem.address(first), t.bv(32, bits)));
+  auto grew = t.land(near, t.eq(mem.address(first), mem.address(larger)));
+  auto check = [&](encode::Term guard, camada::CheckResult expected) {
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.land(grew, guard))}) == expected);
+  };
+  check(t.lnot(release), camada::CheckResult::UNSAT);
+  check(release, camada::CheckResult::SAT);
+  auto next = heap(8);
+  check(t.eq(mem.address(next), mem.address(neighbor)), camada::CheckResult::UNSAT);
 }
 // The first ordinary object can occur on either side of a low heap
 // allocation, depending on which earlier allocations actually existed.
@@ -118,7 +147,8 @@ int main() {
   for (unsigned bits : {32u, 64u}) {
     firstOrdinary(bits);
     aliasesAndJoins(bits);
-    zeroCapacity(bits);
+    zeroRequest(bits);
+    growAcrossNeighbor(bits);
     auto solver = solver::create(camada::SolverKind::Bitwuzla);
     assert(solver);
     encode::Terms t(**solver);
@@ -158,7 +188,7 @@ int main() {
     auto extra = heap(4, joined);
     check(t.eq(mem.address(extra), mem.address(live)), camada::CheckResult::UNSAT);
     check(t.eq(mem.address(extra), mem.address(again)), camada::CheckResult::UNSAT);
-    // Capacity survives a smaller occupant, and snapshots keep their vacancy.
+    // A smaller occupant and a later release still allow another reuse.
     auto vacant = joined;
     mem.free(vacant, extra);
     auto smaller = heap(4, vacant);

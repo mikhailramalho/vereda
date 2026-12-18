@@ -3260,25 +3260,27 @@ public:
       }
       return dead;
     };
-    // The first occupant reserves a fresh block. Every later occupant at
-    // that start needs a released block large enough, and *all* earlier
-    // occupants must be dead. A smaller reuse preserves the original capacity.
+    // The earliest occupant reserves a fresh start. Reuse can extend
+    // beyond its original size, but every overlapping earlier allocation
+    // (including its one-past address) must already have been released.
     for (const auto &heap : threadHeap) {
       if (!heap.reused) continue;
-      Term fits = t.boolean(false);
+      Term reused = t.boolean(false);
       if (!threadFrees.empty()) {
+        Term start = mem.address(heap.pointer);
+        Term past = t.add(start, mem.size(mem.object(heap.pointer)));
         for (const auto &old : threadHeap) {
           if (&old == &heap) continue;
-          Term same = t.eq(mem.address(old.pointer), mem.address(heap.pointer));
-          Term prior = t.land(t.land(heap.guard, old.guard),
-                              t.land(same, t.ule(old.clock, heap.clock)));
+          Term prior = t.land(t.land(heap.guard, old.guard), t.ule(old.clock, heap.clock));
+          Term base = mem.address(old.pointer);
+          Term end = t.add(base, mem.size(mem.object(old.pointer)));
+          Term overlap = t.land(t.ule(start, end), t.ule(base, past));
           // A valid free strictly follows its allocation, excluding ties.
-          threadRequire(prior, released(old.pointer, heap.clock, true));
-          Term enough = t.ule(mem.size(mem.object(heap.pointer)), mem.size(mem.object(old.pointer)));
-          fits = t.lor(fits, t.land(prior, enough));
+          threadRequire(t.land(prior, overlap), released(old.pointer, heap.clock, true));
+          reused = t.lor(reused, t.land(prior, t.eq(start, base)));
         }
       }
-      t.addConstraint(t.eq(heap.reused, fits));
+      t.addConstraint(t.eq(heap.reused, reused));
     }
     for (const auto &f : threadFrees) {
       Term valid = mem.equal(f.pointer, mem.null());

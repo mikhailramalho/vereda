@@ -1,8 +1,8 @@
 // RUN: --unwind 3
 // RUN: -m32 --unwind 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Only a freed object's address is taken again (#753): live objects, a
-// larger object after a free, and a local never get it.
+// A larger allocation can reuse the start, but must miss both an
+// existing live neighbor and a local laid out later.
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -14,9 +14,12 @@ int main(void) {
   assert((intptr_t)a != (intptr_t)b);
   intptr_t old = (intptr_t)a;
   free(a);
-  char *big = malloc(8);
+  char *big = malloc(64);
   char local[4];
-  assert(!big || (intptr_t)big != old);
+  if (big && (intptr_t)big == old) {
+    assert((uintptr_t)b - (uintptr_t)big > 64);
+    assert((uintptr_t)local - (uintptr_t)big > 64);
+  }
   assert((intptr_t)local != old && (intptr_t)local != (intptr_t)b);
   free(b);
   free(big);
