@@ -1546,7 +1546,222 @@ public:
     return allowed;
   }
 
+  // Key identities are process-wide. Only the guarded value is reset when
+  // the walker advances to the next thread.
+  struct SpecificKey {
+    Term id, value, created;
+    size_t creation;
+    Function *destructor;
+  };
+  struct KeyUse {
+    Term id, generation, live;
+    size_t event, known;
+    bool erase;
+  };
+  std::vector<SpecificKey> keys;
+  std::vector<KeyUse> keyUses;
+  std::vector<std::pair<Term, Term>> specificBlocks;
+  bool destroyingKeys = false, specificWritten = false;
+
+  // Creation and deletion across threads must be ordered by the schedule,
+  // even if the SC encoder otherwise permits tied instruction clocks.
+  void resolveKeys() {
+    SmallVector<const KeyUse *, 4> deletes;
+    for (auto &use : keyUses)
+      if (use.erase) deletes.push_back(&use);
+    auto ordered = [&](size_t a, size_t b) {
+      auto &x = events.events[a], &y = events.events[b];
+      if (x.thread != y.thread)
+        threadRequire(t.land(x.guard, y.guard), t.lnot(t.eq(x.clock, y.clock)));
+    };
+    auto alive = [&](const SpecificKey &key, size_t event) {
+      ordered(key.creation, event);
+      Term start = events.events[key.creation].clock, end = events.events[event].clock;
+      Term active = t.land(key.created, t.ult(start, end));
+      for (auto *del : deletes) {
+        if (del->event == event) continue;
+        const auto &removed = events.events[del->event];
+        Term between = t.land(t.ult(start, removed.clock), t.ult(removed.clock, end));
+        Term same = t.land(removed.guard, t.eq(key.id, del->id));
+        active = t.land(active, t.lnot(t.land(same, between)));
+      }
+      return active;
+    };
+
+    // With one allocator and no deletions the table is a dense prefix.
+    // Otherwise the lowest free index is unoccupied and equals the
+    // number of live slots below it. Slot 1024 denotes exhaustion.
+    // The prefix also covers deletions in workers spawned after setup.
+    size_t denseEnd = events.events.size();
+    if (!keys.empty()) {
+      unsigned owner = events.events[keys.front().creation].thread;
+      for (auto &key : keys)
+        if (events.events[key.creation].thread != owner) denseEnd = 0;
+      for (auto *del : deletes) {
+        size_t event = del->event;
+        unsigned thread = events.events[event].thread;
+        while (thread && thread != owner) {
+          event = workers[thread - 1].create;
+          thread = workers[thread - 1].parent;
+        }
+        denseEnd = thread == owner ? std::min(denseEnd, event) : 0;
+      }
+    }
+    Term count = t.bv(0, 32);
+    for (auto &key : keys) {
+      auto &at = events.events[key.creation];
+      if (key.creation < denseEnd) {
+        threadRequire(at.guard, t.eq(key.id, count));
+        count = t.ite(key.created, t.add(count, t.bv(1, 32)), count);
+        continue;
+      }
+      Term below = t.bv(0, 32);
+      threadRequire(at.guard, t.ule(key.id, t.bv(1024, 32)));
+      for (auto &other : keys) {
+        if (&other == &key) continue;
+        Term active = alive(other, key.creation);
+        threadRequire(t.land(at.guard, active), t.lnot(t.eq(key.id, other.id)));
+        Term lower = t.land(active, t.ult(other.id, key.id));
+        below = t.add(below, t.ite(lower, t.bv(1, 32), t.bv(0, 32)));
+      }
+      threadRequire(at.guard, t.eq(key.id, below));
+    }
+    for (auto &use : keyUses) {
+      const auto &at = events.events[use.event];
+      for (auto *del : deletes) ordered(use.event, del->event);
+      Term live = t.boolean(false);
+      for (size_t i = 0; i < use.known; ++i) {
+        Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
+        Term same = t.eq(use.generation, t.bv(i, 32));
+        if (!use.live) threadRequire(t.land(at.guard, match), same);
+        live = t.lor(live, t.land(match, same));
+      }
+      if (use.live)
+        threadRequire(at.guard, t.eq(use.live, live));
+      else
+        synchronizationInvalid.push_back(t.land(at.guard, t.lnot(live)));
+    }
+  }
+
+  Term keyCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    bool create = name == "pthread_key_create", set = name == "pthread_setspecific";
+    bool get = name == "pthread_getspecific";
+    auto *type = Type::getInt32Ty(c.getContext());
+    if (c.arg_size() != (create || set ? 2u : 1u) ||
+        !(get ? c.getType()->isPointerTy() : c.getType() == type) ||
+        !(create ? c.getArgOperand(0)->getType()->isPointerTy()
+                 : c.getArgOperand(0)->getType() == type) ||
+        ((create || set) && !c.getArgOperand(1)->getType()->isPointerTy()))
+      throw Unsupported("invalid pthread key signature");
+    Term arg = enc.value(c.getArgOperand(0));
+    Term result = get ? mem.null() : t.bv(0, 32);
+    // glibc embeds slots 0..31 in the thread descriptor. A non-null
+    // write to an absent second-level block can fail with ENOMEM. Blocks
+    // persist across key deletion and are private to the calling thread.
+    Term id, success = t.boolean(true);
+    if (create) {
+      id = enc.fresh(type, "sc_key");
+      success = t.ult(id, t.bv(1024, 32));
+      result = t.ite(success, result, t.bv(11, 32)); // EAGAIN
+    } else if (set) {
+      Term block = t.extract(arg, 31, 5);
+      Term present = t.ult(arg, t.bv(32, 32));
+      for (auto [other, allocated] : specificBlocks)
+        present = t.lor(present, t.land(allocated, t.eq(block, other)));
+      Term nonnull = t.lnot(mem.equal(enc.value(c.getArgOperand(1)), mem.null()));
+      Term need = t.land(nonnull, t.lnot(present));
+      success = t.lor(t.lnot(need), enc.fresh(Type::getInt1Ty(c.getContext()), "sc_key_alloc"));
+      specificBlocks.emplace_back(block, t.land(guard, t.land(need, success)));
+      result = t.ite(success, result, t.bv(12, 32)); // ENOMEM
+    }
+    Term update = t.land(guard, success);
+    if (create) {
+      auto *callback = c.getArgOperand(1)->stripPointerCasts();
+      auto *fn = dyn_cast<Function>(callback);
+      if (destroyingKeys || (!isa<ConstantPointerNull>(callback) &&
+          (!fn || fn->isDeclaration() || !fn->getReturnType()->isVoidTy() ||
+           fn->arg_size() != 1 || !fn->getArg(0)->getType()->isPointerTy())))
+        throw Unsupported("dynamic pthread key destructor or creation during cleanup");
+      keys.push_back({id, mem.null(), update, currentEvent, fn});
+      accessChecks(c, update, arg, type, st);
+      if (privateAddress(arg)) {
+        memory::State written = st;
+        mem.store(written, arg, id, type);
+        st = mem.merge({{success, &written}, {t.lnot(success), &st}});
+      } else {
+        threadAccess(c, arg, type, id, true, update, st);
+      }
+    } else {
+      Term generation = enc.fresh(type, "sc_key_generation");
+      keyUses.push_back({arg, generation, {}, currentEvent, keys.size(), !get && !set});
+      for (size_t i = 0; i < keys.size(); ++i) {
+        auto &key = keys[i];
+        Term same = t.eq(generation, t.bv(i, 32));
+        if (get) result = t.ite(same, key.value, result);
+        if (set) key.value = t.ite(t.land(update, same), enc.value(c.getArgOperand(1)), key.value);
+      }
+      specificWritten |= set;
+    }
+    enc.bind(&c, result);
+    return guard;
+  }
+
+  Term destroyKeys(Term guard) {
+    SmallVector<SpecificKey *, 4> callbacks;
+    for (auto &key : keys)
+      if (key.destructor) callbacks.push_back(&key);
+    destroyingKeys = true;
+    // POSIX leaves the order unspecified. A fresh permutation per pass
+    // visits each key once, reading its current value at the point of use.
+    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
+    auto &ctx = threadMain->getContext();
+    for (unsigned pass = 0; pass < 4 && specificWritten && !t.isFalse(guard); ++pass) {
+      specificWritten = false;
+      SmallVector<Term, 4> ranks;
+      for (size_t i = 0; i < callbacks.size(); ++i) {
+        Term rank = callbacks.size() == 1 ? t.bv(0, 32) :
+            enc.fresh(Type::getInt32Ty(ctx), "sc_key_rank");
+        t.addConstraint(t.ult(rank, t.bv(callbacks.size(), 32)));
+        for (Term other : ranks) t.addConstraint(t.lnot(t.eq(rank, other)));
+        ranks.push_back(rank);
+      }
+      for (size_t slot = 0; slot < callbacks.size(); ++slot) {
+        for (size_t i = 0; i < callbacks.size(); ++i) {
+          auto &key = *callbacks[i];
+          Term value = key.value;
+          Term visit = t.land(guard, t.land(t.eq(ranks[i], t.bv(slot, 32)),
+                                           t.lnot(mem.equal(value, mem.null()))));
+          if (t.isFalse(visit)) continue;
+          Term live = enc.fresh(Type::getInt1Ty(ctx), "sc_key_live");
+          size_t index = events.events.size();
+          keyUses.push_back({key.id, t.bv(&key - keys.data(), 32), live,
+                             index, keys.size(), false});
+          events.events.push_back({concurrency::Event::Local, trace.thread, index,
+              visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
+          Term invoke = t.land(visit, live);
+          key.value = t.ite(invoke, mem.null(), value);
+          auto mark = enc.markBindings();
+          enc.facts = {};
+          enc.bind(key.destructor->getArg(0), value);
+          Frame result = function(*key.destructor, invoke, threadInitial);
+          enc.restoreBindings(mark);
+          guard = t.land(guard, t.lnot(invoke));
+          for (auto &arrival : result.returns) guard = t.lor(guard, arrival.guard);
+        }
+      }
+    }
+    specificBlocks.clear();
+    destroyingKeys = specificWritten = false;
+    for (auto &key : keys) key.value = mem.null();
+    return guard;
+  }
+
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (is_contained<StringRef>({"pthread_key_create", "pthread_key_delete",
+                                 "pthread_getspecific", "pthread_setspecific"}, name))
+      return keyCall(c, name, guard, st);
+    if (name == "pthread_exit" && destroyingKeys)
+      throw Unsupported("pthread_exit during key destruction");
     if (name == "pthread_exit")
       for (const Caller &caller : callStack)
         if (const Function *f = ir::calledFunction(*caller.state.call);
@@ -1967,6 +2182,7 @@ public:
     for (const auto &r : threadReturns)
       mainExited = t.lor(mainExited, r.guard);
     threadReturns.clear();
+    mainExited = destroyKeys(mainExited);
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
       trace.thread = index + 1;
@@ -1989,6 +2205,7 @@ public:
         t.addConstraint(t.lor(t.lnot(r.guard), t.eq(value, r.value)));
       }
       threadReturns.clear();
+      returned = destroyKeys(returned);
       size_t end = events.events.size();
       Term clock = enc.fresh(Type::getInt64Ty(worker.function->getContext()), "sc_end");
       events.events.push_back({concurrency::Event::End, trace.thread, end, returned, clock});
@@ -2163,6 +2380,7 @@ public:
                         t.eq(resume.choice, other.choice));
         }
     }
+    resolveKeys();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
@@ -8165,7 +8383,7 @@ private:
               t.land(guard, escaped), {ret, nullptr});
         guard = t.land(guard, t.lnot(escaped));
       }
-      if (threads && stack.size() == 1) {
+      if (threads && stack.size() == 1 && !destroyingKeys) {
         if (!trace.thread) processExits.push_back(currentEvent);
         else if (v) undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(v))));
