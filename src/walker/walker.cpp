@@ -610,6 +610,7 @@ public:
     return type && type->hasName() &&
         (type->getName().ends_with("pthread_mutex_t") ||
          type->getName().ends_with("pthread_mutexattr_t") ||
+         type->getName().ends_with("pthread_attr_t") ||
          type->getName().ends_with("pthread_cond_t") ||
          type->getName().ends_with("pthread_barrier_t") ||
          type->getName().ends_with("sem_t"));
@@ -752,6 +753,64 @@ public:
     else if (!threadProves(guard, mem.readable(st, p, found->bytes)))
       throw Unsupported("synchronization storage is no longer live");
     return &*found;
+  }
+
+  // Attribute state belongs to the creator's object, not to the worker.
+  // Keep lifetime in SC state so conditional init/destroy cannot be forgotten.
+  Term threadAttribute(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (!is_contained<StringRef>({"pthread_create", "pthread_attr_init", "pthread_attr_destroy",
+          "pthread_attr_setdetachstate", "pthread_attr_setscope", "pthread_attr_setinheritsched",
+          "pthread_attr_getstacksize", "pthread_attr_setstacksize"}, name))
+      throw Unsupported("unsupported thread attribute operation");
+    bool snapshot = name == "pthread_create";
+    bool init = name == "pthread_attr_init";
+    bool destroy = name == "pthread_attr_destroy";
+    bool get = name == "pthread_attr_getstacksize";
+    if (!c.getType()->isIntegerTy(32) ||
+        c.arg_size() != (snapshot ? 4u : init || destroy ? 1u : 2u) ||
+        !c.getArgOperand(snapshot ? 1 : 0)->getType()->isPointerTy() ||
+        (!snapshot && !init && !destroy &&
+         (get ? !c.getArgOperand(1)->getType()->isPointerTy()
+              : !c.getArgOperand(1)->getType()->isIntegerTy(
+                    name == "pthread_attr_setstacksize" ? mem.pointerBits() : 32))))
+      throw Unsupported("invalid thread attribute signature");
+    Term p = enc.value(c.getArgOperand(snapshot ? 1 : 0));
+    auto *attr = synchronizationObject(c, p, "pthread_attr_t", init, guard, st);
+    if (!defaultThreadStackSize)
+      defaultThreadStackSize = t.symbol("sc_default_stack_size", s.mkBVSort(mem.pointerBits()));
+    size_t index = syncRead(attr->identity, t.bv(0, 64), guard, trace.clock);
+    auto &e = events.events[index];
+    synchronizationInvalid.push_back(t.land(guard,
+        t.lnot(t.eq(e.value, t.bv(init ? 0 : 1, 64)))));
+    if (snapshot) return guard;
+    if (init || destroy) {
+      e.kind = concurrency::Event::RMW;
+      e.readValue = e.value;
+      e.value = t.bv(init ? 1 : 0, 64);
+    } else if (get) {
+      auto *ty = IntegerType::get(c.getContext(), mem.pointerBits());
+      Term output = enc.value(c.getArgOperand(1));
+      if (!privateAddress(output)) throw Unsupported("thread attribute output needs private storage");
+      for (const auto &object : syncObjects)
+        if (!threadProves(guard, t.lnot(t.eq(mem.object(output), object.object))))
+          throw Unsupported("thread attribute output overlaps opaque storage");
+      for (Term handle : threadHandles)
+        if (!threadProves(guard, t.lnot(t.eq(mem.object(output), mem.object(handle)))))
+          throw Unsupported("thread attribute output overlaps a pthread handle");
+      accessChecks(c, guard, output, ty, st);
+      Term size = defaultThreadStackSize;
+      t.addConstraint(t.ule(t.bv(16384, mem.pointerBits()), size));
+      mem.store(st, output, size, ty);
+    } else {
+      Term value = enc.value(c.getArgOperand(1));
+      Term expected = name == "pthread_attr_setstacksize"
+          ? defaultThreadStackSize
+          : t.bv(0, value.width());
+      if (!threadProves(guard, t.eq(value, expected)))
+        throw Unsupported("nondefault or unproven thread attribute value");
+    }
+    enc.bind(&c, t.bv(0, 32));
+    return guard;
   }
 
   // Linux mutex types are NORMAL (0), RECURSIVE (1) and ERRORCHECK (2).
@@ -1560,6 +1619,8 @@ public:
       return mutexCall(c, name, guard, st);
     if (name.starts_with("pthread_rwlock_"))
       return rwlockCall(c, name, guard);
+    if (name.starts_with("pthread_attr_"))
+      return threadAttribute(c, name, guard, st);
     if (name == "pthread_create") {
       if (c.arg_size() != 4)
         throw Unsupported("invalid pthread_create signature");
@@ -1568,9 +1629,10 @@ public:
           !worker->getArg(0)->getType()->isPointerTy() ||
           !worker->getReturnType()->isPointerTy() ||
           is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
-                                  worker->getName()) ||
-          !t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
+                                  worker->getName()))
         throw Unsupported("unresolved worker or pthread attributes");
+      if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
+        threadAttribute(c, name, guard, st);
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
       const APInt *handleSize = t.constant(mem.size(mem.object(handle)));
@@ -12564,6 +12626,7 @@ private:
   std::vector<size_t> mutexDestructions;
   struct MutexAttempt { Term identity, guard, clock; };
   std::vector<MutexAttempt> mutexAttempts;
+  Term defaultThreadStackSize;
   std::vector<SyncObject> syncObjects;
   std::vector<std::pair<size_t, bool>> syncUses;
   struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
