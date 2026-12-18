@@ -10400,7 +10400,7 @@ private:
       bool other = false, reads = false;
       unsigned arg = 0;
       // An asm goto may leave by a label (ir::registerOnlyAsm).
-      if (!isa<CallInst>(c))
+      if (!isa<CallInst>(c) || c.getMetadata("vereda.asm.undeclared.write"))
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
       for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
         if (ci.Type == InlineAsm::isLabel)
