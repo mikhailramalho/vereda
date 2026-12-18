@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "ir/load.h"
 #include "ir/mutex.h"
 #include "ir/callee.h"
 #include "util/assert.h"
@@ -47,11 +48,6 @@ using vereda::encode::Term;
 using vereda::Unsupported;
 
 namespace vereda::walker {
-
-bool hasThreads(const llvm::Module &module) {
-  const llvm::Function *spawn = module.getFunction("pthread_create");
-  return spawn && !spawn->use_empty();
-}
 
 bool usesSynchronization(const llvm::Module &module) {
   // A single thread still needs the synchronization ledger for mutex calls.
@@ -524,8 +520,7 @@ public:
         trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
     // A summary writes the whole array at once, which another thread could
     // see half written.
-    const Function *spawn = m.getFunction("pthread_create");
-    threads = (opts.deadlockCheck || (spawn && !spawn->use_empty())) && !opts.sequentialThreadPrefix;
+    threads = (opts.deadlockCheck || ir::needsThreadModel(m)) && !opts.sequentialThreadPrefix;
     mutexOnly = !threads && usesSynchronization(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
