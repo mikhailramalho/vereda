@@ -2587,6 +2587,7 @@ public:
         if (!threadProves(guard, readable))
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
       }
+      threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       // Split on the same address-taken functions as indirect calls. The
@@ -2719,8 +2720,12 @@ public:
       if (const auto *store = dyn_cast<StoreInst>(user);
           store && store->getValueOperand() == value) {
         for (auto [written, address] : threadStores)
-          if (written == store && !is_contained(threadHandles, address))
-            threadHandles.push_back(address);
+          if (written == store) {
+            // Copies can outlive the create path at the destination cell.
+            // Keep their byte protection conservative even for private stores.
+            threadHandleGuards.emplace_back(address, t.boolean(true));
+            if (!is_contained(threadHandles, address)) threadHandles.push_back(address);
+          }
         // The fixed point visits loads of the copied cell. Other fields of
         // the same struct or table can still contain ordinary numeric data.
         continue;
@@ -3663,13 +3668,27 @@ public:
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
       for (Term handle : threadHandles) {
+        Term active = t.boolean(false);
+        for (auto [cell, guard] : threadHandleGuards)
+          if (cell == handle) active = t.lor(active, guard);
+        // Copied identities without a create at this address remain audited
+        // conservatively, including private cells outside the SC ledger.
+        if (none_of(threadHandleGuards, [&](auto entry) { return entry.first == handle; }))
+          active = t.boolean(true);
         if ((access.pointer == handle || indirectHandles.contains(access.inst)) &&
             access.bytes == mem.pointerBits() / 8) continue;
         Term off = mem.offset(access.pointer), begin = mem.offset(handle);
         Term overlap = t.land(t.eq(mem.object(access.pointer), mem.object(handle)),
             t.land(t.ult(off, t.add(begin, t.bv(mem.pointerBits() / 8, mem.pointerBits()))),
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
-        valid = t.land(valid, t.lnot(overlap));
+        // Different symbolic instances of an audited handle access may name
+        // the same whole cell. Partial aliases still cannot expose its bytes.
+        bool handleAccess = seen.contains(access.inst) ||
+            (isa<CallBase>(access.inst) && ir::calledFunction(*cast<CallBase>(access.inst)) &&
+             ir::calledFunction(*cast<CallBase>(access.inst))->getName() == "pthread_create");
+        if (handleAccess && access.bytes == mem.pointerBits() / 8)
+          overlap = t.land(overlap, t.lnot(mem.equal(access.pointer, handle)));
+        valid = t.land(valid, t.lnot(t.land(active, overlap)));
       }
       for (auto [mutex, identity] : mutexObjects)
         if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
@@ -3726,15 +3745,15 @@ public:
     // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
     for (Term condition : llvm::reverse(pointerInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared pointer escape");
     for (Term condition : llvm::reverse(heapInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared heap access");
     for (Term condition : llvm::reverse(handleInvalid))
       rejectInvalid(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid synchronization, shared storage or initialization");
     for (Term condition : atomicInvalid)
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid atomic end or thread exit inside an atomic section");
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -7009,13 +7028,15 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false;
+    bool readsInLatch = false, onlySCLoads = true;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
       for (Instruction &i : *bb) {
         if (auto *load = dyn_cast<LoadInst>(&i)) {
           reads = true;
+          onlySCLoads &= load->getOrdering() == AtomicOrdering::SequentiallyConsistent &&
+                         load->getSyncScopeID() == SyncScope::System;
           readsInLatch |= bb == latch;
           auto *global = dyn_cast<GlobalVariable>(load->getPointerOperand());
           if (!global || !global->hasInitializer() ||
@@ -7046,7 +7067,13 @@ private:
           return false;
         }
       }
-    if (sync.empty() && l->getExitingBlock() != l->getHeader())
+    // For a read-only SC poll, the first traversal keeps every
+    // short-circuit exit and the schedule between its loads. A failed
+    // traversal changes no state, so other threads can take the same
+    // steps before the retained test. A CAS still needs its success
+    // edge to leave directly from the header.
+    if (sync.empty() && l->getExitingBlock() != l->getHeader() &&
+        !(threads && reads && onlySCLoads && !cas))
       return 0;
     if (cas) {
       auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
@@ -10386,7 +10413,7 @@ private:
       bool other = false, reads = false;
       unsigned arg = 0;
       // An asm goto may leave by a label (ir::registerOnlyAsm).
-      if (!isa<CallInst>(c))
+      if (!isa<CallInst>(c) || c.getMetadata("vereda.asm.undeclared.write"))
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
       for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
         if (ci.Type == InlineAsm::isLabel)
@@ -14939,6 +14966,7 @@ private:
   struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid, handleInvalid;
+  std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
   Term scanArgc;
