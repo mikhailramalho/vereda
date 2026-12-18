@@ -3403,6 +3403,53 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   return true;
 }
 
+// Whether code only moves the CPU's interrupt flag through registers and the
+// stack below the stack pointer: pushf with pop saves it, push with popf
+// restores it, cli and sti clear and set it. Each pthread has its own flags,
+// so such an asm touches no shared state; a "memory" clobber on it is only a
+// compiler barrier. Pushes and pops must balance; operands are registers,
+// asm operands or immediates, never memory.
+static bool flagsOnly(StringRef code) {
+  SmallVector<StringRef, 4> insts;
+  code.split(insts, " ; ");
+  int depth = 0;
+  for (StringRef inst : insts) {
+    auto [mn, op] = inst.split(' ');
+    bool reg = !op.contains('(') && (op.starts_with("$") || op.starts_with("%"));
+    if ((is_contained({"pushf", "pushfl", "pushfq"}, mn) && op.empty()) ||
+        (is_contained({"push", "pushl", "pushq"}, mn) && reg))
+      ++depth;
+    else if ((is_contained({"popf", "popfl", "popfq"}, mn) && op.empty()) ||
+             (is_contained({"pop", "popl", "popq"}, mn) && reg)) {
+      if (depth-- == 0)
+        return false;
+    } else if (!is_contained({"cli", "sti"}, mn) || !op.empty())
+      return false;
+  }
+  return !code.empty() && depth == 0;
+}
+
+// Whether c is the kernel's paravirt call through one of pv_irq_ops' first
+// four slots (save_fl, restore_fl, irq_disable, irq_enable), the paravirt
+// form of the flag code above. callsOutside must still prove that the slot
+// holds no program code.
+static bool irqFlagsCall(const CallInst *c, StringRef code) {
+  unsigned n;
+  if (!code.consume_front("call *$") || code.getAsInteger(10, n))
+    return false;
+  Type *ty = c->getType();
+  unsigned outputs = ty->isVoidTy() ? 0 : ty->isStructTy() ? ty->getStructNumElements() : 1;
+  if (n < outputs || n - outputs >= c->arg_size() ||
+      !c->getArgOperand(n - outputs)->getType()->isPointerTy())
+    return false;
+  const DataLayout &dl = c->getDataLayout();
+  APInt offset(dl.getIndexTypeSizeInBits(c->getArgOperand(n - outputs)->getType()), 0);
+  auto *g = dyn_cast<GlobalVariable>(
+      c->getArgOperand(n - outputs)->stripAndAccumulateConstantOffsets(dl, offset, true));
+  return g && g->getName() == "pv_irq_ops" && g->isDeclaration() &&
+         offset.ult(4 * dl.getPointerSize());
+}
+
 // VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
 // scalars with the host. START resets ownership, and LOCK/UNLOCK lend pages;
 // they retain the memory clobber until their guest-memory effects are modeled.
@@ -3908,6 +3955,26 @@ static void lowerInlineAsm(Module &m) {
           ia->getFunctionType(), ia->getAsmString(),
           "={ax},={cx},={dx},={bx},0,1,2,3,~{dirflag},~{fpsr},~{flags}",
           ia->hasSideEffects(), ia->isAlignStack(), ia->getDialect(), ia->canThrow()));
+    } else if (startsThreads(m) &&
+               ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
+                (irqFlagsCall(c, code) && !StringRef(shape).contains("*m") &&
+                 callsOutside(c, code, kinds, operands)))) {
+      // Per-thread flag state only: drop the barrier, keep register outputs.
+      // The one memory output pushf ; pop may have becomes a plain store.
+      // A paravirt call reaches no program code (callsOutside).
+      if (shape == "=*m") {
+        auto *saved = InlineAsm::get(FunctionType::get(c->getParamElementType(0), false),
+                                     ia->getAsmString(), "=r", true);
+        b.CreateStore(b.CreateCall(saved), c->getArgOperand(0));
+        r = PoisonValue::get(ty);
+      } else if (ty->isVoidTy())
+        r = PoisonValue::get(ty);
+      else {
+        c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
+                                           ia->hasSideEffects(), ia->isAlignStack(),
+                                           ia->getDialect(), ia->canThrow()));
+      }
     } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
@@ -6833,14 +6900,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         bool assembly = call && call->isInlineAsm() &&
             !(isa<CallInst>(call) && call->arg_empty() && call->getType()->isVoidTy() &&
               cast<InlineAsm>(call->getCalledOperand())->getAsmString().empty());
-        // Known bit idioms are lowered later, after optimization. Anything
-        // left as assembly is still refused by the threaded walker.
-        if (assembly) {
+        // Known bit idioms, BUG()'s trap and per-thread interrupt flag code
+        // are lowered later, after optimization. Anything left as assembly
+        // that may touch memory is still refused by the threaded walker.
+        if (assembly && isa<CallInst>(call)) {
           unsigned bits;
           std::string code = inlineInstructions(
               cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
           if (StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
-              StringRef(code).starts_with("btc "))
+              StringRef(code).starts_with("btc ") || code == "ud2" || flagsOnly(code) ||
+              irqFlagsCall(cast<CallInst>(call), code))
             assembly = false;
         }
         if (atomic || assembly ||

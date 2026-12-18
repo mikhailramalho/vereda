@@ -9517,12 +9517,12 @@ private:
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
     if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
-      if (threads)
-        throw Unsupported("inline assembly in threaded program");
       if (mutexOnly)
         throw Unsupported("inline assembly with synchronization ledger");
       SmallVector<Term, 8> written;
-      bool other = false;
+      // An asm with no memory operand and no "memory" clobber only sets its
+      // registers, which each thread has its own of: no SC event.
+      bool other = false, reads = false;
       unsigned arg = 0;
       // An asm goto may leave by a label (ir::registerOnlyAsm).
       if (!isa<CallInst>(c))
@@ -9536,9 +9536,12 @@ private:
         }
         if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
           written.push_back(enc.value(c.getArgOperand(arg)));
+        reads |= ci.isIndirect;
         if (ci.isIndirect || ci.Type == InlineAsm::isInput)
           ++arg;
       }
+      if (threads && (other || reads))
+        throw Unsupported("inline assembly in threaded program");
       if (other || !written.empty()) {
         if (accessChecked())
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
