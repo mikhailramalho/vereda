@@ -21,6 +21,3 @@ int main() {
 }
 // Imported from ESBMC regression/esbmc-unix2/00_mpor1
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
