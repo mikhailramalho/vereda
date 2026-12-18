@@ -175,6 +175,7 @@ bool eraseTotalSynchronization(Function &f) {
 }
 
 namespace {
+struct HistoricalObservationRefused {};
 
 // Test an interval on each possible value of a merged cell. Literal
 // assignments in the interval then fold to true, leaving only the paths
@@ -8928,11 +8929,35 @@ private:
         }
         Term missed = t.land(guard, opaque);
         if (!t.isFalse(missed)) {
-          // Remember an uncovered first hypothesis separately. Its
-          // ordinary coverage claim remains mandatory at every depth.
-          if (auto *tr = opts.candidateTransition;
-              tr && opts.induction == 1 && assumingIteration && !tr->missingHistory && !unreachable(missed))
+          auto *tr = opts.candidateTransition;
+          auto refuse = [&] {
             tr->missingHistory = true;
+            // Dump modes bypass the driver's early refusal. They must still
+            // see a mandatory cut rather than prove the unfinished walk.
+            claim(checks::Property::Unwinding, ir::location(inst),
+                  "historical observation is not modeled for the selected "
+                  "property",
+                  "", 0, t.boolean(true), {&inst, &historyCheck});
+            util::info() << "Inductive step k = " << opts.induction
+                         << " inconclusive\n";
+            util::info() << "Historical observation is not modeled for the "
+                            "selected property\n";
+            throw HistoricalObservationRefused{};
+          };
+          // Non-reachability properties need per-generation size, lifetime
+          // or contents, which this transition does not carry. An incremental
+          // step can stop immediately; the exact base remains useful.
+          if (incremental && tr && opts.property != Property::UnreachCall)
+            refuse();
+          // Reachability retains the existing feasibility test and all its
+          // covered observations. Once a first hypothesis needs an uncovered
+          // identity, continuing the walk cannot make the step usable.
+          if (tr && opts.induction == 1 && assumingIteration &&
+              !tr->missingHistory && !unreachable(missed)) {
+            tr->missingHistory = true;
+            if (incremental)
+              refuse();
+          }
           claim(checks::Property::Unwinding, ir::location(inst),
                 "historical allocation identity needed", "", 0, missed, {&inst, &historyCheck});
           guard = t.land(guard, t.lnot(opaque));
@@ -13896,6 +13921,7 @@ std::shared_ptr<TransitionAnalysis> transitionAnalysis(
 struct Incremental::Impl {
   Function &entry;
   Walk walk;
+  bool historicalRefusal = false;
   Impl(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
        checks::Checks &checks, Trace &trace)
       : entry(entry), walk(*entry.getParent(), opts, enc, mem, checks, trace, true) {}
@@ -13907,13 +13933,19 @@ Incremental::Incremental(Function &entry, const Options &opts, encode::Encoder &
 
 Incremental::~Incremental() = default;
 
-bool Incremental::resumable() const { return impl->walk.resumable(); }
+bool Incremental::resumable() const {
+  return !impl->historicalRefusal && impl->walk.resumable();
+}
 
 Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold) {
+  if (impl->historicalRefusal)
+    return Error::success();
   try {
     impl->walk.advance(impl->entry, bound, onFold);
     impl->walk.finishLeaks();
     impl->walk.report();
+  } catch (const HistoricalObservationRefused &) {
+    impl->historicalRefusal = true;
   } catch (const Unsupported &e) {
     return createStringError(inconvertibleErrorCode(), "unsupported: %s", e.what());
   }
