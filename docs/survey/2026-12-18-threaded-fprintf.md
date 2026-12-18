@@ -68,4 +68,19 @@ complete. The six defined 64-bit programs run successfully with leak detection
 disabled; the three intentional C data-race cases are compiled
 but not executed natively. ASan/UBSan cannot validate a no-data-race verdict.
 
+Review fixes on top of `be8563501`: fflush now guards FILE access checks with
+an argument-is-nonnull condition, admitting both nullable opened handles and
+literal `fflush(NULL)` without weakening fprintf/fputs/fwrite/fputc checks.
+The all-streams form retains the opaque-state admission checks, refusing
+observable FILE bytes and memory-stream buffers. Threaded memtrack now queries
+the same library-held flag as sequential memtrack: live library-held objects
+are roots and are not lost candidates, so their reachable objects are tracked
+too. This is independent of the allocation's function name; lost strdup
+allocations remain leaks. Thirty regression runs (both widths) pass their
+expected TRUE, FALSE_DEREF, FALSE_MEMTRACK or conservative UNKNOWN results.
+All 993 Vereda tests matching thread, pthread, print, stdio, race, leak or memtrack pass.
+Native ASan+UBSan runs pass with leak detection disabled; LSan was not run, and
+i386 ASan libraries are unavailable.
+The swap probe retains its deliberate data race and is not executed natively.
+
 Follow-up issues: none

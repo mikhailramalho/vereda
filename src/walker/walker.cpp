@@ -2677,7 +2677,10 @@ public:
       for (const auto &f : threadFrees)
         live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
       add(graph.live[id(heap.pointer)], live);
-      add(graph.lost[id(heap.pointer)], live);
+      if (mem.isLibraryHeld(id(heap.pointer)))
+        add(graph.rooted[id(heap.pointer)], live);
+      else
+        add(graph.lost[id(heap.pointer)], live);
     }
     auto root = [&](Term guard, Term p) {
       for (const auto &heap : threadHeap)
@@ -10059,12 +10062,41 @@ private:
     return opened;
   }
 
-  bool threadOutputStream(CallBase &c, Value *stream, Term guard, memory::State &st) {
+  // A null fflush can affect every output stream. Its hidden-state summary
+  // needs the same absence of FILE observers as an explicit stream does.
+  static bool threadFlushAllStreams(CallBase &c) {
+    for (StringRef name : {"stdout", "stderr"})
+      if (auto *slot = c.getModule()->getNamedGlobal(name))
+        for (User *user : slot->users()) {
+          auto *load = dyn_cast<LoadInst>(user);
+          if (!load || !threadStandardOutput(c, load)) return false;
+        }
+    for (Function &fn : *c.getModule())
+      for (Instruction &inst : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          auto *callee = call->getCalledFunction();
+          if (!callee || !callee->getMetadata("vereda.linked.model")) continue;
+          StringRef name = callee->getName();
+          if (is_contained<StringRef>({"fmemopen", "open_memstream", "open_wmemstream"}, name))
+            return false;
+          if (is_contained<StringRef>({"fopen", "fopen64", "fdopen", "tmpfile",
+                                      "tmpfile64", "popen"}, name) &&
+              !threadOpenedOutput(call)) return false;
+        }
+    return true;
+  }
+
+  bool threadOutputStream(CallBase &c, Value *stream, Term guard, memory::State &st,
+                          bool nullable = false) {
+    // fflush(NULL) flushes all streams without accessing a FILE object.
+    if (nullable && !threadFlushAllStreams(c)) return false;
+    if (nullable && isa_and_nonnull<ConstantPointerNull>(stream)) return true;
     if (threadStandardOutput(c, stream)) return true;
     if (!stream || !threadOpenedOutput(stream)) return false;
     // The hidden, internally locked FILE state has no program observers.
     // Validate the supplied handle as for an ordinary explicit stream access.
     Term p = enc.value(stream);
+    if (nullable) guard = t.land(guard, t.lnot(mem.equal(p, mem.null())));
     if (!privateAddress(p))
       threadAccessCheck(c, p, 1, false, guard);
     else
@@ -10470,7 +10502,7 @@ private:
       }
       if (callee->getMetadata("vereda.linked.model") && name == "fflush" &&
           c.arg_size() == 1 && c.getType()->isIntegerTy(32) &&
-          threadOutputStream(c, c.getArgOperand(0), guard, st)) {
+          threadOutputStream(c, c.getArgOperand(0), guard, st, true)) {
         Term result = enc.fresh(c.getType(), "fflush");
         threadRequire(guard, t.lor(t.eq(result, t.bv(0, 32)), t.eq(result, t.bv(-1, 32))));
         enc.bind(&c, result);

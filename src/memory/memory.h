@@ -516,6 +516,8 @@ public:
   // Marks the heap objects p may point into as held by the C library (an
   // open stream), which untracked never counts lost.
   void setLibraryHeld(encode::Term p);
+  // The same ownership exemption for leak graphs assembled by the walker.
+  bool isLibraryHeld(uint64_t object) const;
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
   static constexpr uint64_t MaxBytes = 1 << 20;
