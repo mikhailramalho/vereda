@@ -6630,6 +6630,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
           if (type && type->hasName() && type->getName().ends_with(expected)) {
             uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            uint64_t align = module->getDataLayout().getABITypeAlign(type).value();
+            call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
+                ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
             call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), size))));
           }
@@ -6638,7 +6641,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
-                                      "pthread_mutex_init", "pthread_mutex_lock",
+                                      "pthread_mutexattr_init", "pthread_mutexattr_settype",
+                                      "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
                                       "pthread_mutex_destroy", "pthread_cond_init",
                                       "pthread_cond_wait", "pthread_cond_timedwait",
