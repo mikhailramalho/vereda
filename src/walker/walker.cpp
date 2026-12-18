@@ -455,7 +455,6 @@ public:
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       findSharedLocals(m);
-      threadInitial = st;
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
@@ -466,6 +465,9 @@ public:
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
     }
     mainArguments(f, st);
+    // Runtime argument objects are initial memory too. Prefix forwarding
+    // and the SC ledger must observe the same initialized bytes.
+    if (threads) threadInitial = st;
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
@@ -1379,13 +1381,18 @@ public:
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
     if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
+    // Until the first spawn ordinary memory is an exact shadow of the SC
+    // prefix. Keep all events for foreign reads and lifetime checks, but
+    // avoid introducing fresh bytes for reads whose sources are sequential.
+    bool prefix = !prefixMemoryInvalid && workers.empty() && trace.thread == 0;
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
-    auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
+    auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
+                                  : std::vector<memory::State::Cell>(n);
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
-      Term v = write ? t.concat(bytes[b].prov, bytes[b].data)
-                     : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
+      Term v = (write || prefix) ? t.concat(bytes[b].prov, bytes[b].data)
+                                : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
       size_t index = events.events.size();
       concurrency::Event e{write ? concurrency::Event::Write : concurrency::Event::Read,
                            trace.thread, index, guard, trace.clock,
@@ -1395,7 +1402,11 @@ public:
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
     }
-    if (write) return value;
+    if (write) {
+      if (prefix) st = std::move(temporary);
+      return value;
+    }
+    if (prefix) return mem.load(st, p, ty);
     mem.eventBytes(temporary, p, std::move(bytes));
     Term decoded = mem.load(temporary, p, ty);
     if (ty->isPointerTy()) {
@@ -1409,6 +1420,9 @@ public:
   }
 
   Term threadAtomicRead(Instruction &i, Term p, Type *ty, Term guard, memory::State &st) {
+    // RMW updates are recorded in the event ledger, not the byte shadow.
+    // Stop forwarding before observing the first such operation.
+    prefixMemoryInvalid = true;
     return enc.fromBits(threadAccess(i, p, ty, {}, false, guard, st), ty);
   }
 
@@ -12575,6 +12589,7 @@ private:
   std::vector<Term> synchronizationInvalid;
   Function *threadMain = nullptr;
   Term threadAttempt;
+  bool prefixMemoryInvalid = false;
   memory::State threadInitial;
   struct TimedPointer { Term pointer, guard, clock; };
   std::vector<TimedPointer> threadHeap, fieldUses;
