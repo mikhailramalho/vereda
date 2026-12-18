@@ -41,6 +41,10 @@ static APInt reference(const APFloat &x, unsigned w, bool sign) {
 int main() {
   LLVMContext context;
   Module m("fptosi_sat", context);
+  // Every value made, deleted only at the end: the encoder keeps bindings by
+  // address, and a value made after one was deleted could reuse its address
+  // and read its term (#2139).
+  std::vector<Value *> made;
   Type *half = Type::getHalfTy(context), *flt = Type::getFloatTy(context),
        *dbl = Type::getDoubleTy(context);
   for (bool bv : {false, true}) {
@@ -60,12 +64,14 @@ int main() {
       unsigned bits = ty->getPrimitiveSizeInBits();
       Term raw = t.symbol("x" + std::to_string(bits) + "_" + std::to_string(w), s.mkBVSort(bits));
       auto *x = new Argument(ty, "x");
+      made.push_back(x);
       enc.bind(x, enc.fromBits(raw, ty));
       Type *ity = IntegerType::get(context, w);
       for (bool sign : {true, false}) {
         Function *f = Intrinsic::getOrInsertDeclaration(
             &m, sign ? Intrinsic::fptosi_sat : Intrinsic::fptoui_sat, {ity, ty});
         CallInst *call = CallInst::Create(f, {x});
+        made.push_back(call);
         assert(enc.intrinsic(*call));
         Term r = enc.value(call);
         auto want = [&](const APInt &b) { return reference(APFloat(sem, b), w, sign); };
@@ -83,9 +89,9 @@ int main() {
             // Folded: a constant argument gives the constant result.
             for (const APInt &b : {lo, end}) {
               CallInst *folded = CallInst::Create(f, {ConstantFP::get(ty, APFloat(sem, b))});
+              made.push_back(folded);
               assert(enc.intrinsic(*folded));
               assert(t.isTrue(t.eq(enc.value(folded), expected(v))));
-              folded->deleteValue();
             }
             // Symbolic: no input in the run gives another result.
             if (s.checkSatAssuming({t.solverTerm(t.uge(raw, t.bv(lo))),
@@ -101,9 +107,7 @@ int main() {
               break;
             lo = end + 1;
           }
-        call->deleteValue();
       }
-      delete x;
     };
     // Every half, float and double at i1 and i8: each sign from zero to
     // infinity, then the NaNs.
@@ -150,5 +154,7 @@ int main() {
         check(ty, w, spans);
     }
   }
+  for (Value *v : llvm::reverse(made)) // users before the values they use
+    v->deleteValue();
   return 0;
 }
