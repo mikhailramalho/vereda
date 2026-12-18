@@ -1676,6 +1676,68 @@ public:
     if (cond && !init)
       return conditionUse(c, name, pointer, guard, st);
     StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
+    // Preserve the existing checked-allocation resolution before deciding
+    // whether this call needs whole-object candidate selection.
+    if (cond) pointer = heapSyncPointer(pointer, guard, true);
+    if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
+      return resolvedOtherSyncCall(c, name, pointer, family, guard, st);
+
+    // Discover whole objects without guessing an integer storage role from
+    // its initializer. LLVM erases pthread_once_t to i32; retain that role
+    // from its source typedef when discovering previously unused controls.
+    SmallVector<Term, 4> candidates;
+    auto add = [&](Term p) {
+      if (p && !is_contained(candidates, p)) candidates.push_back(p);
+    };
+    for (const auto &object : syncObjects)
+      if (object.family == family && !object.field)
+        add(mem.ptr(object.object, t.bv(0, mem.pointerBits())));
+    auto eligible = [&](Value *value, Type *type) {
+      if (!once) return namedSyncType(type, family);
+      if (!type->isIntegerTy(32)) return false;
+      const auto *named = namedObject(value);
+      const DIType *debug = named ? named->type : nullptr;
+      while (debug) {
+        if (debug->getName() == "pthread_once_t") return true;
+        auto *derived = dyn_cast<DIDerivedType>(debug);
+        if (!derived) break;
+        debug = derived->getBaseType();
+      }
+      return false;
+    };
+    for (GlobalVariable &g : c.getModule()->globals())
+      if (eligible(&g, g.getValueType()) && g.hasInitializer() &&
+          g.getInitializer()->isNullValue() && !g.isConstant() &&
+          !g.isThreadLocal() && !g.isExternallyInitialized())
+        add(mem.global(&g));
+    for (const Function &f : *c.getModule())
+      for (const Instruction &i : instructions(f))
+        if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) &&
+            eligible(const_cast<AllocaInst *>(a), a->getAllocatedType()))
+          add(enc.bound(a));
+    Term domain = t.boolean(false), continued, result;
+    for (Term p : candidates) domain = t.lor(domain, mem.equal(pointer, p));
+    Term outside = t.land(guard, t.lnot(domain));
+    synchronizationInvalid.push_back(outside);
+    continued = outside;
+    for (Term p : candidates) {
+      Term selected = mem.equal(pointer, p), active = t.land(guard, selected);
+      if (t.isFalse(active)) continue;
+      continued = t.lor(continued,
+          resolvedOtherSyncCall(c, name, p, family, active, st));
+      Term value = enc.value(&c);
+      result = result ? t.ite(selected, value, result) : value;
+    }
+    enc.bind(&c, result ? result : t.bv(0, 32));
+    return continued;
+  }
+
+  Term resolvedOtherSyncCall(CallBase &c, StringRef name, Term pointer,
+                            StringRef family, Term guard, memory::State &st) {
+    bool once = family == "once", cond = family == "pthread_cond_t";
+    bool sem = family == "sem_t", barrier = family == "pthread_barrier_t";
+    bool init = name.ends_with("_init");
+    bool resume = name == "__vereda_sync_barrier_resume";
     auto *found = synchronizationObject(c, pointer, family, init, guard, st);
     Term identity = found->identity;
     if (barrier && init) {
