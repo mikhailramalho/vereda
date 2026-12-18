@@ -1,0 +1,109 @@
+--- a/src/walker/walker.cpp
++++ b/src/walker/walker.cpp
+@@ -2643,0 +2644,10 @@
++    for (auto [header, n] : count1968) {
++      auto &fi = info(*header->getParent());
++      auto *l = fi.li.getLoopFor(header);
++      errs() << "D1968 " << header->getParent()->getName() << ":" << fi.loopNumber.lookup(l) << ":"
++             << (l->getStartLoc() ? l->getStartLoc().getLine() : 0) << " " << n << "\n";
++    }
++    size_t accesses1968=0;
++    for (auto &e : events.events)
++      accesses1968 += e.kind == concurrency::Event::Read || e.kind == concurrency::Event::Write || e.kind == concurrency::Event::RMW;
++    errs() << "E1968 " << events.events.size() << " " << accesses1968 << "\n";
+@@ -6023 +6033 @@
+-  unsigned noTraceReads(Loop *l, bool &observableAwait) {
++  unsigned noTraceReads(Loop *l, bool &observableAwait, const char *&why) {
+@@ -6025 +6035 @@
+-      return false;
++      return (why = "nested", 0);
+@@ -6029 +6039 @@
+-          return false;
++          return (why = "phi", 0);
+@@ -6045 +6055 @@
+-            return false;
++            return (why = "load", 0);
+@@ -6050 +6060 @@
+-            return 0;
++            return (why = "call", 0);
+@@ -6058 +6068 @@
+-            return 0;
++            return (why = "cas", 0);
+@@ -6064 +6074 @@
+-            return 0;
++            return (why = "extract", 0);
+@@ -6066 +6076 @@
+-          return false;
++          return (why = "instruction", 0);
+@@ -6070 +6080 @@
+-      return 0;
++      return (why = "exit", 0);
+@@ -6076 +6086 @@
+-        return 0;
++        return (why = "success", 0);
+@@ -6081 +6091 @@
+-      if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
++      if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return (why = "sync-shape", 0);
+@@ -6091 +6101 @@
+-        return 0;
++        return (why = "sync-target", 0);
+@@ -6094,0 +6105 @@
++    if (!reads) why = "no-read";
+@@ -6284,0 +6296 @@
++    const char *why = "accept";
+@@ -6286 +6298,44 @@
+-                              ? noTraceReads(l, observableAwait) : 0;
++                              ? noTraceReads(l, observableAwait, why) : 0;
++    size_t mark1968 = events.events.size();
++    auto measure1968 = llvm::scope_exit([&]{
++      if (!threads || opts.deadlockCheck || opts.induction || summary || iterating) return;
++      bool inc=false, write=false, anyStore=false, load=false, cas=false, sync=false;
++      for (PHINode &phi : header->phis())
++        for (Value *v : phi.incoming_values())
++          if (auto *op = dyn_cast<BinaryOperator>(v))
++            inc |= (op->getOpcode()==Instruction::Add || op->getOpcode()==Instruction::Sub)
++                   && op->getOperand(0)==&phi && isa<ConstantInt>(op->getOperand(1));
++      for (auto *bb : l->blocks())
++        for (auto &inst : *bb) {
++          if (auto *st = dyn_cast<StoreInst>(&inst)) {
++            anyStore=true;
++            write |= isa<GlobalVariable>(getUnderlyingObject(st->getPointerOperand()));
++          }
++          if (auto *ld = dyn_cast<LoadInst>(&inst))
++            load |= isa<GlobalVariable>(getUnderlyingObject(ld->getPointerOperand()));
++          if (auto *call = dyn_cast<CallBase>(&inst))
++            if (auto *fn = call->getCalledFunction())
++              sync |= fn->getName().starts_with("pthread_cond_wait");
++          cas |= isa<AtomicCmpXchgInst>(inst);
++        }
++      bool poll = false;
++      if (BasicBlock *exit = l->getExitingBlock())
++        if (auto *br = dyn_cast<CondBrInst>(exit->getTerminator())) {
++          SmallVector<Value *, 8> todo{br->getCondition()};
++          SmallPtrSet<Value *,16> seen;
++          while (!todo.empty()) {
++            auto *v = dyn_cast<Instruction>(todo.pop_back_val());
++            if (!v || !l->contains(v) || !seen.insert(v).second || isa<PHINode>(v)) continue;
++            if (auto *ld = dyn_cast<LoadInst>(v)) {
++              poll |= isa<GlobalVariable>(getUnderlyingObject(ld->getPointerOperand()));
++              continue;
++            }
++            if (isa<CallBase>(v)) continue;
++            for (auto &op : v->operands()) todo.push_back(op);
++          }
++        }
++      errs() << "L1968 " << header->getParent()->getName() << ":" << number << ":"
++             << (l->getStartLoc() ? l->getStartLoc().getLine() : 0) << " " << why << " " << mark1968 << " "
++             << events.events.size() << " " << inc << write << anyStore << load << cas << sync << poll
++             << " " << l->getLoopDepth() << "\n";
++    });
+@@ -8639,0 +8695,7 @@
++      size_t n1968 = events.events.size();
++      auto direct1968 = llvm::scope_exit([&] {
++        if (!threads || n1968 >= events.events.size()) return;
++        auto &fi = info(*inst.getFunction());
++        if (auto *l = fi.li.getLoopFor(inst.getParent()))
++          count1968[l->getHeader()] += events.events.size() - n1968;
++      });
+@@ -13288,0 +13351 @@
++  DenseMap<BasicBlock *, size_t> count1968;
