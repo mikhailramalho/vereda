@@ -96,15 +96,14 @@ a different argument about interference.
 Use the nightly `results` artifact (17223431482), SV-Benchmarks
 eb5dbd4c217, and a disposable source tree at 89c52dcaf. From that tree
 set `survey` to the absolute path of [the measurement files](2026-12-18-await-timeouts/).
-Use the project's normal LLVM 23 release build configuration. The local
-compiler was LLVM 23.1.6 and the nightly used 23.1.8. The probe ran on
-archived sources, so CMake's version banner inherited the outer checkout.
+Use the project's normal LLVM 23 release build configuration. The measurement
+used LLVM 23.1.6 and the nightly used 23.1.8.
 
 ```sh
 git apply --unidiff-zero "$survey/probe.patch"
 cmake --build build --target vereda models -j10
 cp "$survey/stop-at-ledger" build/
-taskset -c 30-39 python3 "$survey/measure.py" "$archive" "$sv_root" "$clang" > records.jsonl
+python3 "$survey/measure.py" "$archive" "$sv_root" "$clang" > records.jsonl
 ```
 
 The script uses each log's data model, property and input. It substitutes
@@ -125,3 +124,5 @@ synthetic checks with an atomic ready flag produced the same results at
 32 and 64 bits. A retained retry counter failed on the PHI and contributed
 18 of 40 events. Replacing that body with an atomic store failed on the
 instruction check and contributed 36 of 52.
+
+Follow-up issues: none
