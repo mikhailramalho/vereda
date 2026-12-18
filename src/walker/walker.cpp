@@ -2886,12 +2886,20 @@ public:
 
     // A pointer read from shared memory is decoded symbolically. For a
     // direct lifecycle use, require each read to select an audited global
-    // handle cell. Check this after SC read-from constraints are available.
+    // cell or an earlier create in heap storage. A heap node may contain
+    // arbitrary bytes until the create actually writes its handle.
     SmallPtrSet<const Instruction *, 4> indirectHandles;
     for (const auto &op : lifecycle) {
       auto *load = dyn_cast<LoadInst>(op.call->getArgOperand(0));
-      if (!load || seen.contains(load) || !load->hasOneUse() ||
-          !load->getType()->isIntegerTy(mem.pointerBits()))
+      if (!load || !load->hasOneUse() || !load->getType()->isIntegerTy(mem.pointerBits()) ||
+          indirectHandles.contains(load))
+        continue;
+      // A list traversal can load the first node directly and subsequent
+      // nodes through next. Audit every dynamic instance of the same load.
+      if (seen.contains(load) &&
+          (threadHeap.empty() || none_of(threadLoads, [&](auto entry) {
+            return entry.first == load && !is_contained(threadHandles, entry.second);
+          })))
         continue;
       if (any_of(threadLoads, [&](auto entry) {
             return entry.first == load && any_of(threadLocals, [&](auto local) {
@@ -2909,12 +2917,27 @@ public:
           auditCell(load, handle);
           cells.push_back(handle);
         }
-      if (cells.empty()) continue;
+      if (cells.empty() && (threadHeap.empty() || handleCreates.empty())) continue;
       for (const auto &access : threadMemoryAdmission) {
         if (access.inst != load) continue;
         Term matches = t.boolean(false);
         for (Term cell : cells)
           matches = t.lor(matches, mem.equal(access.pointer, cell));
+        // The exact-cell audit above excludes other writes to heap
+        // handles. The shared access checks below still prove bounds,
+        // lifetime and absence of overlapping writes through aliases.
+        if (!threadHeap.empty()) {
+          Term heapCell = t.boolean(false), created = t.boolean(false);
+          for (const auto &heap : threadHeap)
+            heapCell = t.lor(heapCell, t.eq(mem.object(access.pointer), mem.object(heap.pointer)));
+          for (const auto &create : handleCreates) {
+            Term same = mem.equal(access.pointer, create.pointer);
+            if (t.isFalse(same)) continue;
+            Term before = t.land(create.guard, t.ult(create.clock, access.clock));
+            created = t.lor(created, t.land(same, before));
+          }
+          matches = t.lor(matches, t.land(heapCell, created));
+        }
         synchronizationInvalid.push_back(t.land(access.guard, t.lnot(matches)));
         indirectHandles.insert(load);
         seen.insert(load);
