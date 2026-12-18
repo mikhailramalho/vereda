@@ -1275,6 +1275,10 @@ def main(argv=None):
         help=f"per-run address-space limit in MB (default: {DEFAULT_MEMORY_LIMIT})",
     )
     parser.add_argument("--json", dest="json_path", help="write detailed JSON report to PATH")
+    parser.add_argument(
+        "--verdict-baseline", metavar="PATH",
+        help="fail only on verdict differences absent from PATH, reporting all other differences",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="print summary stats to stderr")
     parser.add_argument("paths", nargs="*", help="optional test files or directories")
     args = parser.parse_args(argv)
@@ -1309,26 +1313,31 @@ def main(argv=None):
     diffs = []
     jobs = max(1, args.jobs)
 
+    known = set()
+    if args.verdict_baseline:
+        with open(args.verdict_baseline, encoding="utf-8") as f:
+            known = {line.strip() for line in f if line.strip() and not line.startswith("#")}
+
+    def collect(res):
+        results.append(res)
+        for tr, entry in res["transforms"].items():
+            if entry["status"] != "diff":
+                continue
+            kind = entry["diff_kind"]
+            line = f"{tr} {res['name']}: [{kind}] {entry['diff_summary']}"
+            if not args.verdict_baseline or (kind == "verdict" and line not in known):
+                diffs.append(line)
+                print(line, flush=True)
+            else:
+                print(f"Reported only: {line}", flush=True)
+
     if jobs == 1:
         for task in tasks:
-            res = run_one_task(task)
-            results.append(res)
-            for tr in transforms:
-                tr_res = res["transforms"].get(tr)
-                if tr_res and tr_res["status"] == "diff":
-                    line = f"{tr} {res['name']}: [{tr_res['diff_kind']}] {tr_res['diff_summary']}"
-                    print(line, flush=True)
-                    diffs.append(line)
+            collect(run_one_task(task))
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
             for res in pool.map(run_one_task, tasks, chunksize=4):
-                results.append(res)
-                for tr in transforms:
-                    tr_res = res["transforms"].get(tr)
-                    if tr_res and tr_res["status"] == "diff":
-                        line = f"{tr} {res['name']}: [{tr_res['diff_kind']}] {tr_res['diff_summary']}"
-                        print(line, flush=True)
-                        diffs.append(line)
+                collect(res)
 
     total_wall = time.monotonic() - wall_start
     summary = {
@@ -1394,6 +1403,13 @@ def main(argv=None):
                 f"skips={st['skip_reasons']}",
                 file=sys.stderr,
             )
+
+    if args.verdict_baseline:
+        for tr, stats in summary["transforms"].items():
+            if not stats["ran"]:
+                print(f"No comparisons ran for {tr}", file=sys.stderr)
+                return 1
+        print(f"New verdict differences: {len(diffs)}", file=sys.stderr)
 
     return 1 if diffs else 0
 

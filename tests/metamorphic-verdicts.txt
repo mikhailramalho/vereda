@@ -1,0 +1,10 @@
+# Exact verdict differences from docs/survey/2026-12-18-metamorphic-tests.md.
+# Remove entries when fixed. Each line matches a complete runner diagnostic.
+
+# #2216
+dead-used esbmc/function_address_signal_sentinels_fail: [verdict] orig=FAILED variant=SUCCESSFUL
+dead-used esbmc/github_1539: [verdict] orig=FAILED variant=SUCCESSFUL
+dead-used esbmc/github_1539_2: [verdict] orig=FAILED variant=SUCCESSFUL
+
+# Renaming toascii intentionally avoids the library name check.
+rename vereda/termination_lasso_call_libname_unknown: [verdict] orig=UNKNOWN/UNKNOWN variant=SUCCESSFUL/TRUE
