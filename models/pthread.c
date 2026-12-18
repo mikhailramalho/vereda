@@ -12,6 +12,7 @@ int __vereda_sync_barrier_init(pthread_barrier_t *, const pthread_barrierattr_t 
 int __vereda_sync_barrier_arrive(pthread_barrier_t *);
 int __vereda_sync_barrier_resume(pthread_barrier_t *, int);
 int __vereda_sync_barrier_destroy(pthread_barrier_t *);
+void __vereda_sync_barrier_block(void);
 int __vereda_sync_cond_check(pthread_cond_t *, pthread_mutex_t *);
 int __vereda_sync_cond_resume(pthread_cond_t *, int);
 int __vereda_sync_cond_timeout(const struct timespec *);
@@ -70,8 +71,10 @@ int pthread_barrier_wait(pthread_barrier_t *barrier) {
     int ticket = __vereda_sync_barrier_arrive(barrier);
     return __vereda_sync_barrier_resume(barrier, ticket);
   }
-  // No other thread can arrive, so a count above 1 ends the path; under
-  // termination that would hide a program blocked here forever.
+  // No other thread can arrive. Retain the blocked execution for termination
+  // before excluding it from paths that can reach later program statements.
+  if (barrier->__align > 1)
+    __vereda_sync_barrier_block();
   __VERIFIER_assume(barrier->__align == 1);
   return PTHREAD_BARRIER_SERIAL_THREAD;
 }

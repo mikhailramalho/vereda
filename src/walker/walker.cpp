@@ -59,7 +59,8 @@ bool usesSynchronization(const llvm::Module &module) {
     return f.isDeclaration() && !f.use_empty() &&
            (f.getName().starts_with("pthread_mutex_") ||
             f.getName().starts_with("pthread_mutexattr_") ||
-            f.getName() == "__vereda_mutex_init");
+            f.getName() == "__vereda_mutex_init" ||
+            f.getName() == "__vereda_sync_barrier_block");
   });
 }
 
@@ -137,7 +138,22 @@ bool eraseTotalSynchronization(Function &f) {
       results[c] = n == "pthread_mutex_trylock" && old == 2 ? 16 : 0;
       state[slot] = n == "pthread_mutex_unlock" ? 1 : 2;
     }
+    // A certified result can make one ownership edge infeasible, such as
+    // the failure arm of a trylock on a free mutex.
+    BasicBlock *only = nullptr;
+    if (auto *branch = dyn_cast<BranchInst>(b->getTerminator()); branch && branch->isConditional())
+      if (auto *cmp = dyn_cast<ICmpInst>(branch->getCondition())) {
+        auto constant = [&](Value *v) -> ConstantInt * {
+          if (auto *call = dyn_cast<CallBase>(v); call && results.contains(call))
+            return cast<ConstantInt>(ConstantInt::get(call->getType(), results.lookup(call)));
+          return dyn_cast<ConstantInt>(v);
+        };
+        if (auto *left = constant(cmp->getOperand(0)), *right = constant(cmp->getOperand(1)); left && right)
+          only = branch->getSuccessor(ICmpInst::compare(
+              left->getValue(), right->getValue(), cmp->getPredicate()) ? 0 : 1);
+      }
     for (BasicBlock *next : successors(b)) {
+      if (only && next != only) continue;
       auto [it, fresh] = inputs.try_emplace(next, state);
       bool changed = fresh;
       if (!fresh)
@@ -8617,6 +8633,17 @@ private:
       return guard;
     }
 
+    if (name == "__vereda_sync_barrier_block" && callee->isDeclaration()) {
+      if (!c.arg_empty() || !c.getType()->isVoidTy())
+        throw Unsupported("invalid single-thread barrier blocking marker");
+      if (opts.property == Property::Termination) {
+        static const char blockedBarrier = 0;
+        claim(checks::Property::NonTermination, ir::location(c),
+              "single thread blocked in pthread_barrier_wait", "", 0,
+              guard, {&c, &blockedBarrier});
+      }
+      return guard;
+    }
     if (name == "__vereda_threaded") {
       enc.bind(&c, t.bv(threads ? 1 : 0, 32));
       return guard;

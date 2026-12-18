@@ -14,7 +14,8 @@ _, hard = resource.getrlimit(resource.RLIMIT_AS)
 resource.setrlimit(resource.RLIMIT_AS, (hard, hard))
 sources = Path(__file__).parent / "vereda"
 with tempfile.TemporaryDirectory(prefix="sc-native-") as temp:
-    for source in sorted([*sources.glob("sc_*.c"), *sources.glob("single_mutex_*.c")]):
+    for source in sorted([*sources.glob("sc_*.c"), *sources.glob("single_mutex_*.c"),
+                          *sources.glob("single_barrier_*.c")]):
         exe = str(Path(temp) / source.stem)
         subprocess.run([clang, "-DVEREDA_NATIVE", "-g", "-fsanitize=address,undefined",
                         "-pthread", str(source), "-o", exe], check=True, timeout=30)
