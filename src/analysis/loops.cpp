@@ -525,7 +525,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // a violation, keeps its branch: the walker bounds the representative
   // partial total by the addend's range so that the check stays exact.
   auto overflowCheck = [&](const Value *v) {
-    auto *ii = dyn_cast<WithOverflowInst>(v);
+    auto *ii = dyn_cast_if_present<WithOverflowInst>(v);
     bool tested = false;
     return ii &&
            all_of(ii->users(),
