@@ -8508,6 +8508,11 @@ private:
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
             !c.getType()->isVoidTy())
           throw Unsupported("threaded free signature");
+        // Only valid-memsafety's leak check reads the completed free
+        // ledger. The other leak checks read the walk's heap, which a
+        // threaded free leaves untouched.
+        if (opts.property != Property::ValidMemSafety && (cleansLeaks() || tracksLeaks()))
+          throw Unsupported("threaded free under a leak check");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
         trace.heapAliases = false;
@@ -8724,6 +8729,11 @@ private:
     if (callee->getMetadata("vereda.closed.formatter"))
       if (auto formatted = bufferedIntegers(c, name, guard, st))
         return *formatted;
+    // Only threaded walks enter the byte-loop transfer models. A sequential
+    // walk, the prefix before a refused thread included, keeps the summary.
+    if (!threads && callee->getMetadata("vereda.linked.model") &&
+        memoryFunction(c, name, guard, st))
+      return guard;
     if (!callee->isDeclaration())
       return enter(frame, c, *callee, guard, st);
     // A bodyless setjmp would return a nondet value and longjmp would return
