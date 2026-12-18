@@ -3,4 +3,4 @@
 // RUN: --unwindsetname main:0:1 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^UNKNOWN$
 // EXPECT-NOT: ^FALSE_DEREF$
-#include "sc_setup_loop.h"
+#include "thread_setup_loop.h"

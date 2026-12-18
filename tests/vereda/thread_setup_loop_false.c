@@ -3,4 +3,4 @@
 // EXPECT: ^FALSE_DEREF$
 // EXPECT: Checking bound k = 1$
 // EXPECT-NOT: Checking bound k = [2-9]
-#include "sc_setup_loop.h"
+#include "thread_setup_loop.h"
