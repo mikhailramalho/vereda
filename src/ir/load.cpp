@@ -3576,21 +3576,25 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
 static bool flagsOnly(StringRef code) {
   SmallVector<StringRef, 4> insts;
   code.split(insts, " ; ");
-  int depth = 0;
+  // Each stack slot records whether pushf filled it. A register pop must
+  // take the flags, and popf must take them or a register, so a plain
+  // push/pop pair, which moves an arbitrary value, does not qualify.
+  SmallVector<bool, 4> slots;
   for (StringRef inst : insts) {
     auto [mn, op] = inst.split(' ');
     bool reg = !op.contains('(') && (op.starts_with("$") || op.starts_with("%"));
-    if ((is_contained({"pushf", "pushfl", "pushfq"}, mn) && op.empty()) ||
-        (is_contained({"push", "pushl", "pushq"}, mn) && reg))
-      ++depth;
-    else if ((is_contained({"popf", "popfl", "popfq"}, mn) && op.empty()) ||
-             (is_contained({"pop", "popl", "popq"}, mn) && reg)) {
-      if (depth-- == 0)
+    bool pushf = is_contained({"pushf", "pushfl", "pushfq"}, mn) && op.empty();
+    bool popf = is_contained({"popf", "popfl", "popfq"}, mn) && op.empty();
+    if (pushf || (is_contained({"push", "pushl", "pushq"}, mn) && reg))
+      slots.push_back(pushf);
+    else if (popf || (is_contained({"pop", "popl", "popq"}, mn) && reg)) {
+      if (slots.empty() || (!popf && !slots.back()))
         return false;
+      slots.pop_back();
     } else if (!is_contained({"cli", "sti"}, mn) || !op.empty())
       return false;
   }
-  return !code.empty() && depth == 0;
+  return !code.empty() && slots.empty();
 }
 
 // Whether c is the kernel's paravirt call through one of pv_irq_ops' first
@@ -4126,11 +4130,19 @@ static void lowerInlineAsm(Module &m) {
       // Per-thread flag state only: drop the barrier, keep register outputs.
       // The one memory output pushf ; pop may have becomes a plain store.
       // A paravirt call reaches no program code (callsOutside).
+      // A value popped from the flags has EFLAGS bit 1, which is always set.
+      auto flags = [&](Type *t) -> Value * {
+        auto *saved = InlineAsm::get(FunctionType::get(t, false), ia->getAsmString(), "=r", true);
+        auto *v = b.CreateCall(saved);
+        v->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        return b.CreateOr(v, ConstantInt::get(t, 2));
+      };
       if (shape == "=*m") {
-        auto *saved = InlineAsm::get(FunctionType::get(c->getParamElementType(0), false),
-                                     ia->getAsmString(), "=r", true);
-        b.CreateStore(b.CreateCall(saved), c->getArgOperand(0));
+        b.CreateStore(flags(c->getParamElementType(0)), c->getArgOperand(0));
         r = PoisonValue::get(ty);
+      } else if (shape.starts_with("=r") && ty->isIntegerTy() && ty->getIntegerBitWidth() >= 16 &&
+                 StringRef(code).starts_with("pushf")) {
+        r = flags(ty);
       } else if (ty->isVoidTy())
         r = PoisonValue::get(ty);
       else {
@@ -7071,9 +7083,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           unsigned bits;
           std::string code = inlineInstructions(
               cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
-          if (StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
-              StringRef(code).starts_with("btc ") || code == "ud2" || flagsOnly(code) ||
-              irqFlagsCall(cast<CallInst>(call), code))
+          auto *asm_ = cast<InlineAsm>(call->getCalledOperand());
+          bool bitop = StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
+                       StringRef(code).starts_with("btc ");
+          // A bit operation must name its word as a memory operand. BUG()'s
+          // trap must end the path; a resumable trap (WARN) stays refused.
+          if ((bitop && StringRef(asm_->getConstraintString()).contains("*m")) ||
+              (code == "ud2" && isa_and_nonnull<UnreachableInst>(call->getNextNode())) ||
+              flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code))
             assembly = false;
         }
         if (atomic || assembly ||
