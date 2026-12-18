@@ -848,7 +848,7 @@ public:
   SyncObject *synchronizationObject(CallBase &c, Term p, StringRef family, bool init,
                                     Term guard, memory::State &st) {
     bool once = family == "once", cond = family == "pthread_cond_t";
-    if (cond) p = heapSyncPointer(p, guard);
+    if (cond) p = heapSyncPointer(p, guard, true);
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
     if (!object || !offset || (!cond && !offset->isZero()))
       throw Unsupported("synchronization needs resolved whole-object storage");
@@ -1057,8 +1057,8 @@ public:
   }
 
   // A checked allocation may still be an ite between null and the
-  // allocation. Resolve it only if the guard proves one exact address.
-  Term heapSyncPointer(Term p, Term guard) {
+  // allocation. Require proof of the exact address now or in the SC audit.
+  Term heapSyncPointer(Term p, Term guard, bool published) {
     if (threadHeap.empty() || (t.constant(mem.object(p)) && t.constant(mem.offset(p))))
       return p;
     auto offset = single(mem.offset(p), guard, true);
@@ -1067,6 +1067,27 @@ public:
         Term candidate = mem.advance(heap.pointer, t.bv(*offset, mem.pointerBits()));
         if (threadProves(guard, t.eq(p, candidate))) return candidate;
       }
+    // A pointer loaded from shared memory has no fixed value until all
+    // read-from constraints are available. Use a recorded pointer store as
+    // a candidate only, and audit the actual address under the call guard.
+    // This also covers a constant field displacement from the loaded base.
+    if (published && threads) {
+      auto it = pointerLoads.find(mem.object(p).id());
+      if (it != pointerLoads.end()) {
+        auto [loaded, stored] = it->second;
+        Term ok, yes, no;
+        if (t.choice(stored, ok, yes, no) && no == mem.null())
+          stored = yes;
+        Term candidate = t.substitute(p, loaded, stored);
+        if (t.constant(mem.offset(candidate)) &&
+            any_of(threadHeap, [&](const auto &h) {
+              return mem.object(h.pointer) == mem.object(candidate);
+            })) {
+          synchronizationInvalid.push_back(t.land(guard, t.lnot(t.eq(p, candidate))));
+          return candidate;
+        }
+      }
+    }
     return p;
   }
 
@@ -1095,7 +1116,9 @@ public:
   Term mutexCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
       throw Unsupported("invalid mutex signature");
-    Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard);
+    // Later operations already split over all registered mutex addresses.
+    Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard,
+                                   name == "pthread_mutex_init");
     if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
       return resolvedMutexCall(c, name, pointer, guard, st);
     // Finite symbolic identities are split by pointer equality. Pointer
@@ -1728,7 +1751,14 @@ public:
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
-    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value, trace.clock);
+    if (write && ty->isPointerTy()) {
+      threadPointers.emplace_back(guard, value, trace.clock);
+      // Conflicting stores to this slot give no unique heap candidate.
+      if (!threadHeap.empty()) {
+        auto [it, inserted] = pointerStores.try_emplace(p.id(), value);
+        if (!inserted && it->second != value) it->second = {};
+      }
+    }
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
@@ -1756,6 +1786,8 @@ public:
       // need not repeatedly expand the byte provenance/address decoder.
       Term pointer = t.symbol("sc_pointer_" + std::to_string(currentEvent), mem.pointerSort());
       threadRequire(guard, t.eq(pointer, decoded));
+      if (Term candidate = pointerStores.lookup(p.id()))
+        pointerLoads[mem.object(pointer).id()] = {pointer, candidate};
       return pointer;
     }
     return decoded;
@@ -14073,6 +14105,8 @@ private:
   std::vector<ThreadReturn> threadReturns;
   std::vector<size_t> processExits;
   SmallVector<Term, 4> threadHandles;
+  DenseMap<const void *, Term> pointerStores;
+  DenseMap<const void *, std::pair<Term, Term>> pointerLoads;
   SmallVector<std::pair<const LoadInst *, Term>, 8> threadLoads;
   SmallVector<std::pair<const StoreInst *, Term>, 8> threadStores;
   struct HandleRead {
