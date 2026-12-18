@@ -37,6 +37,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/01_malloc_17
 // RUN: --memory-leak-check
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict UNKNOWN
