@@ -138,7 +138,7 @@ bool eraseTotalSynchronization(Function &f) {
     } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&
                   c->arg_empty() && c->getType()->isIntegerTy()) ||
                  is_contained<StringRef>({"__VERIFIER_assume", "reach_error", "__VERIFIER_error",
-                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit"}, n) ||
+                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit", "_exit", "quick_exit"}, n) ||
                  (callee->isIntrinsic() && !n.starts_with("llvm.mem") &&
                   !n.starts_with("llvm.sideeffect")))) {
       return false;
@@ -827,7 +827,12 @@ public:
     if (!atomicObject)
       atomicObject = t.symbol("sc_atomic_lock", s.mkBVSort(64));
     atomicGate = syncRead(atomicObject, t.bv(0, 64), guard, trace.clock);
-    if (isa<ReturnInst>(i) && stack.size() == 1) {
+    bool threadExit = isa<ReturnInst>(i) && stack.size() == 1;
+    if (auto *call = dyn_cast<CallBase>(&i))
+      if (const Function *callee = ir::calledFunction(*call);
+          callee && ir::hasLibrarySemantics(*callee) && callee->getName() == "pthread_exit")
+        threadExit = true;
+    if (threadExit) {
       Term owner = events.events[atomicGate].value;
       threadRequire(guard, t.lor(t.eq(owner, t.bv(0, 64)),
                                 t.eq(t.extract(owner, 63, 32), t.bv(trace.thread + 1, 32))));
@@ -2667,6 +2672,13 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
+      if (atomicRegions && atomicBalanced) {
+        uint64_t depth = atomicDepth.lookup(&c);
+        for (const Caller &caller : callStack)
+          depth += atomicDepth.lookup(caller.state.call);
+        if (depth > 0)
+          atomicInvalid.push_back(guard);
+      }
       for (auto &local : sharedStack)
         if (local.owner == trace.thread)
           local.ends.emplace_back(guard, trace.clock);
@@ -2717,9 +2729,9 @@ public:
     }
   }
 
-  void processExit(Term guard, const memory::State &st) {
-    processExits.push_back(currentEvent);
-    if (opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+  void processExit(Term guard, const memory::State &st, bool normal = true) {
+    processExits.push_back({currentEvent, normal});
+    if (!normal || opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
     // The terminating thread's TLS is still live. Its private writes never
     // enter the SC ledger, so record its final pointer slots on this path.
     // An ordinary worker return or pthread_exit ends that thread's TLS.
@@ -2745,8 +2757,9 @@ public:
       return done;
     };
     Term complete = t.land(mainExited, finished(0)), ended = complete;
-    for (size_t i : processExits) {
-      const auto &exit = events.events[i];
+    for (const auto &entry : processExits) {
+      if (!entry.normal) continue;
+      const auto &exit = events.events[entry.event];
       ended = t.lor(ended, exit.guard);
       complete = t.lor(complete, t.land(exit.guard, finished(exit.thread)));
     }
@@ -2854,9 +2867,9 @@ public:
         sharedRoots(mem.global(&g), g.getValueType(), t.boolean(true));
     for (auto [owner, pointer, global] : tlsCopies) {
       Term live = t.boolean(false);
-      for (size_t exit : processExits)
-        if (events.events[exit].thread == owner)
-          live = t.lor(live, events.events[exit].guard);
+      for (const auto &entry : processExits)
+        if (entry.normal && events.events[entry.event].thread == owner)
+          live = t.lor(live, events.events[entry.event].guard);
       sharedRoots(pointer, global->getValueType(), live);
     }
     for (const auto &local : sharedStack)
@@ -2976,8 +2989,8 @@ public:
       stopped = t.land(stopped, t.lor(inactive, blocked[i + 1]));
       any = t.lor(any, blocked[i + 1]);
     }
-    for (size_t exit : processExits)
-      stopped = t.land(stopped, t.lnot(events.events[exit].guard));
+    for (const auto &entry : processExits)
+      stopped = t.land(stopped, t.lnot(events.events[entry.event].guard));
     trace.thread = 0;
     ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
     if (auto *scope = threadMain->getSubprogram()) {
@@ -3083,7 +3096,7 @@ public:
       if (any_of(make_range(log.begin() + first, log.begin() + a),
                  [](const auto &e) { return e.kind != concurrency::Event::Local; }) ||
           (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
-          any_of(processExits, [&](size_t i) { return first <= i && i <= b; }))
+          any_of(processExits, [&](const ProcessExit &e) { return first <= e.event && e.event <= b; }))
         continue;
       bool local = true;
       for (size_t i = a + 1; i < b; ++i)
@@ -3418,10 +3431,10 @@ public:
     }
     // Returning from main and process exit kill every outstanding thread.
     // A stopped prefix before that exit can still execute other threads.
-    for (size_t exit : processExits)
+    for (const auto &entry : processExits)
       for (size_t i = 0; i < events.events.size(); ++i) {
-        if (i == exit) continue;
-        const auto &a = events.events[i], &b = events.events[exit];
+        if (i == entry.event) continue;
+        const auto &a = events.events[i], &b = events.events[entry.event];
         if (a.thread != b.thread)
           t.addConstraint(t.lor(t.lnot(t.land(a.guard, b.guard)),
                                t.ult(a.clock, b.clock)));
@@ -3720,8 +3733,8 @@ public:
       rejectInvalid(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
       rejectInvalid(condition);
-    if (!atomicBalanced)
-      for (Term condition : atomicInvalid) rejectInvalid(condition);
+    for (Term condition : atomicInvalid)
+      rejectInvalid(condition);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -9349,7 +9362,7 @@ private:
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
-        !llvm::is_contained({"abort", "exit", "_Exit"}, f->getName()))
+        !llvm::is_contained({"abort", "exit", "_Exit", "_exit", "quick_exit"}, f->getName()))
       return {};
     return f->getName();
   }
@@ -10659,9 +10672,10 @@ private:
             }))
           return scan(c, format, name, "scanf", guard, st);
       }
-      if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
-        processExit(guard, st);
-        if (opts.property == Property::ValidMemSafety &&
+      if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
+        bool normal = name != "abort";
+        processExit(guard, st, normal);
+        if (normal && opts.property == Property::ValidMemSafety &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
@@ -11377,7 +11391,7 @@ private:
     }
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
-    if (name == "abort" || name == "exit" || name == "_Exit") {
+    if (is_contained<StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"}, name)) {
       leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
@@ -14984,7 +14998,8 @@ private:
   std::vector<LifecycleCall> lifecycle;
   struct ThreadReturn { Term guard, value; size_t event; };
   std::vector<ThreadReturn> threadReturns;
-  std::vector<size_t> processExits;
+  struct ProcessExit { size_t event; bool normal; };
+  std::vector<ProcessExit> processExits;
   SmallVector<Term, 4> threadHandles;
   DenseMap<const void *, Term> pointerStores;
   DenseMap<const void *, std::pair<Term, Term>> pointerLoads;
