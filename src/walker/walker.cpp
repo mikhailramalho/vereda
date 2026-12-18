@@ -1429,6 +1429,98 @@ public:
     return e.guard;
   }
 
+  // An SC load can select a condition field in a published record. Keep
+  // the per-object events concrete, as for mutexes, but give the whole
+  // wait one ticket across the release and reacquisition of its mutex.
+  Term conditionUse(CallBase &c, StringRef name, Term pointer, Term guard, memory::State &st) {
+    pointer = heapSyncPointer(pointer, guard);
+    bool resume = name == "__vereda_sync_cond_resume";
+    Term covered = t.boolean(false), continued = t.boolean(false);
+    auto visit = [&](Term address, Term active) {
+      auto *object = synchronizationObject(c, address, "pthread_cond_t", false, active, st);
+      if (resume) return;
+      Term initial = t.bv(object->field ? uint64_t(-1) : 0, 64);
+      size_t index = syncRead(object->identity, initial, active, trace.clock);
+      auto &e = events.events[index];
+      Term valid = t.eq(e.value, t.bv(0, 64));
+      synchronizationInvalid.push_back(t.land(active, t.lnot(valid)));
+      continued = t.lor(continued, t.land(active, valid));
+      if (name == "pthread_cond_destroy") {
+        e.kind = concurrency::Event::RMW;
+        e.readValue = e.value;
+        e.value = t.bv(uint64_t(-1), 64);
+        condDestructions.emplace_back(index, address);
+      }
+      syncUses.push_back({index, false});
+    };
+    if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer))) {
+      visit(pointer, guard);
+    } else {
+      // Check the full call guard once the SC read sources are known.
+      // A missing target must remain reachable for the admission audit.
+      for (const auto &object : syncObjects) {
+        if (object.family != "pthread_cond_t" || !object.field) continue;
+        Term selected = mem.equal(pointer, object.field);
+        if (t.isFalse(selected)) continue;
+        covered = t.lor(covered, selected);
+        visit(object.field, t.land(guard, selected));
+      }
+      Term outside = t.land(guard, t.lnot(covered));
+      synchronizationInvalid.push_back(outside);
+      continued = t.lor(continued, outside);
+    }
+    if (resume) {
+      const APInt *ticket = t.constant(enc.value(c.getArgOperand(1)));
+      if (!ticket || ticket->getLimitedValue() >= condWaits.size())
+        throw Unsupported("invalid condition wait occurrence");
+      auto &wait = condWaits[ticket->getLimitedValue()];
+      if (wait.thread != trace.thread)
+        throw Unsupported("invalid condition wait completion");
+      synchronizationInvalid.push_back(t.land(guard, t.lnot(mem.equal(wait.pointer, pointer))));
+      wait.end = trace.clock;
+      wait.completed = guard;
+      enc.bind(&c, t.bv(0, 32));
+      return guard;
+    }
+    Term result = t.bv(0, 32);
+    if (name == "__vereda_sync_cond_check") {
+      bool timed = any_of(callStack, [](const Caller &caller) {
+        auto *f = ir::calledFunction(*caller.state.call);
+        return f && f->getName() == "pthread_cond_timedwait";
+      });
+      if (mutexOnly && opts.property == Property::Termination && !timed) {
+        static const char blockedCondition = 0;
+        claim(checks::Property::NonTermination, ir::location(c),
+              "single thread may remain blocked in pthread_cond_wait", "", 0,
+              continued, {&c, &blockedCondition});
+      }
+      // Only the innermost cycle can repeat this wait on a spurious
+      // return. Once its predicate succeeds, enclosing loops make a
+      // separate transition and need their own ordinary coverage check.
+      auto containingLoop = [&](const Instruction *site) {
+        auto &fi = info(*const_cast<Function *>(site->getFunction()));
+        return fi.li.getLoopFor(site->getParent());
+      };
+      Loop *cycle = containingLoop(&c);
+      for (const Caller &caller : reverse(callStack)) {
+        if (cycle)
+          break;
+        cycle = containingLoop(caller.state.call);
+      }
+      if (cycle) {
+        Function &f = *cycle->getHeader()->getParent();
+        if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(cycle)))
+          conditionWaitLoops.insert(cycle);
+      }
+      Term mutex = enc.value(c.getArgOperand(1));
+      result = t.bv(condWaits.size(), 32);
+      condWaits.push_back({pointer, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
+    }
+    // Spurious wakeups permit the same finite prefixes as a notification.
+    enc.bind(&c, result);
+    return continued;
+  }
+
   // Opaque POSIX objects use the same SC state namespace as mutexes.
   // Invalid uses are admission obligations, never assumptions of validity.
   Term otherSyncCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -1484,20 +1576,12 @@ public:
         (init && !sem && !threadProves(guard, mem.equal(enc.value(c.getArgOperand(1)), mem.null()))) ||
         (init && sem && !threadProves(guard, t.eq(enc.value(c.getArgOperand(1)), t.bv(0, 32)))))
       throw Unsupported("synchronization attributes or signature");
+    Term pointer = enc.value(c.getArgOperand(0));
+    if (cond && !init)
+      return conditionUse(c, name, pointer, guard, st);
     StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
-    auto *found = synchronizationObject(c, enc.value(c.getArgOperand(0)), family, init, guard, st);
+    auto *found = synchronizationObject(c, pointer, family, init, guard, st);
     Term identity = found->identity;
-    if (condResume) {
-      const APInt *ticket = t.constant(enc.value(c.getArgOperand(1)));
-      if (!ticket || ticket->getLimitedValue() >= condWaits.size())
-        throw Unsupported("invalid condition wait occurrence");
-      auto &wait = condWaits[ticket->getLimitedValue()];
-      if (wait.identity != identity || wait.thread != trace.thread)
-        throw Unsupported("invalid condition wait completion");
-      wait.end = trace.clock; wait.completed = guard;
-      enc.bind(&c, t.bv(0, 32));
-      return guard;
-    }
     if (barrier && init) {
       Term count = enc.value(c.getArgOperand(2));
       if (count.width() != 32 || !threadProves(guard, t.sgt(count, t.bv(0, 32))))
@@ -1525,50 +1609,6 @@ public:
       e.kind = concurrency::Event::Write;
       e.value = sem ? t.zext(enc.value(c.getArgOperand(2)), 32) : t.bv(0, 64);
       if (sem) valid = t.ule(e.value, t.bv(INT32_MAX, 64));
-    } else if (cond) {
-      valid = t.eq(old, t.bv(0, 64));
-      synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
-      if (name == "pthread_cond_destroy") {
-        e.kind = concurrency::Event::RMW;
-        e.readValue = old;
-        e.value = t.bv(uint64_t(-1), 64);
-        condDestructions.push_back(index);
-      }
-      if (condStart) {
-        bool timed = any_of(callStack, [](const Caller &caller) {
-          auto *f = ir::calledFunction(*caller.state.call);
-          return f && f->getName() == "pthread_cond_timedwait";
-        });
-        if (mutexOnly && opts.property == Property::Termination && !timed) {
-          static const char blockedCondition = 0;
-          claim(checks::Property::NonTermination, ir::location(c),
-                "single thread may remain blocked in pthread_cond_wait", "", 0,
-                t.land(guard, valid), {&c, &blockedCondition});
-        }
-        // Only the innermost cycle can repeat this wait on a spurious
-        // return. Once its predicate succeeds, enclosing loops make a
-        // separate transition and need their own ordinary coverage check.
-        auto containingLoop = [&](const Instruction *site) {
-          auto &fi = info(*const_cast<Function *>(site->getFunction()));
-          return fi.li.getLoopFor(site->getParent());
-        };
-        Loop *cycle = containingLoop(&c);
-        for (const Caller &caller : reverse(callStack)) {
-          if (cycle)
-            break;
-          cycle = containingLoop(caller.state.call);
-        }
-        if (cycle) {
-          Function &f = *cycle->getHeader()->getParent();
-          if (!isa<SCEVConstant>(loopsFor(info(f), f).scev().getConstantMaxBackedgeTakenCount(cycle)))
-            conditionWaitLoops.insert(cycle);
-        }
-        Term mutex = enc.value(c.getArgOperand(1));
-        result = t.bv(condWaits.size(), 32);
-        condWaits.push_back({identity, mutex, guard, trace.clock, {}, t.boolean(false), trace.thread});
-      }
-      // Signal/broadcast and a spurious wakeup have the same finite-prefix
-      // reachability effects. Waiting still releases and reacquires the mutex.
     } else if (once) {
       e.kind = concurrency::Event::RMW;
       e.readValue = old;
@@ -3033,10 +3073,12 @@ public:
       throw Unsupported("atomic occurrence token capacity");
     for (const auto &a : condWaits)
       for (const auto &b : condWaits) {
-        if (&a == &b || a.identity != b.identity || mem.equal(a.mutex, b.mutex) == t.boolean(true)) continue;
+        if (&a == &b || t.isTrue(mem.equal(a.mutex, b.mutex))) continue;
+        Term same = mem.equal(a.pointer, b.pointer);
+        if (t.isFalse(same)) continue;
         Term aBeforeEndB = b.end ? t.lor(t.lnot(b.completed), t.ult(a.start, b.end)) : t.boolean(true);
         Term bBeforeEndA = a.end ? t.lor(t.lnot(a.completed), t.ult(b.start, a.end)) : t.boolean(true);
-        synchronizationInvalid.push_back(t.land(a.guard, t.land(b.guard,
+        synchronizationInvalid.push_back(t.land(t.land(a.guard, b.guard), t.land(same,
             t.land(t.lnot(mem.equal(a.mutex, b.mutex)), t.land(aBeforeEndB, bBeforeEndA)))));
       }
     for (const auto &resume : barrierResumes) {
@@ -3254,14 +3296,15 @@ public:
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
       pointerInvalid.push_back(t.land(guard, t.lnot(allowed)));
     }
-    for (size_t index : condDestructions) {
+    for (auto [index, address] : condDestructions) {
       const auto &destroy = events.events[index];
       for (const auto &wait : condWaits) {
-        if (wait.identity != destroy.object) continue;
+        Term same = mem.equal(wait.pointer, address);
+        if (t.isFalse(same)) continue;
         Term ended = wait.end ? t.land(wait.completed, t.ult(wait.end, destroy.clock))
                               : t.boolean(false);
         synchronizationInvalid.push_back(t.land(destroy.guard,
-            t.land(wait.guard, t.land(t.ult(wait.start, destroy.clock), t.lnot(ended)))));
+            t.land(t.land(wait.guard, same), t.land(t.ult(wait.start, destroy.clock), t.lnot(ended)))));
       }
     }
     if (opts.deadlockCheck)
@@ -9897,7 +9940,8 @@ private:
           return guard;
       }
       if (name.starts_with("__vereda_sync_") || name.starts_with("sem_") ||
-          is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast"}, name))
+          is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
+                                   "pthread_cond_destroy"}, name))
         return otherSyncCall(c, name, guard, st);
       bool syncModel = name == "pthread_mutex_init" && !callee->isDeclaration();
       syncModel |= is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
@@ -14108,13 +14152,14 @@ private:
   Term mainExited;
   std::vector<std::pair<size_t, bool>> mutexUses;
   DenseSet<size_t> acquisitions, releases;
-  std::vector<size_t> mutexDestructions, condDestructions;
+  std::vector<size_t> mutexDestructions;
+  std::vector<std::pair<size_t, Term>> condDestructions;
   struct MutexAttempt { Term identity, guard, clock; };
   std::vector<MutexAttempt> mutexAttempts;
   Term defaultThreadStackSize;
   std::vector<SyncObject> syncObjects;
   std::vector<std::pair<size_t, bool>> syncUses;
-  struct CondWait { Term identity, mutex, guard, start, end, completed; unsigned thread; };
+  struct CondWait { Term pointer, mutex, guard, start, end, completed; unsigned thread; };
   std::vector<CondWait> condWaits;
   DenseSet<const Loop *> conditionWaitLoops;
   std::vector<size_t> barrierArrivals;
