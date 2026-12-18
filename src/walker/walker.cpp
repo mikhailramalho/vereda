@@ -2634,9 +2634,22 @@ public:
     // object set, without the last constructed thread's path facts.
     for (const auto &conversion : threadAddresses) {
       mem.addressExists = [&](uint64_t id, Term exists) {
-        for (const auto &heap : threadHeap)
-          if (mem.object(heap.pointer) == t.bv(id, mem.object(heap.pointer).width()))
-            return t.land(exists, t.ult(heap.clock, conversion.clock));
+        for (const auto &heap : threadHeap) {
+          if (mem.object(heap.pointer) != t.bv(id, mem.object(heap.pointer).width())) continue;
+          Term visible = t.land(exists, t.ult(heap.clock, conversion.clock));
+          if (!heap.reused || threadFrees.empty()) return visible;
+          // Decode to the newest matching generation in schedule order.
+          // A smaller replacement does not cover the old block's tail.
+          for (const auto &next : threadHeap) {
+            if (&next == &heap) continue;
+            Term between = t.land(t.ult(heap.clock, next.clock),
+                                  t.ult(next.clock, conversion.clock));
+            Term offset = t.sub(conversion.address, mem.address(next.pointer));
+            Term covers = t.ule(offset, mem.size(mem.object(next.pointer)));
+            visible = t.land(visible, t.lnot(t.land(next.guard, t.land(between, covers))));
+          }
+          return visible;
+        }
         return exists;
       };
       t.addConstraint(t.eq(conversion.pointer, mem.convertAddress(conversion.address)));
@@ -3195,19 +3208,36 @@ public:
     }
     // Worker construction order says nothing about allocation order. Resolve
     // the predicates recorded at each instruction against the complete ledger.
-    auto released = [&](Term p, Term clock) {
+    auto released = [&](Term p, Term clock, bool validOnly = false) {
       Term dead = t.boolean(false);
       for (const auto &f : threadFrees) {
         if (clock == f.clock) continue;
         Term match = t.land(f.guard, t.eq(p, f.pointer));
+        if (validOnly) match = t.land(match, t.lnot(f.invalid));
         dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
       }
       return dead;
     };
-    // A released address can only be reused by a distinct allocation.
-    // Check the completed ledger, including allocations in later workers.
-    if (mem.reuseFreed && !threadFrees.empty() && threadHeap.size() > 1)
-      throw Unsupported("threaded heap address reuse");
+    // The first occupant reserves a fresh block. Every later occupant at
+    // that start needs a released block large enough, and *all* earlier
+    // occupants must be dead. A smaller reuse preserves the original capacity.
+    for (const auto &heap : threadHeap) {
+      if (!heap.reused) continue;
+      Term fits = t.boolean(false);
+      if (!threadFrees.empty()) {
+        for (const auto &old : threadHeap) {
+          if (&old == &heap) continue;
+          Term same = t.eq(mem.address(old.pointer), mem.address(heap.pointer));
+          Term prior = t.land(t.land(heap.guard, old.guard),
+                              t.land(same, t.ule(old.clock, heap.clock)));
+          // A valid free strictly follows its allocation, excluding ties.
+          threadRequire(prior, released(old.pointer, heap.clock, true));
+          Term enough = t.ule(mem.size(mem.object(heap.pointer)), mem.size(mem.object(old.pointer)));
+          fits = t.lor(fits, t.land(prior, enough));
+        }
+      }
+      t.addConstraint(t.eq(heap.reused, fits));
+    }
     for (const auto &f : threadFrees) {
       Term valid = mem.equal(f.pointer, mem.null());
       for (const auto &heap : threadHeap) {
@@ -14284,10 +14314,14 @@ private:
     if (!opts.forceMallocSuccess && !failureExits(c))
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
     size_t firstObject = mem.objectCount();
-    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap, &st);
+    Term reused;
+    if (threads && mem.reuseFreed)
+      reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
+    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
+                          &st, reused);
     trace.heapObjects(firstObject, mem.objectCount());
     if (threads || mutexOnly) {
-      threadHeap.push_back({p, t.land(guard, ok), trace.clock});
+      threadHeap.push_back({p, t.land(guard, ok), trace.clock, reused});
       if (isCalloc) mem.fill(threadInitial, p, t.bv(0, 8));
       else mem.markGarbage(threadInitial, p);
     }
@@ -14412,7 +14446,9 @@ private:
   SmallVector<Term, 4> threadLocalGlobals;
   std::optional<memory::State> threadExitState;
   struct TimedPointer { Term pointer, guard, clock; };
-  std::vector<TimedPointer> threadHeap, fieldUses, handleCreates;
+  std::vector<TimedPointer> fieldUses, handleCreates;
+  struct ThreadAllocation { Term pointer, guard, clock, reused; };
+  std::vector<ThreadAllocation> threadHeap;
   struct ThreadFree { Term pointer, guard, clock, invalid; };
   std::vector<ThreadFree> threadFrees;
   std::vector<std::pair<Term, Term>> threadExitRoots;

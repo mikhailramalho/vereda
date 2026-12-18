@@ -187,10 +187,12 @@ public:
   // reuseFreed, a heap object may also start where a heap object freed in
   // *freed starts, as an allocator may hand a freed block back (#753): one
   // at least as large, where no object still live starts. In that mode a
-  // heap allocation requires the state and records its live start there.
+  // heap allocation records its live start in the state, unless the
+  // threaded walker supplies a reuse predicate bound by the SC schedule.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr,
+                              encode::Term scheduledReuse = {});
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,

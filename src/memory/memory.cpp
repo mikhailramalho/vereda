@@ -302,7 +302,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      State *freed) {
+                      State *freed, Term scheduledReuse) {
   rootAddressReads.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
@@ -354,19 +354,20 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // Keep the vacancy summary in the path state. Each free extends the
   // capacity array once, rather than rebuilding an offer per old object at
   // every allocation. A live occupant blocks all offers at its start.
-  bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists);
+  bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
   if (reuse && !freed)
     throw Unsupported("address-reusing allocation without a lifetime state");
-  Term reused = t.boolean(false);
-  if (reuse) {
+  Term reused = scheduledReuse ? scheduledReuse : t.boolean(false);
+  if (scheduledReuse || reuse) {
+    // Both the SC ledger and the vacancy summary observe heap starts.
     t.publishLayout();
+    defer = false;
+  }
+  if (reuse) {
     Term capacity = t.select(freed->freedCapacity, b);
     Term need = t.add(t.zext(size, 1), t.bv(1, ptrBits + 1));
     reused = t.land(t.ule(need, capacity),
                     t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
-    // The summary observes heap starts, including those of live objects.
-    // Bind their layouts before registering them as possible occupants.
-    defer = false;
   }
   if (defer && (!bases || !exposed)) {
     // ensureLayout records this object's place in the chain when its
