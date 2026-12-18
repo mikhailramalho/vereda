@@ -1456,7 +1456,7 @@ public:
   // the per-object events concrete, as for mutexes, but give the whole
   // wait one ticket across the release and reacquisition of its mutex.
   Term conditionUse(CallBase &c, StringRef name, Term pointer, Term guard, memory::State &st) {
-    pointer = heapSyncPointer(pointer, guard);
+    pointer = heapSyncPointer(pointer, guard, true);
     bool resume = name == "__vereda_sync_cond_resume";
     Term covered = t.boolean(false), continued = t.boolean(false);
     auto visit = [&](Term address, Term active) {
