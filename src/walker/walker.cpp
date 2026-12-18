@@ -2287,6 +2287,21 @@ public:
     }
   }
 
+  void processExit(Term guard, const memory::State &st) {
+    processExits.push_back(currentEvent);
+    if (opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+    // The terminating thread's TLS is still live. Its private writes never
+    // enter the SC ledger, so record its final pointer slots on this path.
+    // An ordinary worker return or pthread_exit ends that thread's TLS.
+    memory::State snapshot = st;
+    auto *ty = PointerType::get(threadMain->getContext(), 0);
+    for (const GlobalVariable &g : threadMain->getParent()->globals()) {
+      if (!g.isThreadLocal() || !g.hasInitializer() || g.isConstant() || g.use_empty()) continue;
+      for (Term slot : mem.rootSlots(mem.global(&g), g.getValueType()))
+        threadExitRoots.emplace_back(guard, mem.load(snapshot, slot, ty));
+    }
+  }
+
   // At process termination all enabled writes and frees are final. In
   // particular the last worker may finish after main called pthread_exit.
   void threadLeaks() {
@@ -9212,7 +9227,7 @@ private:
         guard = t.land(guard, t.lnot(escaped));
       }
       if (threads && stack.size() == 1 && !destroyingKeys) {
-        if (!trace.thread) processExits.push_back(currentEvent);
+        if (!trace.thread) processExit(guard, st);
         else if (v) undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(v))));
       }
@@ -9562,7 +9577,7 @@ private:
           return scan(c, format, name, "scanf", guard, st);
       }
       if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
-        processExits.push_back(currentEvent);
+        processExit(guard, st);
         if (opts.property == Property::ValidMemSafety &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");

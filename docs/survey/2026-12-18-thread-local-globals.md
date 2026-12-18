@@ -26,3 +26,11 @@ The escaping address in thread-local-value-race gave UNKNOWN as required.
 The other nine entered SC exploration and reached the time limit. Arraylock
 reached bound 3, thread-local-value-dynamic reached 15, and thread-local-value
 and thread-local-value-cond reached 31.
+
+At process exit, memtrack also needs the terminating thread's private TLS
+pointer slots. The shared event ledger has no writes to those slots. Save
+their values with the exit guard when main returns or a thread calls exit.
+A completed worker's TLS has expired and contributes no roots. Native
+LeakSanitizer reported no leak for the main return and exit cases, and
+a four-byte leak for both an overwritten slot and an exited worker's slot.
+The four tests agreed at both pointer widths.
