@@ -159,6 +159,7 @@ struct Arrival {
   SmallVector<Term, 2> phiValues;
   memory::State mem;
   encode::Encoder::Facts facts;
+  SmallVector<Term, 0> phiDefined{};
 };
 
 // Under --ub-uninit-check, whether each byte of a value only copied
@@ -533,8 +534,34 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i))
-      threadPointers.emplace_back(guard, enc.value(cast->getPointerOperand()));
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+      // Recovering a joined integer does not publish a pointer. Its
+      // numeric address may coincide with an automatic object's storage.
+      Term pointer = enc.value(cast->getPointerOperand());
+      Term check = guard;
+      for (const auto &join : llvm::reverse(joins)) {
+        if (!join.observed || events.events[join.event].thread != trace.thread) continue;
+        // A private out-parameter read immediately following its join has
+        // exact result provenance, even when byte-array reads obscure term
+        // identity. Require one block and no intervening memory writer;
+        // otherwise retain the symbolic publication audit.
+        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
+        if (load && load->getParent() == join.call->getParent() &&
+            load->getPointerOperand()->stripPointerCasts() ==
+                join.call->getArgOperand(1)->stripPointerCasts() &&
+            join.call->comesBefore(load)) {
+          bool untouched = true;
+          for (auto it = std::next(join.call->getIterator()); it != load->getIterator(); ++it)
+            if (it->mayWriteToMemory()) { untouched = false; break; }
+          if (untouched) {
+            check = t.boolean(false);
+            break;
+          }
+        }
+        check = t.land(check, t.lnot(t.land(join.guard, t.eq(pointer, join.result))));
+      }
+      threadPointers.emplace_back(check, pointer);
+    }
     threadAttempt = guard;
     // A prefix may leave a worker unstarted or cut before a new clock or an
     // observation. Branch arrivals propagate the cut, so later paths cannot
@@ -1581,7 +1608,13 @@ public:
   }
 
   // Preserve missing-result provenance through SSA copies and private reads.
-  // A merged undefined arm is conservatively unsupported when observed.
+  // A cleanup phi can carry a missing result on an edge that never
+  // returns it. Capture definedness on the same edges as the SSA values,
+  // and use it only while the phi keeps the value it was recorded with.
+  DenseMap<const PHINode *, std::pair<Term, Term>> threadPhiDefined;
+  void recordPhiDefined(const PHINode &phi, Term defined) {
+    if (defined) threadPhiDefined[&phi] = {enc.bound(&phi), defined};
+  }
   Term threadResultDefined(const Value *value) {
     Term defined = t.boolean(true);
     SmallVector<const Value *, 8> pending{value};
@@ -1590,6 +1623,12 @@ public:
       const Value *v = pending.pop_back_val();
       if (!seen.insert(v).second) continue;
       if (threadUninitialized(v)) return t.boolean(false);
+      if (const auto *phi = dyn_cast<PHINode>(v))
+        if (auto it = threadPhiDefined.find(phi);
+            it != threadPhiDefined.end() && it->second.first == enc.bound(phi)) {
+          defined = t.land(defined, it->second.second);
+          continue;
+        }
       if (const auto *call = dyn_cast<CallBase>(v)) {
         const Function *f = ir::calledFunction(*call);
         if (f && f->getName().starts_with("__VERIFIER_nondet_uninitialised."))
@@ -1918,6 +1957,9 @@ public:
         if (local.owner == trace.thread)
           local.ends.emplace_back(guard, trace.clock);
       Term result = enc.value(c.getArgOperand(0));
+      if (trace.thread)
+        undefinedThreadResult = t.lor(undefinedThreadResult,
+            t.land(guard, t.lnot(threadResultDefined(c.getArgOperand(0)))));
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
     }
@@ -2352,6 +2394,7 @@ public:
       auto mark = enc.markBindings();
       enc.bind(worker.function->getArg(0), worker.argument);
       size_t start = events.events.size();
+      threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
       Frame result = function(*worker.function, worker.guard, threadInitial);
       workers[index].defined = t.lnot(undefinedThreadResult);
@@ -2501,11 +2544,9 @@ public:
               t.land(t.eq(other.handle, t.bv(index + 1, other.handle.width())),
                      t.ult(prior.clock, event.clock)))));
         }
-        Term resultAllowed = join.observed
-            ? t.land(worker.defined, threadResultAllowed(*join.call, worker.result))
-            : t.boolean(true);
+        Term resultAllowed = join.observed ? worker.defined : t.boolean(true);
         claim(checks::Property::Unwinding, ir::location(*join.call),
-              "observed thread result must be defined and not escape private storage", "", 0,
+              "observed thread result must be defined", "", 0,
               t.land(join.attempt, t.land(selected,
                   t.land(end.guard, t.lnot(resultAllowed)))), {join.call, &worker});
         valid = t.lor(valid, t.land(selected, exists));
@@ -2700,6 +2741,15 @@ public:
           include(local.pointer, stackLive(local, access.clock));
       if (access.invalid) {
         t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
+        // A worker's private objects are dead by the time its result
+        // can be read. Admit the expired identity for the property check
+        // without making any of its bytes valid shared storage.
+        for (auto [owner, id] : threadLocals) {
+          if (!owner) continue;
+          const auto &end = events.events[workers[owner - 1].end];
+          admitted = t.lor(admitted, t.land(t.eq(object, id),
+              t.land(end.guard, t.ult(end.clock, access.clock))));
+        }
         valid = admitted;
       }
       // Opaque pthread identities retain their existing exact-cell audit.
@@ -2727,8 +2777,9 @@ public:
           valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
+    std::vector<Term> pointerInvalid;
     for (auto [guard, pointer] : threadPointers)
-      accessInvalid.push_back(t.land(guard,
+      pointerInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
@@ -2739,17 +2790,18 @@ public:
       if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
         throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
     };
-    // Heap accesses can share a symbolic address and allocation clock.
+    // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
-    // it need not search a disjunction of unrelated offsets. Start with
+    // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
+    for (Term condition : llvm::reverse(pointerInvalid))
+      rejectInvalid(condition);
     for (Term condition : llvm::reverse(heapInvalid))
       rejectInvalid(condition);
-    Term invalid = t.boolean(false);
-    for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
+    for (Term condition : llvm::reverse(synchronizationInvalid))
+      rejectInvalid(condition);
     if (!atomicBalanced)
-      for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
-    rejectInvalid(invalid);
+      for (Term condition : atomicInvalid) rejectInvalid(condition);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -8297,10 +8349,18 @@ private:
 
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
+      Term defined;
+      if (threads && trace.thread &&
+          all_of(arrivals, [&](const Arrival &a) { return p < a.phiDefined.size(); })) {
+        defined = t.boolean(true);
+        for (const auto &a : arrivals)
+          defined = t.land(defined, t.lor(t.lnot(a.guard), a.phiDefined[p]));
+      }
       // Small choices and bitvector joins retain their solver-friendly
       // shape; balancing five or more FP arrivals helps larger choices.
       if (phi.getType()->isFloatingPointTy() && arrivals.size() > 4) {
         enc.bind(&phi, balancedPhi(arrivals, guard, p));
+        recordPhiDefined(phi, defined);
         ++p;
         continue;
       }
@@ -8311,6 +8371,7 @@ private:
       for (unsigned i = 1; i < arrivals.size(); ++i)
         r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
+      recordPhiDefined(phi, defined);
       // Normalize around this iteration's counter, even when its current
       // value is the preceding counter plus one. Its square must remain
       // the same monomial as a prefix instantiated at that counter.
@@ -8564,11 +8625,17 @@ private:
       encode::Encoder::Facts facts = enc.facts;
       if (edge)
         enc.learn(edge, enc.facts);
-      SmallVector<Term, 2> values;
-      for (PHINode &phi : succ->phis())
-        values.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+      SmallVector<Term, 2> values, defined;
+      for (PHINode &phi : succ->phis()) {
+        Value *incoming = phi.getIncomingValueForBlock(pred);
+        values.push_back(enc.value(incoming));
+        if (threads && trace.thread)
+          defined.push_back(threadResultDefined(incoming));
+      }
       for (auto [phi, v] : zip(succ->phis(), values))
         enc.bind(&phi, v);
+      for (auto [phi, d] : zip(succ->phis(), defined))
+        recordPhiDefined(phi, d);
       memory::State at = st;
       walkInstructions(frame, succ->begin(), guard, at);
       enc.facts = std::move(facts);
@@ -8578,8 +8645,12 @@ private:
     if (edge)
       enc.learn(edge, a.facts);
     std::swap(enc.facts, a.facts); // the phis take their values on the edge
-    for (PHINode &phi : succ->phis())
-      a.phiValues.push_back(enc.value(phi.getIncomingValueForBlock(pred)));
+    for (PHINode &phi : succ->phis()) {
+      Value *incoming = phi.getIncomingValueForBlock(pred);
+      a.phiValues.push_back(enc.value(incoming));
+      if (threads && trace.thread)
+        a.phiDefined.push_back(threadResultDefined(incoming));
+    }
     std::swap(enc.facts, a.facts);
     frame.arrivals[succ].push_back(std::move(a));
   }
