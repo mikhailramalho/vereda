@@ -419,6 +419,10 @@ if(TARGET libvereda)
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/frontend_options.py"
             "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
   set_tests_properties(vereda/frontend_options PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/metamorphic_runner
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/metamorphic_runner.py"
+            $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/metamorphic_runner PROPERTIES LABELS vereda TIMEOUT 120)
   add_test(NAME vereda/ir_verify
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/ir_verify.py"
             $<TARGET_FILE:vereda> "${LLVM_TOOLS_BINARY_DIR}/opt"
