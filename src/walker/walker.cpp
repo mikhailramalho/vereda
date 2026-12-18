@@ -1946,7 +1946,7 @@ public:
   struct SpecificKey {
     Term id, value, created;
     size_t creation;
-    Function *destructor;
+    SmallVector<std::pair<Function *, Term>, 1> destructors;
   };
   struct KeyUse {
     Term id, generation, live;
@@ -2071,13 +2071,32 @@ public:
     }
     Term update = t.land(guard, success);
     if (create) {
+      // Capture the target at creation. The SC solver may only resolve a
+      // shared function pointer after the worker and cleanup are encoded.
+      keys.push_back({id, mem.null(), update, currentEvent, {}});
+      auto &callbacks = keys.back().destructors;
       auto *callback = c.getArgOperand(1)->stripPointerCasts();
-      auto *fn = dyn_cast<Function>(callback);
-      if (destroyingKeys || (!isa<ConstantPointerNull>(callback) &&
-          (!fn || fn->isDeclaration() || !fn->getReturnType()->isVoidTy() ||
-           fn->arg_size() != 1 || !fn->getArg(0)->getType()->isPointerTy())))
-        throw Unsupported("dynamic pthread key destructor or creation during cleanup");
-      keys.push_back({id, mem.null(), update, currentEvent, fn});
+      if (!isa<ConstantPointerNull>(callback)) {
+        if (destroyingKeys)
+          throw Unsupported("registering a destructor during pthread key cleanup");
+        Term target = enc.value(c.getArgOperand(1));
+        Term known = mem.equal(target, mem.null());
+        auto add = [&](Function &fn, Term match) {
+          if (t.isFalse(match) || fn.isDeclaration() || fn.isVarArg() ||
+              fn.getCallingConv() != CallingConv::C || !fn.getReturnType()->isVoidTy() ||
+              fn.arg_size() != 1 || !fn.getArg(0)->getType()->isPointerTy())
+            return;
+          callbacks.emplace_back(&fn, match);
+          known = t.lor(known, match);
+        };
+        if (auto *fn = dyn_cast<Function>(callback))
+          add(*fn, t.boolean(true));
+        else
+          for (Function &fn : *c.getModule())
+            if (Term address = mem.globalIfAny(&fn))
+              add(fn, t.eq(target, address));
+        synchronizationInvalid.push_back(t.land(update, t.lnot(known)));
+      }
       accessChecks(c, update, arg, type, st);
       if (privateAddress(arg)) {
         memory::State written = st;
@@ -2112,9 +2131,11 @@ public:
   }
 
   Term destroyKeys(Term guard) {
-    SmallVector<SpecificKey *, 4> callbacks;
-    for (auto &key : keys)
-      if (key.destructor) callbacks.push_back(&key);
+    // A destructor may create a key with no callback, growing keys.
+    // Snapshot the dispatch targets and retain indices across those calls.
+    SmallVector<size_t, 4> callbacks;
+    for (size_t i = 0; i < keys.size(); ++i)
+      if (!keys[i].destructors.empty()) callbacks.push_back(i);
     destroyingKeys = true;
     // POSIX leaves the order unspecified. A fresh permutation per pass
     // visits each key once, reading its current value at the point of use.
@@ -2132,30 +2153,33 @@ public:
       }
       for (size_t slot = 0; slot < callbacks.size(); ++slot) {
         for (size_t i = 0; i < callbacks.size(); ++i) {
-          auto &key = *callbacks[i];
-          Term value = key.value;
+          size_t generation = callbacks[i];
+          Term value = keys[generation].value;
           Term visit = t.land(guard, t.land(t.eq(ranks[i], t.bv(slot, 32)),
                                            t.lnot(mem.equal(value, mem.null()))));
           if (t.isFalse(visit)) continue;
           Term live = enc.fresh(Type::getInt1Ty(ctx), "sc_key_live");
           size_t index = events.events.size();
-          keyUses.push_back({key.id, t.bv(&key - keys.data(), 32), live,
+          keyUses.push_back({keys[generation].id, t.bv(generation, 32), live,
                              index, keys.size(), false});
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
-          Term invoke = t.land(visit, live);
-          key.value = t.ite(invoke, mem.null(), value);
-          auto mark = enc.markBindings();
-          enc.facts = {};
-          enc.bind(key.destructor->getArg(0), value);
-          Frame result = function(*key.destructor, invoke,
-                                  threadExitState ? *threadExitState : threadInitial);
-          enc.restoreBindings(mark);
-          guard = t.land(guard, t.lnot(invoke));
-          for (auto &arrival : result.returns) {
-            guard = t.lor(guard, arrival.guard);
-            if (threadExitState)
-              *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+          auto targets = keys[generation].destructors;
+          for (auto [fn, match] : targets) {
+            Term invoke = t.land(t.land(visit, live), match);
+            if (t.isFalse(invoke)) continue;
+            keys[generation].value = t.ite(invoke, mem.null(), keys[generation].value);
+            auto mark = enc.markBindings();
+            enc.facts = {};
+            enc.bind(fn->getArg(0), value);
+            Frame result = function(*fn, invoke, threadExitState ? *threadExitState : threadInitial);
+            enc.restoreBindings(mark);
+            guard = t.land(guard, t.lnot(invoke));
+            for (auto &arrival : result.returns) {
+              guard = t.lor(guard, arrival.guard);
+              if (threadExitState)
+                *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+            }
           }
         }
       }
