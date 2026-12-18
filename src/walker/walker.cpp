@@ -2095,9 +2095,12 @@ public:
     Term id, generation, live;
     size_t event, known;
     bool erase;
+    Term written, update, cleanup;
+    size_t dispatched = 0;
   };
   std::vector<SpecificKey> keys;
   std::vector<KeyUse> keyUses;
+  size_t threadKeyBegin = 0;
   std::vector<std::pair<Term, Term>> specificBlocks;
   bool destroyingKeys = false, specificWritten = false;
 
@@ -2168,9 +2171,17 @@ public:
       const auto &at = events.events[use.event];
       for (auto *del : deletes) ordered(use.event, del->event);
       Term live = t.boolean(false);
-      for (size_t i = 0; i < use.known; ++i) {
+      // A creator walked later may have run first, for example when
+      // main joins a worker that published a key.
+      size_t count = std::min(use.known, keys.size());
+      for (size_t i = 0; i < count; ++i) {
         Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
         Term same = t.eq(use.generation, t.bv(i, 32));
+        // The cleanup scan cannot silently omit a callback
+        // registered after its snapshot, even by another destructor.
+        if (use.cleanup && i >= use.dispatched)
+          for (auto [fn, selected] : keys[i].destructors)
+            synchronizationInvalid.push_back(t.land(use.cleanup, t.land(match, selected)));
         if (!use.live) threadRequire(t.land(at.guard, match), same);
         live = t.lor(live, t.land(match, same));
       }
@@ -2220,8 +2231,6 @@ public:
       auto &callbacks = keys.back().destructors;
       auto *callback = c.getArgOperand(1)->stripPointerCasts();
       if (!isa<ConstantPointerNull>(callback)) {
-        if (destroyingKeys)
-          throw Unsupported("registering a destructor during pthread key cleanup");
         Term target = enc.value(c.getArgOperand(1));
         Term known = mem.equal(target, mem.null());
         auto add = [&](Function &fn, Term match) {
@@ -2250,7 +2259,28 @@ public:
       }
     } else {
       Term generation = enc.fresh(type, "sc_key_generation");
-      keyUses.push_back({arg, generation, {}, currentEvent, keys.size(), !get && !set});
+      // Only a worker already spawned but still to be walked can create
+      // a key before this event. Keep the exact prefix otherwise.
+      size_t known = trace.thread < workers.size() ? SIZE_MAX : keys.size();
+      // For a generation not encountered yet, replay this thread's
+      // successful writes in program order. The per-key state below
+      // takes precedence for known generations and includes clearing
+      // the association before a destructor call.
+      if (get && known == SIZE_MAX)
+        for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+          const auto &use = keyUses[i];
+          if (use.update && use.known == SIZE_MAX)
+            result = t.ite(t.land(use.update, t.eq(generation, use.generation)),
+                           use.written, result);
+        }
+      keyUses.push_back({arg, generation, {}, currentEvent, known, !get && !set});
+      if (set && (destroyingKeys || known == SIZE_MAX)) {
+        auto &use = keyUses.back();
+        use.written = enc.value(c.getArgOperand(1));
+        use.update = update;
+        // Clearing the association later must not hide a pending callback.
+        use.cleanup = t.land(update, t.lnot(mem.equal(use.written, mem.null())));
+      }
       for (size_t i = 0; i < keys.size(); ++i) {
         auto &key = keys[i];
         Term same = t.eq(generation, t.bv(i, 32));
@@ -2274,27 +2304,50 @@ public:
   }
 
   Term destroyKeys(Term guard) {
-    // A destructor may create a key with no callback, growing keys.
-    // Snapshot the dispatch targets and retain indices across those calls.
+    // A destructor can publish a new key for later threads. Use indices
+    // across table growth and check omitted associations in resolveKeys.
+    size_t dispatched = keys.size();
+    Term exiting = guard;
     SmallVector<size_t, 4> callbacks;
     for (size_t i = 0; i < keys.size(); ++i)
       if (!keys[i].destructors.empty()) callbacks.push_back(i);
     destroyingKeys = true;
-    // POSIX leaves the order unspecified. A fresh permutation per pass
-    // visits each key once, reading its current value at the point of use.
-    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
+    // glibc scans slots in ascending key order, including slots reused
+    // after deletion. A key's id is resolved by the schedule, so count
+    // callbacks below it symbolically. Break ties by generation: only the
+    // live generation of a given slot can have a callback at its turn.
+    auto position = [&](Term id, size_t generation) {
+      Term rank = t.bv(0, 32);
+      for (size_t other : callbacks) {
+        if (other == generation) continue;
+        Term before = other < generation ? t.ule(keys[other].id, id) : t.ult(keys[other].id, id);
+        rank = t.add(rank, t.ite(before, t.bv(1, 32), t.bv(0, 32)));
+      }
+      return rank;
+    };
+    SmallVector<Term, 4> ranks;
+    for (size_t i : callbacks) ranks.push_back(position(keys[i].id, i));
     auto &ctx = threadMain->getContext();
+    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
     for (unsigned pass = 0; pass < 4 && specificWritten && !t.isFalse(guard); ++pass) {
       specificWritten = false;
-      SmallVector<Term, 4> ranks;
-      for (size_t i = 0; i < callbacks.size(); ++i) {
-        Term rank = callbacks.size() == 1 ? t.bv(0, 32) :
-            enc.fresh(Type::getInt32Ty(ctx), "sc_key_rank");
-        t.addConstraint(t.ult(rank, t.bv(callbacks.size(), 32)));
-        for (Term other : ranks) t.addConstraint(t.lnot(t.eq(rank, other)));
-        ranks.push_back(rank);
-      }
+      // Clear plain slots between callbacks. For a creator still to be
+      // walked, the key argument already gives the numeric slot.
+      auto clearPlain = [&](size_t slot) {
+        auto clear = [&](Term id, Term &value) {
+          if (value == mem.null()) return;
+          Term here = t.eq(position(id, SIZE_MAX), t.bv(slot, 32));
+          value = t.ite(here, mem.null(), value);
+        };
+        for (size_t i = 0; i < keys.size(); ++i)
+          if (keys[i].destructors.empty()) clear(keys[i].id, keys[i].value);
+        for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+          auto &use = keyUses[i];
+          if (use.update && use.known == SIZE_MAX) clear(use.id, use.written);
+        }
+      };
       for (size_t slot = 0; slot < callbacks.size(); ++slot) {
+        clearPlain(slot);
         for (size_t i = 0; i < callbacks.size(); ++i) {
           size_t generation = callbacks[i];
           Term value = keys[generation].value;
@@ -2307,11 +2360,14 @@ public:
                              index, keys.size(), false});
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
+          // A dynamic destructor may resolve to null. Its key still has
+          // a turn in this scan, independent of the chosen target.
+          Term active = t.land(visit, live);
+          keys[generation].value = t.ite(active, mem.null(), value);
           auto targets = keys[generation].destructors;
           for (auto [fn, match] : targets) {
-            Term invoke = t.land(t.land(visit, live), match);
+            Term invoke = t.land(active, match);
             if (t.isFalse(invoke)) continue;
-            keys[generation].value = t.ite(invoke, mem.null(), keys[generation].value);
             auto mark = enc.markBindings();
             enc.facts = {};
             enc.bind(fn->getArg(0), value);
@@ -2326,7 +2382,15 @@ public:
           }
         }
       }
+      if (specificWritten && !callbacks.empty()) clearPlain(callbacks.size());
     }
+    for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+      auto &use = keyUses[i];
+      if (!use.update) continue;
+      use.dispatched = dispatched;
+      use.cleanup = t.land(exiting, use.cleanup);
+    }
+    threadKeyBegin = keyUses.size();
     threadExitState.reset();
     specificBlocks.clear();
     destroyingKeys = specificWritten = false;
