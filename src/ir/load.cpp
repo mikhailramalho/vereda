@@ -77,6 +77,18 @@ using namespace llvm;
 
 namespace vereda::ir {
 
+bool needsThreadModel(const Module &module) {
+  const Function *spawn = module.getFunction("pthread_create");
+  if (spawn && !spawn->use_empty()) return true;
+  // pthread_exit runs key destructors even when main is the only thread.
+  // An ordinary return from main ends the process without that cleanup.
+  auto used = [&](StringRef name) {
+    const Function *fn = module.getFunction(name);
+    return fn && fn->isDeclaration() && !fn->use_empty();
+  };
+  return used("pthread_exit") && used("pthread_key_create");
+}
+
 // Keep the check even when mem2reg or InstCombine removes an unused division.
 static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
@@ -1693,7 +1705,7 @@ static void settleOverflowChecks(Module &m) {
   AttributeMask callAttrs;
   callAttrs.addAttribute(Attribute::WillReturn);
   // Even a nested callee can name a global in assembly without an IR use.
-  bool forward = m.getModuleInlineAsm().empty() && !m.getFunction("pthread_create");
+  bool forward = m.getModuleInlineAsm().empty() && !needsThreadModel(m);
   // Removing willreturn suffices to prevent unused-call deletion. Keep
   // memory effects: the walker uses them to bound bodyless calls' writes.
   for (Function &f : m) {
@@ -5763,7 +5775,7 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   models->setTargetTriple(m.getTargetTriple());
   models->setDataLayout(m.getDataLayout());
   // Sequential memory transfers use the walker's range implementation.
-  if (Function *create = m.getFunction("pthread_create"); !create || create->use_empty())
+  if (!needsThreadModel(m))
     for (StringRef name : {"memcpy", "memmove", "memset"})
       if (Function *model = models->getFunction(name))
         model->deleteBody();
@@ -6796,8 +6808,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.
-  if (Function *create = module->getFunction("pthread_create");
-      create && !create->use_empty()) {
+  if (needsThreadModel(*module)) {
     for (Function &f : *module)
       for (Instruction &i : make_early_inc_range(instructions(f)))
         splitThreadAggregate(i);
@@ -7213,7 +7224,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   }
   redirectIoctl(*module);
-  if (Function *create = module->getFunction("pthread_create"); create && !create->use_empty())
+  if (needsThreadModel(*module))
     lowerThreadTransfers(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))

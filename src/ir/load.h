@@ -11,6 +11,9 @@ namespace vereda::ir {
 
 struct WitnessBits;
 
+// Select thread lowering and the matching walk, including main's key cleanup.
+bool needsThreadModel(const llvm::Module &module);
+
 // Promote the marked copy's locals and fold short-circuit diamonds.
 llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
                                                          llvm::LLVMContext &ctx);

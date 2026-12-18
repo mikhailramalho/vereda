@@ -1504,7 +1504,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     return unknown(Twine("incomplete: ") + prefixReason(reason.str()));
   };
   const bool threaded = !sequentialThreadPrefix &&
-                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()) ||
+                        (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
                          vereda::walker::usesSynchronization(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
@@ -2143,7 +2143,7 @@ static int run(int argc, char **argv) {
   // proof copy. This preserves the sequential simplifications available
   // before mutex modeling, without assuming that a lock can always return.
   if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
-      !vereda::walker::hasThreads(**module) && vereda::walker::usesSynchronization(**module)) {
+      !vereda::ir::needsThreadModel(**module) && vereda::walker::usesSynchronization(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
         f && vereda::walker::eraseTotalSynchronization(*f))
@@ -2151,7 +2151,7 @@ static int run(int argc, char **argv) {
   }
   // Sequential candidates can read loop-header memory directly. Only the
   // SC base walk accounts for intervening writes by other threads.
-  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
+  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::ir::needsThreadModel(**module);
   if (kInduction && !sequentialInduction)
     info() << "Threads detected, using bounded SC exploration without induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
@@ -2191,7 +2191,7 @@ static int run(int argc, char **argv) {
   }
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
-  const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
+  const bool threaded = deadlockCheck || vereda::ir::needsThreadModel(**module);
   if (threaded && !deadlockCheck && property == Property::NoDataRace &&
       vereda::analysis::provesRaceFreedom(*fn)) {
     results();

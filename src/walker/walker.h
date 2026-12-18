@@ -21,8 +21,6 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
-// Whether the module needs the concurrent walk and its coverage checks.
-bool hasThreads(const llvm::Module &module);
 bool usesSynchronization(const llvm::Module &module);
 // Replace mutex calls only after proving every reachable call completes and
 // its return value is fixed by a global NORMAL-mutex ownership invariant.
