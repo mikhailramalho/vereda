@@ -757,19 +757,18 @@ public:
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
   static bool syncStorageType(Type *ty) {
-    auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() &&
-        (type->getName().ends_with("pthread_mutex_t") ||
-         type->getName().ends_with("pthread_mutexattr_t") ||
-         type->getName().ends_with("pthread_attr_t") ||
-         type->getName().ends_with("pthread_cond_t") ||
-         type->getName().ends_with("pthread_barrier_t") ||
-         type->getName().ends_with("sem_t"));
+    return namedSyncType(ty, "pthread_mutex_t") ||
+           namedSyncType(ty, "pthread_mutexattr_t") ||
+           namedSyncType(ty, "pthread_attr_t") ||
+           namedSyncType(ty, "pthread_cond_t") ||
+           namedSyncType(ty, "pthread_barrier_t") || namedSyncType(ty, "sem_t");
   }
 
   static bool namedSyncType(Type *ty, StringRef suffix) {
     auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() && type->getName().ends_with(suffix);
+    return type && type->hasName() &&
+        (type->getName() == ("union." + suffix).str() ||
+         type->getName() == ("struct." + suffix).str());
   }
 
   bool threadProves(Term guard, Term condition) {
@@ -1087,11 +1086,33 @@ public:
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
       }
+    // A finite heap array has an address domain independent of how many
+    // initializers this unwind has visited. SC checks initialization for
+    // each selected element, including elements outside that prefix.
+    for (const auto &heap : threadHeap) {
+      if (none_of(mutexRanges, [&](auto range) {
+            return mem.object(range.first) == mem.object(heap.pointer);
+          })) continue;
+      auto *size = t.constant(mem.size(mem.object(heap.pointer)));
+      uint64_t bytes = heapSyncExtent(c, heap.pointer);
+      if (!size || !bytes || size->getLimitedValue() % bytes) continue;
+      uint64_t count = size->getLimitedValue() / bytes;
+      auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+      auto offsets = t.range(enc.assuming(mem.offset(pointer)), known);
+      uint64_t first = offsets ? offsets->lo / bytes : 0;
+      uint64_t last = offsets ? std::min(count, offsets->hi / bytes + 1) : count;
+      for (uint64_t i = first; i < last; ++i) {
+        Term p = mem.advance(heap.pointer, t.bv(i * bytes, mem.pointerBits()));
+        if (threadProves(guard, t.lnot(mem.equal(pointer, p)))) continue;
+        if (none_of(mutexRanges, [&](auto range) { return range.first == p; }))
+          mutexRanges.emplace_back(p, bytes);
+      }
+    }
     // Explicit initialization exposes additional addresses. SC still
     // checks that the selected lock was initialized on this execution.
     for (auto [p, bytes] : mutexRanges) {
       Term selected = mem.equal(pointer, p);
-      if (t.isFalse(selected)) continue;
+      if (t.isFalse(selected) || threadProves(guard, t.lnot(selected))) continue;
       candidates.push_back(p);
       domain = t.lor(domain, selected);
     }
