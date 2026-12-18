@@ -2321,6 +2321,146 @@ static Value *convert(IRBuilder<> &b, Value *v, Type *to, const DataLayout &dl) 
   return b.CreateBitCast(b.CreateZExtOrTrunc(v, b.getIntNTy(dl.getTypeSizeInBits(to))), to);
 }
 
+// A C type as clang's call graph section names it: the Itanium mangling of
+// the type after _ZTS, with ".generalized" after it. Kinds: 'b' a builtin
+// (text its code), 'n' a tag or typedef name, 'q' qualifiers (text) on sub[0],
+// 'P' a pointer to sub[0], 'A' an array of sub[0] (text its size, empty if
+// unknown), 'F' a function returning sub[0] with the other subs as
+// parameters (text "u" without a prototype, "z" variadic).
+namespace {
+struct CType {
+  char kind;
+  std::string text;
+  std::vector<CType> sub;
+};
+
+struct CTypeParser {
+  StringRef s;
+  std::vector<CType> substitutions;
+
+  std::optional<CType> parse() {
+    if (s.empty())
+      return std::nullopt;
+    char k = s.front();
+    if (StringRef("vwbcahstijlmxynofdegz").contains(k)) {
+      s = s.drop_front();
+      return CType{'b', std::string(1, k), {}};
+    }
+    if (k == 'D' && s.size() > 1 && StringRef("nhfdeisuac").contains(s[1])) {
+      CType t{'b', s.take_front(2).str(), {}};
+      s = s.drop_front(2);
+      return t;
+    }
+    std::optional<CType> t;
+    if (isDigit(k)) {
+      unsigned n;
+      if (s.consumeInteger(10, n) || s.size() < n)
+        return std::nullopt;
+      t = CType{'n', s.take_front(n).str(), {}};
+      s = s.drop_front(n);
+    } else if (k == 'S') { // a substitution, S_ then S0_, S1_, ... in base 36
+      size_t end = s.find('_');
+      if (end == StringRef::npos)
+        return std::nullopt;
+      unsigned n = 0;
+      if (end > 1 && s.substr(1, end - 1).getAsInteger(36, n))
+        return std::nullopt;
+      n += end > 1;
+      s = s.drop_front(end + 1);
+      if (n >= substitutions.size())
+        return std::nullopt;
+      return substitutions[n];
+    } else if (k == 'K' || k == 'V' || k == 'r') {
+      size_t n = s.find_first_not_of("rVK");
+      std::string quals = s.take_front(n).str();
+      s = s.drop_front(n);
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'q', quals, {*inner}};
+    } else if (k == 'P') {
+      s = s.drop_front();
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'P', "", {*inner}};
+    } else if (k == 'A') {
+      size_t end = s.find('_');
+      if (end == StringRef::npos)
+        return std::nullopt;
+      std::string size = s.substr(1, end - 1).str();
+      s = s.drop_front(end + 1);
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'A', size, {*inner}};
+    } else if (k == 'F') {
+      s = s.drop_front();
+      t = CType{'F', "", {}};
+      while (!s.consume_front("E")) {
+        auto part = parse();
+        if (!part)
+          return std::nullopt;
+        t->sub.push_back(*part);
+      }
+      if (t->sub.empty())
+        return std::nullopt;
+      if (t->sub.size() == 1)
+        t->text = "u"; // int () names a function without a prototype
+      else if (t->sub.size() == 2 && t->sub[1].kind == 'b' && t->sub[1].text == "v")
+        t->sub.pop_back(); // int (void)
+      else if (t->sub.back().kind == 'b' && t->sub.back().text == "z")
+        t->text = "z", t->sub.pop_back();
+    } else {
+      return std::nullopt;
+    }
+    substitutions.push_back(*t);
+    return t;
+  }
+};
+} // namespace
+
+static std::optional<CType> cType(const Metadata *id) {
+  auto *node = dyn_cast_or_null<MDNode>(id);
+  auto *name = node && node->getNumOperands() == 1 ? dyn_cast<MDString>(node->getOperand(0))
+                                                   : nullptr;
+  StringRef text = name ? name->getString() : "";
+  if (!text.consume_front("_ZTS") || !text.consume_back(".generalized"))
+    return std::nullopt;
+  CTypeParser parser{text, {}};
+  auto t = parser.parse();
+  return t && parser.s.empty() && t->kind == 'F' ? t : std::nullopt;
+}
+
+// Whether C may count a and b compatible (C17 6.2.7). A name against an
+// integer type may be an enum against its compatible type (6.7.2.2p4), and a
+// function without a prototype matches any with the same result; only
+// differences C never allows answer false.
+static bool mayBeCompatible(const CType &a, const CType &b) {
+  if ((a.kind == 'n' && b.kind == 'b') || (a.kind == 'b' && b.kind == 'n'))
+    return true;
+  if (a.kind != b.kind)
+    return false;
+  switch (a.kind) {
+  case 'b':
+  case 'n':
+    return a.text == b.text;
+  case 'A':
+    if (!a.text.empty() && !b.text.empty() && a.text != b.text)
+      return false;
+    return mayBeCompatible(a.sub[0], b.sub[0]);
+  case 'F':
+    if (!mayBeCompatible(a.sub[0], b.sub[0]))
+      return false;
+    if (a.text == "u" || b.text == "u")
+      return true;
+    return a.text == b.text && a.sub.size() == b.sub.size() &&
+           std::equal(a.sub.begin() + 1, a.sub.end(), b.sub.begin() + 1, mayBeCompatible);
+  default: // 'P', 'q'
+    return a.text == b.text && mayBeCompatible(a.sub[0], b.sub[0]);
+  }
+}
+
 // Whether call c may run f: the same type, the same number of parameters
 // each convertible, or no parameters at all, as a definition without a
 // prototype has. The result must convert too unless unused. A variadic call
@@ -2789,10 +2929,25 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
     // When guessing from all address-taken functions there is no such
     // evidence. Require the prototype at the call site (C17 6.5.2.2p9),
     // or e.g. a void (_Bool) reset can run a void (struct work *) handler.
-    // Clang represents calls without a prototype as (...).
+    // Clang represents calls without a prototype as (...), with the
+    // arguments' types before the dots. Opaque pointers make a
+    // void (struct A *) one LLVM type with a void (struct B *), so the C
+    // types clang names (callee_type at the call, callgraph on the function)
+    // must not be incompatible either: a pointer that is a function of such
+    // a type ends the path, as the call's behaviour is undefined (C17
+    // 6.5.2.2p9). IR without the names keeps every function of the LLVM type.
     FunctionType *type = c->getFunctionType();
-    bool requirePrototype = !onlyHandlers && !onlyThese &&
-                            !(type->isVarArg() && !type->getNumParams());
+    std::optional<CType> callType;
+    if (MDNode *ids = c->getMetadata(LLVMContext::MD_callee_type);
+        ids && ids->getNumOperands() == 1)
+      callType = cType(ids->getOperand(0));
+    auto otherCType = [&](Function &f) {
+      auto own = callType ? cType(f.getMetadata(LLVMContext::MD_callgraph)) : std::nullopt;
+      return own && !mayBeCompatible(*callType, *own);
+    };
+    bool unprototyped = type->isVarArg() &&
+                        (!type->getNumParams() || (callType && callType->text == "u"));
+    bool requirePrototype = !onlyHandlers && !onlyThese && !unprototyped;
     for (Function *f : onlyHandlers ? handlers.getArrayRef()
                        : onlyThese  ? only.getArrayRef()
                                     : ArrayRef<Function *>(addressTaken)) {
@@ -2801,7 +2956,16 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
       BasicBlock *call = BasicBlock::Create(ctx, "call." + f->getName(), head->getParent(), tail);
       BasicBlock *next = BasicBlock::Create(ctx, "", head->getParent(), tail);
       b.CreateCondBr(b.CreateICmpEQ(c->getCalledOperand(), f), call, next);
-      branch(*f, call);
+      if (requirePrototype && otherCType(*f)) {
+        b.SetInsertPoint(call);
+        b.CreateCall(m.getOrInsertFunction("__VERIFIER_assume", b.getVoidTy(), b.getInt32Ty()),
+                     {b.getInt32(0)});
+        b.CreateBr(tail);
+        if (result)
+          result->addIncoming(PoisonValue::get(c->getType()), call);
+      } else {
+        branch(*f, call);
+      }
       b.SetInsertPoint(next);
     }
     if (onlyHandlers) {

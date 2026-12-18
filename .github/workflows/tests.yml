@@ -1,13 +1,15 @@
 name: Tests
 
-# Docs-only pushes to main need no new numbers. Every open pull request runs
-# the complete inventory and guard mutations; regression is the required gate.
+# Docs-only changes need no new numbers, on main or in a pull request. Every
+# other pull request runs the complete inventory and guard mutations;
+# regression is the gate the merge queue waits for.
 on:
   push:
     branches: [main]
     paths-ignore: ['docs/**', '**.md']
   pull_request:
     types: [opened, synchronize, reopened, closed]
+    paths-ignore: ['docs/**', '**.md']
 
 permissions:
   contents: read
