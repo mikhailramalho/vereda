@@ -2195,14 +2195,20 @@ public:
       if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         threadAttribute(c, name, guard, st);
       Term handle = enc.value(c.getArgOperand(0));
-      // Shared bounds and lifetime are checked against the complete SC
-      // ledger. Private arrays need a proof at the actual create guard.
+      // Prove storage before building the schedule whenever possible.
+      // A shared load can supply a private array index, so retry unresolved
+      // bounds after SC has constrained the read. Shared bounds and lifetime
+      // are checked by threadAccess below.
       unsigned bytes = mem.pointerBits() / 8;
       Term aligned = t.eq(t.bvand(mem.offset(handle), t.bv(bytes - 1, mem.pointerBits())),
                           t.bv(0, mem.pointerBits()));
-      if (!threadProves(guard, aligned) ||
-          (privateAddress(handle) && !threadProves(guard, mem.readable(st, handle, bytes))))
-        throw Unsupported("invalid pthread handle storage");
+      if (!threadProves(guard, aligned))
+        handleInvalid.push_back(t.land(guard, t.lnot(aligned)));
+      if (privateAddress(handle)) {
+        Term readable = mem.readable(st, handle, bytes);
+        if (!threadProves(guard, readable))
+          handleInvalid.push_back(t.land(guard, t.lnot(readable)));
+      }
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       // Split on the same address-taken functions as indirect calls. The
@@ -3211,10 +3217,10 @@ public:
       checkDeadlock();
     if (opts.dataRaceCheck)
       checkDataRaces();
-    auto rejectInvalid = [&](Term invalid) {
+    auto rejectInvalid = [&](Term invalid, const char *reason = nullptr) {
       if (t.isFalse(invalid)) return;
       if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
-        throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+        throw Unsupported(reason ? reason : "invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
     };
     // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
@@ -3224,6 +3230,8 @@ public:
       rejectInvalid(condition);
     for (Term condition : llvm::reverse(heapInvalid))
       rejectInvalid(condition);
+    for (Term condition : llvm::reverse(handleInvalid))
+      rejectInvalid(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
       rejectInvalid(condition);
     if (!atomicBalanced)
@@ -14022,7 +14030,7 @@ private:
   std::vector<size_t> barrierArrivals;
   struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
   std::vector<BarrierResume> barrierResumes;
-  std::vector<Term> synchronizationInvalid;
+  std::vector<Term> synchronizationInvalid, handleInvalid;
   Function *threadMain = nullptr;
   Term threadAttempt;
   memory::State threadInitial;
