@@ -1984,9 +1984,12 @@ public:
     Term id, generation, live;
     size_t event, known;
     bool erase;
+    Term written, update, cleanup;
+    size_t dispatched = 0;
   };
   std::vector<SpecificKey> keys;
   std::vector<KeyUse> keyUses;
+  size_t threadKeyBegin = 0;
   std::vector<std::pair<Term, Term>> specificBlocks;
   bool destroyingKeys = false, specificWritten = false;
 
@@ -2057,9 +2060,17 @@ public:
       const auto &at = events.events[use.event];
       for (auto *del : deletes) ordered(use.event, del->event);
       Term live = t.boolean(false);
-      for (size_t i = 0; i < use.known; ++i) {
+      // A creator walked later may have run first, for example when
+      // main joins a worker that published a key.
+      size_t count = std::min(use.known, keys.size());
+      for (size_t i = 0; i < count; ++i) {
         Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
         Term same = t.eq(use.generation, t.bv(i, 32));
+        // The cleanup permutation cannot silently omit a callback
+        // registered after its snapshot, even by another destructor.
+        if (use.cleanup && i >= use.dispatched)
+          for (auto [fn, selected] : keys[i].destructors)
+            synchronizationInvalid.push_back(t.land(use.cleanup, t.land(match, selected)));
         if (!use.live) threadRequire(t.land(at.guard, match), same);
         live = t.lor(live, t.land(match, same));
       }
@@ -2109,8 +2120,6 @@ public:
       auto &callbacks = keys.back().destructors;
       auto *callback = c.getArgOperand(1)->stripPointerCasts();
       if (!isa<ConstantPointerNull>(callback)) {
-        if (destroyingKeys)
-          throw Unsupported("registering a destructor during pthread key cleanup");
         Term target = enc.value(c.getArgOperand(1));
         Term known = mem.equal(target, mem.null());
         auto add = [&](Function &fn, Term match) {
@@ -2139,7 +2148,25 @@ public:
       }
     } else {
       Term generation = enc.fresh(type, "sc_key_generation");
-      keyUses.push_back({arg, generation, {}, currentEvent, keys.size(), !get && !set});
+      // Only a worker already spawned but still to be walked can create
+      // a key before this event. Keep the exact prefix otherwise.
+      size_t known = trace.thread < workers.size() ? SIZE_MAX : keys.size();
+      // For a generation not encountered yet, replay this thread's
+      // successful writes in program order. The per-key state below
+      // takes precedence for known generations and includes clearing
+      // the association before a destructor call.
+      if (get && known == SIZE_MAX)
+        for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+          const auto &use = keyUses[i];
+          if (use.update && use.known == SIZE_MAX)
+            result = t.ite(t.land(use.update, t.eq(generation, use.generation)),
+                           use.written, result);
+        }
+      keyUses.push_back({arg, generation, {}, currentEvent, known, !get && !set});
+      if (set && (destroyingKeys || known == SIZE_MAX)) {
+        keyUses.back().written = enc.value(c.getArgOperand(1));
+        keyUses.back().update = update;
+      }
       for (size_t i = 0; i < keys.size(); ++i) {
         auto &key = keys[i];
         Term same = t.eq(generation, t.bv(i, 32));
@@ -2163,8 +2190,10 @@ public:
   }
 
   Term destroyKeys(Term guard) {
-    // A destructor may create a key with no callback, growing keys.
-    // Snapshot the dispatch targets and retain indices across those calls.
+    // A destructor can publish a new key for later threads. Use indices
+    // across table growth and check omitted associations in resolveKeys.
+    size_t dispatched = keys.size();
+    Term exiting = guard;
     SmallVector<size_t, 4> callbacks;
     for (size_t i = 0; i < keys.size(); ++i)
       if (!keys[i].destructors.empty()) callbacks.push_back(i);
@@ -2216,6 +2245,13 @@ public:
         }
       }
     }
+    for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+      auto &use = keyUses[i];
+      if (!use.update) continue;
+      use.dispatched = dispatched;
+      use.cleanup = t.land(t.land(exiting, use.update), t.lnot(mem.equal(use.written, mem.null())));
+    }
+    threadKeyBegin = keyUses.size();
     threadExitState.reset();
     specificBlocks.clear();
     destroyingKeys = specificWritten = false;
