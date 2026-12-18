@@ -2138,15 +2138,20 @@ public:
         threadAttribute(c, name, guard, st);
       events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
-      // A private array index can come from a shared load. Capture storage
-      // at create, but prove it only after SC has constrained those loads.
-      // Shared bounds and lifetime are checked by threadAccess below.
+      // Prove storage before building the schedule whenever possible.
+      // A shared load can supply a private array index, so retry unresolved
+      // bounds after SC has constrained the read. Shared bounds and lifetime
+      // are checked by threadAccess below.
       unsigned bytes = mem.pointerBits() / 8;
       Term aligned = t.eq(t.bvand(mem.offset(handle), t.bv(bytes - 1, mem.pointerBits())),
                           t.bv(0, mem.pointerBits()));
-      Term valid = privateAddress(handle) ? t.land(aligned, mem.readable(st, handle, bytes))
-                                          : aligned;
-      handleInvalid.push_back(t.land(guard, t.lnot(valid)));
+      if (!threadProves(guard, aligned))
+        handleInvalid.push_back(t.land(guard, t.lnot(aligned)));
+      if (privateAddress(handle)) {
+        Term readable = mem.readable(st, handle, bytes);
+        if (!threadProves(guard, readable))
+          handleInvalid.push_back(t.land(guard, t.lnot(readable)));
+      }
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       unsigned depth = 0;
