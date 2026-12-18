@@ -3231,7 +3231,7 @@ static std::string inlineInstructions(
       size_t size = StringRef("bwlq").find(mn.back());
       if (size != StringRef::npos &&
           is_contained({"inc", "dec", "add", "sub", "xadd", "xchg", "cmpxchg", "bts", "btr",
-                        "btc", "sbb", "mov", "bswap"},
+                        "btc", "bt", "sbb", "mov", "bswap"},
                        mn.drop_back())) {
         mn = mn.drop_back();
         if (out.empty())
@@ -3350,7 +3350,7 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
-// (an input tied to that output). Each reads, changes and writes the memory
+// (an input tied to that output). BT only reads; the others change the memory
 // at its first argument, which in one thread is an atomicrmw (a mov only
 // writes it, as this_cpu_write does); then some set
 // a flag: whether the result is zero (sete, into memory at argument 1), or
@@ -3370,6 +3370,7 @@ static const KernelAtomic kernelAtomics[] = {
     {"dec $0 ; sete $1", "=*m,=*m,*m", -1, 'z'},
     {"add $2,$0 ; sete $1", "=*m,=*m,v,*m", 2, 'z'},
     {"sub $2,$0 ; sete $1", "=*m,=*m,v,*m", 2, 'z'},
+    {"bt $2,$1 ; sbb $0,$0", "=v,*m,v", 1, 's'},
     {"bts $1,$0", "=*m,v,*m", 1, 0},
     {"btr $1,$0", "=*m,v,*m", 1, 0},
     {"btc $1,$0", "=*m,v,*m", 1, 0},
@@ -3440,10 +3441,16 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
       (k->flag == 'o' && ty != t) ||
       // A constant offset is a register unless it fits "I" (0 to 31), and an
       // immediate one counts modulo the operand size, so only 32 or 64 bits.
-      (bit ? !v->getType()->isIntegerTy() || !ops.contains(",Ir,") || (bits && bits < 32)
+      (bit ? !v->getType()->isIntegerTy() || !(ops.contains(",Ir,") || (mn == "bt" &&
+               (ops == "=r,*m,r" || ops == "=r,*m,i" || ops == "=r,*m,Ir"))) || (bits && bits < 32)
            : !(t->isIntegerTy() || (mn == "xchg" && t->isPointerTy())) ||
                  (v && v->getType() != t && !truncate) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
+    return nullptr;
+  // An immediate BT offset is masked by the CPU; match the existing Ir
+  // idioms only where that immediate denotes the same bit in the first word.
+  if (mn == "bt" && ops.starts_with("=r,*m,i") &&
+      (!immediate || !immediate->getValue().ult(32)))
     return nullptr;
   bool threaded = startsThreads(*c->getModule());
   unsigned bitWidth = bits ? bits : immediate && immediate->getValue().ult(32)
@@ -3474,7 +3481,10 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
     bool locked = false;
     unsigned ignored;
     inlineInstructions(original, ignored, *c->getFunction(), nullptr, &locked);
-    if (!threaded || locked)
+    // A plain BT is one SC observation, but remains non-atomic for races.
+    if (mn == "bt")
+      old = b.CreateLoad(wordTy, word, true);
+    else if (!threaded || locked)
       old = b.CreateAtomicRMW(op, word, operand, Align(1), order);
     else {
       old = b.CreateLoad(wordTy, word, true);
@@ -7100,6 +7110,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           // A bit operation must name its word as a memory operand. BUG()'s
           // trap must end the path; a resumable trap (WARN) stays refused.
           if ((bitop && StringRef(asm_->getConstraintString()).contains("*m")) ||
+              (code == "bt $2,$1 ; sbb $0,$0" &&
+               StringRef(asm_->getConstraintString()).contains(",*m,")) ||
               (code == "ud2" && isa_and_nonnull<UnreachableInst>(call->getNextNode())) ||
               flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code))
             assembly = false;
