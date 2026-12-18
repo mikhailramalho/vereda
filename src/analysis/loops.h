@@ -46,6 +46,9 @@ struct Summary {
   // observe the accumulator; its arbitrary representative is never checked.
   llvm::PHINode *fold = nullptr;
   llvm::Value *addend = nullptr;
+  // A zero count whose intermediate values remain observable. Requires a
+  // checked, nonwrapping cardinality certificate for this exact domain.
+  llvm::LoadInst *predicateLoad = nullptr;
   bool subtract = false;
   // An overflow-checked fold: every addend lies in [low, high], signed or
   // unsigned as its check, which bounds each partial total.
