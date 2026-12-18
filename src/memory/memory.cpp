@@ -1485,7 +1485,9 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // No C pointer slot can be recovered from a native FP/vector value.
       return;
     } else if (ty->isIntegerTy(1)) {
-      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+      // Extracting an i1 from a packed aggregate (such as the success
+      // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
+      v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
