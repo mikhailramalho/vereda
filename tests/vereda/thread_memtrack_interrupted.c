@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/valid-memsafety.prp
-// EXPECT: ^VERIFICATION UNKNOWN: threaded memtrack requires suspended roots$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include <stdlib.h>
 
