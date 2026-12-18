@@ -1596,7 +1596,8 @@ public:
     SmallPtrSet<const Value *, 32> seen;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
-      if (!seen.insert(v).second) continue;
+      // A null worker argument has no use list in LLVM 23.
+      if (!v->hasUseList() || !seen.insert(v).second) continue;
       // All fields may publish pointers. Keeping this closure at object
       // granularity overapproximates aliases without discarding the offsets
       // on the pointers that will actually be encoded.
@@ -9297,7 +9298,9 @@ private:
           return false;
         unsigned arg = call->getArgOperandNo(&use);
         if (!(fn->getName() == "fwrite" && arg == 3) &&
-            !(fn->getName() == "fprintf" && arg == 0))
+            !(fn->getName() == "fprintf" && arg == 0) &&
+            !(fn->getName() == "fputc" && arg == 1) &&
+            !(fn->getName() == "__vereda_check_nonnull" && arg == 0))
           return false;
       }
     }
@@ -9551,7 +9554,12 @@ private:
         enc.bind(&c, t.bv(0, 32));
         return guard;
       }
-      if (callee->isDeclaration() && name == "fwrite" && c.use_empty() &&
+      if (callee->isDeclaration() && name == "fputc" && c.use_empty() &&
+          c.arg_size() == 2 && c.getType()->isIntegerTy(32) &&
+          c.getArgOperand(0)->getType()->isIntegerTy(32) &&
+          threadStandardOutput(c.getArgOperand(1)))
+        return guard;
+      if (callee->isDeclaration() && name == "fwrite" &&
           c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
           c.getArgOperand(1)->getType() == c.getType() &&
@@ -9559,12 +9567,20 @@ private:
           threadStandardOutput(c.getArgOperand(3))) {
         auto *size = t.constant(enc.value(c.getArgOperand(1)));
         auto *count = t.constant(enc.value(c.getArgOperand(2)));
-        if ((size && size->isZero()) || (count && count->isZero()))
+        if ((size && size->isZero()) || (count && count->isZero())) {
+          if (!c.use_empty()) enc.bind(&c, t.bv(0, mem.pointerBits()));
           return guard;
+        }
         if (!size || !count || size->getLimitedValue() > MaxStringRead / count->getLimitedValue())
           throw Unsupported("unbounded threaded fwrite read");
         threadOutputReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
                           guard, st);
+        if (!c.use_empty()) {
+          // Output may fail after any number of complete elements.
+          Term written = enc.fresh(c.getType(), "fwrite");
+          threadRequire(guard, t.ule(written, enc.value(c.getArgOperand(2))));
+          enc.bind(&c, written);
+        }
         return guard;
       }
       unsigned formatIndex = name == "fprintf" ? 1 : 0;
