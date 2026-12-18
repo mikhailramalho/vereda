@@ -1182,8 +1182,7 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
 static void predicateCounts(Loop &loop, std::vector<Candidate> &out) {
   if (loop.getParentLoop() || !loop.getSubLoops().empty()) return;
   if (llvm::none_of(loop.blocks(), [&](BasicBlock *bb) {
-        auto *br = dyn_cast<BranchInst>(bb->getTerminator());
-        return bb != loop.getHeader() && br && br->isConditional();
+        return bb != loop.getHeader() && isa<CondBrInst>(bb->getTerminator());
       })) return;
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &inst : *bb) {

@@ -141,7 +141,7 @@ bool eraseTotalSynchronization(Function &f) {
     // A certified result can make one ownership edge infeasible, such as
     // the failure arm of a trylock on a free mutex.
     BasicBlock *only = nullptr;
-    if (auto *branch = dyn_cast<BranchInst>(b->getTerminator()); branch && branch->isConditional())
+    if (auto *branch = dyn_cast<CondBrInst>(b->getTerminator()))
       if (auto *cmp = dyn_cast<ICmpInst>(branch->getCondition())) {
         auto constant = [&](Value *v) -> ConstantInt * {
           if (auto *call = dyn_cast<CallBase>(v); call && results.contains(call))
@@ -4140,7 +4140,7 @@ private:
       if (!seen.insert(v).second)
         continue;
       for (const User *u : v->users()) {
-        if (isa<BranchInst, SwitchInst>(u))
+        if (isa<UncondBrInst, CondBrInst, SwitchInst>(u))
           continue;
         if ((isa<BinaryOperator, PHINode, SelectInst, CastInst, ICmpInst>(u)) &&
             u->getType()->isIntegerTy()) {
@@ -5193,7 +5193,7 @@ private:
     auto context = mem.getContext();
     auto facts = std::exchange(enc.facts, common(arrivals));
     mem.setContext(reached);
-    auto restore = make_scope_exit([&] {
+    llvm::scope_exit restore([&] {
       mem.setContext(context);
       enc.facts = std::move(facts);
     });
@@ -5546,7 +5546,7 @@ private:
     // A preceding prefix visit can also leave a disjoint memory context.
     Term context = mem.getContext();
     mem.setContext(a.guard);
-    auto restore = make_scope_exit([&] {
+    llvm::scope_exit restore([&] {
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
@@ -5598,7 +5598,7 @@ private:
         headerValues.push_back(isa<AllocaInst>(v) ? enc.value(v) : input(v));
       auto mark = enc.markBindings();
       auto *outside = std::exchange(enc.outsideInputs, nullptr);
-      auto undo = make_scope_exit([&] {
+      llvm::scope_exit undo([&] {
         enc.restoreBindings(mark);
         enc.outsideInputs = outside;
       });
