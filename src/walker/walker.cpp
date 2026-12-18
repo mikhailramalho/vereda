@@ -421,12 +421,20 @@ static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = null
   return out;
 }
 
+// One-based argument positions after the format. A star precision takes
+// its limit from a second argument.
+struct PrintString {
+  unsigned argument, precisionArgument;
+  uint64_t limit;
+};
+
 // The number of arguments the printf (C17 7.21.6.1) or scanf (7.21.6.2)
 // format f consumes after it: one per conversion, none for %% or glibc's
 // %m in printf or an assignment a * suppresses in scanf, and one more for
 // each * width or precision in printf. None where a conversion is not one
 // of the standard's or glibc's, so that nothing is guessed.
-static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
+static std::optional<unsigned> formatArguments(StringRef f, bool scanf,
+                                               SmallVectorImpl<PrintString> *strings = nullptr) {
   unsigned n = 0, sequential = 0;
   if (scanf) {
     for (const Conversion &cv : conversions(f)) {
@@ -441,28 +449,44 @@ static std::optional<unsigned> formatArguments(StringRef f, bool scanf) {
     if (f[i] != '%' || (i + 1 < f.size() && f[++i] == '%'))
       continue;
     auto position = formatPosition(f, i);
-    auto number = [&] {
+    unsigned precisionArgument = 0;
+    uint64_t limit = UINT64_MAX;
+    auto number = [&](bool precision) {
       if (i < f.size() && f[i] == '*') {
         ++i;
         auto at = formatPosition(f, i);
-        n = std::max(n, at ? *at : ++sequential);
-      } else
+        unsigned arg = at ? *at : ++sequential;
+        n = std::max(n, arg);
+        if (precision) precisionArgument = arg;
+      } else {
+        uint64_t value = 0;
         while (i < f.size() && isDigit(f[i]))
-          ++i;
+          value = std::min<uint64_t>(UINT_MAX, value * 10 + f[i++] - '0');
+        if (precision) limit = value;
+      }
     };
     while (i < f.size() && StringRef("-+ #0'I").contains(f[i]))
       ++i;
-    number();
+    number(false);
     if (i < f.size() && f[i] == '.') {
       ++i;
-      number();
+      number(true);
     }
+    size_t length = i;
     while (i < f.size() && StringRef("hljztLq").contains(f[i]))
       ++i;
     if (i == f.size() || !StringRef("diouxXeEfFgGaAcsCSpnm").contains(f[i]))
       return std::nullopt;
-    if (f[i] != 'm')
-      n = std::max(n, position ? *position : ++sequential);
+    if (f[i] != 'm') {
+      unsigned arg = position ? *position : ++sequential;
+      n = std::max(n, arg);
+      if (strings) {
+        if (f[i] == 'n' || f[i] == 'S' || (f[i] == 's' && length != i))
+          return std::nullopt;
+        if (f[i] == 's')
+          strings->push_back({arg, precisionArgument, limit});
+      }
+    }
   }
   return n;
 }
@@ -9458,9 +9482,12 @@ private:
 
   // Check the entire module, including workers we have yet to walk. Neither
   // the stream slot nor the FILE it points to may escape into user storage.
-  static bool threadStandardOutput(Value *stream) {
-    auto *load = dyn_cast<LoadInst>(stream);
-    auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+  static bool threadStandardOutput(CallBase &c, Value *stream = nullptr) {
+    auto *load = dyn_cast_or_null<LoadInst>(stream);
+    if (stream && !load) return false;
+    auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand())
+                      : c.getModule()->getNamedGlobal("stdout");
+    if (!stream && !slot) return true;
     if (!slot || !is_contained<StringRef>({"stdout", "stderr"}, slot->getName()) ||
         !slot->getValueType()->isPointerTy())
       return false;
@@ -9480,9 +9507,11 @@ private:
           continue;
         auto *call = dyn_cast<CallBase>(use.getUser());
         auto *fn = call ? call->getCalledFunction() : nullptr;
-        if (!fn || !fn->isDeclaration() || !call->isArgOperand(&use))
-          return false;
+        if (!fn || !call->isArgOperand(&use)) return false;
         unsigned arg = call->getArgOperandNo(&use);
+        if (fn->getName() == "fputs" && arg == 1 && fn->getMetadata("vereda.linked.model"))
+          continue;
+        if (!fn->isDeclaration()) return false;
         if (!(fn->getName() == "fwrite" && arg == 3) &&
             !(fn->getName() == "fprintf" && arg == 0) &&
             !(fn->getName() == "fputc" && arg == 1) &&
@@ -9506,6 +9535,76 @@ private:
     for (uint64_t i = 0; i < bytes; ++i)
       threadAccess(c, mem.advance(p, t.bv(i, mem.pointerBits())),
                    Type::getInt8Ty(c.getContext()), {}, false, guard, st);
+  }
+
+  // Byte i is read only if it is within the requested length and, for
+  // strings, all preceding SC reads returned nonzero. Include the first
+  // byte beyond a known object so an overrun reaches the usual checks.
+  void threadVariableOutput(CallBase &c, Value *buffer, Term length, bool string,
+                            Term guard, memory::State &st) {
+    Term p = enc.value(buffer);
+    if (mutexStorage(buffer, p))
+      throw Unsupported("raw mutex storage access");
+    unsigned bits = mem.pointerBits();
+    Type *byte = Type::getInt8Ty(c.getContext());
+    auto *size = t.constant(mem.size(mem.object(p)));
+    auto *off = t.constant(mem.offset(p));
+    uint64_t bound = MaxSymbolicStringRead;
+    bool checkedEnd = false;
+    if (size && off) {
+      uint64_t room = off->ugt(*size) ? 0 : (*size - *off).getLimitedValue();
+      checkedEnd = room <= MaxStringRead;
+      bound = checkedEnd ? room + 1 : MaxStringRead;
+    }
+    bool local = privateAddress(p);
+    for (uint64_t i = 0; i < bound; ++i) {
+      Term active = t.land(guard, t.ult(t.bv(i, bits), length));
+      if (t.isFalse(active)) return;
+      Term at = mem.advance(p, t.bv(i, bits)), value;
+      if (local) {
+        accessChecks(c, active, at, byte, st);
+        if (string) value = mem.load(st, at, byte);
+      } else {
+        value = threadAccess(c, at, byte, {}, false, active, st);
+      }
+      if (string)
+        guard = t.land(active, t.lnot(t.eq(value, t.bv(0, 8))));
+    }
+    // If a shared length or terminator is unresolved until SC linking,
+    // require the completed graph to prove that the prefix was enough.
+    if (!checkedEnd)
+      synchronizationInvalid.push_back(t.land(guard, t.ugt(length, t.bv(bound, bits))));
+  }
+
+  bool threadPrint(CallBase &c, unsigned formatIndex, Term guard, memory::State &st) {
+    StringRef format;
+    if (!getConstantStringInfo(c.getArgOperand(formatIndex), format)) return false;
+    SmallVector<PrintString, 4> strings;
+    auto fields = formatArguments(format, false, &strings);
+    if (!fields || *fields >= c.arg_size() - formatIndex) return false;
+    for (unsigned i = formatIndex + 1; i < c.arg_size(); ++i) {
+      Type *ty = c.getArgOperand(i)->getType();
+      bool string = any_of(strings, [&](const auto &field) {
+        return field.argument == i - formatIndex;
+      });
+      if (string ? !ty->isPointerTy() : !(ty->isIntegerTy() || ty->isFloatingPointTy()))
+        return false;
+    }
+    for (auto field : strings)
+      if (field.precisionArgument &&
+          !c.getArgOperand(formatIndex + field.precisionArgument)->getType()->isIntegerTy(32))
+        return false;
+    threadOutputReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
+    for (auto field : strings) {
+      Term limit = t.bv(field.limit, mem.pointerBits());
+      if (field.precisionArgument) {
+        Term precision = enc.value(c.getArgOperand(formatIndex + field.precisionArgument));
+        // A negative precision means no limit.
+        limit = enc.resize(precision, mem.pointerBits(), true);
+      }
+      threadVariableOutput(c, c.getArgOperand(formatIndex + field.argument), limit, true, guard, st);
+    }
+    return true;
   }
 
   // Returns the path condition after the call: unchanged, strengthened by an
@@ -9743,29 +9842,41 @@ private:
       if (callee->isDeclaration() && name == "fputc" && c.use_empty() &&
           c.arg_size() == 2 && c.getType()->isIntegerTy(32) &&
           c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-          threadStandardOutput(c.getArgOperand(1)))
+          threadStandardOutput(c, c.getArgOperand(1)))
         return guard;
       if (callee->isDeclaration() && name == "fwrite" &&
           c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
           c.getArgOperand(1)->getType() == c.getType() &&
           c.getArgOperand(2)->getType() == c.getType() &&
-          threadStandardOutput(c.getArgOperand(3))) {
-        auto *size = t.constant(enc.value(c.getArgOperand(1)));
-        auto *count = t.constant(enc.value(c.getArgOperand(2)));
-        if ((size && size->isZero()) || (count && count->isZero())) {
-          if (!c.use_empty()) enc.bind(&c, t.bv(0, mem.pointerBits()));
-          return guard;
-        }
-        if (!size || !count || size->getLimitedValue() > MaxStringRead / count->getLimitedValue())
-          throw Unsupported("unbounded threaded fwrite read");
-        threadOutputReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
-                          guard, st);
+          threadStandardOutput(c, c.getArgOperand(3))) {
+        Term size = enc.value(c.getArgOperand(1)), count = enc.value(c.getArgOperand(2));
+        Term zero = t.bv(0, mem.pointerBits());
+        Term empty = t.lor(t.eq(size, zero), t.eq(count, zero));
+        // Saturate overflow so a wrapped product cannot suppress a read.
+        Term length = t.ite(t.umulo(size, count), t.bv(-1, mem.pointerBits()), t.mul(size, count));
+        if (auto *n = t.constant(length); n && n->ule(MaxStringRead))
+          threadOutputReads(c, c.getArgOperand(0), n->getZExtValue(), guard, st);
+        else
+          threadVariableOutput(c, c.getArgOperand(0), length, false, guard, st);
         if (!c.use_empty()) {
-          // Output may fail after any number of complete elements.
           Term written = enc.fresh(c.getType(), "fwrite");
-          threadRequire(guard, t.ule(written, enc.value(c.getArgOperand(2))));
-          enc.bind(&c, written);
+          threadRequire(guard, t.ule(written, count));
+          enc.bind(&c, t.ite(empty, zero, written));
+        }
+        return guard;
+      }
+      // LLVM folds simple printf and fprintf formats into these calls.
+      if (callee->getMetadata("vereda.linked.model") &&
+          ((name == "puts" && c.arg_size() == 1) || (name == "fputs" && c.arg_size() == 2)) &&
+          c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy()) {
+        if (!threadStandardOutput(c, name == "puts" ? nullptr : c.getArgOperand(1)))
+          throw Unsupported("nonstandard threaded output stream");
+        threadVariableOutput(c, c.getArgOperand(0), t.bv(-1, mem.pointerBits()), true, guard, st);
+        if (!c.use_empty()) {
+          Term result = enc.fresh(c.getType(), "puts");
+          threadRequire(guard, t.sge(result, t.bv(-1, 32)));
+          enc.bind(&c, result);
         }
         return guard;
       }
@@ -9773,22 +9884,9 @@ private:
       if (callee->isDeclaration() && (name == "printf" || name == "fprintf") &&
           c.use_empty() && c.getType()->isIntegerTy(32) && c.arg_size() > formatIndex &&
           c.getArgOperand(formatIndex)->getType()->isPointerTy() &&
-          (!formatIndex || threadStandardOutput(c.getArgOperand(0)))) {
-        // Scalar output cannot modify a user object. In particular, do
-        // not skip a %n store or a load through a string argument.
-        StringRef format;
-        if (getConstantStringInfo(c.getArgOperand(formatIndex), format) &&
-            all_of(drop_begin(c.args(), formatIndex + 1), [](Value *arg) {
-              return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
-            })) {
-          auto fields = formatArguments(format, false);
-          if (fields && *fields < c.arg_size() - formatIndex) {
-            if (formatIndex)
-              threadOutputReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
-            return guard;
-          }
-        }
-      }
+          threadStandardOutput(c, formatIndex ? c.getArgOperand(0) : nullptr) &&
+          threadPrint(c, formatIndex, guard, st))
+        return guard;
       if (callee->isDeclaration() &&
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
