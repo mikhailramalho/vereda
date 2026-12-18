@@ -39,6 +39,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc-unix/github_4434_thread_local
 // RUN: --ub-pointer-check=false --ub-div-by-zero-check=false
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
