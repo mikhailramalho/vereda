@@ -6622,15 +6622,70 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (name == "strcpy" && callee->isDeclaration())
           call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
-        // lowers field GEPs to byte offsets. Only this typed case can skip
-        // an unused default initialization in a pre-spawn query.
-        if (call && call->arg_size() == 2 &&
-            (name == "pthread_mutex_init" || name == "pthread_cond_init")) {
+        // lowers field GEPs to byte offsets. The same extent also lets a
+        // pre-spawn query skip an unused default initialization.
+        if (call && call->arg_size() >= 1 &&
+            (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
-          StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
-          if (type && type->hasName() && type->getName().ends_with(expected)) {
-            uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
-            uint64_t align = module->getDataLayout().getABITypeAlign(type).value();
+          StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
+          // Opaque pointers to malloc storage need not retain a typed GEP.
+          // Recover the ABI type from the module instead of guessing a host
+          // size. Reject ambiguous layouts rather than choosing one.
+          if (!type || !type->hasName() || !type->getName().ends_with(expected)) {
+            type = nullptr;
+            for (StructType *candidate : module->getIdentifiedStructTypes()) {
+              if (!candidate->hasName() || !candidate->getName().ends_with(expected) ||
+                  !candidate->isSized()) continue;
+              if (type && (module->getDataLayout().getTypeAllocSize(type) !=
+                           module->getDataLayout().getTypeAllocSize(candidate) ||
+                           module->getDataLayout().getABITypeAlign(type) !=
+                           module->getDataLayout().getABITypeAlign(candidate))) {
+                type = nullptr;
+                break;
+              }
+              type = candidate;
+            }
+          }
+          uint64_t size = 0, align = 0;
+          if (type && type->isSized()) {
+            size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            align = module->getDataLayout().getABITypeAlign(type).value();
+          } else {
+            // A declaration using opaque pointers may leave no LLVM struct.
+            // Its source typedef still records sizeof in debug information.
+            DebugInfoFinder finder;
+            finder.processModule(*module);
+            for (DIType *dt : finder.types()) {
+              if (dt->getName() != expected) continue;
+              while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
+              if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
+              uint64_t bytes = dt->getSizeInBits() / 8;
+              // An omitted composite alignment can be conservatively
+              // reconstructed from its members. Packed records may be
+              // over-aligned here, which only restricts admission.
+              SmallPtrSet<DIType *, 16> visiting;
+              std::function<uint64_t(DIType *)> alignment = [&](DIType *part) -> uint64_t {
+                if (!part || !visiting.insert(part).second) return 1;
+                if (part->getAlignInBits()) return part->getAlignInBits() / 8;
+                if (auto *d = dyn_cast<DIDerivedType>(part)) return alignment(d->getBaseType());
+                if (auto *c = dyn_cast<DICompositeType>(part)) {
+                  uint64_t result = alignment(c->getBaseType());
+                  for (DINode *element : c->getElements())
+                    if (auto *member = dyn_cast<DIType>(element))
+                      result = std::max(result, alignment(member));
+                  return result;
+                }
+                unsigned bits = part->getSizeInBits();
+                return bits ? module->getDataLayout().getABITypeAlign(
+                    IntegerType::get(ctx, bits)).value() : 1;
+              };
+              uint64_t required = alignment(dt);
+              if (size && size != bytes) { size = 0; break; }
+              size = bytes;
+              align = required;
+            }
+          }
+          if (size && align) {
             call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
             call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,

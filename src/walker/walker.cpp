@@ -844,8 +844,8 @@ public:
     Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard);
     if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
       return resolvedMutexCall(c, name, pointer, guard, st);
-    // Finite symbolic identities are split by pointer equality. Prove the
-    // domain first, without relying on any unfinished SC read constraints.
+    // Finite symbolic identities are split by pointer equality. Domain
+    // membership is audited after the SC read constraints are complete.
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
@@ -854,6 +854,23 @@ public:
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
       }
+    // A finite heap array has an address domain independent of how many
+    // initializers this unwind has visited. SC checks initialization for
+    // each selected element, including elements outside that prefix.
+    for (const auto &heap : threadHeap) {
+      if (none_of(mutexRanges, [&](auto range) {
+            return mem.object(range.first) == mem.object(heap.pointer);
+          })) continue;
+      auto *size = t.constant(mem.size(mem.object(heap.pointer)));
+      uint64_t bytes = heapSyncExtent(c, heap.pointer);
+      if (!size || !bytes || size->getLimitedValue() % bytes) continue;
+      uint64_t count = size->getLimitedValue() / bytes;
+      for (uint64_t i = 0; i < count; ++i) {
+        Term p = mem.advance(heap.pointer, t.bv(i * bytes, mem.pointerBits()));
+        if (none_of(mutexRanges, [&](auto range) { return range.first == p; }))
+          mutexRanges.emplace_back(p, bytes);
+      }
+    }
     // Explicit initialization exposes additional addresses. SC still
     // checks that the selected lock was initialized on this execution.
     for (auto [p, bytes] : mutexRanges) {
@@ -862,10 +879,12 @@ public:
       candidates.push_back(p);
       domain = t.lor(domain, selected);
     }
-    if (candidates.empty() ||
-        encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(t.lnot(domain))})) !=
-            camada::CheckResult::UNSAT)
+    if (candidates.empty())
       throw Unsupported("mutex identity outside known mutex domain");
+    // Pointer loads participate in SC and may acquire their value only
+    // when the complete event graph is built. Audit domain membership
+    // there, alongside initialization, bounds and lifetime.
+    synchronizationInvalid.push_back(t.land(guard, t.lnot(domain)));
     Term continued = t.boolean(false), result;
     for (Term p : candidates) {
       Term selected = mem.equal(pointer, p);
