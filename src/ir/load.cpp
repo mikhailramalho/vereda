@@ -6628,13 +6628,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
           StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
+          auto libraryType = [&](StructType *candidate) {
+            return candidate && candidate->hasName() &&
+                (candidate->getName() == ("union." + expected).str() ||
+                 candidate->getName() == ("struct." + expected).str());
+          };
           // Opaque pointers to malloc storage need not retain a typed GEP.
           // Recover the ABI type from the module instead of guessing a host
           // size. Reject ambiguous layouts rather than choosing one.
-          if (!type || !type->hasName() || !type->getName().ends_with(expected)) {
+          if (!libraryType(type)) {
             type = nullptr;
             for (StructType *candidate : module->getIdentifiedStructTypes()) {
-              if (!candidate->hasName() || !candidate->getName().ends_with(expected) ||
+              if (!libraryType(candidate) ||
                   !candidate->isSized()) continue;
               if (type && (module->getDataLayout().getTypeAllocSize(type) !=
                            module->getDataLayout().getTypeAllocSize(candidate) ||
@@ -6647,10 +6652,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             }
           }
           uint64_t size = 0, align = 0;
-          if (type && type->isSized()) {
-            size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
-            align = module->getDataLayout().getABITypeAlign(type).value();
-          } else {
+          {
             // A declaration using opaque pointers may leave no LLVM struct.
             // Its source typedef still records sizeof in debug information.
             DebugInfoFinder finder;
@@ -6684,6 +6686,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
               size = bytes;
               align = required;
             }
+          }
+          if (type && type->isSized()) {
+            uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            if (size && size != moduleSize)
+              throw Unsupported("conflicting pthread type extents");
+            size = moduleSize;
+            align = module->getDataLayout().getABITypeAlign(type).value();
           }
           if (size && align) {
             call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
