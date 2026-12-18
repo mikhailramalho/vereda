@@ -6802,7 +6802,8 @@ private:
     // is symbolic. Past the bound, unreachable() still runs in case folding
     // did not settle the exit condition.
     uint64_t knownBackedges = 0;
-    bool allowExact = incremental && !opts.induction && !closed && !pragma &&
+    bool setup = threads && opts.nextBound && workers.empty();
+    bool allowExact = (incremental || setup) && !opts.induction && !closed && !pragma &&
                       set == opts.loopBounds.end() && foldBudget;
     if (!unwind || allowExact)
       if (auto *n = dyn_cast<SCEVConstant>(
@@ -6937,9 +6938,14 @@ private:
         // bound. Keep its checkpoint. With fresh symbolic inputs each round
         // the search space can grow with the count, so keep the normal
         // bound schedule and give induction a chance to run.
+        // Before publication a small setup loop can force every worker
+        // loop to start at a deep bound. Keep all SC events and checks
+        // even when they introduce symbols. Stop extending as soon as a
+        // worker is created, including by a nested call.
         bool exact = allowExact && pathCuts == cutsAtEntry &&
-                     t.symbolCount() == progress.symbolsAtEntry && i <= knownBackedges &&
-                     knownBackedges < opts.maxBoundedUnroll && knownBackedges - i < foldBudget;
+                     (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
+                     i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
+                     knownBackedges - i < foldBudget;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
             onFold(i);
