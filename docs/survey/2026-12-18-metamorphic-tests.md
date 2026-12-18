@@ -2,7 +2,7 @@
 
 Measured on `main` (`2bcc43869`) with LLVM 23.1.6 across all CORE `.c` and `.i`
 tests in `tests/vereda`, `tests/esbmc`, and `tests/esbmc-unix` (10,610 total
-`RUN` executions), using `tests/metamorphic.py` on 40 CPUs with the standard
+`RUN` executions), using `tests/metamorphic.py` with the standard
 300 s timeout and 4,096 MB address-space limit.
 
 ## Transforms and meaning preservation
@@ -49,7 +49,7 @@ as documented in PR #2208.
 
 ## Run times and summary counts
 
-### `vereda` suite (7,958 CORE runs, 100 baseline-skipped, 593.3 s wall on 40 CPUs)
+### `vereda` suite (7,958 CORE runs, 100 baseline-skipped, 593.3 s wall)
 
 Baseline-skipped runs comprised 81 `--dump-smt-only`/`--dump-ir-only` tests,
 14 runs with no verdict, 2 non-C `FILES:` tests (`rust_link`,
@@ -69,7 +69,7 @@ had inline record/enum variable definitions, 25 had `#define` after the first
 function, 22 had macro-expanded definitions, 16 were already multi-file, and 3
 contained `#undef`.
 
-### `esbmc` and `esbmc-unix` suites (2,652 CORE runs, 1 baseline-skipped, 291.5 s wall on 40 CPUs)
+### `esbmc` and `esbmc-unix` suites (2,652 CORE runs, 1 baseline-skipped, 291.5 s wall)
 
 Because `vereda` finished in 9.9 minutes (well under 30 minutes), `esbmc` and
 `esbmc-unix` were run as well (1 baseline-skipped test,
@@ -87,7 +87,7 @@ differed only on `line +N` regexes in `EXPECT`; the runner's source-location
 filter was updated to match `line +N` as well as `line N` and `line: N`.
 
 Total wall time across all three suites (`vereda`, `esbmc`, `esbmc-unix`):
-**884.8 s (14.7 minutes)** on 40 CPUs. `reorder` produced **zero** differences
+**884.8 s (14.7 minutes)**. `reorder` produced **zero** differences
 across all 10,433 runs.
 
 ## Changed verdicts
@@ -131,7 +131,7 @@ int main(void) {
 ```
 
 Native check: compiling with `clang -fsanitize=address,undefined` runs cleanly
-and exits 0 under Linux x86-64 ASLR (no UB or memory error), because the host
+and exits 0 under Linux x86-64 ASLR (no UB or memory error), because the
 loader maps string literals and code well above `0x1000`. However, C does not
 guarantee that an object or function cannot reside at `0x1000` (`4096`), so the
 assertion is not valid in general; the original `VERIFICATION FAILED` verdict
@@ -260,7 +260,7 @@ refuses callees whose names match `TargetLibraryInfo` (`toascii`) because LLVM
 
 `return_address@run2` (`--no-incremental-bmc --unwind 5`) succeeds natively
 under `clang -fsanitize=address,undefined` (exits 0) and on the untransformed
-input (`VERIFICATION SUCCESSFUL`, 10.1 s standalone / 18.4 s under 40-CPU
+input (`VERIFICATION SUCCESSFUL`, 10.1 s standalone / 18.4 s under full
 load). Under `split`, the walk produces the same 2 checks and 6 symbols, but
 the second TU's `assert` file string adds one extra global base (`base#8`),
 pushing Bitwuzla past the 300 s limit. This is the same solver bottleneck
