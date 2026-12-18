@@ -492,7 +492,10 @@ static Function *derefCheckFunction(Module &m) {
   return fn;
 }
 
-static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
+// With at given, checks only those instructions (the accesses
+// lowerInlineAsm makes).
+static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr,
+                              const SmallPtrSetImpl<Instruction *> *at = nullptr) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
   auto *i64 = Type::getInt64Ty(ctx);
@@ -507,6 +510,8 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
       continue;
     SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
+      if (at && !at->contains(&i))
+        continue;
       Value *p = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
         p = rmw->getPointerOperand();
@@ -4088,8 +4093,10 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
 // inputs: it may write memory, and the asm, without its "memory" clobber,
 // gives its register outputs nondet values. An asm with alternatives, code
 // the kernel may patch in at boot, or in Intel syntax is none of these. The walker handles
-// the rest.
-static void lowerInlineAsm(Module &m) {
+// the rest. Returns the instructions it makes, which checkDereferences, run
+// before, has not seen.
+static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
+  SmallPtrSet<Instruction *, 8> made;
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
   SmallVector<StringRef, 4> macros;
@@ -4148,6 +4155,7 @@ static void lowerInlineAsm(Module &m) {
     Type *ty = c->getType();
     auto sized = [&](Type *t) { return !bits || bits == m.getDataLayout().getTypeSizeInBits(t); };
     IRBuilder<> b(c);
+    Instruction *before = c->getPrevNode(); // each lowering puts its instructions before c
     Value *r = nullptr;
     KernelIO io = kernelIO(c);
     if (io == KernelIO::In) {
@@ -4270,12 +4278,16 @@ static void lowerInlineAsm(Module &m) {
     } else {
       r = lowerKernelAtomic(c, code, shape, ops, bits, byteRegister);
     }
+    for (Instruction *i = before ? before->getNextNode() : &c->getParent()->front(); i != c;
+         i = i->getNextNode())
+      made.insert(i);
     if (!r)
       continue;
     if (!ty->isVoidTy())
       c->replaceAllUsesWith(r);
     c->eraseFromParent();
   }
+  return made;
 }
 
 // An uninitialised local is one nondet value (plan, section 4.5), as in
@@ -7349,7 +7361,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
   AsmDefiners definers = asmDefiners(*module); // lowerInlineAsm drops an asm of labels only
-  lowerInlineAsm(*module);
+  SmallPtrSet<Instruction *, 8> lowered = lowerInlineAsm(*module);
+  if (derefCheck && !lowered.empty())
+    checkDereferences(*module, nullptr, &lowered);
   refuseAsmTransfers(*module, definers);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.

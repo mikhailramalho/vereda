@@ -85,3 +85,24 @@ builtins.
 All 667 Vereda tests matching asm, thread, kernel, mmio, tls or race pass.
 
 Follow-up issues: none
+
+## Dereference checks on lowered asm accesses (#2225)
+
+The dereference checks were made before lowerInlineAsm, so the loads, stores and
+atomics it makes for an `"m"` operand or an address register had none: a
+sequential read or write through a freed or null pointer in such an asm verified
+TRUE. lowerInlineAsm now returns the instructions it makes, and
+checkDereferences runs over just those, giving each access the check a C
+access gets; the settling after InstCombine treats them as the rest.
+
+| Program (valid-memsafety) | Before, -m64 / -m32 | After, -m64 / -m32 |
+|---|---|---|
+| readl, address register, freed object | TRUE / TRUE | FALSE_DEREF / FALSE_DEREF |
+| readl, address register, freed object, value used | TRUE / TRUE | FALSE_DEREF / FALSE_DEREF |
+| readl, `"m"` operand, freed object | TRUE / TRUE | FALSE_DEREF / FALSE_DEREF |
+| writel, `"m"` operand, freed object | TRUE / TRUE | FALSE_DEREF / FALSE_DEREF |
+| readb, `"m"` operand, null pointer | TRUE / TRUE | FALSE_DEREF / FALSE_DEREF |
+| live twins, heap and stack, in bounds | not run | TRUE / TRUE |
+
+asm_atomic_outside_pointer now tests the nondet `current` pointer for null
+before its `xchg`, which gets the null check a C store through it already got.
