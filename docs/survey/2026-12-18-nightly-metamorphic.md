@@ -9,7 +9,7 @@ differences that do not fail the job.
 The nightly command uses `--verdict-baseline tests/metamorphic-verdicts.txt`.
 Only an exact diagnostic line matches, including the transform, run label
 and both verdicts. A new verdict difference fails the job. So does running
-zero comparisons for any requested transform. Expectation-only changes,
+zero comparisons for any selected transform. Expectation-only changes,
 timeouts and memory limits stay visible in the report. Without this option
 the runner continues to fail on any difference.
 
