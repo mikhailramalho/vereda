@@ -16,7 +16,8 @@ inline bool globalMutex(const llvm::GlobalVariable &g,
   // A sole field at offset zero occupies the same opaque object. Never
   // admit adjacent fields, whose ordinary accesses need separate ranges.
   while (auto *wrapper = dyn_cast<StructType>(storage)) {
-    if (wrapper->hasName() && wrapper->getName().ends_with(typedefName)) return true;
+    if (wrapper->hasName() && (wrapper->getName() == ("union." + typedefName).str() ||
+                               wrapper->getName() == ("struct." + typedefName).str())) return true;
     if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
       break;
     storage = wrapper->getElementType(0);
