@@ -526,11 +526,12 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
         continue;
       }
       // The library functions, as the models (built with -fno-builtin) and
-      // a program compiled so call them: bodyless or a model, without debug
-      // info. A program's own memcpy is walked as written.
+      // a program call them: bodyless or a linked model. A program's own
+      // memcpy is walked as written.
       auto *c = dyn_cast<CallInst>(&i);
       Function *callee = c ? calledFunction(*c) : nullptr;
-      if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
+      if (!callee || (!callee->isDeclaration() && !callee->getMetadata("vereda.linked.model")) ||
+          c->arg_size() != 3 ||
           !c->getArgOperand(2)->getType()->isIntegerTy())
         continue;
       StringRef name = callee->getName();
@@ -5649,7 +5650,7 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       if (name == "reach_error" || name.starts_with("__ubsan_") ||
           name.starts_with("__vereda_") || name.starts_with("_R") ||
           name.starts_with("_ZN") ||
-          (!g->getSubprogram() &&
+          (g->getMetadata("vereda.linked.model") &&
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
       // Only copied functions need origins. Retain tags inherited from
@@ -5923,6 +5924,11 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
             return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
           }))
         f.deleteBody();
+  // Mark the models' globals as their functions are below. A program's
+  // definition that wins symbol resolution stays unmarked.
+  for (GlobalVariable &g : models->globals())
+    if (!g.isDeclaration())
+      g.setMetadata("vereda.linked.model", MDNode::get(m.getContext(), {}));
   SmallPtrSet<Function *, 16> own, linked;
   for (Function &f : m)
     if (!f.isDeclaration())
@@ -7148,9 +7154,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         CallInst::Create(marker, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
     }
   }
+  for (GlobalVariable &g : module->globals())
+    g.setMetadata("vereda.linked.model", nullptr);
   for (Function &f : *module) {
     f.setMetadata("vereda.linked.model", nullptr);
     f.setMetadata("vereda.closed.formatter", nullptr);
+    // InstCombine would fold a call to the program's own memcmp or strlen
+    // as the library's (memcmp(p, q, 1) to a byte subtraction) before the
+    // walker runs its body.
+    if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
+      for (User *u : f.users())
+        if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f)
+          c->addFnAttr(Attribute::NoBuiltin);
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
       i.setMetadata("vereda.write.roots", nullptr);
@@ -7504,7 +7519,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // the va_list object's address. LLVM cannot infer that across the pointer
   // loads and stores which implement va_arg on both supported ABIs.
   for (Function &f : *module) {
-    if (f.isDeclaration() || f.getSubprogram())
+    if (f.isDeclaration() || !f.getMetadata("vereda.linked.model"))
       continue;
     int ap = StringSwitch<int>(f.getName())
                  .Case("vsnprintf", 3)
