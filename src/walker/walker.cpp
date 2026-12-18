@@ -4325,19 +4325,26 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // A private global retained solely by llvm.compiler.used has no
-    // runtime address use. Constant arrays are uniqued, so the initializer
-    // itself must also have no other user. Keep llvm.used conservative.
-    if (auto *g = dyn_cast<GlobalVariable>(v);
-        g && g->hasLocalLinkage() && g->hasOneUse() && !g->isExternallyInitialized() &&
-        g->getParent()->getModuleInlineAsm().empty()) {
-      auto *list = dyn_cast<ConstantArray>(*g->user_begin());
-      if (list && list->hasOneUse()) {
-        auto *owner = dyn_cast<GlobalVariable>(*list->user_begin());
-        if (owner && owner->getName() == "llvm.compiler.used" &&
+    // An external pointer cannot acquire an object's ID through a private
+    // descriptor that is itself only retained by llvm.compiler.used. Follow
+    // unique initializer uses to the retention list. A shared aggregate or
+    // a runtime user breaks the proof, as does linker retention (llvm.used).
+    if (auto *root = dyn_cast<GlobalVariable>(v);
+        root && root->getParent()->getModuleInlineAsm().empty()) {
+      const Value *at = root;
+      for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
+        if (auto *g = dyn_cast<GlobalVariable>(at)) {
+          if (!g->hasLocalLinkage() || g->isExternallyInitialized()) break;
+        } else if (!isa<ConstantAggregate>(at)) {
+          break;
+        }
+        const User *next = *at->user_begin();
+        if (auto *owner = dyn_cast<GlobalVariable>(next);
+            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
             owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
             owner->use_empty())
           return false;
+        at = next;
       }
     }
     struct Tracker : CaptureTracker {
