@@ -6672,7 +6672,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
                                       "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
                                       "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
