@@ -29,6 +29,10 @@ struct Events {
   std::vector<Initial> initial;
   struct Edge { size_t from, to; };
   std::vector<Edge> edges;
+  // Inclusive event indices. Collection proves that each disjoint range
+  // can be scheduled contiguously, including any enabled prefix of it.
+  struct Section { size_t first, last; };
+  std::vector<Section> sections;
 };
 // Scheduling coverage is independent of the cuts used to build the ledger.
 enum class ScheduleCoverage { Partial, Complete };

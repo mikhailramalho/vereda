@@ -1,8 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION SUCCESSFUL
 #include <pthread.h>
 #include "../concurrency_native.h"
-// Admitting the spawn argument does not authorize publication via globals.
+// Republishing live shared storage through a global is supported.
 int *slot;
 void *worker(void *arg) {
   slot = arg;

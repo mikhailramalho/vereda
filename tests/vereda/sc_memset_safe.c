@@ -1,7 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
-// Byte library operations are outside the ordinary whole-scalar access dialect,
-// even if optimization would replace this call with one scalar store.
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include <string.h>
 #include "../concurrency_native.h"

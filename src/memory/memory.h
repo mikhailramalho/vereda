@@ -113,6 +113,24 @@ struct State {
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
   encode::Term heapLive;
+  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // A fingerprint makes unregistered memory changes drop the relation.
+  struct PredicateCount {
+    uint64_t id;
+    encode::Term base, end, count, valid;
+    llvm::Type *type;
+    std::vector<uint64_t> stores;
+    encode::Term data, prov;
+    CellMap known, separate;
+    bool matches(const State &s) const {
+      return data == s.data && prov == s.prov && known.same(s.known) &&
+             separate.same(s.separate);
+    }
+    void refresh(const State &s) {
+      data = s.data; prov = s.prov; known = s.known; separate = s.separate;
+    }
+  };
+  std::vector<PredicateCount> predicateCounts;
 };
 
 class Memory {
@@ -263,7 +281,7 @@ public:
   // the slot itself is invariant.
   bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
                            encode::Term guard = {});
-  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);

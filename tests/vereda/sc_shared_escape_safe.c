@@ -1,8 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION SUCCESSFUL
 #include <pthread.h>
 #include "../concurrency_native.h"
-// Automatic storage remains outside shared pointer admission.
+// Global publication admits either pointee while its owning frame is live.
 int global; int *slot;
 void *worker(void *arg) { *slot=1; return 0; }
 int main(void) {
