@@ -74,10 +74,17 @@ struct Proof {
       arrive(c, f);
       return true;
     };
-    if (isa<CondBrInst, UncondBrInst>(i)) {
+    if (isa<CondBrInst, UncondBrInst, SwitchInst>(i)) {
       auto *b = dyn_cast<CondBrInst>(i);
       auto *cond = b ? dyn_cast_or_null<ConstantInt>(get(b->getCondition())) : nullptr;
-      for (unsigned n = 0; n < i->getNumSuccessors(); ++n) {
+      auto *sw = dyn_cast<SwitchInst>(i);
+      auto *selector = sw ? dyn_cast_or_null<ConstantInt>(get(sw->getCondition())) : nullptr;
+      unsigned first = 0, end = i->getNumSuccessors();
+      if (selector) {
+        first = sw->findCaseValue(selector)->getSuccessorIndex();
+        end = first + 1;
+      }
+      for (unsigned n = first; n < end; ++n) {
         if (cond && n != unsigned(cond->isZero()))
           continue;
         BasicBlock *to = i->getSuccessor(n);
@@ -89,6 +96,10 @@ struct Proof {
         if (b && match(b->getCondition(), m_ICmp(pred, m_Value(v), m_ConstantInt(k))) &&
             pred == (n ? ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ))
           next[{id, v}] = k;
+        // A switch can have several edges to one block. Refine per edge,
+        // then let arrive intersect their facts. The default adds no fact.
+        if (sw && n)
+          next[{id, sw->getCondition()}] = (sw->case_begin() + (n - 1))->getCaseValue();
         for (auto &p : to->phis()) {
           Value *v = get(p.getIncomingValueForBlock(i->getParent()));
           if (v)
@@ -213,7 +224,7 @@ struct Proof {
       put(a, nullptr);
       return advance();
     }
-    if (name.starts_with("pthread_") && !fn->isDeclaration() && name != "pthread_cond_wait")
+    if (name.starts_with("pthread_") && !library)
       return false;
     // Another thread runs only once the section ends, and a thread that
     // blocks or ends inside one abandons the proof.
@@ -222,6 +233,10 @@ struct Proof {
     if (c.atomic && blocking)
       return false;
     if (library && name == "__VERIFIER_atomic_begin" && call->arg_empty()) {
+      // Deeper nesting would require revisiting a begin site or calling
+      // the same helper repeatedly without unwinding its atomic section.
+      if (c.depth >= fn->getNumUses())
+        return false;
       c.atomic = id;
       ++c.depth;
       return advance();
@@ -321,17 +336,25 @@ bool threadInvariant(Function &entry) {
   Control root;
   root.threads.push_back({&entry.getEntryBlock().front(), {}});
   proof.arrive(root, initial);
-  // Every change drops a fact. Acyclic call stacks and single-use spawn
-  // sites make the control product finite. Closure under every enabled step
-  // is the inductive certificate; an unsupported step abandons the proof.
+  // A loop can keep nesting atomic sections. Even with balanced sections
+  // the control product can dwarf the bounded walk. Limit the work copied
+  // for enabled steps and never certify a partially explored product.
+  size_t budget = 4'000'000;
   while (!proof.pending.empty()) {
     auto it = proof.pending.front();
     proof.pending.pop_front();
     const auto &[control, facts] = *it;
-    for (unsigned id = 1; id <= control.threads.size(); ++id)
-      if ((!control.atomic || control.atomic == id) && control.threads[id - 1].pc &&
-          !proof.step(control, facts, id))
+    for (unsigned id = 1; id <= control.threads.size(); ++id) {
+      if ((control.atomic && control.atomic != id) || !control.threads[id - 1].pc)
+        continue;
+      size_t cost = control.threads.size() + control.owners.size() + control.children.size() +
+                    facts.size();
+      for (const auto &thread : control.threads)
+        cost += thread.stack.size();
+      if (cost > budget || !proof.step(control, facts, id))
         return false;
+      budget -= cost;
+    }
   }
   return true;
 }
