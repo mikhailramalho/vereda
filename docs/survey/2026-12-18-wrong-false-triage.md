@@ -55,17 +55,33 @@ Fix: vereda.py compiles C with `-fexperimental-call-graph-section`, which makes
 clang name each function's C type (`!callgraph`) and each indirect call's
 (`!callee_type`), as `-fsanitize=function` compares them. When `lowerCalls`
 guesses targets from all address-taken functions, a pointer equal to a
-function of the same LLVM type but another C type now ends the path with an
-assumption instead of calling it. Explicit target sets keep the converted
-calls CBMC allows, and IR without the names (`.ll` tests, Rust, the C models)
-keeps every function of the LLVM type. Ending the path instead of calling an
-unknown target keeps github_8097_fnptr_recursion_bound passing: it calls `f2`
-through a pointer of another type, which `-fsanitize=function` also reports,
-and its other target gives the expected answer.
+function of the same LLVM type whose C type cannot be compatible with the
+call's now ends the path with an assumption instead of calling it. Explicit
+target sets keep the converted calls CBMC allows, and IR without the names
+(`.ll` tests, Rust, the C models) keeps every function of the LLVM type.
+Ending the path instead of calling an unknown target keeps
+github_8097_fnptr_recursion_bound passing: it calls `f2` through a pointer of
+another type, which `-fsanitize=function` also reports, and its other target
+gives the expected answer.
 
-C counts an enum as compatible with its underlying integer type, but clang's
-names differ; such a call (through `void (*)(unsigned)` to a
-`void (enum e)`) is cut off too. `-fsanitize=function` reports it as well.
+Comparing the names as strings was too strict: it cut off calls that C
+allows. `lowerCalls` parses the two manglings instead and ends the path only
+for differences C never allows (C17 6.2.7): different tags or typedef names,
+different builtin types, qualifiers, pointer depth, array sizes, parameter
+counts or variadic-ness. A name against an integer type counts as compatible,
+since it may be an enum and its integer type (6.7.2.2p4; `-fsanitize=function`
+reports that call although C allows it), and so does a function type without
+a prototype against any with the same result. A mangling the parser does not
+know keeps the target. Safe/false twins (fnptr_ctype_*) cover an enum
+parameter both ways, a qualified parameter, definitions without a prototype
+taking an int and a char, a prototyped function through `void (*)()`, a
+variadic function, a struct result, a pointer kept as `void (*)(void)` and
+converted back, and a typedef'd anonymous struct shared by two files. Only
+the enum twins and the `void (*)()` one lost their error before. The `void
+(*)()` call lost it on main too: clang gives such a call the arguments' types
+before the dots, so the exact-prototype rule meant for typed calls rejected
+every target; the call's name now marks it as one without a prototype, which
+takes the lax match.
 
 ### First bad commit
 
