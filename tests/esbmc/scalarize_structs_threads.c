@@ -30,4 +30,6 @@ int main(void)
 // MODE: FUTURE
 // EXPECT: ^WARNING: --scalarize-structs is ignored: the program may create threads$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict UNKNOWN
+// Vereda: the struct copy is a byte loop that races with the writer (UB in C),
+// so main can read x before the writer and y after it; ESBMC copies atomically.
+// Vereda: verdict FAILED
