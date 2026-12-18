@@ -1410,6 +1410,10 @@ void Memory::setLibraryHeld(Term p) {
       objects[o].libraryHeld = true;
 }
 
+bool Memory::isLibraryHeld(uint64_t object) const {
+  return object < objects.size() && objects[object].libraryHeld;
+}
+
 void Memory::setScalar(Term p) {
   if (const APInt *id = t.constant(object(p)); id && id->ult(objects.size()))
     objects[id->getZExtValue()].scalar = true;

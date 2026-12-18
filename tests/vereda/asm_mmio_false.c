@@ -1,5 +1,5 @@
-// readl gives what the device register holds, which need not be what was
-// written to it: any value.
+// This MMIO address points to program memory, so readl observes the value
+// written by writel. The contrary assertion must fail.
 // RUN: -m64
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
@@ -16,6 +16,6 @@ static void writel(unsigned val, volatile void *addr) {
 int main(void) {
   unsigned reg = 0;
   writel(5, &reg);
-  __VERIFIER_assert(readl(&reg) == 5);
+  __VERIFIER_assert(readl(&reg) != 5);
   return 0;
 }

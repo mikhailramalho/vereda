@@ -119,6 +119,11 @@ inline std::string asmText(const llvm::CallBase &call) {
   return text;
 }
 
+// Library dispatch must not replace a program-provided implementation.
+inline bool hasLibrarySemantics(const llvm::Function &f) {
+  return f.isDeclaration() || f.getMetadata("vereda.linked.model");
+}
+
 // A diagnostic emitted by err has the same library semantics as its
 // public counterpart, independently of the symbol chosen by LLVM.
 inline llvm::StringRef libraryName(const llvm::Function &f) {
