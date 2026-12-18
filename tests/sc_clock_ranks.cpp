@@ -13,6 +13,54 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A foreign instruction can occur on either side of one scheduling
+  // step, even when the release is disabled, but never in its interior.
+  for (bool complete : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    std::array<encode::Term, 4> clocks;
+    for (unsigned i = 0; i < clocks.size(); ++i) {
+      clocks[i] = t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+      ledger.events.push_back({Event::Local, unsigned(i == 3), i,
+                               t.boolean(i != 2 || complete), clocks[i]});
+    }
+    ledger.sections.push_back({0, 2});
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto before = t.ult(clocks[3], clocks[0]);
+    auto after = t.ult(clocks[2], clocks[3]);
+    for (auto side : {before, after})
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(side)})) ==
+             camada::CheckResult::SAT);
+    auto ordered = t.land(t.ult(clocks[0], clocks[1]), t.ult(clocks[1], clocks[2]));
+    auto valid = t.land(ordered, t.lor(before, after));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(valid))})) ==
+           camada::CheckResult::UNSAT);
+  }
+  // Sections of two threads may take equal step ranks. Their disjoint slot
+  // ranges then put the lower thread's whole section first. Either way no
+  // instruction of one lies inside the other.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    std::array<encode::Term, 6> clocks;
+    for (unsigned i = 0; i < clocks.size(); ++i) {
+      clocks[i] = t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+      ledger.events.push_back({Event::Local, unsigned(i >= 3), i, t.boolean(true), clocks[i]});
+    }
+    ledger.sections = {{0, 2}, {3, 5}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    // Six slots take three bits below the step rank.
+    auto tied = t.eq(t.extract(clocks[0], 63, 3), t.extract(clocks[3], 63, 3));
+    auto first = t.ult(clocks[2], clocks[3]), second = t.ult(clocks[5], clocks[0]);
+    for (auto order : {t.land(tied, first), t.lnot(tied), second})
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(order)})) ==
+             camada::CheckResult::SAT);
+    auto valid = t.land(t.lor(first, second), t.lor(t.lnot(tied), first));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(valid))})) ==
+           camada::CheckResult::UNSAT);
+  }
   // Initialization and overwritten/future writes are impossible sources even
   // when an intervening write is conditional. Check both control-flow arms.
   for (bool overwrite : {false, true}) {
