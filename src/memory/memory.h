@@ -107,9 +107,8 @@ struct State {
   // No lifetime store can affect an object above this candidate-id bound.
   // Copies and joins retain it alongside the array, including stack lifetimes.
   uint64_t deadThrough = 0;
-  // Address -> largest size ever freed there, plus one (zero means none).
-  // The extra bit distinguishes a freed zero-byte block from no block.
-  encode::Term freedCapacity;
+  // Address -> a block has been released here, including zero-byte blocks.
+  encode::Term freedStarts;
   // Address -> number of existing, live heap objects starting there.
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
@@ -186,11 +185,13 @@ public:
   // address converted to a pointer may land in it only if exposed. Under
   // reuseFreed, a heap object may also start where a heap object freed in
   // *freed starts, as an allocator may hand a freed block back (#753): one
-  // at least as large, where no object still live starts. In that mode a
-  // heap allocation requires the state and records its live start there.
+  // whose new extent misses all live objects. In that mode a
+  // heap allocation records its live start in the state, unless the
+  // threaded walker supplies a reuse predicate bound by the SC schedule.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr,
+                              encode::Term scheduledReuse = {});
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -709,11 +710,13 @@ private:
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
+    // A reused range can extend beyond the original request.
+    encode::Term reused;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
 
-  void place(const Object &o, encode::Term reused, encode::Term past = {});
+  void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
 
   encode::Terms &t;
   camada::SMTSolver &s;
