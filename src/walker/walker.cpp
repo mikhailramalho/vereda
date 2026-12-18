@@ -925,19 +925,38 @@ public:
                     name == "pthread_attr_setstacksize" ? mem.pointerBits() : 32))))
       throw Unsupported("invalid thread attribute signature");
     Term p = enc.value(c.getArgOperand(snapshot ? 1 : 0));
-    auto *attr = synchronizationObject(c, p, "pthread_attr_t", init, guard, st);
     if (!defaultThreadStackSize)
       defaultThreadStackSize = t.symbol("sc_default_stack_size", s.mkBVSort(mem.pointerBits()));
-    size_t index = syncRead(attr->identity, t.bv(0, 64), guard, trace.clock);
-    auto &e = events.events[index];
-    synchronizationInvalid.push_back(t.land(guard,
-        t.lnot(t.eq(e.value, t.bv(init ? 0 : 1, 64)))));
+    auto access = [&](Term identity, Term active) {
+      if (t.isFalse(active)) return;
+      size_t index = syncRead(identity, t.bv(0, 64), active, trace.clock);
+      auto &e = events.events[index];
+      synchronizationInvalid.push_back(t.land(active,
+          t.lnot(t.eq(e.value, t.bv(init ? 0 : 1, 64)))));
+      if (init || destroy) {
+        e.kind = concurrency::Event::RMW;
+        e.readValue = e.value;
+        e.value = t.bv(init ? 1 : 0, 64);
+      }
+    };
+    if (init) {
+      access(synchronizationObject(c, p, "pthread_attr_t", true, guard, st)->identity, guard);
+    } else {
+      // A shared pointer load is resolved only once SC reads are constrained.
+      // Only the selected whole object participates in this operation.
+      Term known = snapshot ? mem.equal(p, mem.null()) : t.boolean(false);
+      for (const auto &attr : syncObjects) {
+        if (attr.family != "pthread_attr_t") continue;
+        Term match = t.land(t.eq(mem.object(p), attr.object),
+                            t.eq(mem.offset(p), t.bv(0, mem.pointerBits())));
+        if (t.isFalse(match)) continue;
+        known = t.lor(known, t.land(match, mem.readable(st, p, attr.bytes)));
+        access(attr.identity, t.land(guard, match));
+      }
+      synchronizationInvalid.push_back(t.land(guard, t.lnot(known)));
+    }
     if (snapshot) return guard;
-    if (init || destroy) {
-      e.kind = concurrency::Event::RMW;
-      e.readValue = e.value;
-      e.value = t.bv(init ? 1 : 0, 64);
-    } else if (get) {
+    if (get) {
       auto *ty = IntegerType::get(c.getContext(), mem.pointerBits());
       Term output = enc.value(c.getArgOperand(1));
       if (!privateAddress(output)) throw Unsupported("thread attribute output needs private storage");
@@ -951,7 +970,7 @@ public:
       Term size = defaultThreadStackSize;
       t.addConstraint(t.ule(t.bv(16384, mem.pointerBits()), size));
       mem.store(st, output, size, ty);
-    } else {
+    } else if (!init && !destroy) {
       Term value = enc.value(c.getArgOperand(1));
       Term expected = name == "pthread_attr_setstacksize"
           ? defaultThreadStackSize
@@ -2148,16 +2167,8 @@ public:
     if (name == "pthread_create") {
       if (c.arg_size() != 4)
         throw Unsupported("invalid pthread_create signature");
-      auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
-      if (!worker || worker->isDeclaration() || worker->arg_size() != 1 ||
-          !worker->getArg(0)->getType()->isPointerTy() ||
-          !worker->getReturnType()->isPointerTy() ||
-          is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
-                                  worker->getName()))
-        throw Unsupported("unresolved worker or pthread attributes");
       if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         threadAttribute(c, name, guard, st);
-      events.events[currentEvent].guard = guard;
       Term handle = enc.value(c.getArgOperand(0));
       // Shared bounds and lifetime are checked against the complete SC
       // ledger. Private arrays need a proof at the actual create guard.
@@ -2169,25 +2180,56 @@ public:
         throw Unsupported("invalid pthread handle storage");
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
-      unsigned depth = 0;
-      for (unsigned parent = trace.thread; parent; parent = workers[parent-1].parent)
-        depth += workers[parent-1].function == worker;
-      if (depth && (!opts.unwind || depth >= opts.unwind)) {
-        unwound(Unwound::Recursion, 0, ir::location(c), guard, &c);
-        return t.boolean(false);
+      // Split on the same address-taken functions as indirect calls. The
+      // alternatives share one create clock, but each has its own guarded
+      // execution, handle and result. An unmatched target must stay unknown.
+      Term id = t.bv(0, mem.pointerBits()), known = t.boolean(false);
+      Term spawned = t.boolean(false);
+      auto start = [&](Function &worker, Term match) {
+        // An old-style C worker with no parameters ignores the argument.
+        if (worker.isDeclaration() || worker.isVarArg() ||
+            worker.getCallingConv() != CallingConv::C ||
+            !worker.getReturnType()->isPointerTy() ||
+            !(worker.arg_empty() || (worker.arg_size() == 1 &&
+                                      worker.getArg(0)->getType()->isPointerTy())) ||
+            is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
+                                    worker.getName()))
+          return;
+        Term active = t.land(guard, match);
+        if (t.isFalse(active)) return;
+        known = t.lor(known, match);
+        unsigned depth = 0;
+        for (unsigned parent = trace.thread; parent; parent = workers[parent-1].parent)
+          depth += workers[parent-1].function == &worker;
+        if (depth && (!opts.unwind || depth >= opts.unwind)) {
+          unwound(Unwound::Recursion, 0, ir::location(c), active, &c);
+          return;
+        }
+        spawned = t.lor(spawned, active);
+        id = t.ite(match, t.bv(workers.size() + 1, mem.pointerBits()), id);
+        workers.push_back({&worker, enc.value(c.getArgOperand(3)), active, currentEvent, trace.thread});
+      };
+      if (auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts()))
+        start(*worker, t.boolean(true));
+      else {
+        Term target = enc.value(c.getArgOperand(2));
+        for (Function &fn : *c.getModule())
+          if (Term address = mem.globalIfAny(&fn))
+            start(fn, t.eq(target, address));
       }
-      unsigned id = workers.size() + 1;
-      workers.push_back({worker, enc.value(c.getArgOperand(3)), guard, currentEvent, trace.thread});
+      synchronizationInvalid.push_back(t.land(guard, t.lnot(known)));
+      guard = spawned;
+      events.events[currentEvent].guard = guard;
       events.events[currentEvent].kind = concurrency::Event::Create;
       auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
       accessChecks(c, guard, handle, type, st);
       if (privateAddress(handle))
-        mem.store(st, handle, t.bv(id, mem.pointerBits()), type);
+        mem.store(st, handle, id, type);
       else {
         // The handle write is an ordinary shared observation as well as a
         // spawn. It uses the create clock and guard.
         handleCreates.push_back({handle, guard, trace.clock});
-        threadAccess(c, handle, type, t.bv(id, mem.pointerBits()), true, guard, st);
+        threadAccess(c, handle, type, id, true, guard, st);
       }
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
@@ -2652,7 +2694,8 @@ public:
       trace.thread = index + 1;
       enc.facts = {};
       auto mark = enc.markBindings();
-      enc.bind(worker.function->getArg(0), worker.argument);
+      if (!worker.function->arg_empty())
+        enc.bind(worker.function->getArg(0), worker.argument);
       size_t start = events.events.size();
       threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
@@ -2792,7 +2835,7 @@ public:
         const auto &create = events.events[worker.create];
         const auto &event = events.events[join.event];
         Term selected = t.eq(join.handle, t.bv(index + 1, join.handle.width()));
-        Term exists = t.land(create.guard, t.ult(create.clock, event.clock));
+        Term exists = t.land(worker.guard, t.ult(create.clock, event.clock));
         if (event.thread == index + 1)
           exists = t.boolean(false);
         // An already joined thread cannot be joined again. Keep an admission
@@ -2937,7 +2980,7 @@ public:
           live = t.land(live, t.lor(t.lnot(guard), t.land(end.guard, t.ult(end.clock, expiry))));
         valid = t.lor(valid, t.land(same, live));
       }
-      synchronizationInvalid.push_back(t.land(create.guard, t.lnot(valid)));
+      synchronizationInvalid.push_back(t.land(worker.guard, t.lnot(valid)));
     }
     // Check lifetime after constructing all threads, including frees
     // that were visited before their users. Ordinary bytes remain separate.
@@ -3041,6 +3084,9 @@ public:
     std::vector<Term> pointerInvalid;
     for (auto [guard, pointer, clock] : threadPointers) {
       Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      for (const Function &fn : *threadMain->getParent())
+        if (Term address = mem.globalIfAny(&fn))
+          allowed = t.lor(allowed, t.eq(address, pointer));
       for (const auto &local : sharedStack)
         allowed = t.lor(allowed, t.land(
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
