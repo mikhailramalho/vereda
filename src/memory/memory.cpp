@@ -8,6 +8,7 @@
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Support/SaveAndRestore.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
@@ -2471,6 +2472,7 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
 
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
                        Iteration iteration) {
+  st.predicateCounts.clear();
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
   if (mapped == first && fieldStorage.count(t.constant(object(first))->getZExtValue()))
     throw Unsupported("field array loop summary with an unresolved offset");
@@ -2983,6 +2985,24 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
   trimKnown(st);
 }
 
+static void mergePredicateCounts(vereda::encode::Terms &t, Term c,
+                                 const State &a, const State &b, State &out) {
+  out.predicateCounts.clear();
+  for (const auto &x : a.predicateCounts) {
+    if (!x.matches(a)) continue;
+    for (const auto &y : b.predicateCounts) {
+      if (x.id != y.id || !y.matches(b) || x.base != y.base ||
+          x.type != y.type || x.stores != y.stores) continue;
+      auto g = x;
+      g.end = t.ite(c, x.end, y.end);
+      g.count = t.ite(c, x.count, y.count);
+      g.valid = t.ite(c, x.valid, y.valid);
+      g.refresh(out);
+      out.predicateCounts.push_back(std::move(g));
+    }
+  }
+}
+
 State Memory::ite(Term c, const State &a0, const State &b0) {
   if (a0.known.same(b0.known)) {
     State r{t.ite(c, a0.data, b0.data), t.ite(c, a0.prov, b0.prov), a0.known,
@@ -2992,6 +3012,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
     r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
     r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
+    mergePredicateCounts(t, c, a0, b0, r);
     return r;
   }
   // Arithmetic-bearing byte choices normally go to the arrays on both
@@ -3058,6 +3079,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   r.heapLive = t.ite(c, a.heapLive, b.heapLive);
   r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
+  mergePredicateCounts(t, c, a0, b0, r);
   return r;
 }
 
@@ -3071,6 +3093,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
       st = ite(arms[i].first, *arms[i].second, st);
     return st;
   };
+  if (llvm::any_of(arms, [](const auto &a) { return !a.second->predicateCounts.empty(); }))
+    return fallbackPairwise();
   if (arms.size() == 2)
     return ite(arms[1].first, *arms[1].second, *arms[0].second);
 
@@ -3259,7 +3283,36 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     writeByte(st, bytePtr(p, i), {t.extract(bits, 8 * i + 7, 8 * i), prov});
 }
 
-void Memory::store(State &st, Term p, Term v, Type *ty) {
+void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner) {
+  std::vector<State::PredicateCount> counts;
+  auto pending = std::exchange(st.predicateCounts, {});
+  for (auto g : pending) {
+    if (!g.matches(st) || !owner || g.type != ty ||
+        !llvm::is_contained(g.stores, owner)) continue;
+    unsigned bytes = dl.getTypeStoreSize(ty).getFixedValue();
+    Term off = t.sub(offset(p), offset(g.base));
+    Term step = t.bv(bytes, ptrBits);
+    Term extends = t.eq(off, g.end);
+    Term aligned = t.eq(t.urem(off, step), t.bv(0, ptrBits));
+    Term next = t.add(g.end, step);
+    g.valid = t.land(g.valid, t.land(t.eq(object(p), object(g.base)),
+                t.land(aligned, t.land(t.ule(off, g.end),
+                       t.lor(t.lnot(extends), t.ugt(next, g.end))))));
+    Term old = load(st, p, ty);
+    auto predicate = [&](Term x) {
+      return t.ite(t.eq(x, t.bv(0, x.width())), t.bv(1, g.count.width()),
+                   t.bv(0, g.count.width()));
+    };
+    g.count = t.add(t.sub(g.count, t.ite(extends, t.bv(0, g.count.width()),
+                                        predicate(old))), predicate(v));
+    g.end = t.ite(extends, next, g.end);
+    counts.push_back(std::move(g));
+  }
+  st.predicateCounts.clear();
+  llvm::scope_exit restoreCounts([&] {
+    for (auto &g : counts) g.refresh(st);
+    st.predicateCounts = std::move(counts);
+  });
   p = nonNull(p);
   noteWrite(p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
@@ -3407,6 +3460,10 @@ bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
 }
 
 Term Memory::load(State &st, Term p, Type *ty) {
+  llvm::erase_if(st.predicateCounts, [&](const auto &g) { return !g.matches(st); });
+  llvm::scope_exit refreshCounts([&] {
+    for (auto &g : st.predicateCounts) g.refresh(st);
+  });
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
   // pointers reconstructed from a previous load: distributing those again
@@ -3955,10 +4012,12 @@ bool Memory::fillObject(State &st, Term p, Term byte, uint64_t n) {
 }
 
 void Memory::fill(State &st, Term p, Term byte) {
+  st.predicateCounts.clear();
   fill(st, key(p)->first, byte);
 }
 
 void Memory::fill(State &st, uint64_t o, Term byte) {
+  st.predicateCounts.clear();
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -4134,6 +4193,7 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
 }
 
 bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
+  st.predicateCounts.clear();
   using U = unsigned __int128;
   if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
@@ -4157,6 +4217,7 @@ bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
 }
 
 void Memory::havoc(State &st, Term p, std::optional<uint64_t> n, bool environment) {
+  st.predicateCounts.clear();
   havocWith(st, p, n, t.bv(environment ? EnvProvenance : IntProvenance, ObjBits), true);
 }
 
@@ -4299,6 +4360,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
                          ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
                          ArrayRef<Term> callSources) {
+  st.predicateCounts.clear();
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4484,6 +4546,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
 }
 
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
+  st.predicateCounts.clear();
   if (ps.empty())
     return;
   // A previous iteration may have skipped the asm, leaving some bytes
@@ -4541,6 +4604,7 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
 
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                        llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
+  st.predicateCounts.clear();
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -4653,6 +4717,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
 
 void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
+  st.predicateCounts.clear();
   noteWrite(p);
   Term c, x, y;
   if (n && t.split(p, c, x, y)) {
@@ -4718,6 +4783,7 @@ void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
 }
 
 void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
+  st.predicateCounts.clear();
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -4938,6 +5004,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
 }
 
 void Memory::set(State &st, Term p, Term byte, uint64_t n) {
+  st.predicateCounts.clear();
   noteWrite(p);
   if (trackInit)
     writeInitRange(st, p, n, t.boolean(true));
@@ -4954,6 +5021,7 @@ void Memory::set(State &st, Term p, Term byte, uint64_t n) {
 }
 
 void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
+  st.predicateCounts.clear();
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
@@ -5191,6 +5259,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 }
 
 void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
+  st.predicateCounts.clear();
   noteWrite(dst);
   if (!n || dst == src)
     return;
@@ -5246,6 +5315,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  st.predicateCounts.clear();
   // As in writeBytes, the null arm cannot write any bytes.
   p = nonNull(p);
   noteWrite(p);
@@ -5264,6 +5334,7 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
 
 void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
                    bool environment) {
+  st.predicateCounts.clear();
   noteWrite(p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
@@ -5321,6 +5392,7 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  st.predicateCounts.clear();
   // Match readBytes and writeBytes before enumerating the source and
   // destination objects. A null arm either copies zero bytes or fails
   // the original dereference check. Keeping it here wraps shared memory
@@ -5463,6 +5535,7 @@ std::vector<State::Cell> Memory::eventBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::eventBytes(State &st, Term p, std::vector<State::Cell> bytes) {
+  st.predicateCounts.clear();
   prepare(st, p);
   writeBytes(st, p, std::move(bytes));
 }

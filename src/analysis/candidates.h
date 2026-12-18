@@ -97,6 +97,10 @@ struct Candidate {
   // A separate pointwise claim over the entry snapshot, instantiated and
   // checked locally by each step that uses this store.
   const llvm::Value *prefixStore = nullptr;
+  // With prefixStore, propose a scalar equal to the modular zero count of
+  // the initialized prefix indexed by predicateIndex.
+  const llvm::PHINode *predicateCounter = nullptr;
+  const llvm::PHINode *predicateIndex = nullptr;
 
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
@@ -130,7 +134,8 @@ struct Candidate {
            zeroExtendTerms == other.zeroExtendTerms &&
            objectsOnly == other.objectsOnly &&
            pointer == other.pointer && (!pointer || *addresses == *other.addresses) &&
-           prefixStore == other.prefixStore && terms == other.terms &&
+           prefixStore == other.prefixStore && predicateCounter == other.predicateCounter &&
+           predicateIndex == other.predicateIndex && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }
@@ -173,7 +178,7 @@ struct Candidate {
       return out;
     }
     if (prefixStore) {
-      os << "written prefix at ";
+      os << (predicateCounter ? "ghost predicate count at " : "written prefix at ");
       header->printAsOperand(os, false, slots);
       return out;
     }

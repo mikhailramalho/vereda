@@ -5429,7 +5429,7 @@ private:
       return {};
     auto &list = opts.candidates->list;
     auto it = find_if(list, [&](const auto &c) {
-      return c.header == l->getHeader() && c.prefixStore;
+      return c.header == l->getHeader() && c.prefixStore && !c.predicateCounter;
     });
     if (it == list.end())
       return {};
@@ -5593,6 +5593,91 @@ private:
     return check;
   }
 
+  // This is an ordinary candidate obligation, like writtenPrefix. Ghost
+  // arithmetic is exact for stores to a contiguous whole-element prefix;
+  // it never asserts a relation between arbitrary memory and a scalar.
+  BackedgeCheck predicateCount(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre) {
+    if (!opts.induction || !opts.candidates || opts.uninitCheck || threads) return {};
+    auto &list = opts.candidates->list;
+    auto it = find_if(list, [&](const auto &c) {
+      return c.header == l->getHeader() && c.predicateCounter;
+    });
+    if (it == list.end() || entry.empty()) return {};
+    const auto &c = *it;
+    auto *store = cast<StoreInst>(c.prefixStore);
+    auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
+    Type *ty = store->getValueOperand()->getType();
+    unsigned bits = mem.pointerBits(), bytes = ty->getIntegerBitWidth()/8;
+    unsigned iw = c.predicateIndex->getType()->getIntegerBitWidth();
+    if (iw > bits) return {};
+    auto position = [&](const PHINode *p) {
+      unsigned n = 0;
+      for (const auto &phi : l->getHeader()->phis()) {
+        if (&phi == p) return n;
+        ++n;
+      }
+      llvm_unreachable("candidate phi belongs to header");
+    };
+    unsigned ip = position(c.predicateIndex), cp = position(c.predicateCounter);
+    Term base = enc.value(gep->getPointerOperand());
+    if (!mem.prefixObject(pre.mem, base, bytes)) return {};
+    auto end = [=, this](Term i) {
+      return t.mul(enc.resize(i, bits, false), t.bv(bytes, bits));
+    };
+    auto range = [=, this](Term i) {
+      return t.ule(enc.resize(i, bits, false),
+                   t.bv(APInt::getMaxValue(bits).udiv(APInt(bits, bytes))));
+    };
+    std::vector<uint64_t> owners;
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &inst : *bb)
+        if (auto *w = dyn_cast<StoreInst>(&inst); w && w->isSimple() &&
+            w->getValueOperand()->getType() == ty) {
+          auto *at = dyn_cast<GetElementPtrInst>(w->getPointerOperand());
+          Value *index = at && at->getNumIndices() == 1 ? at->getOperand(1) : nullptr;
+          if (index && isa<SExtInst, ZExtInst>(index))
+            index = cast<Instruction>(index)->getOperand(0);
+          if (at && at->getPointerOperand() == gep->getPointerOperand() &&
+              index == c.predicateIndex)
+            owners.push_back(reinterpret_cast<uintptr_t>(w));
+        }
+    // The empty prefix is the only entry that can be created without an
+    // existing count certificate. No uninitialized old element is counted.
+    Term entryBad = t.boolean(false);
+    for (auto &a : entry) {
+      Term empty = t.land(t.eq(a.phiValues[ip], t.bv(0, iw)),
+                         t.eq(a.phiValues[cp], t.bv(0, a.phiValues[cp].width())));
+      entryBad = t.lor(entryBad, t.land(a.guard, t.lnot(empty)));
+    }
+    size_t n = it - list.begin();
+    auto claim = [=, this](Term bad) {
+      auto &cs = *opts.candidates;
+      cs.checks.resize(cs.list.size(), SIZE_MAX);
+      bool was = std::exchange(assumingIteration, false);
+      cs.checks[n] = claimCandidate(loopLocation(l), "ghost predicate count", bad, cs.list[n], l);
+      assumingIteration = was;
+    };
+    claim(entryBad);
+    memory::State::PredicateCount g{c.id, base, end(pre.phiValues[ip]),
+                                  pre.phiValues[cp], t.boolean(true), ty, owners};
+    g.refresh(pre.mem);
+    pre.mem.predicateCounts.push_back(std::move(g));
+    pre.guard = t.land(pre.guard, range(pre.phiValues[ip]));
+    return [=, this](SmallVectorImpl<Arrival> &arrivals) {
+      Term bad = t.boolean(false);
+      for (auto &a : arrivals) {
+        Term holds = t.boolean(false);
+        for (const auto &g : a.mem.predicateCounts)
+          if (g.id == c.id && g.matches(a.mem))
+            holds = t.land(range(a.phiValues[ip]), t.land(g.valid,
+                      t.land(t.eq(g.end, end(a.phiValues[ip])),
+                             t.eq(g.count, a.phiValues[cp]))));
+        bad = t.lor(bad, t.land(a.guard, t.lnot(holds)));
+      }
+      claim(bad);
+    };
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start, bool firstOnly = false) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
@@ -5634,6 +5719,10 @@ private:
         }
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+      if (auto count = predicateCount(l, arrivals, frame.arrivals[header].front())) {
+        auto old = std::move(prefix);
+        prefix = [old, count](auto &back) { if (old) old(back); count(back); };
+      }
       bounds = entryBounds(l, fi, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
@@ -6651,6 +6740,36 @@ private:
     return t.ite(t.eq(trips, t.bv(0, trips.width())), t.bv(0, element.width()), total);
   }
 
+  // The finite zero count is exact when its domain fits the count width.
+  // A certificate is usable only on the same immutable memory version and
+  // complete byte domain. Refusing an unproved side condition loses a fold.
+  Term predicateTotal(Frame &frame, FunctionInfo &fi, Loop *l,
+                      const analysis::Summary &sum, memory::State &state,
+                      Term trips, Term guard) {
+    auto *gep = cast<GetElementPtrInst>(sum.predicateLoad->getPointerOperand());
+    Term base = enc.value(gep->getPointerOperand());
+    unsigned w = sum.fold->getType()->getIntegerBitWidth(), bits = mem.pointerBits();
+    unsigned bytes = mem.layout().getTypeStoreSize(sum.predicateLoad->getType());
+    Value *index = gep->getOperand(1);
+    if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
+    unsigned iw = index->getType()->getIntegerBitWidth();
+    if (trips.width() > bits || iw > bits || w < 8) return {};
+    Term n = enc.resize(trips, bits, false);
+    APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, bytes));
+    if (w < bits) max = APIntOps::umin(max, APInt::getMaxValue(w).zext(bits));
+    // GEP sign-extends narrow indices. Below this bound both signed and
+    // unsigned extensions implement the same checked prefix mapping.
+    max = APIntOps::umin(max, APInt::getSignedMaxValue(iw).zextOrTrunc(bits));
+    if (!unreachable(t.land(guard, t.ugt(n, t.bv(max))))) return {};
+    for (const auto &g : state.predicateCounts) {
+      if (!g.matches(state) || g.base != base || g.type != sum.predicateLoad->getType() ||
+          g.count.width() != w) continue;
+      Term valid = t.land(g.valid, t.eq(g.end, t.mul(n, t.bv(bytes, bits))));
+      if (unreachable(t.land(guard, t.lnot(valid)))) return g.count;
+    }
+    return {};
+  }
+
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
@@ -6784,11 +6903,26 @@ private:
     if (sum.fold) {
       Term guard = anyGuard(in->second);
       auto state = merged(in->second, guard);
-      Term total = foldTotal(frame, fi, l, sum, state, trips);
+      Term total = sum.predicateLoad ? predicateTotal(frame, fi, l, sum, state, trips, guard)
+                                     : foldTotal(frame, fi, l, sum, state, trips);
       if (!total)
         return false;
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
       folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
+      if (sum.predicateLoad) {
+        // Every concrete prefix S and its next predicate P satisfy S+P<=T.
+        // Work one bit wider: a wrapped partial count cannot pass the bound.
+        if (!t.isTrue(t.eq(initial, t.bv(0, initial.width())))) return false;
+        auto *gep = cast<GetElementPtrInst>(sum.predicateLoad->getPointerOperand());
+        unsigned bytes = mem.layout().getTypeStoreSize(sum.predicateLoad->getType());
+        Term address = mem.advance(enc.value(gep->getPointerOperand()),
+            t.mul(enc.resize(k, mem.pointerBits(), false), t.bv(bytes, mem.pointerBits())));
+        Term value = mem.load(state, address, sum.predicateLoad->getType());
+        unsigned w = total.width();
+        partial = enc.fresh(sum.fold->getType(), "count.partial");
+        Term p = t.ite(t.eq(value, t.bv(0, value.width())), t.bv(1, w+1), t.bv(0, w+1));
+        partialBound = t.ule(t.add(t.zext(partial, 1), p), t.zext(total, 1));
+      }
       // Before the first overflow, n checked updates have moved the total
       // by n addends, each in [low, high], computed without wrapping. Bound
       // the representative partial total and the exit's total so. An
@@ -6932,6 +7066,7 @@ private:
                       });
       }
     }
+    if (sum.predicateLoad) st.predicateCounts.clear();
     for (auto &[v, term] : last)
       enc.bind(v, term);
     enc.facts = facts;
@@ -6974,6 +7109,7 @@ private:
     // The enclosing step may start after an arbitrarily long prefix. Its
     // inner entries need their own base case, even in an assumed iteration.
     // Make the two sets of exits disjoint for the ordinary LCSSA/memory join.
+    auto countEntry = arrivals;
     unsigned k = opts.inductInner && !stateless(l) ? opts.induction : 0;
     if (k) {
       Term prefix = enc.fresh(Type::getInt1Ty(header->getContext()), "inner.prefix");
@@ -6990,6 +7126,7 @@ private:
     // arrivals (including short exits) out of the hypothesis walks.
     SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     auto bounds = entryBounds(l, fi, snapshot, visits.front());
+    auto count = predicateCount(l, countEntry, visits.front());
     if (refine)
       candidates(l, fi, visits, false, true, /*inner=*/true);
     if (k) {
@@ -7005,6 +7142,8 @@ private:
         // Prove preservation before filtering the first back edge.
         if (!i && bounds)
           bounds(visits);
+        if (!i && count)
+          count(visits);
         if (!i && refine)
           candidates(l, fi, visits, true, false, /*inner=*/true);
         for (auto &a : visits)
@@ -7018,6 +7157,8 @@ private:
       visit();
     if (!k && bounds)
       bounds(frame.arrivals[header]);
+    if (!k && count)
+      count(frame.arrivals[header]);
     if (!k && refine)
       candidates(l, fi, frame.arrivals[header], true, false, /*inner=*/true);
     frame.arrivals.erase(header);
@@ -7050,8 +7191,13 @@ private:
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
     BackedgeCheck prefix, bounds;
-    if (opts.inductionHeader)
+    if (opts.inductionHeader) {
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
+      if (auto count = predicateCount(l, arrivals, frame.arrivals[header].front())) {
+        auto old = std::move(prefix);
+        prefix = [old, count](auto &back) { if (old) old(back); count(back); };
+      }
+    }
     bounds = entryBounds(l, fi, snapshot, frame.arrivals[header].front());
     // A loop before the sequential step's loop: its candidates hold at every
     // header a run reaches, justified by its step or its completed base walk.
@@ -8491,6 +8637,7 @@ private:
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      if (isa<CallBase>(inst)) st.predicateCounts.clear();
       if (threads && !isa<PHINode>(inst)) {
         threadInstruction(inst, guard);
         mem.setContext(guard);
@@ -12312,8 +12459,9 @@ private:
       // Keep access checks and events, but leave the byte and its pointer
       // provenance intact, including when summarising the loop.
       bool unchanged = !threads && analysis::selfByteCopy(*w);
+      if (unchanged) st.predicateCounts.clear();
       if (!shared && !unchanged)
-        mem.store(st, p, bits, v->getType());
+        mem.store(st, p, bits, v->getType(), reinterpret_cast<uintptr_t>(w));
       if (threads && !shared)
         if (Term tag = copiedProvenance.lookup(v))
           mem.eventBytes(st, p, std::vector<memory::State::Cell>{{bits, tag}});
