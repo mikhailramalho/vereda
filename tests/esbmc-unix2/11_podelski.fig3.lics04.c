@@ -24,5 +24,3 @@ int main() {
 // Imported from ESBMC regression/esbmc-unix2/11_podelski.fig3.lics04
 // RUN: --ub-data-race-check
 // EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

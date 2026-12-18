@@ -518,6 +518,7 @@ public:
 
 private:
   friend struct MemoryNullMemoTest;
+  friend struct MemoryArrayMayBeTest;
   // A conversion's complete oracle read set. Matching answers replay the
   // same computation; allocation and rollback invalidate object metadata.
   struct AddressRead {

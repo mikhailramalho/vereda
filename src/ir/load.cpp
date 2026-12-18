@@ -1856,24 +1856,26 @@ static void settleOverflowChecks(Module &m) {
     // the array formulas and can make solving much more expensive. Keep
     // pointer predicates opaque during integer settling, as keepNullChoices
     // does for library arguments in the earlier combining pass.
-    SmallVector<CallInst *, 8> pointers;
+    SmallSetVector<Function *, 2> keeps;
     for (Instruction &i : make_early_inc_range(instructions(f)))
       if (auto *cmp = dyn_cast<ICmpInst>(&i);
           cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
         auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
         auto keep = m.getOrInsertFunction(
             ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
-        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
-        pointers.push_back(call);
-        cmp->setOperand(0, call);
+        cmp->setOperand(0, IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)}));
+        keeps.insert(cast<Function>(keep.getCallee()));
       }
     passes.run(f, fam);
-    for (CallInst *call : pointers) {
-      Function *keep = call->getCalledFunction();
-      call->replaceAllUsesWith(call->getArgOperand(0));
-      call->eraseFromParent();
-      if (keep->use_empty())
-        keep->eraseFromParent();
+    // The passes delete the calls in the blocks they remove: find the rest
+    // through their callee's uses, not through pointers to the calls.
+    for (Function *keep : keeps) {
+      for (User *user : make_early_inc_range(keep->users())) {
+        auto *call = cast<CallInst>(user);
+        call->replaceAllUsesWith(call->getArgOperand(0));
+        call->eraseFromParent();
+      }
+      keep->eraseFromParent();
     }
   }
 }
@@ -6736,7 +6738,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
                                       "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
                                       "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
