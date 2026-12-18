@@ -6831,13 +6831,15 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false;
+    bool readsInLatch = false, onlySCLoads = true;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
       for (Instruction &i : *bb) {
         if (auto *load = dyn_cast<LoadInst>(&i)) {
           reads = true;
+          onlySCLoads &= load->getOrdering() == AtomicOrdering::SequentiallyConsistent &&
+                         load->getSyncScopeID() == SyncScope::System;
           readsInLatch |= bb == latch;
           auto *global = dyn_cast<GlobalVariable>(load->getPointerOperand());
           if (!global || !global->hasInitializer() ||
@@ -6868,7 +6870,13 @@ private:
           return false;
         }
       }
-    if (sync.empty() && l->getExitingBlock() != l->getHeader())
+    // For a read-only SC poll, the first traversal keeps every
+    // short-circuit exit and the schedule between its loads. A failed
+    // traversal changes no state, so other threads can take the same
+    // steps before the retained test. A CAS still needs its success
+    // edge to leave directly from the header.
+    if (sync.empty() && l->getExitingBlock() != l->getHeader() &&
+        !(threads && reads && onlySCLoads && !cas))
       return 0;
     if (cas) {
       auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
