@@ -72,6 +72,7 @@ struct Candidates {
   // Refined inner headers have their own proposals and rejection history.
   std::vector<analysis::Candidate> innerBounds;
   std::vector<size_t> innerChecks;
+  std::set<const llvm::GlobalVariable *> entryGlobals;
   std::set<EntryBound> rejectedEntryBounds;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
@@ -181,6 +182,8 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // A reached arbitrary header below its snapshot can motivate a bound.
+  std::vector<std::pair<const llvm::GlobalVariable *, encode::Term>> *entryProbes = nullptr;
   // Local proof obligations belong to this solver, including on resume.
   std::map<size_t, Candidates::EntryBound> *entryChecks = nullptr;
   // Check indices and headers of inner unwinding obligations in this walk.
