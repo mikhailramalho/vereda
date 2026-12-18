@@ -3387,6 +3387,7 @@ public:
   }
 
   bool resumable() const { return stopped.has_value(); }
+  bool foldedContinuation() const { return stopped && stopped->foldedContinuation; }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
   void iterate(const BasicBlock &header, std::vector<Transition> &out, ArrayRef<Function *> pure) {
@@ -3567,7 +3568,9 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback) {
+  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
+               function_ref<void(const Instruction *)> history) {
+    SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
     if (opts.induction)
@@ -4775,6 +4778,10 @@ private:
         Term reached = anyGuard(in->second);
         if (!t.isFalse(reached)) {
           finished = false;
+          // The next iteration is unconditional relative to the header.
+          // This only schedules base work. Keep the full unwind obligation.
+          if (ownsCheckpoint)
+            stopped->foldedContinuation = reached == stopped->guard;
           unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
           boundUnwinding(fi, l);
         }
@@ -7033,7 +7040,7 @@ private:
             // The marker stays in the frame across suspended test calls.
             bool checkpointed = canCheckpoint(reached);
             if (checkpointed)
-              checkpoint(frame, l, i);
+              checkpoint(frame, l, i, nullptr, reached);
             else if (!stopped && !t.isFalse(reached))
               truncatedInner = true;
             frame.iteration[l] = i;
@@ -13342,6 +13349,7 @@ private:
       if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
         Term old = mem.historical(p);
         if (!t.isFalse(old)) {
+          if (onHistory) onHistory(l);
           Term any = l->getType()->isPointerTy() ? mem.headerPointer()
                                                  : enc.fresh(l->getType(), "history.read");
           value = t.ite(old, any, value);
@@ -14208,6 +14216,7 @@ private:
   }
 
   function_ref<void(unsigned)> onFold;
+  function_ref<void(const Instruction *)> onHistory;
   Options opts;
   encode::Encoder &enc;
   memory::Memory &mem;
@@ -14229,6 +14238,7 @@ private:
     uint64_t pathCuts = 0;
     Loop *loop = nullptr;
     unsigned iteration = 0;
+    bool foldedContinuation = false;
     CallBase *call = nullptr;
     Term guard;
     memory::State mem;
@@ -14488,11 +14498,16 @@ bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();
 }
 
-Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold) {
+bool Incremental::foldedContinuation() const {
+  return resumable() && impl->walk.foldedContinuation();
+}
+
+Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
+                           function_ref<void(const Instruction *)> onHistory) {
   if (impl->historicalRefusal)
     return Error::success();
   try {
-    impl->walk.advance(impl->entry, bound, onFold);
+    impl->walk.advance(impl->entry, bound, onFold, onHistory);
     impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const HistoricalObservationRefused &) {

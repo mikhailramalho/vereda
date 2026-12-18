@@ -19,6 +19,7 @@
 #include "witness/witness.h"
 #include "vereda-version.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
@@ -823,6 +824,8 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
+enum class BaseYield { Fold, History, Retry };
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -837,7 +840,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
                                     bool witnessReplay = false,
-                                    function_ref<bool(bool)> advanceBase = {},
+                                    function_ref<bool(BaseYield)> advanceBase = {},
                                     std::vector<InnerRefinement> *hints = nullptr,
                                     unsigned yieldAt = 0) {
   auto stepInfo = [&]() -> raw_ostream & {
@@ -928,7 +931,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // Refining an arbitrary-state transition supplies no base execution.
       // Give the reachable prefix one bound between retries, retaining every
       // step obligation. Only a terminal base verdict can end this step early.
-      if (advance && advanceBase && advanceBase(false))
+      if (advance && advanceBase && advanceBase(BaseYield::Retry))
         return false;
       advance = false;
       if (!retained || !retained->resumable()) {
@@ -1004,11 +1007,20 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       auto onFold = [&](unsigned iteration) {
         if (yieldAt && iteration >= yieldAt) {
           yieldAt = 0;
-          if (advanceBase(true))
+          if (advanceBase(BaseYield::Fold))
             throw BaseFinished{};
         }
       };
-      Error e = yieldAt ? state.walk->advance(k, onFold) : state.walk->advance(k);
+      // A historical read adds an independent value to the arbitrary
+      // state. Give the exact prefix one configured step at each new
+      // load site in the first walk. Repeated visits to a site do not
+      // advance it again. Only a terminal base verdict cancels the step.
+      SmallPtrSet<const Instruction *, 16> historical;
+      auto onHistory = [&](const Instruction *load) {
+        if (historical.insert(load).second && advanceBase(BaseYield::History))
+          throw BaseFinished{};
+      };
+      Error e = yieldAt ? state.walk->advance(k, onFold, onHistory) : state.walk->advance(k);
       yieldAt = 0;
       if (e) {
         unavailable = abstractInner.empty();
@@ -2686,14 +2698,27 @@ static int run(int argc, char **argv) {
         do {
           bool usedInner = false;
           std::optional<int> baseResult;
-          auto advanceBase = [&](bool duringWalk) {
+          auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
-            progress("Checking base bound k = " + std::to_string(next) +
-                     (duringWalk ? " during inductive walk" : " between inductive retries"));
+            // Keep history-driven progress linear in distinct sites. The
+            // doubling window above also checks the last configured bound.
+            if (reason == BaseYield::History) {
+              // Prefer the prefix while its open cuts have finite bounds
+              // or the saved header test folded to the loop body. A
+              // symbolic exit can make deeper base solves costly.
+              if (!retained || !retained->resumable() ||
+                  (!latestFiniteBase && !retained->walk->foldedContinuation()))
+                return false;
+              next = walked + kStep;
+            }
+            const char *phase = reason == BaseYield::History ? " during historical read" :
+                                reason == BaseYield::Fold ? " during inductive walk" :
+                                                          " between inductive retries";
+            progress("Checking base bound k = " + std::to_string(next) + phase);
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
