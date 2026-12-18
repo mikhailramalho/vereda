@@ -9240,6 +9240,56 @@ private:
     return it->second = info;
   }
 
+  // Check the entire module, including workers we have yet to walk. Neither
+  // the stream slot nor the FILE it points to may escape into user storage.
+  static bool threadStandardOutput(Value *stream) {
+    auto *load = dyn_cast<LoadInst>(stream);
+    auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+    if (!slot || !is_contained<StringRef>({"stdout", "stderr"}, slot->getName()) ||
+        !slot->getValueType()->isPointerTy())
+      return false;
+    if (slot->hasInitializer()) {
+      auto *file = dyn_cast<GlobalVariable>(slot->getInitializer());
+      if (!file || !file->isDeclaration() || !file->hasOneUse() ||
+          file->getName() != ("__vereda_" + slot->getName()).str())
+        return false;
+    }
+    for (User *user : slot->users()) {
+      auto *read = dyn_cast<LoadInst>(user);
+      if (!read || !read->getType()->isPointerTy())
+        return false;
+      for (Use &use : read->uses()) {
+        // This includes the sanitizer's nonnull argument check.
+        if (isa<ICmpInst>(use.getUser()))
+          continue;
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        auto *fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn || !fn->isDeclaration() || !call->isArgOperand(&use))
+          return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        if (!(fn->getName() == "fwrite" && arg == 3) &&
+            !(fn->getName() == "fprintf" && arg == 0))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  void threadOutputReads(CallBase &c, Value *buffer, uint64_t bytes, Term guard,
+                         memory::State &st) {
+    if (!bytes) return;
+    Term p = enc.value(buffer);
+    if (mutexStorage(buffer, p))
+      throw Unsupported("raw mutex storage access");
+    if (privateAddress(p)) {
+      accessChecks(c, guard, p, ArrayType::get(Type::getInt8Ty(c.getContext()), bytes), st);
+      return;
+    }
+    for (uint64_t i = 0; i < bytes; ++i)
+      threadAccess(c, mem.advance(p, t.bv(i, mem.pointerBits())),
+                   Type::getInt8Ty(c.getContext()), {}, false, guard, st);
+  }
+
   // Returns the path condition after the call: unchanged, strengthened by an
   // assume, or false when the callee does not return.
   Term call(Frame &frame, CallBase &c, Term guard, memory::State &st) {
@@ -9472,19 +9522,40 @@ private:
         enc.bind(&c, t.bv(0, 32));
         return guard;
       }
-      if (callee->isDeclaration() && name == "printf" && c.use_empty() &&
-          c.getType()->isIntegerTy(32) && !c.arg_empty() &&
-          c.getArgOperand(0)->getType()->isPointerTy()) {
+      if (callee->isDeclaration() && name == "fwrite" && c.use_empty() &&
+          c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
+          c.getArgOperand(0)->getType()->isPointerTy() &&
+          c.getArgOperand(1)->getType() == c.getType() &&
+          c.getArgOperand(2)->getType() == c.getType() &&
+          threadStandardOutput(c.getArgOperand(3))) {
+        auto *size = t.constant(enc.value(c.getArgOperand(1)));
+        auto *count = t.constant(enc.value(c.getArgOperand(2)));
+        if ((size && size->isZero()) || (count && count->isZero()))
+          return guard;
+        if (!size || !count || size->getLimitedValue() > MaxStringRead / count->getLimitedValue())
+          throw Unsupported("unbounded threaded fwrite read");
+        threadOutputReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
+                          guard, st);
+        return guard;
+      }
+      unsigned formatIndex = name == "fprintf" ? 1 : 0;
+      if (callee->isDeclaration() && (name == "printf" || name == "fprintf") &&
+          c.use_empty() && c.getType()->isIntegerTy(32) && c.arg_size() > formatIndex &&
+          c.getArgOperand(formatIndex)->getType()->isPointerTy() &&
+          (!formatIndex || threadStandardOutput(c.getArgOperand(0)))) {
         // Scalar output cannot modify a user object. In particular, do
         // not skip a %n store or a load through a string argument.
         StringRef format;
-        if (getConstantStringInfo(c.getArgOperand(0), format) &&
-            all_of(drop_begin(c.args()), [](Value *arg) {
+        if (getConstantStringInfo(c.getArgOperand(formatIndex), format) &&
+            all_of(drop_begin(c.args(), formatIndex + 1), [](Value *arg) {
               return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
             })) {
           auto fields = formatArguments(format, false);
-          if (fields && *fields < c.arg_size())
+          if (fields && *fields < c.arg_size() - formatIndex) {
+            if (formatIndex)
+              threadOutputReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
             return guard;
+          }
         }
       }
       if (callee->isDeclaration() &&
