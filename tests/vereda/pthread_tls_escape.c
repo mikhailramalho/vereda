@@ -1,7 +1,7 @@
 // RUN: --property-file %S/properties/no-data-race.prp
 // RUN: --property-file %S/properties/unreach-call.prp
 // RUN: --property-file %S/properties/valid-memsafety.prp
-// EXPECT: ^VERIFICATION UNKNOWN:.*escaping thread-local storage
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 
 static _Thread_local int data;

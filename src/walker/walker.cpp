@@ -635,9 +635,13 @@ public:
       if (threads)
         for (const GlobalVariable &g : m.globals()) {
           if (!g.isThreadLocal() || g.use_empty()) continue;
-          if (!g.hasInitializer() || g.isExternallyInitialized() || exposed(&g))
-            throw Unsupported("undefined or escaping thread-local storage");
-          threadLocalGlobals.push_back(mem.object(mem.global(&g)));
+          if (!g.hasInitializer() || g.isExternallyInitialized())
+            throw Unsupported("undefined thread-local storage");
+          if (exposed(&g)) {
+            exposedTLS.push_back({&g, mem.global(&g)});
+            tlsCopies.push_back({0, mem.global(&g), &g});
+          } else
+            threadLocalGlobals.push_back(mem.object(mem.global(&g)));
         }
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
@@ -2079,6 +2083,8 @@ public:
     for (const GlobalVariable &global : i.getModule()->globals())
       if (!global.isThreadLocal())
         allowed = t.lor(allowed, t.eq(object, mem.object(mem.global(&global))));
+    for (auto [owner, pointer, global] : tlsCopies)
+      allowed = t.lor(allowed, t.eq(object, mem.object(pointer)));
     for (const auto &heap : threadHeap)
       allowed = t.lor(allowed, t.eq(object, mem.object(heap.pointer)));
     return allowed;
@@ -2583,7 +2589,8 @@ public:
     memory::State snapshot = st;
     auto *ty = PointerType::get(threadMain->getContext(), 0);
     for (const GlobalVariable &g : threadMain->getParent()->globals()) {
-      if (!g.isThreadLocal() || !g.hasInitializer() || g.isConstant() || g.use_empty()) continue;
+      if (!g.isThreadLocal() || !g.hasInitializer() || g.isConstant() || g.use_empty() ||
+          any_of(exposedTLS, [&](auto entry) { return entry.first == &g; })) continue;
       for (Term slot : mem.rootSlots(mem.global(&g), g.getValueType()))
         threadExitRoots.emplace_back(guard, mem.load(snapshot, slot, ty));
     }
@@ -2705,6 +2712,13 @@ public:
     for (const GlobalVariable &g : threadMain->getParent()->globals())
       if (g.hasInitializer() && !g.isConstant() && !g.isThreadLocal())
         sharedRoots(mem.global(&g), g.getValueType(), t.boolean(true));
+    for (auto [owner, pointer, global] : tlsCopies) {
+      Term live = t.boolean(false);
+      for (size_t exit : processExits)
+        if (events.events[exit].thread == owner)
+          live = t.lor(live, events.events[exit].guard);
+      sharedRoots(pointer, global->getValueType(), live);
+    }
     for (const auto &local : sharedStack)
       if (local.rooted) sharedRoots(local.pointer, nullptr, local.rooted);
     Term lost = mem.untracked(graph);
@@ -2990,6 +3004,13 @@ public:
       mainExited = t.lor(mainExited, r.guard);
     threadReturns.clear();
     mainExited = destroyKeys(mainExited);
+    if (!exposedTLS.empty()) {
+      Term clock = enc.fresh(Type::getInt64Ty(threadMain->getContext()), "sc_main_tls_end");
+      size_t end = events.events.size();
+      for (size_t i = 0; i < end; ++i)
+        if (!events.events[i].thread) events.edges.push_back({i, end});
+      events.events.push_back({concurrency::Event::End, 0, end, mainExited, clock});
+    }
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
       trace.thread = index + 1;
@@ -3000,6 +3021,18 @@ public:
       size_t start = events.events.size();
       threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
+      // Initial bytes belong to each instance; published pointers retain this identity
+      // after the declaration is rebound for the next worker.
+      for (auto [global, original] : exposedTLS) {
+        const auto &dl = mem.layout();
+        uint64_t size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+        Term pointer = mem.allocate(t.bv(size, mem.pointerBits()),
+            global->getPointerAlignment(dl).value(), worker.guard, true,
+            memory::Memory::Kind::Static);
+        mem.copy(threadInitial, pointer, original, size);
+        mem.bindGlobal(global, pointer);
+        tlsCopies.push_back({trace.thread, pointer, global});
+      }
       Frame result = function(*worker.function, worker.guard, threadInitial);
       workers[index].defined = t.lnot(undefinedThreadResult);
       if (start == events.events.size())
@@ -3023,6 +3056,7 @@ public:
       workers[index].end = end;
       workers[index].result = value;
       enc.restoreBindings(mark);
+      for (auto [global, original] : exposedTLS) mem.bindGlobal(global, original);
     }
     resolveThreadMemory();
     SmallPtrSet<const Value *, 32> seen;
@@ -3436,6 +3470,22 @@ public:
         if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
             (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
           include(mem.global(&g), t.boolean(true));
+      for (auto [owner, pointer, global] : tlsCopies) {
+        Term live = t.boolean(true);
+        if (owner) {
+          const auto &worker = workers[owner - 1];
+          const auto &end = events.events[worker.end];
+          live = t.land(worker.guard, t.ult(events.events[worker.create].clock, access.clock));
+          live = t.land(live, t.lnot(t.land(end.guard, t.ult(end.clock, access.clock))));
+        } else {
+          for (const auto &end : events.events)
+            if (!end.thread && end.kind == concurrency::Event::End)
+              live = t.land(live, t.lnot(t.land(end.guard, t.ult(end.clock, access.clock))));
+        }
+        if (!access.write || !global->isConstant()) include(pointer, live);
+        if (access.invalid)
+          admitted = t.lor(admitted, t.eq(object, mem.object(pointer)));
+      }
       for (const auto &heap : threadHeap)
         include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
       for (const auto &local : sharedStack)
@@ -14581,6 +14631,10 @@ private:
   bool forwardPrefix = false;
   bool prefixMemoryInvalid = false;
   memory::State threadInitial;
+  // Declarations retain their main-thread pointer; worker bindings are temporary.
+  SmallVector<std::pair<const GlobalVariable *, Term>, 4> exposedTLS;
+  struct TLSCopy { unsigned owner; Term pointer; const GlobalVariable *global; };
+  SmallVector<TLSCopy, 4> tlsCopies;
   SmallVector<Term, 4> threadLocalGlobals;
   std::optional<memory::State> threadExitState;
   struct TimedPointer { Term pointer, guard, clock; };
