@@ -334,7 +334,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
       if (local ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
-      if (auto it = last.find(w.thread); it != last.end() && ordered(j, it->second))
+      // laterLocal already masks older stores by this reader. Keep those
+      // guards and the ordinary clock comparison on surviving foreign
+      // stores, which avoids disturbing the solver on create-only inputs.
+      if (auto it = last.find(w.thread); !local && it != last.end() && ordered(j, it->second))
         continue;
       if (auto it = overwritten.find(w.thread); it != overwritten.end() && j <= it->second)
         continue;
@@ -353,7 +356,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(enabled, ordered(j, i) ? t.boolean(true) : precedes(w, r))),
+      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
               t.ule(w.clock, source));
     }
     if (r.initialValue)
