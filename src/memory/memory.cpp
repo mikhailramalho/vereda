@@ -1485,7 +1485,8 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // No C pointer slot can be recovered from a native FP/vector value.
       return;
     } else if (ty->isIntegerTy(1)) {
-      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+      // Only an aggregate field reaches here, which packs i1 as one bit.
+      v = t.zext(v, 7);
     }
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
@@ -2536,7 +2537,7 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     auto [stored, v] = iteration(n);
     in = t.land(in, t.land(t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))), stored));
     if (ty->isIntegerTy(1))
-      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+      v = t.zext(v, 7);
     else if (v.width() < bits)
       v = t.zext(v, bits - v.width());
     if (shift)
