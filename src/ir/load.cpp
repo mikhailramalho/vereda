@@ -492,7 +492,10 @@ static Function *derefCheckFunction(Module &m) {
   return fn;
 }
 
-static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
+// With at given, checks only those instructions (the accesses
+// lowerInlineAsm makes).
+static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr,
+                              const SmallPtrSetImpl<Instruction *> *at = nullptr) {
   LLVMContext &ctx = m.getContext();
   auto *ptr = PointerType::getUnqual(ctx);
   auto *i64 = Type::getInt64Ty(ctx);
@@ -507,6 +510,8 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
       continue;
     SmallVector<Access, 16> accesses;
     for (Instruction &i : instructions(f)) {
+      if (at && !at->contains(&i))
+        continue;
       Value *p = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i))
         p = rmw->getPointerOperand();
@@ -3589,6 +3594,62 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   return true;
 }
 
+// Recognize the kernel's device-register asm before the threaded admission
+// scan as well as during lowering. Keep the original operand spellings.
+enum class KernelIO { None, In, Out, Read, Write, Current, Barrier };
+static KernelIO kernelIO(CallInst *c) {
+  auto *ia = dyn_cast<InlineAsm>(c->getCalledOperand());
+  if (!ia || ia->getDialect() != InlineAsm::AD_ATT || ia->canThrow() || ia->isAlignStack())
+    return KernelIO::None;
+  auto arch = c->getModule()->getTargetTriple().getArch();
+  if (arch != Triple::x86 && arch != Triple::x86_64) return KernelIO::None;
+  StringRef code = ia->getAsmString(), constraints = ia->getConstraintString();
+  if (!constraints.consume_back(",~{dirflag},~{fpsr},~{flags}")) return KernelIO::None;
+  // Under SC these hardware fences add no ordering beyond the SC ledger.
+  if (is_contained({"mfence", "lfence", "sfence"}, code) && ia->hasSideEffects() &&
+      constraints == "~{memory}" && c->getType()->isVoidTy() && c->arg_empty())
+    return KernelIO::Barrier;
+  for (unsigned i = 0; i != 4; ++i) {
+    unsigned width = 8u << i;
+    std::string suffix(1, "bwlq"[i]);
+    std::string output = i == 0 ? "${0:b}" : "$0";
+    if (i < 3 && ia->hasSideEffects()) {
+      if ((code == "in" + suffix + " ${1:w}, " + output ||
+           code == "in ${1:w},$0") && constraints == "={ax},N{dx}" &&
+          c->getType()->isIntegerTy(width) && c->arg_size() == 1 &&
+          c->getArgOperand(0)->getType()->isIntegerTy()) return KernelIO::In;
+      if (code == "out" + suffix + " " + output + ", ${1:w}" &&
+          constraints == "{ax},N{dx}" && c->getType()->isVoidTy() && c->arg_size() == 2 &&
+          c->getArgOperand(0)->getType()->isIntegerTy(width) &&
+          c->getArgOperand(1)->getType()->isIntegerTy()) return KernelIO::Out;
+    }
+    if (ia->hasSideEffects() &&
+        (code == "mov" + suffix + " ($1),$0") &&
+        constraints == (i == 0 ? "=q,r,~{memory}" : "=r,r,~{memory}") &&
+        c->arg_size() == 1 && c->getType()->isIntegerTy(width) &&
+        c->getArgOperand(0)->getType()->isPointerTy()) return KernelIO::Read;
+    if (ia->hasSideEffects() && code == "mov" + suffix + " $1,$0" &&
+        constraints == (i == 0 ? "=q,*m,~{memory}" : "=r,*m,~{memory}") &&
+        c->arg_size() == 1 && c->getType()->isIntegerTy(width) &&
+        c->getParamElementType(0) == c->getType()) return KernelIO::Read;
+    if (ia->hasSideEffects() && code == "mov" + suffix + " $0,$1" &&
+        constraints == (i == 0 ? "q,*m,~{memory}" : "r,*m,~{memory}") &&
+        c->arg_size() == 2 && c->getType()->isVoidTy() &&
+        c->getArgOperand(0)->getType()->isIntegerTy(width) &&
+        c->getParamElementType(1) == c->getArgOperand(0)->getType()) return KernelIO::Write;
+  }
+  if ((code == "movq %gs:${1:P},$0" ||
+       (code == "movl %gs:${1:P},$0" && c->getDataLayout().getPointerSizeInBits() == 32)) &&
+      constraints == "=r,p" &&
+      c->getType()->isPointerTy() && c->arg_size() == 1) {
+    auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0));
+    if (g && g->getName() == "current_task" && g->isDeclaration())
+      return KernelIO::Current;
+  }
+  return KernelIO::None;
+}
+
+
 // Whether code only moves the CPU's interrupt flag through registers and the
 // stack below the stack pointer: pushf with pop saves it, push with popf
 // restores it, cli and sti clear and set it. Each pthread has its own flags,
@@ -4032,8 +4093,10 @@ static void refuseAsmTransfers(Module &m, const AsmDefiners &definers) {
 // inputs: it may write memory, and the asm, without its "memory" clobber,
 // gives its register outputs nondet values. An asm with alternatives, code
 // the kernel may patch in at boot, or in Intel syntax is none of these. The walker handles
-// the rest.
-static void lowerInlineAsm(Module &m) {
+// the rest. Returns the instructions it makes, which checkDereferences, run
+// before, has not seen.
+static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
+  SmallPtrSet<Instruction *, 8> made;
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
   SmallVector<StringRef, 4> macros;
@@ -4092,8 +4155,32 @@ static void lowerInlineAsm(Module &m) {
     Type *ty = c->getType();
     auto sized = [&](Type *t) { return !bits || bits == m.getDataLayout().getTypeSizeInBits(t); };
     IRBuilder<> b(c);
+    Instruction *before = c->getPrevNode(); // each lowering puts its instructions before c
     Value *r = nullptr;
-    if (is_contained({"", "mfence", "lfence", "sfence", "pause", "nop", "rep ; nop"}, code)) {
+    KernelIO io = kernelIO(c);
+    if (io == KernelIO::In) {
+      c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+    } else if (io == KernelIO::Out) {
+      r = PoisonValue::get(ty);
+    } else if (io == KernelIO::Read) {
+      r = b.CreateLoad(ty, c->getArgOperand(0), true);
+    } else if (io == KernelIO::Write) {
+      b.CreateStore(c->getArgOperand(0), c->getArgOperand(1), true);
+      r = PoisonValue::get(ty);
+    } else if (io == KernelIO::Current) {
+      // The object escapes and is copied by the existing TLS machinery.
+      // Its initial bytes are nondeterministic, not an invented kernel state.
+      Type *task = StructType::getTypeByName(m.getContext(), "struct.task_struct");
+      if (!task || !task->isSized())
+        throw Unsupported("current_task requires a complete task_struct type");
+      auto *object = m.getGlobalVariable("__vereda_current_task_object", true);
+      if (!object) {
+        object = new GlobalVariable(m, task, false, GlobalValue::InternalLinkage,
+                                    UndefValue::get(task), "__vereda_current_task_object");
+        object->setThreadLocalMode(GlobalVariable::GeneralDynamicTLSModel);
+      }
+      r = object;
+    } else if (is_contained({"", "mfence", "lfence", "sfence", "pause", "nop", "rep ; nop"}, code)) {
       if (ty->isVoidTy())
         r = PoisonValue::get(ty);
       else if (ops == "=r,0" && CastInst::isBitOrNoopPointerCastable(
@@ -4191,12 +4278,16 @@ static void lowerInlineAsm(Module &m) {
     } else {
       r = lowerKernelAtomic(c, code, shape, ops, bits, byteRegister);
     }
+    for (Instruction *i = before ? before->getNextNode() : &c->getParent()->front(); i != c;
+         i = i->getNextNode())
+      made.insert(i);
     if (!r)
       continue;
     if (!ty->isVoidTy())
       c->replaceAllUsesWith(r);
     c->eraseFromParent();
   }
+  return made;
 }
 
 // An uninitialised local is one nondet value (plan, section 4.5), as in
@@ -7113,7 +7204,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
               (code == "bt $2,$1 ; sbb $0,$0" &&
                StringRef(asm_->getConstraintString()).contains(",*m,")) ||
               (code == "ud2" && isa_and_nonnull<UnreachableInst>(call->getNextNode())) ||
-              flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code))
+              flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code) ||
+              kernelIO(cast<CallInst>(call)) != KernelIO::None)
             assembly = false;
         }
         if (atomic || assembly ||
@@ -7269,7 +7361,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   libmToIntrinsics(*module);
   roundInCurrentMode(*module);
   AsmDefiners definers = asmDefiners(*module); // lowerInlineAsm drops an asm of labels only
-  lowerInlineAsm(*module);
+  SmallPtrSet<Instruction *, 8> lowered = lowerInlineAsm(*module);
+  if (derefCheck && !lowered.empty())
+    checkDereferences(*module, nullptr, &lowered);
   refuseAsmTransfers(*module, definers);
   // Plain instcombine; the plan wants a "careful" one that folds
   // nothing on undefined behaviour. Revisit when a folded check shows up.
