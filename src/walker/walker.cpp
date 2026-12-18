@@ -1841,7 +1841,10 @@ public:
         continue;
       size_t first = a;
       while (first && log[first - 1].clock == log[a].clock) --first;
-      if (first + 1 != a || (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
+      // The call's marker, and one for local steps before it, share its clock.
+      if (any_of(make_range(log.begin() + first, log.begin() + a),
+                 [](const auto &e) { return e.kind != concurrency::Event::Local; }) ||
+          (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
           any_of(processExits, [&](size_t i) { return first <= i && i <= b; }))
         continue;
       bool local = true;
