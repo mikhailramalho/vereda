@@ -13,6 +13,45 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A completed join orders the first worker before a later spawn. A
+  // skipped join must leave the second worker free to read initialization.
+  // An intervening store can overwrite the first only when it runs and
+  // aliases the read.
+  for (bool joined : {false, true})
+    for (bool enabled : {false, true})
+      for (bool aliases : {false, true}) {
+        camada::BitwuzlaSolver s;
+        encode::Terms t(s);
+        Events ledger;
+        auto x = t.bv(1, 64), addr = t.symbol("addr", s.mkBVSort(64));
+        auto early = t.symbol("early", s.mkBVSort(8));
+        auto late = t.symbol("late", s.mkBVSort(8));
+        auto yes = t.boolean(true), zero = t.bv(0, 8);
+        auto clock = [&](unsigned i) {
+          return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+        };
+        ledger.events = {
+            {Event::Read, 0, 0, yes, clock(0), x, early, 8, 0, true, zero},
+            {Event::Create, 0, 1, yes, clock(1)},
+            {Event::Join, 0, 2, yes, clock(2)},
+            {Event::Create, 0, 3, yes, clock(3)},
+            {Event::Write, 1, 4, yes, clock(4), x, t.bv(1, 8), 8, 0, true},
+            {Event::Write, 1, 5, t.boolean(enabled), clock(5), addr, t.bv(2, 8), 8, 0, true},
+            {Event::End, 1, 6, yes, clock(6)},
+            {Event::Read, 2, 7, yes, clock(7), x, late, 8, 0, true, zero}};
+        ledger.edges = {{1, 4}, {6, 2, t.boolean(joined)}, {3, 7}};
+        concurrency::sequentiallyConsistent(t, ledger);
+        t.addConstraint(t.eq(addr, t.bv(aliases ? 1 : 2, 64)));
+        auto expected = t.eq(late, t.bv(enabled && aliases ? 2 : 1, 8));
+        auto check = [&](encode::Term condition) {
+          return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+        };
+        assert(check(t.lnot(t.eq(early, zero))) == camada::CheckResult::UNSAT);
+        assert(check(expected) == camada::CheckResult::SAT);
+        assert(check(t.eq(late, zero)) ==
+               (joined ? camada::CheckResult::UNSAT : camada::CheckResult::SAT));
+        if (joined) assert(check(t.lnot(expected)) == camada::CheckResult::UNSAT);
+      }
   // Equal writes permit an existence check, but a disabled store and
   // the read side of an RMW cannot initialize the cell.
   for (bool initialized : {false, true}) {

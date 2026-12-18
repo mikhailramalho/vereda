@@ -27,7 +27,9 @@ struct Events {
   std::vector<Event> events;
   struct Initial { Term object, value; unsigned width; };
   std::vector<Initial> initial;
-  struct Edge { size_t from, to; };
+  // A create edge uses the destination guard. A successful join can
+  // have a narrower guard than the marker at the call.
+  struct Edge { size_t from, to; Term guard = {}; };
   std::vector<Edge> edges;
   // Inclusive event indices. Collection proves that each disjoint range
   // can be scheduled contiguously, including any enabled prefix of it.

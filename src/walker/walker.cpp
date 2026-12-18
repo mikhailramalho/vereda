@@ -3083,6 +3083,11 @@ public:
         valid = t.lor(valid, t.land(selected, exists));
         // Detach neither waits for the end event nor observes its result.
         if (join.detach) continue;
+        // A completed join with a known target orders the whole worker
+        // before the continuation. An ambiguous handle establishes no
+        // order with any particular worker.
+        if (t.isTrue(selected) && event.thread != index + 1)
+          events.edges.push_back({worker.end, join.event, join.guard});
         Term resultAllowed = join.observed ? worker.defined : t.boolean(true);
         claim(checks::Property::Unwinding, ir::location(*join.call),
               "observed thread result must be defined", "", 0,
