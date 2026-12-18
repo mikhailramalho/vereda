@@ -1,5 +1,11 @@
 # Sequential memory before thread publication
 
+The original unconditional forwarding described below was unsound for byval
+copies and ledger-only provenance tags. Its proof claims are superseded by
+[concrete agreement marks](2026-12-17-thread-prefix-agreement.md), which
+require a constant object id with no unrecorded writes. The measurements
+below are historical results of the earlier implementation.
+
 Part of #2117. The five timeouts do not have one common missing loop
 summary. The three race-reach programs create 10,000 workers, and two
 also iterate over ten mutex-protected cache entries in each worker.

@@ -467,7 +467,10 @@ public:
     mainArguments(f, st);
     // Runtime argument objects are initial memory too. Prefix forwarding
     // and the SC ledger must observe the same initialized bytes.
-    if (threads) threadInitial = st;
+    if (threads) {
+      mem.beginSCForwarding(st);
+      threadInitial = st;
+    }
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
@@ -1388,17 +1391,22 @@ public:
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
     if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
-    // Until the first spawn ordinary memory is an exact shadow of the SC
-    // prefix. Keep all events for foreign reads and lifetime checks, but
-    // avoid introducing fresh bytes for reads whose sources are sequential.
-    bool prefix = !prefixMemoryInvalid && workers.empty() && trace.thread == 0;
+    // Before the first spawn, only marked objects have matching shadow and
+    // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
+    // Keep all events for foreign reads and lifetime checks.
+    bool prefix = !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
+        (write || mem.scForwarding(st, p));
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
                                   : std::vector<memory::State::Cell>(n);
-    if (write && isa<StoreInst>(i))
-      if (Term tag = copiedProvenance.lookup(i.getOperand(0)))
-        bytes.front().prov = tag;
+    Term copiedTag = write && isa<StoreInst>(i) ? copiedProvenance.lookup(i.getOperand(0)) : Term{};
+    if (copiedTag) bytes.front().prov = copiedTag;
+    if (write && prefix && !copiedTag) {
+      // The store's invalidation can be discharged only for this exact ledger
+      // write. A copied provenance override differs from temporary's bytes.
+      temporary.scForwardable = st.scForwardable;
+    }
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
       Term v = (write || prefix) ? t.concat(bytes[b].prov, bytes[b].data)
