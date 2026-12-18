@@ -9753,9 +9753,6 @@ private:
     return true;
   }
 
-    return true;
-  }
-
   void threadScanStore(CallBase &c, Term value, Term assigned, memory::State &st) {
     Value *arg = c.getArgOperand(2);
     Term p = enc.value(arg);
