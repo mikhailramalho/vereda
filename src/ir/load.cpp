@@ -6679,7 +6679,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_attr_setstacksize",
                                       "pthread_key_create", "pthread_key_delete",
                                       "pthread_getspecific", "pthread_setspecific",
-                                      "pthread_mutexattr_init", "pthread_mutexattr_settype",
+                                      "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
                                       "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
                                       "pthread_mutex_destroy", "pthread_cond_init",
