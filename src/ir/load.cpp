@@ -6673,6 +6673,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+                                      "pthread_attr_init", "pthread_attr_destroy",
+                                      "pthread_attr_setdetachstate", "pthread_attr_setscope",
+                                      "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
+                                      "pthread_attr_setstacksize",
                                       "pthread_key_create", "pthread_key_delete",
                                       "pthread_getspecific", "pthread_setspecific",
                                       "pthread_mutexattr_init", "pthread_mutexattr_settype",
