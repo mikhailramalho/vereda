@@ -402,6 +402,56 @@ std::optional<Summary> Loops::match(const Loop *l) {
         return sum;
     }
   }
+  // A read-only zero-count diamond. Unlike an unobserved modular fold,
+  // this needs a memory-version cardinality certificate in the walker.
+  if (body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi))) continue;
+      auto *next = dyn_cast<PHINode>(phi.getIncomingValueForBlock(l->getLoopLatch()));
+      if (!next || next->getNumIncomingValues() != 2 ||
+          !dt.dominates(next->getParent(), l->getLoopLatch())) continue;
+      for (unsigned n = 0; n < 2; ++n) {
+        auto *add = dyn_cast<BinaryOperator>(next->getIncomingValue(n));
+        auto *one = add ? dyn_cast<ConstantInt>(add->getOperand(1)) : nullptr;
+        if (!add || add->getOpcode() != Instruction::Add || add->getOperand(0) != &phi ||
+            !one || !one->isOne() || add->hasNoSignedWrap() || add->hasNoUnsignedWrap() ||
+            next->getIncomingValue(1-n) != &phi) continue;
+        BasicBlock *inc = next->getIncomingBlock(n), *test = next->getIncomingBlock(1-n);
+        auto *br = dyn_cast<CondBrInst>(test->getTerminator());
+        auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+        auto *load = cmp ? dyn_cast<LoadInst>(cmp->getOperand(0)) : nullptr;
+        auto *zero = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
+        auto *jump = dyn_cast<UncondBrInst>(inc->getTerminator());
+        auto *gep = load ? dyn_cast<GetElementPtrInst>(load->getPointerOperand()) : nullptr;
+        if (!cmp || cmp->getPredicate() != ICmpInst::ICMP_EQ || !zero || !zero->isZero() ||
+            !load || !load->isSimple() || !gep || gep->getNumIndices() != 1 ||
+            !l->isLoopInvariant(gep->getPointerOperand()) ||
+            br->getSuccessor(0) != inc || br->getSuccessor(1) != next->getParent() ||
+            inc->getSinglePredecessor() != test || !jump ||
+            jump->getSuccessor(0) != next->getParent() || add->getParent() != inc) continue;
+        Value *index = gep->getOperand(1);
+        if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
+        auto *ip = dyn_cast<PHINode>(index);
+        auto *ar = ip && ip->getParent() == header
+                       ? dyn_cast<SCEVAddRecExpr>(se.getSCEV(ip)) : nullptr;
+        auto *start = ar ? dyn_cast<SCEVConstant>(ar->getStart()) : nullptr;
+        auto *step = ar ? dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)) : nullptr;
+        if (!start || !start->getAPInt().isZero() || !step || !step->getAPInt().isOne() ||
+            ar->getLoop() != l || dl.getTypeAllocSize(gep->getSourceElementType()) !=
+                                    dl.getTypeStoreSize(load->getType())) continue;
+        bool shape = all_of(phi.users(), [&](User *u) { return u == add || u == next; }) &&
+                     all_of(add->users(), [&](User *u) { return u == next; });
+        for (BasicBlock *bb : l->blocks()) {
+          auto *b = dyn_cast<CondBrInst>(bb->getTerminator());
+          if (b && bb != header && bb != test &&
+              l->contains(b->getSuccessor(0)) && l->contains(b->getSuccessor(1))) shape = false;
+        }
+        if (!shape) continue;
+        sum.fold = &phi;
+        sum.predicateLoad = load;
+        return sum;
+      }
+    }
   // Recognise a deterministic modular fold independently of SCEV. The
   // representative iteration need not know its partial total: nothing in
   // the body may observe it except this wrapping add/subtract. Calls and

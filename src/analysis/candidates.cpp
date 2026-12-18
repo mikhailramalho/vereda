@@ -1174,6 +1174,61 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
   out.push_back(std::move(c));
 }
 
+// A deliberately broad proposal: a rejected scalar or a store with holes
+// loses only a candidate. The walker checks empty entry and every back edge.
+static void predicateCounts(Loop &loop, std::vector<Candidate> &out) {
+  if (loop.getParentLoop() || !loop.getSubLoops().empty()) return;
+  if (llvm::none_of(loop.blocks(), [&](BasicBlock *bb) {
+        auto *br = dyn_cast<BranchInst>(bb->getTerminator());
+        return bb != loop.getHeader() && br && br->isConditional();
+      })) return;
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &inst : *bb) {
+      auto *store = dyn_cast<StoreInst>(&inst);
+      if (!store || !store->isSimple()) continue;
+      auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
+      if (!gep || gep->getNumIndices() != 1 ||
+          !loop.isLoopInvariant(gep->getPointerOperand())) continue;
+      Value *index = gep->getOperand(1);
+      if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
+      auto *phi = dyn_cast<PHINode>(index);
+      auto *ty = dyn_cast<IntegerType>(store->getValueOperand()->getType());
+      if (!phi || phi->getParent() != loop.getHeader() ||
+          !phi->getType()->isIntegerTy() || phi->getType()->getIntegerBitWidth() < 8 ||
+          phi->getType()->getIntegerBitWidth() > 64 || !ty ||
+          ty->getBitWidth() < 8 || ty->getBitWidth() > 64 ||
+          !isPowerOf2_32(ty->getBitWidth()) ||
+          gep->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != ty->getBitWidth()/8)
+        continue;
+      for (PHINode &count : loop.getHeader()->phis()) {
+        if (&count == phi || !count.getType()->isIntegerTy() ||
+            count.getType()->getIntegerBitWidth() < 8 ||
+            count.getType()->getIntegerBitWidth() > 64) continue;
+        Candidate c{loop.getHeader(), {}, {}};
+        c.prefixStore = store;
+        c.predicateIndex = phi;
+        c.predicateCounter = &count;
+        out.push_back(std::move(c));
+        // A strict guard on this count suggests its closed bound after a
+        // unit increment. It remains a proposal, checked on every back edge.
+        for (BasicBlock *block : loop.blocks())
+          for (Instruction &inst : *block)
+            if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+                cmp && cmp->getOperand(0) == &count &&
+                (cmp->getPredicate() == ICmpInst::ICMP_SLT ||
+                 cmp->getPredicate() == ICmpInst::ICMP_ULT))
+              if (auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1));
+                  limit && limit->getValue().isStrictlyPositive() &&
+                  !limit->getValue().isMaxSignedValue()) {
+                APInt upper = limit->getValue() + 1;
+                out.push_back(Candidate{loop.getHeader(), {{&count, APInt(upper.getBitWidth(), 1)}},
+                                        {ConstantRange(APInt(upper.getBitWidth(), 0), upper)}});
+              }
+      }
+      return;
+    }
+}
+
 // A store through an opaque address can introduce an object missing
 // from the inclusion graph. Try its value together with the load hints.
 // A partial overwrite can change the offset, so propose only object IDs.
@@ -1487,6 +1542,11 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
     if (!additionalRecurrences) {
+      DominatorTree countDT(*f);
+      LoopInfo countLoops(countDT);
+      for (Loop *loop : countLoops) predicateCounts(*loop, out);
+    }
+    if (!additionalRecurrences) {
       // A checked finite pointer set can keep the first symbolic load
       // from expanding into a read at an arbitrary byte of every object.
       SmallVector<const StoreInst *, 4> stores;
@@ -1536,6 +1596,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
         writtenPrefix(*loop, out);
+
       }
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
