@@ -209,6 +209,7 @@ public:
   void allocateGlobals(const llvm::Module &m,
                        const std::function<bool(const llvm::GlobalValue *)> &exposed);
   encode::Term global(const llvm::GlobalValue *g) const;
+  void bindGlobal(const llvm::GlobalValue *g, encode::Term pointer) { globals[g] = pointer; }
   // g's object, or no term for a function whose address is not taken.
   encode::Term globalIfAny(const llvm::GlobalValue *g) const;
   // Recover a scalar from an existing model without flushing memory or
