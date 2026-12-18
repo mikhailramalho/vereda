@@ -3797,6 +3797,45 @@ private:
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   // Tells apart the historical allocation claims of one instruction.
   static constexpr char historyCheck = 0;
+  static bool decimalScan(const CallBase &c) {
+    auto *fn = c.getCalledFunction();
+    StringRef format;
+    return fn && fn->isDeclaration() &&
+           is_contained<StringRef>({"sscanf", "__isoc99_sscanf", "__isoc23_sscanf"}, fn->getName()) &&
+           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 2 &&
+           c.arg_size() == 3 && all_of(c.args(), [](Value *a) { return a->getType()->isPointerTy(); }) &&
+           getConstantStringInfo(c.getArgOperand(1), format) && format == "%d";
+  }
+
+  // A decimal scan can observe an arbitrary argument without unrolling all
+  // 4096 bytes only when neither the vector nor its strings escape and the
+  // program cannot inspect or change their spelling another way.
+  static bool scannedArguments(Argument *argv) {
+    SmallVector<Value *, 8> work{argv};
+    while (!work.empty()) {
+      Value *slot = work.pop_back_val();
+      for (User *user : slot->users()) {
+        if (auto *gep = dyn_cast<GetElementPtrInst>(user); gep && gep->hasAllConstantIndices()) {
+          work.push_back(gep);
+          continue;
+        }
+        if (auto *call = dyn_cast<CallBase>(user))
+          if (auto *fn = call->getCalledFunction(); fn && fn->isDeclaration() &&
+              fn->getName().starts_with("__vereda_check_"))
+            continue;
+        auto *load = dyn_cast<LoadInst>(user);
+        if (!load || !load->getType()->isPointerTy()) return false;
+        for (Use &use : load->uses()) {
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isArgOperand(&use) || call->getArgOperandNo(&use) != 0 ||
+              !decimalScan(*call))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+
   void mainArguments(Function &f, memory::State &st) {
     if (f.getName() != "main" || f.arg_size() < 2 || !f.getArg(0)->getType()->isIntegerTy() ||
         !f.getArg(1)->getType()->isPointerTy())
@@ -3836,6 +3875,11 @@ private:
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
                              memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
+    if (threads && scannedArguments(f.getArg(1))) {
+      threadLocals.emplace_back(trace.thread, mem.object(argv));
+      scanArgv = f.getArg(1);
+      scanArgc = argc;
+    }
     mem.runtimePointers(st, argv, size);
     Type *ptrTy = f.getArg(1)->getType();
     // The null after the arguments, even past the modelled entries (#1689).
@@ -9572,7 +9616,7 @@ private:
     return true;
   }
 
-  void threadOutputReads(CallBase &c, Value *buffer, uint64_t bytes, Term guard,
+  void threadBufferReads(CallBase &c, Value *buffer, uint64_t bytes, Term guard,
                          memory::State &st) {
     if (!bytes) return;
     Term p = enc.value(buffer);
@@ -9585,6 +9629,55 @@ private:
     for (uint64_t i = 0; i < bytes; ++i)
       threadAccess(c, mem.advance(p, t.bv(i, mem.pointerBits())),
                    Type::getInt8Ty(c.getContext()), {}, false, guard, st);
+  }
+
+  void threadScanStore(CallBase &c, Term value, Term assigned, memory::State &st) {
+    Value *arg = c.getArgOperand(2);
+    Term p = enc.value(arg);
+    if (mutexStorage(arg, p))
+      throw Unsupported("raw mutex storage access");
+    Type *ty = Type::getInt32Ty(c.getContext());
+    if (!privateAddress(p)) {
+      threadAccess(c, p, ty, value, true, assigned, st);
+      return;
+    }
+    storeChecks(c, assigned, p, 4, st);
+    memory::State written = st;
+    mem.store(written, p, value, ty);
+    st = mem.ite(assigned, written, st);
+  }
+
+  bool threadDecimalScan(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    Value *source = c.getArgOperand(0);
+    StringRef literal;
+    if (getConstantStringInfo(source, literal) && literal.size() < MaxStringRead) {
+      threadBufferReads(c, c.getArgOperand(1), 3, guard, st);
+      threadBufferReads(c, source, literal.size() + 1, guard, st);
+      return scanString(c, "%d", name, guard, st).has_value();
+    }
+    auto *load = dyn_cast<LoadInst>(source);
+    if (!scanArgv || !load || c.getFunction() != threadMain || trace.thread) return false;
+    int64_t offset = 0;
+    unsigned bytes = mem.pointerBits() / 8;
+    if (GetPointerBaseWithConstantOffset(load->getPointerOperand(), offset, c.getDataLayout()) != scanArgv ||
+        offset < 0 || offset % bytes || offset / bytes > MaxArgs)
+      return false;
+    unsigned index = offset / bytes;
+    if (!threadProves(guard, t.slt(t.bv(index, scanArgc.width()), scanArgc)))
+      return false;
+    threadBufferReads(c, c.getArgOperand(1), 3, guard, st);
+    // Empty, unmatched and decimal strings realize EOF, zero and one
+    // assignment respectively. Every int has a spelling within MaxArgBytes.
+    // Repeated scans of the same immutable argument agree.
+    auto &[result, value] = argumentScans[index];
+    if (!result) {
+      result = enc.fresh(c.getType(), "sscanf_result");
+      value = enc.fresh(c.getType(), "sscanf_decimal");
+      t.addConstraint(t.land(t.sge(result, t.bv(-1, 32)), t.sle(result, t.bv(1, 32))));
+    }
+    enc.bind(&c, result);
+    threadScanStore(c, value, t.land(guard, t.eq(result, t.bv(1, 32))), st);
+    return true;
   }
 
   // Returns the path condition after the call: unchanged, strengthened by an
@@ -9838,7 +9931,7 @@ private:
         }
         if (!size || !count || size->getLimitedValue() > MaxStringRead / count->getLimitedValue())
           throw Unsupported("unbounded threaded fwrite read");
-        threadOutputReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
+        threadBufferReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
                           guard, st);
         if (!c.use_empty()) {
           // Output may fail after any number of complete elements.
@@ -9863,11 +9956,13 @@ private:
           auto fields = formatArguments(format, false);
           if (fields && *fields < c.arg_size() - formatIndex) {
             if (formatIndex)
-              threadOutputReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
+              threadBufferReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
             return guard;
           }
         }
       }
+      if (decimalScan(c) && threadDecimalScan(c, name, guard, st))
+        return guard;
       if (callee->isDeclaration() &&
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
@@ -11975,7 +12070,10 @@ private:
       if (arg >= c.arg_size())
         break; // The shared argument-count check reports the missing argument.
       Value *a = c.getArgOperand(arg++);
-      if (a->getType()->isPointerTy()) {
+      if (threads) {
+        // Only the single %d conversion reaches this path in a thread.
+        threadScanStore(c, value, t.land(guard, active), st);
+      } else if (a->getType()->isPointerTy()) {
         Term p = enc.value(a);
         storeChecks(c, t.land(guard, active), p, bits / 8, st);
         memory::State written = st;
@@ -14126,6 +14224,9 @@ private:
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid, handleInvalid;
   Function *threadMain = nullptr;
+  Argument *scanArgv = nullptr;
+  Term scanArgc;
+  DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
   memory::State threadInitial;
   SmallVector<Term, 4> threadLocalGlobals;
