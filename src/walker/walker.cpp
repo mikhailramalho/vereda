@@ -2191,10 +2191,12 @@ public:
   // foreign successful acquire can intervene before release. Failed
   // blocking calls have no state transition and deadlock observes final
   // owners. Trylock, destruction and unchecked releases can observe or
-  // change ownership, so they invalidate this argument.
+  // change ownership, so they invalidate this argument. Key creation,
+  // deletion and use order each other outside the byte audit.
   void collapseMutexSections() {
-    if (acquisitions.empty() || releases.empty() || opts.dataRaceCheck ||
-        atomicRegions || !syncObjects.empty() || !threadHeap.empty() || !threadFrees.empty())
+    if (acquisitions.empty() || releases.empty() || opts.dataRaceCheck || atomicRegions ||
+        !syncObjects.empty() || !threadHeap.empty() || !threadFrees.empty() || !keyUses.empty() ||
+        !keys.empty())
       return;
     const auto &log = events.events;
     size_t spawn = log.size();
