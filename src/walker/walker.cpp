@@ -539,9 +539,27 @@ public:
       // numeric address may coincide with an automatic object's storage.
       Term pointer = enc.value(cast->getPointerOperand());
       Term check = guard;
-      for (const auto &join : joins)
-        if (join.observed && events.events[join.event].thread == trace.thread)
-          check = t.land(check, t.lnot(t.land(join.guard, t.eq(pointer, join.result))));
+      for (const auto &join : llvm::reverse(joins)) {
+        if (!join.observed || events.events[join.event].thread != trace.thread) continue;
+        // A private out-parameter read immediately following its join has
+        // exact result provenance, even when byte-array reads obscure term
+        // identity. Require one block and no intervening memory writer;
+        // otherwise retain the symbolic publication audit.
+        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
+        if (load && load->getParent() == join.call->getParent() &&
+            load->getPointerOperand()->stripPointerCasts() ==
+                join.call->getArgOperand(1)->stripPointerCasts() &&
+            join.call->comesBefore(load)) {
+          bool untouched = true;
+          for (auto it = std::next(join.call->getIterator()); it != load->getIterator(); ++it)
+            if (it->mayWriteToMemory()) { untouched = false; break; }
+          if (untouched) {
+            check = t.boolean(false);
+            break;
+          }
+        }
+        check = t.land(check, t.lnot(t.land(join.guard, t.eq(pointer, join.result))));
+      }
       threadPointers.emplace_back(check, pointer);
     }
     threadAttempt = guard;
@@ -2359,8 +2377,9 @@ public:
           valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
+    std::vector<Term> pointerInvalid;
     for (auto [guard, pointer] : threadPointers)
-      accessInvalid.push_back(t.land(guard,
+      pointerInvalid.push_back(t.land(guard,
           t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
     if (opts.deadlockCheck)
       checkDeadlock();
@@ -2371,17 +2390,18 @@ public:
       if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
         throw Unsupported("invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
     };
-    // Heap accesses can share a symbolic address and allocation clock.
+    // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
-    // it need not search a disjunction of unrelated offsets. Start with
+    // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
+    for (Term condition : llvm::reverse(pointerInvalid))
+      rejectInvalid(condition);
     for (Term condition : llvm::reverse(heapInvalid))
       rejectInvalid(condition);
-    Term invalid = t.boolean(false);
-    for (Term condition : synchronizationInvalid) invalid = t.lor(invalid, condition);
+    for (Term condition : llvm::reverse(synchronizationInvalid))
+      rejectInvalid(condition);
     if (!atomicBalanced)
-      for (Term condition : atomicInvalid) invalid = t.lor(invalid, condition);
-    rejectInvalid(invalid);
+      for (Term condition : atomicInvalid) rejectInvalid(condition);
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
