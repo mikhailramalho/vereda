@@ -888,6 +888,30 @@ public:
          type->getName() == ("struct." + suffix).str());
   }
 
+  // llvm-link can merge the isomorphic barrier and semaphore unions in
+  // either direction. Check the declaration even when the surviving IR
+  // name matches, since a cast can also target the wrong family.
+  bool syncObjectType(Type *type, StringRef family, const GlobalVariable *global,
+                      const AllocaInst *local) {
+    if (family != "sem_t" && family != "pthread_barrier_t")
+      return namedSyncType(type, family);
+    if (!namedSyncType(type, "sem_t") && !namedSyncType(type, "pthread_barrier_t"))
+      return false;
+    const DIType *declared = nullptr;
+    if (global) {
+      SmallVector<DIGlobalVariableExpression *, 1> vars;
+      global->getDebugInfo(vars);
+      if (!vars.empty()) {
+        if (vars.size() != 1 || vars.front()->getExpression()->getNumElements())
+          return false;
+        declared = vars.front()->getVariable()->getType();
+      }
+    } else if (const auto *var = ir::declaredVariable(*local))
+      declared = var->getType();
+    return declared ? ir::syncTypedef(declared, family, mem.layout().getTypeAllocSizeInBits(type))
+                    : namedSyncType(type, family);
+  }
+
   bool threadProves(Term guard, Term condition) {
     condition = enc.assuming(condition);
     return t.isTrue(condition) ||
@@ -996,7 +1020,7 @@ public:
       if (!offset->isZero())
         throw Unsupported("uninitialized synchronization field");
       Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
-      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
+      if (!type || (once ? !type->isIntegerTy(32) : !syncObjectType(type, family, global, local)) ||
           (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
                       global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
           (!global && (!privateAddress(p) || (!init && !once))))
