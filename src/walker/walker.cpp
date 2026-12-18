@@ -581,6 +581,16 @@ public:
       threadMain = &f;
       findSharedLocals(m);
       threadInitial = st;
+      // Each worker enters with a copy of threadInitial, never its creator's
+      // current state. The copies may use the same object number only when
+      // no pointer to one can be observed by a different thread.
+      if (threads)
+        for (const GlobalVariable &g : m.globals()) {
+          if (!g.isThreadLocal() || g.use_empty()) continue;
+          if (!g.hasInitializer() || g.isExternallyInitialized() || exposed(&g))
+            throw Unsupported("undefined or escaping thread-local storage");
+          threadLocalGlobals.push_back(mem.object(mem.global(&g)));
+        }
       for (StringRef marker : {"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"})
         if (Function *fn = m.getFunction(marker); fn && !fn->use_empty())
           atomicRegions = true;
@@ -643,11 +653,6 @@ public:
     }
     if (auto *a = dyn_cast<LoadInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
     if (auto *a = dyn_cast<StoreInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
-    for (const Value *operand : i.operands())
-      if (operand->getType()->isPointerTy())
-        if (const auto *global = dyn_cast<GlobalVariable>(getUnderlyingObject(operand));
-            global && global->isThreadLocal())
-          throw Unsupported("thread-local storage in threaded program");
     if (auto *a = dyn_cast<AllocaInst>(&i);
         a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
           !namedSyncType(a->getAllocatedType(), "timespec"))))
@@ -1809,6 +1814,8 @@ public:
   }
 
   bool privateAddress(Term p) {
+    if (!threadLocalGlobals.empty() && is_contained(threadLocalGlobals, mem.object(p)))
+      return true;
     for (auto [owner, object] : threadLocals)
       if (owner == trace.thread && object == mem.object(p))
         return true;
@@ -2074,6 +2081,16 @@ public:
     return guard;
   }
 
+  // Key destructors still execute in the exiting thread. Merge its private
+  // state across returns and pthread_exit, then carry it between callbacks.
+  void rememberThreadExit(Term guard, const memory::State &st) {
+    if (threadLocalGlobals.empty() || !specificWritten) return;
+    if (threadExitState)
+      *threadExitState = mem.ite(guard, st, *threadExitState);
+    else
+      threadExitState = st;
+  }
+
   Term destroyKeys(Term guard) {
     SmallVector<SpecificKey *, 4> callbacks;
     for (auto &key : keys)
@@ -2111,13 +2128,19 @@ public:
           auto mark = enc.markBindings();
           enc.facts = {};
           enc.bind(key.destructor->getArg(0), value);
-          Frame result = function(*key.destructor, invoke, threadInitial);
+          Frame result = function(*key.destructor, invoke,
+                                  threadExitState ? *threadExitState : threadInitial);
           enc.restoreBindings(mark);
           guard = t.land(guard, t.lnot(invoke));
-          for (auto &arrival : result.returns) guard = t.lor(guard, arrival.guard);
+          for (auto &arrival : result.returns) {
+            guard = t.lor(guard, arrival.guard);
+            if (threadExitState)
+              *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+          }
         }
       }
     }
+    threadExitState.reset();
     specificBlocks.clear();
     destroyingKeys = specificWritten = false;
     for (auto &key : keys) key.value = mem.null();
@@ -2220,6 +2243,7 @@ public:
       if (trace.thread)
         undefinedThreadResult = t.lor(undefinedThreadResult,
             t.land(guard, t.lnot(threadResultDefined(c.getArgOperand(0)))));
+      rememberThreadExit(guard, st);
       threadReturns.push_back({guard, result, currentEvent});
       return t.boolean(false);
     }
@@ -2661,8 +2685,10 @@ public:
       if (start == events.events.size())
         throw Unsupported("empty worker event structure");
       events.edges.push_back({worker.create, start});
-      for (auto &arrival : result.returns)
+      for (auto &arrival : result.returns) {
+        rememberThreadExit(arrival.guard, arrival.mem);
         threadReturns.push_back({arrival.guard, arrival.value, events.events.size()});
+      }
       Term returned = t.boolean(false);
       Term value = t.symbol("sc_return_" + std::to_string(index), mem.pointerSort());
       for (auto &r : threadReturns) {
@@ -3654,10 +3680,19 @@ private:
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
     struct Tracker : CaptureTracker {
-      bool local;
+      bool local, tls;
       bool exposed = false;
-      explicit Tracker(bool local) : local(local) {}
+      explicit Tracker(bool local, bool tls) : local(local), tls(tls) {}
       bool shouldExplore(const Use *u) override {
+        // Threaded IR marks observations volatile. An atomic access through
+        // a TLS pointer is still private, but storing the pointer can publish it.
+        if (tls) {
+          const User *user = u->getUser();
+          if (isa<LoadInst>(user) ||
+              (isa<StoreInst>(user) && u->getOperandNo() == StoreInst::getPointerOperandIndex()) ||
+              (isa<AtomicRMWInst, AtomicCmpXchgInst>(user) && u->getOperandNo() == 0))
+            return false;
+        }
         return !local || !analysis::volatileAddressUse(u);
       }
       SmallVector<const Value *, 8> work;
@@ -3701,7 +3736,8 @@ private:
     };
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker(isa<AllocaInst>(v));
+      auto *global = dyn_cast<GlobalVariable>(v);
+      Tracker tracker(isa<AllocaInst>(v), threads && global && global->isThreadLocal());
       tracker.work.push_back(v);
       while (!tracker.work.empty() && !tracker.exposed) {
         const Value *p = tracker.work.pop_back_val();
@@ -13735,6 +13771,8 @@ private:
   Function *threadMain = nullptr;
   Term threadAttempt;
   memory::State threadInitial;
+  SmallVector<Term, 4> threadLocalGlobals;
+  std::optional<memory::State> threadExitState;
   struct TimedPointer { Term pointer, guard, clock; };
   std::vector<TimedPointer> threadHeap, fieldUses, handleCreates;
   struct ThreadFree { Term pointer, guard, clock, invalid; };

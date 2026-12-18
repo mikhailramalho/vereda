@@ -5888,11 +5888,9 @@ static void redirectIoctl(Module &m) {
     }
 }
 
-// Without threads a thread-local
-// variable's address is the variable's own (#760).
+// The walker resolves the global in the executing thread's memory state.
+// It checks for address escape before using this representation with threads.
 static void dropThreadLocalAddresses(Module &m) {
-  if (Function *create = m.getFunction("pthread_create"); create && !create->use_empty())
-    return;
   for (Function &f : m)
     if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
       for (User *u : make_early_inc_range(f.users())) {
