@@ -532,6 +532,35 @@ public:
     preparePrefixPolynomials(m);
   }
 
+  // Forward addresses, rather than scalar data constraints. Inspect only
+  // reachable prefix blocks and direct callees; a spawn ends a prefix path.
+  // Continuing callers of a spawning callee is conservative for this
+  // optimization's demand test and does not change program exploration.
+  static bool prefixPointerLoads(Function &entry) {
+    SmallVector<BasicBlock *, 16> work{&entry.getEntryBlock()};
+    SmallPtrSet<BasicBlock *, 32> seen;
+    while (!work.empty()) {
+      BasicBlock *bb = work.pop_back_val();
+      if (!seen.insert(bb).second) continue;
+      bool spawned = false;
+      for (Instruction &i : *bb) {
+        if (auto *load = dyn_cast<LoadInst>(&i); load && load->getType()->isPointerTy())
+          return true;
+        if (auto *call = dyn_cast<CallBase>(&i))
+          if (Function *callee = ir::calledFunction(*call)) {
+            if (callee->getName() == "pthread_create") {
+              spawned = true;
+              break;
+            }
+            if (!callee->isDeclaration()) work.push_back(&callee->getEntryBlock());
+          }
+      }
+      if (!spawned)
+        for (BasicBlock *next : successors(bb)) work.push_back(next);
+    }
+    return false;
+  }
+
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
@@ -581,7 +610,6 @@ public:
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       findSharedLocals(m);
-      threadInitial = st;
       // Each worker enters with a copy of threadInitial, never its creator's
       // current state. The copies may use the same object number only when
       // no pointer to one can be observed by a different thread.
@@ -602,6 +630,13 @@ public:
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
     }
     mainArguments(f, st);
+    // Runtime argument objects are initial memory too. Prefix forwarding
+    // and the SC ledger must observe the same initialized bytes.
+    if (threads || mutexOnly) {
+      forwardPrefix = threads && prefixPointerLoads(f);
+      if (forwardPrefix) mem.beginSCForwarding(st);
+      threadInitial = st;
+    }
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
@@ -1758,16 +1793,26 @@ public:
         if (!inserted && it->second != value) it->second = {};
       }
     }
+    // Before the first spawn, only marked objects have matching shadow and
+    // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
+    // Keep all events for foreign reads and lifetime checks.
+    bool prefix = forwardPrefix && !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
+        (write || (ty->isPointerTy() && mem.scForwarding(st, p)));
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
-    auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
-    if (write && isa<StoreInst>(i))
-      if (Term tag = copiedProvenance.lookup(i.getOperand(0)))
-        bytes.front().prov = tag;
+    auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
+                                  : std::vector<memory::State::Cell>(n);
+    Term copiedTag = write && isa<StoreInst>(i) ? copiedProvenance.lookup(i.getOperand(0)) : Term{};
+    if (copiedTag) bytes.front().prov = copiedTag;
+    if (write && prefix && !copiedTag) {
+      // The store's invalidation can be discharged only for this exact ledger
+      // write. A copied provenance override differs from temporary's bytes.
+      temporary.scForwardable = st.scForwardable;
+    }
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
-      Term v = write ? t.concat(bytes[b].prov, bytes[b].data)
-                     : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
+      Term v = (write || prefix) ? t.concat(bytes[b].prov, bytes[b].data)
+                                : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
       size_t index = events.events.size();
       concurrency::Event e{write ? concurrency::Event::Write : concurrency::Event::Read,
                            trace.thread, index, guard, trace.clock,
@@ -1777,7 +1822,11 @@ public:
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
     }
-    if (write) return value;
+    if (write) {
+      if (prefix) st = std::move(temporary);
+      return value;
+    }
+    if (prefix) return mem.load(st, p, ty);
     mem.eventBytes(temporary, p, std::move(bytes));
     Term decoded = mem.load(temporary, p, ty);
     if (ty->isPointerTy()) {
@@ -1793,6 +1842,9 @@ public:
   }
 
   Term threadAtomicRead(Instruction &i, Term p, Type *ty, Term guard, memory::State &st) {
+    // RMW updates are recorded in the event ledger, not the byte shadow.
+    // Stop forwarding before observing the first such operation.
+    prefixMemoryInvalid = true;
     return enc.fromBits(threadAccess(i, p, ty, {}, false, guard, st), ty);
   }
 
@@ -14251,6 +14303,8 @@ private:
   Term scanArgc;
   DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
+  bool forwardPrefix = false;
+  bool prefixMemoryInvalid = false;
   memory::State threadInitial;
   SmallVector<Term, 4> threadLocalGlobals;
   std::optional<memory::State> threadExitState;
