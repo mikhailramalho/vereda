@@ -308,9 +308,13 @@ public:
   // Bounds must not decrease while the walk is resumable. An inconclusive
   // walk may resume at the same bound after candidate lists change.
   // Report the iteration before folding beyond the ordinary unwind bound.
-  // The callback is borrowed for this advance only, including on resume.
-  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {});
+  // Report a covered load before introducing an independent historical
+  // value. Both callbacks are borrowed only for this advance, even on resume.
+  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {},
+                      llvm::function_ref<void(const llvm::Instruction *)> onHistory = {});
   bool resumable() const;
+  // The saved loop test continued on every path reaching its header.
+  bool foldedContinuation() const;
 
 private:
   struct Impl;
