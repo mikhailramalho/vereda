@@ -36,34 +36,33 @@ Task names below omit the common linux-3.14--drivers-- prefix and .ko.cil.yml su
 
 | Task | Property | Before | After |
 | --- | --- | --- | --- |
-| net--irda--nsc-ircc-drvdata-uninit | valid-memsafety | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc-netdevpriv-deref | valid-memsafety | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc-pm-uninit | valid-memsafety | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc-skb-uninit | valid-memsafety | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc | unreach-call | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc | valid-memsafety | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc | no-overflow | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--nsc-ircc | no-data-race | UNKNOWN: asm inb | UNKNOWN: unmodelled threaded call memset |
-| net--irda--w83977af_ir-netdevpriv-deref | valid-memsafety | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| net--irda--w83977af_ir-skb-uninit | valid-memsafety | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| net--irda--w83977af_ir | unreach-call | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| net--irda--w83977af_ir | valid-memsafety | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| net--irda--w83977af_ir | no-overflow | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| net--irda--w83977af_ir | no-data-race | UNKNOWN: asm outb | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| spi--spi-tegra20-slink | unreach-call | UNKNOWN: asm readl | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| spi--spi-tegra20-slink | valid-memsafety | UNKNOWN: asm readl | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| spi--spi-tegra20-slink | no-overflow | UNKNOWN: asm readl | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| spi--spi-tegra20-slink | no-data-race | UNKNOWN: asm readl | UNKNOWN: unmodelled threaded call __vereda_thread_memcpy |
-| usb--misc--adutux-file_ops-uninit | valid-memsafety | UNKNOWN: asm get_current | UNKNOWN: unmodelled threaded call memset |
-| usb--misc--adutux | unreach-call | UNKNOWN: asm get_current | UNKNOWN: unmodelled threaded call memset |
-| usb--misc--adutux | valid-memsafety | UNKNOWN: asm get_current | UNKNOWN: unmodelled threaded call memset |
-| usb--misc--adutux | no-overflow | UNKNOWN: asm get_current | UNKNOWN: unmodelled threaded call memset |
-| usb--misc--adutux | no-data-race | UNKNOWN: asm get_current | UNKNOWN: unmodelled threaded call memset |
+| net--irda--nsc-ircc-drvdata-uninit | valid-memsafety | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--nsc-ircc-netdevpriv-deref | valid-memsafety | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--nsc-ircc-pm-uninit | valid-memsafety | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--nsc-ircc-skb-uninit | valid-memsafety | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--nsc-ircc | unreach-call | UNKNOWN: asm inb | out of memory (8 GiB) |
+| net--irda--nsc-ircc | valid-memsafety | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--nsc-ircc | no-overflow | UNKNOWN: asm inb | out of memory (8 GiB) |
+| net--irda--nsc-ircc | no-data-race | UNKNOWN: asm inb | timeout (120 s) |
+| net--irda--w83977af_ir-netdevpriv-deref | valid-memsafety | UNKNOWN: asm outb | out of memory (8 GiB) |
+| net--irda--w83977af_ir-skb-uninit | valid-memsafety | UNKNOWN: asm outb | out of memory (8 GiB) |
+| net--irda--w83977af_ir | unreach-call | UNKNOWN: asm outb | out of memory (8 GiB) |
+| net--irda--w83977af_ir | valid-memsafety | UNKNOWN: asm outb | out of memory (8 GiB) |
+| net--irda--w83977af_ir | no-overflow | UNKNOWN: asm outb | out of memory (8 GiB) |
+| net--irda--w83977af_ir | no-data-race | UNKNOWN: asm outb | out of memory (8 GiB) |
+| spi--spi-tegra20-slink | unreach-call | UNKNOWN: asm readl | out of memory (8 GiB) |
+| spi--spi-tegra20-slink | valid-memsafety | UNKNOWN: asm readl | out of memory (8 GiB) |
+| spi--spi-tegra20-slink | no-overflow | UNKNOWN: asm readl | out of memory (8 GiB) |
+| spi--spi-tegra20-slink | no-data-race | UNKNOWN: asm readl | out of memory (8 GiB) |
+| usb--misc--adutux-file_ops-uninit | valid-memsafety | UNKNOWN: asm get_current | UNKNOWN: xchgq asm in adu_read |
+| usb--misc--adutux | unreach-call | UNKNOWN: asm get_current | UNKNOWN: xchgq asm in adu_read |
+| usb--misc--adutux | valid-memsafety | UNKNOWN: asm get_current | UNKNOWN: xchgq asm in adu_read |
+| usb--misc--adutux | no-overflow | UNKNOWN: asm get_current | UNKNOWN: xchgq asm in adu_read |
+| usb--misc--adutux | no-data-race | UNKNOWN: asm get_current | UNKNOWN: xchgq asm in adu_read |
 
-All 23 final reruns are UNKNOWN at a new bulk-memory-call refusal: 13 at
-memset and 10 at __vereda_thread_memcpy. None of these final runs timed out.
-The remaining bulk-memory-call refusals are a different mechanism from asm
-lowering.
+After the change, 6 pairs time out and 12 run out of memory at 120 s; the 5 adutux
+pairs stop at an `xchgq` asm in `adu_read`, a form this change does not lower.
+None gives a wrong verdict.
 
 ## Regressions and native checks
 
