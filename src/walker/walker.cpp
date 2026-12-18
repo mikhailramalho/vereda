@@ -654,10 +654,12 @@ public:
     }
     if (auto *a = dyn_cast<LoadInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
     if (auto *a = dyn_cast<StoreInst>(&i); a && a->isAtomic()) sc(a->getOrdering(), a->getSyncScopeID());
+    // newLocal gives each execution its own storage. Dynamic private
+    // arrays use the same checked extent as in a sequential frame.
     if (auto *a = dyn_cast<AllocaInst>(&i);
-        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
-          !namedSyncType(a->getAllocatedType(), "timespec"))))
-      throw Unsupported("non-scalar local allocation in threaded program");
+        a && (!a->getAllocatedType()->isSized() ||
+              (!a->isStaticAlloca() && sharedSites.contains(a))))
+      throw Unsupported("unsupported shared or unsized stack allocation in threaded program");
     bool first = events.events.empty() || events.events.back().thread != trace.thread;
     bool reuse = !first && pendingLocal;
     if (!reuse)
@@ -1686,10 +1688,6 @@ public:
     for (auto &local : sharedStack)
       if (local.pointer == p)
         local.ends.emplace_back(guard, trace.clock);
-  }
-
-  static bool threadLocalType(Type *ty) {
-    return ty->isSized();
   }
 
   void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
@@ -9893,11 +9891,25 @@ private:
                                     "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
-      // Walk linked byte loops directly. Sequential range summaries read
-      // a private snapshot and would bypass shared events and race checks.
       if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
-          ir::threadByteModel(name))
+          ir::threadByteModel(name)) {
+        // A constant initializer copied into a private local cannot race.
+        // Prove both ranges live and in bounds before skipping byte events.
+        if ((name == "memcpy" || name == "__vereda_thread_memcpy") && c.arg_size() == 3) {
+          auto *src = dyn_cast<GlobalVariable>(c.getArgOperand(1));
+          auto *dst = dyn_cast<AllocaInst>(c.getArgOperand(0));
+          auto *len = dyn_cast<ConstantInt>(c.getArgOperand(2));
+          if (src && src->isConstant() && src->hasInitializer() && !src->isExternallyInitialized() &&
+              dst && len && privateAddress(enc.value(dst)) && !mutexStorage(dst, enc.value(dst)) &&
+              len->getLimitedValue() <= mem.layout().getTypeAllocSize(src->getValueType()) &&
+              threadProves(guard, mem.readable(st, enc.value(dst), len->getLimitedValue())) &&
+              memoryFunction(c, "memcpy", guard, st))
+            return guard;
+        }
+        // Walk all remaining transfers byte by byte so shared accesses
+        // keep their SC events, provenance and race checks.
         return enter(frame, c, *callee, guard, st);
+      }
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
           name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel)
@@ -13047,7 +13059,8 @@ private:
       // its store. Carry the pointer tag alongside the observed data.
       bool copy = threads && l->getType()->isIntegerTy(8) &&
                   l->getFunction()->getMetadata("vereda.linked.model") &&
-                  is_contained<StringRef>({"memcpy", "memmove"}, l->getFunction()->getName());
+                  is_contained<StringRef>({"memcpy", "memmove", "__vereda_thread_memcpy",
+                                           "__vereda_thread_memmove"}, l->getFunction()->getName());
       if (threads) threadLoads.emplace_back(l, p);
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
