@@ -3185,9 +3185,13 @@ public:
     std::vector<Term> pointerInvalid;
     for (auto [guard, pointer, clock] : threadPointers) {
       Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      // A callback stored in shared memory has a permanent code address.
+      // Admit only the exact entry point. Dispatch still checks the target
+      // after reads have been linked to writes, and data accesses still
+      // require storage in the shared memory domain.
       for (const Function &fn : *threadMain->getParent())
-        if (Term address = mem.globalIfAny(&fn))
-          allowed = t.lor(allowed, t.eq(address, pointer));
+        if (Term code = mem.globalIfAny(&fn))
+          allowed = t.lor(allowed, mem.equal(pointer, code));
       for (const auto &local : sharedStack)
         allowed = t.lor(allowed, t.land(
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
