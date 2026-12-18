@@ -3204,7 +3204,8 @@ static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
 // operand modifier (operand, letter) the normalization drops.
 static std::string inlineInstructions(
     StringRef s, unsigned &bits, const Function &f,
-    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
+    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr,
+    bool *locked = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -3215,8 +3216,10 @@ static std::string inlineInstructions(
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and lock prefixes
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) {
+      if (locked && !away && w[0] == "lock") *locked = true;
       w = w.drop_front();
+    }
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
@@ -3248,6 +3251,12 @@ static std::string inlineInstructions(
     }
   }
   return out;
+}
+
+// Whether the program starts threads, whose SC walk refuses most asm.
+static bool startsThreads(const Module &m) {
+  const Function *create = m.getFunction("pthread_create");
+  return create && !create->use_empty();
 }
 
 // LOCK applies to the next instruction in the text section, including when
@@ -3436,6 +3445,12 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
                  (v && v->getType() != t && !truncate) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
     return nullptr;
+  bool threaded = startsThreads(*c->getModule());
+  unsigned bitWidth = bits ? bits : immediate && immediate->getValue().ult(32)
+                                       ? 32 : v ? v->getType()->getScalarSizeInBits() : 0;
+  if (threaded && bit && (!triple.isX86() || perCpu ||
+                          (bitWidth != 32 && bitWidth != 64)))
+    return nullptr;
   IRBuilder<> b(c);
   if (truncate)
     v = b.CreateTrunc(v, t);
@@ -3443,13 +3458,31 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Value *flag = nullptr;
   if (bit) { // the bit at offset v, signed, from the operand's start
     Value *nr = b.CreateSExtOrTrunc(v, c->getDataLayout().getIntPtrType(c->getContext()));
-    Value *byte = b.CreateGEP(b.getInt8Ty(), c->getArgOperand(0), b.CreateAShr(nr, 3));
-    Value *mask = b.CreateShl(b.getInt8(1), b.CreateTrunc(b.CreateAnd(nr, 7), b.getInt8Ty()));
+    unsigned width = threaded ? bitWidth : 8;
+    Type *wordTy = b.getIntNTy(width);
+    unsigned shift = width == 64 ? 6 : width == 32 ? 5 : 3;
+    Value *word = b.CreateGEP(wordTy, c->getArgOperand(0), b.CreateAShr(nr, shift));
+    Value *mask = b.CreateShl(ConstantInt::get(wordTy, 1),
+                            b.CreateZExtOrTrunc(b.CreateAnd(nr, width - 1), wordTy));
     auto op = mn == "bts"   ? AtomicRMWInst::Or
               : mn == "btc" ? AtomicRMWInst::Xor
                             : AtomicRMWInst::And;
-    Value *old =
-        b.CreateAtomicRMW(op, byte, mn == "btr" ? b.CreateNot(mask) : mask, Align(1), order);
+    Value *operand = mn == "btr" ? b.CreateNot(mask) : mask;
+    Value *old;
+    // LOCK serializes the entire operand word. Without LOCK the load and
+    // store are separate observations and can participate in a data race.
+    bool locked = false;
+    unsigned ignored;
+    inlineInstructions(original, ignored, *c->getFunction(), nullptr, &locked);
+    if (!threaded || locked)
+      old = b.CreateAtomicRMW(op, word, operand, Align(1), order);
+    else {
+      old = b.CreateLoad(wordTy, word, true);
+      Value *next = mn == "bts" ? b.CreateOr(old, operand)
+                    : mn == "btc" ? b.CreateXor(old, operand)
+                                  : b.CreateAnd(old, operand);
+      b.CreateStore(next, word, true);
+    }
     flag = b.CreateIsNotNull(b.CreateAnd(old, mask));
   } else {
     bool add = mn == "inc" || mn == "add" || mn == "xadd";
@@ -3544,6 +3577,57 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
     }
   }
   return true;
+}
+
+// Whether code only moves the CPU's interrupt flag through registers and the
+// stack below the stack pointer: pushf with pop saves it, push with popf
+// restores it, cli and sti clear and set it. Each pthread has its own flags,
+// so such an asm touches no shared state; a "memory" clobber on it is only a
+// compiler barrier. Pushes and pops must balance; operands are registers,
+// asm operands or immediates, never memory.
+static bool flagsOnly(StringRef code) {
+  SmallVector<StringRef, 4> insts;
+  code.split(insts, " ; ");
+  // Each stack slot records whether pushf filled it. A register pop must
+  // take the flags, and popf must take them or a register, so a plain
+  // push/pop pair, which moves an arbitrary value, does not qualify.
+  SmallVector<bool, 4> slots;
+  for (StringRef inst : insts) {
+    auto [mn, op] = inst.split(' ');
+    bool reg = !op.contains('(') && (op.starts_with("$") || op.starts_with("%"));
+    bool pushf = is_contained({"pushf", "pushfl", "pushfq"}, mn) && op.empty();
+    bool popf = is_contained({"popf", "popfl", "popfq"}, mn) && op.empty();
+    if (pushf || (is_contained({"push", "pushl", "pushq"}, mn) && reg))
+      slots.push_back(pushf);
+    else if (popf || (is_contained({"pop", "popl", "popq"}, mn) && reg)) {
+      if (slots.empty() || (!popf && !slots.back()))
+        return false;
+      slots.pop_back();
+    } else if (!is_contained({"cli", "sti"}, mn) || !op.empty())
+      return false;
+  }
+  return !code.empty() && slots.empty();
+}
+
+// Whether c is the kernel's paravirt call through one of pv_irq_ops' first
+// four slots (save_fl, restore_fl, irq_disable, irq_enable), the paravirt
+// form of the flag code above. callsOutside must still prove that the slot
+// holds no program code.
+static bool irqFlagsCall(const CallInst *c, StringRef code) {
+  unsigned n;
+  if (!code.consume_front("call *$") || code.getAsInteger(10, n))
+    return false;
+  Type *ty = c->getType();
+  unsigned outputs = ty->isVoidTy() ? 0 : ty->isStructTy() ? ty->getStructNumElements() : 1;
+  if (n < outputs || n - outputs >= c->arg_size() ||
+      !c->getArgOperand(n - outputs)->getType()->isPointerTy())
+    return false;
+  const DataLayout &dl = c->getDataLayout();
+  APInt offset(dl.getIndexTypeSizeInBits(c->getArgOperand(n - outputs)->getType()), 0);
+  auto *g = dyn_cast<GlobalVariable>(
+      c->getArgOperand(n - outputs)->stripAndAccumulateConstantOffsets(dl, offset, true));
+  return g && g->getName() == "pv_irq_ops" && g->isDeclaration() &&
+         offset.ult(4 * dl.getPointerSize());
 }
 
 // VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
@@ -4051,6 +4135,34 @@ static void lowerInlineAsm(Module &m) {
           ia->getFunctionType(), ia->getAsmString(),
           "={ax},={cx},={dx},={bx},0,1,2,3,~{dirflag},~{fpsr},~{flags}",
           ia->hasSideEffects(), ia->isAlignStack(), ia->getDialect(), ia->canThrow()));
+    } else if (startsThreads(m) &&
+               ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
+                (irqFlagsCall(c, code) && !StringRef(shape).contains("*m") &&
+                 callsOutside(c, code, kinds, operands)))) {
+      // Per-thread flag state only: drop the barrier, keep register outputs.
+      // The one memory output pushf ; pop may have becomes a plain store.
+      // A paravirt call reaches no program code (callsOutside).
+      // A value popped from the flags has EFLAGS bit 1, which is always set.
+      auto flags = [&](Type *t) -> Value * {
+        auto *saved = InlineAsm::get(FunctionType::get(t, false), ia->getAsmString(), "=r", true);
+        auto *v = b.CreateCall(saved);
+        v->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        return b.CreateOr(v, ConstantInt::get(t, 2));
+      };
+      if (shape == "=*m") {
+        b.CreateStore(flags(c->getParamElementType(0)), c->getArgOperand(0));
+        r = PoisonValue::get(ty);
+      } else if (shape.starts_with("=r") && ty->isIntegerTy() && ty->getIntegerBitWidth() >= 16 &&
+                 StringRef(code).starts_with("pushf")) {
+        r = flags(ty);
+      } else if (ty->isVoidTy())
+        r = PoisonValue::get(ty);
+      else {
+        c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
+                                           ia->hasSideEffects(), ia->isAlignStack(),
+                                           ia->getDialect(), ia->canThrow()));
+      }
     } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
@@ -6975,6 +7087,23 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         bool assembly = call && call->isInlineAsm() &&
             !(isa<CallInst>(call) && call->arg_empty() && call->getType()->isVoidTy() &&
               cast<InlineAsm>(call->getCalledOperand())->getAsmString().empty());
+        // Known bit idioms, BUG()'s trap and per-thread interrupt flag code
+        // are lowered later, after optimization. Anything left as assembly
+        // that may touch memory is still refused by the threaded walker.
+        if (assembly && isa<CallInst>(call)) {
+          unsigned bits;
+          std::string code = inlineInstructions(
+              cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
+          auto *asm_ = cast<InlineAsm>(call->getCalledOperand());
+          bool bitop = StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
+                       StringRef(code).starts_with("btc ");
+          // A bit operation must name its word as a memory operand. BUG()'s
+          // trap must end the path; a resumable trap (WARN) stays refused.
+          if ((bitop && StringRef(asm_->getConstraintString()).contains("*m")) ||
+              (code == "ud2" && isa_and_nonnull<UnreachableInst>(call->getNextNode())) ||
+              flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code))
+            assembly = false;
+        }
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
