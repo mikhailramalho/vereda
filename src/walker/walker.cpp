@@ -9860,17 +9860,30 @@ private:
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
           ir::threadByteModel(name)) {
-        // A constant initializer copied into a private local cannot race.
-        // Prove both ranges live and in bounds before skipping byte events.
-        if ((name == "memcpy" || name == "__vereda_thread_memcpy") && c.arg_size() == 3) {
-          auto *src = dyn_cast<GlobalVariable>(c.getArgOperand(1));
-          auto *dst = dyn_cast<AllocaInst>(c.getArgOperand(0));
-          auto *len = dyn_cast<ConstantInt>(c.getArgOperand(2));
-          if (src && src->isConstant() && src->hasInitializer() && !src->isExternallyInitialized() &&
-              dst && len && privateAddress(enc.value(dst)) && !mutexStorage(dst, enc.value(dst)) &&
-              len->getLimitedValue() <= mem.layout().getTypeAllocSize(src->getValueType()) &&
-              threadProves(guard, mem.readable(st, enc.value(dst), len->getLimitedValue())) &&
-              memoryFunction(c, "memcpy", guard, st))
+        // Private ranges have no SC observers. Use the ordinary byte-array
+        // transfer once both ranges are proved live and in bounds. A shared
+        // constant source is also immutable, so it needs no read events.
+        StringRef transfer = name;
+        transfer.consume_front("__vereda_thread_");
+        bool fill = transfer == "memset";
+        bool copy = transfer == "memcpy" || transfer == "memmove";
+        if ((fill || copy) && c.arg_size() == 3) {
+          Term dst = enc.value(c.getArgOperand(0));
+          auto len = single(enc.value(c.getArgOperand(2)), guard);
+          bool source = fill;
+          if (copy) {
+            auto *global = dyn_cast<GlobalVariable>(c.getArgOperand(1)->stripPointerCasts());
+            Term src = enc.value(c.getArgOperand(1));
+            source = (privateAddress(src) ||
+                      (global && global->isConstant() && global->hasInitializer() &&
+                       !global->isExternallyInitialized())) &&
+                     !mutexStorage(c.getArgOperand(1), src) && len &&
+                     threadProves(guard, mem.readable(st, src, *len));
+          }
+          if (source && len && privateAddress(dst) &&
+              !mutexStorage(c.getArgOperand(0), dst) &&
+              threadProves(guard, mem.readable(st, dst, *len)) &&
+              memoryFunction(c, transfer, guard, st))
             return guard;
         }
         // Walk all remaining transfers byte by byte so shared accesses

@@ -3028,7 +3028,8 @@ static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
 // operand modifier (operand, letter) the normalization drops.
 static std::string inlineInstructions(
     StringRef s, unsigned &bits, const Function &f,
-    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
+    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr,
+    bool *locked = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -3039,8 +3040,10 @@ static std::string inlineInstructions(
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and lock prefixes
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) {
+      if (locked && !away && w[0] == "lock") *locked = true;
       w = w.drop_front();
+    }
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
@@ -3072,6 +3075,12 @@ static std::string inlineInstructions(
     }
   }
   return out;
+}
+
+// Whether the program starts threads, whose SC walk refuses most asm.
+static bool startsThreads(const Module &m) {
+  const Function *create = m.getFunction("pthread_create");
+  return create && !create->use_empty();
 }
 
 // LOCK applies to the next instruction in the text section, including when
@@ -3260,6 +3269,12 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
                  (v && v->getType() != t && !truncate) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
     return nullptr;
+  bool threaded = startsThreads(*c->getModule());
+  unsigned bitWidth = bits ? bits : immediate && immediate->getValue().ult(32)
+                                       ? 32 : v ? v->getType()->getScalarSizeInBits() : 0;
+  if (threaded && bit && (!triple.isX86() || perCpu ||
+                          (bitWidth != 32 && bitWidth != 64)))
+    return nullptr;
   IRBuilder<> b(c);
   if (truncate)
     v = b.CreateTrunc(v, t);
@@ -3267,13 +3282,31 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Value *flag = nullptr;
   if (bit) { // the bit at offset v, signed, from the operand's start
     Value *nr = b.CreateSExtOrTrunc(v, c->getDataLayout().getIntPtrType(c->getContext()));
-    Value *byte = b.CreateGEP(b.getInt8Ty(), c->getArgOperand(0), b.CreateAShr(nr, 3));
-    Value *mask = b.CreateShl(b.getInt8(1), b.CreateTrunc(b.CreateAnd(nr, 7), b.getInt8Ty()));
+    unsigned width = threaded ? bitWidth : 8;
+    Type *wordTy = b.getIntNTy(width);
+    unsigned shift = width == 64 ? 6 : width == 32 ? 5 : 3;
+    Value *word = b.CreateGEP(wordTy, c->getArgOperand(0), b.CreateAShr(nr, shift));
+    Value *mask = b.CreateShl(ConstantInt::get(wordTy, 1),
+                            b.CreateZExtOrTrunc(b.CreateAnd(nr, width - 1), wordTy));
     auto op = mn == "bts"   ? AtomicRMWInst::Or
               : mn == "btc" ? AtomicRMWInst::Xor
                             : AtomicRMWInst::And;
-    Value *old =
-        b.CreateAtomicRMW(op, byte, mn == "btr" ? b.CreateNot(mask) : mask, Align(1), order);
+    Value *operand = mn == "btr" ? b.CreateNot(mask) : mask;
+    Value *old;
+    // LOCK serializes the entire operand word. Without LOCK the load and
+    // store are separate observations and can participate in a data race.
+    bool locked = false;
+    unsigned ignored;
+    inlineInstructions(original, ignored, *c->getFunction(), nullptr, &locked);
+    if (!threaded || locked)
+      old = b.CreateAtomicRMW(op, word, operand, Align(1), order);
+    else {
+      old = b.CreateLoad(wordTy, word, true);
+      Value *next = mn == "bts" ? b.CreateOr(old, operand)
+                    : mn == "btc" ? b.CreateXor(old, operand)
+                                  : b.CreateAnd(old, operand);
+      b.CreateStore(next, word, true);
+    }
     flag = b.CreateIsNotNull(b.CreateAnd(old, mask));
   } else {
     bool add = mn == "inc" || mn == "add" || mn == "xadd";
@@ -6800,6 +6833,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         bool assembly = call && call->isInlineAsm() &&
             !(isa<CallInst>(call) && call->arg_empty() && call->getType()->isVoidTy() &&
               cast<InlineAsm>(call->getCalledOperand())->getAsmString().empty());
+        // Known bit idioms are lowered later, after optimization. Anything
+        // left as assembly is still refused by the threaded walker.
+        if (assembly) {
+          unsigned bits;
+          std::string code = inlineInstructions(
+              cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
+          if (StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
+              StringRef(code).starts_with("btc "))
+            assembly = false;
+        }
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
