@@ -23,6 +23,7 @@
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
@@ -1473,7 +1474,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     return unknown(Twine("incomplete: ") + prefixReason(reason.str()));
   };
   const bool threaded = !sequentialThreadPrefix &&
-                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
+                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()) ||
+                         vereda::walker::usesSynchronization(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -2107,6 +2109,16 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // A closed NORMAL-mutex ownership certificate permits an exact scalar
+  // proof copy. This preserves the sequential simplifications available
+  // before mutex modeling, without assuming that a lock can always return.
+  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
+      !vereda::walker::hasThreads(**module) && vereda::walker::usesSynchronization(**module)) {
+    auto proof = CloneModule(**module);
+    if (auto *f = proof->getFunction(entry);
+        f && vereda::walker::eraseTotalSynchronization(*f))
+      *module = std::move(proof);
+  }
   // Sequential candidates can read loop-header memory directly. Only the
   // SC base walk accounts for intervening writes by other threads.
   const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
@@ -2156,7 +2168,16 @@ static int run(int argc, char **argv) {
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
-  if (!threaded && property == Property::Termination) {
+  std::unique_ptr<Module> rankingModule;
+  Function *rankingEntry = fn;
+  bool totalSynchronization = true;
+  if (!threaded && property == Property::Termination &&
+      vereda::walker::usesSynchronization(**module)) {
+    rankingModule = CloneModule(**module);
+    rankingEntry = rankingModule->getFunction(entry);
+    totalSynchronization = vereda::walker::eraseTotalSynchronization(*rankingEntry);
+  }
+  if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
@@ -2204,7 +2225,7 @@ static int run(int argc, char **argv) {
       return proven;
     };
     auto [unbounded, unseen, callback] =
-        vereda::analysis::termination(*fn, proveLoop);
+        vereda::analysis::termination(*rankingEntry, proveLoop);
     if (callback)
       callbackRefusal = unseen;
     else if (!unseen.empty())
@@ -2221,6 +2242,15 @@ static int run(int argc, char **argv) {
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
 
+  }
+
+  // The certificate is a whole-function simulation, so its exact constant
+  // return values are also valid for termination counterexample searches.
+  if (rankingModule && totalSynchronization) {
+    *module = std::move(rankingModule);
+    fn = (*module)->getFunction(entry);
+    if (!witnessFile.empty())
+      witnessInfo = vereda::witness::extractModuleInfo(**module);
   }
 
   std::unique_ptr<Module> checkedModule;

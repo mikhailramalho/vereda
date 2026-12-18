@@ -18,7 +18,13 @@ with tempfile.TemporaryDirectory(prefix="sc-native-") as temp:
         exe = str(Path(temp) / source.stem)
         subprocess.run([clang, "-DVEREDA_NATIVE", "-g", "-fsanitize=address,undefined",
                         "-pthread", str(source), "-o", exe], check=True, timeout=30)
-        blocks = "// NATIVE: BLOCK" in source.read_text()
+        native = source.read_text()
+        # Unsupported lifecycle tests can deliberately exercise POSIX undefined
+        # behavior. They have no portable native execution verdict.
+        if "// NATIVE: UNDEFINED" in native:
+            print(source.name, "native compile only: undefined behavior")
+            continue
+        blocks = "// NATIVE: BLOCK" in native
         try:
             result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
                                     env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",

@@ -50,7 +50,10 @@ namespace vereda::walker {
 
 bool hasThreads(const llvm::Module &module) {
   const llvm::Function *spawn = module.getFunction("pthread_create");
-  if (spawn && !spawn->use_empty()) return true;
+  return spawn && !spawn->use_empty();
+}
+
+bool usesSynchronization(const llvm::Module &module) {
   // A single thread still needs the synchronization ledger for mutex calls.
   return any_of(module, [](const Function &f) {
     return f.isDeclaration() && !f.use_empty() &&
@@ -58,6 +61,101 @@ bool hasThreads(const llvm::Module &module) {
             f.getName().starts_with("pthread_mutexattr_") ||
             f.getName() == "__vereda_mutex_init");
   });
+}
+
+
+// A finite dataflow proof of free/held ownership on every CFG edge. Refuse
+// aliases, callbacks and any raw access to the opaque objects. This is used
+// only on a certified scalar proof copy; other walks retain the full model.
+bool eraseTotalSynchronization(Function &f) {
+  SmallVector<GlobalVariable *, 4> mutexes;
+  SmallVector<CallBase *, 16> calls;
+  for (Instruction &i : instructions(f)) {
+    auto *c = dyn_cast<CallBase>(&i);
+    if (!c) continue;
+    auto *callee = ir::calledFunction(*c);
+    if (!callee || !isa<CallInst>(c)) return false;
+    StringRef n = callee->getName();
+    if (is_contained<StringRef>({"pthread_mutex_lock", "pthread_mutex_unlock",
+                                 "pthread_mutex_trylock"}, n)) {
+      if (!callee->isDeclaration() || callee->isVarArg() || callee->arg_size() != 1 ||
+          c->arg_size() != 1 || !c->getType()->isIntegerTy(32) ||
+          c->getFunctionType() != callee->getFunctionType() || c->hasOperandBundles() ||
+          c->getCallingConv() != CallingConv::C || callee->getCallingConv() != CallingConv::C)
+        return false;
+      auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
+      if (!g || g->isConstant() || !ir::defaultMutex(*g)) return false;
+      if (!is_contained(mutexes, g)) mutexes.push_back(g);
+      calls.push_back(c);
+    } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&
+                  c->arg_empty() && c->getType()->isIntegerTy()) ||
+                 is_contained<StringRef>({"__VERIFIER_assume", "reach_error", "__VERIFIER_error",
+                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit"}, n) ||
+                 (callee->isIntrinsic() && !n.starts_with("llvm.mem") &&
+                  !n.starts_with("llvm.sideeffect")))) {
+      return false;
+    }
+  }
+  // A pointer reconstructed from arbitrary input could alias an opaque
+  // mutex without an SSA use of its global. Require closed memory roots.
+  for (Instruction &i : instructions(f)) {
+    Value *pointer = nullptr;
+    if (auto *v = dyn_cast<LoadInst>(&i)) pointer = v->getPointerOperand();
+    if (auto *v = dyn_cast<StoreInst>(&i)) pointer = v->getPointerOperand();
+    if (auto *v = dyn_cast<AtomicRMWInst>(&i)) pointer = v->getPointerOperand();
+    if (auto *v = dyn_cast<AtomicCmpXchgInst>(&i)) pointer = v->getPointerOperand();
+    if (pointer) {
+      auto *root = getUnderlyingObject(pointer);
+      if (!isa<GlobalVariable, AllocaInst>(root)) return false;
+      if (auto *g = dyn_cast<GlobalVariable>(root); g && is_contained(mutexes, g))
+        return false;
+    }
+  }
+  for (auto *g : mutexes)
+    for (User *u : g->users()) {
+      auto *c = dyn_cast<CallBase>(u);
+      if (!c || c->getFunction() != &f || !is_contained(calls, c)) return false;
+    }
+  using State = SmallVector<unsigned, 4>;
+  DenseMap<BasicBlock *, State> inputs;
+  inputs[&f.getEntryBlock()] = State(mutexes.size(), 1); // free
+  SmallVector<BasicBlock *, 16> work{&f.getEntryBlock()};
+  DenseMap<CallBase *, unsigned> results;
+  while (!work.empty()) {
+    auto *b = work.pop_back_val();
+    State state = inputs[b];
+    for (Instruction &i : *b) {
+      auto *c = dyn_cast<CallBase>(&i);
+      if (!c || !is_contained(calls, c)) continue;
+      auto *g = cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
+      unsigned slot = find(mutexes, g) - mutexes.begin();
+      unsigned old = state[slot];
+      StringRef n = ir::calledFunction(*c)->getName();
+      if (n == "pthread_mutex_lock" && old != 1) return false;
+      if (n == "pthread_mutex_unlock" && old != 2) return false;
+      if (old != 1 && old != 2) return false;
+      results[c] = n == "pthread_mutex_trylock" && old == 2 ? 16 : 0;
+      state[slot] = n == "pthread_mutex_unlock" ? 1 : 2;
+    }
+    for (BasicBlock *next : successors(b)) {
+      auto [it, fresh] = inputs.try_emplace(next, state);
+      bool changed = fresh;
+      if (!fresh)
+        for (unsigned j = 0; j < state.size(); ++j) {
+          unsigned joined = it->second[j] | state[j];
+          changed |= joined != it->second[j];
+          it->second[j] = joined;
+        }
+      if (changed) work.push_back(next);
+    }
+  }
+  for (auto *c : calls) {
+    // Unreachable calls cannot invalidate totality or contribute a result.
+    unsigned result = results.lookup(c);
+    c->replaceAllUsesWith(ConstantInt::get(c->getType(), result));
+    c->eraseFromParent();
+  }
+  return true;
 }
 
 namespace {
@@ -410,7 +508,7 @@ public:
     // see half written.
     const Function *spawn = m.getFunction("pthread_create");
     threads = (opts.deadlockCheck || (spawn && !spawn->use_empty())) && !opts.sequentialThreadPrefix;
-    mutexOnly = !threads && hasThreads(m) && !opts.sequentialThreadPrefix;
+    mutexOnly = !threads && usesSynchronization(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -1247,6 +1345,16 @@ public:
         condDestructions.push_back(index);
       }
       if (condStart) {
+        bool timed = any_of(callStack, [](const Caller &caller) {
+          auto *f = ir::calledFunction(*caller.state.call);
+          return f && f->getName() == "pthread_cond_timedwait";
+        });
+        if (mutexOnly && opts.property == Property::Termination && !timed) {
+          static const char blockedCondition = 0;
+          claim(checks::Property::NonTermination, ir::location(c),
+                "single thread may remain blocked in pthread_cond_wait", "", 0,
+                t.land(guard, valid), {&c, &blockedCondition});
+        }
         // Repeated spurious returns have no finite unwinding certificate.
         // Record enclosing loops through helpers as well as direct calls.
         // A known finite maximum still uses ordinary bound growth.
@@ -1501,6 +1609,10 @@ public:
 
   void sequentialMutexAccess(Term p, uint64_t bytes, Term guard) {
     if (!mutexOnly) return;
+    if (abstractSynchronization)
+      for (Term object : abstractSyncObjects)
+        if (!threadProves(guard, t.lnot(t.eq(mem.object(p), object))))
+          throw Unsupported("raw synchronization storage after header havoc");
     for (const auto &object : syncObjects) {
       Term overlap = t.eq(mem.object(p), object.object);
       if (object.field) {
@@ -2710,7 +2822,7 @@ private:
   bool canCheckpoint(Term guard) const {
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
-    return incremental && !threads && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
+    return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
            !stopped && !truncatedInner && !t.isFalse(guard);
   }
 
@@ -6738,6 +6850,18 @@ private:
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
+    if (mutexOnly) {
+      if (!opts.induction)
+        throw Unsupported("arbitrary synchronization headers require an induction projection");
+      abstractSynchronization = true;
+      // Protect opaque bytes even when a raw read precedes the first call
+      // in the arbitrary iteration.
+      for (const GlobalVariable &g : l->getHeader()->getModule()->globals())
+        if (ir::globalMutex(g, "pthread_mutex_t") ||
+            ir::globalMutex(g, "pthread_mutexattr_t") ||
+            ir::globalMutex(g, "pthread_cond_t"))
+          abstractSyncObjects.push_back(mem.object(mem.global(&g)));
+    }
     auto writes = headerEffects(fi, l);
     SmallVector<Term, 8> roots;
     SmallVector<std::pair<Term, ArrayRef<Prefix>>, 2> narrowed;
@@ -8503,6 +8627,41 @@ private:
           if (auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(arg));
               g && is_contained<StringRef>({"stdout", "stderr"}, g->getName()))
             standardStreamsIntact = false;
+    if (mutexOnly && abstractSynchronization && callee->isDeclaration() &&
+        is_contained<StringRef>({"__vereda_mutex_init", "pthread_mutex_init",
+            "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
+            "pthread_mutex_destroy", "pthread_mutexattr_init", "pthread_mutexattr_settype",
+            "pthread_mutexattr_gettype", "pthread_mutexattr_destroy", "pthread_cond_init",
+            "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
+            "__vereda_sync_cond_check", "__vereda_sync_cond_resume"}, name)) {
+      // This projection admits fixed, live global synchronization objects.
+      // Other storage needs a lifetime/provenance invariant at the cut.
+      bool fixed = false;
+      StringRef family = name.starts_with("pthread_mutexattr_") ? "pthread_mutexattr_t"
+                       : name.contains("cond") ? "pthread_cond_t" : "pthread_mutex_t";
+      if (c.arg_size() && c.getArgOperand(0)->getType()->isPointerTy())
+        for (const GlobalVariable &g : c.getModule()->globals())
+          if (ir::globalMutex(g, family) && !g.isConstant() &&
+              t.isTrue(mem.equal(enc.value(c.getArgOperand(0)), mem.global(&g))))
+            fixed = true;
+      if (!fixed || (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow))
+        throw Unsupported("synchronization induction needs a fixed global object and scalar property");
+      // The arbitrary header forgets all synthetic state as well as bytes.
+      // Independent results and no blocking overapproximate every mutex
+      // owner/depth transition, including transitions through invalid states.
+      if (c.arg_size() && c.getArgOperand(0)->getType()->isPointerTy())
+        abstractSyncObjects.push_back(mem.object(enc.value(c.getArgOperand(0))));
+      if (name == "pthread_mutexattr_gettype" && c.arg_size() == 2) {
+        Term output = enc.value(c.getArgOperand(1));
+        sequentialMutexAccess(output, 4, guard);
+        auto *type = Type::getInt32Ty(c.getContext());
+        accessChecks(c, guard, output, type, st);
+        mem.store(st, output, enc.fresh(type, "abstract_mutex_type"), type);
+      }
+      if (!c.getType()->isVoidTy())
+        enc.bind(&c, enc.fresh(c.getType(), "abstract_sync_result"));
+      return guard;
+    }
     if ((threads || mutexOnly) && name == "__vereda_mutex_init")
       return mutexCall(c, "pthread_mutex_init", guard, st);
     if (mutexOnly && callee->isDeclaration() &&
@@ -8621,6 +8780,8 @@ private:
         throw Unsupported("aggregate memory in threaded program");
     }
 
+    if (mutexOnly && abstractSynchronization && name.starts_with("llvm.mem"))
+      throw Unsupported("bulk memory access after synchronization header havoc");
     if (mutexOnly && name.starts_with("llvm.mem"))
       for (Value *arg : c.args())
         if (arg->getType()->isPointerTy())
@@ -12697,6 +12858,8 @@ private:
   DenseMap<const Loop *, unsigned> shownIterations;
   bool threads = false;
   bool mutexOnly = false;
+  bool abstractSynchronization = false;
+  std::vector<Term> abstractSyncObjects;
   bool standardStreamsIntact = true;
   SmallVector<std::pair<Term, uint64_t>, 4> prefixOpaqueObjects;
   concurrency::Events events;
