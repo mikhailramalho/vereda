@@ -120,11 +120,47 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term y = t.extract(b.clock, clockBits - 1, slotBits);
     return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
   };
+  std::vector<std::vector<Events::Edge>> incoming(clocks.size());
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
-    require(b.guard, a.guard);
-    require(b.guard, precedes(a, b));
+    if (!edge.guard) edge.guard = b.guard;
+    require(edge.guard, a.guard);
+    require(edge.guard, precedes(a, b));
+    incoming[b.thread].push_back(edge);
   }
+  // Each entry is the last clock of another thread known to precede
+  // this event whenever it runs. Walk back over guarded lifecycle edges.
+  // Reaching the source proves its guard, so another edge can be taken
+  // even across a join followed by a new create. A skipped join proves
+  // nothing, regardless of its position in program order.
+  using Prefix = std::unordered_map<unsigned, size_t>;
+  std::unordered_map<size_t, Prefix> prefixes;
+  auto past = [&](size_t i) -> const Prefix & {
+    auto [it, fresh] = prefixes.try_emplace(i);
+    auto &prefix = it->second;
+    if (!fresh) return prefix;
+    std::vector<size_t> todo{i};
+    while (!todo.empty()) {
+      size_t j = todo.back();
+      todo.pop_back();
+      for (const auto &edge : incoming[events[j].thread]) {
+        if (edge.to > j || !t.entails(events[j].guard, edge.guard)) continue;
+        unsigned thread = events[edge.from].thread;
+        auto [pos, added] = prefix.try_emplace(thread, edge.from);
+        if (!added && pos->second >= edge.from) continue;
+        pos->second = edge.from;
+        todo.push_back(edge.from);
+      }
+    }
+    return prefix;
+  };
+  auto ordered = [&](size_t a, size_t b) {
+    if (events[a].thread == events[b].thread)
+      return a < b && events[a].clock != events[b].clock;
+    const auto &prefix = past(b);
+    auto pos = prefix.find(events[a].thread);
+    return pos != prefix.end() && a <= pos->second;
+  };
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
   // other threads. Scan backwards so each begin sees precisely the later
@@ -170,7 +206,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   struct Cell {
     std::vector<size_t> accesses;
     bool shared = false;
-    Term written, value;
+    Term written, value, common;
+    size_t stores = 0;
   };
   std::unordered_map<const void *, Cell> memory, sync;
   std::vector<Cell *> cells(events.size());
@@ -190,6 +227,13 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (first.thread != e.thread || first.width != e.width ||
           events[cell.accesses.back()].clock == e.clock)
         cell.shared = true;
+    }
+    if (e.kind == Event::Write || e.kind == Event::RMW) {
+      if (!cell.stores)
+        cell.common = e.value;
+      else if (cell.common != e.value)
+        cell.common = {};
+      ++cell.stores;
     }
     cells[i] = &cell;
     cell.accesses.push_back(i);
@@ -230,6 +274,49 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (r.kind == Event::Write)
       continue;
+    // When every store agrees, only the existence of a preceding store
+    // matters. A read with no such store must still match initialization.
+    // In particular an uninitialized cell cannot supply an arbitrary value.
+    if (cell.stores > 1 && cell.common && cell.common.width() == r.width) {
+      Term initial = r.initialValue ? matches(r.initialValue) : t.boolean(false);
+      if (!r.memory)
+        for (const auto &init : ledger.initial)
+          if (init.object == r.object && init.width == r.width)
+            initial = t.lor(initial, matches(init.value));
+      if (initial == matches(cell.common)) {
+        require(r.guard, initial);
+        continue;
+      }
+      Term written = t.boolean(false);
+      for (size_t j : cell.accesses) {
+        const auto &w = events[j];
+        if (w.kind != Event::Write && w.kind != Event::RMW) continue;
+        bool local = w.thread == r.thread;
+        if (local && (j >= i || w.clock == r.clock)) continue;
+        Term enabled = t.land(w.guard, alias(r, w));
+        written = t.lor(written, local ? enabled : t.land(enabled, precedes(w, r)));
+      }
+      require(r.guard, t.ite(written, matches(cell.common), initial));
+      continue;
+    }
+    // For each thread, keep the latest store known to run before the
+    // read and to alias it. All earlier writes in that thread, and all
+    // writes in the store's own prefix, are necessarily overwritten.
+    Prefix last, overwritten;
+    if (!ledger.edges.empty() && cell.stores > 1) {
+      for (size_t j : cell.accesses) {
+        const auto &w = events[j];
+        if ((w.kind != Event::Write && w.kind != Event::RMW) ||
+            !t.isTrue(alias(r, w)) || !ordered(j, i)) continue;
+        if (t.entails(r.guard, w.guard) ||
+            (w.thread != r.thread &&
+             t.entails(events[past(i).at(w.thread)].guard, w.guard)))
+          last[w.thread] = j;
+      }
+      for (auto [thread, j] : last)
+        for (auto [other, index] : past(j))
+          overwritten[other] = std::max(overwritten[other], index);
+    }
     Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
                                   t.solver().mkBVSort(clockBits)), 64 - clockBits);
     Term choices = t.boolean(false);
@@ -246,7 +333,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       // writes, only the last enabled aliasing one can source the read or supply the
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
-      if (local && (j > i || w.clock == r.clock)) continue;
+      if (local ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
+      // laterLocal already masks older stores by this reader. Keep those
+      // guards and the ordinary clock comparison on surviving foreign
+      // stores, which avoids disturbing the solver on create-only inputs.
+      if (auto it = last.find(w.thread); !local && it != last.end() && ordered(j, it->second))
+        continue;
+      if (auto it = overwritten.find(w.thread); it != overwritten.end() && j <= it->second)
+        continue;
       Term enabled = t.land(w.guard, alias(r, w));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));

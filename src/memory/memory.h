@@ -67,6 +67,7 @@
 // pointers, sizes and read-only checks still refer to the original object.
 // Its backing arrays retain padding and fields not accessed by the program.
 #pragma once
+#include <set>
 #include "encode/terms.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
@@ -106,13 +107,34 @@ struct State {
   // No lifetime store can affect an object above this candidate-id bound.
   // Copies and joins retain it alongside the array, including stack lifetimes.
   uint64_t deadThrough = 0;
-  // Address -> largest size ever freed there, plus one (zero means none).
-  // The extra bit distinguishes a freed zero-byte block from no block.
-  encode::Term freedCapacity;
+  // Address -> a block has been released here, including zero-byte blocks.
+  encode::Term freedStarts;
   // Address -> number of existing, live heap objects starting there.
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
   encode::Term heapLive;
+  // Concrete SC agreement marks. Copies share an immutable set; semantic
+  // writes remove objects and path joins intersect the sets.
+  using SCForwarding = std::set<uint64_t>;
+  std::shared_ptr<const SCForwarding> scForwardable;
+  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // A fingerprint makes unregistered memory changes drop the relation.
+  struct PredicateCount {
+    uint64_t id;
+    encode::Term base, end, count, valid;
+    llvm::Type *type;
+    std::vector<uint64_t> stores;
+    encode::Term data, prov;
+    CellMap known, separate;
+    bool matches(const State &s) const {
+      return data == s.data && prov == s.prov && known.same(s.known) &&
+             separate.same(s.separate);
+    }
+    void refresh(const State &s) {
+      data = s.data; prov = s.prov; known = s.known; separate = s.separate;
+    }
+  };
+  std::vector<PredicateCount> predicateCounts;
 };
 
 class Memory {
@@ -163,11 +185,13 @@ public:
   // address converted to a pointer may land in it only if exposed. Under
   // reuseFreed, a heap object may also start where a heap object freed in
   // *freed starts, as an allocator may hand a freed block back (#753): one
-  // at least as large, where no object still live starts. In that mode a
-  // heap allocation requires the state and records its live start there.
+  // whose new extent misses all live objects. In that mode a
+  // heap allocation records its live start in the state, unless the
+  // threaded walker supplies a reuse predicate bound by the SC schedule.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
-                              Kind kind = Kind::Stack, State *freed = nullptr);
+                              Kind kind = Kind::Stack, State *freed = nullptr,
+                              encode::Term scheduledReuse = {});
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -250,6 +274,9 @@ public:
   // Nondet contents: the environment's at the program's start, an
   // integer's for a pre-state left arbitrary.
   State initial(bool environment = true);
+  void beginSCForwarding(State &st);
+  void invalidateSCForwarding(State &st, encode::Term p);
+  bool scForwarding(const State &st, encode::Term p);
   State ite(encode::Term c, const State &a, const State &b);
   // Multi-way merge of pairwise mutually exclusive (guard, state) arms whose
   // disjunction holds; groups matching cell and array values with Terms::choose.
@@ -263,7 +290,7 @@ public:
   // the slot itself is invariant.
   bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
                            encode::Term guard = {});
-  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty);
+  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);
@@ -500,6 +527,7 @@ public:
 
 private:
   friend struct MemoryNullMemoTest;
+  friend struct MemoryArrayMayBeTest;
   // A conversion's complete oracle read set. Matching answers replay the
   // same computation; allocation and rollback invalidate object metadata.
   struct AddressRead {
@@ -615,7 +643,7 @@ private:
   State::Cell partition(State &st, uint64_t object);
   // Record candidate destinations before flushing any bytes for a write.
   // Existing partitions remain valid and still receive symbolic writes.
-  void noteWrite(encode::Term p);
+  void noteWrite(State &st, encode::Term p);
   // Monotone across paths and bounds: forgetting a candidate could create
   // partitions again after an unresolved write. This affects storage only.
   llvm::DenseSet<uint64_t> unresolvedWrites;
@@ -682,11 +710,13 @@ private:
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
+    // A reused range can extend beyond the original request.
+    encode::Term reused;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
 
-  void place(const Object &o, encode::Term reused, encode::Term past = {});
+  void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
 
   encode::Terms &t;
   camada::SMTSolver &s;

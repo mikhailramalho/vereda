@@ -12,7 +12,3 @@ int main(void) {
       s += j;
   __VERIFIER_assert(s == 129);
 }
-
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

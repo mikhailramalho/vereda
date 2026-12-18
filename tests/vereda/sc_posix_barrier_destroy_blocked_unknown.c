@@ -1,3 +1,4 @@
+// NATIVE: UNDEFINED
 // RUN: --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN
 // The worker may be blocked in the barrier, or arrive after it is destroyed.

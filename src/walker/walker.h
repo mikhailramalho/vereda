@@ -21,8 +21,10 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
-// Whether the module needs the concurrent walk and its coverage checks.
-bool hasThreads(const llvm::Module &module);
+bool usesSynchronization(const llvm::Module &module);
+// Replace mutex calls only after proving every reachable call completes and
+// its return value is fixed by a global NORMAL-mutex ownership invariant.
+bool eraseTotalSynchronization(llvm::Function &function);
 
 // Which failures count: every check, or only those of one SV-COMP
 // property. A failure that does not count ends its path, as the abort it is.
@@ -68,6 +70,7 @@ struct Candidates {
   // Refined inner headers have their own proposals and rejection history.
   std::vector<analysis::Candidate> innerBounds;
   std::vector<size_t> innerChecks;
+  std::set<const llvm::GlobalVariable *> entryGlobals;
   std::set<EntryBound> rejectedEntryBounds;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
@@ -177,6 +180,8 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // A reached arbitrary header below its snapshot can motivate a bound.
+  std::vector<std::pair<const llvm::GlobalVariable *, encode::Term>> *entryProbes = nullptr;
   // Local proof obligations belong to this solver, including on resume.
   std::map<size_t, Candidates::EntryBound> *entryChecks = nullptr;
   // Check indices and headers of inner unwinding obligations in this walk.
@@ -301,9 +306,13 @@ public:
   // Bounds must not decrease while the walk is resumable. An inconclusive
   // walk may resume at the same bound after candidate lists change.
   // Report the iteration before folding beyond the ordinary unwind bound.
-  // The callback is borrowed for this advance only, including on resume.
-  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {});
+  // Report a covered load before introducing an independent historical
+  // value. Both callbacks are borrowed only for this advance, even on resume.
+  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {},
+                      llvm::function_ref<void(const llvm::Instruction *)> onHistory = {});
   bool resumable() const;
+  // The saved loop test continued on every path reaching its header.
+  bool foldedContinuation() const;
 
 private:
   struct Impl;

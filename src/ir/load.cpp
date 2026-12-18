@@ -77,6 +77,18 @@ using namespace llvm;
 
 namespace vereda::ir {
 
+bool needsThreadModel(const Module &module) {
+  const Function *spawn = module.getFunction("pthread_create");
+  if (spawn && !spawn->use_empty()) return true;
+  // pthread_exit runs key destructors even when main is the only thread.
+  // An ordinary return from main ends the process without that cleanup.
+  auto used = [&](StringRef name) {
+    const Function *fn = module.getFunction(name);
+    return fn && fn->isDeclaration() && !fn->use_empty();
+  };
+  return used("pthread_exit") && used("pthread_key_create");
+}
+
 // Keep the check even when mem2reg or InstCombine removes an unused division.
 static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = nullptr) {
   for (Function &f : m) {
@@ -1693,7 +1705,7 @@ static void settleOverflowChecks(Module &m) {
   AttributeMask callAttrs;
   callAttrs.addAttribute(Attribute::WillReturn);
   // Even a nested callee can name a global in assembly without an IR use.
-  bool forward = m.getModuleInlineAsm().empty() && !m.getFunction("pthread_create");
+  bool forward = m.getModuleInlineAsm().empty() && !needsThreadModel(m);
   // Removing willreturn suffices to prevent unused-call deletion. Keep
   // memory effects: the walker uses them to bound bodyless calls' writes.
   for (Function &f : m) {
@@ -1856,24 +1868,26 @@ static void settleOverflowChecks(Module &m) {
     // the array formulas and can make solving much more expensive. Keep
     // pointer predicates opaque during integer settling, as keepNullChoices
     // does for library arguments in the earlier combining pass.
-    SmallVector<CallInst *, 8> pointers;
+    SmallSetVector<Function *, 2> keeps;
     for (Instruction &i : make_early_inc_range(instructions(f)))
       if (auto *cmp = dyn_cast<ICmpInst>(&i);
           cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
         auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
         auto keep = m.getOrInsertFunction(
             ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
-        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
-        pointers.push_back(call);
-        cmp->setOperand(0, call);
+        cmp->setOperand(0, IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)}));
+        keeps.insert(cast<Function>(keep.getCallee()));
       }
     passes.run(f, fam);
-    for (CallInst *call : pointers) {
-      Function *keep = call->getCalledFunction();
-      call->replaceAllUsesWith(call->getArgOperand(0));
-      call->eraseFromParent();
-      if (keep->use_empty())
-        keep->eraseFromParent();
+    // The passes delete the calls in the blocks they remove: find the rest
+    // through their callee's uses, not through pointers to the calls.
+    for (Function *keep : keeps) {
+      for (User *user : make_early_inc_range(keep->users())) {
+        auto *call = cast<CallInst>(user);
+        call->replaceAllUsesWith(call->getArgOperand(0));
+        call->eraseFromParent();
+      }
+      keep->eraseFromParent();
     }
   }
 }
@@ -2317,6 +2331,146 @@ static Value *convert(IRBuilder<> &b, Value *v, Type *to, const DataLayout &dl) 
   if (to->isIntegerTy())
     return b.CreateZExtOrTrunc(v, to);
   return b.CreateBitCast(b.CreateZExtOrTrunc(v, b.getIntNTy(dl.getTypeSizeInBits(to))), to);
+}
+
+// A C type as clang's call graph section names it: the Itanium mangling of
+// the type after _ZTS, with ".generalized" after it. Kinds: 'b' a builtin
+// (text its code), 'n' a tag or typedef name, 'q' qualifiers (text) on sub[0],
+// 'P' a pointer to sub[0], 'A' an array of sub[0] (text its size, empty if
+// unknown), 'F' a function returning sub[0] with the other subs as
+// parameters (text "u" without a prototype, "z" variadic).
+namespace {
+struct CType {
+  char kind;
+  std::string text;
+  std::vector<CType> sub;
+};
+
+struct CTypeParser {
+  StringRef s;
+  std::vector<CType> substitutions;
+
+  std::optional<CType> parse() {
+    if (s.empty())
+      return std::nullopt;
+    char k = s.front();
+    if (StringRef("vwbcahstijlmxynofdegz").contains(k)) {
+      s = s.drop_front();
+      return CType{'b', std::string(1, k), {}};
+    }
+    if (k == 'D' && s.size() > 1 && StringRef("nhfdeisuac").contains(s[1])) {
+      CType t{'b', s.take_front(2).str(), {}};
+      s = s.drop_front(2);
+      return t;
+    }
+    std::optional<CType> t;
+    if (isDigit(k)) {
+      unsigned n;
+      if (s.consumeInteger(10, n) || s.size() < n)
+        return std::nullopt;
+      t = CType{'n', s.take_front(n).str(), {}};
+      s = s.drop_front(n);
+    } else if (k == 'S') { // a substitution, S_ then S0_, S1_, ... in base 36
+      size_t end = s.find('_');
+      if (end == StringRef::npos)
+        return std::nullopt;
+      unsigned n = 0;
+      if (end > 1 && s.substr(1, end - 1).getAsInteger(36, n))
+        return std::nullopt;
+      n += end > 1;
+      s = s.drop_front(end + 1);
+      if (n >= substitutions.size())
+        return std::nullopt;
+      return substitutions[n];
+    } else if (k == 'K' || k == 'V' || k == 'r') {
+      size_t n = s.find_first_not_of("rVK");
+      std::string quals = s.take_front(n).str();
+      s = s.drop_front(n);
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'q', quals, {*inner}};
+    } else if (k == 'P') {
+      s = s.drop_front();
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'P', "", {*inner}};
+    } else if (k == 'A') {
+      size_t end = s.find('_');
+      if (end == StringRef::npos)
+        return std::nullopt;
+      std::string size = s.substr(1, end - 1).str();
+      s = s.drop_front(end + 1);
+      auto inner = parse();
+      if (!inner)
+        return std::nullopt;
+      t = CType{'A', size, {*inner}};
+    } else if (k == 'F') {
+      s = s.drop_front();
+      t = CType{'F', "", {}};
+      while (!s.consume_front("E")) {
+        auto part = parse();
+        if (!part)
+          return std::nullopt;
+        t->sub.push_back(*part);
+      }
+      if (t->sub.empty())
+        return std::nullopt;
+      if (t->sub.size() == 1)
+        t->text = "u"; // int () names a function without a prototype
+      else if (t->sub.size() == 2 && t->sub[1].kind == 'b' && t->sub[1].text == "v")
+        t->sub.pop_back(); // int (void)
+      else if (t->sub.back().kind == 'b' && t->sub.back().text == "z")
+        t->text = "z", t->sub.pop_back();
+    } else {
+      return std::nullopt;
+    }
+    substitutions.push_back(*t);
+    return t;
+  }
+};
+} // namespace
+
+static std::optional<CType> cType(const Metadata *id) {
+  auto *node = dyn_cast_or_null<MDNode>(id);
+  auto *name = node && node->getNumOperands() == 1 ? dyn_cast<MDString>(node->getOperand(0))
+                                                   : nullptr;
+  StringRef text = name ? name->getString() : "";
+  if (!text.consume_front("_ZTS") || !text.consume_back(".generalized"))
+    return std::nullopt;
+  CTypeParser parser{text, {}};
+  auto t = parser.parse();
+  return t && parser.s.empty() && t->kind == 'F' ? t : std::nullopt;
+}
+
+// Whether C may count a and b compatible (C17 6.2.7). A name against an
+// integer type may be an enum against its compatible type (6.7.2.2p4), and a
+// function without a prototype matches any with the same result; only
+// differences C never allows answer false.
+static bool mayBeCompatible(const CType &a, const CType &b) {
+  if ((a.kind == 'n' && b.kind == 'b') || (a.kind == 'b' && b.kind == 'n'))
+    return true;
+  if (a.kind != b.kind)
+    return false;
+  switch (a.kind) {
+  case 'b':
+  case 'n':
+    return a.text == b.text;
+  case 'A':
+    if (!a.text.empty() && !b.text.empty() && a.text != b.text)
+      return false;
+    return mayBeCompatible(a.sub[0], b.sub[0]);
+  case 'F':
+    if (!mayBeCompatible(a.sub[0], b.sub[0]))
+      return false;
+    if (a.text == "u" || b.text == "u")
+      return true;
+    return a.text == b.text && a.sub.size() == b.sub.size() &&
+           std::equal(a.sub.begin() + 1, a.sub.end(), b.sub.begin() + 1, mayBeCompatible);
+  default: // 'P', 'q'
+    return a.text == b.text && mayBeCompatible(a.sub[0], b.sub[0]);
+  }
 }
 
 // Whether call c may run f: the same type, the same number of parameters
@@ -2787,10 +2941,25 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
     // When guessing from all address-taken functions there is no such
     // evidence. Require the prototype at the call site (C17 6.5.2.2p9),
     // or e.g. a void (_Bool) reset can run a void (struct work *) handler.
-    // Clang represents calls without a prototype as (...).
+    // Clang represents calls without a prototype as (...), with the
+    // arguments' types before the dots. Opaque pointers make a
+    // void (struct A *) one LLVM type with a void (struct B *), so the C
+    // types clang names (callee_type at the call, callgraph on the function)
+    // must not be incompatible either: a pointer that is a function of such
+    // a type ends the path, as the call's behaviour is undefined (C17
+    // 6.5.2.2p9). IR without the names keeps every function of the LLVM type.
     FunctionType *type = c->getFunctionType();
-    bool requirePrototype = !onlyHandlers && !onlyThese &&
-                            !(type->isVarArg() && !type->getNumParams());
+    std::optional<CType> callType;
+    if (MDNode *ids = c->getMetadata(LLVMContext::MD_callee_type);
+        ids && ids->getNumOperands() == 1)
+      callType = cType(ids->getOperand(0));
+    auto otherCType = [&](Function &f) {
+      auto own = callType ? cType(f.getMetadata(LLVMContext::MD_callgraph)) : std::nullopt;
+      return own && !mayBeCompatible(*callType, *own);
+    };
+    bool unprototyped = type->isVarArg() &&
+                        (!type->getNumParams() || (callType && callType->text == "u"));
+    bool requirePrototype = !onlyHandlers && !onlyThese && !unprototyped;
     for (Function *f : onlyHandlers ? handlers.getArrayRef()
                        : onlyThese  ? only.getArrayRef()
                                     : ArrayRef<Function *>(addressTaken)) {
@@ -2799,7 +2968,16 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
       BasicBlock *call = BasicBlock::Create(ctx, "call." + f->getName(), head->getParent(), tail);
       BasicBlock *next = BasicBlock::Create(ctx, "", head->getParent(), tail);
       b.CreateCondBr(b.CreateICmpEQ(c->getCalledOperand(), f), call, next);
-      branch(*f, call);
+      if (requirePrototype && otherCType(*f)) {
+        b.SetInsertPoint(call);
+        b.CreateCall(m.getOrInsertFunction("__VERIFIER_assume", b.getVoidTy(), b.getInt32Ty()),
+                     {b.getInt32(0)});
+        b.CreateBr(tail);
+        if (result)
+          result->addIncoming(PoisonValue::get(c->getType()), call);
+      } else {
+        branch(*f, call);
+      }
       b.SetInsertPoint(next);
     }
     if (onlyHandlers) {
@@ -3026,7 +3204,8 @@ static bool leavesCode(ArrayRef<StringRef> w, const Function &f) {
 // operand modifier (operand, letter) the normalization drops.
 static std::string inlineInstructions(
     StringRef s, unsigned &bits, const Function &f,
-    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr) {
+    SmallVectorImpl<std::pair<std::string, std::string>> *modifiers = nullptr,
+    bool *locked = nullptr) {
   static const Regex modifier("\\$\\{([0-9]+):([a-zA-Z]+)\\}");
   std::string out;
   bool away = false;
@@ -3037,8 +3216,10 @@ static std::string inlineInstructions(
     SmallVector<StringRef, 4> words;
     SplitString(stmt, words, " \t");
     ArrayRef<StringRef> w(words);
-    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) // labels and lock prefixes
+    while (!w.empty() && (w[0].ends_with(":") || w[0] == "lock")) {
+      if (locked && !away && w[0] == "lock") *locked = true;
       w = w.drop_front();
+    }
     if (w.empty())
       continue;
     if (w[0] == ".section" || w[0] == ".pushsection") {
@@ -3050,7 +3231,7 @@ static std::string inlineInstructions(
       size_t size = StringRef("bwlq").find(mn.back());
       if (size != StringRef::npos &&
           is_contained({"inc", "dec", "add", "sub", "xadd", "xchg", "cmpxchg", "bts", "btr",
-                        "btc", "sbb", "mov", "bswap"},
+                        "btc", "bt", "sbb", "mov", "bswap"},
                        mn.drop_back())) {
         mn = mn.drop_back();
         if (out.empty())
@@ -3070,6 +3251,12 @@ static std::string inlineInstructions(
     }
   }
   return out;
+}
+
+// Whether the program starts threads, whose SC walk refuses most asm.
+static bool startsThreads(const Module &m) {
+  const Function *create = m.getFunction("pthread_create");
+  return create && !create->use_empty();
 }
 
 // LOCK applies to the next instruction in the text section, including when
@@ -3163,7 +3350,7 @@ static bool invalidLock(CallInst *c, InlineAsm *ia) {
 // Kernel atomics and bit operations (asm/atomic.h, bitops.h, cmpxchg.h) as
 // written there, with each operand's constraint as "=v" (a register output),
 // "v" (a register or constant input), "=*m" and "*m" (memory), or a digit
-// (an input tied to that output). Each reads, changes and writes the memory
+// (an input tied to that output). BT only reads; the others change the memory
 // at its first argument, which in one thread is an atomicrmw (a mov only
 // writes it, as this_cpu_write does); then some set
 // a flag: whether the result is zero (sete, into memory at argument 1), or
@@ -3183,6 +3370,7 @@ static const KernelAtomic kernelAtomics[] = {
     {"dec $0 ; sete $1", "=*m,=*m,*m", -1, 'z'},
     {"add $2,$0 ; sete $1", "=*m,=*m,v,*m", 2, 'z'},
     {"sub $2,$0 ; sete $1", "=*m,=*m,v,*m", 2, 'z'},
+    {"bt $2,$1 ; sbb $0,$0", "=v,*m,v", 1, 's'},
     {"bts $1,$0", "=*m,v,*m", 1, 0},
     {"btr $1,$0", "=*m,v,*m", 1, 0},
     {"btc $1,$0", "=*m,v,*m", 1, 0},
@@ -3253,10 +3441,22 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
       (k->flag == 'o' && ty != t) ||
       // A constant offset is a register unless it fits "I" (0 to 31), and an
       // immediate one counts modulo the operand size, so only 32 or 64 bits.
-      (bit ? !v->getType()->isIntegerTy() || !ops.contains(",Ir,") || (bits && bits < 32)
+      (bit ? !v->getType()->isIntegerTy() || !(ops.contains(",Ir,") || (mn == "bt" &&
+               (ops == "=r,*m,r" || ops == "=r,*m,i" || ops == "=r,*m,Ir"))) || (bits && bits < 32)
            : !(t->isIntegerTy() || (mn == "xchg" && t->isPointerTy())) ||
                  (v && v->getType() != t && !truncate) ||
                  (bits && bits != c->getDataLayout().getTypeSizeInBits(t))))
+    return nullptr;
+  // An immediate BT offset is masked by the CPU; match the existing Ir
+  // idioms only where that immediate denotes the same bit in the first word.
+  if (mn == "bt" && ops.starts_with("=r,*m,i") &&
+      (!immediate || !immediate->getValue().ult(32)))
+    return nullptr;
+  bool threaded = startsThreads(*c->getModule());
+  unsigned bitWidth = bits ? bits : immediate && immediate->getValue().ult(32)
+                                       ? 32 : v ? v->getType()->getScalarSizeInBits() : 0;
+  if (threaded && bit && (!triple.isX86() || perCpu ||
+                          (bitWidth != 32 && bitWidth != 64)))
     return nullptr;
   IRBuilder<> b(c);
   if (truncate)
@@ -3265,13 +3465,34 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
   Value *flag = nullptr;
   if (bit) { // the bit at offset v, signed, from the operand's start
     Value *nr = b.CreateSExtOrTrunc(v, c->getDataLayout().getIntPtrType(c->getContext()));
-    Value *byte = b.CreateGEP(b.getInt8Ty(), c->getArgOperand(0), b.CreateAShr(nr, 3));
-    Value *mask = b.CreateShl(b.getInt8(1), b.CreateTrunc(b.CreateAnd(nr, 7), b.getInt8Ty()));
+    unsigned width = threaded ? bitWidth : 8;
+    Type *wordTy = b.getIntNTy(width);
+    unsigned shift = width == 64 ? 6 : width == 32 ? 5 : 3;
+    Value *word = b.CreateGEP(wordTy, c->getArgOperand(0), b.CreateAShr(nr, shift));
+    Value *mask = b.CreateShl(ConstantInt::get(wordTy, 1),
+                            b.CreateZExtOrTrunc(b.CreateAnd(nr, width - 1), wordTy));
     auto op = mn == "bts"   ? AtomicRMWInst::Or
               : mn == "btc" ? AtomicRMWInst::Xor
                             : AtomicRMWInst::And;
-    Value *old =
-        b.CreateAtomicRMW(op, byte, mn == "btr" ? b.CreateNot(mask) : mask, Align(1), order);
+    Value *operand = mn == "btr" ? b.CreateNot(mask) : mask;
+    Value *old;
+    // LOCK serializes the entire operand word. Without LOCK the load and
+    // store are separate observations and can participate in a data race.
+    bool locked = false;
+    unsigned ignored;
+    inlineInstructions(original, ignored, *c->getFunction(), nullptr, &locked);
+    // A plain BT is one SC observation, but remains non-atomic for races.
+    if (mn == "bt")
+      old = b.CreateLoad(wordTy, word, true);
+    else if (!threaded || locked)
+      old = b.CreateAtomicRMW(op, word, operand, Align(1), order);
+    else {
+      old = b.CreateLoad(wordTy, word, true);
+      Value *next = mn == "bts" ? b.CreateOr(old, operand)
+                    : mn == "btc" ? b.CreateXor(old, operand)
+                                  : b.CreateAnd(old, operand);
+      b.CreateStore(next, word, true);
+    }
     flag = b.CreateIsNotNull(b.CreateAnd(old, mask));
   } else {
     bool add = mn == "inc" || mn == "add" || mn == "xadd";
@@ -3366,6 +3587,57 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
     }
   }
   return true;
+}
+
+// Whether code only moves the CPU's interrupt flag through registers and the
+// stack below the stack pointer: pushf with pop saves it, push with popf
+// restores it, cli and sti clear and set it. Each pthread has its own flags,
+// so such an asm touches no shared state; a "memory" clobber on it is only a
+// compiler barrier. Pushes and pops must balance; operands are registers,
+// asm operands or immediates, never memory.
+static bool flagsOnly(StringRef code) {
+  SmallVector<StringRef, 4> insts;
+  code.split(insts, " ; ");
+  // Each stack slot records whether pushf filled it. A register pop must
+  // take the flags, and popf must take them or a register, so a plain
+  // push/pop pair, which moves an arbitrary value, does not qualify.
+  SmallVector<bool, 4> slots;
+  for (StringRef inst : insts) {
+    auto [mn, op] = inst.split(' ');
+    bool reg = !op.contains('(') && (op.starts_with("$") || op.starts_with("%"));
+    bool pushf = is_contained({"pushf", "pushfl", "pushfq"}, mn) && op.empty();
+    bool popf = is_contained({"popf", "popfl", "popfq"}, mn) && op.empty();
+    if (pushf || (is_contained({"push", "pushl", "pushq"}, mn) && reg))
+      slots.push_back(pushf);
+    else if (popf || (is_contained({"pop", "popl", "popq"}, mn) && reg)) {
+      if (slots.empty() || (!popf && !slots.back()))
+        return false;
+      slots.pop_back();
+    } else if (!is_contained({"cli", "sti"}, mn) || !op.empty())
+      return false;
+  }
+  return !code.empty() && slots.empty();
+}
+
+// Whether c is the kernel's paravirt call through one of pv_irq_ops' first
+// four slots (save_fl, restore_fl, irq_disable, irq_enable), the paravirt
+// form of the flag code above. callsOutside must still prove that the slot
+// holds no program code.
+static bool irqFlagsCall(const CallInst *c, StringRef code) {
+  unsigned n;
+  if (!code.consume_front("call *$") || code.getAsInteger(10, n))
+    return false;
+  Type *ty = c->getType();
+  unsigned outputs = ty->isVoidTy() ? 0 : ty->isStructTy() ? ty->getStructNumElements() : 1;
+  if (n < outputs || n - outputs >= c->arg_size() ||
+      !c->getArgOperand(n - outputs)->getType()->isPointerTy())
+    return false;
+  const DataLayout &dl = c->getDataLayout();
+  APInt offset(dl.getIndexTypeSizeInBits(c->getArgOperand(n - outputs)->getType()), 0);
+  auto *g = dyn_cast<GlobalVariable>(
+      c->getArgOperand(n - outputs)->stripAndAccumulateConstantOffsets(dl, offset, true));
+  return g && g->getName() == "pv_irq_ops" && g->isDeclaration() &&
+         offset.ult(4 * dl.getPointerSize());
 }
 
 // VMware's legacy balloon GET_TARGET and GUEST_ID exchange only register
@@ -3873,6 +4145,34 @@ static void lowerInlineAsm(Module &m) {
           ia->getFunctionType(), ia->getAsmString(),
           "={ax},={cx},={dx},={bx},0,1,2,3,~{dirflag},~{fpsr},~{flags}",
           ia->hasSideEffects(), ia->isAlignStack(), ia->getDialect(), ia->canThrow()));
+    } else if (startsThreads(m) &&
+               ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
+                (irqFlagsCall(c, code) && !StringRef(shape).contains("*m") &&
+                 callsOutside(c, code, kinds, operands)))) {
+      // Per-thread flag state only: drop the barrier, keep register outputs.
+      // The one memory output pushf ; pop may have becomes a plain store.
+      // A paravirt call reaches no program code (callsOutside).
+      // A value popped from the flags has EFLAGS bit 1, which is always set.
+      auto flags = [&](Type *t) -> Value * {
+        auto *saved = InlineAsm::get(FunctionType::get(t, false), ia->getAsmString(), "=r", true);
+        auto *v = b.CreateCall(saved);
+        v->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        return b.CreateOr(v, ConstantInt::get(t, 2));
+      };
+      if (shape == "=*m") {
+        b.CreateStore(flags(c->getParamElementType(0)), c->getArgOperand(0));
+        r = PoisonValue::get(ty);
+      } else if (shape.starts_with("=r") && ty->isIntegerTy() && ty->getIntegerBitWidth() >= 16 &&
+                 StringRef(code).starts_with("pushf")) {
+        r = flags(ty);
+      } else if (ty->isVoidTy())
+        r = PoisonValue::get(ty);
+      else {
+        c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
+        c->setCalledOperand(InlineAsm::get(ia->getFunctionType(), ia->getAsmString(), ops,
+                                           ia->hasSideEffects(), ia->isAlignStack(),
+                                           ia->getDialect(), ia->canThrow()));
+      }
     } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
@@ -5397,11 +5697,11 @@ static void normalizeRecursiveReturns(Function &f) {
       calls.push_back(c);
   bool changed = false;
   for (CallInst *call : calls) {
-    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
-    if (!branch || !branch->isUnconditional())
+    auto *branch = dyn_cast_or_null<UncondBrInst>(call->getNextNode());
+    if (!branch)
       continue;
     BasicBlock *pred = call->getParent();
-    BasicBlock *block = branch->getSuccessor(0);
+    BasicBlock *block = branch->getSuccessor();
     SmallPtrSet<BasicBlock *, 8> visited;
     DenseMap<Value *, Value *> forwarded;
     ReturnInst *result = nullptr;
@@ -5415,7 +5715,7 @@ static void normalizeRecursiveReturns(Function &f) {
       }
       for (auto [phi, v] : incoming)
         forwarded[phi] = v;
-      Instruction *term = block->getFirstNonPHI();
+      Instruction *term = &*block->getFirstNonPHIIt();
       if (auto *ret = dyn_cast<ReturnInst>(term)) {
         Value *v = ret->getReturnValue();
         auto it = forwarded.find(v);
@@ -5425,15 +5725,15 @@ static void normalizeRecursiveReturns(Function &f) {
           result = ret;
         break;
       }
-      auto *next = dyn_cast<BranchInst>(term);
-      if (!next || !next->isUnconditional())
+      auto *next = dyn_cast<UncondBrInst>(term);
+      if (!next)
         break;
       pred = block;
-      block = next->getSuccessor(0);
+      block = next->getSuccessor();
     }
     if (!result)
       continue;
-    BasicBlock *successor = branch->getSuccessor(0);
+    BasicBlock *successor = branch->getSuccessor();
     auto *ret = ReturnInst::Create(f.getContext(),
                                   call->getType()->isVoidTy() ? nullptr : call,
                                   branch->getIterator());
@@ -5597,10 +5897,21 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
   models->setTargetTriple(m.getTargetTriple());
   models->setDataLayout(m.getDataLayout());
   // Sequential memory transfers use the walker's range implementation.
-  if (Function *create = m.getFunction("pthread_create"); !create || create->use_empty())
+  if (!needsThreadModel(m))
     for (StringRef name : {"memcpy", "memmove", "memset"})
       if (Function *model = models->getFunction(name))
         model->deleteBody();
+  // An intrinsic still has LLVM transfer semantics when the program
+  // supplies its own C function. Give just these calls a separate model.
+  for (StringRef name : {"memcpy", "memmove", "memset"}) {
+    std::string alias = ("__vereda_thread_" + name).str();
+    Function *decl = m.getFunction(alias);
+    Function *model = models->getFunction(name);
+    if (!decl || !decl->isDeclaration() || !model || !model->isMaterializable()) continue;
+    if (Error e = model->materialize()) return e;
+    ValueToValueMapTy values;
+    CloneFunction(model, values)->setName(alias);
+  }
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -5888,11 +6199,9 @@ static void redirectIoctl(Module &m) {
     }
 }
 
-// Without threads a thread-local
-// variable's address is the variable's own (#760).
+// The walker resolves the global in the executing thread's memory state.
+// It checks for address escape before using this representation with threads.
 static void dropThreadLocalAddresses(Module &m) {
-  if (Function *create = m.getFunction("pthread_create"); create && !create->use_empty())
-    return;
   for (Function &f : m)
     if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
       for (User *u : make_early_inc_range(f.users())) {
@@ -6525,6 +6834,80 @@ static void witnessBits(Module &m, WitnessBits &bits) {
   }
 }
 
+// Use the same byte models as explicit calls for ordinary address-space
+// memory intrinsics, including copies introduced by InstCombine.
+static void lowerThreadTransfers(Module &m) {
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *op = dyn_cast<MemIntrinsic>(&i);
+      if (!op || op->getDestAddressSpace() ||
+          op->getLength()->getType()->getIntegerBitWidth() >
+              m.getDataLayout().getPointerSizeInBits())
+        continue;
+      bool fill = isa<MemSetInst>(op);
+      if (!fill && (!isa<MemTransferInst>(op) || cast<MemTransferInst>(op)->getSourceAddressSpace()))
+        continue;
+      StringRef name = fill ? "memset" : isa<MemMoveInst>(op) ? "memmove" : "memcpy";
+      std::string alias;
+      if (Function *decl = m.getFunction(name); decl && !decl->isDeclaration()) {
+        alias = ("__vereda_thread_" + name).str();
+        if (Function *other = m.getFunction(alias); other && !other->isDeclaration())
+          continue;
+        name = alias;
+      }
+      IRBuilder<> b(op);
+      Value *arg = op->getArgOperand(1);
+      if (fill) arg = b.CreateZExt(arg, b.getInt32Ty());
+      Type *size = b.getIntPtrTy(m.getDataLayout());
+      auto fn = m.getOrInsertFunction(name, b.getPtrTy(), b.getPtrTy(), arg->getType(), size);
+      b.CreateCall(fn, {op->getRawDest(), arg, b.CreateZExtOrTrunc(op->getLength(), size)});
+      op->eraseFromParent();
+    }
+}
+
+// Split a whole aggregate access before marking shared operations volatile.
+// Separate LLVM instructions give each field its own SC clock, object offset
+// and pointer provenance. GEP uses the target layout and skips padding.
+static void splitThreadAggregate(Instruction &i) {
+  auto *store = dyn_cast<StoreInst>(&i);
+  auto *load = dyn_cast<LoadInst>(&i);
+  if (!store && !load) return;
+  Type *root = store ? store->getValueOperand()->getType() : load->getType();
+  if (!root->isAggregateType()) return;
+  IRBuilder<> b(&i);
+  Value *base = store ? store->getPointerOperand() : load->getPointerOperand();
+  Value *value = store ? store->getValueOperand() : PoisonValue::get(root);
+  SmallVector<unsigned, 8> path;
+  SmallVector<Value *, 8> indices{b.getInt32(0)};
+  unsigned budget = 65536;
+  auto visit = [&](auto &self, Type *ty) -> void {
+    if (!budget-- || path.size() > 256)
+      throw Unsupported("threaded aggregate too large to scalarize");
+    if (ty->isAggregateType()) {
+      auto *st = dyn_cast<StructType>(ty);
+      uint64_t count = st ? st->getNumElements() : ty->getArrayNumElements();
+      for (unsigned j = 0; j < count; ++j) {
+        path.push_back(j);
+        indices.push_back(b.getInt32(j));
+        self(self, st ? st->getElementType(j) : ty->getArrayElementType());
+        indices.pop_back();
+        path.pop_back();
+      }
+      return;
+    }
+    Value *p = b.CreateGEP(root, base, indices);
+    if (store)
+      b.CreateAlignedStore(b.CreateExtractValue(value, path), p, Align(1), store->isVolatile());
+    else {
+      Value *v = b.CreateAlignedLoad(ty, p, Align(1), load->isVolatile());
+      value = b.CreateInsertValue(value, v, path);
+    }
+  };
+  visit(visit, root);
+  if (load) load->replaceAllUsesWith(value);
+  i.eraseFromParent();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -6547,30 +6930,11 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
   // and writes using single-thread C assumptions. Locals still use mem2reg.
-  if (Function *create = module->getFunction("pthread_create");
-      create && !create->use_empty()) {
-    // Route ordinary address-space memory intrinsics through the same
-    // byte models as explicit calls before scalar optimizations run.
+  if (needsThreadModel(*module)) {
     for (Function &f : *module)
-      for (Instruction &i : make_early_inc_range(instructions(f))) {
-        auto *op = dyn_cast<MemIntrinsic>(&i);
-        if (!op || op->getDestAddressSpace() ||
-            op->getLength()->getType()->getIntegerBitWidth() >
-                module->getDataLayout().getPointerSizeInBits())
-          continue;
-        bool fill = isa<MemSetInst>(op);
-        if (!fill && (!isa<MemTransferInst>(op) || cast<MemTransferInst>(op)->getSourceAddressSpace()))
-          continue;
-        StringRef name = fill ? "memset" : isa<MemMoveInst>(op) ? "memmove" : "memcpy";
-        if (Function *decl = module->getFunction(name); decl && !decl->isDeclaration()) continue;
-        IRBuilder<> b(op);
-        Value *arg = op->getArgOperand(1);
-        if (fill) arg = b.CreateZExt(arg, b.getInt32Ty());
-        Type *size = b.getIntPtrTy(module->getDataLayout());
-        auto fn = module->getOrInsertFunction(name, b.getPtrTy(), b.getPtrTy(), arg->getType(), size);
-        b.CreateCall(fn, {op->getRawDest(), arg, b.CreateZExtOrTrunc(op->getLength(), size)});
-        op->eraseFromParent();
-      }
+      for (Instruction &i : make_early_inc_range(instructions(f)))
+        splitThreadAggregate(i);
+    lowerThreadTransfers(*module);
     // Preserve atomic function boundaries through inlining and optimization.
     auto begin = module->getOrInsertFunction("__VERIFIER_atomic_begin", Type::getVoidTy(ctx));
     auto end = module->getOrInsertFunction("__VERIFIER_atomic_end", Type::getVoidTy(ctx));
@@ -6649,15 +7013,79 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (callee && callee->isDeclaration() && threadByteModel(name))
           call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
-        // lowers field GEPs to byte offsets. Only this typed case can skip
-        // an unused default initialization in a pre-spawn query.
-        if (call && call->arg_size() == 2 &&
-            (name == "pthread_mutex_init" || name == "pthread_cond_init")) {
+        // lowers field GEPs to byte offsets. The same extent also lets a
+        // pre-spawn query skip an unused default initialization.
+        if (call && call->arg_size() >= 1 &&
+            (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
-          StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
-          if (type && type->hasName() && type->getName().ends_with(expected)) {
-            uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
-            uint64_t align = module->getDataLayout().getABITypeAlign(type).value();
+          StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
+          auto libraryType = [&](StructType *candidate) {
+            return candidate && candidate->hasName() &&
+                (candidate->getName() == ("union." + expected).str() ||
+                 candidate->getName() == ("struct." + expected).str());
+          };
+          // Opaque pointers to malloc storage need not retain a typed GEP.
+          // Recover the ABI type from the module instead of guessing a host
+          // size. Reject ambiguous layouts rather than choosing one.
+          if (!libraryType(type)) {
+            type = nullptr;
+            for (StructType *candidate : module->getIdentifiedStructTypes()) {
+              if (!libraryType(candidate) ||
+                  !candidate->isSized()) continue;
+              if (type && (module->getDataLayout().getTypeAllocSize(type) !=
+                           module->getDataLayout().getTypeAllocSize(candidate) ||
+                           module->getDataLayout().getABITypeAlign(type) !=
+                           module->getDataLayout().getABITypeAlign(candidate))) {
+                type = nullptr;
+                break;
+              }
+              type = candidate;
+            }
+          }
+          uint64_t size = 0, align = 0;
+          {
+            // A declaration using opaque pointers may leave no LLVM struct.
+            // Its source typedef still records sizeof in debug information.
+            DebugInfoFinder finder;
+            finder.processModule(*module);
+            for (DIType *dt : finder.types()) {
+              if (dt->getName() != expected) continue;
+              while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
+              if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
+              uint64_t bytes = dt->getSizeInBits() / 8;
+              // An omitted composite alignment can be conservatively
+              // reconstructed from its members. Packed records may be
+              // over-aligned here, which only restricts admission.
+              SmallPtrSet<DIType *, 16> visiting;
+              std::function<uint64_t(DIType *)> alignment = [&](DIType *part) -> uint64_t {
+                if (!part || !visiting.insert(part).second) return 1;
+                if (part->getAlignInBits()) return part->getAlignInBits() / 8;
+                if (auto *d = dyn_cast<DIDerivedType>(part)) return alignment(d->getBaseType());
+                if (auto *c = dyn_cast<DICompositeType>(part)) {
+                  uint64_t result = alignment(c->getBaseType());
+                  for (DINode *element : c->getElements())
+                    if (auto *member = dyn_cast<DIType>(element))
+                      result = std::max(result, alignment(member));
+                  return result;
+                }
+                unsigned bits = part->getSizeInBits();
+                return bits ? module->getDataLayout().getABITypeAlign(
+                    IntegerType::get(ctx, bits)).value() : 1;
+              };
+              uint64_t required = alignment(dt);
+              if (size && size != bytes) { size = 0; break; }
+              size = bytes;
+              align = required;
+            }
+          }
+          if (type && type->isSized()) {
+            uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            if (size && size != moduleSize)
+              throw Unsupported("conflicting pthread type extents");
+            size = moduleSize;
+            align = module->getDataLayout().getABITypeAlign(type).value();
+          }
+          if (size && align) {
             call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
             call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
@@ -6669,18 +7097,41 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         bool assembly = call && call->isInlineAsm() &&
             !(isa<CallInst>(call) && call->arg_empty() && call->getType()->isVoidTy() &&
               cast<InlineAsm>(call->getCalledOperand())->getAsmString().empty());
+        // Known bit idioms, BUG()'s trap and per-thread interrupt flag code
+        // are lowered later, after optimization. Anything left as assembly
+        // that may touch memory is still refused by the threaded walker.
+        if (assembly && isa<CallInst>(call)) {
+          unsigned bits;
+          std::string code = inlineInstructions(
+              cast<InlineAsm>(call->getCalledOperand())->getAsmString(), bits, f);
+          auto *asm_ = cast<InlineAsm>(call->getCalledOperand());
+          bool bitop = StringRef(code).starts_with("bts ") || StringRef(code).starts_with("btr ") ||
+                       StringRef(code).starts_with("btc ");
+          // A bit operation must name its word as a memory operand. BUG()'s
+          // trap must end the path; a resumable trap (WARN) stays refused.
+          if ((bitop && StringRef(asm_->getConstraintString()).contains("*m")) ||
+              (code == "bt $2,$1 ; sbb $0,$0" &&
+               StringRef(asm_->getConstraintString()).contains(",*m,")) ||
+              (code == "ud2" && isa_and_nonnull<UnreachableInst>(call->getNextNode())) ||
+              flagsOnly(code) || irqFlagsCall(cast<CallInst>(call), code))
+            assembly = false;
+        }
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
+                                      "pthread_attr_init", "pthread_attr_destroy",
+                                      "pthread_attr_setdetachstate", "pthread_attr_setscope",
+                                      "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
+                                      "pthread_attr_setstacksize",
                                       "pthread_key_create", "pthread_key_delete",
                                       "pthread_getspecific", "pthread_setspecific",
-                                      "pthread_mutexattr_init", "pthread_mutexattr_settype",
+                                      "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
                                       "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
                                       "pthread_mutex_destroy", "pthread_cond_init",
                                       "pthread_cond_wait", "pthread_cond_timedwait",
-                                      "pthread_cond_signal", "pthread_cond_broadcast",
+                                      "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
                                       "pthread_barrier_init", "pthread_barrier_wait",
                                       "pthread_barrier_destroy", "pthread_once",
                                       "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
@@ -6914,6 +7365,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   }
   redirectIoctl(*module);
+  if (needsThreadModel(*module))
+    lowerThreadTransfers(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))
     return std::move(e);

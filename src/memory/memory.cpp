@@ -8,6 +8,7 @@
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Support/SaveAndRestore.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
@@ -108,9 +109,30 @@ Term Memory::bytePtr(Term p, uint64_t i) {
   return advance(p, t.bv(i, ptrBits));
 }
 // Each range grows independently, leaving one-past addresses unique.
-// A reused slot already fits its range and advances neither end.
-void Memory::place(const Object &o, Term reused, Term past) {
+// Reuse may extend beyond the original request. The ordered chain
+// separates fresh placements only, so check reused ranges explicitly.
+void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
+  Term reused = o.reused ? o.reused : t.boolean(false);
+  if (!past)
+    past = t.add(b, o.size);
+  if (reuseFreed && firstHeap < objects.size()) {
+    // Deferred placements can occur in either order. Check a pair when
+    // its second layout is bound, including stacks placed after a reuse.
+    for (size_t id = o.reused ? 1 : firstHeap; id < objects.size(); ++id) {
+      const Object &other = objects[id];
+      if (&other == &o || !other.laidOut || (!o.reused && !other.reused)) continue;
+      Term both = t.land(o.exists, other.exists);
+      if (o.kind == Kind::Heap && other.kind == Kind::Heap) {
+        // The threaded walker checks these pairs in schedule order.
+        if (!lifetimes) continue;
+        both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
+      }
+      Term either = other.reused ? t.lor(reused, other.reused) : reused;
+      Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
+      t.addLayout(t.implies(t.land(both, either), separate));
+    }
+  }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   Term empty = emptyHigh;
   Term room, lowPast;
@@ -139,13 +161,10 @@ void Memory::place(const Object &o, Term reused, Term past) {
   } else {
     room = ordinary();
   }
-  Term fresh = t.land(room, t.lnot(t.uaddo(b, o.size)));
-  Term layout = t.lor(reused, fresh);
+  Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
-  if (!past)
-    past = t.add(b, o.size);
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
     lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
@@ -162,7 +181,7 @@ void Memory::ensureLayout(uint64_t id) {
     return;
   Object &o = objects[id];
   o.laidOut = true;
-  place(o, t.boolean(false));
+  place(o);
   if (allBaseRows)
     pinBase(id);
 }
@@ -301,7 +320,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      State *freed) {
+                      State *freed, Term scheduledReuse) {
   rootAddressReads.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
@@ -350,22 +369,20 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   Term obj = t.bv(id, ObjBits);
   if (sizes)
     t.addConstraint(t.eq(t.select(sizes, obj), size));
-  // Keep the vacancy summary in the path state. Each free extends the
-  // capacity array once, rather than rebuilding an offer per old object at
-  // every allocation. A live occupant blocks all offers at its start.
-  bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists);
+  // Allocators may round requests up. The requested size of the old
+  // object does not bound what can be allocated at a vacant start.
+  bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
   if (reuse && !freed)
     throw Unsupported("address-reusing allocation without a lifetime state");
-  Term reused = t.boolean(false);
-  if (reuse) {
+  Term reused = scheduledReuse ? scheduledReuse : t.boolean(false);
+  if (scheduledReuse || reuse) {
+    // Both the SC ledger and the vacancy summary observe heap starts.
     t.publishLayout();
-    Term capacity = t.select(freed->freedCapacity, b);
-    Term need = t.add(t.zext(size, 1), t.bv(1, ptrBits + 1));
-    reused = t.land(t.ule(need, capacity),
-                    t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
-    // The summary observes heap starts, including those of live objects.
-    // Bind their layouts before registering them as possible occupants.
     defer = false;
+  }
+  if (reuse) {
+    reused = t.land(t.select(freed->freedStarts, b),
+                    t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
   }
   if (defer && (!bases || !exposed)) {
     // ensureLayout records this object's place in the chain when its
@@ -375,7 +392,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
-  place(objects.back(), reused, past);
+  if (!t.isFalse(reused)) objects.back().reused = reused;
+  place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
     pinBase(id);
   if (reuse) {
@@ -1046,7 +1064,7 @@ State Memory::initial(bool environment) {
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
-  st.freedCapacity = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ptrBits + 1));
+  st.freedStarts = t.constArray(s.mkBVSort(ptrBits), t.boolean(false));
   st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
   return st;
 }
@@ -1249,38 +1267,40 @@ bool Memory::mayBe(Term root, int64_t v) {
 }
 
 bool Memory::arrayMayBe(Term root, int64_t v) {
-  // A store chain once, from its newest store down to what a cached answer
-  // or its base settles; every array on the way keeps its answer, so the
-  // loads of one memory walk each store once.
-  SmallVector<Term, 32> chain;
-  Term e = root, a, i, x, c, y;
-  std::optional<bool> below;
-  while (true) {
-    if (auto it = arrayMayBeCache.find({e.id(), v}); it != arrayMayBeCache.end()) {
-      below = it->second.second;
-      break;
-    }
-    if (t.stored(e, a, i, x)) {
-      chain.push_back(e);
-      e = a;
+  // Each array is answered after the arrays under its store or choice and
+  // keeps its answer, so the loads of one memory walk each store once. An
+  // explicit stack, not recursion: choices nest once per unrolled iteration,
+  // deeper than the call stack allows.
+  auto known = [&](Term e) -> std::optional<bool> {
+    if (auto it = arrayMayBeCache.find({e.id(), v}); it != arrayMayBeCache.end())
+      return it->second.second;
+    return std::nullopt;
+  };
+  SmallVector<std::pair<Term, bool>, 32> work{{root, false}};
+  while (!work.empty()) {
+    auto [e, ready] = work.back();
+    if (known(e)) {
+      work.pop_back();
       continue;
     }
-    if (Term f = t.filledWith(e))
-      below = mayBe(f, v);
-    else if (t.choice(e, c, x, y))
-      below = arrayMayBe(x, v) || arrayMayBe(y, v);
-    else
-      below = true; // a symbol or lambda: unknown
-    arrayMayBeCache[{e.id(), v}] = {e, *below};
-    break;
+    Term a, i, x, c, y, f;
+    bool stored = t.stored(e, a, i, x);
+    bool choice = !stored && !(f = t.filledWith(e)) && t.choice(e, c, x, y);
+    if (!ready && (stored || choice)) {
+      work.back().second = true;
+      work.push_back({stored ? a : x, false});
+      if (choice)
+        work.push_back({y, false});
+      continue;
+    }
+    work.pop_back();
+    bool r = stored   ? *known(a) || mayBe(x, v)
+             : choice ? *known(x) || *known(y)
+             : f      ? mayBe(f, v)
+                      : true; // a symbol or lambda: unknown
+    arrayMayBeCache[{e.id(), v}] = {e, r};
   }
-  bool r = *below;
-  for (Term n : llvm::reverse(chain)) {
-    t.stored(n, a, i, x);
-    r = r || mayBe(x, v);
-    arrayMayBeCache[{n.id(), v}] = {n, r};
-  }
-  return r;
+  return *known(root);
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
@@ -1482,7 +1502,9 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // No C pointer slot can be recovered from a native FP/vector value.
       return;
     } else if (ty->isIntegerTy(1)) {
-      v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
+      // Extracting an i1 from a packed aggregate (such as the success
+      // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
+      v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
@@ -1800,6 +1822,7 @@ Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
 }
 
 void Memory::setLive(State &st, Term p, bool live) {
+  invalidateSCForwarding(st, p);
   Term obj = object(p);
   uint64_t through = st.deadThrough;
   for (uint64_t id : candidates(p)) {
@@ -1823,10 +1846,8 @@ void Memory::setLive(State &st, Term p, bool live) {
     if (live)
       continue;
     objects[id].possiblyFreed = true;
-    Term old = t.select(st.freedCapacity, base);
-    Term capacity = t.add(t.zext(objects[id].size, 1), t.bv(1, ptrBits + 1));
-    st.freedCapacity = t.store(st.freedCapacity, base,
-        t.ite(t.land(chosen, t.ugt(capacity, old)), capacity, old));
+    Term old = t.select(st.freedStarts, base);
+    st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
   st.deadThrough = through;
   st.dead = t.store(st.dead, obj, t.boolean(!live));
@@ -1849,6 +1870,7 @@ void Memory::markInitialisedObject(State &st, uint64_t o) {
 }
 
 void Memory::markGarbage(State &st, Term p) {
+  invalidateSCForwarding(st, p);
   std::optional<Key> k = key(p);
   if (trackGarbage && k && !st.separate.find({k->first, 0}))
     st.separate.set({k->first, 0},
@@ -2319,6 +2341,7 @@ bool Memory::mayHoldGarbage(uint64_t o) const {
 }
 
 void Memory::own(State &st, Term p, unsigned bits) {
+  invalidateSCForwarding(st, p);
   std::optional<Key> k = key(p);
   if (!k || k->first == 0)
     return;
@@ -2338,6 +2361,7 @@ void Memory::own(State &st, Term p, unsigned bits) {
 }
 
 void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Field> &fields) {
+  invalidateSCForwarding(st, p);
   uint64_t root = key(p)->first;
   unsigned shift = Log2_64(stride);
   Term count = isPowerOf2_64(stride)
@@ -2471,6 +2495,8 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
 
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
                        Iteration iteration) {
+  st.predicateCounts.clear();
+  invalidateSCForwarding(st, first);
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
   if (mapped == first && fieldStorage.count(t.constant(object(first))->getZExtValue()))
     throw Unsupported("field array loop summary with an unresolved offset");
@@ -2594,7 +2620,42 @@ Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
   return {};
 }
 
-void Memory::noteWrite(Term p) {
+void Memory::beginSCForwarding(State &st) {
+  auto marked = std::make_shared<State::SCForwarding>();
+  for (uint64_t id = 1; id < objects.size(); ++id) marked->insert(id);
+  st.scForwardable = std::move(marked);
+}
+
+void Memory::invalidateSCForwarding(State &st, Term p) {
+  if (!st.scForwardable) return;
+  const APInt *id = t.constant(object(p));
+  if (!id) {
+    st.scForwardable.reset(); // An unresolved write may touch any marked object.
+  } else if (st.scForwardable->contains(id->getZExtValue())) {
+    auto marked = std::make_shared<State::SCForwarding>(*st.scForwardable);
+    marked->erase(id->getZExtValue());
+    st.scForwardable = std::move(marked);
+  }
+}
+
+bool Memory::scForwarding(const State &st, Term p) {
+  const APInt *id = t.constant(object(p));
+  return id && st.scForwardable && st.scForwardable->contains(id->getZExtValue());
+}
+
+static std::shared_ptr<const State::SCForwarding> intersectSCForwarding(
+    const State &a, const State &b) {
+  if (a.scForwardable == b.scForwardable) return a.scForwardable;
+  if (!a.scForwardable || !b.scForwardable) return {};
+  auto marked = std::make_shared<State::SCForwarding>();
+  std::set_intersection(a.scForwardable->begin(), a.scForwardable->end(),
+      b.scForwardable->begin(), b.scForwardable->end(),
+      std::inserter(*marked, marked->end()));
+  return marked;
+}
+
+void Memory::noteWrite(State &st, Term p) {
+  invalidateSCForwarding(st, p);
   if (!t.constant(object(p)))
     for (uint64_t o : candidates(p))
       unresolvedWrites.insert(o);
@@ -2905,6 +2966,7 @@ State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool
 }
 
 void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected) {
+  invalidateSCForwarding(st, at);
   if (!projected)
     if (const StructStorage *storage = nonPowerFields(at)) {
       Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
@@ -2983,15 +3045,35 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
   trimKnown(st);
 }
 
+static void mergePredicateCounts(vereda::encode::Terms &t, Term c,
+                                 const State &a, const State &b, State &out) {
+  out.predicateCounts.clear();
+  for (const auto &x : a.predicateCounts) {
+    if (!x.matches(a)) continue;
+    for (const auto &y : b.predicateCounts) {
+      if (x.id != y.id || !y.matches(b) || x.base != y.base ||
+          x.type != y.type || x.stores != y.stores) continue;
+      auto g = x;
+      g.end = t.ite(c, x.end, y.end);
+      g.count = t.ite(c, x.count, y.count);
+      g.valid = t.ite(c, x.valid, y.valid);
+      g.refresh(out);
+      out.predicateCounts.push_back(std::move(g));
+    }
+  }
+}
+
 State Memory::ite(Term c, const State &a0, const State &b0) {
   if (a0.known.same(b0.known)) {
     State r{t.ite(c, a0.data, b0.data), t.ite(c, a0.prov, b0.prov), a0.known,
             mergeSeparate(c, a0, b0)};
     mergeInit(c, a0, b0, r);
+    r.scForwardable = intersectSCForwarding(a0, b0);
     r.dead = t.ite(c, a0.dead, b0.dead);
-    r.freedCapacity = t.ite(c, a0.freedCapacity, b0.freedCapacity);
+    r.freedStarts = t.ite(c, a0.freedStarts, b0.freedStarts);
     r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
     r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
+    mergePredicateCounts(t, c, a0, b0, r);
     return r;
   }
   // Arithmetic-bearing byte choices normally go to the arrays on both
@@ -3053,11 +3135,13 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   State r{t.ite(c, a.data, b.data), t.ite(c, a.prov, b.prov), std::move(known),
           mergeSeparate(c, a, b)};
   mergeInit(c, a, b, r);
+  r.scForwardable = intersectSCForwarding(a, b);
   r.dead = t.ite(c, a.dead, b.dead);
-  r.freedCapacity = t.ite(c, a.freedCapacity, b.freedCapacity);
+  r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
   r.heapLive = t.ite(c, a.heapLive, b.heapLive);
   r.deadThrough = std::max(a.deadThrough, b.deadThrough);
   trimKnown(r);
+  mergePredicateCounts(t, c, a0, b0, r);
   return r;
 }
 
@@ -3071,6 +3155,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
       st = ite(arms[i].first, *arms[i].second, st);
     return st;
   };
+  if (llvm::any_of(arms, [](const auto &a) { return !a.second->predicateCounts.empty(); }))
+    return fallbackPairwise();
   if (arms.size() == 2)
     return ite(arms[1].first, *arms[1].second, *arms[0].second);
 
@@ -3080,9 +3166,10 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   const State &base = *arms[0].second;
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
-    if (s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
+    if (s.scForwardable != base.scForwardable ||
+        s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
         s.deadThrough != base.deadThrough ||
-        s.freedCapacity != base.freedCapacity || s.heapLive != base.heapLive ||
+        s.freedStarts != base.freedStarts || s.heapLive != base.heapLive ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
@@ -3240,6 +3327,7 @@ Term Memory::nonNull(Term root) {
 
 // Bits in memory order: byte i of the store is bits [8i+7, 8i].
 void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
+  invalidateSCForwarding(st, p);
   unsigned n = bits.width() / 8;
   if (std::optional<Key> k = key(p)) {
     // A constant address: the bytes' keys are integers, so no address term
@@ -3259,9 +3347,38 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     writeByte(st, bytePtr(p, i), {t.extract(bits, 8 * i + 7, 8 * i), prov});
 }
 
-void Memory::store(State &st, Term p, Term v, Type *ty) {
+void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner) {
+  std::vector<State::PredicateCount> counts;
+  auto pending = std::exchange(st.predicateCounts, {});
+  for (auto g : pending) {
+    if (!g.matches(st) || !owner || g.type != ty ||
+        !llvm::is_contained(g.stores, owner)) continue;
+    unsigned bytes = dl.getTypeStoreSize(ty).getFixedValue();
+    Term off = t.sub(offset(p), offset(g.base));
+    Term step = t.bv(bytes, ptrBits);
+    Term extends = t.eq(off, g.end);
+    Term aligned = t.eq(t.urem(off, step), t.bv(0, ptrBits));
+    Term next = t.add(g.end, step);
+    g.valid = t.land(g.valid, t.land(t.eq(object(p), object(g.base)),
+                t.land(aligned, t.land(t.ule(off, g.end),
+                       t.lor(t.lnot(extends), t.ugt(next, g.end))))));
+    Term old = load(st, p, ty);
+    auto predicate = [&](Term x) {
+      return t.ite(t.eq(x, t.bv(0, x.width())), t.bv(1, g.count.width()),
+                   t.bv(0, g.count.width()));
+    };
+    g.count = t.add(t.sub(g.count, t.ite(extends, t.bv(0, g.count.width()),
+                                        predicate(old))), predicate(v));
+    g.end = t.ite(extends, next, g.end);
+    counts.push_back(std::move(g));
+  }
+  st.predicateCounts.clear();
+  llvm::scope_exit restoreCounts([&] {
+    for (auto &g : counts) g.refresh(st);
+    st.predicateCounts = std::move(counts);
+  });
   p = nonNull(p);
-  noteWrite(p);
+  noteWrite(st, p);
   // A vector of i1 is its bits, element i in bit i, stored as an integer of
   // its store size, as a bitcast to an integer has it.
   if (auto *vt = dyn_cast<FixedVectorType>(ty); vt && vt->getElementType()->isIntegerTy(1)) {
@@ -3407,6 +3524,10 @@ bool Memory::possibleStores(Term slot, ArrayRef<HeaderStore> stores,
 }
 
 Term Memory::load(State &st, Term p, Type *ty) {
+  llvm::erase_if(st.predicateCounts, [&](const auto &g) { return !g.matches(st); });
+  llvm::scope_exit refreshCounts([&] {
+    for (auto &g : st.predicateCounts) g.refresh(st);
+  });
   p = nonNull(p);
   // Distribute only choices of slots in fixed objects. Other leaves can be
   // pointers reconstructed from a previous load: distributing those again
@@ -3955,10 +4076,14 @@ bool Memory::fillObject(State &st, Term p, Term byte, uint64_t n) {
 }
 
 void Memory::fill(State &st, Term p, Term byte) {
+  st.predicateCounts.clear();
+  invalidateSCForwarding(st, p);
   fill(st, key(p)->first, byte);
 }
 
 void Memory::fill(State &st, uint64_t o, Term byte) {
+  st.predicateCounts.clear();
+  invalidateSCForwarding(st, ptr({o, 0}));
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -4134,6 +4259,7 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
 }
 
 bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
+  st.predicateCounts.clear();
   using U = unsigned __int128;
   if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
     return false;
@@ -4157,6 +4283,7 @@ bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
 }
 
 void Memory::havoc(State &st, Term p, std::optional<uint64_t> n, bool environment) {
+  st.predicateCounts.clear();
   havocWith(st, p, n, t.bv(environment ? EnvProvenance : IntProvenance, ObjBits), true);
 }
 
@@ -4299,6 +4426,8 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
                          ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
                          ArrayRef<Term> callSources) {
+  st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   DenseSet<uint64_t> targets;
   for (Term root : roots) {
     bool unresolved = false;
@@ -4400,8 +4529,8 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
     }
     if (reuseFreed) {
-      st.freedCapacity = t.symbol("history.capacity#" + std::to_string(fresh++),
-                                  s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ptrBits + 1)));
+      st.freedStarts = t.symbol("history.freed#" + std::to_string(fresh++),
+                                s.mkArraySort(s.mkBVSort(ptrBits), s.mkBoolSort()));
       st.heapLive = t.symbol("history.live#" + std::to_string(fresh++),
                              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
     }
@@ -4484,6 +4613,8 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
 }
 
 void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
+  st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   if (ps.empty())
     return;
   // A previous iteration may have skipped the asm, leaving some bytes
@@ -4541,6 +4672,8 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
 
 void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                        llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
+  st.predicateCounts.clear();
+  st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -4653,7 +4786,8 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
 
 void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
                        bool constants) {
-  noteWrite(p);
+  st.predicateCounts.clear();
+  noteWrite(st, p);
   Term c, x, y;
   if (n && t.split(p, c, x, y)) {
     if (int pick = side(c); pick >= 0) {
@@ -4718,6 +4852,8 @@ void Memory::havocWith(State &st, Term p, std::optional<uint64_t> n, Term prov,
 }
 
 void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
+  st.predicateCounts.clear();
+  invalidateSCForwarding(st, ptr({o, 0}));
   if (trackInit)
     markInitialisedObject(st, o);
   if (auto it = fieldStorage.find(o); it != fieldStorage.end())
@@ -4938,7 +5074,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
 }
 
 void Memory::set(State &st, Term p, Term byte, uint64_t n) {
-  noteWrite(p);
+  st.predicateCounts.clear();
+  noteWrite(st, p);
   if (trackInit)
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
@@ -4954,6 +5091,7 @@ void Memory::set(State &st, Term p, Term byte, uint64_t n) {
 }
 
 void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
+  st.predicateCounts.clear();
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
@@ -5191,7 +5329,8 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 }
 
 void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
-  noteWrite(dst);
+  st.predicateCounts.clear();
+  noteWrite(st, dst);
   if (!n || dst == src)
     return;
   if (trackInit)
@@ -5246,9 +5385,10 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
 }
 
 void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t> bound) {
+  st.predicateCounts.clear();
   // As in writeBytes, the null arm cannot write any bytes.
   p = nonNull(p);
-  noteWrite(p);
+  noteWrite(st, p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   State::Cell c{byte, t.bv(IntProvenance, ObjBits)};
@@ -5264,7 +5404,8 @@ void Memory::set(State &st, Term p, Term byte, Term len, std::optional<uint64_t>
 
 void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
                    bool environment) {
-  noteWrite(p);
+  st.predicateCounts.clear();
+  noteWrite(st, p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
   Term bytes =
@@ -5286,6 +5427,7 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
 }
 
 void Memory::runtimePointers(State &st, Term p, Term len) {
+  invalidateSCForwarding(st, p);
   // Words of a fresh array, each null or past the first page, as a fresh
   // outside pointer is (outsideAddress); its bytes, little-endian.
   unsigned w = ptrBits / 8;
@@ -5321,13 +5463,14 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
 }
 
 void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_t> bound) {
+  st.predicateCounts.clear();
   // Match readBytes and writeBytes before enumerating the source and
   // destination objects. A null arm either copies zero bytes or fails
   // the original dereference check. Keeping it here wraps shared memory
   // in another copy even when only a fresh allocation can be written.
   dst = nonNull(dst);
   src = nonNull(src);
-  noteWrite(dst);
+  noteWrite(st, dst);
   if (dst == src)
     return;
   if (trackInit)
@@ -5463,6 +5606,8 @@ std::vector<State::Cell> Memory::eventBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::eventBytes(State &st, Term p, std::vector<State::Cell> bytes) {
+  st.predicateCounts.clear();
+  invalidateSCForwarding(st, p);
   prepare(st, p);
   writeBytes(st, p, std::move(bytes));
 }
@@ -5488,6 +5633,7 @@ std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term len) {
+  invalidateSCForwarding(st, p);
   p = nonNull(p);
   if (len) {
     std::vector<State::Cell> old = readBytes(st, p, bytes.size());
@@ -5568,6 +5714,7 @@ static const Constant *splatElement(const Constant *c, uint64_t &count) {
 
 void Memory::storeConstant(State &st, Term p, const Constant *c,
                            const std::function<Term(const Constant *)> &valueOf) {
+  invalidateSCForwarding(st, p);
   Type *ty = c->getType();
   if (isa<UndefValue>(c)) // also poison: leave the contents nondet
     return;

@@ -18,6 +18,8 @@ int main(void) {
   pthread_t t;
   pthread_mutexattr_init(&a);
   pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK);
+  int kind;
+  if (pthread_mutexattr_gettype(&a, &kind) || kind != PTHREAD_MUTEX_ERRORCHECK) reach_error();
   pthread_mutex_init(&m, &a);
   pthread_mutexattr_destroy(&a);
   pthread_mutex_lock(&m);

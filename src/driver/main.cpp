@@ -20,10 +20,12 @@
 #include "witness/witness.h"
 #include "vereda-version.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
@@ -488,7 +490,9 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
-  std::map<size_t, vereda::walker::Candidates::EntryBound> entryChecks;
+  using EntryBound = vereda::walker::Candidates::EntryBound;
+  std::map<size_t, EntryBound> entryChecks;
+  std::vector<std::pair<const GlobalVariable *, vereda::encode::Term>> entryProbes;
   bool partialInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
@@ -821,6 +825,8 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
+enum class BaseYield { Fold, History, Retry };
+
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
 // A candidate (analysis/candidates.h) whose check fails is dropped, and the
@@ -835,7 +841,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
                                     bool propertyFirst = false,
                                     std::optional<StepInputs> *sample = nullptr,
                                     bool witnessReplay = false,
-                                    function_ref<bool(bool)> advanceBase = {},
+                                    function_ref<bool(BaseYield)> advanceBase = {},
                                     std::vector<InnerRefinement> *hints = nullptr,
                                     unsigned yieldAt = 0) {
   auto stepInfo = [&]() -> raw_ostream & {
@@ -926,7 +932,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // Refining an arbitrary-state transition supplies no base execution.
       // Give the reachable prefix one bound between retries, retaining every
       // step obligation. Only a terminal base verdict can end this step early.
-      if (advance && advanceBase && advanceBase(false))
+      if (advance && advanceBase && advanceBase(BaseYield::Retry))
         return false;
       advance = false;
       if (!retained || !retained->resumable()) {
@@ -989,6 +995,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (tryPartial && initialQuery)
         opts.partialInner = &state.partialInner;
       initialQuery = false;
+      opts.entryProbes = &state.entryProbes;
       opts.entryChecks = &state.entryChecks;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
@@ -1001,11 +1008,20 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       auto onFold = [&](unsigned iteration) {
         if (yieldAt && iteration >= yieldAt) {
           yieldAt = 0;
-          if (advanceBase(true))
+          if (advanceBase(BaseYield::Fold))
             throw BaseFinished{};
         }
       };
-      Error e = yieldAt ? state.walk->advance(k, onFold) : state.walk->advance(k);
+      // A historical read adds an independent value to the arbitrary
+      // state. Give the exact prefix one configured step at each new
+      // load site in the first walk. Repeated visits to a site do not
+      // advance it again. Only a terminal base verdict cancels the step.
+      SmallPtrSet<const Instruction *, 16> historical;
+      auto onHistory = [&](const Instruction *load) {
+        if (historical.insert(load).second && advanceBase(BaseYield::History))
+          throw BaseFinished{};
+      };
+      Error e = yieldAt ? state.walk->advance(k, onFold, onHistory) : state.walk->advance(k);
       yieldAt = 0;
       if (e) {
         unavailable = abstractInner.empty();
@@ -1089,12 +1105,26 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
+      std::vector<const GlobalVariable *> proposed;
+      std::vector<BMCState::EntryBound> rejected;
       auto decideStep = [&](bool exact) {
+        proposed.clear();
+        rejected.clear();
         if (sample)
           sample->reset();
         // If this is an abstract SAT result, the exact retry below
         // discards this model before observing the refined query.
         auto observe = [&](const vereda::checks::Check &check, vereda::solver::Model &model) {
+          // Read the model before the solver scope closes. Refinement
+          // starts over, so only the final model can change the proposals.
+          if (!check.isUnwinding()) {
+            for (auto &[i, key] : state.entryChecks)
+              if (model.reaches(state.checks[i].violated))
+                rejected.push_back(key);
+            for (auto &[global, probe] : state.entryProbes)
+              if (model.reaches(probe))
+                proposed.push_back(global);
+          }
           if (!sample || check.isUnwinding() || state.transition.samples->empty())
             return;
           auto &inputs = sample->emplace();
@@ -1224,11 +1254,24 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (verdict.kind == vereda::solver::Verdict::Violated) {
         auto it = state.entryChecks.find(verdict.check - state.checks.data());
         if (it != state.entryChecks.end()) {
-          stepInfo() << "Dropped unsigned entry bound on " << it->second.second->getName() << "\n";
-          candidates.rejectedEntryBounds.insert(it->second);
+          // The selected check is known to fail even if model lookup
+          // cannot evaluate it. Several invocations can share one key.
+          rejected.push_back(it->second);
+          for (auto key : rejected)
+            if (candidates.rejectedEntryBounds.insert(key).second)
+              stepInfo() << "Dropped unsigned entry bound on " << key.second->getName() << "\n";
           retained.reset();
           continue;
         }
+      }
+      // Try a stronger header only when it excludes a counterexample
+      // to a safety goal. Include the same global in nested transitions
+      // so an inner exit can establish the enclosing preservation check.
+      if (verdict.kind == vereda::solver::Verdict::Violated &&
+          !candidateCheck(verdict.check - state.checks.data()) && !proposed.empty()) {
+        candidates.entryGlobals.insert(proposed.begin(), proposed.end());
+        retained.reset();
+        continue;
       }
       if (state.partialInner) {
         // Only a violated property can end this round early. A safe
@@ -1474,7 +1517,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     return unknown(Twine("incomplete: ") + prefixReason(reason.str()));
   };
   const bool threaded = !sequentialThreadPrefix &&
-                        (deadlockCheck || vereda::walker::hasThreads(*fn.getParent()));
+                        (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
+                         vereda::walker::usesSynchronization(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -1664,7 +1708,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // The thread proof below reads the IR after solving, so a run that may try
   // it keeps the module. It also covers the sequential prefix walk that
   // replaces an unavailable thread encoding.
-  const bool threadProof = vereda::walker::hasThreads(*fn.getParent()) && incrementalBMC &&
+  const bool threadProof = vereda::ir::needsThreadModel(*fn.getParent()) && incrementalBMC &&
                            bound == 1 && property == Property::UnreachCall && !deadlockCheck &&
                            !multiProperty && !dumpSMTToo && invariantMarkers.empty();
   for (const vereda::checks::Check &c : checks) {
@@ -2126,9 +2170,19 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
+  // A closed NORMAL-mutex ownership certificate permits an exact scalar
+  // proof copy. This preserves the sequential simplifications available
+  // before mutex modeling, without assuming that a lock can always return.
+  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
+      !vereda::ir::needsThreadModel(**module) && vereda::walker::usesSynchronization(**module)) {
+    auto proof = CloneModule(**module);
+    if (auto *f = proof->getFunction(entry);
+        f && vereda::walker::eraseTotalSynchronization(*f))
+      *module = std::move(proof);
+  }
   // Sequential candidates can read loop-header memory directly. The
   // thread proof also accounts for intervening writes by other threads.
-  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::walker::hasThreads(**module);
+  const bool sequentialInduction = kInduction && !deadlockCheck && !vereda::ir::needsThreadModel(**module);
   if (kInduction && !sequentialInduction)
     info() << "Threads detected, skipping sequential induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
@@ -2168,14 +2222,23 @@ static int run(int argc, char **argv) {
   }
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
-  const bool threaded = deadlockCheck || vereda::walker::hasThreads(**module);
+  const bool threaded = deadlockCheck || vereda::ir::needsThreadModel(**module);
   if (threaded && !deadlockCheck && property == Property::NoDataRace &&
       vereda::analysis::provesRaceFreedom(*fn)) {
     results();
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
-  if (!threaded && property == Property::Termination) {
+  std::unique_ptr<Module> rankingModule;
+  Function *rankingEntry = fn;
+  bool totalSynchronization = true;
+  if (!threaded && property == Property::Termination &&
+      vereda::walker::usesSynchronization(**module)) {
+    rankingModule = CloneModule(**module);
+    rankingEntry = rankingModule->getFunction(entry);
+    totalSynchronization = vereda::walker::eraseTotalSynchronization(*rankingEntry);
+  }
+  if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
@@ -2223,7 +2286,7 @@ static int run(int argc, char **argv) {
       return proven;
     };
     auto [unbounded, unseen, callback] =
-        vereda::analysis::termination(*fn, proveLoop);
+        vereda::analysis::termination(*rankingEntry, proveLoop);
     if (callback)
       callbackRefusal = unseen;
     else if (!unseen.empty())
@@ -2240,6 +2303,15 @@ static int run(int argc, char **argv) {
     // The walk may still unwind every loop within its bound.
     info() << "Termination not shown without a walk: " << unbounded << "\n";
 
+  }
+
+  // The certificate is a whole-function simulation, so its exact constant
+  // return values are also valid for termination counterexample searches.
+  if (rankingModule && totalSynchronization) {
+    *module = std::move(rankingModule);
+    fn = (*module)->getFunction(entry);
+    if (!witnessFile.empty())
+      witnessInfo = vereda::witness::extractModuleInfo(**module);
   }
 
   std::unique_ptr<Module> checkedModule;
@@ -2645,14 +2717,27 @@ static int run(int argc, char **argv) {
         do {
           bool usedInner = false;
           std::optional<int> baseResult;
-          auto advanceBase = [&](bool duringWalk) {
+          auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
-            progress("Checking base bound k = " + std::to_string(next) +
-                     (duringWalk ? " during inductive walk" : " between inductive retries"));
+            // Keep history-driven progress linear in distinct sites. The
+            // doubling window above also checks the last configured bound.
+            if (reason == BaseYield::History) {
+              // Prefer the prefix while its open cuts have finite bounds
+              // or the saved header test folded to the loop body. A
+              // symbolic exit can make deeper base solves costly.
+              if (!retained || !retained->resumable() ||
+                  (!latestFiniteBase && !retained->walk->foldedContinuation()))
+                return false;
+              next = walked + kStep;
+            }
+            const char *phase = reason == BaseYield::History ? " during historical read" :
+                                reason == BaseYield::Fold ? " during inductive walk" :
+                                                          " between inductive retries";
+            progress("Checking base bound k = " + std::to_string(next) + phase);
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,

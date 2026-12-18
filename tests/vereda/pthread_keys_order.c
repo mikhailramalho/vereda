@@ -1,5 +1,5 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Both orders are permitted. The other key stays set until its own turn.
+// glibc visits a before b. The other key stays set until its own turn.
 #include <assert.h>
 #include <pthread.h>
 
@@ -26,6 +26,6 @@ int main(void) {
   __VERIFIER_assume(pthread_key_create(&b, cleanup) == 0);
   pthread_create(&t, 0, worker, 0);
   pthread_join(t, 0);
-  assert(order == 12 || order == 21);
+  assert(order == 12);
   return 0;
 }

@@ -1,7 +1,7 @@
 // RUN: -m32 --property=termination --unwind 1
 // RUN: -m64 --property=termination --unwind 1
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: no-trace loop remains blocked
+// EXPECT: single thread may remain blocked in pthread_cond_wait
 #include <pthread.h>
 
 pthread_mutex_t m;
