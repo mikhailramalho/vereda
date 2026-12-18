@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp
 // RUN: -m32 --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN:.*invalid shared storage
+// EXPECT: ^VERIFICATION UNKNOWN:.*invalid synchronization, shared storage or initialization
 // NATIVE: UNDEFINED
 #include <pthread.h>
 #include "../concurrency_native.h"

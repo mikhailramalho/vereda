@@ -2582,6 +2582,7 @@ public:
         if (!threadProves(guard, readable))
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
       }
+      threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       // Split on the same address-taken functions as indirect calls. The
@@ -2707,8 +2708,12 @@ public:
       if (const auto *store = dyn_cast<StoreInst>(user);
           store && store->getValueOperand() == value) {
         for (auto [written, address] : threadStores)
-          if (written == store && !is_contained(threadHandles, address))
-            threadHandles.push_back(address);
+          if (written == store) {
+            // Copies can outlive the create path at the destination cell.
+            // Keep their byte protection conservative even for private stores.
+            threadHandleGuards.emplace_back(address, t.boolean(true));
+            if (!is_contained(threadHandles, address)) threadHandles.push_back(address);
+          }
         // The fixed point visits loads of the copied cell. Other fields of
         // the same struct or table can still contain ordinary numeric data.
         continue;
@@ -3650,13 +3655,27 @@ public:
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
       for (Term handle : threadHandles) {
+        Term active = t.boolean(false);
+        for (auto [cell, guard] : threadHandleGuards)
+          if (cell == handle) active = t.lor(active, guard);
+        // Copied identities without a create at this address remain audited
+        // conservatively, including private cells outside the SC ledger.
+        if (none_of(threadHandleGuards, [&](auto entry) { return entry.first == handle; }))
+          active = t.boolean(true);
         if ((access.pointer == handle || indirectHandles.contains(access.inst)) &&
             access.bytes == mem.pointerBits() / 8) continue;
         Term off = mem.offset(access.pointer), begin = mem.offset(handle);
         Term overlap = t.land(t.eq(mem.object(access.pointer), mem.object(handle)),
             t.land(t.ult(off, t.add(begin, t.bv(mem.pointerBits() / 8, mem.pointerBits()))),
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
-        valid = t.land(valid, t.lnot(overlap));
+        // Different symbolic instances of an audited handle access may name
+        // the same whole cell. Partial aliases still cannot expose its bytes.
+        bool handleAccess = seen.contains(access.inst) ||
+            (isa<CallBase>(access.inst) && ir::calledFunction(*cast<CallBase>(access.inst)) &&
+             ir::calledFunction(*cast<CallBase>(access.inst))->getName() == "pthread_create");
+        if (handleAccess && access.bytes == mem.pointerBits() / 8)
+          overlap = t.land(overlap, t.lnot(mem.equal(access.pointer, handle)));
+        valid = t.land(valid, t.lnot(t.land(active, overlap)));
       }
       for (auto [mutex, identity] : mutexObjects)
         if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
@@ -3713,15 +3732,15 @@ public:
     // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
     for (Term condition : llvm::reverse(pointerInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared pointer escape");
     for (Term condition : llvm::reverse(heapInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared heap access");
     for (Term condition : llvm::reverse(handleInvalid))
       rejectInvalid(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid synchronization, shared storage or initialization");
     if (!atomicBalanced)
-      for (Term condition : atomicInvalid) rejectInvalid(condition);
+      for (Term condition : atomicInvalid) rejectInvalid(condition, "invalid atomic end");
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -14925,6 +14944,7 @@ private:
   struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid, handleInvalid;
+  std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
   Term scanArgc;
