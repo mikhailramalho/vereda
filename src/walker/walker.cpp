@@ -10082,8 +10082,8 @@ private:
           threadStandardOutput(c, formatIndex ? c.getArgOperand(0) : nullptr) &&
           threadPrint(c, formatIndex, guard, st))
         return guard;
-        return guard;
       if (decimalScan(c) && threadDecimalScan(c, name, guard, st))
+        return guard;
       if (callee->isDeclaration() &&
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
