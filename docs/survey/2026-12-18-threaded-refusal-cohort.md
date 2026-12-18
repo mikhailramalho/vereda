@@ -28,3 +28,5 @@ reached their expected failures in 8.22 and 7.52 seconds. The incremental
 run of `pthread/stack-2` timed out while walking bound three. A separate
 run with `--unwind 3` reached its expected FALSE_REACH in 9.62 seconds.
 This confirms the original model coverage without changing the verifier.
+
+Follow-up issues: none
