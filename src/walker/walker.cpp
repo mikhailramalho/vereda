@@ -532,6 +532,35 @@ public:
     preparePrefixPolynomials(m);
   }
 
+  // Forward addresses, rather than scalar data constraints. Inspect only
+  // reachable prefix blocks and direct callees; a spawn ends a prefix path.
+  // Continuing callers of a spawning callee is conservative for this
+  // optimization's demand test and does not change program exploration.
+  static bool prefixPointerLoads(Function &entry) {
+    SmallVector<BasicBlock *, 16> work{&entry.getEntryBlock()};
+    SmallPtrSet<BasicBlock *, 32> seen;
+    while (!work.empty()) {
+      BasicBlock *bb = work.pop_back_val();
+      if (!seen.insert(bb).second) continue;
+      bool spawned = false;
+      for (Instruction &i : *bb) {
+        if (auto *load = dyn_cast<LoadInst>(&i); load && load->getType()->isPointerTy())
+          return true;
+        if (auto *call = dyn_cast<CallBase>(&i))
+          if (Function *callee = ir::calledFunction(*call)) {
+            if (callee->getName() == "pthread_create") {
+              spawned = true;
+              break;
+            }
+            if (!callee->isDeclaration()) work.push_back(&callee->getEntryBlock());
+          }
+      }
+      if (!spawned)
+        for (BasicBlock *next : successors(bb)) work.push_back(next);
+    }
+    return false;
+  }
+
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
@@ -581,7 +610,6 @@ public:
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       findSharedLocals(m);
-      threadInitial = st;
       // Each worker enters with a copy of threadInitial, never its creator's
       // current state. The copies may use the same object number only when
       // no pointer to one can be observed by a different thread.
@@ -602,6 +630,13 @@ public:
           if (!fn.isDeclaration()) atomicBalanced &= balancedAtomicFunction(fn);
     }
     mainArguments(f, st);
+    // Runtime argument objects are initial memory too. Prefix forwarding
+    // and the SC ledger must observe the same initialized bytes.
+    if (threads || mutexOnly) {
+      forwardPrefix = threads && prefixPointerLoads(f);
+      if (forwardPrefix) mem.beginSCForwarding(st);
+      threadInitial = st;
+    }
     errnoObject = m.getNamedGlobal("__vereda_errno");
     for (GlobalVariable &g : m.globals())
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
@@ -1758,16 +1793,26 @@ public:
         if (!inserted && it->second != value) it->second = {};
       }
     }
+    // Before the first spawn, only marked objects have matching shadow and
+    // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
+    // Keep all events for foreign reads and lifetime checks.
+    bool prefix = forwardPrefix && !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
+        (write || (ty->isPointerTy() && mem.scForwarding(st, p)));
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
-    auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
-    if (write && isa<StoreInst>(i))
-      if (Term tag = copiedProvenance.lookup(i.getOperand(0)))
-        bytes.front().prov = tag;
+    auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
+                                  : std::vector<memory::State::Cell>(n);
+    Term copiedTag = write && isa<StoreInst>(i) ? copiedProvenance.lookup(i.getOperand(0)) : Term{};
+    if (copiedTag) bytes.front().prov = copiedTag;
+    if (write && prefix && !copiedTag) {
+      // The store's invalidation can be discharged only for this exact ledger
+      // write. A copied provenance override differs from temporary's bytes.
+      temporary.scForwardable = st.scForwardable;
+    }
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
-      Term v = write ? t.concat(bytes[b].prov, bytes[b].data)
-                     : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
+      Term v = (write || prefix) ? t.concat(bytes[b].prov, bytes[b].data)
+                                : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
       size_t index = events.events.size();
       concurrency::Event e{write ? concurrency::Event::Write : concurrency::Event::Read,
                            trace.thread, index, guard, trace.clock,
@@ -1777,7 +1822,11 @@ public:
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
     }
-    if (write) return value;
+    if (write) {
+      if (prefix) st = std::move(temporary);
+      return value;
+    }
+    if (prefix) return mem.load(st, p, ty);
     mem.eventBytes(temporary, p, std::move(bytes));
     Term decoded = mem.load(temporary, p, ty);
     if (ty->isPointerTy()) {
@@ -1793,6 +1842,9 @@ public:
   }
 
   Term threadAtomicRead(Instruction &i, Term p, Type *ty, Term guard, memory::State &st) {
+    // RMW updates are recorded in the event ledger, not the byte shadow.
+    // Stop forwarding before observing the first such operation.
+    prefixMemoryInvalid = true;
     return enc.fromBits(threadAccess(i, p, ty, {}, false, guard, st), ty);
   }
 
@@ -2977,12 +3029,20 @@ public:
 
     // A pointer read from shared memory is decoded symbolically. For a
     // direct lifecycle use, require each read to select an audited global
-    // handle cell. Check this after SC read-from constraints are available.
+    // cell or an earlier create in heap storage. A heap node may contain
+    // arbitrary bytes until the create actually writes its handle.
     SmallPtrSet<const Instruction *, 4> indirectHandles;
     for (const auto &op : lifecycle) {
       auto *load = dyn_cast<LoadInst>(op.call->getArgOperand(0));
-      if (!load || seen.contains(load) || !load->hasOneUse() ||
-          !load->getType()->isIntegerTy(mem.pointerBits()))
+      if (!load || !load->hasOneUse() || !load->getType()->isIntegerTy(mem.pointerBits()) ||
+          indirectHandles.contains(load))
+        continue;
+      // A list traversal can load the first node directly and subsequent
+      // nodes through next. Audit every dynamic instance of the same load.
+      if (seen.contains(load) &&
+          (threadHeap.empty() || none_of(threadLoads, [&](auto entry) {
+            return entry.first == load && !is_contained(threadHandles, entry.second);
+          })))
         continue;
       if (any_of(threadLoads, [&](auto entry) {
             return entry.first == load && any_of(threadLocals, [&](auto local) {
@@ -3000,12 +3060,27 @@ public:
           auditCell(load, handle);
           cells.push_back(handle);
         }
-      if (cells.empty()) continue;
+      if (cells.empty() && (threadHeap.empty() || handleCreates.empty())) continue;
       for (const auto &access : threadMemoryAdmission) {
         if (access.inst != load) continue;
         Term matches = t.boolean(false);
         for (Term cell : cells)
           matches = t.lor(matches, mem.equal(access.pointer, cell));
+        // The exact-cell audit above excludes other writes to heap
+        // handles. The shared access checks below still prove bounds,
+        // lifetime and absence of overlapping writes through aliases.
+        if (!threadHeap.empty()) {
+          Term heapCell = t.boolean(false), created = t.boolean(false);
+          for (const auto &heap : threadHeap)
+            heapCell = t.lor(heapCell, t.eq(mem.object(access.pointer), mem.object(heap.pointer)));
+          for (const auto &create : handleCreates) {
+            Term same = mem.equal(access.pointer, create.pointer);
+            if (t.isFalse(same)) continue;
+            Term before = t.land(create.guard, t.ult(create.clock, access.clock));
+            created = t.lor(created, t.land(same, before));
+          }
+          matches = t.lor(matches, t.land(heapCell, created));
+        }
         synchronizationInvalid.push_back(t.land(access.guard, t.lnot(matches)));
         indirectHandles.insert(load);
         seen.insert(load);
@@ -3348,6 +3423,7 @@ public:
   }
 
   bool resumable() const { return stopped.has_value(); }
+  bool foldedContinuation() const { return stopped && stopped->foldedContinuation; }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
   void iterate(const BasicBlock &header, std::vector<Transition> &out, ArrayRef<Function *> pure) {
@@ -3528,7 +3604,9 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback) {
+  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
+               function_ref<void(const Instruction *)> history) {
+    SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
     if (opts.induction)
@@ -4736,6 +4814,10 @@ private:
         Term reached = anyGuard(in->second);
         if (!t.isFalse(reached)) {
           finished = false;
+          // The next iteration is unconditional relative to the header.
+          // This only schedules base work. Keep the full unwind obligation.
+          if (ownsCheckpoint)
+            stopped->foldedContinuation = reached == stopped->guard;
           unwound(Unwound::Loop, fi.loopNumber.lookup(l), loopLocation(l), reached, l);
           boundUnwinding(fi, l);
         }
@@ -6994,7 +7076,7 @@ private:
             // The marker stays in the frame across suspended test calls.
             bool checkpointed = canCheckpoint(reached);
             if (checkpointed)
-              checkpoint(frame, l, i);
+              checkpoint(frame, l, i, nullptr, reached);
             else if (!stopped && !t.isFalse(reached))
               truncatedInner = true;
             frame.iteration[l] = i;
@@ -13303,6 +13385,7 @@ private:
       if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
         Term old = mem.historical(p);
         if (!t.isFalse(old)) {
+          if (onHistory) onHistory(l);
           Term any = l->getType()->isPointerTy() ? mem.headerPointer()
                                                  : enc.fresh(l->getType(), "history.read");
           value = t.ite(old, any, value);
@@ -14169,6 +14252,7 @@ private:
   }
 
   function_ref<void(unsigned)> onFold;
+  function_ref<void(const Instruction *)> onHistory;
   Options opts;
   encode::Encoder &enc;
   memory::Memory &mem;
@@ -14190,6 +14274,7 @@ private:
     uint64_t pathCuts = 0;
     Loop *loop = nullptr;
     unsigned iteration = 0;
+    bool foldedContinuation = false;
     CallBase *call = nullptr;
     Term guard;
     memory::State mem;
@@ -14264,6 +14349,8 @@ private:
   Term scanArgc;
   DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
+  bool forwardPrefix = false;
+  bool prefixMemoryInvalid = false;
   memory::State threadInitial;
   SmallVector<Term, 4> threadLocalGlobals;
   std::optional<memory::State> threadExitState;
@@ -14447,11 +14534,16 @@ bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();
 }
 
-Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold) {
+bool Incremental::foldedContinuation() const {
+  return resumable() && impl->walk.foldedContinuation();
+}
+
+Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
+                           function_ref<void(const Instruction *)> onHistory) {
   if (impl->historicalRefusal)
     return Error::success();
   try {
-    impl->walk.advance(impl->entry, bound, onFold);
+    impl->walk.advance(impl->entry, bound, onFold, onHistory);
     impl->walk.finishLeaks();
     impl->walk.report();
   } catch (const HistoricalObservationRefused &) {
