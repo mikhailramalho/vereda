@@ -861,6 +861,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
           if (!seen.insert(value).second)
             continue;
           add(value);
+          // A constant has no use list of its own; it is a leaf.
+          if (isa<Constant>(value))
+            continue;
           for (const User *u : value->users())
             if (auto *cmp = dyn_cast<ICmpInst>(u)) {
               add(cmp->getOperand(0));

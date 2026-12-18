@@ -1856,24 +1856,26 @@ static void settleOverflowChecks(Module &m) {
     // the array formulas and can make solving much more expensive. Keep
     // pointer predicates opaque during integer settling, as keepNullChoices
     // does for library arguments in the earlier combining pass.
-    SmallVector<CallInst *, 8> pointers;
+    SmallSetVector<Function *, 2> keeps;
     for (Instruction &i : make_early_inc_range(instructions(f)))
       if (auto *cmp = dyn_cast<ICmpInst>(&i);
           cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
         auto *type = cast<PointerType>(cmp->getOperand(0)->getType());
         auto keep = m.getOrInsertFunction(
             ("__vereda_keep_settle_pointer." + Twine(type->getAddressSpace())).str(), type, type);
-        auto *call = IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)});
-        pointers.push_back(call);
-        cmp->setOperand(0, call);
+        cmp->setOperand(0, IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)}));
+        keeps.insert(cast<Function>(keep.getCallee()));
       }
     passes.run(f, fam);
-    for (CallInst *call : pointers) {
-      Function *keep = call->getCalledFunction();
-      call->replaceAllUsesWith(call->getArgOperand(0));
-      call->eraseFromParent();
-      if (keep->use_empty())
-        keep->eraseFromParent();
+    // The passes delete the calls in the blocks they remove: find the rest
+    // through their callee's uses, not through pointers to the calls.
+    for (Function *keep : keeps) {
+      for (User *user : make_early_inc_range(keep->users())) {
+        auto *call = cast<CallInst>(user);
+        call->replaceAllUsesWith(call->getArgOperand(0));
+        call->eraseFromParent();
+      }
+      keep->eraseFromParent();
     }
   }
 }
@@ -5888,11 +5890,9 @@ static void redirectIoctl(Module &m) {
     }
 }
 
-// Without threads a thread-local
-// variable's address is the variable's own (#760).
+// The walker resolves the global in the executing thread's memory state.
+// It checks for address escape before using this representation with threads.
 static void dropThreadLocalAddresses(Module &m) {
-  if (Function *create = m.getFunction("pthread_create"); create && !create->use_empty())
-    return;
   for (Function &f : m)
     if (f.getIntrinsicID() == Intrinsic::threadlocal_address)
       for (User *u : make_early_inc_range(f.users())) {
@@ -6649,15 +6649,79 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (callee && callee->isDeclaration() && threadByteModel(name))
           call->addFnAttr(Attribute::NoBuiltin);
         // Preserve the declared pthread storage extent before InstCombine
-        // lowers field GEPs to byte offsets. Only this typed case can skip
-        // an unused default initialization in a pre-spawn query.
-        if (call && call->arg_size() == 2 &&
-            (name == "pthread_mutex_init" || name == "pthread_cond_init")) {
+        // lowers field GEPs to byte offsets. The same extent also lets a
+        // pre-spawn query skip an unused default initialization.
+        if (call && call->arg_size() >= 1 &&
+            (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
-          StringRef expected = name == "pthread_mutex_init" ? "pthread_mutex_t" : "pthread_cond_t";
-          if (type && type->hasName() && type->getName().ends_with(expected)) {
-            uint64_t size = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
-            uint64_t align = module->getDataLayout().getABITypeAlign(type).value();
+          StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
+          auto libraryType = [&](StructType *candidate) {
+            return candidate && candidate->hasName() &&
+                (candidate->getName() == ("union." + expected).str() ||
+                 candidate->getName() == ("struct." + expected).str());
+          };
+          // Opaque pointers to malloc storage need not retain a typed GEP.
+          // Recover the ABI type from the module instead of guessing a host
+          // size. Reject ambiguous layouts rather than choosing one.
+          if (!libraryType(type)) {
+            type = nullptr;
+            for (StructType *candidate : module->getIdentifiedStructTypes()) {
+              if (!libraryType(candidate) ||
+                  !candidate->isSized()) continue;
+              if (type && (module->getDataLayout().getTypeAllocSize(type) !=
+                           module->getDataLayout().getTypeAllocSize(candidate) ||
+                           module->getDataLayout().getABITypeAlign(type) !=
+                           module->getDataLayout().getABITypeAlign(candidate))) {
+                type = nullptr;
+                break;
+              }
+              type = candidate;
+            }
+          }
+          uint64_t size = 0, align = 0;
+          {
+            // A declaration using opaque pointers may leave no LLVM struct.
+            // Its source typedef still records sizeof in debug information.
+            DebugInfoFinder finder;
+            finder.processModule(*module);
+            for (DIType *dt : finder.types()) {
+              if (dt->getName() != expected) continue;
+              while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
+              if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
+              uint64_t bytes = dt->getSizeInBits() / 8;
+              // An omitted composite alignment can be conservatively
+              // reconstructed from its members. Packed records may be
+              // over-aligned here, which only restricts admission.
+              SmallPtrSet<DIType *, 16> visiting;
+              std::function<uint64_t(DIType *)> alignment = [&](DIType *part) -> uint64_t {
+                if (!part || !visiting.insert(part).second) return 1;
+                if (part->getAlignInBits()) return part->getAlignInBits() / 8;
+                if (auto *d = dyn_cast<DIDerivedType>(part)) return alignment(d->getBaseType());
+                if (auto *c = dyn_cast<DICompositeType>(part)) {
+                  uint64_t result = alignment(c->getBaseType());
+                  for (DINode *element : c->getElements())
+                    if (auto *member = dyn_cast<DIType>(element))
+                      result = std::max(result, alignment(member));
+                  return result;
+                }
+                unsigned bits = part->getSizeInBits();
+                return bits ? module->getDataLayout().getABITypeAlign(
+                    IntegerType::get(ctx, bits)).value() : 1;
+              };
+              uint64_t required = alignment(dt);
+              if (size && size != bytes) { size = 0; break; }
+              size = bytes;
+              align = required;
+            }
+          }
+          if (type && type->isSized()) {
+            uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
+            if (size && size != moduleSize)
+              throw Unsupported("conflicting pthread type extents");
+            size = moduleSize;
+            align = module->getDataLayout().getABITypeAlign(type).value();
+          }
+          if (size && align) {
             call->setMetadata("vereda.pthread-init-align", MDNode::get(ctx,
                 ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(ctx), align))));
             call->setMetadata("vereda.pthread-init-size", MDNode::get(ctx,
@@ -6672,19 +6736,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_exit",
+             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
                                       "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
                                       "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
                                       "pthread_attr_setstacksize",
                                       "pthread_key_create", "pthread_key_delete",
                                       "pthread_getspecific", "pthread_setspecific",
-                                      "pthread_mutexattr_init", "pthread_mutexattr_settype",
+                                      "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
                                       "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
                                       "pthread_mutex_unlock", "pthread_mutex_trylock",
                                       "pthread_mutex_destroy", "pthread_cond_init",
                                       "pthread_cond_wait", "pthread_cond_timedwait",
-                                      "pthread_cond_signal", "pthread_cond_broadcast",
+                                      "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
                                       "pthread_barrier_init", "pthread_barrier_wait",
                                       "pthread_barrier_destroy", "pthread_once",
                                       "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",

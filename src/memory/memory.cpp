@@ -1250,38 +1250,40 @@ bool Memory::mayBe(Term root, int64_t v) {
 }
 
 bool Memory::arrayMayBe(Term root, int64_t v) {
-  // A store chain once, from its newest store down to what a cached answer
-  // or its base settles; every array on the way keeps its answer, so the
-  // loads of one memory walk each store once.
-  SmallVector<Term, 32> chain;
-  Term e = root, a, i, x, c, y;
-  std::optional<bool> below;
-  while (true) {
-    if (auto it = arrayMayBeCache.find({e.id(), v}); it != arrayMayBeCache.end()) {
-      below = it->second.second;
-      break;
-    }
-    if (t.stored(e, a, i, x)) {
-      chain.push_back(e);
-      e = a;
+  // Each array is answered after the arrays under its store or choice and
+  // keeps its answer, so the loads of one memory walk each store once. An
+  // explicit stack, not recursion: choices nest once per unrolled iteration,
+  // deeper than the call stack allows.
+  auto known = [&](Term e) -> std::optional<bool> {
+    if (auto it = arrayMayBeCache.find({e.id(), v}); it != arrayMayBeCache.end())
+      return it->second.second;
+    return std::nullopt;
+  };
+  SmallVector<std::pair<Term, bool>, 32> work{{root, false}};
+  while (!work.empty()) {
+    auto [e, ready] = work.back();
+    if (known(e)) {
+      work.pop_back();
       continue;
     }
-    if (Term f = t.filledWith(e))
-      below = mayBe(f, v);
-    else if (t.choice(e, c, x, y))
-      below = arrayMayBe(x, v) || arrayMayBe(y, v);
-    else
-      below = true; // a symbol or lambda: unknown
-    arrayMayBeCache[{e.id(), v}] = {e, *below};
-    break;
+    Term a, i, x, c, y, f;
+    bool stored = t.stored(e, a, i, x);
+    bool choice = !stored && !(f = t.filledWith(e)) && t.choice(e, c, x, y);
+    if (!ready && (stored || choice)) {
+      work.back().second = true;
+      work.push_back({stored ? a : x, false});
+      if (choice)
+        work.push_back({y, false});
+      continue;
+    }
+    work.pop_back();
+    bool r = stored   ? *known(a) || mayBe(x, v)
+             : choice ? *known(x) || *known(y)
+             : f      ? mayBe(f, v)
+                      : true; // a symbol or lambda: unknown
+    arrayMayBeCache[{e.id(), v}] = {e, r};
   }
-  bool r = *below;
-  for (Term n : llvm::reverse(chain)) {
-    t.stored(n, a, i, x);
-    r = r || mayBe(x, v);
-    arrayMayBeCache[{n.id(), v}] = {n, r};
-  }
-  return r;
+  return *known(root);
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
