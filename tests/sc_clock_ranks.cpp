@@ -13,6 +13,34 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // Equal writes permit an existence check, but a disabled store and
+  // the read side of an RMW cannot initialize the cell.
+  for (bool initialized : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), value = t.bv(7, 32);
+    auto read = t.symbol("read", s.mkBVSort(32));
+    auto enabled = t.symbol("enabled", s.mkBoolSort());
+    if (initialized)
+      ledger.initial = {{x, t.bv(0, 32), 32}};
+    auto a = t.symbol("a", s.mkBVSort(64)), b = t.symbol("b", s.mkBVSort(64));
+    auto c = t.symbol("c", s.mkBVSort(64));
+    ledger.events = {{Event::Write, 0, 0, enabled, a, x, value, 32},
+                     {Event::Write, 0, 1, t.boolean(true), c, x, value, 32},
+                     {Event::RMW, 1, 1, t.boolean(true), b, x, value, 32}};
+    ledger.events.back().readValue = read;
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto written = t.lor(t.land(enabled, t.ult(a, b)), t.ult(c, b));
+    auto expected = t.ite(written, t.eq(read, value),
+                          initialized ? t.eq(read, t.bv(0, 32)) : t.boolean(false));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+    for (auto guard : {written, t.land(t.lnot(enabled), t.ult(b, c)), t.ult(b, a)})
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(guard)})) ==
+             (initialized || guard == written ? camada::CheckResult::SAT
+                                               : camada::CheckResult::UNSAT));
+  }
   // A foreign instruction can occur on either side of one scheduling
   // step, even when the release is disabled, but never in its interior.
   for (bool complete : {false, true}) {

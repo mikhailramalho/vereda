@@ -170,7 +170,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   struct Cell {
     std::vector<size_t> accesses;
     bool shared = false;
-    Term written, value;
+    Term written, value, common;
+    size_t stores = 0;
   };
   std::unordered_map<const void *, Cell> memory, sync;
   std::vector<Cell *> cells(events.size());
@@ -190,6 +191,13 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (first.thread != e.thread || first.width != e.width ||
           events[cell.accesses.back()].clock == e.clock)
         cell.shared = true;
+    }
+    if (e.kind == Event::Write || e.kind == Event::RMW) {
+      if (!cell.stores)
+        cell.common = e.value;
+      else if (cell.common != e.value)
+        cell.common = {};
+      ++cell.stores;
     }
     cells[i] = &cell;
     cell.accesses.push_back(i);
@@ -230,6 +238,31 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (r.kind == Event::Write)
       continue;
+    // When every store agrees, only the existence of a preceding store
+    // matters. A read with no such store must still match initialization.
+    // In particular an uninitialized cell cannot supply an arbitrary value.
+    if (cell.stores > 1 && cell.common && cell.common.width() == r.width) {
+      Term initial = r.initialValue ? matches(r.initialValue) : t.boolean(false);
+      if (!r.memory)
+        for (const auto &init : ledger.initial)
+          if (init.object == r.object && init.width == r.width)
+            initial = t.lor(initial, matches(init.value));
+      if (initial == matches(cell.common)) {
+        require(r.guard, initial);
+        continue;
+      }
+      Term written = t.boolean(false);
+      for (size_t j : cell.accesses) {
+        const auto &w = events[j];
+        if (w.kind != Event::Write && w.kind != Event::RMW) continue;
+        bool local = w.thread == r.thread;
+        if (local && (j >= i || w.clock == r.clock)) continue;
+        Term enabled = t.land(w.guard, alias(r, w));
+        written = t.lor(written, local ? enabled : t.land(enabled, precedes(w, r)));
+      }
+      require(r.guard, t.ite(written, matches(cell.common), initial));
+      continue;
+    }
     Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
                                   t.solver().mkBVSort(clockBits)), 64 - clockBits);
     Term choices = t.boolean(false);
