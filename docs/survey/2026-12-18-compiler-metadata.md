@@ -110,3 +110,5 @@ Each IR row gives the exit code, SV-COMP verdict if selected, check count
 when printed, direct calls to numbered scale functions, and median total
 seconds. The source rows give the exit code and verdict. Results cover
 these small LP64 probes and the named properties only.
+
+Follow-up issues: #2212
