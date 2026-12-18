@@ -68,4 +68,43 @@ checks are not verified. The full inventory outside the regex
 was not rerun.
 
 
+## Address-only forwarding cost correction (2026-12-18)
+
+Scalar prefix substitution changed the SC formula without simplifying later
+memory addresses. This made admission SAT queries inside the walk
+(`src/walker/walker.cpp:2884`) and final solving more expensive, despite fewer
+SC read variables. At bound 3, series3 walk/solve times were 86.14/61.04 s on
+main, 168.20/105.70 s before the correction, and 86.39/61.02 s afterwards.
+For queue_ok at bound 15 they were 4.67/108.58, 2.96/144.65, and 4.17/109.04 s.
+
+Forwarding now applies to pointer loads only (`src/walker/walker.cpp:1552`).
+A pure prefix CFG/direct-callee scan (`src/walker/walker.cpp:415`) stops each
+path at a spawn; without a candidate pointer load, no agreement marks or
+shadow updates are built. This only restricts an existing optimization;
+the agreement invariant and SC encoding are unchanged. It uses no bounds,
+resource thresholds or task identifiers.
+
+| Task | Main | Before correction | Corrected | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| popl20-more-buffer-series3 | 152.32 s | 286.55 s | 152.56 s | FALSE_REACH |
+| queue_ok | 131.84 s | 166.32 s | 132.22 s | TRUE |
+
+At bound 1 the corrected SMT is byte-identical to main for both tasks.
+Main/before/corrected SC read-byte variable counts are 312/288/312 for
+series3 and 60/51/60 for queue_ok. Ranked SC clocks are 216/215/216 and
+40/40/40; source selectors are 326/326/326 and 62/62/62. Candidate source-clock
+equalities, including initialization, are 1486/1486/1486 and 226/224/226.
+These counts use the compressed scheduling clocks and the dumped source
+selectors (`src/concurrency/sc.cpp:233`), rather than treating each byte as
+an independent scheduling event.
+
+The named no-data-race/list-entry gains remain correct, as do 13 of the 14
+additional property checks; the remaining memory-safety run times out on
+both the before and corrected branches at 60 seconds. The requested vereda
+subset has zero failures (786 checks), and the full suite has zero failures
+across four partitions: 7953 passed and 129 skipped, covering all 8082
+selected checks once. Imported malloc test 12 passes; 02, 05 and 17 remain
+UNKNOWN on both supplied main and this branch, failing their unchanged
+EXPECT lines. No storage-admission changes were attempted.
+
 Follow-up issues: none

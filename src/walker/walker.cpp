@@ -408,6 +408,35 @@ public:
     preparePrefixPolynomials(m);
   }
 
+  // Forward addresses, rather than scalar data constraints. Inspect only
+  // reachable prefix blocks and direct callees; a spawn ends a prefix path.
+  // Continuing callers of a spawning callee is conservative for this
+  // optimization's demand test and does not change program exploration.
+  static bool prefixPointerLoads(Function &entry) {
+    SmallVector<BasicBlock *, 16> work{&entry.getEntryBlock()};
+    SmallPtrSet<BasicBlock *, 32> seen;
+    while (!work.empty()) {
+      BasicBlock *bb = work.pop_back_val();
+      if (!seen.insert(bb).second) continue;
+      bool spawned = false;
+      for (Instruction &i : *bb) {
+        if (auto *load = dyn_cast<LoadInst>(&i); load && load->getType()->isPointerTy())
+          return true;
+        if (auto *call = dyn_cast<CallBase>(&i))
+          if (Function *callee = ir::calledFunction(*call)) {
+            if (callee->getName() == "pthread_create") {
+              spawned = true;
+              break;
+            }
+            if (!callee->isDeclaration()) work.push_back(&callee->getEntryBlock());
+          }
+      }
+      if (!spawned)
+        for (BasicBlock *next : successors(bb)) work.push_back(next);
+    }
+    return false;
+  }
+
   void entry(Function &f) {
     if (opts.induction) {
       inductionLoop = nullptr;
@@ -469,7 +498,8 @@ public:
     // Runtime argument objects are initial memory too. Prefix forwarding
     // and the SC ledger must observe the same initialized bytes.
     if (threads) {
-      mem.beginSCForwarding(st);
+      forwardPrefix = prefixPointerLoads(f);
+      if (forwardPrefix) mem.beginSCForwarding(st);
       threadInitial = st;
     }
     errnoObject = m.getNamedGlobal("__vereda_errno");
@@ -1519,8 +1549,8 @@ public:
     // Before the first spawn, only marked objects have matching shadow and
     // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
     // Keep all events for foreign reads and lifetime checks.
-    bool prefix = !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
-        (write || mem.scForwarding(st, p));
+    bool prefix = forwardPrefix && !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
+        (write || (ty->isPointerTy() && mem.scForwarding(st, p)));
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
@@ -13390,6 +13420,7 @@ private:
   std::vector<Term> synchronizationInvalid;
   Function *threadMain = nullptr;
   Term threadAttempt;
+  bool forwardPrefix = false;
   bool prefixMemoryInvalid = false;
   memory::State threadInitial;
   struct TimedPointer { Term pointer, guard, clock; };
