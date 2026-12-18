@@ -30,6 +30,7 @@ inline StringOperation stringOperation(llvm::StringRef name) {
 // range summary would be available.
 inline bool threadByteModel(llvm::StringRef name) {
   return llvm::StringSwitch<bool>(name)
+      .Cases({"__vereda_thread_memcpy", "__vereda_thread_memmove", "__vereda_thread_memset"}, true)
       .Cases({"memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero"}, true)
       .Cases({"strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, true)
       .Default(false);

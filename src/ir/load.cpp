@@ -5563,11 +5563,11 @@ static void normalizeRecursiveReturns(Function &f) {
       calls.push_back(c);
   bool changed = false;
   for (CallInst *call : calls) {
-    auto *branch = dyn_cast_or_null<BranchInst>(call->getNextNode());
-    if (!branch || !branch->isUnconditional())
+    auto *branch = dyn_cast_or_null<UncondBrInst>(call->getNextNode());
+    if (!branch)
       continue;
     BasicBlock *pred = call->getParent();
-    BasicBlock *block = branch->getSuccessor(0);
+    BasicBlock *block = branch->getSuccessor();
     SmallPtrSet<BasicBlock *, 8> visited;
     DenseMap<Value *, Value *> forwarded;
     ReturnInst *result = nullptr;
@@ -5581,7 +5581,7 @@ static void normalizeRecursiveReturns(Function &f) {
       }
       for (auto [phi, v] : incoming)
         forwarded[phi] = v;
-      Instruction *term = block->getFirstNonPHI();
+      Instruction *term = &*block->getFirstNonPHIIt();
       if (auto *ret = dyn_cast<ReturnInst>(term)) {
         Value *v = ret->getReturnValue();
         auto it = forwarded.find(v);
@@ -5591,15 +5591,15 @@ static void normalizeRecursiveReturns(Function &f) {
           result = ret;
         break;
       }
-      auto *next = dyn_cast<BranchInst>(term);
-      if (!next || !next->isUnconditional())
+      auto *next = dyn_cast<UncondBrInst>(term);
+      if (!next)
         break;
       pred = block;
-      block = next->getSuccessor(0);
+      block = next->getSuccessor();
     }
     if (!result)
       continue;
-    BasicBlock *successor = branch->getSuccessor(0);
+    BasicBlock *successor = branch->getSuccessor();
     auto *ret = ReturnInst::Create(f.getContext(),
                                   call->getType()->isVoidTy() ? nullptr : call,
                                   branch->getIterator());
@@ -5767,6 +5767,17 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     for (StringRef name : {"memcpy", "memmove", "memset"})
       if (Function *model = models->getFunction(name))
         model->deleteBody();
+  // An intrinsic still has LLVM transfer semantics when the program
+  // supplies its own C function. Give just these calls a separate model.
+  for (StringRef name : {"memcpy", "memmove", "memset"}) {
+    std::string alias = ("__vereda_thread_" + name).str();
+    Function *decl = m.getFunction(alias);
+    Function *model = models->getFunction(name);
+    if (!decl || !decl->isDeclaration() || !model || !model->isMaterializable()) continue;
+    if (Error e = model->materialize()) return e;
+    ValueToValueMapTy values;
+    CloneFunction(model, values)->setName(alias);
+  }
   // A program calling a library function with a signature lowerCalls cannot
   // convert (double remainder(double), ESBMC's github_10007) calls a
   // function of its own, not the model, which stays unlinked so the call
@@ -6689,6 +6700,80 @@ static void witnessBits(Module &m, WitnessBits &bits) {
   }
 }
 
+// Use the same byte models as explicit calls for ordinary address-space
+// memory intrinsics, including copies introduced by InstCombine.
+static void lowerThreadTransfers(Module &m) {
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f))) {
+      auto *op = dyn_cast<MemIntrinsic>(&i);
+      if (!op || op->getDestAddressSpace() ||
+          op->getLength()->getType()->getIntegerBitWidth() >
+              m.getDataLayout().getPointerSizeInBits())
+        continue;
+      bool fill = isa<MemSetInst>(op);
+      if (!fill && (!isa<MemTransferInst>(op) || cast<MemTransferInst>(op)->getSourceAddressSpace()))
+        continue;
+      StringRef name = fill ? "memset" : isa<MemMoveInst>(op) ? "memmove" : "memcpy";
+      std::string alias;
+      if (Function *decl = m.getFunction(name); decl && !decl->isDeclaration()) {
+        alias = ("__vereda_thread_" + name).str();
+        if (Function *other = m.getFunction(alias); other && !other->isDeclaration())
+          continue;
+        name = alias;
+      }
+      IRBuilder<> b(op);
+      Value *arg = op->getArgOperand(1);
+      if (fill) arg = b.CreateZExt(arg, b.getInt32Ty());
+      Type *size = b.getIntPtrTy(m.getDataLayout());
+      auto fn = m.getOrInsertFunction(name, b.getPtrTy(), b.getPtrTy(), arg->getType(), size);
+      b.CreateCall(fn, {op->getRawDest(), arg, b.CreateZExtOrTrunc(op->getLength(), size)});
+      op->eraseFromParent();
+    }
+}
+
+// Split a whole aggregate access before marking shared operations volatile.
+// Separate LLVM instructions give each field its own SC clock, object offset
+// and pointer provenance. GEP uses the target layout and skips padding.
+static void splitThreadAggregate(Instruction &i) {
+  auto *store = dyn_cast<StoreInst>(&i);
+  auto *load = dyn_cast<LoadInst>(&i);
+  if (!store && !load) return;
+  Type *root = store ? store->getValueOperand()->getType() : load->getType();
+  if (!root->isAggregateType()) return;
+  IRBuilder<> b(&i);
+  Value *base = store ? store->getPointerOperand() : load->getPointerOperand();
+  Value *value = store ? store->getValueOperand() : PoisonValue::get(root);
+  SmallVector<unsigned, 8> path;
+  SmallVector<Value *, 8> indices{b.getInt32(0)};
+  unsigned budget = 65536;
+  auto visit = [&](auto &self, Type *ty) -> void {
+    if (!budget-- || path.size() > 256)
+      throw Unsupported("threaded aggregate too large to scalarize");
+    if (ty->isAggregateType()) {
+      auto *st = dyn_cast<StructType>(ty);
+      uint64_t count = st ? st->getNumElements() : ty->getArrayNumElements();
+      for (unsigned j = 0; j < count; ++j) {
+        path.push_back(j);
+        indices.push_back(b.getInt32(j));
+        self(self, st ? st->getElementType(j) : ty->getArrayElementType());
+        indices.pop_back();
+        path.pop_back();
+      }
+      return;
+    }
+    Value *p = b.CreateGEP(root, base, indices);
+    if (store)
+      b.CreateAlignedStore(b.CreateExtractValue(value, path), p, Align(1), store->isVolatile());
+    else {
+      Value *v = b.CreateAlignedLoad(ty, p, Align(1), load->isVolatile());
+      value = b.CreateInsertValue(value, v, path);
+    }
+  };
+  visit(visit, root);
+  if (load) load->replaceAllUsesWith(value);
+  i.eraseFromParent();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -6713,28 +6798,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // and writes using single-thread C assumptions. Locals still use mem2reg.
   if (Function *create = module->getFunction("pthread_create");
       create && !create->use_empty()) {
-    // Route ordinary address-space memory intrinsics through the same
-    // byte models as explicit calls before scalar optimizations run.
     for (Function &f : *module)
-      for (Instruction &i : make_early_inc_range(instructions(f))) {
-        auto *op = dyn_cast<MemIntrinsic>(&i);
-        if (!op || op->getDestAddressSpace() ||
-            op->getLength()->getType()->getIntegerBitWidth() >
-                module->getDataLayout().getPointerSizeInBits())
-          continue;
-        bool fill = isa<MemSetInst>(op);
-        if (!fill && (!isa<MemTransferInst>(op) || cast<MemTransferInst>(op)->getSourceAddressSpace()))
-          continue;
-        StringRef name = fill ? "memset" : isa<MemMoveInst>(op) ? "memmove" : "memcpy";
-        if (Function *decl = module->getFunction(name); decl && !decl->isDeclaration()) continue;
-        IRBuilder<> b(op);
-        Value *arg = op->getArgOperand(1);
-        if (fill) arg = b.CreateZExt(arg, b.getInt32Ty());
-        Type *size = b.getIntPtrTy(module->getDataLayout());
-        auto fn = module->getOrInsertFunction(name, b.getPtrTy(), b.getPtrTy(), arg->getType(), size);
-        b.CreateCall(fn, {op->getRawDest(), arg, b.CreateZExtOrTrunc(op->getLength(), size)});
-        op->eraseFromParent();
-      }
+      for (Instruction &i : make_early_inc_range(instructions(f)))
+        splitThreadAggregate(i);
+    lowerThreadTransfers(*module);
     // Preserve atomic function boundaries through inlining and optimization.
     auto begin = module->getOrInsertFunction("__VERIFIER_atomic_begin", Type::getVoidTy(ctx));
     auto end = module->getOrInsertFunction("__VERIFIER_atomic_end", Type::getVoidTy(ctx));
@@ -7146,6 +7213,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     }
   }
   redirectIoctl(*module);
+  if (Function *create = module->getFunction("pthread_create"); create && !create->use_empty())
+    lowerThreadTransfers(*module);
   if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck, floatCastOverflowCheck,
                            alignmentCheck, derefCheck, entry))
     return std::move(e);
