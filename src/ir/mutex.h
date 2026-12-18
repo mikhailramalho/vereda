@@ -1,4 +1,4 @@
-// Stage ir: recognize statically initialized POSIX mutex and rwlock storage.
+// Stage ir: recognize POSIX synchronization storage.
 #pragma once
 
 #include <llvm/ADT/SmallPtrSet.h>
@@ -7,6 +7,43 @@
 #include <llvm/IR/Module.h>
 
 namespace vereda::ir {
+// Check the source typedef against the extent of the entire storage object.
+inline bool syncTypedef(const llvm::DIType *type, llvm::StringRef typedefName,
+                        llvm::TypeSize bits, bool allowWrapper = false) {
+  using namespace llvm;
+  bool found = false;
+  SmallPtrSet<const DIType *, 8> seen;
+  while (type && seen.insert(type).second) {
+    if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
+      if (found) break;
+      if (!allowWrapper) return false;
+      if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
+          wrapper->getElements().size() != 1)
+        return false;
+      auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
+      if (!member || member->getTag() != dwarf::DW_TAG_member ||
+          member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
+        return false;
+      type = member->getBaseType();
+      continue;
+    }
+    auto *derived = dyn_cast<DIDerivedType>(type);
+    if (!derived) return false;
+    switch (derived->getTag()) {
+    case dwarf::DW_TAG_typedef:
+      found |= derived->getName() == typedefName;
+      break;
+    case dwarf::DW_TAG_const_type:
+    case dwarf::DW_TAG_volatile_type:
+      break;
+    default:
+      return false;
+    }
+    type = derived->getBaseType();
+  }
+  return found && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() == bits;
+}
+
 // A constant initializer can give a global an anonymous LLVM aggregate.
 // Follow aliases, qualifiers and wrappers occupying one whole object.
 inline bool globalMutex(const llvm::GlobalVariable &g,
@@ -27,37 +64,8 @@ inline bool globalMutex(const llvm::GlobalVariable &g,
   g.getDebugInfo(vars);
   if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
   const DIType *type = vars.front()->getVariable()->getType();
-  bool mutex = false;
-  SmallPtrSet<const DIType *, 8> seen;
-  while (type && seen.insert(type).second) {
-    if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
-      if (mutex) break;
-      if (wrapper->getTag() != dwarf::DW_TAG_structure_type ||
-          wrapper->getElements().size() != 1)
-        return false;
-      auto *member = dyn_cast<DIDerivedType>(wrapper->getElements()[0]);
-      if (!member || member->getTag() != dwarf::DW_TAG_member ||
-          member->getOffsetInBits() || member->getSizeInBits() != type->getSizeInBits())
-        return false;
-      type = member->getBaseType();
-      continue;
-    }
-    auto *derived = dyn_cast<DIDerivedType>(type);
-    if (!derived) return false;
-    switch (derived->getTag()) {
-    case dwarf::DW_TAG_typedef:
-      mutex |= derived->getName() == typedefName;
-      break;
-    case dwarf::DW_TAG_const_type:
-    case dwarf::DW_TAG_volatile_type:
-      break;
-    default:
-      return false;
-    }
-    type = derived->getBaseType();
-  }
-  return mutex && isa_and_nonnull<DICompositeType>(type) && type->getSizeInBits() ==
-      g.getParent()->getDataLayout().getTypeAllocSizeInBits(g.getValueType());
+  return syncTypedef(type, typedefName, g.getParent()->getDataLayout().getTypeAllocSizeInBits(
+      g.getValueType()), /*allowWrapper=*/true);
 }
 
 inline bool defaultMutex(const llvm::GlobalVariable &g) {

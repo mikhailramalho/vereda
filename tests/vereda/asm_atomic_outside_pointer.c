@@ -1,6 +1,8 @@
 // A kernel atomic through a pointer from outside the program, here
 // `current`, a per-cpu read that gives a nondet pointer, cannot reach the
 // lock counter below, whose address the program never gives out (#137).
+// The pointer is tested for null, which the xchg's operand is checked for
+// as a C access is (#2225).
 // RUN: -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void __VERIFIER_assert(int);
@@ -20,7 +22,9 @@ static long xchg(long *p, long v) {
 }
 
 int main(void) {
-  xchg(&get_current()->state, 1);
+  struct task *t = get_current();
+  if (t)
+    xchg(&t->state, 1);
   __VERIFIER_assert(locked == 0);
   return 0;
 }
