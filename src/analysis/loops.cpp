@@ -225,6 +225,63 @@ static ValueToSCEVMapTy finalValues(ScalarEvolution &se, const Loop *l, APInt co
   return state;
 }
 
+// Compose a polynomial inner value with a non-wrapping affine count.
+// Finite differences give its Newton coefficients without introducing symbolic
+// division in the outer index. Count coefficients may be symbolic invariants.
+class CompletedPolynomial : public SCEVRewriteVisitor<CompletedPolynomial> {
+  const Loop *outer;
+
+public:
+  CompletedPolynomial(ScalarEvolution &se, const Loop *outer)
+      : SCEVRewriteVisitor(se), outer(outer) {}
+  const SCEV *visitAddRecExpr(const SCEVAddRecExpr *expr) {
+    const SCEV *rewritten = SCEVRewriteVisitor::visitAddRecExpr(expr);
+    auto *ar = dyn_cast<SCEVAddRecExpr>(rewritten);
+    if (!ar || !ar->getType()->isIntegerTy() || ar->isAffine() ||
+        !outer->contains(ar->getLoop()) || ar->getLoop() == outer)
+      return rewritten;
+    const SCEV *count = SE.getBackedgeTakenCount(ar->getLoop());
+    auto *c = dyn_cast<SCEVAddRecExpr>(count);
+    if (!c || c->getLoop() != outer || !c->isAffine())
+      return rewritten;
+    for (const SCEV *op : drop_begin(ar->operands()))
+      if (!SE.isLoopInvariant(op, outer))
+        return rewritten;
+    unsigned degree = ar->getNumOperands() - 1;
+    unsigned width = std::max<unsigned>(SE.getTypeSizeInBits(count->getType()),
+                                        SE.getTypeSizeInBits(ar->getType()));
+    // Binomial polynomials of degree d modulo 2^w have period dividing
+    // 2^(w+d). Extra bits preserve division by the powers of two in d!,
+    // including samples beyond the actual loop's nonnegative count domain.
+    auto *sampleType = IntegerType::get(count->getType()->getContext(), width + degree + 1);
+    // Extending the recurrence requires SCEV to prove no unsigned count
+    // wrap over the outer loop. A cast left outside means refusal.
+    auto *extended = dyn_cast<SCEVAddRecExpr>(SE.getZeroExtendExpr(count, sampleType));
+    if (!extended || extended->getLoop() != outer || !extended->isAffine())
+      return rewritten;
+    SmallVector<const SCEV *, 8> samples;
+    SmallVector<SCEVUse, 8> coefficients, operands;
+    // The starting value may be the unsolved outer accumulator. Keep it
+    // outside the composed recurrence so the caller can subtract it.
+    operands.push_back(SE.getZero(sampleType));
+    for (const SCEV *op : drop_begin(ar->operands()))
+      operands.push_back(SE.getTruncateOrZeroExtend(op, sampleType));
+    for (unsigned i = 0; i <= degree; ++i) {
+      const SCEV *n = extended->evaluateAtIteration(SE.getConstant(sampleType, i), SE);
+      samples.push_back(SE.getTruncateOrZeroExtend(
+          SCEVAddRecExpr::evaluateAtIteration(operands, n, SE), ar->getType()));
+    }
+    while (!samples.empty()) {
+      coefficients.push_back(samples.front());
+      for (unsigned i = 1; i < samples.size(); ++i)
+        samples[i - 1] = SE.getMinusSCEV(samples[i], samples[i - 1]);
+      samples.pop_back();
+    }
+    return SE.getAddExpr(ar->getStart(),
+                         SE.getAddRecExpr(coefficients, outer, SCEV::FlagAnyWrap));
+  }
+};
+
 // SCEV builds no AddRec for a header phi whose back-edge value is an inner
 // loop's LCSSA phi. Evaluating that value at l's scope completes the inner
 // loops, with their own recurrences substituted; when it is the phi plus a
@@ -245,7 +302,15 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
       auto *u = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
       if (!phi.getType()->isIntegerTy() || !u || u->getValue() != &phi || found.contains(&phi))
         continue;
-      const SCEV *next = se.getSCEVAtScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+      Value *back = phi.getIncomingValueForBlock(l->getLoopLatch());
+      while (auto *exitPhi = dyn_cast<PHINode>(back)) {
+        if (exitPhi->getNumIncomingValues() != 1)
+          break;
+        back = exitPhi->getIncomingValue(0);
+      }
+      const SCEV *next = se.getSCEV(back);
+      next = CompletedPolynomial(se, l).visit(next);
+      next = se.getSCEVAtScope(next, l);
       next = SCEVParameterRewriter::rewrite(
           se.getSCEVAtScope(SCEVParameterRewriter::rewrite(next, se, found), l), se, found);
       const SCEV *step = se.getMinusSCEV(next, u);
