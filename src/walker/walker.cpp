@@ -618,7 +618,7 @@ public:
           return true;
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *callee = ir::calledFunction(*call)) {
-            if (callee->getName() == "pthread_create") {
+            if (ir::hasLibrarySemantics(*callee) && callee->getName() == "pthread_create") {
               spawned = true;
               break;
             }
@@ -10441,6 +10441,9 @@ private:
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
                         " with a mismatched signature at " + ir::location(c).display());
     StringRef name = ir::libraryName(*callee);
+    // A spelling alone does not give a program-defined function library
+    // semantics. Keep this gate shared by threaded dispatch and its prefix.
+    const bool library = ir::hasLibrarySemantics(*callee);
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
     auto cutThreadPrefix = [&](StringRef why) {
@@ -10449,9 +10452,9 @@ private:
     };
     // Before spawn the ordinary sequential semantics is exact. Do not
     // invent results for unsupported pthread operations (notably TLS).
-    if (opts.sequentialThreadPrefix && name.starts_with("sem_"))
+    if (opts.sequentialThreadPrefix && library && name.starts_with("sem_"))
       return cutThreadPrefix("execution beyond unsupported call " + name.str());
-    if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
+    if (opts.sequentialThreadPrefix && library && name.starts_with("pthread_")) {
       bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
       if (init && c.use_empty() && c.arg_size() == 2 &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
@@ -10485,17 +10488,17 @@ private:
       return cutThreadPrefix("execution beyond unsupported call " + name.str());
     }
 
-    if (opts.sequentialThreadPrefix && name.starts_with("__VERIFIER_atomic_"))
+    if (opts.sequentialThreadPrefix && library && name.starts_with("__VERIFIER_atomic_"))
       return cutThreadPrefix("execution beyond verifier atomic marker or missing body");
 
     // Library summaries may read bytes without emitting LLVM loads.
-    if (opts.sequentialThreadPrefix && !prefixOpaqueObjects.empty())
+    if (opts.sequentialThreadPrefix && library && !prefixOpaqueObjects.empty())
       for (Value *arg : c.args())
         if (!name.starts_with("__vereda_check_") && arg->getType()->isPointerTy() &&
             prefixOpaque(enc.value(arg)))
           return cutThreadPrefix("opaque pthread storage passed to " + name.str());
 
-    if (name == "__vereda_unsupported_concurrency") {
+    if (library && name == "__vereda_unsupported_concurrency") {
       if (threads)
         throw Unsupported("excluded operation in threaded program at " + ir::location(c).display());
       return guard;
@@ -10512,7 +10515,7 @@ private:
       }
       return guard;
     }
-    if (name == "__vereda_threaded") {
+    if (library && name == "__vereda_threaded") {
       enc.bind(&c, t.bv(threads ? 1 : 0, 32));
       return guard;
     }
@@ -10557,16 +10560,16 @@ private:
         enc.bind(&c, enc.fresh(c.getType(), "abstract_sync_result"));
       return guard;
     }
-    if ((threads || mutexOnly) && name == "__vereda_mutex_init")
+    if ((threads || mutexOnly) && library && name == "__vereda_mutex_init")
       return mutexCall(c, "pthread_mutex_init", guard, st);
     if (mutexOnly && callee->isDeclaration() &&
         (name.starts_with("pthread_mutex_") || name.starts_with("pthread_mutexattr_")))
       return threadCall(c, name, guard, st);
-    if (mutexOnly && (name.starts_with("__vereda_sync_cond_") ||
+    if (mutexOnly && library && (name.starts_with("__vereda_sync_cond_") ||
         is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal",
                                 "pthread_cond_broadcast", "pthread_cond_destroy"}, name)))
       return otherSyncCall(c, name, guard, st);
-    if (threads) {
+    if (threads && library) {
       if (callee->isDeclaration() && name.starts_with("__vereda_unknown_target")) {
         // A shared function pointer gets its value only after SC reads
         // are linked. Reject the encoding if any prefix reaches this arm.

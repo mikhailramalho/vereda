@@ -79,7 +79,7 @@ namespace vereda::ir {
 
 bool needsThreadModel(const Module &module) {
   const Function *spawn = module.getFunction("pthread_create");
-  if (spawn && !spawn->use_empty()) return true;
+  if (spawn && hasLibrarySemantics(*spawn) && !spawn->use_empty()) return true;
   // pthread_exit runs key destructors even when main is the only thread.
   // An ordinary return from main ends the process without that cleanup.
   auto used = [&](StringRef name) {
@@ -7106,7 +7106,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         // Preserve the declared pthread storage extent before InstCombine
         // lowers field GEPs to byte offsets. The same extent also lets a
         // pre-spawn query skip an unused default initialization.
-        if (call && call->arg_size() >= 1 &&
+        if (call && callee && hasLibrarySemantics(*callee) && call->arg_size() >= 1 &&
             (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
           StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
@@ -7210,7 +7210,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         }
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
-            (name.starts_with("pthread_") &&
+            (callee && hasLibrarySemantics(*callee) && name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
                                       "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
@@ -7228,8 +7228,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                       "pthread_barrier_destroy", "pthread_once",
                                       "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
                                       "pthread_rwlock_unlock"}, name)) ||
-            is_contained<StringRef>({"realloc", "alloca",
-                                     "__VERIFIER_nondet_memory"}, name))
+            (callee && hasLibrarySemantics(*callee) &&
+             is_contained<StringRef>({"realloc", "alloca",
+                                     "__VERIFIER_nondet_memory"}, name)))
           unsupported.push_back(&i);
       }
     }
