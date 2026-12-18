@@ -3203,10 +3203,13 @@ public:
       for (const GlobalVariable &global : load->getModule()->globals())
         if (mem.globalIfAny(&global) &&
             mem.object(mem.globalIfAny(&global)) == mem.object(address) &&
-            global.hasInitializer() &&
-            !t.isTrue(t.eq(mem.load(threadInitial, address, load->getType()),
-                           t.bv(0, load->getType()->getIntegerBitWidth()))))
-          throw Unsupported("numeric pthread handle initializer");
+            global.hasInitializer()) {
+          Term zero = t.eq(mem.load(threadInitial, address, load->getType()),
+                           t.bv(0, load->getType()->getIntegerBitWidth()));
+          // Initial bytes may remain array reads rather than fold to zero.
+          // Prove the admission condition after all SC constraints are added.
+          if (!t.isTrue(zero)) handleInvalid.push_back(t.lnot(zero));
+        }
     };
     for (auto [load, address] : threadLoads)
       if (seen.contains(load)) auditCell(load, address);
