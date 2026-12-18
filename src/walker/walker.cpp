@@ -1582,6 +1582,7 @@ public:
     Term pointer, guard, clock;
     unsigned owner;
     SmallVector<std::pair<Term, Term>, 2> ends;
+    Term rooted = {};
   };
   DenseSet<const AllocaInst *> sharedSites;
   std::vector<ThreadStack> sharedStack;
@@ -2400,16 +2401,14 @@ public:
         }
       }
     }
-    // Declared globals hold roots only in pointer slots. Decode their
-    // final data and provenance with the same rules as an ordinary load.
+    // Decode the final bytes of globals and suspended shared stack slots.
+    // A foreign write may have replaced the pointer in the owner's frame.
     auto *ty = PointerType::get(threadMain->getContext(), 0);
-    for (const GlobalVariable &g : threadMain->getParent()->globals()) {
-      if (!g.hasInitializer() || g.isConstant() || g.isThreadLocal()) continue;
-      Term base = mem.global(&g);
+    auto sharedRoots = [&](Term base, Type *type, Term live) {
       if (none_of(bytes, [&](const FinalByte &b) {
             return !t.isFalse(t.eq(mem.object(base), mem.object(b.address)));
-          })) continue;
-      for (Term slot : mem.rootSlots(base, g.getValueType())) {
+          })) return;
+      for (Term slot : mem.rootSlots(base, type)) {
         memory::State snapshot = threadInitial;
         auto cells = mem.eventBytes(snapshot, slot, mem.pointerBits() / 8);
         Term changed = t.boolean(false);
@@ -2425,16 +2424,21 @@ public:
         }
         if (t.isFalse(changed)) continue;
         mem.eventBytes(snapshot, slot, std::move(cells));
-        root(changed, mem.load(snapshot, slot, ty));
+        root(t.land(live, changed), mem.load(snapshot, slot, ty));
       }
-    }
+    };
+    for (const GlobalVariable &g : threadMain->getParent()->globals())
+      if (g.hasInitializer() && !g.isConstant() && !g.isThreadLocal())
+        sharedRoots(mem.global(&g), g.getValueType(), t.boolean(true));
+    for (const auto &local : sharedStack)
+      if (local.rooted) sharedRoots(local.pointer, nullptr, local.rooted);
     Term lost = mem.untracked(graph);
     Term known = t.land(complete, t.lnot(partial));
     auto loc = ir::location(*threadMain->getEntryBlock().begin());
     claim(checks::Property::MemoryLeak, loc, "dereference failure: forgotten memory", "", 0,
           t.land(known, lost), {threadMain, &leakCheck});
-    // Live frames of interrupted threads may still own an otherwise
-    // untracked allocation. Shared reachability alone can prove safety.
+    // Suspended frames supply only proven roots. If some allocation is
+    // still untracked, an unrecovered root could invalidate a leak report.
     claim(checks::Property::Unwinding, loc, "threaded memtrack requires intact pointers", "", 0,
           t.land(ended, partial), {threadMain, &threadPointers});
     claim(checks::Property::Unwinding, loc, "threaded memtrack requires suspended roots", "", 0,
@@ -8999,13 +9003,14 @@ private:
                                  guard, trace.clock, {}, {}, 0, trace.size()});
       }
       if (isa<CallBase>(inst)) st.predicateCounts.clear();
+      Term arrival = guard;
       if (threads && !isa<PHINode>(inst)) {
         threadInstruction(inst, guard);
         mem.setContext(guard);
       }
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
         if (trackExitRoots)
-          updateNamedRoot(frame, rec, guard);
+          updateNamedRoot(frame, rec, arrival);
         if (const CachedDbgAssign *a = cachedDbgAssign(rec)) {
           if (Term v = traceValue(a->value))
             trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
@@ -9017,6 +9022,13 @@ private:
       }
       if (isa<PHINode>(inst))
         continue;
+      // An SC prefix can stop immediately before this instruction. Its
+      // operands and active frames still exist, including a pending return.
+      if (!workers.empty() && opts.property == Property::ValidMemSafety && arrival != guard) {
+        mem.setContext(arrival);
+        captureLeakRoots(frame, inst, st, t.land(arrival, t.lnot(guard)), nullptr, true);
+        mem.setContext(guard);
+      }
       if (opts.induction && mem.hasHistory() && !coversHistory(inst)) {
         // A site can have several live or dangling generations. Never use
         // equality of summary tags as equality of concrete objects, or the
@@ -9054,7 +9066,17 @@ private:
       if (inst.isTerminator())
         terminator(frame, inst, guard, st);
       else if (auto *c = dyn_cast<CallBase>(&inst)) {
+        Term entered = guard;
         guard = call(frame, *c, guard, st);
+        // A blocking operation can stop after the instruction was entered
+        // but before it returned. Its caller still owns the same roots.
+        if (!workers.empty() && opts.property == Property::ValidMemSafety && guard != entered) {
+          const Function *f = ir::calledFunction(*c);
+          if (f && is_contained<StringRef>({"pthread_mutex_lock", "pthread_rwlock_rdlock",
+                  "pthread_rwlock_wrlock", "sem_wait", "__vereda_sync_once_enter",
+                  "__vereda_sync_barrier_resume"}, f->getName()))
+            captureLeakRoots(frame, inst, st, t.land(entered, t.lnot(guard)), nullptr, true);
+        }
         if (pendingCall || t.isFalse(guard))
           break;
         mem.setContext(guard); // the callee's blocks set their own
@@ -12458,7 +12480,7 @@ private:
   // Main's return has no active-frame roots. Recursive frames or pointer-valued
   // aggregates that cannot be recovered conservatively suppress the check.
   Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
-                        Term guard, memory::Memory::LeakGraph *graph) {
+                        Term guard, memory::Memory::LeakGraph *graph, bool suspended = false) {
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
       if (threads) {
         if (!stackRoots.empty()) return t.boolean(false);
@@ -12476,7 +12498,7 @@ private:
         return mem.untracked(st, roots, stackRoots);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
-    bool returning = isa<ReturnInst>(inst);
+    bool returning = !suspended && isa<ReturnInst>(inst);
     if (returning && stack.size() == 1)
       return capture({}, {});
     std::vector<Term> roots;
@@ -12494,10 +12516,24 @@ private:
     auto addLocals = [&](const Frame &f) {
       for (auto [p, live] : f.leakLocals) {
         if (threads) {
+          // Shared storage has an SC history, not a private snapshot.
+          if (!privateAddress(p)) {
+            for (auto &local : sharedStack)
+              if (local.pointer == p) {
+                Term held = t.land(guard, t.land(live, local.guard));
+                local.rooted = local.rooted ? t.lor(local.rooted, held) : held;
+              }
+            continue;
+          }
           memory::State snapshot = st;
-          for (Term slot : mem.rootSlots(p))
-            threadExitRoots.emplace_back(t.land(guard, live),
-                mem.load(snapshot, slot, PointerType::get(inst.getContext(), 0)));
+          for (Term slot : mem.rootSlots(p)) {
+            Term held = t.land(guard, live);
+            if (suspended)
+              held = t.land(held, mem.isInitialised(snapshot, slot, mem.pointerBits() / 8));
+            if (!t.isFalse(held))
+              threadExitRoots.emplace_back(held,
+                  mem.load(snapshot, slot, PointerType::get(inst.getContext(), 0)));
+          }
         } else
           stackRoots.push_back(t.ite(live, p, mem.null()));
       }
@@ -12551,7 +12587,8 @@ private:
           if (auto *phi = dyn_cast<PHINode>(user))
             b = phi->getIncomingBlock(u);
           return reach.count(b) || any_of(at, [&](const Instruction *i) {
-                   return i->getParent() == b && (isa<PHINode>(user) || i->comesBefore(user));
+                   return i->getParent() == b && (isa<PHINode>(user) || i->comesBefore(user) ||
+                       (suspended && i == &inst && user == i));
                  });
         });
       };
@@ -12565,11 +12602,11 @@ private:
       for (const Value *v : values.pointers) {
         Type *ty = v->getType();
         Term p = enc.bound(v);
-        if (!p || !(named.count(v) || usedAfter(*v)))
+        if (!p || ((suspended || !named.count(v)) && !usedAfter(*v)))
           continue;
         // A binding from another path or an earlier iteration need not
         // describe the value at this suspension point.
-        if (opts.induction) {
+        if (opts.induction || suspended) {
           if (auto *def = dyn_cast<Instruction>(v)) {
             auto &fi = info(*const_cast<Function *>(f));
             const Loop *loop = fi.li.getLoopFor(def->getParent());
@@ -12941,7 +12978,10 @@ private:
         auto bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
         Term initialized = mem.isInitialised(st, p, bytes);
         if (!t.isTrue(initialized)) {
+          Term before = guard;
           guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
+          if (!workers.empty() && opts.property == Property::ValidMemSafety)
+            captureLeakRoots(frame, inst, st, t.land(before, t.lnot(guard)), nullptr, true);
           mem.setContext(guard);
         }
         threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
