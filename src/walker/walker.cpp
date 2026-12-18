@@ -886,7 +886,7 @@ public:
   SyncObject *synchronizationObject(CallBase &c, Term p, StringRef family, bool init,
                                     Term guard, memory::State &st) {
     bool once = family == "once", cond = family == "pthread_cond_t";
-    if (cond) p = heapSyncPointer(p, guard);
+    if (cond) p = heapSyncPointer(p, guard, true);
     const APInt *object = t.constant(mem.object(p)), *offset = t.constant(mem.offset(p));
     if (!object || !offset || (!cond && !offset->isZero()))
       throw Unsupported("synchronization needs resolved whole-object storage");
@@ -1095,8 +1095,8 @@ public:
   }
 
   // A checked allocation may still be an ite between null and the
-  // allocation. Resolve it only if the guard proves one exact address.
-  Term heapSyncPointer(Term p, Term guard) {
+  // allocation. Require proof of the exact address now or in the SC audit.
+  Term heapSyncPointer(Term p, Term guard, bool published) {
     if (threadHeap.empty() || (t.constant(mem.object(p)) && t.constant(mem.offset(p))))
       return p;
     auto offset = single(mem.offset(p), guard, true);
@@ -1105,6 +1105,27 @@ public:
         Term candidate = mem.advance(heap.pointer, t.bv(*offset, mem.pointerBits()));
         if (threadProves(guard, t.eq(p, candidate))) return candidate;
       }
+    // A pointer loaded from shared memory has no fixed value until all
+    // read-from constraints are available. Use a recorded pointer store as
+    // a candidate only, and audit the actual address under the call guard.
+    // This also covers a constant field displacement from the loaded base.
+    if (published && threads) {
+      auto it = pointerLoads.find(mem.object(p).id());
+      if (it != pointerLoads.end()) {
+        auto [loaded, stored] = it->second;
+        Term ok, yes, no;
+        if (t.choice(stored, ok, yes, no) && no == mem.null())
+          stored = yes;
+        Term candidate = t.substitute(p, loaded, stored);
+        if (t.constant(mem.offset(candidate)) &&
+            any_of(threadHeap, [&](const auto &h) {
+              return mem.object(h.pointer) == mem.object(candidate);
+            })) {
+          synchronizationInvalid.push_back(t.land(guard, t.lnot(t.eq(p, candidate))));
+          return candidate;
+        }
+      }
+    }
     return p;
   }
 
@@ -1133,7 +1154,9 @@ public:
   Term mutexCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
       throw Unsupported("invalid mutex signature");
-    Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard);
+    // Later operations already split over all registered mutex addresses.
+    Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard,
+                                   name == "pthread_mutex_init");
     if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
       return resolvedMutexCall(c, name, pointer, guard, st);
     // Finite symbolic identities are split by pointer equality. Pointer
@@ -1762,7 +1785,14 @@ public:
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
-    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value, trace.clock);
+    if (write && ty->isPointerTy()) {
+      threadPointers.emplace_back(guard, value, trace.clock);
+      // Conflicting stores to this slot give no unique heap candidate.
+      if (!threadHeap.empty()) {
+        auto [it, inserted] = pointerStores.try_emplace(p.id(), value);
+        if (!inserted && it->second != value) it->second = {};
+      }
+    }
     // Before the first spawn, only marked objects have matching shadow and
     // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
     // Keep all events for foreign reads and lifetime checks.
@@ -1804,6 +1834,8 @@ public:
       // need not repeatedly expand the byte provenance/address decoder.
       Term pointer = t.symbol("sc_pointer_" + std::to_string(currentEvent), mem.pointerSort());
       threadRequire(guard, t.eq(pointer, decoded));
+      if (Term candidate = pointerStores.lookup(p.id()))
+        pointerLoads[mem.object(pointer).id()] = {pointer, candidate};
       return pointer;
     }
     return decoded;
@@ -1998,7 +2030,7 @@ public:
   struct SpecificKey {
     Term id, value, created;
     size_t creation;
-    Function *destructor;
+    SmallVector<std::pair<Function *, Term>, 1> destructors;
   };
   struct KeyUse {
     Term id, generation, live;
@@ -2123,13 +2155,32 @@ public:
     }
     Term update = t.land(guard, success);
     if (create) {
+      // Capture the target at creation. The SC solver may only resolve a
+      // shared function pointer after the worker and cleanup are encoded.
+      keys.push_back({id, mem.null(), update, currentEvent, {}});
+      auto &callbacks = keys.back().destructors;
       auto *callback = c.getArgOperand(1)->stripPointerCasts();
-      auto *fn = dyn_cast<Function>(callback);
-      if (destroyingKeys || (!isa<ConstantPointerNull>(callback) &&
-          (!fn || fn->isDeclaration() || !fn->getReturnType()->isVoidTy() ||
-           fn->arg_size() != 1 || !fn->getArg(0)->getType()->isPointerTy())))
-        throw Unsupported("dynamic pthread key destructor or creation during cleanup");
-      keys.push_back({id, mem.null(), update, currentEvent, fn});
+      if (!isa<ConstantPointerNull>(callback)) {
+        if (destroyingKeys)
+          throw Unsupported("registering a destructor during pthread key cleanup");
+        Term target = enc.value(c.getArgOperand(1));
+        Term known = mem.equal(target, mem.null());
+        auto add = [&](Function &fn, Term match) {
+          if (t.isFalse(match) || fn.isDeclaration() || fn.isVarArg() ||
+              fn.getCallingConv() != CallingConv::C || !fn.getReturnType()->isVoidTy() ||
+              fn.arg_size() != 1 || !fn.getArg(0)->getType()->isPointerTy())
+            return;
+          callbacks.emplace_back(&fn, match);
+          known = t.lor(known, match);
+        };
+        if (auto *fn = dyn_cast<Function>(callback))
+          add(*fn, t.boolean(true));
+        else
+          for (Function &fn : *c.getModule())
+            if (Term address = mem.globalIfAny(&fn))
+              add(fn, t.eq(target, address));
+        synchronizationInvalid.push_back(t.land(update, t.lnot(known)));
+      }
       accessChecks(c, update, arg, type, st);
       if (privateAddress(arg)) {
         memory::State written = st;
@@ -2164,9 +2215,11 @@ public:
   }
 
   Term destroyKeys(Term guard) {
-    SmallVector<SpecificKey *, 4> callbacks;
-    for (auto &key : keys)
-      if (key.destructor) callbacks.push_back(&key);
+    // A destructor may create a key with no callback, growing keys.
+    // Snapshot the dispatch targets and retain indices across those calls.
+    SmallVector<size_t, 4> callbacks;
+    for (size_t i = 0; i < keys.size(); ++i)
+      if (!keys[i].destructors.empty()) callbacks.push_back(i);
     destroyingKeys = true;
     // POSIX leaves the order unspecified. A fresh permutation per pass
     // visits each key once, reading its current value at the point of use.
@@ -2184,30 +2237,33 @@ public:
       }
       for (size_t slot = 0; slot < callbacks.size(); ++slot) {
         for (size_t i = 0; i < callbacks.size(); ++i) {
-          auto &key = *callbacks[i];
-          Term value = key.value;
+          size_t generation = callbacks[i];
+          Term value = keys[generation].value;
           Term visit = t.land(guard, t.land(t.eq(ranks[i], t.bv(slot, 32)),
                                            t.lnot(mem.equal(value, mem.null()))));
           if (t.isFalse(visit)) continue;
           Term live = enc.fresh(Type::getInt1Ty(ctx), "sc_key_live");
           size_t index = events.events.size();
-          keyUses.push_back({key.id, t.bv(&key - keys.data(), 32), live,
+          keyUses.push_back({keys[generation].id, t.bv(generation, 32), live,
                              index, keys.size(), false});
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
-          Term invoke = t.land(visit, live);
-          key.value = t.ite(invoke, mem.null(), value);
-          auto mark = enc.markBindings();
-          enc.facts = {};
-          enc.bind(key.destructor->getArg(0), value);
-          Frame result = function(*key.destructor, invoke,
-                                  threadExitState ? *threadExitState : threadInitial);
-          enc.restoreBindings(mark);
-          guard = t.land(guard, t.lnot(invoke));
-          for (auto &arrival : result.returns) {
-            guard = t.lor(guard, arrival.guard);
-            if (threadExitState)
-              *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+          auto targets = keys[generation].destructors;
+          for (auto [fn, match] : targets) {
+            Term invoke = t.land(t.land(visit, live), match);
+            if (t.isFalse(invoke)) continue;
+            keys[generation].value = t.ite(invoke, mem.null(), keys[generation].value);
+            auto mark = enc.markBindings();
+            enc.facts = {};
+            enc.bind(fn->getArg(0), value);
+            Frame result = function(*fn, invoke, threadExitState ? *threadExitState : threadInitial);
+            enc.restoreBindings(mark);
+            guard = t.land(guard, t.lnot(invoke));
+            for (auto &arrival : result.returns) {
+              guard = t.lor(guard, arrival.guard);
+              if (threadExitState)
+                *threadExitState = mem.ite(arrival.guard, arrival.mem, *threadExitState);
+            }
           }
         }
       }
@@ -14173,6 +14229,8 @@ private:
   std::vector<ThreadReturn> threadReturns;
   std::vector<size_t> processExits;
   SmallVector<Term, 4> threadHandles;
+  DenseMap<const void *, Term> pointerStores;
+  DenseMap<const void *, std::pair<Term, Term>> pointerLoads;
   SmallVector<std::pair<const LoadInst *, Term>, 8> threadLoads;
   SmallVector<std::pair<const StoreInst *, Term>, 8> threadStores;
   struct HandleRead {
