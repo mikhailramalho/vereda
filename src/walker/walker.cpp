@@ -2216,8 +2216,11 @@ public:
         }
       keyUses.push_back({arg, generation, {}, currentEvent, known, !get && !set});
       if (set && (destroyingKeys || known == SIZE_MAX)) {
-        keyUses.back().written = enc.value(c.getArgOperand(1));
-        keyUses.back().update = update;
+        auto &use = keyUses.back();
+        use.written = enc.value(c.getArgOperand(1));
+        use.update = update;
+        // Clearing the association later must not hide a pending callback.
+        use.cleanup = t.land(update, t.lnot(mem.equal(use.written, mem.null())));
       }
       for (size_t i = 0; i < keys.size(); ++i) {
         auto &key = keys[i];
@@ -2264,7 +2267,30 @@ public:
         for (Term other : ranks) t.addConstraint(t.lnot(t.eq(rank, other)));
         ranks.push_back(rank);
       }
+      // A plain key is cleared once per pass too. Its position is a gap
+      // before, between or after callbacks. Clears in one gap commute.
+      // Index by generation so writes to the same key agree, even when
+      // the worker publishing its identity has yet to be walked.
+      Term gaps;
+      auto clearPlain = [&](size_t slot) {
+        auto clear = [&](Term generation, Term &value) {
+          if (value == mem.null()) return;
+          if (!gaps)
+            gaps = t.symbol("sc_key_gap_" + std::to_string(trace.thread) + "_" +
+                            std::to_string(pass), s.mkArraySort(s.mkBVSort(32), s.mkBVSort(32)));
+          Term gap = t.select(gaps, generation), position = t.bv(slot, 32);
+          Term here = slot == callbacks.size() ? t.ule(position, gap) : t.eq(gap, position);
+          value = t.ite(here, mem.null(), value);
+        };
+        for (size_t i = 0; i < keys.size(); ++i)
+          if (keys[i].destructors.empty()) clear(t.bv(i, 32), keys[i].value);
+        for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
+          auto &use = keyUses[i];
+          if (use.update && use.known == SIZE_MAX) clear(use.generation, use.written);
+        }
+      };
       for (size_t slot = 0; slot < callbacks.size(); ++slot) {
+        clearPlain(slot);
         for (size_t i = 0; i < callbacks.size(); ++i) {
           size_t generation = callbacks[i];
           Term value = keys[generation].value;
@@ -2277,11 +2303,14 @@ public:
                              index, keys.size(), false});
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
+          // A dynamic destructor may resolve to null. Its key still has
+          // a turn in this permutation, independent of the chosen target.
+          Term active = t.land(visit, live);
+          keys[generation].value = t.ite(active, mem.null(), value);
           auto targets = keys[generation].destructors;
           for (auto [fn, match] : targets) {
-            Term invoke = t.land(t.land(visit, live), match);
+            Term invoke = t.land(active, match);
             if (t.isFalse(invoke)) continue;
-            keys[generation].value = t.ite(invoke, mem.null(), keys[generation].value);
             auto mark = enc.markBindings();
             enc.facts = {};
             enc.bind(fn->getArg(0), value);
@@ -2296,12 +2325,13 @@ public:
           }
         }
       }
+      if (specificWritten && !callbacks.empty()) clearPlain(callbacks.size());
     }
     for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
       auto &use = keyUses[i];
       if (!use.update) continue;
       use.dispatched = dispatched;
-      use.cleanup = t.land(t.land(exiting, use.update), t.lnot(mem.equal(use.written, mem.null())));
+      use.cleanup = t.land(exiting, use.cleanup);
     }
     threadKeyBegin = keyUses.size();
     threadExitState.reset();
