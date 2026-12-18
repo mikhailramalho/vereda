@@ -1,24 +1,10 @@
 // RUN: --force-malloc-success --property-file %S/properties/unreach-call.prp
 // RUN: -m32 --force-malloc-success --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION FAILED$
-#include <pthread.h>
-#include <stdint.h>
-#include <stdlib.h>
-
-extern void reach_error(void);
-static uintptr_t saved;
-
-static void *worker(void *arg) {
-  void *p = malloc(16);
-  saved = (uintptr_t)p;
-  free(p);
-  return 0;
-}
+#include "thread_heap_reuse.h"
 
 int main(void) {
-  pthread_t t;
-  pthread_create(&t, 0, worker, 0);
-  pthread_join(t, 0);
+  release_worker_block();
   void *p = malloc(8);
   uintptr_t middle = (uintptr_t)p;
   free(p);
