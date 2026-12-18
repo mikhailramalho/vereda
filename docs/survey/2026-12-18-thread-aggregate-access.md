@@ -17,8 +17,16 @@ The allocation rejected in hmcslock was a variable-length array of
 pointers. Private dynamic storage now uses the existing checked size and
 per-thread allocation path. Published dynamic stack sites remain excluded.
 
-All 114 thread_, pthread_ and data_race regression runs passed, including
-four new tests. The 14 ILP32 task and property pairs in #2153 were run
+For a constant initializer copied to a private allocation, the walker
+checks that the source and destination ranges are valid, then copies
+the entire range. No worker can race with this initialization. In
+hmcslock this removes a 24-iteration copy of level_specs. The bounded
+walk now reaches the loop in hmcslock_which_lock. A null argument to
+pthread_create cannot identify local storage, so skip LLVM constants
+that have no use list during the publication walk.
+
+All 115 thread_, pthread_ and data_race regression runs passed, including
+five new tests. The 14 ILP32 task and property pairs in #2153 were run
 with k-induction in a Clang 23 build at -O0 with assertions disabled.
 Ten driver cases reached the unsupported locked bit reset in clear_bit.
 All four hmcslock cases reached the 35-second limit. Neither original
