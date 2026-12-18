@@ -9,6 +9,7 @@ void *worker(void *a) {
   void *p = malloc(4);
   x = 1;
   free(p);
+  (void)pthread_self();
   return 0;
 }
 int main(void) {
