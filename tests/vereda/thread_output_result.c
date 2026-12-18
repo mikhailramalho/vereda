@@ -7,6 +7,7 @@ extern void __VERIFIER_assert(int);
 static void *worker(void *arg) {
   size_t n = fwrite("abcd", 2, 2, stdout);
   __VERIFIER_assert(n <= 2);
+  __VERIFIER_assert(fwrite("abcd", 0, 2, stdout) == 0);
   return 0;
 }
 

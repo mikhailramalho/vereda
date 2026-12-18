@@ -757,19 +757,18 @@ public:
   static bool mutexType(Type *ty) { return namedSyncType(ty, "pthread_mutex_t"); }
 
   static bool syncStorageType(Type *ty) {
-    auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() &&
-        (type->getName().ends_with("pthread_mutex_t") ||
-         type->getName().ends_with("pthread_mutexattr_t") ||
-         type->getName().ends_with("pthread_attr_t") ||
-         type->getName().ends_with("pthread_cond_t") ||
-         type->getName().ends_with("pthread_barrier_t") ||
-         type->getName().ends_with("sem_t"));
+    return namedSyncType(ty, "pthread_mutex_t") ||
+           namedSyncType(ty, "pthread_mutexattr_t") ||
+           namedSyncType(ty, "pthread_attr_t") ||
+           namedSyncType(ty, "pthread_cond_t") ||
+           namedSyncType(ty, "pthread_barrier_t") || namedSyncType(ty, "sem_t");
   }
 
   static bool namedSyncType(Type *ty, StringRef suffix) {
     auto *type = dyn_cast<StructType>(ty);
-    return type && type->hasName() && type->getName().ends_with(suffix);
+    return type && type->hasName() &&
+        (type->getName() == ("union." + suffix).str() ||
+         type->getName() == ("struct." + suffix).str());
   }
 
   bool threadProves(Term guard, Term condition) {
@@ -1087,11 +1086,33 @@ public:
         candidates.push_back(p);
         domain = t.lor(domain, mem.equal(pointer, p));
       }
+    // A finite heap array has an address domain independent of how many
+    // initializers this unwind has visited. SC checks initialization for
+    // each selected element, including elements outside that prefix.
+    for (const auto &heap : threadHeap) {
+      if (none_of(mutexRanges, [&](auto range) {
+            return mem.object(range.first) == mem.object(heap.pointer);
+          })) continue;
+      auto *size = t.constant(mem.size(mem.object(heap.pointer)));
+      uint64_t bytes = heapSyncExtent(c, heap.pointer);
+      if (!size || !bytes || size->getLimitedValue() % bytes) continue;
+      uint64_t count = size->getLimitedValue() / bytes;
+      auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+      auto offsets = t.range(enc.assuming(mem.offset(pointer)), known);
+      uint64_t first = offsets ? offsets->lo / bytes : 0;
+      uint64_t last = offsets ? std::min(count, offsets->hi / bytes + 1) : count;
+      for (uint64_t i = first; i < last; ++i) {
+        Term p = mem.advance(heap.pointer, t.bv(i * bytes, mem.pointerBits()));
+        if (threadProves(guard, t.lnot(mem.equal(pointer, p)))) continue;
+        if (none_of(mutexRanges, [&](auto range) { return range.first == p; }))
+          mutexRanges.emplace_back(p, bytes);
+      }
+    }
     // Explicit initialization exposes additional addresses. SC still
     // checks that the selected lock was initialized on this execution.
     for (auto [p, bytes] : mutexRanges) {
       Term selected = mem.equal(pointer, p);
-      if (t.isFalse(selected)) continue;
+      if (t.isFalse(selected) || threadProves(guard, t.lnot(selected))) continue;
       candidates.push_back(p);
       domain = t.lor(domain, selected);
     }
@@ -1575,6 +1596,7 @@ public:
     SmallPtrSet<const Value *, 32> seen;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
+      // A null worker argument has no use list in LLVM 23.
       if (!v->hasUseList() || !seen.insert(v).second) continue;
       // All fields may publish pointers. Keeping this closure at object
       // granularity overapproximates aliases without discarding the offsets
@@ -1712,107 +1734,6 @@ public:
       return pointer;
     }
     return decoded;
-  }
-
-  // Check all uses, including those in workers collected after this call.
-  // Neither the slot nor the FILE it points at may escape to user code.
-  static bool standardOutput(const GlobalVariable *slot) {
-    if (!slot) return true; // Implicit stdout with no reference in the module.
-    if (!is_contained<StringRef>({"stdout", "stderr"}, slot->getName()))
-      return false;
-    if (slot->hasInitializer()) {
-      auto *file = dyn_cast<GlobalVariable>(slot->getInitializer());
-      if (!file || file->getName() != ("__vereda_" + slot->getName()).str() ||
-          !file->hasOneUse())
-        return false;
-    }
-    for (const User *u : slot->users()) {
-      auto *load = dyn_cast<LoadInst>(u);
-      if (!load || !load->getType()->isPointerTy()) return false;
-      for (const Use &use : load->uses()) {
-        // The nonnull sanitizer compares the loaded stream with null.
-        if (isa<ICmpInst>(use.getUser())) continue;
-        auto *call = dyn_cast<CallBase>(use.getUser());
-        auto *fn = call ? call->getCalledFunction() : nullptr;
-        if (!fn || !fn->isDeclaration() || !call->isArgOperand(&use)) return false;
-        unsigned arg = call->getArgOperandNo(&use);
-        if (!((arg == 3 && fn->getName() == "fwrite") ||
-              (arg == 0 && fn->getName() == "fprintf") ||
-              (arg == 0 && fn->getName() == "__vereda_check_nonnull") ||
-              (arg == 1 && fn->getName() == "fputc")))
-          return false;
-      }
-    }
-    return true;
-  }
-
-  bool threadOutput(CallBase &c, StringRef name, Term guard, memory::State &st) {
-    if ((!c.use_empty() && name != "fwrite") ||
-        !is_contained<StringRef>({"fwrite", "fprintf", "printf", "fputc"}, name))
-      return false;
-    if (name == "printf") {
-      if (!standardOutput(c.getModule()->getNamedGlobal("stdout"))) return false;
-    } else {
-      unsigned arg = name == "fwrite" ? 3 : name == "fprintf" ? 0 : 1;
-      if (c.arg_size() <= arg) return false;
-      auto *load = dyn_cast<LoadInst>(c.getArgOperand(arg));
-      auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
-      if (!slot || !standardOutput(slot)) return false;
-    }
-
-    Value *buffer;
-    uint64_t bytes;
-    if (name == "fwrite") {
-      unsigned bits = mem.pointerBits();
-      if (c.arg_size() != 4 || !c.getType()->isIntegerTy(bits) ||
-          !c.getArgOperand(0)->getType()->isPointerTy() ||
-          !c.getArgOperand(1)->getType()->isIntegerTy(bits) ||
-          !c.getArgOperand(2)->getType()->isIntegerTy(bits))
-        return false;
-      auto *size = t.constant(enc.value(c.getArgOperand(1)));
-      auto *count = t.constant(enc.value(c.getArgOperand(2)));
-      if ((size && size->isZero()) || (count && count->isZero())) {
-        enc.bind(&c, t.bv(0, bits));
-        return true;
-      }
-      if (!size || !count || count->getLimitedValue() > MaxStringRead / size->getLimitedValue())
-        return false;
-      bytes = size->getLimitedValue() * count->getLimitedValue();
-      if (!c.use_empty()) {
-        // Output may fail after any number of complete elements.
-        Term written = enc.fresh(c.getType(), "fwrite");
-        threadRequire(guard, t.ule(written, enc.value(c.getArgOperand(2))));
-        enc.bind(&c, written);
-      }
-      buffer = c.getArgOperand(0);
-    } else {
-      if (!c.getType()->isIntegerTy(32)) return false;
-      if (name == "fputc")
-        return c.arg_size() == 2 && c.getArgOperand(0)->getType()->isIntegerTy(32);
-      // Scalar arguments only. Do not skip %n stores or string reads.
-      unsigned fixed = name == "printf" ? 1 : 2;
-      if (c.arg_size() < fixed || !all_of(drop_begin(c.args(), fixed), [](Value *arg) {
-            return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
-          }))
-        return false;
-      buffer = c.getArgOperand(fixed - 1);
-      StringRef format;
-      if (!buffer->getType()->isPointerTy() || !getConstantStringInfo(buffer, format) ||
-          formatArguments(format, false).value_or(UINT_MAX) > c.arg_size() - fixed)
-        return false;
-      bytes = format.size() + 1;
-    }
-
-    Term base = enc.value(buffer);
-    Type *byte = Type::getInt8Ty(c.getContext());
-    for (uint64_t i = 0; i < bytes; ++i) {
-      Term p = mem.advance(base, t.bv(i, mem.pointerBits()));
-      if (privateAddress(p))
-        accessChecks(c, guard, p, byte, st);
-      else
-        threadAccess(c, p, byte, {}, false, guard, st);
-    }
-    return true;
   }
 
   Term threadAtomicRead(Instruction &i, Term p, Type *ty, Term guard, memory::State &st) {
@@ -3375,6 +3296,8 @@ public:
     exitGraph = std::move(saved.exitGraph);
     leakGuards = std::move(saved.leakGuards);
     checks.resize(saved.checks);
+    if (opts.entryProbes)
+      opts.entryProbes->resize(saved.entryProbes);
     if (auto *indices = opts.entryChecks)
       indices->erase(indices->lower_bound(saved.checks), indices->end());
     for (size_t j = 0; j < saved.checks; ++j)
@@ -3453,6 +3376,8 @@ private:
     cp.mem = st;
     cp.facts = enc.facts;
     cp.checks = checks.size();
+    if (opts.entryProbes)
+      cp.entryProbes = opts.entryProbes->size();
     cp.trace = trace.size();
     cp.violated.reserve(checks.size());
     for (const checks::Check &check : checks)
@@ -5687,7 +5612,7 @@ private:
   // entry. Every arbitrary visit used for exits must preserve it on all
   // back edges, even when its body is an induction hypothesis.
   BackedgeCheck entryBounds(Loop *l, FunctionInfo &fi, const memory::State &entry, Arrival &pre) {
-    if (!opts.entryChecks || !opts.candidates || opts.uninitCheck)
+    if (!opts.entryChecks || !opts.entryProbes || !opts.candidates || opts.uninitCheck)
       return {};
     auto load = [this](memory::State st, const GlobalVariable *g) {
       return mem.load(st, mem.global(g), g->getValueType());
@@ -5705,6 +5630,10 @@ private:
       Term bound = t.ule(initial, load(pre.mem, g));
       if (t.isTrue(bound))
         continue;
+      if (!opts.candidates->entryGlobals.contains(g)) {
+        opts.entryProbes->emplace_back(g, t.land(pre.guard, t.lnot(bound)));
+        continue;
+      }
       bounds.emplace_back(g, initial);
       pre.guard = t.land(pre.guard, bound);
     }
@@ -9341,6 +9270,58 @@ private:
     return it->second = info;
   }
 
+  // Check the entire module, including workers we have yet to walk. Neither
+  // the stream slot nor the FILE it points to may escape into user storage.
+  static bool threadStandardOutput(Value *stream) {
+    auto *load = dyn_cast<LoadInst>(stream);
+    auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+    if (!slot || !is_contained<StringRef>({"stdout", "stderr"}, slot->getName()) ||
+        !slot->getValueType()->isPointerTy())
+      return false;
+    if (slot->hasInitializer()) {
+      auto *file = dyn_cast<GlobalVariable>(slot->getInitializer());
+      if (!file || !file->isDeclaration() || !file->hasOneUse() ||
+          file->getName() != ("__vereda_" + slot->getName()).str())
+        return false;
+    }
+    for (User *user : slot->users()) {
+      auto *read = dyn_cast<LoadInst>(user);
+      if (!read || !read->getType()->isPointerTy())
+        return false;
+      for (Use &use : read->uses()) {
+        // This includes the sanitizer's nonnull argument check.
+        if (isa<ICmpInst>(use.getUser()))
+          continue;
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        auto *fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn || !fn->isDeclaration() || !call->isArgOperand(&use))
+          return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        if (!(fn->getName() == "fwrite" && arg == 3) &&
+            !(fn->getName() == "fprintf" && arg == 0) &&
+            !(fn->getName() == "fputc" && arg == 1) &&
+            !(fn->getName() == "__vereda_check_nonnull" && arg == 0))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  void threadOutputReads(CallBase &c, Value *buffer, uint64_t bytes, Term guard,
+                         memory::State &st) {
+    if (!bytes) return;
+    Term p = enc.value(buffer);
+    if (mutexStorage(buffer, p))
+      throw Unsupported("raw mutex storage access");
+    if (privateAddress(p)) {
+      accessChecks(c, guard, p, ArrayType::get(Type::getInt8Ty(c.getContext()), bytes), st);
+      return;
+    }
+    for (uint64_t i = 0; i < bytes; ++i)
+      threadAccess(c, mem.advance(p, t.bv(i, mem.pointerBits())),
+                   Type::getInt8Ty(c.getContext()), {}, false, guard, st);
+  }
+
   // Returns the path condition after the call: unchanged, strengthened by an
   // assume, or false when the callee does not return.
   Term call(Frame &frame, CallBase &c, Term guard, memory::State &st) {
@@ -9573,8 +9554,55 @@ private:
         enc.bind(&c, t.bv(0, 32));
         return guard;
       }
-      if (callee->isDeclaration() && threadOutput(c, name, guard, st))
+      if (callee->isDeclaration() && name == "fputc" && c.use_empty() &&
+          c.arg_size() == 2 && c.getType()->isIntegerTy(32) &&
+          c.getArgOperand(0)->getType()->isIntegerTy(32) &&
+          threadStandardOutput(c.getArgOperand(1)))
         return guard;
+      if (callee->isDeclaration() && name == "fwrite" &&
+          c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
+          c.getArgOperand(0)->getType()->isPointerTy() &&
+          c.getArgOperand(1)->getType() == c.getType() &&
+          c.getArgOperand(2)->getType() == c.getType() &&
+          threadStandardOutput(c.getArgOperand(3))) {
+        auto *size = t.constant(enc.value(c.getArgOperand(1)));
+        auto *count = t.constant(enc.value(c.getArgOperand(2)));
+        if ((size && size->isZero()) || (count && count->isZero())) {
+          if (!c.use_empty()) enc.bind(&c, t.bv(0, mem.pointerBits()));
+          return guard;
+        }
+        if (!size || !count || size->getLimitedValue() > MaxStringRead / count->getLimitedValue())
+          throw Unsupported("unbounded threaded fwrite read");
+        threadOutputReads(c, c.getArgOperand(0), size->getZExtValue() * count->getZExtValue(),
+                          guard, st);
+        if (!c.use_empty()) {
+          // Output may fail after any number of complete elements.
+          Term written = enc.fresh(c.getType(), "fwrite");
+          threadRequire(guard, t.ule(written, enc.value(c.getArgOperand(2))));
+          enc.bind(&c, written);
+        }
+        return guard;
+      }
+      unsigned formatIndex = name == "fprintf" ? 1 : 0;
+      if (callee->isDeclaration() && (name == "printf" || name == "fprintf") &&
+          c.use_empty() && c.getType()->isIntegerTy(32) && c.arg_size() > formatIndex &&
+          c.getArgOperand(formatIndex)->getType()->isPointerTy() &&
+          (!formatIndex || threadStandardOutput(c.getArgOperand(0)))) {
+        // Scalar output cannot modify a user object. In particular, do
+        // not skip a %n store or a load through a string argument.
+        StringRef format;
+        if (getConstantStringInfo(c.getArgOperand(formatIndex), format) &&
+            all_of(drop_begin(c.args(), formatIndex + 1), [](Value *arg) {
+              return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
+            })) {
+          auto fields = formatArguments(format, false);
+          if (fields && *fields < c.arg_size() - formatIndex) {
+            if (formatIndex)
+              threadOutputReads(c, c.getArgOperand(formatIndex), format.size() + 1, guard, st);
+            return guard;
+          }
+        }
+      }
       if (callee->isDeclaration() &&
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
@@ -13739,7 +13767,7 @@ private:
     SmallVector<VarArgs, 2> varArgs;
     const CallBase *reachError = nullptr;
     const CallBase *site = nullptr;
-    size_t checks = 0, trace = 0;
+    size_t checks = 0, entryProbes = 0, trace = 0;
     SmallVector<encode::Term, 16> violated;
     DenseMap<ClaimKey, unsigned> claims;
     DenseMap<CandidateClaimKey, unsigned> candidateClaims;
