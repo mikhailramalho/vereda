@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
@@ -48,6 +49,55 @@ using vereda::encode::Term;
 using vereda::Unsupported;
 
 namespace vereda::walker {
+
+// A linked model may use ordinary threaded accesses when its transitive body
+// has no hidden mutable state. Check constants recursively: a constant pointer
+// table can still expose a mutable global. Unknown calls fail closed.
+static bool argumentMemoryModel(const Function &root) {
+  SmallPtrSet<const Function *, 32> functions;
+  SmallPtrSet<const Constant *, 32> constants;
+  std::function<bool(const Constant *)> constant = [&](const Constant *c) {
+    if (!constants.insert(c).second)
+      return true;
+    if (auto *g = dyn_cast<GlobalVariable>(c)) {
+      if (!g->isConstant() || !g->hasInitializer() || g->isExternallyInitialized())
+        return false;
+      return constant(g->getInitializer());
+    }
+    if (isa<GlobalValue>(c))
+      return false;
+    for (const Use &u : c->operands())
+      if (auto *nested = dyn_cast<Constant>(u.get()); nested && !constant(nested))
+        return false;
+    return true;
+  };
+  std::function<bool(const Function &)> visit = [&](const Function &f) {
+    if (!functions.insert(&f).second)
+      return true;
+    if (f.isDeclaration())
+      return f.isIntrinsic() || f.getName().starts_with("__vereda_check_") ||
+             f.getName() == "__VERIFIER_assume" ||
+             (f.getName().starts_with("__VERIFIER_nondet_") && f.arg_empty());
+    if (!f.getMetadata("vereda.linked.model"))
+      return false;
+    for (const Instruction &i : instructions(f)) {
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        auto *callee = ir::calledFunction(*call);
+        if (!callee || !visit(*callee))
+          return false;
+      }
+      for (const Use &u : i.operands()) {
+        if (isa<Function>(u.get()) && isa<CallBase>(i) &&
+            &u == &cast<CallBase>(i).getCalledOperandUse())
+          continue;
+        if (auto *c = dyn_cast<Constant>(u.get()); c && !constant(c))
+          return false;
+      }
+    }
+    return true;
+  };
+  return visit(root);
+}
 
 bool usesSynchronization(const llvm::Module &module) {
   // A single thread still needs the synchronization ledger for mutex calls.
@@ -10405,7 +10455,8 @@ private:
       }
       if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
-          name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel)
+          name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel &&
+          !argumentMemoryModel(*callee))
         throw Unsupported("library model outside threaded memory domain: " + name.str());
       if (name.starts_with("llvm.mem") || name.starts_with("llvm.va"))
         throw Unsupported("aggregate memory in threaded program");
