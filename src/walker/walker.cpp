@@ -1714,6 +1714,96 @@ public:
     return decoded;
   }
 
+  // Check all uses, including those in workers collected after this call.
+  // Neither the slot nor the FILE it points at may escape to user code.
+  static bool standardOutput(const GlobalVariable *slot) {
+    if (!slot) return true; // Implicit stdout with no reference in the module.
+    if (!is_contained<StringRef>({"stdout", "stderr"}, slot->getName()))
+      return false;
+    if (slot->hasInitializer()) {
+      auto *file = dyn_cast<GlobalVariable>(slot->getInitializer());
+      if (!file || file->getName() != ("__vereda_" + slot->getName()).str() ||
+          !file->hasOneUse())
+        return false;
+    }
+    for (const User *u : slot->users()) {
+      auto *load = dyn_cast<LoadInst>(u);
+      if (!load || !load->getType()->isPointerTy()) return false;
+      for (const Use &use : load->uses()) {
+        // The nonnull sanitizer compares the loaded stream with null.
+        if (isa<ICmpInst>(use.getUser())) continue;
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        auto *fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn || !fn->isDeclaration() || !call->isArgOperand(&use)) return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        if (!((arg == 3 && fn->getName() == "fwrite") ||
+              (arg == 0 && fn->getName() == "fprintf") ||
+              (arg == 1 && fn->getName() == "fputc")))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  bool threadOutput(CallBase &c, StringRef name, Term guard, memory::State &st) {
+    if (!c.use_empty() || !is_contained<StringRef>({"fwrite", "fprintf", "printf", "fputc"}, name))
+      return false;
+    if (name == "printf") {
+      if (!standardOutput(c.getModule()->getNamedGlobal("stdout"))) return false;
+    } else {
+      unsigned arg = name == "fwrite" ? 3 : name == "fprintf" ? 0 : 1;
+      if (c.arg_size() <= arg) return false;
+      auto *load = dyn_cast<LoadInst>(c.getArgOperand(arg));
+      auto *slot = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+      if (!slot || !standardOutput(slot)) return false;
+    }
+
+    Value *buffer;
+    uint64_t bytes;
+    if (name == "fwrite") {
+      unsigned bits = mem.pointerBits();
+      if (c.arg_size() != 4 || !c.getType()->isIntegerTy(bits) ||
+          !c.getArgOperand(0)->getType()->isPointerTy() ||
+          !c.getArgOperand(1)->getType()->isIntegerTy(bits) ||
+          !c.getArgOperand(2)->getType()->isIntegerTy(bits))
+        return false;
+      auto *size = t.constant(enc.value(c.getArgOperand(1)));
+      auto *count = t.constant(enc.value(c.getArgOperand(2)));
+      if ((size && size->isZero()) || (count && count->isZero())) return true;
+      if (!size || !count || count->getLimitedValue() > MaxStringRead / size->getLimitedValue())
+        return false;
+      bytes = size->getLimitedValue() * count->getLimitedValue();
+      buffer = c.getArgOperand(0);
+    } else {
+      if (!c.getType()->isIntegerTy(32)) return false;
+      if (name == "fputc")
+        return c.arg_size() == 2 && c.getArgOperand(0)->getType()->isIntegerTy(32);
+      // Scalar arguments only. Do not skip %n stores or string reads.
+      unsigned fixed = name == "printf" ? 1 : 2;
+      if (c.arg_size() < fixed || !all_of(drop_begin(c.args(), fixed), [](Value *arg) {
+            return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
+          }))
+        return false;
+      buffer = c.getArgOperand(fixed - 1);
+      StringRef format;
+      if (!buffer->getType()->isPointerTy() || !getConstantStringInfo(buffer, format) ||
+          formatArguments(format, false).value_or(UINT_MAX) > c.arg_size() - fixed)
+        return false;
+      bytes = format.size() + 1;
+    }
+
+    Term base = enc.value(buffer);
+    Type *byte = Type::getInt8Ty(c.getContext());
+    for (uint64_t i = 0; i < bytes; ++i) {
+      Term p = mem.advance(base, t.bv(i, mem.pointerBits()));
+      if (privateAddress(p))
+        accessChecks(c, guard, p, byte, st);
+      else
+        threadAccess(c, p, byte, {}, false, guard, st);
+    }
+    return true;
+  }
+
   Term threadAtomicRead(Instruction &i, Term p, Type *ty, Term guard, memory::State &st) {
     return enc.fromBits(threadAccess(i, p, ty, {}, false, guard, st), ty);
   }
@@ -9472,21 +9562,8 @@ private:
         enc.bind(&c, t.bv(0, 32));
         return guard;
       }
-      if (callee->isDeclaration() && name == "printf" && c.use_empty() &&
-          c.getType()->isIntegerTy(32) && !c.arg_empty() &&
-          c.getArgOperand(0)->getType()->isPointerTy()) {
-        // Scalar output cannot modify a user object. In particular, do
-        // not skip a %n store or a load through a string argument.
-        StringRef format;
-        if (getConstantStringInfo(c.getArgOperand(0), format) &&
-            all_of(drop_begin(c.args()), [](Value *arg) {
-              return arg->getType()->isIntegerTy() || arg->getType()->isFloatingPointTy();
-            })) {
-          auto fields = formatArguments(format, false);
-          if (fields && *fields < c.arg_size())
-            return guard;
-        }
-      }
+      if (callee->isDeclaration() && threadOutput(c, name, guard, st))
+        return guard;
       if (callee->isDeclaration() &&
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
