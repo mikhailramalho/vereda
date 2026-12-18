@@ -14,13 +14,20 @@ _, hard = resource.getrlimit(resource.RLIMIT_AS)
 resource.setrlimit(resource.RLIMIT_AS, (hard, hard))
 sources = Path(__file__).parent / "vereda"
 with tempfile.TemporaryDirectory(prefix="sc-native-") as temp:
-    for source in sorted(sources.glob("sc_*.c")):
+    for source in sorted([*sources.glob("sc_*.c"), *sources.glob("single_mutex_*.c")]):
         exe = str(Path(temp) / source.stem)
         subprocess.run([clang, "-DVEREDA_NATIVE", "-g", "-fsanitize=address,undefined",
                         "-pthread", str(source), "-o", exe], check=True, timeout=30)
-        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
-                                env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
-                                     "ASAN_OPTIONS": "detect_leaks=0"})
+        blocks = "// NATIVE: BLOCK" in source.read_text()
+        try:
+            result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+                                    env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
+                                         "ASAN_OPTIONS": "detect_leaks=0"})
+        except subprocess.TimeoutExpired:
+            assert blocks, (source.name, "unexpected native timeout")
+            print(source.name, "native blocked")
+            continue
+        assert not blocks, (source.name, "expected native blocking", result.returncode, result.stderr)
         expected = 42 if source.stem.endswith("_false") else 0
         assert result.returncode == expected, (source.name, result.returncode, result.stderr)
         assert "Sanitizer" not in result.stderr, (source.name, result.stderr)

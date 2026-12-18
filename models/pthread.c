@@ -16,6 +16,13 @@ int __vereda_sync_cond_check(pthread_cond_t *, pthread_mutex_t *);
 int __vereda_sync_cond_resume(pthread_cond_t *, int);
 int __vereda_sync_cond_timeout(const struct timespec *);
 
+// Carry the target C ABI's opaque extent through pointer loads and helpers.
+int __vereda_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *,
+                        unsigned long, unsigned long);
+int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr) {
+  return __vereda_mutex_init(mutex, attr, sizeof(*mutex), _Alignof(pthread_mutex_t));
+}
+
 int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
   int ticket = __vereda_sync_cond_check(cond, mutex);
   pthread_mutex_unlock(mutex);
