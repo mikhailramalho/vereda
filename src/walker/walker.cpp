@@ -77,6 +77,7 @@ static bool argumentMemoryModel(const Function &root) {
     if (f.isDeclaration())
       return f.isIntrinsic() || f.getName().starts_with("__vereda_check_") ||
              f.getName() == "__VERIFIER_assume" ||
+             is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held"}, f.getName()) ||
              (f.getName().starts_with("__VERIFIER_nondet_") && f.arg_empty());
     if (!f.getMetadata("vereda.linked.model"))
       return false;
@@ -1676,6 +1677,68 @@ public:
     if (cond && !init)
       return conditionUse(c, name, pointer, guard, st);
     StringRef family = sem ? "sem_t" : cond ? "pthread_cond_t" : once ? "once" : "pthread_barrier_t";
+    // Preserve the existing checked-allocation resolution before deciding
+    // whether this call needs whole-object candidate selection.
+    if (cond) pointer = heapSyncPointer(pointer, guard, true);
+    if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
+      return resolvedOtherSyncCall(c, name, pointer, family, guard, st);
+
+    // Discover whole objects without guessing an integer storage role from
+    // its initializer. LLVM erases pthread_once_t to i32; retain that role
+    // from its source typedef when discovering previously unused controls.
+    SmallVector<Term, 4> candidates;
+    auto add = [&](Term p) {
+      if (p && !is_contained(candidates, p)) candidates.push_back(p);
+    };
+    for (const auto &object : syncObjects)
+      if (object.family == family && !object.field)
+        add(mem.ptr(object.object, t.bv(0, mem.pointerBits())));
+    auto eligible = [&](Value *value, Type *type) {
+      if (!once) return namedSyncType(type, family);
+      if (!type->isIntegerTy(32)) return false;
+      const auto *named = namedObject(value);
+      const DIType *debug = named ? named->type : nullptr;
+      while (debug) {
+        if (debug->getName() == "pthread_once_t") return true;
+        auto *derived = dyn_cast<DIDerivedType>(debug);
+        if (!derived) break;
+        debug = derived->getBaseType();
+      }
+      return false;
+    };
+    for (GlobalVariable &g : c.getModule()->globals())
+      if (eligible(&g, g.getValueType()) && g.hasInitializer() &&
+          g.getInitializer()->isNullValue() && !g.isConstant() &&
+          !g.isThreadLocal() && !g.isExternallyInitialized())
+        add(mem.global(&g));
+    for (const Function &f : *c.getModule())
+      for (const Instruction &i : instructions(f))
+        if (auto *a = dyn_cast<AllocaInst>(&i); a && enc.bound(a) &&
+            eligible(const_cast<AllocaInst *>(a), a->getAllocatedType()))
+          add(enc.bound(a));
+    Term domain = t.boolean(false), continued, result;
+    for (Term p : candidates) domain = t.lor(domain, mem.equal(pointer, p));
+    Term outside = t.land(guard, t.lnot(domain));
+    synchronizationInvalid.push_back(outside);
+    continued = outside;
+    for (Term p : candidates) {
+      Term selected = mem.equal(pointer, p), active = t.land(guard, selected);
+      if (t.isFalse(active)) continue;
+      continued = t.lor(continued,
+          resolvedOtherSyncCall(c, name, p, family, active, st));
+      Term value = enc.value(&c);
+      result = result ? t.ite(selected, value, result) : value;
+    }
+    enc.bind(&c, result ? result : t.bv(0, 32));
+    return continued;
+  }
+
+  Term resolvedOtherSyncCall(CallBase &c, StringRef name, Term pointer,
+                            StringRef family, Term guard, memory::State &st) {
+    bool once = family == "once", cond = family == "pthread_cond_t";
+    bool sem = family == "sem_t", barrier = family == "pthread_barrier_t";
+    bool init = name.ends_with("_init");
+    bool resume = name == "__vereda_sync_barrier_resume";
     auto *found = synchronizationObject(c, pointer, family, init, guard, st);
     Term identity = found->identity;
     if (barrier && init) {
@@ -2681,7 +2744,10 @@ public:
       for (const auto &f : threadFrees)
         live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
       add(graph.live[id(heap.pointer)], live);
-      add(graph.lost[id(heap.pointer)], live);
+      if (mem.isLibraryHeld(id(heap.pointer)))
+        add(graph.rooted[id(heap.pointer)], live);
+      else
+        add(graph.lost[id(heap.pointer)], live);
     }
     auto root = [&](Term guard, Term p) {
       for (const auto &heap : threadHeap)
@@ -4278,6 +4344,28 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
+    // An external pointer cannot acquire an object's ID through a private
+    // descriptor that is itself only retained by llvm.compiler.used. Follow
+    // unique initializer uses to the retention list. A shared aggregate or
+    // a runtime user breaks the proof, as does linker retention (llvm.used).
+    if (auto *root = dyn_cast<GlobalVariable>(v);
+        root && root->getParent()->getModuleInlineAsm().empty()) {
+      const Value *at = root;
+      for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
+        if (auto *g = dyn_cast<GlobalVariable>(at)) {
+          if (!g->hasLocalLinkage() || g->isExternallyInitialized()) break;
+        } else if (!isa<ConstantAggregate>(at)) {
+          break;
+        }
+        const User *next = *at->user_begin();
+        if (auto *owner = dyn_cast<GlobalVariable>(next);
+            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
+            owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
+            owner->use_empty())
+          return false;
+        at = next;
+      }
+    }
     struct Tracker : CaptureTracker {
       bool local, tls;
       bool exposed = false;
@@ -9983,14 +10071,139 @@ private:
         unsigned arg = call->getArgOperandNo(&use);
         if (fn->getName() == "fputs" && arg == 1 && fn->getMetadata("vereda.linked.model"))
           continue;
+        if (fn->getName() == "fflush" && arg == 0 &&
+            fn->getMetadata("vereda.linked.model"))
+          continue;
         if (!fn->isDeclaration()) return false;
         if (!(fn->getName() == "fwrite" && arg == 3) &&
             !(fn->getName() == "fprintf" && arg == 0) &&
+            !(fn->getName() == "fflush" && arg == 0) &&
             !(fn->getName() == "fputc" && arg == 1) &&
             !(fn->getName() == "__vereda_check_nonnull" && arg == 0))
           return false;
       }
     }
+    return true;
+  }
+
+  // Opened FILE objects can be abstracted like standard streams only while
+  // their representation cannot be observed by the program. Follow pointer
+  // copies and storage in nonescaping slots, checking both provenance and uses.
+  // Memory streams are excluded: their output changes user-visible buffers.
+  static bool threadOpenedOutput(Value *stream) {
+    SmallPtrSet<Value *, 32> pointers, slots;
+    SmallVector<Value *, 16> pending{stream};
+    bool opened = false;
+    while (!pending.empty()) {
+      Value *value = pending.pop_back_val();
+      if (!pointers.insert(value).second) continue;
+      if (isa<ConstantPointerNull>(value)) continue;
+      if (auto *call = dyn_cast<CallBase>(value)) {
+        auto *fn = call->getCalledFunction();
+        if (!fn || !fn->getMetadata("vereda.linked.model") ||
+            !is_contained<StringRef>({"fopen", "fopen64", "fdopen", "tmpfile",
+                                     "tmpfile64", "popen"}, fn->getName()))
+          return false;
+        opened = true;
+      } else if (auto *load = dyn_cast<LoadInst>(value)) {
+        Value *slot = load->getPointerOperand();
+        if (!(isa<AllocaInst>(slot) || isa<GlobalVariable>(slot))) return false;
+        if (slots.insert(slot).second) {
+          if (auto *global = dyn_cast<GlobalVariable>(slot)) {
+            if (!global->hasLocalLinkage() || !global->hasInitializer()) return false;
+            pending.push_back(global->getInitializer());
+          }
+          for (User *user : slot->users()) {
+            if (auto *read = dyn_cast<LoadInst>(user)) {
+              if (read->getPointerOperand() != slot || !read->getType()->isPointerTy()) return false;
+              pending.push_back(read);
+            } else if (auto *store = dyn_cast<StoreInst>(user)) {
+              if (store->getPointerOperand() != slot) return false;
+              pending.push_back(store->getValueOperand());
+            } else return false;
+          }
+        }
+      } else if (auto *phi = dyn_cast<PHINode>(value)) {
+        for (Value *incoming : phi->incoming_values()) pending.push_back(incoming);
+      } else if (auto *select = dyn_cast<SelectInst>(value)) {
+        pending.push_back(select->getTrueValue());
+        pending.push_back(select->getFalseValue());
+      } else return false;
+      for (Use &use : value->uses()) {
+        User *user = use.getUser();
+        if (isa<ICmpInst>(user)) continue;
+        if (isa<PHINode>(user) || isa<SelectInst>(user)) {
+          pending.push_back(cast<Value>(user));
+          continue;
+        }
+        if (auto *store = dyn_cast<StoreInst>(user)) {
+          if (store->getValueOperand() != value) return false;
+          Value *slot = store->getPointerOperand();
+          // Visit a load to validate every use and definition of the slot.
+          bool read = false;
+          for (User *u : slot->users())
+            if (auto *load = dyn_cast<LoadInst>(u)) {
+              pending.push_back(load); read = true;
+            }
+          if (!read) return false;
+          continue;
+        }
+        auto *call = dyn_cast<CallBase>(user);
+        auto *fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn || !call->isArgOperand(&use)) return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        StringRef name = fn->getName();
+        if (!((name == "fprintf" && arg == 0 && fn->isDeclaration()) ||
+              (name == "fwrite" && arg == 3 && fn->isDeclaration()) ||
+              (name == "fputc" && arg == 1 && fn->isDeclaration()) ||
+              (name == "fputs" && arg == 1 && fn->getMetadata("vereda.linked.model")) ||
+              (is_contained<StringRef>({"fflush", "fclose", "pclose"}, name) && arg == 0 &&
+               fn->getMetadata("vereda.linked.model")) ||
+              (name == "__vereda_check_nonnull" && arg == 0))) return false;
+      }
+    }
+    return opened;
+  }
+
+  // A null fflush can affect every output stream. Its hidden-state summary
+  // needs the same absence of FILE observers as an explicit stream does.
+  static bool threadFlushAllStreams(CallBase &c) {
+    for (StringRef name : {"stdout", "stderr"})
+      if (auto *slot = c.getModule()->getNamedGlobal(name))
+        for (User *user : slot->users()) {
+          auto *load = dyn_cast<LoadInst>(user);
+          if (!load || !threadStandardOutput(c, load)) return false;
+        }
+    for (Function &fn : *c.getModule())
+      for (Instruction &inst : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          auto *callee = call->getCalledFunction();
+          if (!callee || !callee->getMetadata("vereda.linked.model")) continue;
+          StringRef name = callee->getName();
+          if (is_contained<StringRef>({"fmemopen", "open_memstream", "open_wmemstream"}, name))
+            return false;
+          if (is_contained<StringRef>({"fopen", "fopen64", "fdopen", "tmpfile",
+                                      "tmpfile64", "popen"}, name) &&
+              !threadOpenedOutput(call)) return false;
+        }
+    return true;
+  }
+
+  bool threadOutputStream(CallBase &c, Value *stream, Term guard, memory::State &st,
+                          bool nullable = false) {
+    // fflush(NULL) flushes all streams without accessing a FILE object.
+    if (nullable && !threadFlushAllStreams(c)) return false;
+    if (nullable && isa_and_nonnull<ConstantPointerNull>(stream)) return true;
+    if (threadStandardOutput(c, stream)) return true;
+    if (!stream || !threadOpenedOutput(stream)) return false;
+    // The hidden, internally locked FILE state has no program observers.
+    // Validate the supplied handle as for an ordinary explicit stream access.
+    Term p = enc.value(stream);
+    if (nullable) guard = t.land(guard, t.lnot(mem.equal(p, mem.null())));
+    if (!privateAddress(p))
+      threadAccessCheck(c, p, 1, false, guard);
+    else
+      accessChecks(c, guard, p, Type::getInt8Ty(c.getContext()), st);
     return true;
   }
 
@@ -10366,14 +10579,14 @@ private:
       if (callee->isDeclaration() && name == "fputc" && c.use_empty() &&
           c.arg_size() == 2 && c.getType()->isIntegerTy(32) &&
           c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-          threadStandardOutput(c, c.getArgOperand(1)))
+          threadOutputStream(c, c.getArgOperand(1), guard, st))
         return guard;
       if (callee->isDeclaration() && name == "fwrite" &&
           c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
           c.getArgOperand(1)->getType() == c.getType() &&
           c.getArgOperand(2)->getType() == c.getType() &&
-          threadStandardOutput(c, c.getArgOperand(3))) {
+          threadOutputStream(c, c.getArgOperand(3), guard, st)) {
         Term size = enc.value(c.getArgOperand(1)), count = enc.value(c.getArgOperand(2));
         Term zero = t.bv(0, mem.pointerBits());
         Term empty = t.lor(t.eq(size, zero), t.eq(count, zero));
@@ -10390,11 +10603,19 @@ private:
         }
         return guard;
       }
+      if (callee->getMetadata("vereda.linked.model") && name == "fflush" &&
+          c.arg_size() == 1 && c.getType()->isIntegerTy(32) &&
+          threadOutputStream(c, c.getArgOperand(0), guard, st, true)) {
+        Term result = enc.fresh(c.getType(), "fflush");
+        threadRequire(guard, t.lor(t.eq(result, t.bv(0, 32)), t.eq(result, t.bv(-1, 32))));
+        enc.bind(&c, result);
+        return guard;
+      }
       // LLVM folds simple printf and fprintf formats into these calls.
       if (callee->getMetadata("vereda.linked.model") &&
           ((name == "puts" && c.arg_size() == 1) || (name == "fputs" && c.arg_size() == 2)) &&
           c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy()) {
-        if (!threadStandardOutput(c, name == "puts" ? nullptr : c.getArgOperand(1)))
+        if (!threadOutputStream(c, name == "puts" ? nullptr : c.getArgOperand(1), guard, st))
           throw Unsupported("nonstandard threaded output stream");
         threadVariableOutput(c, c.getArgOperand(0), t.bv(-1, mem.pointerBits()), true, guard, st);
         if (!c.use_empty()) {
@@ -10408,7 +10629,7 @@ private:
       if (callee->isDeclaration() && (name == "printf" || name == "fprintf") &&
           c.use_empty() && c.getType()->isIntegerTy(32) && c.arg_size() > formatIndex &&
           c.getArgOperand(formatIndex)->getType()->isPointerTy() &&
-          threadStandardOutput(c, formatIndex ? c.getArgOperand(0) : nullptr) &&
+          threadOutputStream(c, formatIndex ? c.getArgOperand(0) : nullptr, guard, st) &&
           threadPrint(c, formatIndex, guard, st))
         return guard;
       if (decimalScan(c) && threadDecimalScan(c, name, guard, st))
@@ -10485,7 +10706,7 @@ private:
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc", "__ubsan_handle_divrem_overflow_abort",
+          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held", "__ubsan_handle_divrem_overflow_abort",
                                    "__ubsan_handle_nonnull_arg"}, name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
