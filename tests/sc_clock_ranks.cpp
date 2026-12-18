@@ -13,6 +13,73 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A completed join orders the first worker before a later spawn. A
+  // skipped join must leave the second worker free to read initialization.
+  // An intervening store can overwrite the first only when it runs and
+  // aliases the read.
+  for (bool joined : {false, true})
+    for (bool enabled : {false, true})
+      for (bool aliases : {false, true}) {
+        camada::BitwuzlaSolver s;
+        encode::Terms t(s);
+        Events ledger;
+        auto x = t.bv(1, 64), addr = t.symbol("addr", s.mkBVSort(64));
+        auto early = t.symbol("early", s.mkBVSort(8));
+        auto late = t.symbol("late", s.mkBVSort(8));
+        auto yes = t.boolean(true), zero = t.bv(0, 8);
+        auto clock = [&](unsigned i) {
+          return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+        };
+        ledger.events = {
+            {Event::Read, 0, 0, yes, clock(0), x, early, 8, 0, true, zero},
+            {Event::Create, 0, 1, yes, clock(1)},
+            {Event::Join, 0, 2, yes, clock(2)},
+            {Event::Create, 0, 3, yes, clock(3)},
+            {Event::Write, 1, 4, yes, clock(4), x, t.bv(1, 8), 8, 0, true},
+            {Event::Write, 1, 5, t.boolean(enabled), clock(5), addr, t.bv(2, 8), 8, 0, true},
+            {Event::End, 1, 6, yes, clock(6)},
+            {Event::Read, 2, 7, yes, clock(7), x, late, 8, 0, true, zero}};
+        ledger.edges = {{1, 4}, {6, 2, t.boolean(joined)}, {3, 7}};
+        concurrency::sequentiallyConsistent(t, ledger);
+        t.addConstraint(t.eq(addr, t.bv(aliases ? 1 : 2, 64)));
+        auto expected = t.eq(late, t.bv(enabled && aliases ? 2 : 1, 8));
+        auto check = [&](encode::Term condition) {
+          return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+        };
+        assert(check(t.lnot(t.eq(early, zero))) == camada::CheckResult::UNSAT);
+        assert(check(expected) == camada::CheckResult::SAT);
+        assert(check(t.eq(late, zero)) ==
+               (joined ? camada::CheckResult::UNSAT : camada::CheckResult::SAT));
+        if (joined) assert(check(t.lnot(expected)) == camada::CheckResult::UNSAT);
+      }
+  // Equal writes permit an existence check, but a disabled store and
+  // the read side of an RMW cannot initialize the cell.
+  for (bool initialized : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), value = t.bv(7, 32);
+    auto read = t.symbol("read", s.mkBVSort(32));
+    auto enabled = t.symbol("enabled", s.mkBoolSort());
+    if (initialized)
+      ledger.initial = {{x, t.bv(0, 32), 32}};
+    auto a = t.symbol("a", s.mkBVSort(64)), b = t.symbol("b", s.mkBVSort(64));
+    auto c = t.symbol("c", s.mkBVSort(64));
+    ledger.events = {{Event::Write, 0, 0, enabled, a, x, value, 32},
+                     {Event::Write, 0, 1, t.boolean(true), c, x, value, 32},
+                     {Event::RMW, 1, 1, t.boolean(true), b, x, value, 32}};
+    ledger.events.back().readValue = read;
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto written = t.lor(t.land(enabled, t.ult(a, b)), t.ult(c, b));
+    auto expected = t.ite(written, t.eq(read, value),
+                          initialized ? t.eq(read, t.bv(0, 32)) : t.boolean(false));
+    assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(t.lnot(expected))})) ==
+           camada::CheckResult::UNSAT);
+    for (auto guard : {written, t.land(t.lnot(enabled), t.ult(b, c)), t.ult(b, a)})
+      assert(encode::checked(s, s.checkSatAssuming({t.queryTerm(guard)})) ==
+             (initialized || guard == written ? camada::CheckResult::SAT
+                                               : camada::CheckResult::UNSAT));
+  }
   // A foreign instruction can occur on either side of one scheduling
   // step, even when the release is disabled, but never in its interior.
   for (bool complete : {false, true}) {
