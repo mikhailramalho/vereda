@@ -52,6 +52,9 @@ CLANG_FLAGS = [
     # condition a branch decides and which way, for the witness's branching
     # waypoints.
     "-fno-discard-value-names",
+    # The C type of each function and indirect call, as metadata: the
+    # binary dispatches an indirect call only to functions of its type.
+    "-fexperimental-call-graph-section",
     # Old C, as SV-COMP's CIL and kernel sources are: clang 15 and later make
     # these hard errors. ESBMC relaxes the same set (clang_c_language.cpp).
     "-Wno-error=implicit-function-declaration",
