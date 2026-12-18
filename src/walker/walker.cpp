@@ -560,7 +560,7 @@ public:
         }
         check = t.land(check, t.lnot(t.land(join.guard, t.eq(pointer, join.result))));
       }
-      threadPointers.emplace_back(check, pointer);
+      threadPointers.emplace_back(check, pointer, trace.clock);
     }
     threadAttempt = guard;
     // A prefix may leave a worker unstarted or cut before a new clock or an
@@ -930,8 +930,10 @@ public:
     Term pointer = heapSyncPointer(enc.value(c.getArgOperand(0)), guard);
     if (t.constant(mem.object(pointer)) && t.constant(mem.offset(pointer)))
       return resolvedMutexCall(c, name, pointer, guard, st);
-    // Finite symbolic identities are split by pointer equality. Prove the
-    // domain first, without relying on any unfinished SC read constraints.
+    // Finite symbolic identities are split by pointer equality. Pointer
+    // fields loaded through SC memory acquire their domain only when the
+    // read-from constraints are complete. Audit the original call guard
+    // then, including executions outside every candidate branch.
     SmallVector<Term, 4> candidates;
     Term domain = t.boolean(false);
     for (const GlobalVariable &g : c.getModule()->globals())
@@ -948,11 +950,12 @@ public:
       candidates.push_back(p);
       domain = t.lor(domain, selected);
     }
-    if (candidates.empty() ||
-        encode::checked(s, s.checkSatAssuming({t.queryTerm(guard), t.queryTerm(t.lnot(domain))})) !=
-            camada::CheckResult::UNSAT)
+    if (candidates.empty())
       throw Unsupported("mutex identity outside known mutex domain");
-    Term continued = t.boolean(false), result;
+    synchronizationInvalid.push_back(t.land(guard, t.lnot(domain)));
+    // Keep an out-of-domain execution alive so a later join or access
+    // cannot hide it before the admission audit rejects it.
+    Term continued = t.land(guard, t.lnot(domain)), result;
     for (Term p : candidates) {
       Term selected = mem.equal(pointer, p);
       continued = t.lor(continued, resolvedMutexCall(c, name, p, t.land(guard, selected), st));
@@ -1373,11 +1376,26 @@ public:
   std::vector<ThreadStack> sharedStack;
   std::vector<std::pair<Term, uint64_t>> mutexRanges, stackConditions;
 
-  // Walk backwards from spawn arguments before any initializer is encoded.
+  // Walk publication sources before any initializer is encoded.
   // Missing a source is conservative. Each actual publication still has to
   // name an admitted object, including after a pointer load or indirect call.
   void findSharedLocals(llvm::Module &m) {
     SmallVector<const Value *, 16> work;
+    // Globals are publication roots even when a callback receives null.
+    // This only selects allocation sites: dynamic object offsets and lifetime
+    // guards are still checked by the threaded memory admission machinery.
+    for (GlobalVariable &global : m.globals()) {
+      work.push_back(&global);
+      if (global.hasInitializer() && global.getInitializer()->getType()->isPointerTy())
+        work.push_back(global.getInitializer());
+    }
+    DenseMap<const Value *, SmallVector<const Value *, 4>> storedPointers;
+    for (Function &fn : m)
+      for (Instruction &i : instructions(fn))
+        if (auto *store = dyn_cast<StoreInst>(&i);
+            store && store->getValueOperand()->getType()->isPointerTy())
+          storedPointers[getUnderlyingObject(store->getPointerOperand())].push_back(
+              store->getValueOperand());
     for (Function &fn : m)
       for (Instruction &i : instructions(fn))
         if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size() == 4 &&
@@ -1387,6 +1405,27 @@ public:
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
       if (!seen.insert(v).second) continue;
+      // All fields may publish pointers. Keeping this closure at object
+      // granularity overapproximates aliases without discarding the offsets
+      // on the pointers that will actually be encoded.
+      const Value *root = getUnderlyingObject(v);
+      for (const Value *source : storedPointers.lookup(root)) work.push_back(source);
+      if (root != v) work.push_back(root);
+      if (auto *load = dyn_cast<LoadInst>(v)) {
+        // Publishing a loaded pointer publishes its pointee, not the cell
+        // containing it. Follow values stored in that cell without marking
+        // its address shared (notably a private pthread_join result slot).
+        for (const Value *source :
+             storedPointers.lookup(getUnderlyingObject(load->getPointerOperand())))
+          work.push_back(source);
+      }
+      for (const User *user : v->users()) {
+        if (isa<GetElementPtrInst, BitCastInst, FreezeInst>(user)) work.push_back(user);
+        if (auto *call = dyn_cast<CallBase>(user))
+          if (const Function *f = ir::calledFunction(*call); f && !f->isDeclaration())
+            for (unsigned n = 0; n < call->arg_size() && n < f->arg_size(); ++n)
+              if (call->getArgOperand(n) == v) work.push_back(f->getArg(n));
+      }
       if (auto *a = dyn_cast<AllocaInst>(v))
         sharedSites.insert(a);
       else if (auto *arg = dyn_cast<Argument>(v)) {
@@ -1471,7 +1510,7 @@ public:
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     threadAccessCheck(i, p, n, write, guard);
-    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value);
+    if (write && ty->isPointerTy()) threadPointers.emplace_back(guard, value, trace.clock);
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = write ? mem.eventBytes(temporary, p, n) : std::vector<memory::State::Cell>(n);
@@ -1512,7 +1551,7 @@ public:
     threadMemoryAdmission.back().write = true;
     threadMemoryAdmission.back().written = written;
     if (ty->isPointerTy())
-      threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value);
+      threadPointers.emplace_back(events.events[threadMemoryEvents.front()].guard, value, trace.clock);
     // The read and every byte written by an RMW retain one instruction clock.
     memory::State temporary = threadInitial;
     Term p = events.events[threadMemoryEvents.front()].object;
@@ -2660,8 +2699,9 @@ public:
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
     }
-    // Only spawn arguments may publish a stack pointer. Check every
-    // descendant separately. A join establishes the end clock even when
+    // Direct spawn arguments must stay live until their worker ends.
+    // Indirect publications are checked at each access below.
+    // A join establishes the end clock even when
     // the worker and the owner are built in the opposite order.
     for (const auto &worker : workers) {
       const auto &create = events.events[worker.create];
@@ -2778,9 +2818,13 @@ public:
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
     std::vector<Term> pointerInvalid;
-    for (auto [guard, pointer] : threadPointers)
-      pointerInvalid.push_back(t.land(guard,
-          t.lnot(threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer))));
+    for (auto [guard, pointer, clock] : threadPointers) {
+      Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      for (const auto &local : sharedStack)
+        allowed = t.lor(allowed, t.land(
+            t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
+      pointerInvalid.push_back(t.land(guard, t.lnot(allowed)));
+    }
     if (opts.deadlockCheck)
       checkDeadlock();
     if (opts.dataRaceCheck)
@@ -13196,8 +13240,9 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
+  struct PublishedPointer { Term guard, pointer, clock; };
+  std::vector<PublishedPointer> threadPointers;
   DenseMap<const Value *, Term> copiedProvenance;
-  std::vector<std::pair<Term, Term>> threadPointers;
 
   struct Worker {
     Function *function;
