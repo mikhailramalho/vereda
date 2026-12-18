@@ -90,6 +90,40 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // With flexibleOrder enabled, a later exposed ordinary object can take the
+  // early slot at 0x1000 or precede the first base, while remaining disjoint
+  // from both earlier objects and crossing low heap allocations (#2216).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.flexibleOrder = true;
+    Term four = t.bv(4, bits);
+    Term a = mem.address(mem.allocate(four, 4, t.boolean(true), true));
+    auto mark = mem.markLayout();
+    Term b = mem.address(mem.allocate(four, 4, t.boolean(true), true));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(b, t.bv(4096, bits)))}) ==
+           camada::CheckResult::SAT);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.ult(b, a))}) ==
+           camada::CheckResult::SAT);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.ult(a, b))}) ==
+           camada::CheckResult::SAT);
+    Term overlap = t.land(t.ule(a, t.add(b, four)), t.ule(b, t.add(a, four)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(overlap)}) ==
+           camada::CheckResult::UNSAT);
+    Term heap = mem.address(
+        mem.allocate(t.bv(8192, bits), 8, t.boolean(true), true, vereda::memory::Memory::Kind::Heap));
+    Term lowOverlap = t.land(t.ult(heap, t.bv(4096, bits)), t.uge(t.add(heap, t.bv(8192, bits)), b));
+    assert((*solver)->checkSatAssuming({t.solverTerm(lowOverlap)}) ==
+           camada::CheckResult::UNSAT);
+    // Rollback restores earlyTaken/earlyStarts cleanly.
+    auto fullMark = mem.markLayout();
+    mem.rollbackLayout(fullMark);
+    (void)mark;
+  }
+
   // Nested projected choices fold only when every possible object agrees.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);

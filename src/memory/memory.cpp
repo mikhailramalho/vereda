@@ -59,6 +59,7 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   end = t.bv(FirstPage - 1, ptrBits);
   lowEnd = firstHigh = t.bv(0, ptrBits);
   emptyHigh = t.boolean(true);
+  earlyTaken = t.boolean(false);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -135,6 +136,15 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   Term empty = emptyHigh;
+  // When flexibleOrder is enabled, any single exposed ordinary object
+  // (>= FirstPage) may occupy an early slot strictly below firstHigh, so an
+  // earlier object never forces later objects past 0x1000 or fixes pairwise
+  // address order (#2216).
+  Term early = (!flexibleOrder || !o.exposed || t.isTrue(empty) || t.isTrue(earlyTaken))
+                   ? t.boolean(false)
+                   : t.land(t.lnot(low),
+                            t.land(t.lnot(empty),
+                                   t.land(t.lnot(earlyTaken), t.ult(b, firstHigh))));
   Term room, lowPast;
   // Before any ordinary base exists, a prior low object may extend
   // above the page. The first ordinary base must also follow it.
@@ -144,36 +154,70 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       after = t.land(after, t.ugt(b, lowEnd));
     return after;
   };
+  auto earlyRoom = [&] {
+    Term after = t.land(t.ugt(b, t.bv(FirstPage - 1, ptrBits)), t.ult(past, firstHigh));
+    if (lowEnd != t.bv(0, ptrBits))
+      after = t.land(after, t.ugt(b, lowEnd));
+    return after;
+  };
+  auto nonLowRoom = [&] {
+    return t.isFalse(early) ? ordinary() : t.ite(early, earlyRoom(), ordinary());
+  };
   if (o.kind == Kind::Heap) {
     // Only the page offset contributes to the end of a low allocation.
     Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
     lowPast = t.add(within, o.size);
     const APInt *size = t.constant(o.size);
     bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
-    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits))) {
+    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits)) && t.isFalse(early)) {
       // Even one past the last aligned low start fits on the page.
       // Compare once against the endpoint of the chosen range.
       room = t.ugt(b, t.ite(low, lowEnd, end));
     } else {
       Term below = t.lor(empty, t.ult(lowPast, firstHigh));
-      room = t.ite(low, t.land(t.ugt(within, lowEnd), below), ordinary());
+      if (!contained)
+        for (const auto &[eCond, eBase] : earlyStarts)
+          below = t.land(below, t.implies(eCond, t.ult(lowPast, eBase)));
+      Term lowRoom = contained ? t.ugt(within, lowEnd) : t.land(t.ugt(within, lowEnd), below);
+      room = t.ite(low, lowRoom, nonLowRoom());
     }
   } else {
-    room = ordinary();
+    room = nonLowRoom();
   }
   Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
+  auto advanceBound = [&](Term &bound, Term cond, Term value, const char *prefix) {
+    if (t.isFalse(cond))
+      return;
+    if (t.isTrue(cond)) {
+      bound = value;
+      return;
+    }
+    // Pin conditional frontier updates to a symbol so Terms::ult does not
+    // lift later layout inequalities through an O(N)-deep ite chain.
+    Term next = t.symbol(std::string(prefix) + std::to_string(nextLayout++), s.mkBVSort(ptrBits));
+    t.addLayout(t.eq(next, t.ite(cond, value, bound)));
+    bound = next;
+  };
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
     lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
-  Term high = t.land(allocated, t.lnot(low));
+  Term inEarly = t.land(allocated, early);
+  if (!t.isFalse(inEarly)) {
+    earlyStarts.push_back({inEarly, b});
+    earlyTaken = t.lor(earlyTaken, inEarly);
+  }
+  Term high = t.land(allocated, t.land(t.lnot(low), t.lnot(early)));
   if (!t.isFalse(empty)) {
     firstHigh = t.ite(t.land(empty, high), b, firstHigh);
     emptyHigh = t.land(empty, t.lnot(high));
   }
-  end = t.ite(high, past, end);
+  if (flexibleOrder)
+    advanceBound(end, high, past, "end#");
+  else
+    end = t.ite(high, past, end);
 }
 
 void Memory::ensureLayout(uint64_t id) {
@@ -405,7 +449,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, earlyTaken, bases, sizes,
+                  earlyStarts.size(), flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -417,6 +462,9 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
+  earlyTaken = mark.earlyTaken;
+  earlyStarts.resize(mark.earlyStarts);
+  flexibleOrder = mark.flexibleOrder;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
@@ -755,6 +803,7 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 }
 
 Term Memory::fromAddress(Term a) {
+  flexibleOrder = true;
   Term r = convertAddress(a);
   // Decoding searches the exposed objects that exist. Its object-zero arm
   // is an address the program supplied without an object, independently of
@@ -5661,6 +5710,9 @@ void Memory::initialise(State &st, const Module &m,
   initialising = true;
   for (const GlobalVariable &g : m.globals()) {
     if (!g.hasInitializer()) // extern: contents unknown
+      continue;
+    if (g.getName() == "llvm.compiler.used" && g.hasAppendingLinkage() &&
+        g.getSection() == "llvm.metadata" && g.use_empty())
       continue;
     const Constant *init = g.getInitializer();
     // Static storage zeroes padding, which storeConstant does not write.

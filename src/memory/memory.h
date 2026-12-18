@@ -148,7 +148,9 @@ public:
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
   struct LayoutMark {
-    encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
+    encode::Term end, lowEnd, firstHigh, emptyHigh, earlyTaken, bases, sizes;
+    size_t earlyStarts = 0;
+    bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
@@ -203,6 +205,9 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // Allow ordinary objects (>= FirstPage) to start below firstHigh in an early
+  // chain so earlier objects never force later bases past 0x1000 or fix order.
+  bool flexibleOrder = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -731,7 +736,9 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
-  encode::Term firstHigh, emptyHigh; // first ordinary base and whether absent
+  encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
+  encode::Term earlyTaken; // whether the single early slot below firstHigh is used
+  std::vector<std::pair<encode::Term, encode::Term>> earlyStarts; // (inEarly, base) for crossing low heaps
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
@@ -827,6 +834,7 @@ private:
   llvm::DenseMap<std::pair<const void *, int64_t>, std::pair<encode::Term, bool>> arrayMayBeCache;
   unsigned fresh = 0;
   unsigned nextBase = 1;
+  unsigned nextLayout = 1;
   bool trackInit = false;
   encode::Term context;
   bool initialising = false;

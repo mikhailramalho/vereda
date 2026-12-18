@@ -223,6 +223,87 @@ bool eraseTotalSynchronization(Function &f) {
 namespace {
 struct HistoricalObservationRefused {};
 
+// Whether the module can observe absolute object addresses (>= FirstPage) or
+// the relative address order of distinct objects: integer-pointer conversions,
+// ordered pointer comparisons, inline assembly, or direct pointer/integer
+// memory punning. Programs without any of these cannot distinguish a single
+// increasing layout chain from a two-range layout.
+bool observesAddressOrder(const Module &m) {
+  DenseSet<const Constant *> seen;
+  SmallVector<const Constant *, 16> work;
+  auto pushConst = [&](const Value *v) {
+    if (auto *c = dyn_cast<Constant>(v))
+      if (!isa<ConstantInt, ConstantFP, ConstantPointerNull, ConstantDataSequential>(c) &&
+          seen.insert(c).second)
+        work.push_back(c);
+  };
+  auto checkConsts = [&]() {
+    while (!work.empty()) {
+      const Constant *c = work.pop_back_val();
+      if (auto *ce = dyn_cast<ConstantExpr>(c)) {
+        if (ce->getOpcode() == Instruction::IntToPtr ||
+            ce->getOpcode() == Instruction::PtrToInt)
+          return true;
+      }
+      for (const Use &u : c->operands())
+        pushConst(u.get());
+    }
+    return false;
+  };
+  for (const GlobalVariable &g : m.globals())
+    if (g.hasInitializer()) {
+      pushConst(g.getInitializer());
+      if (checkConsts())
+        return true;
+    }
+  for (const Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    // Track pointer operands accessed as both pointer and integer (union pun).
+    DenseMap<const Value *, unsigned> accessKind; // bit 1 = ptr, bit 2 = int
+    for (const Instruction &inst : instructions(f)) {
+      if (isa<IntToPtrInst, PtrToIntInst>(&inst))
+        return true;
+      if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+          cmp && cmp->getOperand(0)->getType()->isPointerTy() && !cmp->isEquality())
+        return true;
+      if (auto *c = dyn_cast<CallBase>(&inst); c && isa<InlineAsm>(c->getCalledOperand()))
+        return true;
+      const Value *ptrOp = nullptr;
+      unsigned bit = 0;
+      if (auto *ld = dyn_cast<LoadInst>(&inst)) {
+        ptrOp = ld->getPointerOperand();
+        Type *valTy = ld->getType();
+        if (valTy->isPointerTy()) {
+          bit = 1u;
+        } else if (valTy->isIntegerTy() &&
+                   any_of(ld->users(), [&](const User *u) {
+                     auto *st = dyn_cast<StoreInst>(u);
+                     return !st || st->getValueOperand() != ld;
+                   })) {
+          // Ignore pure struct-copy loads fed solely into stores.
+          bit = 2u;
+        }
+      } else if (auto *st = dyn_cast<StoreInst>(&inst)) {
+        ptrOp = st->getPointerOperand();
+        Type *valTy = st->getValueOperand()->getType();
+        if (valTy->isPointerTy()) {
+          bit = 1u;
+        } else if (valTy->isIntegerTy() && !isa<LoadInst>(st->getValueOperand())) {
+          bit = 2u;
+        }
+      }
+      if (ptrOp && bit && ((accessKind[ptrOp] |= bit) == 3u))
+        return true;
+      for (const Use &u : inst.operands())
+        pushConst(u.get());
+      if (checkConsts())
+        return true;
+    }
+  }
+  return false;
+}
+
 // Test an interval on each possible value of a merged cell. Literal
 // assignments in the interval then fold to true, leaving only the paths
 // carrying an unchecked value. Visit the choice DAG once, bottom up.
@@ -654,6 +735,7 @@ public:
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
     mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
+    mem.flexibleOrder = mem.reuseFreed || observesAddressOrder(m);
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
@@ -4259,11 +4341,12 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // A private global retained solely by llvm.compiler.used has no
+    // A private global or function retained solely by llvm.compiler.used has no
     // runtime address use. Constant arrays are uniqued, so the initializer
     // itself must also have no other user. Keep llvm.used conservative.
-    if (auto *g = dyn_cast<GlobalVariable>(v);
-        g && g->hasLocalLinkage() && g->hasOneUse() && !g->isExternallyInitialized() &&
+    if (auto *g = dyn_cast<GlobalObject>(v);
+        g && g->hasLocalLinkage() && g->hasOneUse() &&
+        (!isa<GlobalVariable>(g) || !cast<GlobalVariable>(g)->isExternallyInitialized()) &&
         g->getParent()->getModuleInlineAsm().empty()) {
       auto *list = dyn_cast<ConstantArray>(*g->user_begin());
       if (list && list->hasOneUse()) {
