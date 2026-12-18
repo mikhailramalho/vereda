@@ -488,7 +488,9 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
-  std::map<size_t, vereda::walker::Candidates::EntryBound> entryChecks;
+  using EntryBound = vereda::walker::Candidates::EntryBound;
+  std::map<size_t, EntryBound> entryChecks;
+  std::vector<std::pair<const GlobalVariable *, vereda::encode::Term>> entryProbes;
   bool partialInner = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
@@ -989,6 +991,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (tryPartial && initialQuery)
         opts.partialInner = &state.partialInner;
       initialQuery = false;
+      opts.entryProbes = &state.entryProbes;
       opts.entryChecks = &state.entryChecks;
       opts.innerCuts = &state.innerCuts;
       if (!state.walk)
@@ -1089,12 +1092,26 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
+      std::vector<const GlobalVariable *> proposed;
+      std::vector<BMCState::EntryBound> rejected;
       auto decideStep = [&](bool exact) {
+        proposed.clear();
+        rejected.clear();
         if (sample)
           sample->reset();
         // If this is an abstract SAT result, the exact retry below
         // discards this model before observing the refined query.
         auto observe = [&](const vereda::checks::Check &check, vereda::solver::Model &model) {
+          // Read the model before the solver scope closes. Refinement
+          // starts over, so only the final model can change the proposals.
+          if (!check.isUnwinding()) {
+            for (auto &[i, key] : state.entryChecks)
+              if (model.reaches(state.checks[i].violated))
+                rejected.push_back(key);
+            for (auto &[global, probe] : state.entryProbes)
+              if (model.reaches(probe))
+                proposed.push_back(global);
+          }
           if (!sample || check.isUnwinding() || state.transition.samples->empty())
             return;
           auto &inputs = sample->emplace();
@@ -1224,11 +1241,24 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (verdict.kind == vereda::solver::Verdict::Violated) {
         auto it = state.entryChecks.find(verdict.check - state.checks.data());
         if (it != state.entryChecks.end()) {
-          stepInfo() << "Dropped unsigned entry bound on " << it->second.second->getName() << "\n";
-          candidates.rejectedEntryBounds.insert(it->second);
+          // The selected check is known to fail even if model lookup
+          // cannot evaluate it. Several invocations can share one key.
+          rejected.push_back(it->second);
+          for (auto key : rejected)
+            if (candidates.rejectedEntryBounds.insert(key).second)
+              stepInfo() << "Dropped unsigned entry bound on " << key.second->getName() << "\n";
           retained.reset();
           continue;
         }
+      }
+      // Try a stronger header only when it excludes a counterexample
+      // to a safety goal. Include the same global in nested transitions
+      // so an inner exit can establish the enclosing preservation check.
+      if (verdict.kind == vereda::solver::Verdict::Violated &&
+          !candidateCheck(verdict.check - state.checks.data()) && !proposed.empty()) {
+        candidates.entryGlobals.insert(proposed.begin(), proposed.end());
+        retained.reset();
+        continue;
       }
       if (state.partialInner) {
         // Only a violated property can end this round early. A safe
