@@ -1575,7 +1575,7 @@ public:
     SmallPtrSet<const Value *, 32> seen;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
-      if (!seen.insert(v).second) continue;
+      if (!v->hasUseList() || !seen.insert(v).second) continue;
       // All fields may publish pointers. Keeping this closure at object
       // granularity overapproximates aliases without discarding the offsets
       // on the pointers that will actually be encoded.
@@ -1738,6 +1738,7 @@ public:
         unsigned arg = call->getArgOperandNo(&use);
         if (!((arg == 3 && fn->getName() == "fwrite") ||
               (arg == 0 && fn->getName() == "fprintf") ||
+              (arg == 0 && fn->getName() == "__vereda_check_nonnull") ||
               (arg == 1 && fn->getName() == "fputc")))
           return false;
       }
@@ -1746,7 +1747,8 @@ public:
   }
 
   bool threadOutput(CallBase &c, StringRef name, Term guard, memory::State &st) {
-    if (!c.use_empty() || !is_contained<StringRef>({"fwrite", "fprintf", "printf", "fputc"}, name))
+    if ((!c.use_empty() && name != "fwrite") ||
+        !is_contained<StringRef>({"fwrite", "fprintf", "printf", "fputc"}, name))
       return false;
     if (name == "printf") {
       if (!standardOutput(c.getModule()->getNamedGlobal("stdout"))) return false;
@@ -1769,10 +1771,19 @@ public:
         return false;
       auto *size = t.constant(enc.value(c.getArgOperand(1)));
       auto *count = t.constant(enc.value(c.getArgOperand(2)));
-      if ((size && size->isZero()) || (count && count->isZero())) return true;
+      if ((size && size->isZero()) || (count && count->isZero())) {
+        enc.bind(&c, t.bv(0, bits));
+        return true;
+      }
       if (!size || !count || count->getLimitedValue() > MaxStringRead / size->getLimitedValue())
         return false;
       bytes = size->getLimitedValue() * count->getLimitedValue();
+      if (!c.use_empty()) {
+        // Output may fail after any number of complete elements.
+        Term written = enc.fresh(c.getType(), "fwrite");
+        threadRequire(guard, t.ule(written, enc.value(c.getArgOperand(2))));
+        enc.bind(&c, written);
+      }
       buffer = c.getArgOperand(0);
     } else {
       if (!c.getType()->isIntegerTy(32)) return false;
