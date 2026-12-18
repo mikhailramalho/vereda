@@ -61,6 +61,9 @@ int main() {
     llvm::DataLayout dl("e-p:64:64");
     vereda::memory::Memory mem(t, dl);
     vereda::encode::Encoder enc(t, mem, bv);
+    // Deleted only after the loop: the encoder keeps bindings by address, and
+    // a constant made later could reuse a deleted value's address (#2139).
+    llvm::SmallVector<llvm::Value *, 4> made;
     for (auto *ty : {llvm::Type::getFloatTy(context), llvm::Type::getDoubleTy(context)}) {
       unsigned width = ty->isFloatTy() ? 32 : 64;
       Term a = enc.fromBits(t.symbol("bits-a" + std::to_string(width), s.mkBVSort(width)), ty);
@@ -109,8 +112,7 @@ int main() {
             assert(*t.solverTerm(sum) == *t.solverTerm(difference));
         }
       }
-      neg->deleteValue();
-      delete input;
+      made.append({neg, input});
       Term c = t.symbol("condition" + std::to_string(width), s.mkBoolSort());
       Term selected = t.ite(c, enc.toBits(a, ty), enc.toBits(b, ty));
       Term result = enc.fromBits(selected, ty);
@@ -157,5 +159,7 @@ int main() {
                camada::CheckResult::UNSAT);
       }
     }
+    for (llvm::Value *v : made)
+      v->deleteValue();
   }
 }

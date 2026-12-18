@@ -12,7 +12,3 @@ int main(void) {
       s += 5 * j + 2;
   __VERIFIER_assert(s == 126386801);
 }
-
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

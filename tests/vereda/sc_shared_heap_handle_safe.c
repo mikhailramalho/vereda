@@ -1,8 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp --force-malloc-success
-// EXPECT: ^VERIFICATION UNKNOWN
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --force-malloc-success
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include "../concurrency_native.h"
-// Heap-backed opaque handle initialization is outside this data-memory step.
 #include <stdlib.h>
 void *worker(void *arg) { return 0; }
 int main(void) {

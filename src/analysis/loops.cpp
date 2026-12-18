@@ -225,6 +225,63 @@ static ValueToSCEVMapTy finalValues(ScalarEvolution &se, const Loop *l, APInt co
   return state;
 }
 
+// Compose a polynomial inner value with a non-wrapping affine count.
+// Finite differences give its Newton coefficients without introducing symbolic
+// division in the outer index. Count coefficients may be symbolic invariants.
+class CompletedPolynomial : public SCEVRewriteVisitor<CompletedPolynomial> {
+  const Loop *outer;
+
+public:
+  CompletedPolynomial(ScalarEvolution &se, const Loop *outer)
+      : SCEVRewriteVisitor(se), outer(outer) {}
+  const SCEV *visitAddRecExpr(const SCEVAddRecExpr *expr) {
+    const SCEV *rewritten = SCEVRewriteVisitor::visitAddRecExpr(expr);
+    auto *ar = dyn_cast<SCEVAddRecExpr>(rewritten);
+    if (!ar || !ar->getType()->isIntegerTy() || ar->isAffine() ||
+        !outer->contains(ar->getLoop()) || ar->getLoop() == outer)
+      return rewritten;
+    const SCEV *count = SE.getBackedgeTakenCount(ar->getLoop());
+    auto *c = dyn_cast<SCEVAddRecExpr>(count);
+    if (!c || c->getLoop() != outer || !c->isAffine())
+      return rewritten;
+    for (const SCEV *op : drop_begin(ar->operands()))
+      if (!SE.isLoopInvariant(op, outer))
+        return rewritten;
+    unsigned degree = ar->getNumOperands() - 1;
+    unsigned width = std::max<unsigned>(SE.getTypeSizeInBits(count->getType()),
+                                        SE.getTypeSizeInBits(ar->getType()));
+    // Binomial polynomials of degree d modulo 2^w have period dividing
+    // 2^(w+d). Extra bits preserve division by the powers of two in d!,
+    // including samples beyond the actual loop's nonnegative count domain.
+    auto *sampleType = IntegerType::get(count->getType()->getContext(), width + degree + 1);
+    // Extending the recurrence requires SCEV to prove no unsigned count
+    // wrap over the outer loop. A cast left outside means refusal.
+    auto *extended = dyn_cast<SCEVAddRecExpr>(SE.getZeroExtendExpr(count, sampleType));
+    if (!extended || extended->getLoop() != outer || !extended->isAffine())
+      return rewritten;
+    SmallVector<const SCEV *, 8> samples;
+    SmallVector<SCEVUse, 8> coefficients, operands;
+    // The starting value may be the unsolved outer accumulator. Keep it
+    // outside the composed recurrence so the caller can subtract it.
+    operands.push_back(SE.getZero(sampleType));
+    for (const SCEV *op : drop_begin(ar->operands()))
+      operands.push_back(SE.getTruncateOrZeroExtend(op, sampleType));
+    for (unsigned i = 0; i <= degree; ++i) {
+      const SCEV *n = extended->evaluateAtIteration(SE.getConstant(sampleType, i), SE);
+      samples.push_back(SE.getTruncateOrZeroExtend(
+          SCEVAddRecExpr::evaluateAtIteration(operands, n, SE), ar->getType()));
+    }
+    while (!samples.empty()) {
+      coefficients.push_back(samples.front());
+      for (unsigned i = 1; i < samples.size(); ++i)
+        samples[i - 1] = SE.getMinusSCEV(samples[i], samples[i - 1]);
+      samples.pop_back();
+    }
+    return SE.getAddExpr(ar->getStart(),
+                         SE.getAddRecExpr(coefficients, outer, SCEV::FlagAnyWrap));
+  }
+};
+
 // SCEV builds no AddRec for a header phi whose back-edge value is an inner
 // loop's LCSSA phi. Evaluating that value at l's scope completes the inner
 // loops, with their own recurrences substituted; when it is the phi plus a
@@ -245,7 +302,15 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
       auto *u = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
       if (!phi.getType()->isIntegerTy() || !u || u->getValue() != &phi || found.contains(&phi))
         continue;
-      const SCEV *next = se.getSCEVAtScope(phi.getIncomingValueForBlock(l->getLoopLatch()), l);
+      Value *back = phi.getIncomingValueForBlock(l->getLoopLatch());
+      while (auto *exitPhi = dyn_cast<PHINode>(back)) {
+        if (exitPhi->getNumIncomingValues() != 1)
+          break;
+        back = exitPhi->getIncomingValue(0);
+      }
+      const SCEV *next = se.getSCEV(back);
+      next = CompletedPolynomial(se, l).visit(next);
+      next = se.getSCEVAtScope(next, l);
       next = SCEVParameterRewriter::rewrite(
           se.getSCEVAtScope(SCEVParameterRewriter::rewrite(next, se, found), l), se, found);
       const SCEV *step = se.getMinusSCEV(next, u);
@@ -402,6 +467,56 @@ std::optional<Summary> Loops::match(const Loop *l) {
         return sum;
     }
   }
+  // A read-only zero-count diamond. Unlike an unobserved modular fold,
+  // this needs a memory-version cardinality certificate in the walker.
+  if (body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi))) continue;
+      auto *next = dyn_cast<PHINode>(phi.getIncomingValueForBlock(l->getLoopLatch()));
+      if (!next || next->getNumIncomingValues() != 2 ||
+          !dt.dominates(next->getParent(), l->getLoopLatch())) continue;
+      for (unsigned n = 0; n < 2; ++n) {
+        auto *add = dyn_cast<BinaryOperator>(next->getIncomingValue(n));
+        auto *one = add ? dyn_cast<ConstantInt>(add->getOperand(1)) : nullptr;
+        if (!add || add->getOpcode() != Instruction::Add || add->getOperand(0) != &phi ||
+            !one || !one->isOne() || add->hasNoSignedWrap() || add->hasNoUnsignedWrap() ||
+            next->getIncomingValue(1-n) != &phi) continue;
+        BasicBlock *inc = next->getIncomingBlock(n), *test = next->getIncomingBlock(1-n);
+        auto *br = dyn_cast<CondBrInst>(test->getTerminator());
+        auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+        auto *load = cmp ? dyn_cast<LoadInst>(cmp->getOperand(0)) : nullptr;
+        auto *zero = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
+        auto *jump = dyn_cast<UncondBrInst>(inc->getTerminator());
+        auto *gep = load ? dyn_cast<GetElementPtrInst>(load->getPointerOperand()) : nullptr;
+        if (!cmp || cmp->getPredicate() != ICmpInst::ICMP_EQ || !zero || !zero->isZero() ||
+            !load || !load->isSimple() || !gep || gep->getNumIndices() != 1 ||
+            !l->isLoopInvariant(gep->getPointerOperand()) ||
+            br->getSuccessor(0) != inc || br->getSuccessor(1) != next->getParent() ||
+            inc->getSinglePredecessor() != test || !jump ||
+            jump->getSuccessor(0) != next->getParent() || add->getParent() != inc) continue;
+        Value *index = gep->getOperand(1);
+        if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
+        auto *ip = dyn_cast<PHINode>(index);
+        auto *ar = ip && ip->getParent() == header
+                       ? dyn_cast<SCEVAddRecExpr>(se.getSCEV(ip)) : nullptr;
+        auto *start = ar ? dyn_cast<SCEVConstant>(ar->getStart()) : nullptr;
+        auto *step = ar ? dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)) : nullptr;
+        if (!start || !start->getAPInt().isZero() || !step || !step->getAPInt().isOne() ||
+            ar->getLoop() != l || dl.getTypeAllocSize(gep->getSourceElementType()) !=
+                                    dl.getTypeStoreSize(load->getType())) continue;
+        bool shape = all_of(phi.users(), [&](User *u) { return u == add || u == next; }) &&
+                     all_of(add->users(), [&](User *u) { return u == next; });
+        for (BasicBlock *bb : l->blocks()) {
+          auto *b = dyn_cast<CondBrInst>(bb->getTerminator());
+          if (b && bb != header && bb != test &&
+              l->contains(b->getSuccessor(0)) && l->contains(b->getSuccessor(1))) shape = false;
+        }
+        if (!shape) continue;
+        sum.fold = &phi;
+        sum.predicateLoad = load;
+        return sum;
+      }
+    }
   // Recognise a deterministic modular fold independently of SCEV. The
   // representative iteration need not know its partial total: nothing in
   // the body may observe it except this wrapping add/subtract. Calls and
