@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --property-file %S/properties/unreach-call.prp
-// EXPECT: ^FALSE_REACH$
+// EXPECT: ^TRUE$
 #include <pthread.h>
 
 extern void reach_error(void);

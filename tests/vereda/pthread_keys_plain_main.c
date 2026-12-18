@@ -1,15 +1,11 @@
-// RUN: -m32 --deadlock-check
-// RUN: -m64 --deadlock-check
-// EXPECT: FAILED +\[reach_error.assertion.1\]
-// EXPECT: ^VERIFICATION FAILED$
-// Engage the SC walker even in a program with no pthread_create.
-#include <assert.h>
+// RUN: -m32 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --property-file %S/properties/unreach-call.prp
+// EXPECT: ^FALSE_REACH$
 #include <pthread.h>
 
+extern void reach_error(void);
 static pthread_key_t plain, active;
 static int x, y;
-
-void reach_error(void) { assert(0); }
 
 static void cleanup(void *arg) {
   if (pthread_getspecific(plain) != &x) reach_error();

@@ -1,5 +1,5 @@
 // EXPECT: ^VERIFICATION FAILED$
-// Both orders are permitted. The other key stays set until its own turn.
+// glibc visits a before b. The other key stays set until its own turn.
 #include <assert.h>
 #include <pthread.h>
 

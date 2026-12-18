@@ -2137,7 +2137,7 @@ public:
       for (size_t i = 0; i < count; ++i) {
         Term match = t.land(t.eq(use.id, keys[i].id), alive(keys[i], use.event));
         Term same = t.eq(use.generation, t.bv(i, 32));
-        // The cleanup permutation cannot silently omit a callback
+        // The cleanup scan cannot silently omit a callback
         // registered after its snapshot, even by another destructor.
         if (use.cleanup && i >= use.dispatched)
           for (auto [fn, selected] : keys[i].destructors)
@@ -2272,40 +2272,38 @@ public:
     for (size_t i = 0; i < keys.size(); ++i)
       if (!keys[i].destructors.empty()) callbacks.push_back(i);
     destroyingKeys = true;
-    // POSIX leaves the order unspecified. A fresh permutation per pass
-    // visits each key once, reading its current value at the point of use.
-    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
+    // glibc scans slots in ascending key order, including slots reused
+    // after deletion. A key's id is resolved by the schedule, so count
+    // callbacks below it symbolically. Break ties by generation: only the
+    // live generation of a given slot can have a callback at its turn.
+    auto position = [&](Term id, size_t generation) {
+      Term rank = t.bv(0, 32);
+      for (size_t other : callbacks) {
+        if (other == generation) continue;
+        Term before = other < generation ? t.ule(keys[other].id, id) : t.ult(keys[other].id, id);
+        rank = t.add(rank, t.ite(before, t.bv(1, 32), t.bv(0, 32)));
+      }
+      return rank;
+    };
+    SmallVector<Term, 4> ranks;
+    for (size_t i : callbacks) ranks.push_back(position(keys[i].id, i));
     auto &ctx = threadMain->getContext();
+    // Linux stops after PTHREAD_DESTRUCTOR_ITERATIONS passes.
     for (unsigned pass = 0; pass < 4 && specificWritten && !t.isFalse(guard); ++pass) {
       specificWritten = false;
-      SmallVector<Term, 4> ranks;
-      for (size_t i = 0; i < callbacks.size(); ++i) {
-        Term rank = callbacks.size() == 1 ? t.bv(0, 32) :
-            enc.fresh(Type::getInt32Ty(ctx), "sc_key_rank");
-        t.addConstraint(t.ult(rank, t.bv(callbacks.size(), 32)));
-        for (Term other : ranks) t.addConstraint(t.lnot(t.eq(rank, other)));
-        ranks.push_back(rank);
-      }
-      // A plain key is cleared once per pass too. Its position is a gap
-      // before, between or after callbacks. Clears in one gap commute.
-      // Index by generation so writes to the same key agree, even when
-      // the worker publishing its identity has yet to be walked.
-      Term gaps;
+      // Clear plain slots between callbacks. For a creator still to be
+      // walked, the key argument already gives the numeric slot.
       auto clearPlain = [&](size_t slot) {
-        auto clear = [&](Term generation, Term &value) {
+        auto clear = [&](Term id, Term &value) {
           if (value == mem.null()) return;
-          if (!gaps)
-            gaps = t.symbol("sc_key_gap_" + std::to_string(trace.thread) + "_" +
-                            std::to_string(pass), s.mkArraySort(s.mkBVSort(32), s.mkBVSort(32)));
-          Term gap = t.select(gaps, generation), position = t.bv(slot, 32);
-          Term here = slot == callbacks.size() ? t.ule(position, gap) : t.eq(gap, position);
+          Term here = t.eq(position(id, SIZE_MAX), t.bv(slot, 32));
           value = t.ite(here, mem.null(), value);
         };
         for (size_t i = 0; i < keys.size(); ++i)
-          if (keys[i].destructors.empty()) clear(t.bv(i, 32), keys[i].value);
+          if (keys[i].destructors.empty()) clear(keys[i].id, keys[i].value);
         for (size_t i = threadKeyBegin; i < keyUses.size(); ++i) {
           auto &use = keyUses[i];
-          if (use.update && use.known == SIZE_MAX) clear(use.generation, use.written);
+          if (use.update && use.known == SIZE_MAX) clear(use.id, use.written);
         }
       };
       for (size_t slot = 0; slot < callbacks.size(); ++slot) {
@@ -2323,7 +2321,7 @@ public:
           events.events.push_back({concurrency::Event::Local, trace.thread, index,
               visit, enc.fresh(Type::getInt64Ty(ctx), "sc_key_clock")});
           // A dynamic destructor may resolve to null. Its key still has
-          // a turn in this permutation, independent of the chosen target.
+          // a turn in this scan, independent of the chosen target.
           Term active = t.land(visit, live);
           keys[generation].value = t.ite(active, mem.null(), value);
           auto targets = keys[generation].destructors;

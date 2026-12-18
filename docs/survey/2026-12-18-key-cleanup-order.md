@@ -1,40 +1,28 @@
-# Clearing thread-specific values without destructors
+# Clearing thread-specific values in glibc slot order
 
-In #2192 a destructor reads a key with no callback. Keeping that value
-throughout cleanup hid a failure when the runtime cleared the key first.
-Always clearing it before the first callback would hide the opposite order.
+In #2192 a destructor reads a lower-numbered key with no callback.
+Keeping that value throughout cleanup hid the failure. Allowing arbitrary
+clear positions instead produced a false alarm when a worker created a
+higher-numbered key and the destructor expected its value to remain set.
 
-For each pass keep the permutation of possible callbacks. Place each
-plain key in a gap before, between or after those callbacks. Plain clears
-in the same gap commute. An array indexed by generation gives repeated
-writes the same position, including writes to a key whose creator is
-walked later. A reassignment after the key's turn survives to the next
-pass. One before its turn is cleared on this pass. If another pass runs,
-finish the last gap before starting it.
+Model glibc's ascending slot scan. Key creation takes the lowest free
+slot, so deleting and recreating a key can change the relative cleanup
+order. The solver determines key numbers from the schedule. Count the
+callbacks with smaller numbers to find each position, breaking ties by
+generation. The lifetime test allows only the active generation to run.
+Clear each value before invoking its callback, including a callback
+selected through a function pointer that resolves to null.
 
-A callback selected through a function pointer may resolve to null.
-Clear its association at the scheduled turn independently of target
-selection. Keep the original non-null write condition for checking
-callbacks outside the cleanup snapshot.
+Plain slots between two callbacks can be cleared together. For a key
+published by a worker still to be walked, use the numeric slot passed
+to pthread_setspecific to position that clear. A reassignment after the
+slot's turn survives until the next pass. Run at most four passes.
 
 ## Verification
 
-The previous #2190 build gave TRUE for the worker-published key, a worker
-observing a cleared key on pass one, and a worker observing it on pass two.
-The new build finds all three failures and proves the second-pass null
-check. It also preserves a new value between a set and a get in the same
-callback. All cases run at both pointer widths.
-
-The main-only regression uses the deadlock option to enable the SC walker
-on its own. The unreach-call run of that program also needs #2183 to select
-the walker when no pthread_create occurs. A local build with #2183 at
-`b700a3f2a` applied to this change returned FALSE_REACH on the original
-program at both widths. Without that separate selection change, main-only
-unreach-call still bypasses the walker.
-
-Native ASan and UBSan runs at both widths aborted in the original program
-and reached the error hook in the first-pass, second-pass, dynamically
-null and worker-published cases. With the callback key allocated first,
-glibc preserved the other value during that callback. Vereda explores both
-relative orders, so the test requiring a stored value can fail in the model
-even though that native order passes.
+With #2183 on main, both ILP32 and LP64 return FALSE_REACH under
+unreach-call on the main-only example in #2192. The worker-published
+higher slot in the review's p05 retains its value during the callback,
+matching native glibc. Its inverse p05f fails. The slot replacement
+regression checks the callback order after deleting slot zero and
+registering a new callback there after the callback in slot one.
