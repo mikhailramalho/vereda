@@ -648,10 +648,12 @@ public:
         if (const auto *global = dyn_cast<GlobalVariable>(getUnderlyingObject(operand));
             global && global->isThreadLocal())
           throw Unsupported("thread-local storage in threaded program");
+    // newLocal gives each execution its own storage. Dynamic private
+    // arrays use the same checked extent as in a sequential frame.
     if (auto *a = dyn_cast<AllocaInst>(&i);
-        a && (!a->isStaticAlloca() || (!threadLocalType(a->getAllocatedType()) && !syncStorageType(a->getAllocatedType()) &&
-          !namedSyncType(a->getAllocatedType(), "timespec"))))
-      throw Unsupported("non-scalar local allocation in threaded program");
+        a && (!a->getAllocatedType()->isSized() ||
+              (!a->isStaticAlloca() && sharedSites.contains(a))))
+      throw Unsupported("unsupported shared or unsized stack allocation in threaded program");
     bool first = events.events.empty() || events.events.back().thread != trace.thread;
     bool reuse = !first && pendingLocal;
     if (!reuse)
@@ -1659,10 +1661,6 @@ public:
     for (auto &local : sharedStack)
       if (local.pointer == p)
         local.ends.emplace_back(guard, trace.clock);
-  }
-
-  static bool threadLocalType(Type *ty) {
-    return ty->isSized();
   }
 
   void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
@@ -12726,7 +12724,8 @@ private:
       // its store. Carry the pointer tag alongside the observed data.
       bool copy = threads && l->getType()->isIntegerTy(8) &&
                   l->getFunction()->getMetadata("vereda.linked.model") &&
-                  is_contained<StringRef>({"memcpy", "memmove"}, l->getFunction()->getName());
+                  is_contained<StringRef>({"memcpy", "memmove", "__vereda_thread_memcpy",
+                                           "__vereda_thread_memmove"}, l->getFunction()->getName());
       if (threads) threadLoads.emplace_back(l, p);
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
