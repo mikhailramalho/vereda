@@ -4471,6 +4471,143 @@ static bool canCheckOverflow(const Instruction &i) {
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
 }
 
+// A runtime-sized stack array may have a two-cell execution even when
+// the full index range is unknown. Search only that slice on the private
+// checked graph. Keep the length expression and every index, and end
+// paths before invalid or uninitialized reads. Both the values and their
+// written bits become ordinary loop-carried state after promotion.
+static void restrictLassoArray(AllocaInst &a) {
+  Function &f = *a.getFunction();
+  const DataLayout &dl = f.getDataLayout();
+  if (!a.getAllocatedType()->isIntegerTy(8) || isa<Constant>(a.getArraySize()) ||
+      !a.getArraySize()->getType()->isIntegerTy(dl.getPointerSizeInBits()) ||
+      a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
+      a.hasPoisonGeneratingAnnotations() || !a.hasOneUse())
+    return;
+
+  // Clang spills the base to a pointer local. It must contain only the
+  // allocation, with no escape, other definition or expired load.
+  auto *save = dyn_cast<StoreInst>(*a.user_begin());
+  auto *slot = save ? dyn_cast<AllocaInst>(save->getPointerOperand()) : nullptr;
+  if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() ||
+      slot->getAllocatedType() != a.getType() || !save->isSimple() ||
+      save->getAlign() > slot->getAlign() || save->hasPoisonGeneratingAnnotations())
+    return;
+  DominatorTree dt(f);
+  if (!dt.isReachableFromEntry(a.getParent()))
+    return;
+  for (BasicBlock *succ : successors(a.getParent()))
+    if (isPotentiallyReachable(succ, a.getParent()))
+      return;
+
+  SmallVector<LoadInst *> bases;
+  SmallVector<ICmpInst *> tests;
+  SmallVector<GetElementPtrInst *> indices;
+  Type *cell = nullptr;
+  bool marked = false;
+  for (User *u : slot->users()) {
+    if (u == save)
+      continue;
+    if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
+      marked = true;
+      continue;
+    }
+    auto *base = dyn_cast<LoadInst>(u);
+    if (!base || !base->isSimple() || base->getType() != a.getType() ||
+        base->getAlign() > slot->getAlign() || base->hasPoisonGeneratingAnnotations() ||
+        !dt.dominates(save, base))
+      return;
+    bases.push_back(base);
+    for (User *v : base->users()) {
+      if (auto *cmp = dyn_cast<ICmpInst>(v); cmp && cmp->isEquality() &&
+          isa<ConstantPointerNull>(cmp->getOperand(1)) && !cmp->hasPoisonGeneratingAnnotations()) {
+        tests.push_back(cmp);
+        continue;
+      }
+      auto *gep = dyn_cast<GetElementPtrInst>(v);
+      if (!gep || gep->getNumIndices() != 1 || !gep->hasOneUse() ||
+          !gep->getOperand(1)->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
+          isa<UndefValue>(gep->getOperand(1)) || gep->hasPoisonGeneratingMetadata())
+        return;
+      if (!cell)
+        cell = gep->getSourceElementType();
+      if (cell != gep->getSourceElementType() || !cell->isIntegerTy() ||
+          !is_contained({8u, 16u, 32u, 64u}, cell->getIntegerBitWidth()))
+        return;
+      auto *op = cast<Instruction>(*gep->user_begin());
+      if (op->hasPoisonGeneratingAnnotations())
+        return;
+      auto aligned = [&](Align align) {
+        return align <= a.getAlign() && dl.getTypeAllocSize(cell) % align.value() == 0;
+      };
+      if (auto *ld = dyn_cast<LoadInst>(op)) {
+        if (!ld->isSimple() || ld->getType() != cell || !aligned(ld->getAlign()))
+          return;
+      } else if (auto *st = dyn_cast<StoreInst>(op)) {
+        if (!st->isSimple() || st->getValueOperand()->getType() != cell ||
+            isa<UndefValue>(st->getValueOperand()) || !aligned(st->getAlign()))
+          return;
+      } else
+        return;
+      indices.push_back(gep);
+    }
+  }
+  if (!cell || !liveWhenAccessed(*slot, !marked))
+    return;
+
+  auto cut = [&](Value *bad, Instruction *at) {
+    Instruction *stop = SplitBlockAndInsertIfThen(bad, at->getIterator(), true);
+    IRBuilder<> b(stop);
+    b.CreateCall(f.getParent()->getOrInsertFunction("abort", b.getVoidTy()));
+  };
+  IRBuilder<> init(&a);
+  Value *size = a.getArraySize();
+  cut(init.CreateICmpNE(size, ConstantInt::get(size->getType(), 2 * dl.getTypeAllocSize(cell))),
+      &a);
+  IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
+  AllocaInst *values[2], *written[2];
+  for (unsigned i : {0u, 1u}) {
+    values[i] = entry.CreateAlloca(cell);
+    written[i] = entry.CreateAlloca(entry.getInt1Ty());
+    entry.CreateStore(ConstantInt::get(cell, 0), values[i]);
+    entry.CreateStore(entry.getFalse(), written[i]);
+  }
+  for (auto *gep : indices) {
+    auto *op = cast<Instruction>(*gep->user_begin());
+    auto *index = gep->getOperand(1);
+    IRBuilder<> b(gep);
+    Value *second = b.CreateICmpNE(index, ConstantInt::get(index->getType(), 0));
+    cut(b.CreateICmpUGT(index, ConstantInt::get(index->getType(), 1)), gep);
+    b.SetInsertPoint(op);
+    if (auto *ld = dyn_cast<LoadInst>(op)) {
+      auto read = [&](AllocaInst **cells) {
+        auto *ty = cells[0]->getAllocatedType();
+        return b.CreateSelect(second, b.CreateLoad(ty, cells[1]), b.CreateLoad(ty, cells[0]));
+      };
+      ld->replaceAllUsesWith(read(values));
+      cut(b.CreateNot(read(written)), ld);
+    } else {
+      auto *v = cast<StoreInst>(op)->getValueOperand();
+      for (unsigned i : {0u, 1u}) {
+        Value *hit = i ? second : b.CreateNot(second);
+        b.CreateStore(b.CreateSelect(hit, v, b.CreateLoad(cell, values[i])), values[i]);
+        auto *old = b.CreateLoad(b.getInt1Ty(), written[i]);
+        b.CreateStore(b.CreateOr(hit, old), written[i]);
+      }
+    }
+    op->eraseFromParent();
+    gep->eraseFromParent();
+  }
+  for (auto *cmp : tests) {
+    cmp->replaceAllUsesWith(entry.getInt1(cmp->getPredicate() == ICmpInst::ICMP_NE));
+    cmp->eraseFromParent();
+  }
+  for (auto *base : bases)
+    base->eraseFromParent();
+  save->eraseFromParent();
+  a.eraseFromParent();
+}
+
 // On the private non-termination copy only, end execution before blocks
 // that could observe a scalar without a definition. Dropping a whole block
 // may lose a cycle, but cannot add a path back to a header. The remaining
@@ -4485,6 +4622,12 @@ static void restrictLassoPaths(Module &m) {
     if (f.isDeclaration() || f.hasPersonalityFn() ||
         any_of(f, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
       continue;
+    SmallVector<AllocaInst *> arrays;
+    for (Instruction &i : instructions(f))
+      if (auto *a = dyn_cast<AllocaInst>(&i); a && !isa<Constant>(a->getArraySize()))
+        arrays.push_back(a);
+    for (auto *a : arrays)
+      restrictLassoArray(*a);
     SmallPtrSet<BasicBlock *, 8> cuts;
     DominatorTree dt(f);
     for (Instruction &i : f.getEntryBlock()) {
@@ -4751,10 +4894,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
       auto &a = cast<AllocaInst>(inst);
+      // Keep the refusal site for a restricted search on a runtime size.
+      auto *count = dyn_cast<ConstantInt>(a.getArraySize());
+      if (!count)
+        return false;
       if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
         break;
-      auto *count = dyn_cast<ConstantInt>(a.getArraySize());
-      if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
+      if (a.getParent() != &f.getEntryBlock() || !count->isOne() ||
           (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
         return false;
       bool marked = false;
@@ -7416,8 +7562,11 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             function->addFnAttr("vereda.recurrent.registers");
       } else if (!endOverflows && admit(true))
         f->addFnAttr("vereda.recurrent.checked");
-      else if (!endOverflows && !runtimeMain && site && isa<AllocaInst, UnreachableInst>(site))
-        f->addFnAttr("vereda.recurrent.restricted");
+      else if (!endOverflows && !runtimeMain && site && isa<AllocaInst, UnreachableInst>(site)) {
+        auto *a = dyn_cast<AllocaInst>(site);
+        bool dynamic = a && !isa<Constant>(a->getArraySize());
+        f->addFnAttr("vereda.recurrent.restricted", dynamic ? "array" : "");
+      }
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
