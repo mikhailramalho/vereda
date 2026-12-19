@@ -1,0 +1,173 @@
+#include "analysis/numerical.h"
+
+using namespace llvm;
+
+namespace vereda::analysis::numerical {
+
+ConstantRange zeroRange(unsigned width) {
+  return ConstantRange(APInt(width, 0));
+}
+
+ConstantRange negateRange(const ConstantRange &a) {
+  return zeroRange(a.getBitWidth()).sub(a);
+}
+
+ConstantRange evalBinary(Instruction::BinaryOps op, const ConstantRange &a,
+                         const ConstantRange &b) {
+  unsigned w = a.getBitWidth();
+  if (a.isEmptySet() || b.isEmptySet())
+    return ConstantRange::getEmpty(w);
+  // LLVM's ConstantRange drops poison outcomes (division/remainder by zero,
+  // signed INT_MIN / -1, and shifts by >= bit width). Over-approximate those
+  // cases with the full range so abstract transfer covers every value the
+  // walker can produce.
+  switch (op) {
+  case Instruction::UDiv:
+  case Instruction::URem:
+    if (b.contains(APInt(w, 0)))
+      return ConstantRange::getFull(w);
+    break;
+  case Instruction::SDiv:
+  case Instruction::SRem:
+    if (b.contains(APInt(w, 0)) ||
+        (a.contains(APInt::getSignedMinValue(w)) && b.contains(APInt::getAllOnes(w))))
+      return ConstantRange::getFull(w);
+    break;
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    if (b.getUnsignedMax().uge(w))
+      return ConstantRange::getFull(w);
+    break;
+  default:
+    break;
+  }
+  return a.binaryOp(op, b);
+}
+
+ConstantRange evalCast(Instruction::CastOps op, const ConstantRange &a,
+                       unsigned destWidth) {
+  return a.castOp(op, destWidth);
+}
+
+ConstantRange evalICmp(ICmpInst::Predicate pred, const ConstantRange &a,
+                       const ConstantRange &b, const ConstantRange *difference) {
+  if (a.icmp(pred, b))
+    return ConstantRange(APInt(1, 1));
+  if (a.icmp(ICmpInst::getInversePredicate(pred), b))
+    return ConstantRange(APInt(1, 0));
+  if (difference && ICmpInst::isEquality(pred)) {
+    bool mayEqual = difference->contains(APInt(difference->getBitWidth(), 0));
+    if (!mayEqual || difference->isSingleElement())
+      return ConstantRange(APInt(1, mayEqual == (pred == ICmpInst::ICMP_EQ)));
+  }
+  return ConstantRange::getFull(1);
+}
+
+ConstantRange evalSelect(const ConstantRange &cond, const ConstantRange &t,
+                         const ConstantRange &f) {
+  if (const APInt *known = cond.getSingleElement())
+    return known->isOne() ? t : f;
+  return joinRange(t, f);
+}
+
+std::optional<Instruction::BinaryOps> atomicRMWBinaryOp(AtomicRMWInst::BinOp op) {
+  switch (op) {
+  case AtomicRMWInst::Add: return Instruction::Add;
+  case AtomicRMWInst::Sub: return Instruction::Sub;
+  case AtomicRMWInst::And: return Instruction::And;
+  case AtomicRMWInst::Or: return Instruction::Or;
+  case AtomicRMWInst::Xor: return Instruction::Xor;
+  default: return std::nullopt;
+  }
+}
+
+RefinedPair refineICmp(ICmpInst::Predicate pred, const ConstantRange &lhs,
+                       const ConstantRange &rhs) {
+  ConstantRange nextLhs = lhs.intersectWith(ConstantRange::makeAllowedICmpRegion(pred, rhs));
+  ConstantRange nextRhs = rhs.intersectWith(
+      ConstantRange::makeAllowedICmpRegion(ICmpInst::getSwappedPredicate(pred), lhs));
+  return {nextLhs, nextRhs, !nextLhs.isEmptySet() && !nextRhs.isEmptySet()};
+}
+
+ConstantRange joinRange(const ConstantRange &a, const ConstantRange &b) {
+  if (a.contains(b))
+    return a;
+  return a.unionWith(b);
+}
+
+ConstantRange widenUnsignedExtrema(const ConstantRange &oldRange,
+                                   const ConstantRange &nowRange) {
+  if (oldRange.isEmptySet())
+    return nowRange;
+  if (oldRange.contains(nowRange))
+    return oldRange;
+  ConstantRange joined = oldRange.unionWith(nowRange);
+  APInt lo = oldRange.getUnsignedMin(), hi = oldRange.getUnsignedMax();
+  if (joined.getUnsignedMin().ult(lo))
+    lo.clearAllBits();
+  if (joined.getUnsignedMax().ugt(hi))
+    hi.setAllBits();
+  return ConstantRange::getNonEmpty(lo, hi + 1);
+}
+
+ConstantRange widenSignedThresholds(const ConstantRange &oldRange,
+                                    const ConstantRange &nowRange,
+                                    ArrayRef<ArrayRef<APInt>> thresholdSets) {
+  if (oldRange.isEmptySet())
+    return nowRange;
+  if (oldRange.contains(nowRange))
+    return oldRange;
+  unsigned w = oldRange.getBitWidth();
+  APInt lo = oldRange.getSignedMin(), hi = oldRange.getSignedMax();
+  if (APInt m = nowRange.getSignedMin(); m.slt(lo)) {
+    lo = APInt::getSignedMinValue(w);
+    for (ArrayRef<APInt> ts : thresholdSets)
+      for (const APInt &t : ts)
+        if (t.sle(m) && t.sgt(lo))
+          lo = t;
+  }
+  if (APInt m = nowRange.getSignedMax(); m.sgt(hi)) {
+    hi = APInt::getSignedMaxValue(w);
+    for (ArrayRef<APInt> ts : thresholdSets)
+      for (const APInt &t : reverse(ts))
+        if (t.sge(m) && t.slt(hi))
+          hi = t;
+  }
+  return ConstantRange::getNonEmpty(lo, hi + 1);
+}
+
+ConstantRange joinOrWiden(const ConstantRange &oldRange,
+                          const ConstantRange &nowRange,
+                          WidenPolicy policy,
+                          ArrayRef<ArrayRef<APInt>> thresholdSets) {
+  switch (policy) {
+  case WidenPolicy::JoinOnly:
+    return joinRange(oldRange, nowRange);
+  case WidenPolicy::UnsignedExtrema:
+    return widenUnsignedExtrema(oldRange, nowRange);
+  case WidenPolicy::SignedThresholds:
+    return widenSignedThresholds(oldRange, nowRange, thresholdSets);
+  }
+  llvm_unreachable("unhandled WidenPolicy");
+}
+
+ConstantRange narrowRange(const ConstantRange &oldRange,
+                          const ConstantRange &nowRange) {
+  return oldRange.intersectWith(nowRange);
+}
+
+std::optional<ConstantRange> differenceFromRanges(const ConstantRange &a,
+                                                  const ConstantRange &b) {
+  if (a.getBitWidth() != b.getBitWidth())
+    return std::nullopt;
+  return a.sub(b);
+}
+
+ConstantRange projectDifference(const ConstantRange &known,
+                                const ConstantRange &difference,
+                                bool knownIsFirst) {
+  return knownIsFirst ? known.sub(difference) : known.add(difference);
+}
+
+} // namespace vereda::analysis::numerical
