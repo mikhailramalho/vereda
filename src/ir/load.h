@@ -11,6 +11,10 @@ namespace vereda::ir {
 
 struct WitnessBits;
 
+// Each checked search starts from fresh IR. The ordinary search keeps
+// heap objects and calls, so a specialized search cannot hide a cycle.
+enum class LassoSearch { Ordinary, Heap, Dispatch };
+
 // Cap the scalar state and select chain added per runtime-sized array.
 inline constexpr unsigned recurrentArrayLimit = 8;
 
@@ -50,7 +54,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> loadMarkers(llvm::StringRef path,
 // optimisation for witness candidate binding, without adding checks or assumptions.
 // With endOverflows, replaces scalar no-wrap add/sub/mul with checked arithmetic
 // and abort edges before any pass, for FALSE-only termination proofs.
-// With restrictCalls, the private checked lasso candidate also excludes blocks
+// A private lasso search may also promote heap cells or exclude blocks
 // containing calls outside the entry block. The original graph is unchanged.
 // With memtrack, a global pointer stays a global, which valid-memtrack counts
 // as keeping its object tracked at the end, where a local would not.
@@ -76,7 +80,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
                                                    WitnessBits *bits = nullptr,
                                                    bool witnessLocals = false,
                                                    std::function<void(llvm::Module &)> beforeCombine = {},
-                                                   bool restrictCalls = false,
+                                                   LassoSearch search = LassoSearch::Ordinary,
                                                    bool *inputHasOverflowChecks = nullptr);
 
 // Checks visible to the no-overflow property. The optional load output

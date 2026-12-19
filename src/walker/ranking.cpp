@@ -1171,6 +1171,34 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   }
   for (; index < tr.pre.size(); ++index)
     observe(tr.pre[index], tr.post[index]);
+  // For a word x, (x & -x) - 1 increases with the number of trailing
+  // zeros, reaching the unsigned maximum at zero. Even multiplication
+  // can make progress by this order while wrapping in the ordinary one.
+  // The arithmetic only suggests a candidate. Check every continuing
+  // transition, including all aliases and paths that skip a write.
+  bool scales = any_of(loop->blocks(), [](BasicBlock *bb) {
+    return any_of(*bb, [](Instruction &inst) {
+      auto *op = dyn_cast<BinaryOperator>(&inst);
+      if (!op)
+        return false;
+      if (op->getOpcode() == Instruction::Mul || op->getOpcode() == Instruction::Shl)
+        return true;
+      return op->getOpcode() == Instruction::Add &&
+             (op->getOperand(0) == op->getOperand(1) ||
+              (isa<LoadInst>(op->getOperand(0)) && isa<LoadInst>(op->getOperand(1))));
+    });
+  });
+  if (scales) {
+    auto rank = [&](encode::Term v) {
+      auto low = t.bvand(v, t.sub(t.bv(0, v.width()), v));
+      return t.sub(low, t.bv(1, v.width()));
+    };
+    std::vector<APInt> unused;
+    for (unsigned i = 0; i < pre.size(); ++i)
+      if (pre[i].isBV() && pre[i].width() > 1 &&
+          unsatisfiable(t.land(tr.next, t.lnot(t.ult(rank(pre[i]), rank(post[i])))), {}, unused))
+        return true;
+  }
   if (changingStepRank(*loop, tr, t, unsatisfiable))
     return true;
   // A single alias can undo all memory progress. Check that obstruction
