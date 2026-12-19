@@ -1,0 +1,19 @@
+// RUN: -m32 -DLENGTH=3 --property termination --max-k-step 9
+// RUN: -m64 -DLENGTH=3 --property termination --max-k-step 9
+// RUN: -m32 -DLENGTH=8 --property termination --max-k-step 9
+// RUN: -m64 -DLENGTH=8 --property termination --max-k-step 9
+// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: repeated loop-header state
+extern int __VERIFIER_nondet_int(void);
+int main(void) {
+  int n = __VERIFIER_nondet_int();
+  if (n != LENGTH)
+    return 0;
+  int a[n];
+  for (int i = 0; i < n; ++i)
+    a[i] = i + 1 == n ? 0 : i + 1;
+  int i = 0;
+  while (i >= 0 && i < n)
+    i = a[i];
+  return 0;
+}

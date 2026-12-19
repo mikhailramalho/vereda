@@ -1,0 +1,24 @@
+; RUN: -m64 --property termination --max-k-step 9
+; EXPECT: ^UNKNOWN$
+; EXPECT-NOT: FALSE_TERMINATION
+target triple = "x86_64-unknown-linux-gnu"
+declare ptr @llvm.stacksave.p0()
+declare void @llvm.stackrestore.p0(ptr)
+declare i32 @__VERIFIER_nondet_int()
+define i32 @main() {
+entry:
+  %n = call i32 @__VERIFIER_nondet_int()
+  %count = zext i32 %n to i64
+  %saved = call ptr @llvm.stacksave.p0()
+  %a = alloca i32, i64 %count, align 4
+  %cell = getelementptr inbounds i32, ptr %a, i64 0
+  store i32 1, ptr %cell, align 4
+  call void @llvm.stackrestore.p0(ptr %saved)
+  br label %loop
+loop:
+  %v = load i32, ptr %cell, align 4
+  %again = icmp eq i32 %v, 1
+  br i1 %again, label %loop, label %done
+done:
+  ret i32 0
+}
