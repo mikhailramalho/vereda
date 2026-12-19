@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --max-k-step 2
 // RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 extern int __VERIFIER_nondet_int(void);
 #ifdef SANITIZER_TEST

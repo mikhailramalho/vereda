@@ -4381,7 +4381,7 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // An external pointer cannot acquire an object's ID through a private
+    // An external pointer cannot acquire an object's ID through a nonescaping
     // descriptor that is itself only retained by llvm.compiler.used. Follow
     // unique initializer uses to the retention list. A shared aggregate or
     // a runtime user breaks the proof, as does linker retention (llvm.used).
@@ -4390,7 +4390,7 @@ private:
       const Value *at = root;
       for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
         if (auto *g = dyn_cast<GlobalVariable>(at)) {
-          if (!g->hasLocalLinkage() || g->isExternallyInitialized()) break;
+          if (!g->hasInitializer() || g->isExternallyInitialized()) break;
         } else if (!isa<ConstantAggregate>(at)) {
           break;
         }
@@ -5593,6 +5593,8 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
+      case Instruction::SRem:
+      case Instruction::URem:
       case Instruction::SDiv:
       case Instruction::UDiv:
         if (!ir::recurrentDivision(inst))
@@ -10161,7 +10163,9 @@ private:
         if (!(isa<AllocaInst>(slot) || isa<GlobalVariable>(slot))) return false;
         if (slots.insert(slot).second) {
           if (auto *global = dyn_cast<GlobalVariable>(slot)) {
-            if (!global->hasLocalLinkage() || !global->hasInitializer()) return false;
+            // Linkage does not expose an address in the linked whole program.
+            // The use scan below must still prove that this defined slot cannot escape.
+            if (!global->hasInitializer() || global->isExternallyInitialized()) return false;
             pending.push_back(global->getInitializer());
           }
           for (User *user : slot->users()) {
@@ -11109,13 +11113,19 @@ private:
       // In a summarised iteration, element k of values fresh per iteration,
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
-      Term v =
-          summary ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
-                                      std::to_string(summary->nondets++),
-                                  s.mkArraySort(s.mkBVSort(summary->index.width()),
-                                                enc.sort(c.getType()))),
-                         summary->index)
-              : enc.fresh(c.getType(), nondet.tag, true);
+      Term v;
+      if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+        v = t.bv(opts.cycleInputs.front(), 32);
+        opts.cycleInputs = opts.cycleInputs.drop_front();
+      } else
+        v = summary
+                ? t.select(
+                      t.symbol(nondet.tag + "#" + std::to_string(summaryCount) +
+                                   "." + std::to_string(summary->nondets++),
+                               s.mkArraySort(s.mkBVSort(summary->index.width()),
+                                             enc.sort(c.getType()))),
+                      summary->index)
+                : enc.fresh(c.getType(), nondet.tag, true);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without

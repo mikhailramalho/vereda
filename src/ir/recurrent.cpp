@@ -397,12 +397,18 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
       work.push_back(&i);
       if (auto *a = dyn_cast<AllocaInst>(&i)) {
         Type *type = a->getAllocatedType();
-        if (!a->isStaticAlloca() || a->isArrayAllocation() || a->getAddressSpace() ||
+        if (!a->isStaticAlloca() || a->getAddressSpace() ||
             a->isUsedWithInAlloca() || a->isSwiftError() ||
             (!type->isPointerTy() && !recurrentIntegerObject(type)))
           return false;
         auto &object = audit.objects[a];
-        object.size = dl.getTypeAllocSize(type);
+        // Clang spells alloca(sizeof(T)) as multiple bytes. Require the
+        // same complete initialization and bounds checks as for [N x i8].
+        auto *count = cast<ConstantInt>(a->getArraySize());
+        if (!count->isOne() &&
+            (!type->isIntegerTy(8) || count->isZero() || count->getValue().ugt(4096)))
+          return false;
+        object.size = dl.getTypeAllocSize(type) * count->getZExtValue();
         object.alignment = a->getAlign().value();
       } else if (auto *st = dyn_cast<StoreInst>(&i)) {
         if (st->getValueOperand()->getType()->isPointerTy())
@@ -459,7 +465,7 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
       // Scalar spills are promoted only after writtenBeforeRead and
       // liveWhenAccessed have checked all paths, including disjoint arms.
       auto *a = dyn_cast<AllocaInst>(&i);
-      if (!prepared && a && !a->getAllocatedType()->isArrayTy())
+      if (!prepared && a && !a->isArrayAllocation() && !a->getAllocatedType()->isArrayTy())
         continue;
       if (!validAccesses(&i, it->second, dt))
         return false;

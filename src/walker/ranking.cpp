@@ -808,6 +808,110 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
   return true;
 }
 
+// A changing step can first drive the counter the wrong way. Try a
+// phase ending when the step is positive and has room to grow for as
+// long as the counter can keep falling. For example, if x' = x - d and
+// d' = d + 1 then x + 2*d cannot increase once d >= 2. Widen only the
+// certificate. All updates in tr still have their machine widths.
+static bool changingStepRank(Loop &loop, const Transition &tr, encode::Terms &t,
+                             RankQuery query) {
+  using encode::Term;
+  SmallVector<PHINode *> phis;
+  for (auto &phi : loop.getHeader()->phis())
+    phis.push_back(&phi);
+  auto *entry = loop.getLoopPreheader();
+  std::vector<APInt> unused;
+  for (unsigned i = 0; i < tr.pre.size(); ++i) {
+    Term x = tr.pre[i], y = tr.post[i], lhs, step;
+    if (!x.isBV() || x.width() < 4 || x == y)
+      continue;
+    bool add = t.isAdd(y, lhs, step);
+    if (!add && !t.isSub(y, lhs, step))
+      continue;
+    if (add && step == x)
+      std::swap(lhs, step);
+    if (lhs != x || step == x)
+      continue;
+    // Follow a rotation of step variables, e.g. a' = b + 1, b' = a + 1.
+    // These matches propose candidates only. Check the whole relation.
+    SmallVector<unsigned, 4> steps;
+    Term d = step;
+    bool reverse = false;
+    while (steps.size() < 8) {
+      auto pos = llvm::find(tr.pre, d);
+      if (pos == tr.pre.end())
+        break;
+      unsigned j = pos - tr.pre.begin();
+      Term a, b;
+      if (!t.isAdd(tr.post[j], a, b))
+        break;
+      if (t.constant(a))
+        std::swap(a, b);
+      auto *c = t.constant(b);
+      if (!c || c->isZero())
+        break;
+      reverse = c->isNegative();
+      steps.push_back(j);
+      d = a;
+      if (d == step)
+        break;
+    }
+    if (steps.empty() || d != step)
+      continue;
+    auto orient = [&](Term v) { return reverse ? t.bvnot(v) : v; };
+    if (add != reverse) {
+      x = t.bvnot(x);
+      y = t.bvnot(y);
+    }
+    unsigned w = x.width();
+    APInt initial(w, 2);
+    if (steps.size() > 1) {
+      // For coupled steps we need the second phase on every entry.
+      if (!entry || !all_of(steps, [&](unsigned j) {
+            if (j >= phis.size() || !phis[j]->getType()->isIntegerTy(w))
+              return false;
+            auto *v = dyn_cast<ConstantInt>(phis[j]->getIncomingValueForBlock(entry));
+            if (!v)
+              return false;
+            APInt start = reverse ? ~v->getValue() : v->getValue();
+            if (start.slt(2))
+              return false;
+            initial = APIntOps::smax(initial, start);
+            return true;
+          }))
+        continue;
+    }
+    // x is at most signed_max, so every initial step in [2, initial]
+    // satisfies this envelope for any x. Two extra bits cover x + 2*d.
+    Term cap = t.bv(APInt::getSignedMaxValue(w).sext(w + 2) + initial.sext(w + 2) * 2);
+    Term two = t.bv(2, w);
+    auto phase = [&](Term counter, ArrayRef<Term> state) {
+      Term ok = t.boolean(true);
+      for (unsigned j : steps) {
+        Term delta = orient(state[j]);
+        Term wide = t.sext(delta, 2);
+        Term sum = t.add(t.sext(counter, 2), t.add(wide, wide));
+        ok = t.land(ok, t.land(t.sle(two, delta), t.sle(sum, cap)));
+      }
+      return ok;
+    };
+    Term before = phase(x, tr.pre), after = phase(y, tr.post);
+    Term progress = t.land(after, t.slt(y, x));
+    if (steps.size() == 1) {
+      // Before entering the closed phase, decrease the unsigned modular
+      // distance to two. This permits a wrap but never a complete cycle.
+      Term left = t.sub(two, orient(step));
+      Term right = t.sub(two, orient(tr.post[steps.front()]));
+      progress = t.ite(before, progress, t.lor(after, t.ult(right, left)));
+    } else {
+      progress = t.lor(t.lnot(before), progress);
+    }
+    if (query(t.land(tr.next, t.lnot(progress)), {}, unused))
+      return true;
+  }
+  return false;
+}
+
 // If post = pre + step and 2^k divides step, the counter retains its
 // initial low k bits even across wrap or an update returned by a call.
 // The unsigned modular distance to a stable limit is a finite rank if
@@ -1067,6 +1171,8 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   }
   for (; index < tr.pre.size(); ++index)
     observe(tr.pre[index], tr.post[index]);
+  if (changingStepRank(*loop, tr, t, unsatisfiable))
+    return true;
   // A single alias can undo all memory progress. Check that obstruction
   // before synthesising over the independent symbolic indices.
   return synthesise(t, tr.next, pre, post, unsatisfiable, byteBase != nullptr);

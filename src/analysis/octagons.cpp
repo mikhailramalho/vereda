@@ -627,7 +627,7 @@ private:
             todo.push_back(cmp->getOperand(cmp->getOperand(0) == v));
     }
     // A callee state includes precisely its transitive scalar footprint.
-    // Include otherwise opaque writes to externally visible cells. Joins
+    // Include opaque writes to cells without a program-owned definition. Joins
     // in an unrelated function need no copy of this Cartesian product.
     for (auto &function : *entry.getParent()) {
       auto *f = &function;
@@ -644,7 +644,7 @@ private:
           if ((!callee || callee->isDeclaration()) && !endsPath(*call) &&
               mayClobber(*call))
             for (auto &g : entry.getParent()->globals())
-              if (!g.hasLocalLinkage() && cells.contains(&g))
+              if ((!g.hasInitializer() || g.isExternallyInitialized()) && cells.contains(&g))
                 plan.used.insert(&g);
         }
         for (V v : i.operands())
@@ -842,7 +842,8 @@ private:
     }
     if (mayClobber(c))
       for (V g : plans.find(c.getFunction())->second.used) {
-        if (cast<GlobalVariable>(g)->hasLocalLinkage())
+        if (auto *global = cast<GlobalVariable>(g);
+            global->hasInitializer() && !global->isExternallyInitialized())
           continue;
         s.forget(g);
         s.add(g, Fact::top(bits(g)));

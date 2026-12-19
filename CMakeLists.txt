@@ -51,6 +51,7 @@ add_library(libvereda STATIC
   src/analysis/race.cpp
   src/analysis/thread_invariant.cpp
   src/analysis/termination.cpp
+  src/analysis/cycle_inputs.cpp
   src/analysis/writes.cpp
   src/ir/load.cpp
   src/ir/low_bits.cpp
