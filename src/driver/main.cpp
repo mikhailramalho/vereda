@@ -2408,6 +2408,7 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
   if (property == Property::UnreachCall && !multiProperty &&
@@ -2421,7 +2422,7 @@ static int run(int argc, char **argv) {
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
     if (proof == Exclusion::None && sequentialInduction && defaultLimit && incrementalBMC &&
-        vereda::analysis::stateClosure(*fn)) {
+        vereda::analysis::stateClosure(*fn, closureProposals)) {
       results();
       info() << "Finite loop state closure excludes all error calls\n";
       return finish(successful());
@@ -2498,6 +2499,8 @@ static int run(int argc, char **argv) {
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  for (auto &c : closureProposals)
+    candidates.list.push_back(std::move(c));
   if (sequentialInduction && !invariantMarkers.empty()) {
     size_t before = candidates.list.size();
     for (const auto &spec : invariantMarkers) {

@@ -1,13 +1,14 @@
 #include "analysis/state_closure.h"
+#include "analysis/candidates.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/CFG.h"
-#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include <map>
 #include <memory>
-#include <set>
 #include <vector>
 
 using namespace llvm;
@@ -15,15 +16,33 @@ using namespace llvm;
 namespace vereda::analysis {
 namespace {
 
-// Missing register facts stand for all bit patterns. Keep disjuncts separate
-// instead of joining each global independently and losing their correlations.
-// A nondeterministic input and its copies can travel through several
-// locations before a comparison. Keep their modular offsets together.
+// Facts combine a wrapped range [lo, hi) with an optional symbolic
+// input plus a modular offset. An offset alone is a constant. Missing
+// facts stand for all bit patterns. The input names a fresh call result
+// or the representative of a difference class at the current header.
 struct Fact {
   ConstantInt *offset = nullptr;
-  CallInst *input = nullptr;
-  Fact(ConstantInt *k = nullptr, CallInst *v = nullptr) : offset(k), input(v) {}
+  Value *input = nullptr;
+  ConstantInt *lo = nullptr, *hi = nullptr;
+  Fact(ConstantInt *k = nullptr, Value *v = nullptr) : offset(k), input(v) {}
   ConstantInt *constant() const { return input ? nullptr : offset; }
+  ConstantRange range(unsigned bits) const {
+    if (lo)
+      return ConstantRange(lo->getValue(), hi->getValue());
+    if (constant())
+      return ConstantRange(offset->getValue());
+    return ConstantRange::getFull(bits);
+  }
+  static Fact from(LLVMContext &ctx, const ConstantRange &r) {
+    Fact f;
+    if (auto *c = r.getSingleElement())
+      f.offset = ConstantInt::get(ctx, *c);
+    else if (!r.isFullSet() && !r.isEmptySet()) {
+      f.lo = ConstantInt::get(ctx, r.getLower());
+      f.hi = ConstantInt::get(ctx, r.getUpper());
+    }
+    return f;
+  }
   auto operator<=>(const Fact &) const = default;
 };
 using Values = DenseMap<Value *, Fact>;
@@ -78,9 +97,134 @@ using Key = std::vector<std::pair<Value *, Fact>>;
 void append(Key &key, const Values &values) {
   auto start = key.size();
   for (auto [v, c] : values)
-    if (c.offset)
+    if (c.offset || c.lo)
       key.emplace_back(v, c);
   llvm::sort(key.begin() + start, key.end());
+}
+
+// Arithmetic cells are widened independently for each control tuple.
+// Input symbols stay exact, including those passed through a helper.
+bool counter(Value *v) {
+  if (auto *g = dyn_cast<GlobalVariable>(v))
+    return llvm::any_of(g->users(), [&](User *u) {
+      auto *st = dyn_cast<StoreInst>(u);
+      return st && st->getPointerOperand() == g && isa<BinaryOperator>(st->getValueOperand());
+    });
+  auto *p = dyn_cast<PHINode>(v);
+  return p && p->getType()->isIntegerTy() &&
+         llvm::any_of(p->incoming_values(), [](Value *a) { return isa<BinaryOperator>(a); });
+}
+
+unsigned width(Value *v) {
+  auto *g = dyn_cast<GlobalVariable>(v);
+  return (g ? g->getValueType() : v->getType())->getIntegerBitWidth();
+}
+
+using Numbers = std::map<Value *, Fact>;
+std::optional<ConstantRange> delta(Fact a, Fact b) {
+  if (!a.offset || !b.offset || a.input != b.input)
+    return {};
+  return ConstantRange(a.offset->getValue() - b.offset->getValue());
+}
+
+struct Summary {
+  BasicBlock *header = nullptr;
+  std::map<Value *, ConstantRange> ranges;
+  numerical::SparseDifferences<Value *> differences;
+  unsigned visits = 0;
+
+  // The initial point seeds exact modular differences. On later visits
+  // we may only weaken these relations. Materialize singleton differences
+  // as copies of a common arbitrary word plus an offset.
+  bool include(const Numbers &incoming) {
+    if (!visits++) {
+      for (auto [v, f] : incoming) {
+        for (const auto &[u, r] : ranges)
+          if (width(v) == r.getBitWidth())
+            if (auto d = delta(f, incoming.at(u)))
+              differences.relate(v, u, *d);
+        ranges.emplace(v, f.range(width(v)));
+      }
+      return false;
+    }
+    auto policy =
+        visits <= 3 ? numerical::WidenPolicy::JoinOnly : numerical::WidenPolicy::UnsignedExtrema;
+    bool changed = differences.joinWith(
+        [&](Value *a, Value *b) { return delta(incoming.at(a), incoming.at(b)); }, policy);
+    for (auto &[v, r] : ranges) {
+      auto next = numerical::joinOrWiden(r, incoming.at(v).range(width(v)), policy);
+      changed |= next != r;
+      r = next;
+    }
+    return !changed;
+  }
+
+  void restore(State &s) const {
+    auto slot = [&](Value *v) -> Fact & {
+      return isa<GlobalVariable>(v) ? s.globals[v] : s.locals[v];
+    };
+    for (const auto &[v, r] : ranges) {
+      auto &f = slot(v);
+      f = Fact::from(v->getContext(), r);
+      if (f.constant())
+        continue;
+      f.input = v;
+      f.offset = ConstantInt::get(IntegerType::get(v->getContext(), width(v)), 0);
+      for (auto [p, d] : differences.pairs) {
+        if (p.second != v || !d.isSingleElement())
+          continue;
+        auto first = slot(p.first);
+        if (first.input) {
+          f.input = first.input;
+          f.offset =
+              ConstantInt::get(v->getContext(), first.offset->getValue() - *d.getSingleElement());
+          break;
+        }
+      }
+    }
+  }
+};
+
+// A possible error can stop exploration before closure. Propose the
+// observed control disjunction to the ordinary initiation and preservation
+// checks. Encode a small tuple as a sum of disjoint zero-extended fields
+// so the existing finite-set candidate needs no new solver operation.
+void propose(const std::map<Key, Summary> &seen, Module &m, std::vector<Candidate> &out) {
+  std::map<BasicBlock *, std::vector<const Key *>> rows;
+  for (auto &[key, summary] : seen)
+    rows[summary.header].push_back(&key);
+  for (auto &[header, keys] : rows) {
+    if (keys.size() < 2 || keys.size() > 64)
+      continue;
+    std::vector<APInt> tuples(keys.size(), APInt(64, 0));
+    Candidate c{header, {}, {}};
+    unsigned shift = 0;
+    for (auto &g : m.globals()) {
+      if (g.isConstant() || !g.getValueType()->isIntegerTy() || width(&g) + shift > 64)
+        continue;
+      SmallVector<ConstantInt *> values;
+      for (auto *key : keys) {
+        auto it = llvm::find_if(*key, [&](const auto &p) { return p.first == &g; });
+        if (it == key->end() || !it->second.constant())
+          break;
+        values.push_back(it->second.constant());
+      }
+      if (values.size() != keys.size() || llvm::all_equal(values))
+        continue;
+      c.terms.emplace_back(&g, APInt::getOneBitSet(64, shift));
+      for (size_t n = 0; n < tuples.size(); ++n)
+        tuples[n] |= values[n]->getValue().zextOrTrunc(64).shl(shift);
+      shift += width(&g);
+    }
+    if (c.terms.size() < 2)
+      continue;
+    c.zeroExtendTerms = true;
+    llvm::sort(tuples, [](const APInt &a, const APInt &b) { return a.ult(b); });
+    tuples.erase(std::unique(tuples.begin(), tuples.end()), tuples.end());
+    for (auto &v : tuples)
+      c.allowed.emplace_back(v);
+    out.push_back(std::move(c));
+  }
 }
 
 bool scalar(GlobalVariable *g, Type *t) {
@@ -89,9 +233,7 @@ bool scalar(GlobalVariable *g, Type *t) {
          t->getIntegerBitWidth() % 8 == 0;
 }
 
-} // namespace
-
-bool stateClosure(Function &entry) {
+bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracted) {
   Module &m = *entry.getParent();
   State initial{&entry.getEntryBlock().front(), Values(), Values(), {}};
   unsigned mutableScalars = 0;
@@ -119,7 +261,11 @@ bool stateClosure(Function &entry) {
     }
   };
   scan(&entry);
-  std::set<Key> seen;
+  SmallPtrSet<Value *, 16> counters;
+  for (const auto &[g, f] : initial.globals)
+    if (counter(g))
+      counters.insert(g);
+  std::map<Key, Summary> seen;
   std::vector<State> pending;
   pending.push_back(std::move(initial));
   unsigned steps = 0;
@@ -134,8 +280,8 @@ bool stateClosure(Function &entry) {
     copied += copies * size;
     return copied <= 1000000;
   };
-  // Every successor is either explored, represented by an identical
-  // previously explored header state, or forces fallback to ordinary BMC.
+  // Every successor is explored, covered by a previous header summary,
+  // or forces fallback to ordinary BMC.
   while (!pending.empty()) {
     State s = std::move(pending.back());
     pending.pop_back();
@@ -155,19 +301,48 @@ bool stateClosure(Function &entry) {
                              ? !isa<PHINode>(def)
                              : !dt->dominates(def->getParent(), i->getParent()));
         });
+        Numbers numbers;
+        auto project = [&](Values &facts, bool current) {
+          for (auto &[v, f] : facts) {
+            if (proposals && current && (counters.contains(v) || (isa<PHINode>(v) && counter(v))) &&
+                !isa_and_nonnull<CallInst>(f.input)) {
+              numbers.emplace(v, f);
+              f = {};
+            } else if (f.input && !isa<CallInst>(f.input)) {
+              // No relation to a previous generation of a numeric symbol
+              // may survive when its name is reused at a loop header.
+              f.input = f.offset = nullptr;
+            }
+          }
+        };
+        project(s.globals, true);
+        project(s.locals, true);
         Key key;
         append(key, s.globals);
-        for (const auto &[caller, values] : s.stack) {
+        for (auto &[caller, values] : s.stack) {
+          project(values, false);
           key.emplace_back(caller, nullptr);
           append(key, values);
         }
         key.emplace_back(i, nullptr);
         append(key, s.locals);
-        if (!seen.insert(key).second)
+        if (numbers.size() > 64)
+          return false;
+        auto &summary = seen[key];
+        summary.header = i->getParent();
+        abstracted |= !numbers.empty();
+        if (summary.ranges.size() != numbers.size() && summary.visits)
+          return false;
+        for (auto &[v, f] : numbers)
+          if (summary.visits && !summary.ranges.contains(v))
+            return false;
+        if (summary.include(numbers))
           break;
-        saved += key.size();
+        if (summary.visits == 1)
+          saved += key.size() + numbers.size();
         if (saved > 500000 || seen.size() > 4096)
           return false;
+        summary.restore(s);
       }
       if (auto *b = dyn_cast<UncondBrInst>(i)) {
         s.jump(b->getSuccessor(0));
@@ -218,8 +393,13 @@ bool stateClosure(Function &entry) {
       }
       if (auto *call = dyn_cast<CallInst>(i)) {
         auto *f = call->getCalledFunction();
-        if (!f || call->hasOperandBundles() || ir::libraryName(*f) == "reach_error" ||
-            ir::libraryName(*f) == "__vereda_error_label" || f->getName().starts_with("llvm.") ||
+        if (f && (ir::libraryName(*f) == "reach_error" ||
+                  ir::libraryName(*f) == "__vereda_error_label")) {
+          if (proposals && abstracted)
+            propose(seen, m, *proposals);
+          return false;
+        }
+        if (!f || call->hasOperandBundles() || f->getName().starts_with("llvm.") ||
             f->getMetadata("vereda.linked.model"))
           return false;
         if (f->isDeclaration()) {
@@ -258,35 +438,57 @@ bool stateClosure(Function &entry) {
         s.globals[g] = s.read(v);
       } else if (auto *cmp = dyn_cast<ICmpInst>(i)) {
         auto a = s.read(cmp->getOperand(0)), b = s.read(cmp->getOperand(1));
-        bool comparable =
-            a.offset && b.offset && a.input == b.input && (!a.input || cmp->isEquality());
-        s.locals[i] =
-            comparable
-                ? ConstantInt::getBool(m.getContext(),
-                                       ICmpInst::compare(a.offset->getValue(), b.offset->getValue(),
-                                                         cmp->getPredicate()))
-                : nullptr;
+        if (cmp->getOperand(0)->getType()->isIntegerTy()) {
+          auto bits = width(cmp->getOperand(0));
+          auto d = delta(a, b);
+          s.locals[i] =
+              Fact::from(m.getContext(), numerical::evalICmp(cmp->getPredicate(), a.range(bits),
+                                                             b.range(bits), d ? &*d : nullptr));
+        } else
+          s.locals[i] = {};
       } else if (isa<BinaryOperator, CastInst, SelectInst>(i) && i->getType()->isIntegerTy()) {
-        SmallVector<Constant *, 3> ops;
-        CallInst *base = nullptr;
-        for (Value *operand : i->operands()) {
-          auto x = s.read(operand);
-          if (!x.offset || (x.input && (base || i->getOpcode() != Instruction::Add)))
-            break;
-          if (x.input)
-            base = x.input;
-          ops.push_back(x.offset);
-        }
-        auto *k =
-            ops.size() == i->getNumOperands()
-                ? dyn_cast_or_null<ConstantInt>(ConstantFoldInstOperands(i, ops, m.getDataLayout()))
-                : nullptr;
-        s.locals[i] = Fact(k, k ? base : nullptr);
+        auto operand = [&](unsigned n) {
+          auto *v = i->getOperand(n);
+          return s.read(v).range(width(v));
+        };
+        Fact result;
+        if (auto *bin = dyn_cast<BinaryOperator>(i)) {
+          result = Fact::from(m.getContext(),
+                              numerical::evalBinary(bin->getOpcode(), operand(0), operand(1)));
+          auto a = s.read(i->getOperand(0)), b = s.read(i->getOperand(1));
+          if (a.constant() && bin->getOpcode() == Instruction::Add)
+            std::swap(a, b);
+          if (a.input && b.constant() && !result.constant() &&
+              (bin->getOpcode() == Instruction::Add || bin->getOpcode() == Instruction::Sub)) {
+            result.input = a.input;
+            result.offset = ConstantInt::get(
+                m.getContext(), a.offset->getValue() + (bin->getOpcode() == Instruction::Add
+                                                            ? b.offset->getValue()
+                                                            : -b.offset->getValue()));
+          }
+        } else if (auto *cast = dyn_cast<CastInst>(i)) {
+          if (cast->getSrcTy()->isIntegerTy())
+            result = Fact::from(m.getContext(),
+                                numerical::evalCast(cast->getOpcode(), operand(0), width(i)));
+        } else
+          result =
+              Fact::from(m.getContext(), numerical::evalSelect(operand(0), operand(1), operand(2)));
+        s.locals[i] = result;
       } else
         return false;
       s.pc = i->getNextNode();
     }
   }
   return !seen.empty();
+}
+} // namespace
+
+bool stateClosure(Function &entry, std::vector<Candidate> &proposals) {
+  bool abstracted = false;
+  if (explore(entry, &proposals, abstracted))
+    return true;
+  // An arithmetic update can still describe a small finite cycle. If
+  // joining those states lost a proof, retain the exact search as fallback.
+  return abstracted && explore(entry, nullptr, abstracted);
 }
 } // namespace vereda::analysis
