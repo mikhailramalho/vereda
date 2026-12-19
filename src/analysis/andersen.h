@@ -13,10 +13,41 @@ class Value;
 
 namespace vereda::analysis {
 
-class Andersen {
+// Sound whole-program inclusion-based may-points-to analysis.
+// Tracks exact (object, offset) facts where offsets are constant and aligned,
+// falling back to a per-object summary cell on symbolic offsets, unaligned
+// accesses, byte copies or escapes. Every non-null target a pointer can hold at
+// runtime is either in objects (when complete is true) or unknown (when
+// complete is false, meaning the pointer may also alias objects absent from
+// the set or external memory).
+class PointsTo {
 public:
   // Storage site and byte offset. A null site denotes the null pointer.
   using Target = std::pair<const llvm::Value *, uint64_t>;
+
+  struct Result {
+    llvm::ArrayRef<const llvm::Value *> objects;
+    bool complete = false;
+  };
+
+  explicit PointsTo(const llvm::Function &entry);
+  ~PointsTo();
+
+  bool valid() const;
+  Result targets(const llvm::Value *pointer) const;
+  Result stored(const llvm::Value *object) const;
+  bool escaped(const llvm::Value *object) const;
+  llvm::ArrayRef<Target> hints(const llvm::Value *pointer) const;
+
+private:
+  struct Graph;
+  std::unique_ptr<Graph> graph;
+};
+
+// Lazy hint adapter over PointsTo for invariant candidate discovery.
+class Andersen {
+public:
+  using Target = PointsTo::Target;
 
   // Flow- and context-insensitive suggestions for checked invariants.
   // The module must outlive this analysis and remain unchanged. Empty
@@ -27,8 +58,7 @@ public:
 
 private:
   const llvm::Function &entry;
-  struct Graph;
-  std::unique_ptr<Graph> graph;
+  std::unique_ptr<PointsTo> pt;
 };
 
 } // namespace vereda::analysis

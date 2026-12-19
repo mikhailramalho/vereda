@@ -1,5 +1,7 @@
-// Stage analysis: prove race freedom from thread lifetimes and protection at each access.
+// Stage analysis: prove race freedom from points-to targets, thread lifetimes,
+// pre-spawn publication, and lockset protection at each access.
 #include "analysis/race.h"
+#include "analysis/andersen.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 
@@ -10,6 +12,8 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 
+#include <cctype>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -18,8 +22,10 @@ using namespace llvm;
 
 namespace vereda::analysis {
 namespace {
+constexpr uint64_t WholeObjectEnd = std::numeric_limits<uint64_t>::max();
+
 struct Protection {
-  std::set<GlobalVariable *> locks;
+  std::set<const GlobalVariable *> locks;
   unsigned depth = 0;
   bool operator==(const Protection &) const = default;
 };
@@ -34,38 +40,101 @@ struct Access {
   Protection protection;
 };
 
+bool isSafePrintf(const CallInst &c, StringRef name) {
+  if (name == "puts" || name == "putchar")
+    return true;
+  if (name != "printf" || c.arg_empty())
+    return false;
+  StringRef fmt;
+  if (!getConstantStringInfo(c.getArgOperand(0), fmt))
+    return false;
+  for (size_t i = 0; i < fmt.size(); ++i) {
+    if (fmt[i] != '%')
+      continue;
+    ++i;
+    while (i < fmt.size() && !std::isalpha(static_cast<unsigned char>(fmt[i])) && fmt[i] != '%')
+      ++i;
+    while (i < fmt.size() &&
+           is_contained<char>({'h', 'l', 'j', 'z', 't', 'L'}, fmt[i]))
+      ++i;
+    if (i < fmt.size() && fmt[i] == 'n')
+      return false;
+  }
+  return true;
+}
+
 class Proof {
   Function &entry;
   const DataLayout &dl;
   DominatorTree dom;
+  PointsTo pt;
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> active;
-  std::map<GlobalVariable *, std::vector<Access>> accesses;
-  std::set<GlobalVariable *> mutexes;
+  std::map<const Value *, std::vector<Access>> accesses;
+  std::set<const GlobalVariable *> mutexes;
+  std::vector<CallInst *> spawns;
+  std::vector<std::pair<const GlobalVariable *, CallInst *>> mutexInits;
   std::map<CallInst *, CallInst *> joined;
 
+  // Record an access to every object ptr may point to. When ptr has a single
+  // known base object at a constant in-bounds offset, keep the exact byte
+  // range; otherwise cover the whole object conservatively.
   bool record(CallInst *spawn, Instruction *site, const Protection &state,
-              Value *ptr, Type *type, bool write, bool atomic) {
-    if (!ptr->getType()->isPointerTy() || (write && type->isPointerTy()))
+              Value *ptr, std::optional<uint64_t> width, bool write, bool atomic) {
+    if (!ptr->getType()->isPointerTy())
       return false;
-    int64_t offset;
-    Value *base = GetPointerBaseWithConstantOffset(ptr, offset, dl);
-    auto *g = dyn_cast<GlobalVariable>(base);
-    auto *local = dyn_cast<AllocaInst>(base);
-    if (offset < 0 || (!g && (!local || !local->isStaticAlloca())))
+    auto res = pt.targets(ptr);
+    if (!res.complete)
       return false;
-    if (g && (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized()))
-      return false;
-    auto size = g ? std::optional(dl.getTypeAllocSize(g->getValueType()))
-                  : local->getAllocationSize(dl);
-    TypeSize width = dl.getTypeStoreSize(type);
-    if (!size || size->isScalable() || width.isScalable() || uint64_t(offset) > size->getFixedValue() ||
-        width.getFixedValue() > size->getFixedValue() - offset)
-      return false;
-    if (g)
-      accesses[g].push_back({spawn, site, uint64_t(offset), uint64_t(offset) + width.getFixedValue(),
-                             write, atomic || state.depth != 0, state});
+    int64_t constOff = 0;
+    const Value *constBase =
+        width ? GetPointerBaseWithConstantOffset(ptr, constOff, dl) : nullptr;
+    for (const Value *obj : res.objects) {
+      if (auto *g = dyn_cast<GlobalVariable>(obj)) {
+        if (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized())
+          return false;
+        uint64_t begin = 0, end = WholeObjectEnd;
+        if (width && constBase == g) {
+          TypeSize size = dl.getTypeAllocSize(g->getValueType());
+          if (constOff < 0 || size.isScalable() || uint64_t(constOff) > size.getFixedValue() ||
+              *width > size.getFixedValue() - uint64_t(constOff))
+            return false;
+          begin = uint64_t(constOff);
+          end = begin + *width;
+        }
+        accesses[g].push_back({spawn, site, begin, end, write, atomic || state.depth != 0, state});
+      } else if (auto *local = dyn_cast<AllocaInst>(obj)) {
+        if (!local->isStaticAlloca())
+          return false;
+        uint64_t begin = 0, end = WholeObjectEnd;
+        if (width && constBase == local) {
+          auto size = local->getAllocationSize(dl);
+          if (constOff < 0 || !size || size->isScalable() ||
+              uint64_t(constOff) > size->getFixedValue() ||
+              *width > size->getFixedValue() - uint64_t(constOff))
+            return false;
+          begin = uint64_t(constOff);
+          end = begin + *width;
+        }
+        accesses[local].push_back(
+            {spawn, site, begin, end, write, atomic || state.depth != 0, state});
+      } else if (isa<CallBase>(obj)) {
+        // Heap allocation site: represent conservatively as a whole object.
+        accesses[obj].push_back(
+            {spawn, site, 0, WholeObjectEnd, write, atomic || state.depth != 0, state});
+      } else {
+        return false;
+      }
+    }
     return true;
+  }
+
+  bool recordTyped(CallInst *spawn, Instruction *site, const Protection &state,
+                   Value *ptr, Type *type, bool write, bool atomic) {
+    TypeSize width = dl.getTypeStoreSize(type);
+    if (width.isScalable())
+      return false;
+    return record(spawn, site, state, ptr, width.getFixedValue(), write, atomic);
   }
 
   // A direct load from private storage after its only create. Initial
@@ -98,6 +167,16 @@ class Proof {
     joined[create] = &join;
   }
 
+  const GlobalVariable *resolveMutex(Value *ptr) const {
+    auto res = pt.targets(ptr);
+    if (!res.complete || res.objects.size() != 1)
+      return nullptr;
+    auto *g = dyn_cast<GlobalVariable>(res.objects[0]);
+    if (!g || !ir::defaultMutex(*g))
+      return nullptr;
+    return g;
+  }
+
   bool call(CallInst &c, CallInst *spawn, Instruction *outer, Protection &state) {
     Function *fn = ir::calledFunction(c);
     if (!fn)
@@ -106,22 +185,40 @@ class Proof {
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.isByValArgument(i))
         return false;
-    if (isa<LifetimeIntrinsic>(c))
-      return isa<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
+    if (isa<LifetimeIntrinsic, DbgInfoIntrinsic, AssumeInst>(c)) {
+      if (isa<LifetimeIntrinsic>(c))
+        return isa<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
+      return true;
+    }
+    if (auto *mc = dyn_cast<MemTransferInst>(&c)) {
+      return record(spawn, outer ? outer : &c, state, mc->getRawSource(), std::nullopt, false,
+                    false) &&
+             record(spawn, outer ? outer : &c, state, mc->getRawDest(), std::nullopt, true, false);
+    }
+    if (auto *ms = dyn_cast<MemSetInst>(&c)) {
+      return record(spawn, outer ? outer : &c, state, ms->getRawDest(), std::nullopt, true, false);
+    }
     StringRef name = fn->getName();
-    if (!fn->isDeclaration())
+    bool library = ir::hasLibrarySemantics(*fn);
+    if (!fn->isDeclaration() &&
+        !(library && (name == "pthread_mutex_init" || isSafePrintf(c, name) ||
+                      name == "malloc" || name == "calloc" || name == "aligned_alloc" ||
+                      name == "valloc" || name == "free" || name == "sleep" ||
+                      name == "usleep" || name == "sched_yield")))
       return !name.starts_with("pthread_") && scan(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
     if (name == "pthread_create") {
       if (outer || spawn || c.arg_size() != 4 ||
-          !isa<ConstantPointerNull>(c.getArgOperand(1)) ||
-          !isa<ConstantPointerNull>(c.getArgOperand(3)))
+          !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
-      auto *worker = dyn_cast<Function>(c.getArgOperand(2));
-      return worker && !worker->isDeclaration() && worker->arg_size() == 1 &&
-             worker->getArg(0)->getType()->isPointerTy() && worker->getReturnType()->isPointerTy() &&
-             record(nullptr, &c, state, c.getArgOperand(0), dl.getIntPtrType(c.getContext()), true, false) &&
+      auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
+      if (!worker || worker->isDeclaration() || worker->arg_size() != 1 ||
+          !worker->getArg(0)->getType()->isPointerTy() || !worker->getReturnType()->isPointerTy())
+        return false;
+      spawns.push_back(&c);
+      return recordTyped(nullptr, &c, state, c.getArgOperand(0),
+                         dl.getIntPtrType(c.getContext()), true, false) &&
              scan(*worker, &c, nullptr, {});
     }
     if (name == "pthread_join") {
@@ -130,11 +227,21 @@ class Proof {
       noteJoin(c);
       return true;
     }
+    if (name == "pthread_mutex_init") {
+      if (outer || spawn || c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+        return false;
+      const GlobalVariable *g = resolveMutex(c.getArgOperand(0));
+      if (!g)
+        return false;
+      mutexes.insert(g);
+      mutexInits.emplace_back(g, &c);
+      return true;
+    }
     if (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock") {
       if (c.arg_size() != 1)
         return false;
-      auto *g = dyn_cast<GlobalVariable>(c.getArgOperand(0));
-      if (!g || !ir::defaultMutex(*g))
+      const GlobalVariable *g = resolveMutex(c.getArgOperand(0));
+      if (!g)
         return false;
       mutexes.insert(g);
       if (name == "pthread_mutex_lock")
@@ -156,9 +263,25 @@ class Proof {
     }
     if (name == "pthread_exit")
       return !state.depth;
-    return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty()) ||
-           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume",
-                                    "abort", "__assert_fail"}, name);
+    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc")
+      return c.getType()->isPointerTy();
+    if (name == "free" && c.arg_size() == 1)
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
+                    false);
+    if (isSafePrintf(c, name)) {
+      for (unsigned i = (name == "printf" ? 1u : 0u); i < c.arg_size(); ++i)
+        if (c.getArgOperand(i)->getType()->isPointerTy())
+          if (!record(spawn, outer ? outer : &c, state, c.getArgOperand(i), std::nullopt, false,
+                      false))
+            return false;
+      return true;
+    }
+    return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
+            !c.getType()->isPointerTy()) ||
+           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
+                                    "__assert_fail", "exit", "_exit", "sleep", "usleep",
+                                    "sched_yield"},
+                                   name);
   }
 
   // Carry exact protection across CFG edges, requiring agreement at joins
@@ -175,7 +298,7 @@ class Proof {
       Protection state = incoming.at(bb);
       for (Instruction &i : *bb) {
         auto access = [&](Value *ptr, Type *type, bool write) {
-          return record(spawn, outer ? outer : &i, state, ptr, type, write, i.isAtomic());
+          return recordTyped(spawn, outer ? outer : &i, state, ptr, type, write, i.isAtomic());
         };
         if (auto *l = dyn_cast<LoadInst>(&i)) {
           if (!access(l->getPointerOperand(), l->getType(), false))
@@ -193,7 +316,7 @@ class Proof {
         } else if (auto *c = dyn_cast<CallInst>(&i)) {
           if (!call(*c, spawn, outer, state))
             return false;
-        } else if (isa<CallBase, PtrToIntInst>(i) || i.mayReadOrWriteMemory()) {
+        } else if (isa<CallBase, PtrToIntInst, IntToPtrInst>(i) || i.mayReadOrWriteMemory()) {
           return false;
         }
       }
@@ -219,11 +342,12 @@ class Proof {
     return it != joined.end() && dom.dominates(it->second, start);
   }
 
-  bool safe(const Access &a, const Access &b) {
+  bool safe(const Value *obj, const Access &a, const Access &b, bool threadPrivateLocal) {
     if ((!a.write && !b.write) || a.end <= b.begin || b.end <= a.begin ||
         (a.atomic && b.atomic))
       return true;
-    if (a.spawn == b.spawn && (!a.spawn || !repeated.contains(a.spawn->getParent())))
+    if (a.spawn == b.spawn &&
+        (!a.spawn || !repeated.contains(a.spawn->getParent()) || threadPrivateLocal))
       return true;
     for (auto *lock : a.protection.locks)
       if (b.protection.locks.count(lock))
@@ -232,20 +356,49 @@ class Proof {
   }
 
 public:
-  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), dom(f) {}
+  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), dom(f), pt(f) {}
 
   bool run() {
+    if (!pt.valid())
+      return false;
     for (auto it = scc_begin(&entry); !it.isAtEnd(); ++it)
       if (it.hasCycle())
         repeated.insert(it->begin(), it->end());
     if (!scan(entry, nullptr, nullptr, {}))
       return false;
-    for (const auto &[g, list] : accesses) {
-      if (mutexes.count(g))
+    // Every pthread_mutex_init must strictly precede all thread spawns.
+    for (auto [m, init] : mutexInits)
+      for (CallInst *sp : spawns)
+        if (isPotentiallyReachable(sp, init))
+          return false;
+    // Collect any alloca whose address was stored into another object; such a
+    // local could be observed by another dynamic thread invocation.
+    SmallPtrSet<const Value *, 8> storedLocals;
+    bool unknownStored = false;
+    for (const auto &[obj, list] : accesses) {
+      auto stored = pt.stored(obj);
+      // Unknown byte contents may hide a local address. Disable the private
+      // local shortcut, but retain proofs from disjoint objects and ordering.
+      unknownStored |= !stored.complete;
+      for (const Value *target : stored.objects)
+        if (isa<AllocaInst>(target))
+          storedLocals.insert(target);
+    }
+    for (const auto &[obj, list] : accesses) {
+      if (auto *g = dyn_cast<GlobalVariable>(obj); g && mutexes.count(g))
         return false;
+      bool threadPrivateLocal = false;
+      if (auto *local = dyn_cast<AllocaInst>(obj);
+          local && !unknownStored && !pt.escaped(local) && !storedLocals.contains(local) &&
+          !list.empty()) {
+        CallInst *owner = list[0].spawn;
+        threadPrivateLocal =
+            owner != nullptr &&
+            all_of(list, [&](const Access &a) { return a.spawn == owner; });
+      }
       for (size_t i = 0; i < list.size(); ++i)
         for (size_t j = i; j < list.size(); ++j)
-          if (!safe(list[i], list[j]))
+          if (!safe(obj, list[i], list[j], threadPrivateLocal))
             return false;
     }
     return true;
