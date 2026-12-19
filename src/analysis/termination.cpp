@@ -11,6 +11,7 @@
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
@@ -295,14 +296,17 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
 
 // Use only bitvector transfers. General value tracking can also use facts
 // such as pointer alignment or the impossibility of a poison shift.
-static KnownBits indexBits(Value *v, unsigned depth = 0) {
+static KnownBits indexBits(Value *v, unsigned depth = 0, Value *counter = nullptr,
+                           const APInt *point = nullptr) {
+  if (v == counter)
+    return KnownBits::makeConstant(*point);
   unsigned width = v->getType()->getIntegerBitWidth();
   if (auto *c = dyn_cast<ConstantInt>(v))
     return KnownBits::makeConstant(c->getValue());
   auto *i = dyn_cast<Instruction>(v);
   if (!i || depth == 8)
     return KnownBits(width);
-  auto operand = [&](unsigned n) { return indexBits(i->getOperand(n), depth + 1); };
+  auto operand = [&](unsigned n) { return indexBits(i->getOperand(n), depth + 1, counter, point); };
   switch (i->getOpcode()) {
   case Instruction::ZExt: return operand(0).zext(width);
   case Instruction::SExt: return operand(0).sext(width);
@@ -816,6 +820,18 @@ static bool sentinelOffset(StoreInst &store, AllocaInst &a, DominatorTree &dt) {
   return true;
 }
 
+// These declarations only introduce a scalar value. In particular they
+// cannot overwrite a previously installed sentinel.
+static bool nondetValue(Instruction &i) {
+  auto *call = dyn_cast<CallInst>(&i);
+  Function *f = call ? call->getCalledFunction() : nullptr;
+  return f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
+         call->arg_empty() && !f->isVarArg() && f->getFunctionType() == call->getFunctionType() &&
+         !call->hasOperandBundles() && call->getCallingConv() == CallingConv::C &&
+         f->getCallingConv() == CallingConv::C &&
+         (call->getType()->isIntegerTy() || call->getType()->isPointerTy());
+}
+
 // All calls must see a zero that survives until the scan. The last store to
 // this object must precede the call in its block. Other stores must name a
 // different stack allocation, including copy destinations in the callee.
@@ -831,6 +847,8 @@ static bool zeroAtCall(CallInst &call, Argument &arg) {
     }
   }
   for (Instruction *i = call.getPrevNode(); i; i = i->getPrevNode()) {
+    if (nondetValue(*i))
+      continue;
     if (isa<CallBase>(i))
       return false;
     if (!i->mayWriteToMemory())
@@ -879,6 +897,15 @@ static Argument *scanRoot(Value *p) {
   return root;
 }
 
+// An odd stride visits every residue modulo 2^width, regardless of the
+// initial value. A single known exit point then gives a finite distance.
+static bool oddStride(PHINode &counter, BasicBlock *latch) {
+  auto *inc = dyn_cast<BinaryOperator>(counter.getIncomingValueForBlock(latch));
+  auto *step = inc ? dyn_cast<ConstantInt>(inc->getOperand(1)) : nullptr;
+  return step && step->getValue()[0] && inc->getOpcode() == Instruction::Add &&
+         inc->getOperand(0) == &counter;
+}
+
 // The unsigned modular distance to a fixed zero byte falls on each unit
 // increment unless we already point at that byte. A dominating branch rules
 // out the latter on every backedge, even after a previous scan.
@@ -905,15 +932,30 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
     auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1));
     if (!load || !load->isSimple() || !load->getType()->isIntegerTy(8) || !limit)
       continue;
+    // Indexing from a fixed base visits every offset when the index has
+    // pointer width and an odd stride. The caller supplies a zero at one
+    // such offset, just as for a pointer phi.
+    bool zero = ICmpInst::compare(APInt(8, 0), limit->getValue(), cmp->getPredicate());
+    if (!dt.dominates(BasicBlockEdge(bb, br->getSuccessor(zero ? 1 : 0)), latch))
+      continue;
+    auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
+    if (auto *index = dyn_cast_or_null<PHINode>(byteIndex(gep))) {
+      auto &dl = f->getDataLayout();
+      if (index->getParent() != header || !index->getType()->isIntegerTy(dl.getPointerSizeInBits()) ||
+          dl.getIndexSizeInBits(0) != dl.getPointerSizeInBits())
+        continue;
+      if (oddStride(*index, latch))
+        src = dyn_cast<Argument>(gep->getPointerOperand());
+      if (src)
+        break;
+      continue;
+    }
     auto *phi = dyn_cast<PHINode>(load->getPointerOperand());
     if (!phi || phi->getParent() != header)
       continue;
     auto *next = dyn_cast<GetElementPtrInst>(phi->getIncomingValueForBlock(latch));
     auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(next));
     if (!k || k->isNegative() || !k->isOne() || next->getPointerOperand() != phi)
-      continue;
-    bool zero = ICmpInst::compare(APInt(8, 0), limit->getValue(), cmp->getPredicate());
-    if (!dt.dominates(BasicBlockEdge(bb, br->getSuccessor(zero ? 1 : 0)), latch))
       continue;
     src = scanRoot(phi);
     if (src)
@@ -922,6 +964,8 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
   if (!src || !zeroAtCall(*call, *src))
     return false;
   for (Instruction &i : instructions(*f)) {
+    if (nondetValue(i))
+      continue;
     if (isa<CallBase>(i))
       return false;
     if (!i.mayWriteToMemory() || (!loop.contains(&i) && dt.dominates(header, i.getParent())))
@@ -987,11 +1031,250 @@ static bool excludes(Value *v, const APInt &bad, BasicBlock *at, BasicBlock *to,
                   caller, entry, budget);
 }
 
-// An odd stride visits every residue modulo 2^width, irrespective of the
-// start. The modular iteration distance to the type maximum decreases on
-// each backedge if that maximum cannot pass the inclusive header test.
-// The body may touch memory or contain independently proved loops.
-static bool inclusiveRank(Loop &l, DominatorTree &dt, Function &entry) {
+// A nonzero translation visits one residue class modulo gcd(delta,
+// 2^width). A circular exit interval at least that long hits every class.
+static bool reachesExit(const APInt &delta, const ConstantRange &exit) {
+  return !delta.isZero() && (exit.getUpper() - exit.getLower()).getActiveBits() > delta.countr_zero();
+}
+
+// Compute the affine backedge map on just the dependencies of the
+// tested phi. A row's null key is its constant. Every coefficient and
+// operation is at the original machine width.
+static bool affineOrbit(Loop &loop, PHINode *counter, ConstantRange exit) {
+  auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
+  if (!latch || counter->getParent() != header || exit.isEmptySet() || exit.isFullSet())
+    return false;
+  unsigned width = exit.getBitWidth();
+  using Row = DenseMap<PHINode *, APInt>;
+  using Map = DenseMap<PHINode *, Row>;
+  Map update;
+  SmallVector<PHINode *> pending{counter};
+  unsigned budget = 65536;
+  auto add = [](Row &row, PHINode *p, const APInt &c) {
+    auto [it, inserted] = row.try_emplace(p, c);
+    if (!inserted)
+      it->second += c;
+    if (it->second.isZero())
+      row.erase(it);
+  };
+  while (!pending.empty()) {
+    PHINode *p = pending.pop_back_val();
+    if (update.contains(p))
+      continue;
+    Row &row = update[p];
+    SmallVector<std::pair<Value *, APInt>> work{
+        {p->getIncomingValueForBlock(latch), APInt(width, 1)}};
+    while (!work.empty()) {
+      if (!budget--)
+        return false;
+      auto [v, scale] = work.pop_back_val();
+      if (auto *c = dyn_cast<ConstantInt>(v)) {
+        add(row, nullptr, c->getValue() * scale);
+        continue;
+      }
+      if (auto *phi = dyn_cast<PHINode>(v)) {
+        if (phi->getParent() != header)
+          return false;
+        add(row, phi, scale);
+        continue;
+      }
+      auto *op = dyn_cast<BinaryOperator>(v);
+      if (!op)
+        return false;
+      auto *a = op->getOperand(0), *b = op->getOperand(1);
+      auto *k = dyn_cast<ConstantInt>(b);
+      if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub) {
+        work.emplace_back(a, scale);
+        work.emplace_back(b, op->getOpcode() == Instruction::Add ? scale : -scale);
+      } else if (k && op->getOpcode() == Instruction::Mul) {
+        work.emplace_back(a, scale * k->getValue());
+      } else if (k && op->getOpcode() == Instruction::Shl && k->getValue().ult(width)) {
+        work.emplace_back(a, scale.shl(k->getZExtValue()));
+      } else {
+        return false;
+      }
+    }
+    for (const auto &[q, c] : row)
+      if (q)
+        pending.push_back(q);
+  }
+
+  // After 2^k iterations the observed coordinate may become a pure
+  // translation, even when individual steps depend on rotating counters.
+  // If an execution were infinite, it would take arbitrarily many such
+  // blocks and hit the exit at one of their boundaries.
+  for (unsigned power = 0; power < width; ++power) {
+    const auto &r = update.find(counter)->second;
+    auto x = r.find(counter), d = r.find(nullptr);
+    if (r.size() == 2 && x != r.end() && x->second.isOne() && d != r.end() &&
+        reachesExit(d->second, exit))
+      return true;
+    Map square;
+    for (const auto &[p, row] : update) {
+      Row &out = square[p];
+      for (const auto &[q, coeff] : row) {
+        if (!q) {
+          add(out, nullptr, coeff);
+          continue;
+        }
+        for (const auto &[v, n] : update.find(q)->second) {
+          if (!budget--)
+            return false;
+          add(out, v, coeff * n);
+        }
+      }
+    }
+    if (square == update)
+      break;
+    update = std::move(square);
+  }
+  return false;
+}
+
+// A global pointer initialized with a fresh stack address can carry a
+// ranking cell through direct helper calls. Audit all effects after
+// publication. At joins require identical cumulative increments, so a
+// skipped update or a store that resets the counter defeats the proof.
+static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &entry) {
+  auto *header = loop.getHeader();
+  if (loop.getLoopPreheader() != &entry.getEntryBlock() || test.getParent() != header ||
+      exit.isEmptySet() || exit.isFullSet() || !test.isSimple())
+    return false;
+  auto *address = dyn_cast<LoadInst>(test.getPointerOperand());
+  auto *slot = address ? dyn_cast<GlobalVariable>(address->getPointerOperand()) : nullptr;
+  if (!slot || slot->isDeclaration() || slot->getValueType() != address->getType() ||
+      slot->getAddressSpace() || slot->isThreadLocal() || slot->isConstant())
+    return false;
+  StoreInst *publish = nullptr;
+  auto isCell = [&](Value *v) {
+    auto *p = dyn_cast<LoadInst>(v);
+    return p && p->isSimple() && p->getPointerOperand() == slot &&
+           p->getType() == address->getType() &&
+           (p->getParent() != &entry.getEntryBlock() || (publish && publish->comesBefore(p)));
+  };
+  auto width = exit.getBitWidth();
+  if (!isCell(address) || width % 8 != 0)
+    return false;
+  for (auto &i : entry.getEntryBlock()) {
+    if (nondetValue(i))
+      continue;
+    if (auto *intr = dyn_cast<IntrinsicInst>(&i);
+        intr && (intr->getIntrinsicID() == Intrinsic::stackrestore ||
+                 intr->getIntrinsicID() == Intrinsic::lifetime_end))
+      return false;
+    auto *s = dyn_cast<StoreInst>(&i);
+    if (s && s->isSimple() && s->getPointerOperand() == slot) {
+      auto *a = dyn_cast<AllocaInst>(s->getValueOperand());
+      if (!a || !a->isStaticAlloca() || a->getAddressSpace() || publish ||
+          a->getAllocationSize(entry.getDataLayout()) != TypeSize::getFixed(width / 8))
+        return false;
+      publish = s;
+    } else if (publish && (isa<CallBase>(i) || i.mayWriteToMemory())) {
+      if (!s || !s->isSimple() || s->getValueOperand()->getType() != test.getType() ||
+          (s->getPointerOperand() != publish->getValueOperand() && !isCell(s->getPointerOperand())))
+        return false;
+    }
+  }
+  if (!publish || address->getParent() != header)
+    return false;
+
+  // A block may update the cell through a straight-line helper. Count
+  // only a load/add/store with no intervening effects.
+  auto increment = [&](Instruction &i, APInt &delta) {
+    if (nondetValue(i))
+      return true;
+    if (isa<CallBase>(i))
+      return false;
+    if (!i.mayWriteToMemory())
+      return true;
+    auto *s = dyn_cast<StoreInst>(&i);
+    if (!s || !s->isSimple() || !isCell(s->getPointerOperand()))
+      return false;
+    auto *op = dyn_cast<BinaryOperator>(s->getValueOperand());
+    if (!op || op->getOpcode() != Instruction::Add || op->getType() != test.getType())
+      return false;
+    auto *load = dyn_cast<LoadInst>(op->getOperand(0));
+    auto *step = dyn_cast<ConstantInt>(op->getOperand(1));
+    if (!step || !load || !load->isSimple() || !isCell(load->getPointerOperand()) ||
+        load->getParent() != s->getParent())
+      return false;
+    for (auto *j = load->getNextNode(); j != s; j = j->getNextNode())
+      if (isa<CallBase>(j) || j->mayWriteToMemory())
+        return false;
+    delta += step->getValue();
+    return true;
+  };
+  DenseMap<BasicBlock *, APInt> before;
+  before.try_emplace(header, width, 0);
+  SmallVector<BasicBlock *> work{header};
+  while (!work.empty()) {
+    auto *bb = work.pop_back_val();
+    APInt delta = before.find(bb)->second;
+    for (auto &i : *bb) {
+      if (auto *call = dyn_cast<CallInst>(&i); call && !nondetValue(i)) {
+        auto *f = call->getCalledFunction();
+        if (!f || f->size() != 1 || call->hasOperandBundles() || !call->arg_empty() ||
+            f->getFunctionType() != call->getFunctionType() ||
+            !isa<ReturnInst>(f->front().getTerminator()))
+          return false;
+        for (auto &j : f->front())
+          if (!increment(j, delta))
+            return false;
+      } else if (!increment(i, delta)) {
+        return false;
+      }
+      if (bb == header && !delta.isZero())
+        return false;
+    }
+    for (auto *succ : successors(bb)) {
+      if (succ == header) {
+        if (!reachesExit(delta, exit))
+          return false;
+      } else if (loop.contains(succ)) {
+        auto [it, fresh] = before.try_emplace(succ, delta);
+        if (fresh)
+          work.push_back(succ);
+        else if (it->second != delta)
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+// A nonlinear expression need not be monotone. Find one counter
+// residue at which the header must exit, even with every other input
+// arbitrary. Powers of two sample each magnitude. Missing an exit only
+// forfeits the proof.
+static bool polynomialExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
+  auto *lhs = cmp.getOperand(0);
+  if (!isa<BinaryOperator>(lhs) || !lhs->getType()->isIntegerTy())
+    return false;
+  auto *latch = loop.getLoopLatch();
+  const bool sign = ICmpInst::isSigned(pred);
+  auto rhs = ConstantRange::fromKnownBits(indexBits(cmp.getOperand(1)), sign);
+  auto allowed = ConstantRange::makeAllowedICmpRegion(pred, rhs);
+  if (allowed.isFullSet())
+    return false;
+  for (auto &phi : loop.getHeader()->phis()) {
+    if (phi.getType() != lhs->getType())
+      continue;
+    if (!oddStride(phi, latch))
+      continue;
+    unsigned w = phi.getType()->getIntegerBitWidth();
+    for (unsigned i = 0; i <= w; ++i) {
+      APInt point = i == w ? APInt(w, 0) : APInt::getOneBitSet(w, i);
+      auto possible = ConstantRange::fromKnownBits(indexBits(lhs, 0, &phi, &point), sign);
+      if (possible.intersectWith(allowed).isEmptySet())
+        return true;
+    }
+  }
+  return false;
+}
+
+// All these ranks concern the iterations that reach the header test.
+// Other loops in the body must be proved independently.
+static bool orbitRank(Loop &l, DominatorTree &dt, Function &entry) {
   auto *header = l.getHeader(), *latch = l.getLoopLatch();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
   if (!latch || !br || l.contains(br->getSuccessor(0)) == l.contains(br->getSuccessor(1)))
@@ -1000,16 +1283,25 @@ static bool inclusiveRank(Loop &l, DominatorTree &dt, Function &entry) {
   if (!cmp)
     return false;
   auto pred = l.contains(br->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
+  if (polynomialExit(l, *cmp, pred))
+    return true;
+  if (auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1))) {
+    auto exit = ConstantRange::makeExactICmpRegion(ICmpInst::getInversePredicate(pred),
+                                                   limit->getValue());
+    if (auto *phi = dyn_cast<PHINode>(cmp->getOperand(0)); phi && affineOrbit(l, phi, exit))
+      return true;
+    if (auto *load = dyn_cast<LoadInst>(cmp->getOperand(0)); load && cellOrbit(l, *load, exit, entry))
+      return true;
+  }
+  // An inclusive upper bound excluding the maximum gives a fixed exit
+  // even if the bound itself changes on each iteration.
   bool swapped = pred == ICmpInst::ICMP_SGE || pred == ICmpInst::ICMP_UGE;
   if (!swapped && pred != ICmpInst::ICMP_SLE && pred != ICmpInst::ICMP_ULE)
     return false;
   auto *counter = dyn_cast<PHINode>(cmp->getOperand(swapped ? 1 : 0));
   if (!counter || counter->getParent() != header || !counter->getType()->isIntegerTy())
     return false;
-  auto *inc = dyn_cast<BinaryOperator>(counter->getIncomingValueForBlock(latch));
-  auto *step = inc ? dyn_cast<ConstantInt>(inc->getOperand(1)) : nullptr;
-  if (!step || !step->getValue()[0] || inc->getOpcode() != Instruction::Add ||
-      inc->getOperand(0) != counter)
+  if (!oddStride(*counter, latch))
     return false;
   unsigned width = counter->getType()->getIntegerBitWidth();
   unsigned budget = 64;
@@ -1048,7 +1340,7 @@ void Prover::visit(Function &entry) {
       Loops loops(*f, dt, li, tlii, {}, false);
       bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
-        if (!boundedAlone(*l, loops) && !inclusiveRank(*l, dt, entry) &&
+        if (!boundedAlone(*l, loops) && !orbitRank(*l, dt, entry) &&
             !sentinelScan(*l, dt, entry) &&
             !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false))))
           note(result.unbounded, "SCEV cannot bound the loop at " +
