@@ -9822,7 +9822,8 @@ private:
       // save area. Its string loads, destination and count stores are
       // ordinary memory operations. Keep checking calls within the model.
       return callee && !callee->isDeclaration() &&
-             (callee->getSubprogram() || callee->getMetadata("vereda.closed.formatter")) &&
+             (!callee->getMetadata("vereda.linked.model") ||
+              callee->getMetadata("vereda.closed.formatter")) &&
              !callee->isIntrinsic() && !c->hasOperandBundles() &&
              c->arg_size() >= callee->arg_size() &&
              none_of(c->args(), [&](const Use &arg) {
@@ -10795,7 +10796,7 @@ private:
         // keep their SC events, provenance and race checks.
         return enter(frame, c, *callee, guard, st);
       }
-      if (!callee->isDeclaration() && !callee->getSubprogram() && !callee->isIntrinsic() &&
+      if (callee->getMetadata("vereda.linked.model") && !callee->isIntrinsic() &&
           !name.starts_with("__VERIFIER_") && !name.starts_with("__vereda_check_") &&
           name != "reach_error" && name != "puts" && name != "strcpy" && !syncModel &&
           !argumentMemoryModel(*callee))
@@ -10961,7 +10962,7 @@ private:
       }
     }
     using ir::StringOperation;
-    auto operation = callee->getSubprogram() ? StringOperation::None : ir::stringOperation(name);
+    auto operation = library ? ir::stringOperation(name) : StringOperation::None;
     // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
     // walker reads them whole below or the model's loop does.
     if (operation == StringOperation::Compare && c.arg_size() == 3 &&
@@ -10972,10 +10973,9 @@ private:
                   {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
                   "dereference failure: memcmp length exceeds object bounds",
                   checks::Property::MemcmpBounds);
-    // memcmp, bcmp and memchr from the models (which have no debug info) or
-    // bodyless: the walker reads the range whole, which costs no unwinding
-    // (#67), and the model's loop runs only when it cannot. A program's own
-    // memcmp, with debug info, is walked as written.
+    // memcmp, bcmp and memchr from the models or bodyless: the walker reads
+    // the range whole, which costs no unwinding (#67), and the model's loop
+    // runs only when it cannot. A program's own memcmp is walked as written.
     if ((operation == StringOperation::Compare || operation == StringOperation::Find) &&
         stringFunction(c, operation == StringOperation::Find, guard, st))
       return guard;
@@ -10984,8 +10984,8 @@ private:
     // The strings a library call reads where nothing the walker enters reads
     // them: the models of puts, fputs and perror read only the first byte, to
     // cost no unwinding, and the other calls are bodyless or their models
-    // ignore the string. A declaration may have debug info, a model has none.
-    if (callee->isDeclaration() || !callee->getSubprogram()) {
+    // ignore the string.
+    if (library) {
       bool first = callee->isDeclaration() ||
                    !is_contained<StringRef>({"puts", "fputs", "perror"}, name);
       Term read = t.land(guard, logged(c, st));
