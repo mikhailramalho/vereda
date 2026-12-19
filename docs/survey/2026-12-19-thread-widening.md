@@ -59,7 +59,7 @@ under the sparse difference transfers. Rejecting it prevents an
 unjustified certificate. The failed check says nothing about whether a
 concrete program can reach an error.
 
-A [small worker](2241/control.c) increments a local counter up to 100
+A [small worker](2026-12-19-thread-widening/control.c) increments a local counter up to 100
 and may stop early. At LIMIT=100 the baseline declined, while all three
 experiments closed. At LIMIT=99 all four declined. Thus the narrowing
 probe can recover a spurious error when replay succeeds.
@@ -70,7 +70,7 @@ The 12 pthread/fib_safe-* and pthread/fib_unsafe-* inputs explain 8.04
 of the 8.41 extra CPU seconds for thresholds. None gained a proof.
 The baseline stopped at about 1.49 million entries per input. Thresholds
 spent almost the entire four-million budget on each. Across the twelve
-inputs CPU time rose from 4.86 to 12.90 s. A [repeat](2241/fib-repeat.csv)
+inputs CPU time rose from 4.86 to 12.90 s. A [repeat](2026-12-19-thread-widening/fib-repeat.csv)
 with the starting order shifted by two gave 4.82 and 12.86 s. The full
 screen was run once. Small time differences elsewhere are inconclusive.
 
@@ -88,8 +88,8 @@ The driver calls the analysis after IR preparation and the existing
 sequential mutex simplification, before bounded exploration. Each task
 shares one prepared module across four fresh analyses. Their order rotates
 by task index. CPU times cover the analysis and its cleanup, excluding
-compilation, IR preparation and solving. Eight workers ran on CPUs 30–39
-with a 60 second wall limit per task for the four modes together. This
+compilation, IR preparation and solving. Each task had a 60 second wall
+limit for the four modes together. This
 isolates the cost of the fallback. The ordinary driver can solve a task
 before it needs the fallback.
 
@@ -117,33 +117,33 @@ to an earlier proof in the raw numbers.
 
 ## Reproduction
 
-The [diagnostic patch](2241/probe.patch) applies to the revision above
-in a disposable checkout. It changes only the measurement build. Use
+The [diagnostic patch](2026-12-19-thread-widening/probe.patch) applies to the revision above
+in a clean clone. It changes only the measurement build. Use
 the repository's LLVM 23 Release configuration and PyYAML. Set CLANG to
-the clang path and SV to the SV-Benchmarks checkout.
+the clang path and SV to an SV-Benchmarks clone.
 
 ```sh
-git apply --unidiff-zero docs/survey/2241/probe.patch
+git apply --unidiff-zero docs/survey/2026-12-19-thread-widening/probe.patch
 cmake --build build --target vereda models -j10
-python3 docs/survey/2241/run.py "$SV/c" "$CLANG" 0 > paired.csv
-python3 docs/survey/2241/run.py "$SV/c" "$CLANG" 0 paired.csv > facts.csv
-FIB=1 python3 docs/survey/2241/run.py "$SV/c" "$CLANG" 2 > fib-repeat.csv
+python3 docs/survey/2026-12-19-thread-widening/run.py "$SV/c" "$CLANG" 0 > paired.csv
+python3 docs/survey/2026-12-19-thread-widening/run.py "$SV/c" "$CLANG" 0 paired.csv > facts.csv
+FIB=1 python3 docs/survey/2026-12-19-thread-widening/run.py "$SV/c" "$CLANG" 2 > fib-repeat.csv
 for limit in 99 100; do
   PROBE=0 ./vereda.py --bin build/vereda --clang "$CLANG" -DLIMIT=$limit -m64 \
     --property-file "$SV/c/properties/unreach-call.prp" --incremental-bmc \
-    --k-induction docs/survey/2241/control.c
+    --k-induction docs/survey/2026-12-19-thread-widening/control.c
 done
 task="$SV/c/goblint-regression/13-privatized_69-refine-protected-loop-interval_true.c"
 THRESHOLDS=1 timeout 60 ./vereda.py --bin build/vereda --clang "$CLANG" -m32 \
   --std=gnu99 --property-file "$SV/c/properties/unreach-call.prp" \
-  --incremental-bmc --k-induction --witness /tmp/protected.yml "$task"
+  --incremental-bmc --k-induction --witness protected.yml "$task"
 ```
 
 Run the last command against a saved stock binary for the baseline.
 Use PROBE=0 and EXPLAIN=1 together on the two controllers and the
 protected counter to print rejected successor bounds.
 
-[Paired rows](2241/paired.csv) use modes 0 through 3 in table order.
+[Paired rows](2026-12-19-thread-widening/paired.csv) use modes 0 through 3 in table order.
 Only proof counts. Open includes an early error, unsupported operation
 or exhausted budget. Error records a possible violation after closure,
 escaped a failed containment check, and missing a front-end failure.
@@ -151,7 +151,7 @@ Work counts copied entries, widen counts arrivals eligible to widen,
 passes counts completed descending images and changes includes interim
 updates even when the final check fails.
 
-[Fact comparisons](2241/facts.csv) rerun common proofs. Tighter and weaker
+[Fact comparisons](2026-12-19-thread-widening/facts.csv) rerun common proofs. Tighter and weaker
 count strict range inclusions per slot or tracked difference at a common
 control tuple. Missing bounds are top, with differences also inferred from
 operand ranges when possible. Incomparable ranges contribute to neither
