@@ -29,6 +29,7 @@ PROOFS = {
     "Proved by k-induction": "k-induction",
     "Proved by base case (complete unwinding)": "complete unwinding",
     "Memory safety follows from fixed stack or local global objects": "memory objects",
+    "Thread invariant excludes all error calls": "thread invariant",
 }
 
 
