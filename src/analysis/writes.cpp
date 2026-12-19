@@ -1137,6 +1137,13 @@ LoopWrites loopWrites(const Loop &l) {
   return scan(l);
 }
 
+// The library calls that return a fresh heap object.
+static bool allocator(const Function &f) {
+  return ir::hasLibrarySemantics(f) &&
+         is_contained<StringRef>({"malloc", "calloc", "realloc", "strdup", "strndup",
+                                  "aligned_alloc", "valloc"}, ir::libraryName(f));
+}
+
 // Keep the closure of a step identical for havoc and exact snapshots.
 // Collect every call site even when a function body was already visited.
 template <class Visit>
@@ -1145,6 +1152,10 @@ static void scanHeader(const Loop &loop, Callers &callers, Visit visit) {
   auto scan = [&](const Instruction &i) {
     if (auto *c = dyn_cast<CallBase>(&i))
       if (auto *f = ir::calledFunction(*c); f && !f->isDeclaration()) {
+        // Visit the public allocation call as well as its model body:
+        // PointsTo names the call, not the malloc inside the model.
+        if (allocator(*f))
+          visit(i);
         auto &sites = callers[f];
         if (sites.empty())
           pending.push_back(f);
@@ -1259,14 +1270,16 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
       auto pointer = [&](unsigned a) {
         return a < c->arg_size() && c->getArgOperand(a)->getType()->isPointerTy();
       };
-      if (n == "malloc" || n == "calloc" || n == "realloc") {
-        if (!c->getType()->isPointerTy() || c->arg_size() != (n == "malloc" ? 1u : 2u) ||
+      if (allocator(*f)) {
+        n = ir::libraryName(*f);
+        unsigned args = is_contained<StringRef>({"malloc", "strdup", "valloc"}, n) ? 1 : 2;
+        if (!c->getType()->isPointerTy() || c->arg_size() != args ||
             (n == "realloc" && !pointer(0)))
           throw Unsupported("malformed allocation call in induction");
         writes.sites.insert(c);
         // Usually the linked realloc body provides malloc, memcpy and
         // free directly. Cover an unexpanded declaration as well.
-        if (n == "realloc")
+        if (n == "realloc" && f->isDeclaration())
           writes.releases = writes.unknown = true;
       } else if (n == "free") {
         if (c->arg_size() != 1 || !pointer(0))
@@ -1523,6 +1536,31 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
       return true;
     });
   };
+  // A static alloca identity may name a live ancestor frame. Only
+  // descendants that cannot call the owner are absent from the pre-state.
+  auto reachesOwner = [&](const Function *start) {
+    SmallVector<const Function *, 8> pending{start};
+    SmallPtrSet<const Function *, 16> seenFunctions;
+    while (!pending.empty()) {
+      const Function *f = pending.pop_back_val();
+      if (!seenFunctions.insert(f).second)
+        continue;
+      for (const Instruction &i : instructions(f))
+        if (auto *call = dyn_cast<CallBase>(&i)) {
+          const Function *next = ir::calledFunction(*call);
+          if (!next || next == owner)
+            return true;
+          if (!next->isDeclaration())
+            pending.push_back(next);
+        }
+    }
+    return false;
+  };
+  const bool recursiveOwner = reachesOwner(owner);
+  auto absentFrame = [&](const AllocaInst *a) {
+    return a->getFunction() != owner && callers.count(a->getFunction()) &&
+           !reachesOwner(a->getFunction());
+  };
   auto resolveWithPointsTo = [&](const Value *v) -> bool {
     if (!pt || !pt->valid() || !v->getType()->isPointerTy())
       return false;
@@ -1537,8 +1575,10 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
         continue;
       }
       if (auto *a = dyn_cast<AllocaInst>(obj)) {
-        if (a->getFunction() != owner)
+        if (absentFrame(a))
           continue;
+        if (a->getFunction() != owner || recursiveOwner)
+          return false;
         if (!loop.contains(a)) {
           writes.roots.insert(a);
           continue;
@@ -1577,8 +1617,7 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
             writes.unknown = !resolveWithPointsTo(v);
         }
     } else if (auto *a = dyn_cast<AllocaInst>(v); a && a->getFunction() != owner) {
-      // inductionCalls has established that this callee-local object
-      // cannot survive a return. It does not exist in the header frame.
+      writes.unknown = !absentFrame(a);
       continue;
     } else if (auto *i = dyn_cast<Instruction>(v);
                i && (i->getFunction() != owner || loop.contains(i))) {
@@ -1596,7 +1635,9 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
         writes.unknown = !returns(*call, roots) && !resolveWithPointsTo(v);
       else
         writes.unknown = !resolveWithPointsTo(v);
-    } else if (isa<Instruction, Argument, GlobalVariable>(v))
+    } else if (isa<AllocaInst>(v) && recursiveOwner)
+      writes.unknown = true;
+    else if (isa<Instruction, Argument, GlobalVariable>(v))
       writes.roots.insert(v);
     else
       writes.unknown = !resolveWithPointsTo(v);
