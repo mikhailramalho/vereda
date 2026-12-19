@@ -38,8 +38,7 @@ as a proof. This diagnostic driver was local to the measurement.
 Use release builds with LLVM 23.1.6 and linked C models, the YAML data
 model, unreach-call, incremental BMC and k-induction. Run eight workers,
 with a 10 s wall limit per command. Times below sum elapsed seconds across
-tasks and include the front end. These single observations include host
-load. In particular the new analysis does more work on the negative
+tasks and include the front end. These are single observations. In particular the new analysis does more work on the negative
 screen. No input hit the 10 s limit.
 
 Reconstruct the 259 from the two ReachSafety-Concurrency XML shards of
@@ -72,4 +71,4 @@ through the invariant at 0.41 and 0.31 s respectively. The third,
 goblint-regression/36-apron_16-traces-unprot2_true, already returned
 TRUE on both in 0.31 s without needing the fallback.
 
-Follow-up issues: none
+Follow-up issues: #2239
