@@ -246,6 +246,9 @@ public:
   // object only, its base plus an offset proved within it, gives an ordinary
   // pointer into it, not one made from an integer.
   encode::Term fromAddress(encode::Term a);
+  // An inttoptr in the program: fromAddress, and outOfBounds then checks the
+  // objects it may select, as one past an object decodes to it (#2259).
+  encode::Term fromProgramAddress(encode::Term a);
   encode::Term convertAddress(encode::Term a); // fromAddress, before the maps
   // A concurrent walk can defer decoding until future allocations are known.
   std::function<encode::Term(encode::Term)> deferAddress;
@@ -501,7 +504,7 @@ public:
   // into: never object 0 (null, or memory outside the program), an unchecked
   // one, the exposed objects a pointer read from memory with no known
   // provenance might be in, or an object fromAddress made, unless p itself
-  // was converted from an integer: that may be one past its object. heap and scalar
+  // came from fromProgramAddress: that may be one past its object. heap and scalar
   // say whether every object checked is from the heap, and is no array (on
   // the heap, an object of exactly n bytes when its size is constant).
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
@@ -796,6 +799,8 @@ private:
                          llvm::ArrayRef<ProvEdge> from, bool elements = false);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
+  // Object selectors of fromProgramAddress results.
+  llvm::DenseMap<const void *, encode::Term> programConverted;
   std::vector<encode::Term> codeAddresses;
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
