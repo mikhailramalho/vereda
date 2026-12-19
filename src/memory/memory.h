@@ -2,11 +2,10 @@
 // section 4.4). A pointer is one bitvector: a 32-bit object id above a
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
-// Each symbolic base is above the previous object's one-past address in
-// its range. Addresses matter only for ptrtoint,
-// inttoptr, ordered pointer comparison and comparison with a pointer outside
-// the program. Layout constraints hold only on paths where the object
-// exists.
+// Each symbolic base is at or above the previous object's one-past address
+// in its range; empty objects reserve one byte. Addresses matter for ptrtoint,
+// inttoptr and pointer comparison. Layout constraints hold only on paths
+// where the object exists.
 //
 // Object 0, at base 0, is null at offset 0 and the memory outside the
 // program at any other (issue #137): its offset is the address. Only heap objects
@@ -237,9 +236,9 @@ public:
     encode::Term data, offset, invalid;
   };
   InvalidCode invalidCode(encode::Term p);
-  // p == q: object and offset equal, or, when one is outside the program,
-  // the addresses: it may hold the address of an object allocated since it
-  // was converted.
+  // p == q compares object and offset, with address equality also allowed
+  // at adjacent boundaries or for an outside pointer. An outside pointer
+  // may hold the address of an object allocated since it was converted.
   encode::Term equal(encode::Term p, encode::Term q);
   // inttoptr: the exposed object that holds a, else object 0 at offset a
   // (null, or the memory outside the program). An a that can be in one

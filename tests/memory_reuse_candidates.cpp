@@ -131,14 +131,16 @@ static void firstOrdinary(unsigned bits) {
     assert((*solver)->checkSatAssuming({t.solverTerm(t.land(guard, layout))}) == expected);
   };
   // A small heap object can itself be the first ordinary placement.
-  // In that case it still has to clear the previous crossing allocation.
+  // It may meet, but cannot overlap, the previous crossing allocation.
   auto firstSmall = t.land(t.lnot(present), smallPresent);
-  check(firstSmall, small, 4112, camada::CheckResult::UNSAT);
+  check(firstSmall, small, 4096, camada::CheckResult::UNSAT);
+  check(firstSmall, small, 4112, camada::CheckResult::SAT);
   check(firstSmall, small, 4128, camada::CheckResult::SAT);
   for (bool exists : {false, true}) {
     auto guard = exists ? present : t.lnot(present);
     auto ordinary = exists ? first : last;
-    check(guard, ordinary, 4112, camada::CheckResult::UNSAT);
+    check(guard, ordinary, 4108, camada::CheckResult::UNSAT);
+    check(guard, ordinary, 4112, camada::CheckResult::SAT);
     check(guard, ordinary, 4116, camada::CheckResult::SAT);
   }
 }

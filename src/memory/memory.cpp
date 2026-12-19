@@ -56,7 +56,7 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
-  end = t.bv(FirstPage - 1, ptrBits);
+  end = t.bv(FirstPage, ptrBits);
   lowEnd = firstHigh = t.bv(0, ptrBits);
   emptyHigh = t.boolean(true);
 }
@@ -108,14 +108,18 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
-// Each range grows independently, leaving one-past addresses unique.
+// Each range grows independently; consecutive objects may meet at one past.
 // Reuse may extend beyond the original request. The ordered chain
 // separates fresh placements only, so check reused ranges explicitly.
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
-  if (!past)
-    past = t.add(b, o.size);
+  auto extent = [&](Term size) {
+    return t.ite(t.eq(size, t.bv(0, ptrBits)), t.bv(1, ptrBits), size);
+  };
+  Term span = extent(o.size);
+  // Empty objects still reserve a distinct address.
+  past = t.add(b, span);
   if (reuseFreed && firstHeap < objects.size()) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
@@ -129,7 +133,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
       }
       Term either = other.reused ? t.lor(reused, other.reused) : reused;
-      Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
+      Term separate = t.lor(t.ule(past, other.base), t.ule(t.add(other.base, extent(other.size)), b));
       t.addLayout(t.implies(t.land(both, either), separate));
     }
   }
@@ -139,29 +143,29 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   // Before any ordinary base exists, a prior low object may extend
   // above the page. The first ordinary base must also follow it.
   auto ordinary = [&] {
-    Term after = t.ugt(b, end);
+    Term after = t.uge(b, end);
     if (!t.isFalse(empty) && lowEnd != t.bv(0, ptrBits))
-      after = t.land(after, t.ugt(b, lowEnd));
+      after = t.land(after, t.uge(b, lowEnd));
     return after;
   };
   if (o.kind == Kind::Heap) {
     // Only the page offset contributes to the end of a low allocation.
     Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
-    lowPast = t.add(within, o.size);
+    lowPast = t.add(within, span);
     const APInt *size = t.constant(o.size);
     bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
     if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits))) {
       // Even one past the last aligned low start fits on the page.
       // Compare once against the endpoint of the chosen range.
-      room = t.ugt(b, t.ite(low, lowEnd, end));
+      room = t.land(t.lnot(t.eq(b, t.bv(0, ptrBits))), t.uge(b, t.ite(low, lowEnd, end)));
     } else {
-      Term below = t.lor(empty, t.ult(lowPast, firstHigh));
-      room = t.ite(low, t.land(t.ugt(within, lowEnd), below), ordinary());
+      Term below = t.lor(empty, t.ule(lowPast, firstHigh));
+      room = t.ite(low, t.land(t.land(t.lnot(t.eq(within, t.bv(0, ptrBits))), t.uge(within, lowEnd)), below), ordinary());
     }
   } else {
     room = ordinary();
   }
-  Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
+  Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, span)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
@@ -335,8 +339,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     for (Term a : codeAddresses)
       t.addConstraint(t.implies(exists,
           t.land(t.lnot(t.eq(a, b)), t.lnot(t.ult(t.sub(a, b), size)))));
-  // Ordered with a gap, aligned, not wrapping: objects never overlap, and a
-  // one-past-the-end address belongs to its own object only. A constant-size
+  // Ordered, aligned, not wrapping: live objects never share a byte, while
+  // a one-past address may equal the next base. A constant-size
   // object allocated on every path that fits within a quarter of the address
   // space alongside earlier objects may have its layout deferred until its
   // base is observed. Every other object binds layout only where exists
@@ -625,19 +629,34 @@ Term Memory::equal(Term p, Term q) {
   // Null is equal by both measures: no allocated object holds address 0, and
   // an outside pointer in object 0 has nonzero offset (address != 0). One of
   // bytes nothing wrote is compared by address too.
+  Term identity = t.eq(p, q);
+  if (t.isTrue(identity))
+    return identity;
   Term z = null();
   if (p == z)
     return isNull(q);
   if (q == z)
     return isNull(p);
+  if (object(p) == object(q))
+    return t.eq(p, q);
   auto out = [&](Term x) {
     Term o = object(x),
          r = t.land(t.eq(o, t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
     return trackGarbage ? t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits))) : r;
   };
   Term outside = t.lor(out(p), out(q));
-  if (t.isFalse(outside))
+  // Equality observes addresses at adjacent object boundaries without
+  // changing either pointer's provenance. Keep ordinary comparisons cheap.
+  auto boundary = [&](Term x, Term y) {
+    Term atBase = t.eq(offset(y), t.bv(0, ptrBits));
+    if (t.isFalse(atBase))
+      return atBase;
+    return t.land(atBase, t.eq(offset(x), size(object(x))));
+  };
+  Term adjacent = t.lor(boundary(p, q), boundary(q, p));
+  if (t.isFalse(outside) && t.isFalse(adjacent))
     return t.eq(p, q);
+  outside = t.lor(outside, adjacent);
   return t.lor(t.land(outside, t.eq(address(p), address(q))),
                t.land(t.lnot(outside), t.eq(p, q)));
 }
@@ -984,13 +1003,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       ensureLayout(id);
       const Object &o = objects[id];
-      // One past the end still belongs to the object: the gap keeps it unique,
-      // but for objects sharing a start, where the latest one wins.
+      // Include one past the end. At a shared boundary, as at a reused
+      // start, the latest matching object wins in address-only recovery.
       // Only an object the path allocated holds an address: elsewhere its base
       // is free, and address 0 could land in it as a non-null pointer. Where
       // it exists its end does not wrap, so a is in it iff a - base <= size,
-      // which folds for a base plus a bounded offset; where that is true
-      // no other object holds a.
+      // which folds for a base plus a bounded offset. Direct base-plus-offset
+      // recovery above preserves the original pointer's object.
       Term x = t.sub(a, o.base);
       Term within = t.ule(x, o.size);
       if (known) {

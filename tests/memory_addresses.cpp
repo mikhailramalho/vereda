@@ -65,6 +65,36 @@ int main() {
   knownGlobal(32);
   knownGlobal(64);
 
+  // Adjacency is possible in every range, but bytes and empty starts stay distinct.
+  for (unsigned bits : {32u, 64u})
+    for (auto kind : {vereda::memory::Memory::Kind::Static,
+                      vereda::memory::Memory::Kind::Stack,
+                      vereda::memory::Memory::Kind::Heap})
+      for (bool low : {false, true}) {
+        if (low && kind != vereda::memory::Memory::Kind::Heap) continue;
+        auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+        assert(solver);
+        Terms t(**solver);
+        llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+        vereda::memory::Memory mem(t, dl);
+        auto alloc = [&](unsigned n) {
+          return mem.allocate(t.bv(n, bits), 1, t.boolean(true), true, kind);
+        };
+        Term p = alloc(4), q = alloc(4), z = alloc(0), zz = alloc(0);
+        Term a = mem.address(p), b = mem.address(q);
+        Term fixed = t.eq(a, t.bv(low ? 16 : 8192, bits));
+        Term adjacent = t.land(fixed, t.eq(b, t.add(a, t.bv(4, bits))));
+        Term equal = mem.equal(mem.advance(p, t.bv(4, bits)), q);
+        assert((*solver)->checkSatAssuming({t.queryTerm(adjacent), t.queryTerm(equal)}) ==
+               camada::CheckResult::SAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(fixed),
+               t.queryTerm(t.eq(b, t.add(a, t.bv(3, bits))))}) == camada::CheckResult::UNSAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(mem.equal(z, zz))}) ==
+               camada::CheckResult::UNSAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(mem.equal(q, z))}) ==
+               camada::CheckResult::UNSAT);
+      }
+
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.
   for (unsigned bits : {32u, 64u}) {
