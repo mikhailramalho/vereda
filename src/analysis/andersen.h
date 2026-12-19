@@ -31,4 +31,28 @@ private:
   std::unique_ptr<Graph> graph;
 };
 
+// Sound whole-program field-insensitive inclusion-based may-points-to analysis.
+// Every non-null target a pointer can hold at runtime is either in objects
+// (when complete is true) or unknown (when complete is false, meaning the
+// pointer may also alias any escaped object or external memory).
+class PointsTo {
+public:
+  struct Result {
+    llvm::ArrayRef<const llvm::Value *> objects;
+    bool complete = false;
+  };
+
+  explicit PointsTo(const llvm::Function &entry);
+  ~PointsTo();
+
+  bool valid() const;
+  Result targets(const llvm::Value *pointer) const;
+  Result stored(const llvm::Value *object) const;
+  bool escaped(const llvm::Value *object) const;
+
+private:
+  struct Graph;
+  std::unique_ptr<Graph> graph;
+};
+
 } // namespace vereda::analysis

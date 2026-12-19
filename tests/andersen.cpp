@@ -12,6 +12,7 @@
 
 using namespace llvm;
 using vereda::analysis::Andersen;
+using vereda::analysis::PointsTo;
 
 static void check(unsigned bits) {
   LLVMContext context;
@@ -105,7 +106,69 @@ static void check(unsigned bits) {
   assert(is_contained(*it->addresses, b.first));
 }
 
+static void checkPointsTo() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @arr = global [10 x i32] zeroinitializer
+    @gptr = global ptr null
+    @priv = global i32 0
+    @esc = global i32 0
+    declare ptr @malloc(i64)
+    declare void @opaque(ptr)
+    declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+    define ptr @worker(ptr %arg) {
+      %loaded = load ptr, ptr %arg
+      ret ptr %loaded
+    }
+    define void @main(i64 %idx) {
+      %tid = alloca i64
+      %h = call ptr @malloc(i64 40)
+      store ptr %h, ptr @gptr
+      %hload = load ptr, ptr @gptr
+      %helem = getelementptr i32, ptr %hload, i64 %idx
+      %gelem = getelementptr [10 x i32], ptr @arr, i64 0, i64 %idx
+      %p2 = getelementptr i32, ptr @priv, i64 0
+      call i32 @pthread_create(ptr %tid, ptr null, ptr @worker, ptr @gptr)
+      call void @opaque(ptr @esc)
+      %escload = load ptr, ptr @esc
+      ret void
+    }
+  )",
+                                    error, context);
+  assert(module);
+  module->setDataLayout("e-p:64:64");
+  auto *mainFn = module->getFunction("main");
+  auto *workerFn = module->getFunction("worker");
+  auto var = [](Function *f, StringRef name) {
+    auto *p = f->getValueSymbolTable()->lookup(name);
+    assert(p);
+    return p;
+  };
+  PointsTo pt(*mainFn);
+  assert(pt.valid());
+  const Value *heap = var(mainFn, "h");
+  const Value *arr = module->getNamedGlobal("arr");
+  const Value *priv = module->getNamedGlobal("priv");
+  const Value *esc = module->getNamedGlobal("esc");
+
+  auto rHelem = pt.targets(var(mainFn, "helem"));
+  assert(rHelem.complete && rHelem.objects.size() == 1 && rHelem.objects[0] == heap);
+
+  auto rGelem = pt.targets(var(mainFn, "gelem"));
+  assert(rGelem.complete && rGelem.objects.size() == 1 && rGelem.objects[0] == arr);
+
+  auto rWorker = pt.targets(var(workerFn, "loaded"));
+  assert(rWorker.complete && rWorker.objects.size() == 1 && rWorker.objects[0] == heap);
+
+  assert(!pt.escaped(heap) && !pt.escaped(arr) && !pt.escaped(priv));
+  assert(pt.escaped(esc));
+  auto rEscLoad = pt.targets(var(mainFn, "escload"));
+  assert(!rEscLoad.complete);
+}
+
 int main() {
   check(32);
   check(64);
+  checkPointsTo();
 }
