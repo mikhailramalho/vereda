@@ -11129,7 +11129,15 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+      if (opts.floatInput && c.getType()->isFloatingPointTy()) {
+        auto value = *opts.floatInput;
+        bool losesInfo;
+        value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
+                      &losesInfo);
+        v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
+      } else if (opts.floatInput && c.getType()->isIntegerTy()) {
+        v = t.bv(0, c.getType()->getIntegerBitWidth());
+      } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
         opts.cycleInputs = opts.cycleInputs.drop_front();
       } else
