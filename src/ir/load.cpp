@@ -4195,12 +4195,13 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
     } else if (io == KernelIO::Write) {
       b.CreateStore(c->getArgOperand(0), c->getArgOperand(1), true);
       r = PoisonValue::get(ty);
-    } else if (io == KernelIO::Current) {
+    } else if (Type *task = StructType::getTypeByName(m.getContext(), "struct.task_struct");
+               io == KernelIO::Current && task && task->isSized()) {
       // The object escapes and is copied by the existing TLS machinery.
       // Its initial bytes are nondeterministic, not an invented kernel state.
-      Type *task = StructType::getTypeByName(m.getContext(), "struct.task_struct");
-      if (!task || !task->isSized())
-        throw Unsupported("current_task requires a complete task_struct type");
+      // Without a sized task_struct the program never accesses the task by
+      // its type, so the asm stays a register-only one below: a fresh pointer
+      // at each call, as before the object existed.
       auto *object = m.getGlobalVariable("__vereda_current_task_object", true);
       if (!object) {
         object = new GlobalVariable(m, task, false, GlobalValue::InternalLinkage,
