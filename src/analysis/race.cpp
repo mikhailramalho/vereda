@@ -24,8 +24,10 @@ namespace vereda::analysis {
 namespace {
 constexpr uint64_t WholeObjectEnd = std::numeric_limits<uint64_t>::max();
 
+using Lock = std::pair<const GlobalVariable *, uint64_t>;
+
 struct Protection {
-  std::set<const GlobalVariable *> locks;
+  std::set<Lock> locks;
   unsigned depth = 0;
   bool operator==(const Protection &) const = default;
 };
@@ -71,9 +73,11 @@ class Proof {
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> active;
   std::map<const Value *, std::vector<Access>> accesses;
-  std::set<const GlobalVariable *> mutexes;
+  std::set<Lock> mutexes;
+  std::map<Lock, uint64_t> lockWidths;
+  std::map<Lock, uint64_t> lockAlignments;
   std::vector<CallInst *> spawns;
-  std::vector<std::pair<const GlobalVariable *, CallInst *>> mutexInits;
+  std::vector<std::pair<Lock, Instruction *>> mutexInits;
   std::map<CallInst *, CallInst *> joined;
 
   // Record an access to every object ptr may point to. When ptr has a single
@@ -89,6 +93,10 @@ class Proof {
     int64_t constOff = 0;
     const Value *constBase =
         width ? GetPointerBaseWithConstantOffset(ptr, constOff, dl) : nullptr;
+    if (auto exact = pt.singleton(ptr); exact && exact->second <= uint64_t(INT64_MAX)) {
+      constBase = exact->first;
+      constOff = int64_t(exact->second);
+    }
     for (const Value *obj : res.objects) {
       if (auto *g = dyn_cast<GlobalVariable>(obj)) {
         if (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized())
@@ -167,14 +175,49 @@ class Proof {
     joined[create] = &join;
   }
 
-  const GlobalVariable *resolveMutex(Value *ptr) const {
-    auto res = pt.targets(ptr);
-    if (!res.complete || res.objects.size() != 1)
-      return nullptr;
-    auto *g = dyn_cast<GlobalVariable>(res.objects[0]);
-    if (!g || !ir::defaultMutex(*g))
-      return nullptr;
-    return g;
+  // Only a unique, exact points-to fact identifies a lock. In particular,
+  // a symbolic index into one global array is not a singleton lock.
+  std::optional<Lock> resolveMutex(Value *ptr) {
+    auto target = pt.singleton(ptr);
+    if (!target)
+      return std::nullopt;
+    auto *g = dyn_cast<GlobalVariable>(target->first);
+    if (!g || !g->hasInitializer() || !g->getInitializer()->isNullValue() ||
+        g->isConstant() || g->isThreadLocal() || g->isExternallyInitialized())
+      return std::nullopt;
+    auto found = [&](Type *type) -> std::optional<Lock> {
+      Lock lock{g, target->second};
+      lockWidths[lock] = dl.getTypeAllocSize(type).getFixedValue();
+      lockAlignments[lock] = dl.getABITypeAlign(type).value();
+      return lock;
+    };
+    if (!target->second && ir::defaultMutex(*g))
+      return found(g->getValueType());
+    Type *ty = g->getValueType();
+    uint64_t off = target->second;
+    while (true) {
+      if (auto *st = dyn_cast<StructType>(ty)) {
+        if (st->hasName() && (st->getName() == "union.pthread_mutex_t" ||
+                              st->getName() == "struct.pthread_mutex_t"))
+          return off == 0 ? found(st) : std::nullopt;
+        if (st->isOpaque() || st->isPacked())
+          return std::nullopt;
+        auto *layout = dl.getStructLayout(st);
+        if (off >= layout->getSizeInBytes())
+          return std::nullopt;
+        unsigned i = layout->getElementContainingOffset(off);
+        off -= layout->getElementOffset(i);
+        ty = st->getElementType(i);
+      } else if (auto *arr = dyn_cast<ArrayType>(ty)) {
+        uint64_t size = dl.getTypeAllocSize(arr->getElementType()).getFixedValue();
+        if (!size || off / size >= arr->getNumElements())
+          return std::nullopt;
+        off %= size;
+        ty = arr->getElementType();
+      } else {
+        return std::nullopt;
+      }
+    }
   }
 
   bool call(CallInst &c, CallInst *spawn, Instruction *outer, Protection &state) {
@@ -227,26 +270,60 @@ class Proof {
       noteJoin(c);
       return true;
     }
-    if (name == "pthread_mutex_init") {
-      if (outer || spawn || c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+    if (name == "__vereda_uninitialised") {
+      return c.arg_size() == 1 && c.getType()->isVoidTy() &&
+             record(spawn, outer ? outer : &c, state, c.getArgOperand(0),
+                    std::nullopt, true, false);
+    }
+    if (name == "pthread_mutex_init" || name == "__vereda_mutex_init") {
+      if (spawn || !c.getType()->isIntegerTy(32) ||
+          c.arg_size() != (name == "pthread_mutex_init" ? 2u : 4u) ||
+          !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
-      const GlobalVariable *g = resolveMutex(c.getArgOperand(0));
+      auto g = resolveMutex(c.getArgOperand(0));
       if (!g)
         return false;
-      mutexes.insert(g);
-      mutexInits.emplace_back(g, &c);
+      mutexes.insert(*g);
+      if (name == "__vereda_mutex_init") {
+        auto *size = dyn_cast<ConstantInt>(c.getArgOperand(2));
+        auto *align = dyn_cast<ConstantInt>(c.getArgOperand(3));
+        if (!size || !align || size->getValue() != lockWidths.at(*g) ||
+            align->getValue() != lockAlignments.at(*g))
+          return false;
+      }
+      mutexInits.emplace_back(*g, outer ? outer : &c);
       return true;
     }
     if (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock") {
       if (c.arg_size() != 1)
         return false;
-      const GlobalVariable *g = resolveMutex(c.getArgOperand(0));
+      auto g = resolveMutex(c.getArgOperand(0));
       if (!g)
         return false;
-      mutexes.insert(g);
+      mutexes.insert(*g);
       if (name == "pthread_mutex_lock")
-        return state.locks.insert(g).second;
-      return state.locks.erase(g) != 0;
+        return state.locks.insert(*g).second;
+      return state.locks.erase(*g) != 0;
+    }
+    if (name == "pthread_mutex_trylock") {
+      if (c.arg_size() != 1 || !c.hasOneUse())
+        return false;
+      auto *cmp = dyn_cast<ICmpInst>(*c.user_begin());
+      auto *br = dyn_cast<CondBrInst>(c.getParent()->getTerminator());
+      auto g = resolveMutex(c.getArgOperand(0));
+      if (!g || !cmp || !br || br->getCondition() != cmp ||
+          br->getSuccessor(0) == br->getSuccessor(1) ||
+          !cmp->hasOneUse() || !cmp->isEquality() ||
+          cmp->getOperand(0) != &c ||
+          !(isa<ConstantInt>(cmp->getOperand(1)) &&
+            cast<ConstantInt>(cmp->getOperand(1))->isZero()))
+        return false;
+      // Nothing between trylock and its branch may observe a missing lock.
+      for (auto *i = c.getNextNode(); i != br; i = i->getNextNode())
+        if (i != cmp && !isa<DbgInfoIntrinsic>(i))
+          return false;
+      mutexes.insert(*g);
+      return !state.locks.count(*g);
     }
     if ((name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") &&
         (!c.arg_empty() || !c.getType()->isVoidTy()))
@@ -323,10 +400,22 @@ class Proof {
       if (isa<ReturnInst>(bb->getTerminator()) && !(state == initial))
         return false;
       for (BasicBlock *next : successors(bb)) {
-        auto [it, inserted] = incoming.emplace(next, state);
+        Protection edge = state;
+        if (auto *br = dyn_cast<CondBrInst>(bb->getTerminator()); br) {
+          if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition())) {
+            if (auto *c = dyn_cast<CallInst>(cmp->getOperand(0));
+                c && ir::calledFunction(*c) &&
+                ir::calledFunction(*c)->getName() == "pthread_mutex_trylock") {
+              unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
+              if (next == br->getSuccessor(success))
+                edge.locks.insert(*resolveMutex(c->getArgOperand(0)));
+            }
+          }
+        }
+        auto [it, inserted] = incoming.emplace(next, edge);
         if (inserted)
           pending.push_back(next);
-        else if (!(it->second == state))
+        else if (!(it->second == edge))
           return false;
       }
     }
@@ -349,7 +438,7 @@ class Proof {
     if (a.spawn == b.spawn &&
         (!a.spawn || !repeated.contains(a.spawn->getParent()) || threadPrivateLocal))
       return true;
-    for (auto *lock : a.protection.locks)
+    for (auto lock : a.protection.locks)
       if (b.protection.locks.count(lock))
         return true;
     return precedes(a, b) || precedes(b, a);
@@ -385,8 +474,13 @@ public:
           storedLocals.insert(target);
     }
     for (const auto &[obj, list] : accesses) {
-      if (auto *g = dyn_cast<GlobalVariable>(obj); g && mutexes.count(g))
-        return false;
+      // Ordinary accesses must not touch synchronization bytes. Distinct
+      // data fields in a structure containing a mutex remain ordinary data.
+      for (Lock m : mutexes)
+        if (m.first == obj)
+          for (const Access &a : list)
+            if (a.begin < m.second + lockWidths.at(m) && m.second < a.end)
+              return false;
       bool threadPrivateLocal = false;
       if (auto *local = dyn_cast<AllocaInst>(obj);
           local && !unknownStored && !pt.escaped(local) && !storedLocals.contains(local) &&
