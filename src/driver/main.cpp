@@ -2145,7 +2145,8 @@ static int run(int argc, char **argv) {
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
   std::string callbackRefusal;
-  bool restrictDispatch = false;
+  using vereda::ir::LassoSearch;
+  LassoSearch search = LassoSearch::Ordinary;
   bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
@@ -2167,7 +2168,7 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       }, restrictDispatch || !callbackRefusal.empty(),
+                       }, callbackRefusal.empty() ? search : LassoSearch::Dispatch,
                        property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
@@ -2342,7 +2343,7 @@ static int run(int argc, char **argv) {
           return false;
         }
         if (!unwind.getNumOccurrences() && loopBounds.empty() && callbackRefusal.empty() &&
-            !fn->hasFnAttribute("vereda.recurrent.restricted")) {
+            search == LassoSearch::Ordinary && !fn->hasFnAttribute("vereda.recurrent.restricted")) {
           Function &candidate = *checkedModule->getFunction(entry);
           auto inputs = vereda::analysis::cycleInputs(candidate, maxKStep);
           if (!inputs.empty()) {
@@ -2378,21 +2379,31 @@ static int run(int argc, char **argv) {
     }
   };
 
-  if (fn->hasFnAttribute("vereda.recurrent.restricted") &&
-      property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
-    // One short, independent search on the restricted graph. An open
-    // bound contributes no evidence to the original termination query.
+  if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
+    // Always give the original search its full opportunity. Cutting
+    // calls may remove a necessary initializer, and a fixed heap object
+    // can be audited even when it exceeds the promotion capacity.
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
-    checkedUnavailable = false;
-    // Allow a full traversal of the promoted cells and a header revisit.
-    auto reason = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString();
-    restrictDispatch = reason == "dispatch";
-    bool array = reason == "array";
-    if (bound && addFalse(std::min(bound, array ? vereda::ir::recurrentArrayLimit + 1 : 2u)))
+    auto probe = [&](LassoSearch kind, unsigned limit) {
+      search = kind;
+      checkedUnavailable = false;
+      bool proven = bound && addFalse(std::min(bound, limit));
+      // In particular, an open bound contributes no state or evidence
+      // to a subsequent search on a different graph.
+      checkedUnavailable = true;
+      checkedState.reset();
+      checkedModule.reset();
+      return proven;
+    };
+    constexpr unsigned traversal = vereda::ir::recurrentArrayLimit + 1;
+    auto site = fn->getFnAttribute("vereda.recurrent.restricted");
+    if (site.isValid() &&
+        probe(LassoSearch::Ordinary, site.getValueAsString() == "array" ? traversal : 2u))
       return finish(1);
-    checkedUnavailable = true;
-    checkedState.reset();
-    checkedModule.reset();
+    if (fn->hasFnAttribute("vereda.recurrent.heap") && probe(LassoSearch::Heap, traversal))
+      return finish(1);
+    if (fn->hasFnAttribute("vereda.recurrent.dispatch") && probe(LassoSearch::Dispatch, 2u))
+      return finish(1);
   }
   // A short cycle can bypass every opaque call. Only a checked repeated
   // state on the restricted copy can change the original UNKNOWN verdict.

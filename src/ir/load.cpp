@@ -4532,38 +4532,45 @@ static void restrictLassoArray(Instruction &a, bool scoped) {
 
   SmallVector<ICmpInst *> tests;
   SmallVector<GetElementPtrInst *> indices;
+  SmallVector<std::pair<Instruction *, Value *>> direct;
   Type *cell = nullptr;
+  auto validAccess = [&](Instruction *op, Align guaranteed) {
+    if (op->hasPoisonGeneratingAnnotations())
+      return false;
+    if (auto *ld = dyn_cast<LoadInst>(op))
+      return ld->isSimple() && ld->getType() == cell && ld->getAlign() <= guaranteed;
+    auto *st = dyn_cast<StoreInst>(op);
+    return st && st->isSimple() && st->getValueOperand()->getType() == cell &&
+           !isa<UndefValue>(st->getValueOperand()) && st->getAlign() <= guaranteed;
+  };
   for (auto *base : bases) {
-    for (User *v : make_early_inc_range(base->users())) {
+    for (User *v : base->users()) {
       if (auto *cmp = dyn_cast<ICmpInst>(v); cmp && cmp->isEquality() &&
           isa<ConstantPointerNull>(cmp->getOperand(1)) && !cmp->hasPoisonGeneratingAnnotations()) {
         tests.push_back(cmp);
         continue;
       }
       auto *gep = dyn_cast<GetElementPtrInst>(v);
-      // A direct dereference addresses element zero. Give it the
-      // same bounds, initialization and alignment checks as indexing.
+      auto *st = dyn_cast<StoreInst>(v);
+      if (!gep && !isa<LoadInst>(v) && (!st || st->getPointerOperand() != base))
+        return;
+      Type *ty = gep ? gep->getSourceElementType()
+                     : st ? st->getValueOperand()->getType() : v->getType();
+      if (!cell)
+        cell = ty;
+      if (cell != ty || !cell->isIntegerTy() ||
+          !is_contained({8u, 16u, 32u, 64u}, cell->getIntegerBitWidth()))
+        return;
       if (!gep) {
-        auto *ld = dyn_cast<LoadInst>(v);
-        auto *st = dyn_cast<StoreInst>(v);
-        if (!ld && (!st || st->getPointerOperand() != base))
-          return;
-        Type *ty = ld ? ld->getType() : st->getValueOperand()->getType();
-        if (!ty->isIntegerTy())
-          return;
         auto *op = cast<Instruction>(v);
-        auto *zero = ConstantInt::get(dl.getIndexType(base->getType()), 0);
-        gep = GetElementPtrInst::Create(ty, base, {zero}, "", op->getIterator());
-        op->replaceUsesOfWith(base, gep);
+        if (!validAccess(op, alignment))
+          return;
+        direct.emplace_back(op, base);
+        continue;
       }
       if (gep->getNumIndices() != 1 || gep->use_empty() ||
           !gep->getOperand(1)->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
           isa<UndefValue>(gep->getOperand(1)) || gep->hasPoisonGeneratingMetadata())
-        return;
-      if (!cell)
-        cell = gep->getSourceElementType();
-      if (cell != gep->getSourceElementType() || !cell->isIntegerTy() ||
-          !is_contained({8u, 16u, 32u, 64u}, cell->getIntegerBitWidth()))
         return;
       // Constant subscripts may retain stronger alignment than the
       // element stride, in particular the base alignment at index zero.
@@ -4572,25 +4579,23 @@ static void restrictLassoArray(Instruction &a, bool scoped) {
           i && i->getValue().ult(recurrentArrayLimit))
         stride *= i->getZExtValue();
       Align guaranteed = commonAlignment(alignment, stride);
-      for (User *use : gep->users()) {
-        auto *op = cast<Instruction>(use);
-        if (op->hasPoisonGeneratingAnnotations())
+      for (User *use : gep->users())
+        if (!validAccess(cast<Instruction>(use), guaranteed))
           return;
-        if (auto *ld = dyn_cast<LoadInst>(op)) {
-          if (!ld->isSimple() || ld->getType() != cell || ld->getAlign() > guaranteed)
-            return;
-        } else if (auto *st = dyn_cast<StoreInst>(op)) {
-          if (!st->isSimple() || st->getValueOperand()->getType() != cell ||
-              isa<UndefValue>(st->getValueOperand()) || st->getAlign() > guaranteed)
-            return;
-        } else
-          return;
-      }
       indices.push_back(gep);
     }
   }
   if (!cell || (allocated != cell && !allocated->isIntegerTy(8)))
     return;
+
+  // Only normalize direct dereferences after validating the entire
+  // object. A declined promotion must leave the original graph intact.
+  for (auto [op, base] : direct) {
+    auto *zero = ConstantInt::get(dl.getIndexType(base->getType()), 0);
+    auto *gep = GetElementPtrInst::Create(cell, base, {zero}, "", op->getIterator());
+    op->replaceUsesOfWith(base, gep);
+    indices.push_back(gep);
+  }
 
   auto cut = [&](Value *bad, Instruction *at) {
     Instruction *stop = SplitBlockAndInsertIfThen(bad, at->getIterator(), true);
@@ -4960,7 +4965,7 @@ static bool hasHeapArray(Function &f) {
 // On the private copy only, end paths before unsupported releases and
 // reads without a definition. The remaining prefix and cycle must pass
 // both ordinary audits, including initialization.
-static void restrictLassoPaths(Module &m, StringRef entry) {
+static void restrictLassoPaths(Module &m, StringRef entry, LassoSearch search) {
   if (auto *value = m.getNamedValue("abort")) {
     auto *f = dyn_cast<Function>(value);
     if (!f || !f->isDeclaration() || !f->arg_empty() || !f->getReturnType()->isVoidTy())
@@ -4973,7 +4978,7 @@ static void restrictLassoPaths(Module &m, StringRef entry) {
     // Exclude releases before promotion. A cycle must remain inside
     // one live allocation, and its address must not escape. Restrict
     // heap promotion to the entry activation, never a repeated callee.
-    bool heap = f.getName() == entry && hasHeapArray(f);
+    bool heap = search == LassoSearch::Heap && f.getName() == entry && hasHeapArray(f);
     if (heap) {
       for (BasicBlock &bb : f)
         for (Instruction &i : bb)
@@ -7681,7 +7686,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
                                        bool memtrack, bool pointerRelationCheck,
                                        bool multiProperty, bool recurrentStates, bool endOverflows,
                                        WitnessBits *bits, bool witnessLocals,
-                                       std::function<void(Module &)> beforeCombine, bool restrictCalls,
+                                       std::function<void(Module &)> beforeCombine, LassoSearch search,
                                        bool *inputHasOverflowChecks) {
   auto parsed = readModule(path, ctx);
   if (!parsed)
@@ -7943,8 +7948,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
   if (endOverflows && recurrentStates && !runtimeMain)
-    restrictLassoPaths(*module, entry);
-  if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
+    restrictLassoPaths(*module, entry, search);
+  if (endOverflows && search == LassoSearch::Dispatch && !runtimeMain && recurrentStates)
     if (Function *f = module->getFunction(entry))
       restrictLassoCalls(*f);
   if (endOverflows)
@@ -7955,6 +7960,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     f.removeFnAttr("vereda.recurrent.registers");
     f.removeFnAttr("vereda.recurrent.checked");
     f.removeFnAttr("vereda.recurrent.restricted");
+    f.removeFnAttr("vereda.recurrent.dispatch");
+    f.removeFnAttr("vereda.recurrent.heap");
     f.removeFnAttr("vereda.recurrent.no-cycle");
   }
   if (recurrentStates)
@@ -7992,15 +7999,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             function->addFnAttr("vereda.recurrent.registers");
       } else if (!endOverflows && admit(true))
         f->addFnAttr("vereda.recurrent.checked");
-      else if (!endOverflows && !runtimeMain && hasHeapArray(*f))
-        f->addFnAttr("vereda.recurrent.restricted", "array");
-      else if (!endOverflows && !runtimeMain && hasInputDispatch(*f))
-        f->addFnAttr("vereda.recurrent.restricted", "dispatch");
-      else if (!endOverflows && !runtimeMain && site) {
-        auto *a = dyn_cast<AllocaInst>(site);
-        auto *ii = dyn_cast<IntrinsicInst>(site);
+      else if (!endOverflows && !runtimeMain) {
+        // The same program may need the original path restriction,
+        // heap promotion or a dispatch that avoids calls. Keep every
+        // applicable search independent of the other two.
+        if (hasHeapArray(*f))
+          f->addFnAttr("vereda.recurrent.heap");
+        if (hasInputDispatch(*f))
+          f->addFnAttr("vereda.recurrent.dispatch");
+        auto *a = dyn_cast_or_null<AllocaInst>(site);
+        auto *ii = dyn_cast_or_null<IntrinsicInst>(site);
         bool stack = ii && ii->getIntrinsicID() == Intrinsic::stacksave;
-        if (a || stack || isa<UnreachableInst>(site)) {
+        if (a || stack || isa_and_nonnull<UnreachableInst>(site)) {
           bool dynamic = stack || (a && !isa<Constant>(a->getArraySize()));
           f->addFnAttr("vereda.recurrent.restricted", dynamic ? "array" : "");
         }
