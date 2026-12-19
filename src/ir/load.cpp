@@ -4531,7 +4531,7 @@ static void restrictLassoArray(AllocaInst &a) {
         continue;
       }
       auto *gep = dyn_cast<GetElementPtrInst>(v);
-      if (!gep || gep->getNumIndices() != 1 || !gep->hasOneUse() ||
+      if (!gep || gep->getNumIndices() != 1 || gep->use_empty() ||
           !gep->getOperand(1)->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
           isa<UndefValue>(gep->getOperand(1)) || gep->hasPoisonGeneratingMetadata())
         return;
@@ -4540,21 +4540,27 @@ static void restrictLassoArray(AllocaInst &a) {
       if (cell != gep->getSourceElementType() || !cell->isIntegerTy() ||
           !is_contained({8u, 16u, 32u, 64u}, cell->getIntegerBitWidth()))
         return;
-      auto *op = cast<Instruction>(*gep->user_begin());
-      if (op->hasPoisonGeneratingAnnotations())
-        return;
-      auto aligned = [&](Align align) {
-        return align <= a.getAlign() && dl.getTypeAllocSize(cell) % align.value() == 0;
-      };
-      if (auto *ld = dyn_cast<LoadInst>(op)) {
-        if (!ld->isSimple() || ld->getType() != cell || !aligned(ld->getAlign()))
+      // Constant subscripts may retain stronger alignment than the
+      // element stride, in particular the base alignment at index zero.
+      uint64_t stride = dl.getTypeAllocSize(cell).getFixedValue();
+      if (auto *i = dyn_cast<ConstantInt>(gep->getOperand(1));
+          i && i->getValue().ult(recurrentArrayLimit))
+        stride *= i->getZExtValue();
+      Align guaranteed = commonAlignment(a.getAlign(), stride);
+      for (User *use : gep->users()) {
+        auto *op = cast<Instruction>(use);
+        if (op->hasPoisonGeneratingAnnotations())
           return;
-      } else if (auto *st = dyn_cast<StoreInst>(op)) {
-        if (!st->isSimple() || st->getValueOperand()->getType() != cell ||
-            isa<UndefValue>(st->getValueOperand()) || !aligned(st->getAlign()))
+        if (auto *ld = dyn_cast<LoadInst>(op)) {
+          if (!ld->isSimple() || ld->getType() != cell || ld->getAlign() > guaranteed)
+            return;
+        } else if (auto *st = dyn_cast<StoreInst>(op)) {
+          if (!st->isSimple() || st->getValueOperand()->getType() != cell ||
+              isa<UndefValue>(st->getValueOperand()) || st->getAlign() > guaranteed)
+            return;
+        } else
           return;
-      } else
-        return;
+      }
       indices.push_back(gep);
     }
   }
@@ -4585,34 +4591,36 @@ static void restrictLassoArray(AllocaInst &a) {
     entry.CreateStore(entry.getFalse(), written[i]);
   }
   for (auto *gep : indices) {
-    auto *op = cast<Instruction>(*gep->user_begin());
     auto *index = gep->getOperand(1);
     IRBuilder<> b(gep);
     cut(b.CreateICmpUGE(index, length), gep);
-    b.SetInsertPoint(op);
-    auto hit = [&](unsigned i) {
-      return b.CreateICmpEQ(index, ConstantInt::get(index->getType(), i));
-    };
-    if (auto *ld = dyn_cast<LoadInst>(op)) {
-      auto read = [&](ArrayRef<AllocaInst *> cells) {
-        auto *ty = cells[0]->getAllocatedType();
-        Value *result = b.CreateLoad(ty, cells[0]);
-        for (unsigned i = 1; i < cells.size(); ++i)
-          result = b.CreateSelect(hit(i), b.CreateLoad(ty, cells[i]), result);
-        return result;
+    for (User *use : make_early_inc_range(gep->users())) {
+      auto *op = cast<Instruction>(use);
+      b.SetInsertPoint(op);
+      auto hit = [&](unsigned i) {
+        return b.CreateICmpEQ(index, ConstantInt::get(index->getType(), i));
       };
-      ld->replaceAllUsesWith(read(values));
-      cut(b.CreateNot(read(written)), ld);
-    } else {
-      auto *v = cast<StoreInst>(op)->getValueOperand();
-      for (unsigned i = 0; i < recurrentArrayLimit; ++i) {
-        Value *selected = hit(i);
-        b.CreateStore(b.CreateSelect(selected, v, b.CreateLoad(cell, values[i])), values[i]);
-        auto *old = b.CreateLoad(b.getInt1Ty(), written[i]);
-        b.CreateStore(b.CreateOr(selected, old), written[i]);
+      if (auto *ld = dyn_cast<LoadInst>(op)) {
+        auto read = [&](ArrayRef<AllocaInst *> cells) {
+          auto *ty = cells[0]->getAllocatedType();
+          Value *result = b.CreateLoad(ty, cells[0]);
+          for (unsigned i = 1; i < cells.size(); ++i)
+            result = b.CreateSelect(hit(i), b.CreateLoad(ty, cells[i]), result);
+          return result;
+        };
+        ld->replaceAllUsesWith(read(values));
+        cut(b.CreateNot(read(written)), ld);
+      } else {
+        auto *v = cast<StoreInst>(op)->getValueOperand();
+        for (unsigned i = 0; i < recurrentArrayLimit; ++i) {
+          Value *selected = hit(i);
+          b.CreateStore(b.CreateSelect(selected, v, b.CreateLoad(cell, values[i])), values[i]);
+          auto *old = b.CreateLoad(b.getInt1Ty(), written[i]);
+          b.CreateStore(b.CreateOr(selected, old), written[i]);
+        }
       }
+      op->eraseFromParent();
     }
-    op->eraseFromParent();
     gep->eraseFromParent();
   }
   for (auto *cmp : tests) {
@@ -4625,6 +4633,171 @@ static void restrictLassoArray(AllocaInst &a) {
     save->eraseFromParent();
   }
   a.eraseFromParent();
+}
+
+// A saved stack pointer can only be removed if restoring it has no
+// observable effect. Require private tokens and a single stack of active
+// scopes at every CFG join. Only dynamic allocations can appear inside a
+// scope: they must still pass promotion and both recurrent-state audits.
+static bool stripLassoStack(Function &f) {
+  SmallVector<IntrinsicInst *> saves, restores;
+  for (Instruction &i : instructions(f)) {
+    auto *c = dyn_cast<IntrinsicInst>(&i);
+    if (!c || (c->getIntrinsicID() != Intrinsic::stacksave &&
+               c->getIntrinsicID() != Intrinsic::stackrestore))
+      continue;
+    if (c->hasOperandBundles() || c->doesNotReturn() || c->hasPoisonGeneratingAnnotations())
+      return false;
+    (c->getIntrinsicID() == Intrinsic::stacksave ? saves : restores).push_back(c);
+  }
+  if (saves.empty())
+    return restores.empty();
+
+  // Clang spills the token once. Accept direct restores too, but never
+  // a token read before its definition, forged, or observed as data.
+  DominatorTree dt(f);
+  DenseMap<Value *, IntrinsicInst *> tokens;
+  SmallVector<Instruction *> spills;
+  for (auto *save : saves) {
+    tokens[save] = save;
+    for (User *u : save->users()) {
+      if (auto *ii = dyn_cast<IntrinsicInst>(u);
+          ii && ii->getIntrinsicID() == Intrinsic::stackrestore)
+        continue;
+      auto *st = dyn_cast<StoreInst>(u);
+      auto *slot = st ? dyn_cast<AllocaInst>(st->getPointerOperand()) : nullptr;
+      if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() ||
+          slot->getAllocatedType() != save->getType() || !st->isSimple() ||
+          st->getAlign() > slot->getAlign() || st->hasPoisonGeneratingAnnotations())
+        return false;
+      spills.push_back(st);
+      for (User *use : slot->users()) {
+        if (use == st)
+          continue;
+        auto *ld = dyn_cast<LoadInst>(use);
+        if (!ld || !ld->isSimple() || ld->getType() != save->getType() ||
+            ld->getAlign() > slot->getAlign() || ld->hasPoisonGeneratingAnnotations() ||
+            !dt.dominates(st, ld) || !all_of(ld->users(), [](User *user) {
+              auto *ii = dyn_cast<IntrinsicInst>(user);
+              return ii && ii->getIntrinsicID() == Intrinsic::stackrestore;
+            }))
+          return false;
+        tokens[ld] = save;
+        spills.push_back(ld);
+      }
+    }
+  }
+
+  DenseMap<BasicBlock *, IntrinsicInst *> incoming{{&f.getEntryBlock(), nullptr}};
+  DenseMap<IntrinsicInst *, IntrinsicInst *> parent;
+  DenseMap<IntrinsicInst *, SmallVector<AllocaInst *>> locals;
+  SmallVector<BasicBlock *> work{&f.getEntryBlock()};
+  while (!work.empty()) {
+    auto *bb = work.pop_back_val();
+    auto *top = incoming.lookup(bb);
+    for (Instruction &i : *bb) {
+      if (auto *a = dyn_cast<AllocaInst>(&i); a && top) {
+        if (isa<Constant>(a->getArraySize()))
+          return false;
+        locals[top].push_back(a);
+      }
+      auto *ii = dyn_cast<IntrinsicInst>(&i);
+      if (!ii)
+        continue;
+      if (ii->getIntrinsicID() == Intrinsic::stacksave) {
+        parent[ii] = top;
+        top = ii;
+      } else if (ii->getIntrinsicID() == Intrinsic::stackrestore) {
+        if (!top || tokens.lookup(ii->getArgOperand(0)) != top)
+          return false;
+        top = parent.lookup(top);
+      }
+    }
+    for (auto *succ : successors(bb)) {
+      auto [it, fresh] = incoming.try_emplace(succ, top);
+      if (fresh)
+        work.push_back(succ);
+      else if (it->second != top)
+        return false;
+    }
+  }
+
+  // Check all exits only after visiting every allocation. A GEP can
+  // precede the restore while the actual memory access follows it.
+  for (auto *restore : restores) {
+    auto *save = tokens.lookup(restore->getArgOperand(0));
+    if (!save || !incoming.contains(restore->getParent()))
+      return false;
+    for (auto *a : locals[save])
+      for (User *u : a->users()) {
+        auto *gep = dyn_cast<GetElementPtrInst>(u);
+        if (!gep || isPotentiallyReachable(restore, gep))
+          return false;
+        for (User *op : gep->users())
+          if (isPotentiallyReachable(restore, cast<Instruction>(op)))
+            return false;
+      }
+  }
+  for (auto *restore : restores)
+    restore->eraseFromParent();
+  for (auto *spill : spills)
+    spill->eraseFromParent();
+  for (auto *save : saves)
+    save->eraseFromParent();
+  return true;
+}
+
+// InstCombine can freeze an index when duplicating its uses. Prove
+// that it is already defined before treating the freeze as an identity.
+// Follow every incoming PHI edge. By induction over execution, constants
+// and fresh integer inputs start defined, and every step, including a
+// backedge, preserves that property. The walker still audits operations
+// that could cause immediate UB, such as division by zero.
+static bool definedLassoInteger(Value *value) {
+  SmallPtrSet<Value *, 32> seen;
+  SmallVector<Value *> work{value};
+  while (!work.empty()) {
+    auto *v = work.pop_back_val();
+    if (!seen.insert(v).second || isa<ConstantInt>(v))
+      continue;
+    auto *i = dyn_cast<Instruction>(v);
+    if (!i || !i->getType()->isIntegerTy() || isa<LoadInst>(i))
+      return false;
+    if (auto *c = dyn_cast<CallInst>(i)) {
+      auto *fn = c->getCalledFunction();
+      if (!fn || !fn->isDeclaration() || !fn->getName().starts_with("__VERIFIER_nondet_") ||
+          !c->arg_empty() || c->getType() != fn->getReturnType())
+        return false;
+      continue;
+    }
+    if (canCreateUndefOrPoison(cast<Operator>(i)))
+      return false;
+    append_range(work, i->operands());
+  }
+  return true;
+}
+
+// Keep a symbolic positive divisor through the promotion limit by
+// selecting among total constant remainders. No zero or signed overflow
+// case can reach a candidate header via this restricted operation.
+static void restrictLassoRemainder(BinaryOperator &op) {
+  auto *ty = cast<IntegerType>(op.getType());
+  IRBuilder<> b(&op);
+  Value *n = op.getOperand(1);
+  auto *limit = ConstantInt::get(ty, recurrentArrayLimit);
+  auto *bad = b.CreateOr(b.CreateICmpEQ(n, ConstantInt::get(ty, 0)), b.CreateICmpUGT(n, limit));
+  Instruction *stop = SplitBlockAndInsertIfThen(bad, op.getIterator(), true);
+  IRBuilder<> end(stop);
+  end.CreateCall(op.getModule()->getOrInsertFunction("abort", b.getVoidTy()));
+  b.SetInsertPoint(&op);
+  Value *value = ConstantInt::get(ty, 0);
+  for (unsigned i = 2; i <= recurrentArrayLimit; ++i) {
+    auto *d = ConstantInt::get(ty, i);
+    auto *r = b.CreateBinOp(op.getOpcode(), op.getOperand(0), d);
+    value = b.CreateSelect(b.CreateICmpEQ(n, d), r, value);
+  }
+  op.replaceAllUsesWith(value);
+  op.eraseFromParent();
 }
 
 // On the private non-termination copy only, end execution before blocks
@@ -4645,8 +4818,18 @@ static void restrictLassoPaths(Module &m) {
     for (Instruction &i : instructions(f))
       if (auto *a = dyn_cast<AllocaInst>(&i); a && !isa<Constant>(a->getArraySize()))
         arrays.push_back(a);
-    for (auto *a : arrays)
-      restrictLassoArray(*a);
+    if (!arrays.empty() && stripLassoStack(f)) {
+      for (auto *a : arrays)
+        restrictLassoArray(*a);
+      SmallVector<BinaryOperator *> remainders;
+      for (Instruction &i : instructions(f))
+        if ((i.getOpcode() == Instruction::SRem || i.getOpcode() == Instruction::URem) &&
+            i.getType()->isIntegerTy() && i.getType()->getIntegerBitWidth() >= 8 &&
+            !isa<Constant>(i.getOperand(1)) && !i.hasPoisonGeneratingAnnotations())
+          remainders.push_back(cast<BinaryOperator>(&i));
+      for (auto *op : remainders)
+        restrictLassoRemainder(*op);
+    }
     SmallPtrSet<BasicBlock *, 8> cuts;
     DominatorTree dt(f);
     for (Instruction &i : f.getEntryBlock()) {
@@ -7581,10 +7764,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             function->addFnAttr("vereda.recurrent.registers");
       } else if (!endOverflows && admit(true))
         f->addFnAttr("vereda.recurrent.checked");
-      else if (!endOverflows && !runtimeMain && site && isa<AllocaInst, UnreachableInst>(site)) {
+      else if (!endOverflows && !runtimeMain && site) {
         auto *a = dyn_cast<AllocaInst>(site);
-        bool dynamic = a && !isa<Constant>(a->getArraySize());
-        f->addFnAttr("vereda.recurrent.restricted", dynamic ? "array" : "");
+        auto *ii = dyn_cast<IntrinsicInst>(site);
+        bool stack = ii && ii->getIntrinsicID() == Intrinsic::stacksave;
+        if (a || stack || isa<UnreachableInst>(site)) {
+          bool dynamic = stack || (a && !isa<Constant>(a->getArraySize()));
+          f->addFnAttr("vereda.recurrent.restricted", dynamic ? "array" : "");
+        }
       }
     }
   pruneUnreachable(*module, entry);
@@ -7932,6 +8119,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropWitnessState(witnessAnchors);
   for (Function &f : *module)
     inferDisjoint(f);
+  if (endOverflows)
+    for (Function &f : *module)
+      if (f.hasFnAttribute("vereda.recurrent.registers"))
+        for (Instruction &i : make_early_inc_range(instructions(f)))
+          if (auto *fr = dyn_cast<FreezeInst>(&i); fr && definedLassoInteger(fr->getOperand(0))) {
+            fr->replaceAllUsesWith(fr->getOperand(0));
+            fr->eraseFromParent();
+          }
   if (endOverflows)
     if (Function *f = module->getFunction(entry);
         f && f->hasFnAttribute("vereda.recurrent.registers") && !checkedCycleCandidate(*module))
