@@ -1,5 +1,5 @@
 // RUN: --k-induction --max-k-step 1 --property-file %S/properties/unreach-call.prp
-// EXPECT: Threads detected, using bounded SC exploration without induction
+// EXPECT: Threads detected, skipping sequential induction
 // EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 1$
 // The safety check beyond the first visit requires more SC coverage.
 #include <pthread.h>

@@ -1,5 +1,5 @@
 // RUN: --k-induction-parallel --property-file %S/properties/unreach-call.prp
-// EXPECT: Threads detected, using bounded SC exploration without induction
+// EXPECT: Threads detected, skipping sequential induction
 // EXPECT: ^VERIFICATION FAILED$
 // The worker can write between two observations of the same cell.
 #include <pthread.h>

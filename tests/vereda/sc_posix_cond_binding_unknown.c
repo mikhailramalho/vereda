@@ -1,5 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: Thread invariant excludes all error calls
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// The SC walk refuses this program, which calls no error function; the
+// thread invariant proves it.
 #include <pthread.h>
 #include <semaphore.h>
 #include <errno.h>

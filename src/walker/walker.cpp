@@ -77,6 +77,7 @@ static bool argumentMemoryModel(const Function &root) {
     if (f.isDeclaration())
       return f.isIntrinsic() || f.getName().starts_with("__vereda_check_") ||
              f.getName() == "__VERIFIER_assume" ||
+             is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held"}, f.getName()) ||
              (f.getName().starts_with("__VERIFIER_nondet_") && f.arg_empty());
     if (!f.getMetadata("vereda.linked.model"))
       return false;
@@ -137,7 +138,7 @@ bool eraseTotalSynchronization(Function &f) {
     } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&
                   c->arg_empty() && c->getType()->isIntegerTy()) ||
                  is_contained<StringRef>({"__VERIFIER_assume", "reach_error", "__VERIFIER_error",
-                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit"}, n) ||
+                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit", "_exit", "quick_exit"}, n) ||
                  (callee->isIntrinsic() && !n.starts_with("llvm.mem") &&
                   !n.starts_with("llvm.sideeffect")))) {
       return false;
@@ -617,7 +618,7 @@ public:
           return true;
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *callee = ir::calledFunction(*call)) {
-            if (callee->getName() == "pthread_create") {
+            if (ir::hasLibrarySemantics(*callee) && callee->getName() == "pthread_create") {
               spawned = true;
               break;
             }
@@ -826,7 +827,12 @@ public:
     if (!atomicObject)
       atomicObject = t.symbol("sc_atomic_lock", s.mkBVSort(64));
     atomicGate = syncRead(atomicObject, t.bv(0, 64), guard, trace.clock);
-    if (isa<ReturnInst>(i) && stack.size() == 1) {
+    bool threadExit = isa<ReturnInst>(i) && stack.size() == 1;
+    if (auto *call = dyn_cast<CallBase>(&i))
+      if (const Function *callee = ir::calledFunction(*call);
+          callee && ir::hasLibrarySemantics(*callee) && callee->getName() == "pthread_exit")
+        threadExit = true;
+    if (threadExit) {
       Term owner = events.events[atomicGate].value;
       threadRequire(guard, t.lor(t.eq(owner, t.bv(0, 64)),
                                 t.eq(t.extract(owner, 63, 32), t.bv(trace.thread + 1, 32))));
@@ -885,6 +891,30 @@ public:
     return type && type->hasName() &&
         (type->getName() == ("union." + suffix).str() ||
          type->getName() == ("struct." + suffix).str());
+  }
+
+  // llvm-link can merge the isomorphic barrier and semaphore unions in
+  // either direction. Check the declaration even when the surviving IR
+  // name matches, since a cast can also target the wrong family.
+  bool syncObjectType(Type *type, StringRef family, const GlobalVariable *global,
+                      const AllocaInst *local) {
+    if (family != "sem_t" && family != "pthread_barrier_t")
+      return namedSyncType(type, family);
+    if (!namedSyncType(type, "sem_t") && !namedSyncType(type, "pthread_barrier_t"))
+      return false;
+    const DIType *declared = nullptr;
+    if (global) {
+      SmallVector<DIGlobalVariableExpression *, 1> vars;
+      global->getDebugInfo(vars);
+      if (!vars.empty()) {
+        if (vars.size() != 1 || vars.front()->getExpression()->getNumElements())
+          return false;
+        declared = vars.front()->getVariable()->getType();
+      }
+    } else if (const auto *var = ir::declaredVariable(*local))
+      declared = var->getType();
+    return declared ? ir::syncTypedef(declared, family, mem.layout().getTypeAllocSizeInBits(type))
+                    : namedSyncType(type, family);
   }
 
   bool threadProves(Term guard, Term condition) {
@@ -995,7 +1025,7 @@ public:
       if (!offset->isZero())
         throw Unsupported("uninitialized synchronization field");
       Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
-      if (!type || (once ? !type->isIntegerTy(32) : !namedSyncType(type, family)) ||
+      if (!type || (once ? !type->isIntegerTy(32) : !syncObjectType(type, family, global, local)) ||
           (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
                       global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
           (!global && (!privateAddress(p) || (!init && !once))))
@@ -2557,6 +2587,7 @@ public:
         if (!threadProves(guard, readable))
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
       }
+      threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
         threadHandles.push_back(handle);
       // Split on the same address-taken functions as indirect calls. The
@@ -2642,6 +2673,13 @@ public:
       return guard;
     }
     if (name == "pthread_exit") {
+      if (atomicRegions && atomicBalanced) {
+        uint64_t depth = atomicDepth.lookup(&c);
+        for (const Caller &caller : callStack)
+          depth += atomicDepth.lookup(caller.state.call);
+        if (depth > 0)
+          atomicInvalid.push_back(guard);
+      }
       for (auto &local : sharedStack)
         if (local.owner == trace.thread)
           local.ends.emplace_back(guard, trace.clock);
@@ -2682,8 +2720,12 @@ public:
       if (const auto *store = dyn_cast<StoreInst>(user);
           store && store->getValueOperand() == value) {
         for (auto [written, address] : threadStores)
-          if (written == store && !is_contained(threadHandles, address))
-            threadHandles.push_back(address);
+          if (written == store) {
+            // Copies can outlive the create path at the destination cell.
+            // Keep their byte protection conservative even for private stores.
+            threadHandleGuards.emplace_back(address, t.boolean(true));
+            if (!is_contained(threadHandles, address)) threadHandles.push_back(address);
+          }
         // The fixed point visits loads of the copied cell. Other fields of
         // the same struct or table can still contain ordinary numeric data.
         continue;
@@ -2692,9 +2734,9 @@ public:
     }
   }
 
-  void processExit(Term guard, const memory::State &st) {
-    processExits.push_back(currentEvent);
-    if (opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+  void processExit(Term guard, const memory::State &st, bool normal = true) {
+    processExits.push_back({currentEvent, normal});
+    if (!normal || opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
     // The terminating thread's TLS is still live. Its private writes never
     // enter the SC ledger, so record its final pointer slots on this path.
     // An ordinary worker return or pthread_exit ends that thread's TLS.
@@ -2720,8 +2762,9 @@ public:
       return done;
     };
     Term complete = t.land(mainExited, finished(0)), ended = complete;
-    for (size_t i : processExits) {
-      const auto &exit = events.events[i];
+    for (const auto &entry : processExits) {
+      if (!entry.normal) continue;
+      const auto &exit = events.events[entry.event];
       ended = t.lor(ended, exit.guard);
       complete = t.lor(complete, t.land(exit.guard, finished(exit.thread)));
     }
@@ -2738,7 +2781,10 @@ public:
       for (const auto &f : threadFrees)
         live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
       add(graph.live[id(heap.pointer)], live);
-      add(graph.lost[id(heap.pointer)], live);
+      if (mem.isLibraryHeld(id(heap.pointer)))
+        add(graph.rooted[id(heap.pointer)], live);
+      else
+        add(graph.lost[id(heap.pointer)], live);
     }
     auto root = [&](Term guard, Term p) {
       for (const auto &heap : threadHeap)
@@ -2826,9 +2872,9 @@ public:
         sharedRoots(mem.global(&g), g.getValueType(), t.boolean(true));
     for (auto [owner, pointer, global] : tlsCopies) {
       Term live = t.boolean(false);
-      for (size_t exit : processExits)
-        if (events.events[exit].thread == owner)
-          live = t.lor(live, events.events[exit].guard);
+      for (const auto &entry : processExits)
+        if (entry.normal && events.events[entry.event].thread == owner)
+          live = t.lor(live, events.events[entry.event].guard);
       sharedRoots(pointer, global->getValueType(), live);
     }
     for (const auto &local : sharedStack)
@@ -2948,8 +2994,8 @@ public:
       stopped = t.land(stopped, t.lor(inactive, blocked[i + 1]));
       any = t.lor(any, blocked[i + 1]);
     }
-    for (size_t exit : processExits)
-      stopped = t.land(stopped, t.lnot(events.events[exit].guard));
+    for (const auto &entry : processExits)
+      stopped = t.land(stopped, t.lnot(events.events[entry.event].guard));
     trace.thread = 0;
     ir::SourceLoc loc{"<unknown>", 0, 0, threadMain->getName().str()};
     if (auto *scope = threadMain->getSubprogram()) {
@@ -3055,7 +3101,7 @@ public:
       if (any_of(make_range(log.begin() + first, log.begin() + a),
                  [](const auto &e) { return e.kind != concurrency::Event::Local; }) ||
           (b + 1 < log.size() && log[b + 1].clock == log[b].clock) ||
-          any_of(processExits, [&](size_t i) { return first <= i && i <= b; }))
+          any_of(processExits, [&](const ProcessExit &e) { return first <= e.event && e.event <= b; }))
         continue;
       bool local = true;
       for (size_t i = a + 1; i < b; ++i)
@@ -3390,10 +3436,10 @@ public:
     }
     // Returning from main and process exit kill every outstanding thread.
     // A stopped prefix before that exit can still execute other threads.
-    for (size_t exit : processExits)
+    for (const auto &entry : processExits)
       for (size_t i = 0; i < events.events.size(); ++i) {
-        if (i == exit) continue;
-        const auto &a = events.events[i], &b = events.events[exit];
+        if (i == entry.event) continue;
+        const auto &a = events.events[i], &b = events.events[entry.event];
         if (a.thread != b.thread)
           t.addConstraint(t.lor(t.lnot(t.land(a.guard, b.guard)),
                                t.ult(a.clock, b.clock)));
@@ -3622,13 +3668,27 @@ public:
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
       for (Term handle : threadHandles) {
+        Term active = t.boolean(false);
+        for (auto [cell, guard] : threadHandleGuards)
+          if (cell == handle) active = t.lor(active, guard);
+        // Copied identities without a create at this address remain audited
+        // conservatively, including private cells outside the SC ledger.
+        if (none_of(threadHandleGuards, [&](auto entry) { return entry.first == handle; }))
+          active = t.boolean(true);
         if ((access.pointer == handle || indirectHandles.contains(access.inst)) &&
             access.bytes == mem.pointerBits() / 8) continue;
         Term off = mem.offset(access.pointer), begin = mem.offset(handle);
         Term overlap = t.land(t.eq(mem.object(access.pointer), mem.object(handle)),
             t.land(t.ult(off, t.add(begin, t.bv(mem.pointerBits() / 8, mem.pointerBits()))),
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
-        valid = t.land(valid, t.lnot(overlap));
+        // Different symbolic instances of an audited handle access may name
+        // the same whole cell. Partial aliases still cannot expose its bytes.
+        bool handleAccess = seen.contains(access.inst) ||
+            (isa<CallBase>(access.inst) && ir::calledFunction(*cast<CallBase>(access.inst)) &&
+             ir::calledFunction(*cast<CallBase>(access.inst))->getName() == "pthread_create");
+        if (handleAccess && access.bytes == mem.pointerBits() / 8)
+          overlap = t.land(overlap, t.lnot(mem.equal(access.pointer, handle)));
+        valid = t.land(valid, t.lnot(t.land(active, overlap)));
       }
       for (auto [mutex, identity] : mutexObjects)
         if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
@@ -3685,15 +3745,15 @@ public:
     // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
     for (Term condition : llvm::reverse(pointerInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared pointer escape");
     for (Term condition : llvm::reverse(heapInvalid))
-      rejectInvalid(condition);
+      rejectInvalid(condition, "invalid shared heap access");
     for (Term condition : llvm::reverse(handleInvalid))
       rejectInvalid(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
-      rejectInvalid(condition);
-    if (!atomicBalanced)
-      for (Term condition : atomicInvalid) rejectInvalid(condition);
+      rejectInvalid(condition, "invalid synchronization, shared storage or initialization");
+    for (Term condition : atomicInvalid)
+      rejectInvalid(condition, "invalid atomic end or thread exit inside an atomic section");
     if (opts.allSchedules)
       *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
   }
@@ -4321,19 +4381,26 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // A private global retained solely by llvm.compiler.used has no
-    // runtime address use. Constant arrays are uniqued, so the initializer
-    // itself must also have no other user. Keep llvm.used conservative.
-    if (auto *g = dyn_cast<GlobalVariable>(v);
-        g && g->hasLocalLinkage() && g->hasOneUse() && !g->isExternallyInitialized() &&
-        g->getParent()->getModuleInlineAsm().empty()) {
-      auto *list = dyn_cast<ConstantArray>(*g->user_begin());
-      if (list && list->hasOneUse()) {
-        auto *owner = dyn_cast<GlobalVariable>(*list->user_begin());
-        if (owner && owner->getName() == "llvm.compiler.used" &&
+    // An external pointer cannot acquire an object's ID through a private
+    // descriptor that is itself only retained by llvm.compiler.used. Follow
+    // unique initializer uses to the retention list. A shared aggregate or
+    // a runtime user breaks the proof, as does linker retention (llvm.used).
+    if (auto *root = dyn_cast<GlobalVariable>(v);
+        root && root->getParent()->getModuleInlineAsm().empty()) {
+      const Value *at = root;
+      for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
+        if (auto *g = dyn_cast<GlobalVariable>(at)) {
+          if (!g->hasLocalLinkage() || g->isExternallyInitialized()) break;
+        } else if (!isa<ConstantAggregate>(at)) {
+          break;
+        }
+        const User *next = *at->user_begin();
+        if (auto *owner = dyn_cast<GlobalVariable>(next);
+            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
             owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
             owner->use_empty())
           return false;
+        at = next;
       }
     }
     struct Tracker : CaptureTracker {
@@ -6961,13 +7028,15 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false;
+    bool readsInLatch = false, onlySCLoads = true;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
       for (Instruction &i : *bb) {
         if (auto *load = dyn_cast<LoadInst>(&i)) {
           reads = true;
+          onlySCLoads &= load->getOrdering() == AtomicOrdering::SequentiallyConsistent &&
+                         load->getSyncScopeID() == SyncScope::System;
           readsInLatch |= bb == latch;
           auto *global = dyn_cast<GlobalVariable>(load->getPointerOperand());
           if (!global || !global->hasInitializer() ||
@@ -6998,7 +7067,13 @@ private:
           return false;
         }
       }
-    if (sync.empty() && l->getExitingBlock() != l->getHeader())
+    // For a read-only SC poll, the first traversal keeps every
+    // short-circuit exit and the schedule between its loads. A failed
+    // traversal changes no state, so other threads can take the same
+    // steps before the retained test. A CAS still needs its success
+    // edge to leave directly from the header.
+    if (sync.empty() && l->getExitingBlock() != l->getHeader() &&
+        !(threads && reads && onlySCLoads && !cas))
       return 0;
     if (cas) {
       auto *br = dyn_cast<CondBrInst>(l->getHeader()->getTerminator());
@@ -9314,7 +9389,7 @@ private:
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
-        !llvm::is_contained({"abort", "exit", "_Exit"}, f->getName()))
+        !llvm::is_contained({"abort", "exit", "_Exit", "_exit", "quick_exit"}, f->getName()))
       return {};
     return f->getName();
   }
@@ -10042,14 +10117,139 @@ private:
         unsigned arg = call->getArgOperandNo(&use);
         if (fn->getName() == "fputs" && arg == 1 && fn->getMetadata("vereda.linked.model"))
           continue;
+        if (fn->getName() == "fflush" && arg == 0 &&
+            fn->getMetadata("vereda.linked.model"))
+          continue;
         if (!fn->isDeclaration()) return false;
         if (!(fn->getName() == "fwrite" && arg == 3) &&
             !(fn->getName() == "fprintf" && arg == 0) &&
+            !(fn->getName() == "fflush" && arg == 0) &&
             !(fn->getName() == "fputc" && arg == 1) &&
             !(fn->getName() == "__vereda_check_nonnull" && arg == 0))
           return false;
       }
     }
+    return true;
+  }
+
+  // Opened FILE objects can be abstracted like standard streams only while
+  // their representation cannot be observed by the program. Follow pointer
+  // copies and storage in nonescaping slots, checking both provenance and uses.
+  // Memory streams are excluded: their output changes user-visible buffers.
+  static bool threadOpenedOutput(Value *stream) {
+    SmallPtrSet<Value *, 32> pointers, slots;
+    SmallVector<Value *, 16> pending{stream};
+    bool opened = false;
+    while (!pending.empty()) {
+      Value *value = pending.pop_back_val();
+      if (!pointers.insert(value).second) continue;
+      if (isa<ConstantPointerNull>(value)) continue;
+      if (auto *call = dyn_cast<CallBase>(value)) {
+        auto *fn = call->getCalledFunction();
+        if (!fn || !fn->getMetadata("vereda.linked.model") ||
+            !is_contained<StringRef>({"fopen", "fopen64", "fdopen", "tmpfile",
+                                     "tmpfile64", "popen"}, fn->getName()))
+          return false;
+        opened = true;
+      } else if (auto *load = dyn_cast<LoadInst>(value)) {
+        Value *slot = load->getPointerOperand();
+        if (!(isa<AllocaInst>(slot) || isa<GlobalVariable>(slot))) return false;
+        if (slots.insert(slot).second) {
+          if (auto *global = dyn_cast<GlobalVariable>(slot)) {
+            if (!global->hasLocalLinkage() || !global->hasInitializer()) return false;
+            pending.push_back(global->getInitializer());
+          }
+          for (User *user : slot->users()) {
+            if (auto *read = dyn_cast<LoadInst>(user)) {
+              if (read->getPointerOperand() != slot || !read->getType()->isPointerTy()) return false;
+              pending.push_back(read);
+            } else if (auto *store = dyn_cast<StoreInst>(user)) {
+              if (store->getPointerOperand() != slot) return false;
+              pending.push_back(store->getValueOperand());
+            } else return false;
+          }
+        }
+      } else if (auto *phi = dyn_cast<PHINode>(value)) {
+        for (Value *incoming : phi->incoming_values()) pending.push_back(incoming);
+      } else if (auto *select = dyn_cast<SelectInst>(value)) {
+        pending.push_back(select->getTrueValue());
+        pending.push_back(select->getFalseValue());
+      } else return false;
+      for (Use &use : value->uses()) {
+        User *user = use.getUser();
+        if (isa<ICmpInst>(user)) continue;
+        if (isa<PHINode>(user) || isa<SelectInst>(user)) {
+          pending.push_back(cast<Value>(user));
+          continue;
+        }
+        if (auto *store = dyn_cast<StoreInst>(user)) {
+          if (store->getValueOperand() != value) return false;
+          Value *slot = store->getPointerOperand();
+          // Visit a load to validate every use and definition of the slot.
+          bool read = false;
+          for (User *u : slot->users())
+            if (auto *load = dyn_cast<LoadInst>(u)) {
+              pending.push_back(load); read = true;
+            }
+          if (!read) return false;
+          continue;
+        }
+        auto *call = dyn_cast<CallBase>(user);
+        auto *fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn || !call->isArgOperand(&use)) return false;
+        unsigned arg = call->getArgOperandNo(&use);
+        StringRef name = fn->getName();
+        if (!((name == "fprintf" && arg == 0 && fn->isDeclaration()) ||
+              (name == "fwrite" && arg == 3 && fn->isDeclaration()) ||
+              (name == "fputc" && arg == 1 && fn->isDeclaration()) ||
+              (name == "fputs" && arg == 1 && fn->getMetadata("vereda.linked.model")) ||
+              (is_contained<StringRef>({"fflush", "fclose", "pclose"}, name) && arg == 0 &&
+               fn->getMetadata("vereda.linked.model")) ||
+              (name == "__vereda_check_nonnull" && arg == 0))) return false;
+      }
+    }
+    return opened;
+  }
+
+  // A null fflush can affect every output stream. Its hidden-state summary
+  // needs the same absence of FILE observers as an explicit stream does.
+  static bool threadFlushAllStreams(CallBase &c) {
+    for (StringRef name : {"stdout", "stderr"})
+      if (auto *slot = c.getModule()->getNamedGlobal(name))
+        for (User *user : slot->users()) {
+          auto *load = dyn_cast<LoadInst>(user);
+          if (!load || !threadStandardOutput(c, load)) return false;
+        }
+    for (Function &fn : *c.getModule())
+      for (Instruction &inst : instructions(fn))
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          auto *callee = call->getCalledFunction();
+          if (!callee || !callee->getMetadata("vereda.linked.model")) continue;
+          StringRef name = callee->getName();
+          if (is_contained<StringRef>({"fmemopen", "open_memstream", "open_wmemstream"}, name))
+            return false;
+          if (is_contained<StringRef>({"fopen", "fopen64", "fdopen", "tmpfile",
+                                      "tmpfile64", "popen"}, name) &&
+              !threadOpenedOutput(call)) return false;
+        }
+    return true;
+  }
+
+  bool threadOutputStream(CallBase &c, Value *stream, Term guard, memory::State &st,
+                          bool nullable = false) {
+    // fflush(NULL) flushes all streams without accessing a FILE object.
+    if (nullable && !threadFlushAllStreams(c)) return false;
+    if (nullable && isa_and_nonnull<ConstantPointerNull>(stream)) return true;
+    if (threadStandardOutput(c, stream)) return true;
+    if (!stream || !threadOpenedOutput(stream)) return false;
+    // The hidden, internally locked FILE state has no program observers.
+    // Validate the supplied handle as for an ordinary explicit stream access.
+    Term p = enc.value(stream);
+    if (nullable) guard = t.land(guard, t.lnot(mem.equal(p, mem.null())));
+    if (!privateAddress(p))
+      threadAccessCheck(c, p, 1, false, guard);
+    else
+      accessChecks(c, guard, p, Type::getInt8Ty(c.getContext()), st);
     return true;
   }
 
@@ -10214,7 +10414,7 @@ private:
       bool other = false, reads = false;
       unsigned arg = 0;
       // An asm goto may leave by a label (ir::registerOnlyAsm).
-      if (!isa<CallInst>(c))
+      if (!isa<CallInst>(c) || c.getMetadata("vereda.asm.undeclared.write"))
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
       for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
         if (ci.Type == InlineAsm::isLabel)
@@ -10282,6 +10482,9 @@ private:
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
                         " with a mismatched signature at " + ir::location(c).display());
     StringRef name = ir::libraryName(*callee);
+    // A spelling alone does not give a program-defined function library
+    // semantics. Keep this gate shared by threaded dispatch and its prefix.
+    const bool library = ir::hasLibrarySemantics(*callee);
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
     auto cutThreadPrefix = [&](StringRef why) {
@@ -10290,9 +10493,9 @@ private:
     };
     // Before spawn the ordinary sequential semantics is exact. Do not
     // invent results for unsupported pthread operations (notably TLS).
-    if (opts.sequentialThreadPrefix && name.starts_with("sem_"))
+    if (opts.sequentialThreadPrefix && library && name.starts_with("sem_"))
       return cutThreadPrefix("execution beyond unsupported call " + name.str());
-    if (opts.sequentialThreadPrefix && name.starts_with("pthread_")) {
+    if (opts.sequentialThreadPrefix && library && name.starts_with("pthread_")) {
       bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
       if (init && c.use_empty() && c.arg_size() == 2 &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
@@ -10326,17 +10529,17 @@ private:
       return cutThreadPrefix("execution beyond unsupported call " + name.str());
     }
 
-    if (opts.sequentialThreadPrefix && name.starts_with("__VERIFIER_atomic_"))
+    if (opts.sequentialThreadPrefix && library && name.starts_with("__VERIFIER_atomic_"))
       return cutThreadPrefix("execution beyond verifier atomic marker or missing body");
 
     // Library summaries may read bytes without emitting LLVM loads.
-    if (opts.sequentialThreadPrefix && !prefixOpaqueObjects.empty())
+    if (opts.sequentialThreadPrefix && library && !prefixOpaqueObjects.empty())
       for (Value *arg : c.args())
         if (!name.starts_with("__vereda_check_") && arg->getType()->isPointerTy() &&
             prefixOpaque(enc.value(arg)))
           return cutThreadPrefix("opaque pthread storage passed to " + name.str());
 
-    if (name == "__vereda_unsupported_concurrency") {
+    if (library && name == "__vereda_unsupported_concurrency") {
       if (threads)
         throw Unsupported("excluded operation in threaded program at " + ir::location(c).display());
       return guard;
@@ -10353,7 +10556,7 @@ private:
       }
       return guard;
     }
-    if (name == "__vereda_threaded") {
+    if (library && name == "__vereda_threaded") {
       enc.bind(&c, t.bv(threads ? 1 : 0, 32));
       return guard;
     }
@@ -10398,16 +10601,16 @@ private:
         enc.bind(&c, enc.fresh(c.getType(), "abstract_sync_result"));
       return guard;
     }
-    if ((threads || mutexOnly) && name == "__vereda_mutex_init")
+    if ((threads || mutexOnly) && library && name == "__vereda_mutex_init")
       return mutexCall(c, "pthread_mutex_init", guard, st);
     if (mutexOnly && callee->isDeclaration() &&
         (name.starts_with("pthread_mutex_") || name.starts_with("pthread_mutexattr_")))
       return threadCall(c, name, guard, st);
-    if (mutexOnly && (name.starts_with("__vereda_sync_cond_") ||
+    if (mutexOnly && library && (name.starts_with("__vereda_sync_cond_") ||
         is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal",
                                 "pthread_cond_broadcast", "pthread_cond_destroy"}, name)))
       return otherSyncCall(c, name, guard, st);
-    if (threads) {
+    if (threads && library) {
       if (callee->isDeclaration() && name.starts_with("__vereda_unknown_target")) {
         // A shared function pointer gets its value only after SC reads
         // are linked. Reject the encoding if any prefix reaches this arm.
@@ -10425,14 +10628,14 @@ private:
       if (callee->isDeclaration() && name == "fputc" && c.use_empty() &&
           c.arg_size() == 2 && c.getType()->isIntegerTy(32) &&
           c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-          threadStandardOutput(c, c.getArgOperand(1)))
+          threadOutputStream(c, c.getArgOperand(1), guard, st))
         return guard;
       if (callee->isDeclaration() && name == "fwrite" &&
           c.arg_size() == 4 && c.getType()->isIntegerTy(mem.pointerBits()) &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
           c.getArgOperand(1)->getType() == c.getType() &&
           c.getArgOperand(2)->getType() == c.getType() &&
-          threadStandardOutput(c, c.getArgOperand(3))) {
+          threadOutputStream(c, c.getArgOperand(3), guard, st)) {
         Term size = enc.value(c.getArgOperand(1)), count = enc.value(c.getArgOperand(2));
         Term zero = t.bv(0, mem.pointerBits());
         Term empty = t.lor(t.eq(size, zero), t.eq(count, zero));
@@ -10449,11 +10652,19 @@ private:
         }
         return guard;
       }
+      if (callee->getMetadata("vereda.linked.model") && name == "fflush" &&
+          c.arg_size() == 1 && c.getType()->isIntegerTy(32) &&
+          threadOutputStream(c, c.getArgOperand(0), guard, st, true)) {
+        Term result = enc.fresh(c.getType(), "fflush");
+        threadRequire(guard, t.lor(t.eq(result, t.bv(0, 32)), t.eq(result, t.bv(-1, 32))));
+        enc.bind(&c, result);
+        return guard;
+      }
       // LLVM folds simple printf and fprintf formats into these calls.
       if (callee->getMetadata("vereda.linked.model") &&
           ((name == "puts" && c.arg_size() == 1) || (name == "fputs" && c.arg_size() == 2)) &&
           c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy()) {
-        if (!threadStandardOutput(c, name == "puts" ? nullptr : c.getArgOperand(1)))
+        if (!threadOutputStream(c, name == "puts" ? nullptr : c.getArgOperand(1), guard, st))
           throw Unsupported("nonstandard threaded output stream");
         threadVariableOutput(c, c.getArgOperand(0), t.bv(-1, mem.pointerBits()), true, guard, st);
         if (!c.use_empty()) {
@@ -10467,7 +10678,7 @@ private:
       if (callee->isDeclaration() && (name == "printf" || name == "fprintf") &&
           c.use_empty() && c.getType()->isIntegerTy(32) && c.arg_size() > formatIndex &&
           c.getArgOperand(formatIndex)->getType()->isPointerTy() &&
-          threadStandardOutput(c, formatIndex ? c.getArgOperand(0) : nullptr) &&
+          threadOutputStream(c, formatIndex ? c.getArgOperand(0) : nullptr, guard, st) &&
           threadPrint(c, formatIndex, guard, st))
         return guard;
       if (decimalScan(c) && threadDecimalScan(c, name, guard, st))
@@ -10489,9 +10700,10 @@ private:
             }))
           return scan(c, format, name, "scanf", guard, st);
       }
-      if (is_contained<StringRef>({"exit", "_Exit", "quick_exit"}, name)) {
-        processExit(guard, st);
-        if (opts.property == Property::ValidMemSafety &&
+      if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
+        bool normal = name != "abort";
+        processExit(guard, st, normal);
+        if (normal && opts.property == Property::ValidMemSafety &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
@@ -10544,7 +10756,7 @@ private:
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc", "__ubsan_handle_divrem_overflow_abort",
+          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held", "__ubsan_handle_divrem_overflow_abort",
                                    "__ubsan_handle_nonnull_arg"}, name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
@@ -11207,7 +11419,7 @@ private:
     }
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
-    if (name == "abort" || name == "exit" || name == "_Exit") {
+    if (is_contained<StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"}, name)) {
       leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
@@ -14755,6 +14967,7 @@ private:
   struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid, handleInvalid;
+  std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
   Term scanArgc;
@@ -14814,7 +15027,8 @@ private:
   std::vector<LifecycleCall> lifecycle;
   struct ThreadReturn { Term guard, value; size_t event; };
   std::vector<ThreadReturn> threadReturns;
-  std::vector<size_t> processExits;
+  struct ProcessExit { size_t event; bool normal; };
+  std::vector<ProcessExit> processExits;
   SmallVector<Term, 4> threadHandles;
   DenseMap<const void *, Term> pointerStores;
   DenseMap<const void *, std::pair<Term, Term>> pointerLoads;

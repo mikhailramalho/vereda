@@ -154,9 +154,11 @@ class Proof {
       --state.depth;
       return true;
     }
+    if (name == "pthread_exit")
+      return !state.depth;
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty()) ||
            is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume",
-                                    "abort", "__assert_fail", "pthread_exit"}, name);
+                                    "abort", "__assert_fail"}, name);
   }
 
   // Carry exact protection across CFG edges, requiring agreement at joins
