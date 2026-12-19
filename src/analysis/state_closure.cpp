@@ -89,7 +89,9 @@ struct State {
         for (auto &item : frame.second)
           restrict(item.second);
     }
-    if (!source.input && !isa<ConstantInt>(v))
+    // Only values with one value per evaluation can be narrowed: the encoder
+    // gives undef a fresh symbol at every use.
+    if (!source.input && isa<Instruction, Argument>(v))
       locals[v] = Fact::from(v->getContext(), narrowed);
     return true;
   }
