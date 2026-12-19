@@ -47,6 +47,7 @@ add_library(libvereda STATIC
   src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
   src/analysis/reachability.cpp
+  src/analysis/state_closure.cpp
   src/analysis/race.cpp
   src/analysis/thread_invariant.cpp
   src/analysis/termination.cpp

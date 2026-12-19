@@ -7,6 +7,7 @@
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/reachability.h"
+#include "analysis/state_closure.h"
 #include "analysis/race.h"
 #include "analysis/thread_invariant.h"
 #include "checks/checks.h"
@@ -2419,6 +2420,12 @@ static int run(int argc, char **argv) {
         *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
+    if (proof == Exclusion::None && sequentialInduction && defaultLimit && incrementalBMC &&
+        vereda::analysis::stateClosure(*fn)) {
+      results();
+      info() << "Finite loop state closure excludes all error calls\n";
+      return finish(successful());
+    }
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
       for (const auto *site : unknownTargets)
         vereda::util::warning("call through a pointer to no function of the program at " +
