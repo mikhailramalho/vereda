@@ -572,17 +572,18 @@ void Memory::allocateGlobals(const Module &m,
     globals[&g] = allocate(t.bv(size, ptrBits), g.getPointerAlignment(dl).value(),
                            t.boolean(true), exposed(&g), Kind::Static);
     objects.back().scalar = !g.getValueType()->isArrayTy();
-    // The program is compiled with debug info, the models without: a
-    // global with none that is no string literal is the models' own.
-    llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
-    g.getDebugInfo(vars);
-    // Only a declared C variable gets typed roots. The models' globals keep
-    // every stored pointer, as the library's own state would; typing them
-    // made each leak check reload their slots (open_memstream 0.8 to 39 s).
-    if (!vars.empty())
-      setRootType(globals[&g], g.getValueType(), vars.front()->getVariable()->getType());
+    bool model = g.getMetadata("vereda.linked.model") != nullptr;
+    // Use the source type when available and the IR storage type otherwise.
+    // Model storage keeps every stored pointer. Rescanning its typed slots
+    // on each leak check made open_memstream take 39 s instead of 0.8 s.
+    if (!model) {
+      llvm::SmallVector<llvm::DIGlobalVariableExpression *, 1> vars;
+      g.getDebugInfo(vars);
+      setRootType(globals[&g], g.getValueType(),
+                  vars.empty() ? nullptr : vars.front()->getVariable()->getType());
+    }
     objects.back().unchecked = (size == 0 && g.isDeclaration()) ||
-                               (vars.empty() && !g.hasGlobalUnnamedAddr() && !g.isDeclaration());
+                               (model && !g.hasGlobalUnnamedAddr());
     if (g.isConstant())
       objects.back().constant = &g;
   }

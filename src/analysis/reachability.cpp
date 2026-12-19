@@ -205,7 +205,7 @@ static bool privateTable(GlobalVariable &table, PHINode &row, LoadInst *seed,
       }
       if (auto *call = dyn_cast<CallInst>(u)) {
         Function *f = call->getCalledFunction();
-        if (!f || !f->getSubprogram() || f->getMetadata("vereda.linked.model") ||
+        if (!f || f->isDeclaration() || f->getMetadata("vereda.linked.model") ||
             !call->isArgOperand(&use) || call->getArgOperandNo(&use) >= f->arg_size() ||
             !f->getArg(call->getArgOperandNo(&use))->use_empty())
           return false;
@@ -374,13 +374,13 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
         if (!tracked)
           continue;
         // Join all returns into every reachable caller. The walker can
-        // bypass library bodies without debug info, so include the input
-        // there too. A missing return alone cannot resume a normal call.
+        // bypass linked library bodies, so include the input there too.
+        // A missing return alone cannot resume a normal call.
         Instruction *next = call->getNextNode();
         continuations[f].insert(next);
         if (returns.contains(f))
           enqueue(next, returns.lookup(f));
-        if (!f->getSubprogram() || name.starts_with("__vereda_"))
+        if (f->getMetadata("vereda.linked.model") || name.starts_with("__vereda_"))
           enqueue(next, value);
         suspended = true;
         break;

@@ -14,7 +14,7 @@
 
 namespace vereda::ir {
 
-// Without source debug information the walker may answer these calls
+// For declarations and linked models the walker may answer these calls
 // directly. Analyses relying on the callee body must allow for that.
 enum class StringOperation { None, Compare, Find, Length };
 

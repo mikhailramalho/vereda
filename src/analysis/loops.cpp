@@ -97,10 +97,9 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
   // Reject recursion. The walker must fully expand any callee loops.
   if (!f->isDeclaration()) {
     if (depth >= 4 || f->isVarArg() || c.getFunctionType() != f->getFunctionType() ||
-        (!f->getSubprogram() && (name == "strlen" || name == "memcmp" ||
-                                 name == "memchr" || name == "bcmp" ||
-                                 !ir::stringOperands(c).empty() ||
-                                 !ir::stringArrayOperands(c).empty())))
+        (f->getMetadata("vereda.linked.model") &&
+         (name == "strlen" || name == "memcmp" || name == "memchr" || name == "bcmp" ||
+          !ir::stringOperands(c).empty() || !ir::stringArrayOperands(c).empty())))
       return false;
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.isByValArgument(i) ||

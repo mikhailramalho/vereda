@@ -1,7 +1,7 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: invalid shared storage, mutex lifetime or ownership
+// EXPECT: invalid synchronization, shared storage or initialization
 #include <pthread.h>
 #include "../concurrency_native.h"
 #include <stddef.h>

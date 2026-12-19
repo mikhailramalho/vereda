@@ -533,11 +533,12 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
         continue;
       }
       // The library functions, as the models (built with -fno-builtin) and
-      // a program compiled so call them: bodyless or a model, without debug
-      // info. A program's own memcpy is walked as written.
+      // a program call them: bodyless or a linked model. A program's own
+      // memcpy is walked as written.
       auto *c = dyn_cast<CallInst>(&i);
       Function *callee = c ? calledFunction(*c) : nullptr;
-      if (!callee || (!callee->isDeclaration() && callee->getSubprogram()) || c->arg_size() != 3 ||
+      if (!callee || (!callee->isDeclaration() && !callee->getMetadata("vereda.linked.model")) ||
+          c->arg_size() != 3 ||
           !c->getArgOperand(2)->getType()->isIntegerTy())
         continue;
       StringRef name = callee->getName();
@@ -3596,6 +3597,33 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
   return true;
 }
 
+// Only a full-width, balanced pair copies a register or saves the flags.
+// Reject operand modifiers that could name a narrower subregister.
+static bool stackPair(CallInst *c, StringRef code, StringRef ops, bool flags) {
+  const Triple &triple = c->getModule()->getTargetTriple();
+  if (!triple.isX86() || cast<InlineAsm>(c->getCalledOperand())->getAsmString().contains("${"))
+    return false;
+  unsigned width = triple.isArch64Bit() ? 64 : 32;
+  auto [push, pop] = code.split(" ; ");
+  if (pop != "pop $0" && pop != (width == 64 ? "popq $0" : "popl $0"))
+    return false;
+  Type *ty = c->getType();
+  if (flags) {
+    if (push != "pushf" && push != (width == 64 ? "pushfq" : "pushfl"))
+      return false;
+    if (ops == "=r")
+      return ty->isIntegerTy(width);
+    if (!is_contained({"=*m", "=*rm", "=*mr"}, ops) || !ty->isVoidTy())
+      return false;
+    Type *slot = c->getParamElementType(0);
+    return slot && slot->isIntegerTy(width);
+  }
+  return (push == "push $1" || push == (width == 64 ? "pushq $1" : "pushl $1")) &&
+         ops == "=r,r" && ty == c->getArgOperand(0)->getType() &&
+         (ty->isIntegerTy(width) ||
+          (ty->isPointerTy() && c->getDataLayout().getPointerTypeSizeInBits(ty) == width));
+}
+
 // Recognize the kernel's device-register asm before the threaded admission
 // scan as well as during lowering. Keep the original operand spellings.
 enum class KernelIO { None, In, Out, Read, Write, Current, Barrier };
@@ -4188,6 +4216,8 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
       else if (ops == "=r,0" && CastInst::isBitOrNoopPointerCastable(
                                     c->getArgOperand(0)->getType(), ty, m.getDataLayout()))
         r = b.CreateBitOrPointerCast(c->getArgOperand(0), ty);
+    } else if (stackPair(c, code, ops, false) && !startsThreads(m)) {
+      r = c->getArgOperand(0);
     } else if (code == "ud2" && ty->isVoidTy() && noReturn(c->getNextNode())) {
       b.CreateIntrinsic(Intrinsic::trap, {});
       r = PoisonValue::get(ty);
@@ -4234,10 +4264,11 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
           ia->getFunctionType(), ia->getAsmString(),
           "={ax},={cx},={dx},={bx},0,1,2,3,~{dirflag},~{fpsr},~{flags}",
           ia->hasSideEffects(), ia->isAlignStack(), ia->getDialect(), ia->canThrow()));
-    } else if (startsThreads(m) &&
-               ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
+    } else if (stackPair(c, code, ops, true) ||
+               (startsThreads(m) &&
+                ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
                 (irqFlagsCall(c, code) && !StringRef(shape).contains("*m") &&
-                 callsOutside(c, code, kinds, operands)))) {
+                 callsOutside(c, code, kinds, operands))))) {
       // Per-thread flag state only: drop the barrier, keep register outputs.
       // The one memory output pushf ; pop may have becomes a plain store.
       // A paravirt call reaches no program code (callsOutside).
@@ -4251,7 +4282,7 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
       if (shape == "=*m") {
         b.CreateStore(flags(c->getParamElementType(0)), c->getArgOperand(0));
         r = PoisonValue::get(ty);
-      } else if (shape.starts_with("=r") && ty->isIntegerTy() && ty->getIntegerBitWidth() >= 16 &&
+      } else if (StringRef(ops).starts_with("=r") && ty->isIntegerTy() && ty->getIntegerBitWidth() >= 16 &&
                  StringRef(code).starts_with("pushf")) {
         r = flags(ty);
       } else if (ty->isVoidTy())
@@ -4262,6 +4293,12 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
                                            ia->hasSideEffects(), ia->isAlignStack(),
                                            ia->getDialect(), ia->canThrow()));
       }
+    } else if (m.getTargetTriple().isX86() && !StringRef(shape).contains("*m") &&
+               is_contained({"bts", "btr", "btc"}, StringRef(code).split(' ').first) &&
+               StringRef(code).split(',').second.contains('(')) {
+      // A register-indirect bit update without a declared memory operand
+      // can already have had its following load folded by the optimizer.
+      c->setMetadata("vereda.asm.undeclared.write", MDNode::get(m.getContext(), {}));
     } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
@@ -5742,7 +5779,7 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       if (name == "reach_error" || name.starts_with("__ubsan_") ||
           name.starts_with("__vereda_") || name.starts_with("_R") ||
           name.starts_with("_ZN") ||
-          (!g->getSubprogram() &&
+          (g->getMetadata("vereda.linked.model") &&
            is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
         continue;
       // Only copied functions need origins. Retain tags inherited from
@@ -6016,6 +6053,11 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
             return c && c->getCalledOperand() == d && !compatible(*c, f, m.getDataLayout());
           }))
         f.deleteBody();
+  // Mark the models' globals as their functions are below. A program's
+  // definition that wins symbol resolution stays unmarked.
+  for (GlobalVariable &g : models->globals())
+    if (!g.isDeclaration())
+      g.setMetadata("vereda.linked.model", MDNode::get(m.getContext(), {}));
   SmallPtrSet<Function *, 16> own, linked;
   for (Function &f : m)
     if (!f.isDeclaration())
@@ -7243,9 +7285,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         CallInst::Create(marker, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
     }
   }
+  for (GlobalVariable &g : module->globals())
+    g.setMetadata("vereda.linked.model", nullptr);
   for (Function &f : *module) {
     f.setMetadata("vereda.linked.model", nullptr);
     f.setMetadata("vereda.closed.formatter", nullptr);
+    // InstCombine would fold a call to the program's own memcmp or strlen
+    // as the library's (memcmp(p, q, 1) to a byte subtraction) before the
+    // walker runs its body.
+    if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
+      for (User *u : f.users())
+        if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f)
+          c->addFnAttr(Attribute::NoBuiltin);
     for (Instruction &i : instructions(f)) {
       i.setMetadata("vereda.closed.targets", nullptr);
       i.setMetadata("vereda.write.roots", nullptr);
@@ -7601,7 +7652,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // the va_list object's address. LLVM cannot infer that across the pointer
   // loads and stores which implement va_arg on both supported ABIs.
   for (Function &f : *module) {
-    if (f.isDeclaration() || f.getSubprogram())
+    if (f.isDeclaration() || !f.getMetadata("vereda.linked.model"))
       continue;
     int ap = StringSwitch<int>(f.getName())
                  .Case("vsnprintf", 3)
