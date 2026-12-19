@@ -2,8 +2,10 @@
 #include "ir/callee.h"
 
 #include "analysis/global_pointer_slots.h"
+#include <cctype>
 #include <deque>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
@@ -14,206 +16,7 @@ using namespace llvm;
 
 namespace vereda::analysis {
 using Offsets = SmallVector<uint64_t, 4>;
-using Target = Andersen::Target;
-
-// Each SSA pointer and each addressed field has a node. A store *p = q
-// installs q -> field for every target of p. A load q = *p installs the
-// reverse direction. New edges replay old facts, new facts visit all edges.
-// Cells start empty: this graph proposes positive facts only. Unknown
-// calls, byte copies and type punning can invalidate any proposal.
-struct Andersen::Graph {
-  struct Node {
-    SmallSetVector<Target, 4> facts;
-    SmallSetVector<unsigned, 4> copies;
-    SmallVector<unsigned, 2> loads, stores;
-    SmallVector<std::pair<unsigned, Offsets>, 2> shifts;
-  };
-
-  const DataLayout &dl;
-  std::deque<Node> nodes;
-  DenseMap<const Value *, unsigned> values;
-  DenseMap<Target, unsigned> fields;
-  SmallVector<std::pair<unsigned, Target>, 32> pending;
-  SmallVector<const Value *, 32> expressions;
-  bool exhausted = false;
-  unsigned changes = 0;
-
-  // Bound total graph growth as well as each individual points-to set.
-  // An exhausted run offers no candidates, even from already visited nodes.
-  bool limit() {
-    exhausted |= ++changes > 1000000;
-    return exhausted;
-  }
-
-  unsigned make() {
-    nodes.emplace_back();
-    return nodes.size() - 1;
-  }
-
-  unsigned value(const Value *v) {
-    auto [it, fresh] = values.try_emplace(v);
-    if (fresh) {
-      it->second = make();
-      expressions.push_back(v);
-    }
-    return it->second;
-  }
-
-  unsigned field(Target at) {
-    auto [it, fresh] = fields.try_emplace(at);
-    if (fresh)
-      it->second = make();
-    return it->second;
-  }
-
-  void add(unsigned id, Target point) {
-    if (!nodes[id].facts.insert(point))
-      return;
-    if (limit() || nodes[id].facts.size() > 64) {
-      exhausted = true;
-      return;
-    }
-    pending.emplace_back(id, point);
-  }
-
-  void copy(unsigned src, unsigned dst) {
-    if (src == dst || !nodes[src].copies.insert(dst) || limit())
-      return;
-    for (Target t : nodes[src].facts)
-      add(dst, t);
-  }
-
-  void solve() {
-    while (!pending.empty() && !exhausted) {
-      auto [id, t] = pending.pop_back_val();
-      Node &n = nodes[id];
-      for (unsigned dst : n.copies)
-        add(dst, t);
-      if (!t.first)
-        continue;
-      for (auto &[dst, deltas] : n.shifts)
-        for (uint64_t delta : deltas)
-          add(dst, {t.first, APInt(64, t.second + delta)
-                                 .zextOrTrunc(dl.getPointerSizeInBits()).getZExtValue()});
-      if (n.loads.empty() && n.stores.empty())
-        continue;
-      unsigned cell = field(t);
-      for (unsigned dst : n.loads)
-        copy(cell, dst);
-      for (unsigned src : n.stores)
-        copy(src, cell);
-    }
-  }
-
-  void initializer(const GlobalVariable *g) {
-    if (!g->hasInitializer())
-      return;
-    SmallVector<std::pair<const Constant *, uint64_t>, 8> todo{{g->getInitializer(), 0}};
-    while (!todo.empty() && !exhausted) {
-      auto [c, off] = todo.pop_back_val();
-      Type *ty = c->getType();
-      if (ty->isPointerTy()) {
-        copy(value(c), field({g, off}));
-      } else if (isa<ConstantArray, ConstantStruct>(c) && ty->isSized() &&
-                 !dl.getTypeAllocSize(ty).isScalable()) {
-        auto *st = dyn_cast<StructType>(ty);
-        for (unsigned i = 0; i < c->getNumOperands(); ++i) {
-          if (limit())
-            return;
-          auto *child = cast<Constant>(c->getOperand(i));
-          uint64_t at = st ? dl.getStructLayout(st)->getElementOffset(i).getFixedValue()
-                           : i * dl.getTypeAllocSize(child->getType()).getFixedValue();
-          todo.emplace_back(child, off + at);
-        }
-      }
-    }
-  }
-
-  void expression(const Value *v) {
-    unsigned dst = value(v);
-    if (isa<GlobalValue, AllocaInst>(v)) {
-      add(dst, {v, 0});
-      if (auto *g = dyn_cast<GlobalVariable>(v))
-        initializer(g);
-    } else if (isa<ConstantPointerNull>(v)) {
-      add(dst, {nullptr, 0});
-    } else if (auto *g = dyn_cast<GEPOperator>(v)) {
-      auto ds = pointerOffsets(*g, dl);
-      if (!ds.empty())
-        nodes[value(g->getPointerOperand())].shifts.emplace_back(dst, std::move(ds));
-    } else if (auto *phi = dyn_cast<PHINode>(v)) {
-      for (const Value *incoming : phi->incoming_values())
-        copy(value(incoming), dst);
-    } else if (auto *s = dyn_cast<SelectInst>(v)) {
-      copy(value(s->getTrueValue()), dst);
-      copy(value(s->getFalseValue()), dst);
-    } else if (auto *l = dyn_cast<LoadInst>(v)) {
-      nodes[value(l->getPointerOperand())].loads.push_back(dst);
-    }
-  }
-
-  explicit Graph(const Function &entry) : dl(entry.getParent()->getDataLayout()) {
-    SmallSetVector<const Function *, 8> functions;
-    functions.insert(&entry);
-    DenseMap<const Function *, unsigned> returns;
-    auto result = [&](const Function *f) {
-      auto [it, fresh] = returns.try_emplace(f);
-      if (fresh)
-        it->second = make();
-      return it->second;
-    };
-    for (unsigned i = 0; i < functions.size(); ++i) {
-      const Function *f = functions[i];
-      for (const Instruction &inst : instructions(f)) {
-        if (limit())
-          return;
-        if (inst.getType()->isPointerTy())
-          value(&inst);
-        if (auto *s = dyn_cast<StoreInst>(&inst)) {
-          if (s->getValueOperand()->getType()->isPointerTy())
-            nodes[value(s->getPointerOperand())].stores.push_back(value(s->getValueOperand()));
-        } else if (auto *ret = dyn_cast<ReturnInst>(&inst)) {
-          if (f->getReturnType()->isPointerTy())
-            copy(value(ret->getReturnValue()), result(f));
-        } else if (auto *call = dyn_cast<CallBase>(&inst)) {
-          auto *callee = ir::calledFunction(*call);
-          if (!callee)
-            continue;
-          if (callee->isDeclaration()) {
-            if (inst.getType()->isPointerTy() &&
-                (callee->getName() == "malloc" || callee->getName() == "calloc")) {
-              add(value(call), {call, 0});
-              add(value(call), {nullptr, 0});
-            }
-            continue;
-          }
-          functions.insert(callee);
-          for (const Argument &arg : callee->args())
-            if (arg.getType()->isPointerTy())
-              if (auto *actual = ir::calledArgument(*call, arg))
-                copy(value(actual), value(&arg));
-          if (inst.getType()->isPointerTy() && callee->getReturnType() == inst.getType())
-            copy(result(callee), value(call));
-        }
-      }
-    }
-    while (!expressions.empty() && !exhausted)
-      expression(expressions.pop_back_val());
-    solve();
-  }
-};
-
-Andersen::Andersen(const Function &entry) : entry(entry) {}
-Andersen::~Andersen() = default;
-
-ArrayRef<Target> Andersen::hints(const Value *pointer) {
-  if (!graph)
-    graph = std::make_unique<Graph>(entry);
-  auto it = graph->values.find(pointer);
-  if (graph->exhausted || it == graph->values.end())
-    return {};
-  return graph->nodes[it->second].facts.getArrayRef();
-}
+using Target = PointsTo::Target;
 
 namespace {
 bool isHeapAllocName(StringRef name) {
@@ -269,28 +72,46 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
 }
 } // namespace
 
+// Single whole-program inclusion-based pointer graph serving both sound
+// may-points-to queries (PointsTo) and field-sensitive invariant hints
+// (Andersen). Each object has a sound whole-object summary cell receiving all
+// stores, plus per-offset field cells when pointer offsets are constant and
+// aligned. Symbolic offsets, unaligned stores, byte copies and escapes
+// collapse an object so its field cells also read from its summary cell.
 struct PointsTo::Graph {
   struct Node {
     SmallSetVector<const Value *, 4> objects;
+    SmallSetVector<Target, 4> facts;
     SmallSetVector<unsigned, 4> copies;
+    SmallSetVector<unsigned, 4> objCopies;
     SmallVector<unsigned, 2> loads, stores;
+    SmallVector<std::pair<unsigned, Offsets>, 2> shifts;
     SmallVector<const CallBase *, 2> indirectCalls;
     SmallVector<std::pair<const CallBase *, unsigned>, 2> threadStarts;
     bool unknown = false;
     bool escaped = false;
+    bool unknownOffset = false;
+    bool factsOverflow = false;
   };
 
+  const DataLayout &dl;
+  unsigned ptrBits;
+  uint64_t ptrSize;
   std::deque<Node> nodes;
   DenseMap<const Value *, unsigned> values;
   DenseMap<const Value *, unsigned> cells;
+  DenseMap<Target, unsigned> fields;
+  DenseMap<const Value *, SmallVector<unsigned, 4>> objectFields;
+  DenseSet<const Value *> collapsed;
   SmallSetVector<const Function *, 16> functions;
   DenseMap<const Function *, unsigned> returns;
   SmallSetVector<const Value *, 16> escapedObjects;
   SmallVector<std::pair<unsigned, unsigned>, 8> memCopies;
-  SmallVector<const CallBase *, 8> opaqueCalls;
   SmallVector<const Value *, 32> pendingExprs;
   SmallVector<std::pair<unsigned, const Value *>, 32> pendingObjs;
+  SmallVector<std::pair<unsigned, Target>, 32> pendingFacts;
   SmallVector<unsigned, 16> pendingUnknown;
+  SmallVector<unsigned, 16> pendingUnknownOffset;
   SmallVector<unsigned, 16> pendingEscape;
   SmallVector<unsigned, 16> storedPtrNodes;
   unsigned escapedCell = 0;
@@ -324,6 +145,18 @@ struct PointsTo::Graph {
     return it->second;
   }
 
+  unsigned field(Target at) {
+    auto [it, fresh] = fields.try_emplace(at);
+    if (fresh) {
+      unsigned id = make();
+      it->second = id;
+      objectFields[at.first].push_back(id);
+      if (collapsed.contains(at.first))
+        copy(cell(at.first), id);
+    }
+    return it->second;
+  }
+
   unsigned result(const Function *f) {
     auto [it, fresh] = returns.try_emplace(f);
     if (fresh)
@@ -341,11 +174,33 @@ struct PointsTo::Graph {
     pendingObjs.emplace_back(id, obj);
   }
 
+  void addFact(unsigned id, Target point) {
+    if (point.first)
+      addObj(id, point.first);
+    if (nodes[id].factsOverflow || !nodes[id].facts.insert(point))
+      return;
+    if (limit())
+      return;
+    if (nodes[id].facts.size() > 64) {
+      nodes[id].factsOverflow = true;
+      markUnknownOffset(id);
+      return;
+    }
+    pendingFacts.emplace_back(id, point);
+  }
+
   void markUnknown(unsigned id) {
     if (nodes[id].unknown || limit())
       return;
     nodes[id].unknown = true;
     pendingUnknown.push_back(id);
+  }
+
+  void markUnknownOffset(unsigned id) {
+    if (nodes[id].unknownOffset || limit())
+      return;
+    nodes[id].unknownOffset = true;
+    pendingUnknownOffset.push_back(id);
   }
 
   void escapeNode(unsigned id) {
@@ -355,9 +210,22 @@ struct PointsTo::Graph {
     pendingEscape.push_back(id);
   }
 
+  void collapseObject(const Value *obj) {
+    if (!obj || !collapsed.insert(obj).second || limit())
+      return;
+    unsigned c = cell(obj);
+    auto it = objectFields.find(obj);
+    if (it != objectFields.end()) {
+      SmallVector<unsigned, 4> fs = it->second;
+      for (unsigned f : fs)
+        copy(c, f);
+    }
+  }
+
   void escapeObject(const Value *obj) {
     if (!obj || !escapedObjects.insert(obj) || limit())
       return;
+    collapseObject(obj);
     addObj(escapedCell, obj);
     unsigned c = cell(obj);
     copy(c, escapedCell);
@@ -365,13 +233,26 @@ struct PointsTo::Graph {
     markUnknown(c);
   }
 
-  void copy(unsigned src, unsigned dst) {
-    if (src == dst || !nodes[src].copies.insert(dst) || limit())
+  void copyObj(unsigned src, unsigned dst) {
+    if (src == dst || !nodes[src].objCopies.insert(dst) || limit())
       return;
     for (const Value *obj : nodes[src].objects)
       addObj(dst, obj);
     if (nodes[src].unknown)
       markUnknown(dst);
+  }
+
+  void copy(unsigned src, unsigned dst) {
+    if (src == dst || !nodes[src].copies.insert(dst) || limit())
+      return;
+    for (const Value *obj : nodes[src].objects)
+      addObj(dst, obj);
+    for (Target t : nodes[src].facts)
+      addFact(dst, t);
+    if (nodes[src].unknown)
+      markUnknown(dst);
+    if (nodes[src].unknownOffset)
+      markUnknownOffset(dst);
   }
 
   void wireDirectCall(const CallBase &call, const Function *callee) {
@@ -434,12 +315,15 @@ struct PointsTo::Graph {
       return;
     }
     if (isHeapAllocName(name) && call.getType()->isPointerTy()) {
-      addObj(value(&call), &call);
+      unsigned dst = value(&call);
+      addFact(dst, {&call, 0});
+      addFact(dst, {nullptr, 0});
       return;
     }
     if (name == "realloc" && call.getType()->isPointerTy() && call.arg_size() >= 1) {
       unsigned dst = value(&call);
-      addObj(dst, &call);
+      addFact(dst, {&call, 0});
+      addFact(dst, {nullptr, 0});
       if (call.getArgOperand(0)->getType()->isPointerTy()) {
         unsigned src = value(call.getArgOperand(0));
         copy(src, dst);
@@ -475,6 +359,7 @@ struct PointsTo::Graph {
         unsigned unknownVal = make();
         markUnknown(unknownVal);
         nodes[slotNode].stores.push_back(unknownVal);
+        markUnknownOffset(slotNode);
         if (nodes[slotNode].unknown)
           escapeNode(unknownVal);
       }
@@ -486,16 +371,24 @@ struct PointsTo::Graph {
   }
 
   void scanConstant(const Constant *c, const GlobalVariable *owner) {
-    SmallVector<const Constant *, 8> todo{c};
+    SmallVector<std::pair<const Constant *, std::optional<uint64_t>>, 8> todo{{c, 0}};
     while (!todo.empty() && !exhausted) {
-      const Constant *cur = todo.pop_back_val();
+      auto [cur, off] = todo.pop_back_val();
       if (limit())
         return;
-      if (cur->getType()->isPointerTy()) {
-        if (owner)
-          copy(value(cur), cell(owner));
-        else
-          value(cur);
+      Type *ty = cur->getType();
+      if (ty->isPointerTy()) {
+        unsigned src = value(cur);
+        if (owner) {
+          copy(src, cell(owner));
+          if (off) {
+            copy(src, field({owner, *off}));
+            if (ptrSize && (*off % ptrSize) != 0)
+              collapseObject(owner);
+          } else {
+            collapseObject(owner);
+          }
+        }
         continue;
       }
       if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
@@ -504,22 +397,37 @@ struct PointsTo::Graph {
           continue;
         }
       }
+      if (off && isa<ConstantArray, ConstantStruct>(cur) && ty->isSized() &&
+          !dl.getTypeAllocSize(ty).isScalable()) {
+        auto *st = dyn_cast<StructType>(ty);
+        for (unsigned i = 0; i < cur->getNumOperands(); ++i) {
+          if (limit())
+            return;
+          auto *child = cast<Constant>(cur->getOperand(i));
+          uint64_t at = st ? dl.getStructLayout(st)->getElementOffset(i).getFixedValue()
+                           : i * dl.getTypeAllocSize(child->getType()).getFixedValue();
+          todo.emplace_back(child, *off + at);
+        }
+        continue;
+      }
       for (unsigned i = 0; i < cur->getNumOperands(); ++i)
         if (auto *child = dyn_cast<Constant>(cur->getOperand(i)))
-          todo.push_back(child);
+          todo.emplace_back(child, std::nullopt);
     }
   }
 
   void scanExpression(const Value *v) {
     unsigned dst = value(v);
-    if (isa<ConstantPointerNull>(v))
+    if (isa<ConstantPointerNull>(v)) {
+      addFact(dst, {nullptr, 0});
       return;
+    }
     if (isa<UndefValue, PoisonValue>(v)) {
       markUnknown(dst);
       return;
     }
     if (auto *g = dyn_cast<GlobalVariable>(v)) {
-      addObj(dst, g);
+      addFact(dst, {g, 0});
       if (g->hasInitializer() && !g->isExternallyInitialized()) {
         scanConstant(g->getInitializer(), g);
       } else {
@@ -528,11 +436,25 @@ struct PointsTo::Graph {
       return;
     }
     if (isa<Function, AllocaInst>(v)) {
-      addObj(dst, v);
+      addFact(dst, {v, 0});
       return;
     }
     if (auto *gep = dyn_cast<GEPOperator>(v)) {
-      copy(value(gep->getPointerOperand()), dst);
+      unsigned src = value(gep->getPointerOperand());
+      copyObj(src, dst);
+      auto ds = pointerOffsets(*gep, dl);
+      if (!ds.empty()) {
+        for (Target t : nodes[src].facts)
+          if (t.first)
+            for (uint64_t delta : ds)
+              addFact(dst, {t.first, APInt(64, t.second + delta)
+                                         .zextOrTrunc(ptrBits).getZExtValue()});
+        if (nodes[src].unknownOffset)
+          markUnknownOffset(dst);
+        nodes[src].shifts.emplace_back(dst, std::move(ds));
+      } else {
+        markUnknownOffset(dst);
+      }
       return;
     }
     if (auto *op = dyn_cast<Operator>(v)) {
@@ -569,8 +491,14 @@ struct PointsTo::Graph {
       nodes[p].loads.push_back(dst);
       if (nodes[p].unknown)
         markUnknown(dst);
-      for (const Value *obj : nodes[p].objects)
-        copy(cell(obj), dst);
+      if (nodes[p].unknownOffset || nodes[p].unknown) {
+        for (const Value *obj : nodes[p].objects)
+          copy(cell(obj), dst);
+      } else {
+        for (Target t : nodes[p].facts)
+          if (t.first)
+            copy(field(t), dst);
+      }
       return;
     }
     if (isa<Argument, CallBase>(v))
@@ -578,6 +506,26 @@ struct PointsTo::Graph {
     // Any other pointer-producing instruction (e.g., extractvalue from aggregate
     // load) conservatively yields unknown.
     markUnknown(dst);
+  }
+
+  void wireStore(unsigned ptrNode, unsigned src) {
+    nodes[ptrNode].stores.push_back(src);
+    storedPtrNodes.push_back(src);
+    if (hasIntToPtr || nodes[ptrNode].unknown)
+      escapeNode(src);
+    bool unknownOff = nodes[ptrNode].unknownOffset || nodes[ptrNode].unknown;
+    for (const Value *obj : nodes[ptrNode].objects) {
+      copy(src, cell(obj));
+      if (unknownOff)
+        collapseObject(obj);
+    }
+    for (Target t : nodes[ptrNode].facts) {
+      if (!t.first)
+        continue;
+      copy(src, field(t));
+      if (ptrSize && (t.second % ptrSize) != 0)
+        collapseObject(t.first);
+    }
   }
 
   void scanFunction(const Function *f) {
@@ -598,15 +546,7 @@ struct PointsTo::Graph {
         const Value *val = s->getValueOperand();
         unsigned ptrNode = value(s->getPointerOperand());
         if (val->getType()->isPointerTy()) {
-          unsigned src = value(val);
-          nodes[ptrNode].stores.push_back(src);
-          storedPtrNodes.push_back(src);
-          if (hasIntToPtr)
-            escapeNode(src);
-          if (nodes[ptrNode].unknown)
-            escapeNode(src);
-          for (const Value *obj : nodes[ptrNode].objects)
-            copy(src, cell(obj));
+          wireStore(ptrNode, value(val));
         } else if (val->getType()->isAggregateType()) {
           // Aggregate stores may contain pointer fields.
           escapeNode(ptrNode);
@@ -617,28 +557,21 @@ struct PointsTo::Graph {
           unsigned valNode = value(rmw->getValOperand());
           unsigned dstNode = value(rmw);
           nodes[ptrNode].loads.push_back(dstNode);
-          nodes[ptrNode].stores.push_back(valNode);
-          storedPtrNodes.push_back(valNode);
-          if (nodes[ptrNode].unknown) {
+          if (nodes[ptrNode].unknown)
             markUnknown(dstNode);
-            escapeNode(valNode);
+          if (nodes[ptrNode].unknownOffset || nodes[ptrNode].unknown) {
+            for (const Value *obj : nodes[ptrNode].objects)
+              copy(cell(obj), dstNode);
+          } else {
+            for (Target t : nodes[ptrNode].facts)
+              if (t.first)
+                copy(field(t), dstNode);
           }
-          for (const Value *obj : nodes[ptrNode].objects) {
-            copy(cell(obj), dstNode);
-            copy(valNode, cell(obj));
-          }
+          wireStore(ptrNode, valNode);
         }
       } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-        if (cx->getNewValOperand()->getType()->isPointerTy()) {
-          unsigned ptrNode = value(cx->getPointerOperand());
-          unsigned valNode = value(cx->getNewValOperand());
-          nodes[ptrNode].stores.push_back(valNode);
-          storedPtrNodes.push_back(valNode);
-          if (nodes[ptrNode].unknown)
-            escapeNode(valNode);
-          for (const Value *obj : nodes[ptrNode].objects)
-            copy(valNode, cell(obj));
-        }
+        if (cx->getNewValOperand()->getType()->isPointerTy())
+          wireStore(value(cx->getPointerOperand()), value(cx->getNewValOperand()));
       } else if (auto *ret = dyn_cast<ReturnInst>(&inst)) {
         if (f->getReturnType()->isPointerTy())
           copy(value(ret->getReturnValue()), result(f));
@@ -662,7 +595,10 @@ struct PointsTo::Graph {
     }
   }
 
-  explicit Graph(const Function &entry) {
+  explicit Graph(const Function &entry)
+      : dl(entry.getParent()->getDataLayout()),
+        ptrBits(dl.getPointerSizeInBits()),
+        ptrSize(dl.getPointerSize()) {
     escapedCell = make();
     markUnknown(escapedCell);
     functions.insert(&entry);
@@ -694,10 +630,31 @@ struct PointsTo::Graph {
           escapeObject(obj);
         progress = true;
       }
+      while (!pendingUnknownOffset.empty() && !exhausted) {
+        unsigned id = pendingUnknownOffset.pop_back_val();
+        Node &n = nodes[id];
+        for (unsigned dst : n.copies)
+          markUnknownOffset(dst);
+        for (auto &[dst, deltas] : n.shifts)
+          markUnknownOffset(dst);
+        if (!n.loads.empty() || !n.stores.empty()) {
+          SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
+          for (const Value *obj : objs) {
+            if (!n.stores.empty())
+              collapseObject(obj);
+            unsigned c = cell(obj);
+            for (unsigned dst : n.loads)
+              copy(c, dst);
+          }
+        }
+        progress = true;
+      }
       while (!pendingUnknown.empty() && !exhausted) {
         unsigned id = pendingUnknown.pop_back_val();
         Node &n = nodes[id];
         for (unsigned dst : n.copies)
+          markUnknown(dst);
+        for (unsigned dst : n.objCopies)
           markUnknown(dst);
         for (unsigned dst : n.loads)
           markUnknown(dst);
@@ -707,6 +664,40 @@ struct PointsTo::Graph {
           handleOpaqueCall(*call);
         for (auto [call, argNode] : n.threadStarts)
           escapeNode(argNode);
+        if (!n.loads.empty() || !n.stores.empty()) {
+          SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
+          for (const Value *obj : objs) {
+            if (!n.stores.empty())
+              collapseObject(obj);
+            unsigned c = cell(obj);
+            for (unsigned dst : n.loads)
+              copy(c, dst);
+          }
+        }
+        progress = true;
+      }
+      while (!pendingFacts.empty() && !exhausted) {
+        auto [id, t] = pendingFacts.pop_back_val();
+        Node &n = nodes[id];
+        for (unsigned dst : n.copies)
+          addFact(dst, t);
+        if (!t.first) {
+          progress = true;
+          continue;
+        }
+        for (auto &[dst, deltas] : n.shifts)
+          for (uint64_t delta : deltas)
+            addFact(dst, {t.first, APInt(64, t.second + delta)
+                                       .zextOrTrunc(ptrBits).getZExtValue()});
+        if (!n.loads.empty() || !n.stores.empty()) {
+          unsigned f = field(t);
+          for (unsigned dst : n.loads)
+            copy(f, dst);
+          for (unsigned src : n.stores)
+            copy(src, f);
+          if (!n.stores.empty() && ptrSize && (t.second % ptrSize) != 0)
+            collapseObject(t.first);
+        }
         progress = true;
       }
       while (!pendingObjs.empty() && !exhausted) {
@@ -714,12 +705,19 @@ struct PointsTo::Graph {
         Node &n = nodes[id];
         for (unsigned dst : n.copies)
           addObj(dst, obj);
+        for (unsigned dst : n.objCopies)
+          addObj(dst, obj);
         if (n.escaped)
           escapeObject(obj);
         if (!n.loads.empty() || !n.stores.empty()) {
           unsigned c = cell(obj);
-          for (unsigned dst : n.loads)
-            copy(c, dst);
+          bool unknownOff = n.unknownOffset || n.unknown;
+          if (unknownOff) {
+            if (!n.stores.empty())
+              collapseObject(obj);
+            for (unsigned dst : n.loads)
+              copy(c, dst);
+          }
           for (unsigned src : n.stores)
             copy(src, c);
         }
@@ -741,8 +739,10 @@ struct PointsTo::Graph {
       // Propagate memcpy / memmove / realloc cell-to-cell copies.
       for (auto [dst, src] : memCopies) {
         if (nodes[src].unknown) {
-          for (const Value *dObj : nodes[dst].objects)
+          for (const Value *dObj : nodes[dst].objects) {
+            collapseObject(dObj);
             markUnknown(cell(dObj));
+          }
         }
         if (nodes[dst].unknown) {
           for (const Value *sObj : nodes[src].objects)
@@ -750,6 +750,7 @@ struct PointsTo::Graph {
         }
         for (const Value *sObj : nodes[src].objects)
           for (const Value *dObj : nodes[dst].objects) {
+            collapseObject(dObj);
             unsigned sc = cell(sObj), dc = cell(dObj);
             if (sc != dc && !nodes[sc].copies.contains(dc)) {
               copy(sc, dc);
@@ -794,6 +795,27 @@ bool PointsTo::escaped(const Value *object) const {
   if (!valid() || !object)
     return true;
   return graph->escapedObjects.contains(object);
+}
+
+ArrayRef<Target> PointsTo::hints(const Value *pointer) const {
+  if (!valid() || !pointer)
+    return {};
+  auto it = graph->values.find(pointer);
+  if (it == graph->values.end())
+    return {};
+  const auto &n = graph->nodes[it->second];
+  if (n.factsOverflow)
+    return {};
+  return n.facts.getArrayRef();
+}
+
+Andersen::Andersen(const Function &entry) : entry(entry) {}
+Andersen::~Andersen() = default;
+
+ArrayRef<Target> Andersen::hints(const Value *pointer) {
+  if (!pt)
+    pt = std::make_unique<PointsTo>(entry);
+  return pt->hints(pointer);
 }
 
 } // namespace vereda::analysis
