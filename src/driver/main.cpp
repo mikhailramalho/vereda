@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/cycle_inputs.h"
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
@@ -7,6 +8,7 @@
 #include "analysis/source_invariant.h"
 #include "analysis/recurrences.h"
 #include "analysis/reachability.h"
+#include "analysis/state_closure.h"
 #include "analysis/race.h"
 #include "analysis/thread_invariant.h"
 #include "checks/checks.h"
@@ -606,7 +608,8 @@ enum class LassoResult { Open, Finished, Proven };
 // This reachable walk shares neither terms nor hypotheses with the original
 // proof. Only a satisfiable NonTermination claim can change its answer.
 static LassoResult checkedLasso(Function &fn, unsigned bound,
-                                 std::unique_ptr<BMCState> &state) {
+                                 std::unique_ptr<BMCState> &state,
+                                 ArrayRef<uint64_t> inputs = {}) {
   if (!state || !state->resumable()) {
     auto created = vereda::solver::create(solverKind, true);
     if (!created) {
@@ -615,6 +618,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
     }
     state = std::make_unique<BMCState>(std::move(*created), fn);
     vereda::walker::Options options;
+    options.cycleInputs = inputs;
     options.property = Property::Termination;
     options.showIterations = false;
     options.summarise = false;
@@ -1518,7 +1522,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   };
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
-                         vereda::walker::usesSynchronization(*fn.getParent()));
+                         vereda::walker::needsMutexLedger(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -2174,7 +2178,7 @@ static int run(int argc, char **argv) {
   // proof copy. This preserves the sequential simplifications available
   // before mutex modeling, without assuming that a lock can always return.
   if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
-      !vereda::ir::needsThreadModel(**module) && vereda::walker::usesSynchronization(**module)) {
+      !vereda::ir::needsThreadModel(**module) && vereda::walker::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
         f && vereda::walker::eraseTotalSynchronization(*f))
@@ -2336,6 +2340,21 @@ static int run(int argc, char **argv) {
           checkedUnavailable = true;
           return false;
         }
+        if (!unwind.getNumOccurrences() && loopBounds.empty() && callbackRefusal.empty() &&
+            !fn->hasFnAttribute("vereda.recurrent.restricted")) {
+          Function &candidate = *checkedModule->getFunction(entry);
+          auto inputs = vereda::analysis::cycleInputs(candidate, maxKStep);
+          if (!inputs.empty()) {
+            progress("Replaying a candidate input cycle");
+            std::unique_ptr<BMCState> replay;
+            if (checkedLasso(candidate, inputs.size(), replay, inputs) == LassoResult::Proven) {
+              results();
+              outs() << "\nVERIFICATION FAILED\n";
+              svcomp("FALSE_TERMINATION");
+              return true;
+            }
+          }
+        }
         if (dumpIRToo)
           dump("ir-lasso.ll", [&](raw_ostream &os) { checkedModule->print(os, nullptr); });
       }
@@ -2358,6 +2377,20 @@ static int run(int argc, char **argv) {
     }
   };
 
+  if (fn->hasFnAttribute("vereda.recurrent.restricted") &&
+      property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
+    // One short, independent search on the restricted graph. An open
+    // bound contributes no evidence to the original termination query.
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    checkedUnavailable = false;
+    // Allow a full traversal of the promoted cells and a header revisit.
+    bool array = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString() == "array";
+    if (bound && addFalse(std::min(bound, array ? vereda::ir::recurrentArrayLimit + 1 : 2u)))
+      return finish(1);
+    checkedUnavailable = true;
+    checkedState.reset();
+    checkedModule.reset();
+  }
   // A short cycle can bypass every opaque call. Only a checked repeated
   // state on the restricted copy can change the original UNKNOWN verdict.
   if (!callbackRefusal.empty()) {
@@ -2407,6 +2440,7 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc chooses the bound and checks it\n";
     return ErrorExit;
   }
+  std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
   if (property == Property::UnreachCall && !multiProperty &&
@@ -2419,6 +2453,12 @@ static int run(int argc, char **argv) {
         *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
+    if (proof == Exclusion::None && sequentialInduction && defaultLimit && incrementalBMC &&
+        vereda::analysis::stateClosure(*fn, closureProposals)) {
+      results();
+      info() << "Finite loop state closure excludes all error calls\n";
+      return finish(successful());
+    }
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
       for (const auto *site : unknownTargets)
         vereda::util::warning("call through a pointer to no function of the program at " +
@@ -2491,6 +2531,8 @@ static int run(int argc, char **argv) {
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  for (auto &c : closureProposals)
+    candidates.list.push_back(std::move(c));
   if (sequentialInduction && !invariantMarkers.empty()) {
     size_t before = candidates.list.size();
     for (const auto &spec : invariantMarkers) {

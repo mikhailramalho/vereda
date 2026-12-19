@@ -21,6 +21,8 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
+bool needsMutexLedger(const llvm::Module &module);
+// Includes sequential barriers that can block without a ledger.
 bool usesSynchronization(const llvm::Module &module);
 // Replace mutex calls only after proving every reachable call completes and
 // its return value is fixed by a global NORMAL-mutex ownership invariant.
@@ -119,6 +121,7 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &cand
                                                encode::Terms &terms);
 
 struct Options {
+
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable
   bool unwindingAssertions = true; // check the bound instead of assuming it
   bool forceMallocSuccess = false; // malloc never returns null
@@ -194,6 +197,9 @@ struct Options {
   // requests for a checked proof, never NonTermination claims.
   std::vector<encode::Term> *checkedLassoCandidates = nullptr;
   bool *checkedLassoIncomplete = nullptr;
+  // Only consumed by a private non-termination replay.
+  llvm::ArrayRef<uint64_t> cycleInputs;
+
   // Range observations for witness proposals and entry guards for provenance.
   analysis::WitnessRanges *witnessRanges = nullptr;
   std::map<const llvm::BasicBlock *, encode::Term> *reachedHeaders = nullptr;

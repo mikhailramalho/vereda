@@ -1,7 +1,7 @@
 ; RUN: --property termination --unwind 4
-; EXPECT: ^UNKNOWN$
+; EXPECT: ^FALSE_TERMINATION$
 ; EXPECT-NOT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; EXPECT: repeated loop-header state
 ; The discarded result tests the audit before IR preparation erases it.
 define i32 @main() {
 entry:

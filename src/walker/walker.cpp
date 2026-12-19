@@ -100,15 +100,21 @@ static bool argumentMemoryModel(const Function &root) {
   return visit(root);
 }
 
-bool usesSynchronization(const llvm::Module &module) {
+bool needsMutexLedger(const llvm::Module &module) {
   // A single thread still needs the synchronization ledger for mutex calls.
   return any_of(module, [](const Function &f) {
     return f.isDeclaration() && !f.use_empty() &&
            (f.getName().starts_with("pthread_mutex_") ||
             f.getName().starts_with("pthread_mutexattr_") ||
-            f.getName() == "__vereda_mutex_init" ||
-            f.getName() == "__vereda_sync_barrier_block");
+            f.getName() == "__vereda_mutex_init");
   });
+}
+
+bool usesSynchronization(const llvm::Module &module) {
+  // A barrier can block a structural termination proof. Its sequential
+  // model stores the count in memory and needs no mutex ledger.
+  auto *block = module.getFunction("__vereda_sync_barrier_block");
+  return (block && block->isDeclaration() && !block->use_empty()) || needsMutexLedger(module);
 }
 
 
@@ -679,7 +685,7 @@ public:
     // A summary writes the whole array at once, which another thread could
     // see half written.
     threads = (opts.deadlockCheck || ir::needsThreadModel(m)) && !opts.sequentialThreadPrefix;
-    mutexOnly = !threads && usesSynchronization(m) && !opts.sequentialThreadPrefix;
+    mutexOnly = !threads && needsMutexLedger(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -4466,7 +4472,7 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // An external pointer cannot acquire an object's ID through a private
+    // An external pointer cannot acquire an object's ID through a nonescaping
     // global, function or descriptor that is itself only retained by
     // llvm.compiler.used. Follow unique initializer uses to the retention
     // list. A shared aggregate or a runtime user breaks the proof, as does
@@ -4477,7 +4483,9 @@ private:
       for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
         if (auto *g = dyn_cast<GlobalObject>(at)) {
           auto *var = dyn_cast<GlobalVariable>(g);
-          if (!g->hasLocalLinkage() || (var && var->isExternallyInitialized())) break;
+          if (var ? !var->hasInitializer() || var->isExternallyInitialized()
+                  : !g->hasLocalLinkage())
+            break;
         } else if (!isa<ConstantAggregate>(at)) {
           break;
         }
@@ -5680,6 +5688,8 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
+      case Instruction::SRem:
+      case Instruction::URem:
       case Instruction::SDiv:
       case Instruction::UDiv:
         if (!ir::recurrentDivision(inst))
@@ -10248,7 +10258,9 @@ private:
         if (!(isa<AllocaInst>(slot) || isa<GlobalVariable>(slot))) return false;
         if (slots.insert(slot).second) {
           if (auto *global = dyn_cast<GlobalVariable>(slot)) {
-            if (!global->hasLocalLinkage() || !global->hasInitializer()) return false;
+            // Linkage does not expose an address in the linked whole program.
+            // The use scan below must still prove that this defined slot cannot escape.
+            if (!global->hasInitializer() || global->isExternallyInitialized()) return false;
             pending.push_back(global->getInitializer());
           }
           for (User *user : slot->users()) {
@@ -11196,13 +11208,19 @@ private:
       // In a summarised iteration, element k of values fresh per iteration,
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
-      Term v =
-          summary ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
-                                      std::to_string(summary->nondets++),
-                                  s.mkArraySort(s.mkBVSort(summary->index.width()),
-                                                enc.sort(c.getType()))),
-                         summary->index)
-              : enc.fresh(c.getType(), nondet.tag, true);
+      Term v;
+      if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+        v = t.bv(opts.cycleInputs.front(), 32);
+        opts.cycleInputs = opts.cycleInputs.drop_front();
+      } else
+        v = summary
+                ? t.select(
+                      t.symbol(nondet.tag + "#" + std::to_string(summaryCount) +
+                                   "." + std::to_string(summary->nondets++),
+                               s.mkArraySort(s.mkBVSort(summary->index.width()),
+                                             enc.sort(c.getType()))),
+                      summary->index)
+                : enc.fresh(c.getType(), nondet.tag, true);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
@@ -11670,7 +11688,7 @@ private:
           is_contained<StringRef>(
               {"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
               plain);
-      if (libraryFormat)
+      if (libraryFormat || (!threads && attributeArgsOnly(c, *callee)))
         other = false;
       // A pointer it only reads through may still hold pointers it follows.
       SmallVector<Term, 8> written, read;
@@ -13213,6 +13231,29 @@ private:
         (name.consume_front("__") && name.consume_back("_chk"));
     return is_contained<StringRef>(
         {"vscanf", "vfscanf", "vsscanf", "vswprintf", "vwscanf", "vfwscanf", "vswscanf"}, name);
+  }
+
+  // POSIX barrier and condition attribute operations only access their
+  // arguments. Keep the ordinary havoc and alias checks for those pointers,
+  // including getter outputs. Mutex attributes have their own type ledger.
+  static bool attributeArgsOnly(const CallBase &c, const Function &callee) {
+    StringRef op = callee.getName();
+    bool cond = op.consume_front("pthread_condattr_");
+    if (!cond && !op.consume_front("pthread_barrierattr_"))
+      return false;
+    if (!callee.isDeclaration() || callee.isVarArg() ||
+        callee.getCallingConv() != CallingConv::C || c.getCallingConv() != CallingConv::C ||
+        c.getFunctionType() != callee.getFunctionType() || !c.getType()->isIntegerTy(32) ||
+        c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
+      return false;
+    if (op == "init" || op == "destroy")
+      return c.arg_size() == 1;
+    if (c.arg_size() != 2)
+      return false;
+    Type *arg = c.getArgOperand(1)->getType();
+    if (op == "getpshared" || (cond && op == "getclock"))
+      return arg->isPointerTy();
+    return (op == "setpshared" || (cond && op == "setclock")) && arg->isIntegerTy(32);
   }
 
   static bool writesOnlyLock(StringRef name) {

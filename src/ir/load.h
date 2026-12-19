@@ -11,6 +11,9 @@ namespace vereda::ir {
 
 struct WitnessBits;
 
+// Cap the scalar state and select chain added per runtime-sized array.
+inline constexpr unsigned recurrentArrayLimit = 8;
+
 // Select thread lowering and the matching walk, including main's key cleanup.
 bool needsThreadModel(const llvm::Module &module);
 

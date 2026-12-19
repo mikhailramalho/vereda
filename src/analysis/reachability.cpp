@@ -148,7 +148,7 @@ static bool unusedConstant(User *user) {
     if (auto *g = dyn_cast<GlobalVariable>(u)) {
       if (g->getName() == "llvm.compiler.used" && g->use_empty())
         continue;
-      if (!g->hasLocalLinkage() || !g->isConstant())
+      if (!g->hasInitializer() || g->isExternallyInitialized() || !g->isConstant())
         return false;
     } else if (!isa<ConstantAggregate>(u))
       return false;
@@ -261,7 +261,7 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
   GlobalVariable *descriptor = nullptr;
   uint64_t slot = 0;
   auto valid = [](GlobalVariable *g) {
-    return g && g->hasLocalLinkage() && g->hasDefinitiveInitializer() && !g->isThreadLocal() &&
+    return g && g->hasInitializer() && !g->isExternallyInitialized() && !g->isThreadLocal() &&
            !g->getAddressSpace() && !g->getName().starts_with("__vereda_");
   };
   if (seed) {
