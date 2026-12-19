@@ -21,12 +21,23 @@ creates fresh nondeterministic values.
 
 ## Correction
 
-The unchanged-guard shortcut now also requires that the body has introduced no
-fresh symbolic inputs. This is the same structural condition already used by
-the adjacent exact-count shortcut. Symbolic iterations keep the ordinary bound
-schedule, allowing the suffix summary when the nested bound is sufficient.
-Concrete iterations retain their shortcut. No condition depends on elapsed
-time or a guessed input value.
+The initial correction required an unchanged global symbol count. That was
+too broad: memory encoding can introduce auxiliary symbols during deterministic
+execution, and loops with summaries disabled can legitimately fold through
+fresh nondeterministic stores. Five folding regressions exposed this mistake.
+
+The summary attempt now communicates one specific refusal to the loop walker:
+a summary with nondeterministic body inputs was recognized, but the current
+bound cannot complete a nested loop. Only that deferred summary suppresses the
+unchanged-guard shortcut, preserving a suffix for a later bound. The matcher's
+existing nondeterminism flag describes calls in the audited body and callees;
+it does not count encoding symbols.
+
+Deterministic bodies retain folding. Induction walks and walks with summaries
+disabled do not set the deferral flag. Other summary refusal reasons also leave
+folding available. Once the nested bound suffices, the walker retries the
+remaining summary admission checks. No condition depends on elapsed time, a guessed input value,
+or the number of generated symbols.
 
 The symmetric disjunction folding remains intact. The guarded pointer graph,
 copy traversal, absolute-address metadata and summary lambdas are unchanged.
@@ -36,7 +47,7 @@ An earlier explanation treated the missing diagnostic as an obsolete test
 expectation. That was incorrect: dropping it removed the intended #1046
 coverage. Both regression files retain their exact original contents.
 
-## Final validation
+## Validation before folding-admission refinement
 
 The four original suffix replay cases pass at both pointer widths, with their
 summary-message expectations unchanged. A direct 64-bit run shows the summary
@@ -52,5 +63,23 @@ All 164 recorded FALSE verdict probes preserved their exact PR verdicts. The
 issue reproducer remains SUCCESSFUL. The four memcpy verifier runs passed,
 and sanitized native executions again matched both expectations at 16 and
 20 iterations.
+
+## Validation of refined folding admission
+
+The five folding regressions all failed with the blanket symbol-count check.
+With the specific summary deferral they all pass, preserving their bound-1
+and no-inductive-step expectations. The four original suffix replay runs also
+pass with their mandatory summary diagnostic. This focused run completed in
+5.29 seconds with nine passes.
+
+The named folding/summary/opaque/escape selection completed in 75.58 seconds
+under a 295-second limit: 726 selected cases, 685 executed passes, 41 skips,
+and zero failures. This includes all four memcpy runs and sanitized witness
+replay. No test headers or expected verdicts changed.
+
+All 188 recorded review configurations preserve their exact PR verdicts,
+including 164 FALSE cases and 24 TRUE cases. The issue reproducer remains
+SUCCESSFUL. The escape graph, provenance guards and symmetric disjunction
+folding are unchanged.
 
 Follow-up issues: none
