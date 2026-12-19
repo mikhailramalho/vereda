@@ -2,11 +2,16 @@
 
 The existing certificate already recognizes filtered exits and pointer-width
 indexed odd-stride scans. This change extends pointer recurrences to odd byte
-strides in either direction. Each stride permutes the finite ring of pointer
-offsets, so the fixed sentinel is eventually visited. The continuing edge must
-dominate the latch and exclude the sentinel value. This argument uses modular
-arithmetic and does not assume absence of signed overflow. As permitted by the
-termination property, accesses may be assumed in bounds.
+strides in either direction. The continuing edge must dominate the latch and
+exclude the sentinel value. The termination argument is the in-bounds
+assumption the termination property permits, not the sentinel: the pointer
+moves to a new address every trip, so it leaves any finite object after at
+most the object's size. A stride that skips the sentinel, or a reverse scan
+whose only zero lies above its start, is proved for the same reason (the
+program can only run on by reading out of bounds). The sentinel, provenance
+and write checks below narrow which loops are accepted; none of them is what
+makes the answer right. The argument does not assume absence of signed
+overflow.
 
 Caller provenance now follows byte offsets to the allocation, allowing reverse
 scans that start at its far end. A zero installed through byte offsets is a sentinel even at an interior

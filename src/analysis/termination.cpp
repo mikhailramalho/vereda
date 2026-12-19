@@ -888,9 +888,13 @@ static bool oddStride(PHINode &counter, BasicBlock *latch) {
          inc->getOperand(0) == &counter;
 }
 
-// An odd pointer stride visits every byte offset modulo pointer width,
-// including a fixed zero byte. A dominating branch rules
-// out the latter on every backedge, even after a previous scan.
+// The loop reads a byte through a pointer that moves by a nonzero constant
+// every trip, and a dominating branch leaves it on that byte being zero.
+// Under the termination property's in-bounds assumption the pointer cannot
+// stay inside one finite object forever, so the loop ends: the bound is the
+// object's size, not the sentinel. The sentinel and write checks below only
+// narrow which loops are accepted (they are not needed for soundness); a
+// sentinel the stride skips still terminates, by leaving the object.
 static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
   auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
   auto *f = header->getParent();
