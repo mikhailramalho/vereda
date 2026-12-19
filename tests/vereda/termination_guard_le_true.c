@@ -3,7 +3,7 @@
 // EXPECT: ^TRUE$
 // EXPECT-NOT: Walking
 // i <= n ends because the guard rules out n == INT_MAX (loops/sum01_bug02):
-// SCEV counts the loop once the exit test is i < n + 1.
+// the inclusive rank reaches INT_MAX if no earlier test exits.
 extern int __VERIFIER_nondet_int(void);
 
 int main(void) {
@@ -14,6 +14,3 @@ int main(void) {
     s++;
   return s;
 }
-// Vereda: unmet EXPECT: ^SCEV bounds every loop and no function recurses$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

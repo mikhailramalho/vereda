@@ -1552,7 +1552,7 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
     return dst->isIntegerTy(1) ? toBool(resize(mem.address(a), 1, false))
                                : resize(mem.address(a), dst->getIntegerBitWidth(), false);
   case Instruction::IntToPtr:
-    return mem.fromAddress(resize(a, mem.pointerBits(), false));
+    return mem.fromProgramAddress(resize(a, mem.pointerBits(), false));
   case Instruction::BitCast:
     if (src->isPointerTy() && dst->isPointerTy())
       return a;
