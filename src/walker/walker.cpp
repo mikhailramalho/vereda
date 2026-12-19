@@ -4381,7 +4381,7 @@ private:
     // program never calls __errno_location or otherwise exposes its address.
     if (isa<GlobalVariable>(v) && v->getName() == "__vereda_errno")
       return true;
-    // An external pointer cannot acquire an object's ID through a private
+    // An external pointer cannot acquire an object's ID through a nonescaping
     // descriptor that is itself only retained by llvm.compiler.used. Follow
     // unique initializer uses to the retention list. A shared aggregate or
     // a runtime user breaks the proof, as does linker retention (llvm.used).
@@ -4390,7 +4390,7 @@ private:
       const Value *at = root;
       for (unsigned depth = 0; depth < MaxCaptureUses && at->hasOneUse(); ++depth) {
         if (auto *g = dyn_cast<GlobalVariable>(at)) {
-          if (!g->hasLocalLinkage() || g->isExternallyInitialized()) break;
+          if (!g->hasInitializer() || g->isExternallyInitialized()) break;
         } else if (!isa<ConstantAggregate>(at)) {
           break;
         }
@@ -10161,7 +10161,9 @@ private:
         if (!(isa<AllocaInst>(slot) || isa<GlobalVariable>(slot))) return false;
         if (slots.insert(slot).second) {
           if (auto *global = dyn_cast<GlobalVariable>(slot)) {
-            if (!global->hasLocalLinkage() || !global->hasInitializer()) return false;
+            // Linkage does not expose an address in the linked whole program.
+            // The use scan below must still prove that this defined slot cannot escape.
+            if (!global->hasInitializer() || global->isExternallyInitialized()) return false;
             pending.push_back(global->getInitializer());
           }
           for (User *user : slot->users()) {

@@ -72,9 +72,9 @@ const GlobalVariable *stableCell(const LoadInst &load, const BasicBlock *header)
   if (!g || !load.isSimple() || g->getValueType() != load.getType() ||
       g->isThreadLocal() || g->isExternallyInitialized())
     return nullptr;
-  // A private object with no address uses or stores cannot be clobbered
+  // A defined object with no address uses or stores cannot be clobbered
   // even by an opaque call.
-  if (g->hasLocalLinkage() && all_of(g->users(), [](const User *u) {
+  if (g->hasInitializer() && all_of(g->users(), [](const User *u) {
         auto *read = dyn_cast<LoadInst>(u);
         return read && read->isSimple();
       }))
