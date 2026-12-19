@@ -1507,7 +1507,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
-               bool betweenRetries = false) {
+               bool betweenRetries = false, const APFloat *floatInput = nullptr) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
     if (stop.empty())
@@ -1553,6 +1553,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
       }
     } catch (const vereda::Unsupported &e) {
+      if (floatInput)
+        return BoundTooSmall;
       return walkUnknown(Twine("unsupported: ") + e.what());
     }
   }
@@ -1593,6 +1595,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      checkUninit,
                                      boundedUnrollLimit(bound),
                                      loopBounds};
+    walkOpts.floatInput = floatInput;
+    if (floatInput)
+      walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;
     if (property == Property::Termination && fn.hasFnAttribute("vereda.recurrent.checked")) {
@@ -1631,6 +1636,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     symbols = enc.symbolCount();
     if (e) {
       walked();
+      if (floatInput) {
+        consumeError(std::move(e));
+        return BoundTooSmall;
+      }
       if (threaded && property != Property::Termination) {
         std::string refusal = toString(std::move(e));
         info() << "Thread encoding unavailable: " << refusal
@@ -1698,6 +1707,19 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       *unwindsAt = least;
       return BoundTooSmall;
     }
+  }
+
+  // Candidate evaluation is never a proof of safety. Only an error check the
+  // fixed inputs leave open goes on to the ordinary solver and witness path;
+  // uninitialised pointers or unfolded memory can keep it symbolic.
+  if (floatInput && !llvm::any_of(checks, [&](const auto &c) {
+        return !c.isUnwinding() && !terms.isFalse(c.violated);
+      }))
+    return BoundTooSmall;
+  if (floatInput) {
+    SmallString<32> text;
+    floatInput->toString(text);
+    info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
   // Witness replay substitutes concrete indices in summarised trace terms.
@@ -1896,6 +1918,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
+  if (floatInput && (verdict.kind != vereda::solver::Verdict::Violated ||
+                     verdict.check->isUnwinding()))
+    return BoundTooSmall;
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))
@@ -2467,6 +2492,84 @@ static int run(int argc, char **argv) {
       info() << (proof == Exclusion::Invariant ? "Invariant global loads exclude all error calls\n"
                                               : "No reachable error calls\n");
       return finish(successful(scalarInvariants(*fn, facts, witnessBits)));
+    }
+  }
+  // Restrict probes to scalar numeric nondeterminism. Other input models
+  // retain their existing search. Constants include assumed interval ends.
+  std::vector<APFloat> floatInputs;
+  bool numericInputs = true, hasFloatInput = false;
+  std::vector<const fltSemantics *> inputSemantics;
+  for (auto &function : *fn->getParent())
+    for (auto &block : function)
+      for (auto &instruction : block) {
+        if (auto *call = dyn_cast<CallBase>(&instruction))
+          if (auto *callee = dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts()))
+            if (callee->getName().starts_with("__VERIFIER_nondet_")) {
+              auto *type = call->getType();
+              hasFloatInput |= type->isFloatingPointTy();
+              if (type->isFloatingPointTy() &&
+                  !llvm::is_contained(inputSemantics, &type->getFltSemantics()))
+                inputSemantics.push_back(&type->getFltSemantics());
+              // IR preparation's stand-ins for uninitialised memory are not
+              // inputs; a pointer one stays symbolic in the probe.
+              numericInputs &= type->isIntegerTy() || type->isFloatingPointTy() ||
+                               callee->getName().starts_with("__VERIFIER_nondet_uninitialised");
+            }
+      }
+  if (numericInputs && hasFloatInput && property == Property::UnreachCall &&
+      !multiProperty && !dumpSMTOnly && !vereda::ir::needsThreadModel(*fn->getParent())) {
+    auto add = [&](APFloat value) {
+      if (!llvm::any_of(floatInputs, [&](const APFloat &old) {
+            return &old.getSemantics() == &value.getSemantics() &&
+                   old.bitcastToAPInt() == value.bitcastToAPInt();
+          }))
+        floatInputs.push_back(value);
+    };
+    for (const auto *semantics : inputSemantics) {
+      for (bool negative : {false, true}) {
+        add(APFloat::getZero(*semantics, negative));
+        add(APFloat::getInf(*semantics, negative));
+        add(APFloat::getSmallest(*semantics, negative));
+        add(APFloat::getSmallestNormalized(*semantics, negative));
+        auto largestSubnormal = APFloat::getSmallestNormalized(*semantics, negative);
+        largestSubnormal.next(!negative);
+        add(largestSubnormal);
+        add(APFloat::getLargest(*semantics, negative));
+      }
+    }
+    add(APFloat(1.0));
+    add(APFloat(-1.0));
+    add(APFloat::getNaN(APFloat::IEEEdouble()));
+    for (auto &function : *fn->getParent())
+      for (auto &block : function)
+        for (auto &instruction : block)
+          if (isa<FCmpInst>(instruction))
+            for (auto &operand : instruction.operands())
+              if (auto *constant = dyn_cast<ConstantFP>(operand)) {
+                add(constant->getValueAPF());
+                for (const auto *semantics : inputSemantics) {
+                  auto endpoint = constant->getValueAPF();
+                  bool losesInfo;
+                  endpoint.convert(*semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+                  add(endpoint);
+                  auto below = endpoint, above = endpoint;
+                  below.next(true);
+                  above.next(false);
+                  add(below);
+                  add(above);
+                }
+              }
+    for (const auto &input : floatInputs) {
+      unsigned ignored = 0;
+      int result;
+      try {
+        result = bmc(*fn, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
+                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &input);
+      } catch (const vereda::Unsupported &) {
+        continue;
+      }
+      if (result == 1)
+        return result;
     }
   }
   if (!incrementalBMC)

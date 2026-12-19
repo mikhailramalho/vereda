@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace llvm { class CallBase; class DominatorTree; class LoopInfo; }
+namespace llvm { class APFloat; class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -199,6 +199,8 @@ struct Options {
   bool *checkedLassoIncomplete = nullptr;
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
+  // A private reachable bug probe: repeat one exact FP value, integers zero.
+  const llvm::APFloat *floatInput = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
   analysis::WitnessRanges *witnessRanges = nullptr;
