@@ -7063,6 +7063,11 @@ private:
           if (!isa<AtomicCmpXchgInst>(extract->getAggregateOperand()) ||
               extract->getNumIndices() != 1 || *extract->idx_begin() != 1)
             return 0;
+        } else if (auto *bin = dyn_cast<BinaryOperator>(&i)) {
+          if (!bin->getType()->isIntegerTy() ||
+              !is_contained({Instruction::And, Instruction::Or, Instruction::Xor},
+                            bin->getOpcode()))
+            return false;
         } else if (!isa<PHINode, ICmpInst, UncondBrInst, CondBrInst, CastInst, FreezeInst>(&i)) {
           return false;
         }
