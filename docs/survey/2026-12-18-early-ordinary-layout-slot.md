@@ -86,4 +86,4 @@ new encoding it returns SAT after 10.16 s of a 10.37 s walk, proving no usable
 bound and taking the existing fallback. This solver query dominates the remaining
 cost rather than construction of the pair constraints.
 
-Follow-up issues: none
+Follow-up issues: #2240
