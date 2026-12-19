@@ -1,0 +1,301 @@
+diff --git a/src/analysis/thread_invariant.cpp b/src/analysis/thread_invariant.cpp
+index de80a770c..7d1e1a527 100644
+--- a/src/analysis/thread_invariant.cpp
++++ b/src/analysis/thread_invariant.cpp
+@@ -11,0 +12,2 @@
++#include <ctime>
++#include "llvm/IR/InstIterator.h"
+@@ -64,0 +67,3 @@ struct Fact {
++using Policy = numerical::WidenPolicy;
++using Marks = std::map<unsigned, std::vector<APInt>>;
++
+@@ -146 +151,56 @@ struct Facts {
+-  bool join(const Facts &other, numerical::WidenPolicy policy) {
++  bool covers(const Facts &in) const {
++    for (auto &[key, old] : values) {
++      Fact next = in.read(key);
++      if (old.handle != next.handle || (old.range && (!next.range || !old.range->contains(*next.range)))) {
++        if (std::getenv("EXPLAIN")) {
++          errs() << "escape: " << *key.second << " old ";
++          if (old.range) errs() << *old.range;
++          errs() << " incoming ";
++          if (next.range) errs() << *next.range;
++          errs() << "\n";
++        }
++        return false;
++      }
++    }
++    for (auto &[key, old] : differences.pairs) {
++      auto next = in.delta(key.first, key.second);
++      if (!next || !old.contains(*next)) {
++        if (std::getenv("EXPLAIN")) {
++          errs() << "escape difference: " << *key.first.second << " minus "
++                 << *key.second.second << " old " << old << " incoming ";
++          if (next) errs() << *next;
++          errs() << "\n";
++        }
++        return false;
++      }
++    }
++    return true;
++  }
++
++  unsigned narrow(const Facts &image) {
++    unsigned changes = 0;
++    for (auto &[key, value] : image.values) {
++      if (!value.range)
++        continue;
++      auto prior = read(key);
++      if (prior.handle)
++        continue;
++      auto range = prior.range ? numerical::narrowRange(*prior.range, *value.range) : *value.range;
++      if (!range.isEmptySet() && (!prior.range || (range != *prior.range && prior.range->contains(range)))) {
++        values[key] = Fact(range);
++        ++changes;
++      }
++    }
++    for (auto &[key, old] : differences.pairs) {
++      if (auto next = image.delta(key.first, key.second)) {
++        auto range = numerical::narrowRange(old, *next);
++        if (!range.isEmptySet() && old != range && old.contains(range)) {
++          old = range;
++          ++changes;
++        }
++      }
++    }
++    return changes;
++  }
++
++  bool join(const Facts &other, Policy policy, Marks &marks) {
+@@ -172,2 +232,21 @@ struct Facts {
+-    changed |= differences.joinWith(
+-        [&](Key a, Key b) { return other.delta(a, b); }, policy);
++    auto merge = [&](const Range &a, const Range &b) {
++      if (policy != Policy::SignedThresholds)
++        return numerical::joinOrWiden(a, b, policy);
++      ArrayRef<APInt> sets[] = {marks[a.getBitWidth()]};
++      return numerical::joinOrWiden(a, b, policy, sets);
++    };
++    // Same sparse join with the thresholds selected by each pair's width.
++    auto &pairs = differences.pairs;
++    for (auto it = pairs.begin(); it != pairs.end();) {
++      auto &[key, old] = *it;
++      auto next = other.delta(key.first, key.second);
++      if (next) next = merge(old, *next);
++      if (!next || next->isFullSet()) {
++        it = pairs.erase(it);
++        changed = true;
++      } else {
++        changed |= old != *next;
++        old = *next;
++        ++it;
++      }
++    }
+@@ -182 +261 @@ struct Facts {
+-        auto joined = numerical::joinOrWiden(*x.range, *y.range, policy);
++        auto joined = merge(*x.range, *y.range);
+@@ -219,0 +299,7 @@ struct Proof {
++  Marks marks;
++  bool threshold = false, narrowing = false, error = false, valid = true;
++  unsigned widened = 0, changes = 0, passes = 0;
++  size_t budget = 4000000;
++  enum { Ascend, Image, Check } phase = Ascend;
++  std::map<Control, Facts> image;
++
+@@ -220,0 +307,10 @@ struct Proof {
++    if (phase != Ascend) {
++      auto old = invariant.find(control);
++      valid &= old != invariant.end() && old->second.facts.covers(facts);
++      if (phase == Image) {
++        auto [it, fresh] = image.try_emplace(control, facts);
++        if (!fresh)
++          it->second.join(facts, Policy::JoinOnly, marks);
++      }
++      return;
++    }
+@@ -225 +321,5 @@ struct Proof {
+-    if (fresh || known.facts.join(facts, policy)) {
++    if (policy != Policy::JoinOnly) {
++      ++widened;
++      if (threshold) policy = Policy::SignedThresholds;
++    }
++    if (fresh || known.facts.join(facts, policy, marks)) {
+@@ -400,2 +500,4 @@ struct Proof {
+-    if (name == "reach_error" || name == "__vereda_error_label")
+-      return false;
++    if (name == "reach_error" || name == "__vereda_error_label") {
++      error = true;
++      return narrowing && phase != Check;
++    }
+@@ -522,2 +623,0 @@ struct Proof {
+-};
+-} // namespace
+@@ -525,18 +625 @@ struct Proof {
+-bool threadInvariant(Function &entry) {
+-  Proof proof;
+-  Facts initial;
+-  for (auto &g : entry.getParent()->globals())
+-    if (g.hasInitializer() && isa<ConstantInt>(g.getInitializer()))
+-      initial.set({0, &g}, g.getInitializer());
+-  Control root;
+-  root.threads.push_back({&entry.getEntryBlock().front(), {}});
+-  proof.arrive(root, initial);
+-  // A loop can keep nesting atomic sections. Even with balanced sections
+-  // the control product can dwarf the bounded walk. Limit the work copied
+-  // for enabled steps and never certify a partially explored product.
+-  size_t budget = 4'000'000;
+-  while (!proof.pending.empty()) {
+-    auto it = proof.pending.front();
+-    proof.pending.pop_front();
+-    const auto &[control, state] = *it;
+-    const auto &facts = state.facts;
++  bool expand(const Control &control, const Facts &facts) {
+@@ -550 +633 @@ bool threadInvariant(Function &entry) {
+-      if (cost > budget || !proof.step(control, facts, id))
++      if (cost > budget || !step(control, facts, id))
+@@ -553,0 +637,133 @@ bool threadInvariant(Function &entry) {
++    return true;
++  }
++
++  const char *run(Function &entry, int mode) {
++    threshold = mode & 1;
++    narrowing = mode & 2;
++    if (threshold) {
++      auto mark = [&](Value *v) {
++        if (auto *k = dyn_cast<ConstantInt>(v)) {
++          auto &a = k->getValue();
++          auto &set = marks[a.getBitWidth()];
++          set.insert(set.end(), {a-1, a, a+1});
++        }
++      };
++      for (auto &function : *entry.getParent())
++        for (auto &i : instructions(function)) {
++          if (auto *cmp = dyn_cast<ICmpInst>(&i))
++            for (Value *v : cmp->operands()) mark(v);
++          if (auto *sw = dyn_cast<SwitchInst>(&i))
++            for (auto c : sw->cases()) mark(c.getCaseValue());
++        }
++      for (auto &[width, set] : marks) {
++        llvm::sort(set, [](const APInt &x, const APInt &y) { return x.slt(y); });
++        set.erase(std::unique(set.begin(), set.end()), set.end());
++      }
++    }
++    Facts initial;
++    for (auto &g : entry.getParent()->globals())
++      if (g.hasInitializer() && isa<ConstantInt>(g.getInitializer()))
++        initial.set({0, &g}, g.getInitializer());
++    Control root;
++    root.threads.push_back({&entry.getEntryBlock().front(), {}});
++    arrive(root, initial);
++    while (!pending.empty()) {
++      auto it = pending.front();
++      pending.pop_front();
++      if (!expand(it->first, it->second.facts))
++        return "open";
++    }
++    if (!narrowing || !widened)
++      return error ? "error" : "proof";
++    // Each descending round recomputes the root and all enabled steps
++    // from a frozen map. Reject an image escaping its source invariant.
++    for (unsigned round = 0; round <= 32; ++round) {
++      phase = round == 32 ? Check : Image;
++      image.clear();
++      error = false;
++      arrive(root, initial);
++      for (auto &[control, state] : invariant)
++        if (!expand(control, state.facts)) return error ? "error" : "open";
++      if (!valid) return "escaped";
++      if (phase == Check) return "proof";
++      ++passes;
++      unsigned before = changes;
++      for (auto it = invariant.begin(); it != invariant.end();) {
++        auto incoming = image.find(it->first);
++        if (incoming == image.end()) {
++          ++changes;
++          it = invariant.erase(it);
++        } else {
++          changes += it->second.facts.narrow(incoming->second);
++          ++it;
++        }
++      }
++      if (changes == before) return error ? "error" : "proof";
++    }
++    return "open";
++  }
++};
++} // namespace
++
++bool threadInvariant(Function &entry) {
++  if (!std::getenv("PROBE")) {
++    Proof p;
++    return std::string(p.run(entry, std::getenv("THRESHOLDS") ? 1 : 0)) == "proof";
++  }
++  if (std::getenv("COMPARE")) {
++    Proof original;
++    if (std::string(original.run(entry, 0)) != "proof")
++      return false;
++    for (unsigned mode = 1; mode <= 3; ++mode) {
++      Proof changed;
++      if (std::string(changed.run(entry, mode)) != "proof")
++        continue;
++      unsigned tighter = 0, weaker = 0, dropped = 0, added = 0;
++      for (auto &[control, old] : original.invariant) {
++        auto it = changed.invariant.find(control);
++        if (it == changed.invariant.end()) {
++          ++dropped;
++          continue;
++        }
++        const auto &now = it->second.facts;
++        for (auto &[k, x] : now.values)
++          if (x.range) {
++            auto y = old.facts.read(k);
++            if (!y.range || (y.range->contains(*x.range) && y.range != x.range))
++              ++tighter;
++          }
++        for (auto &[k, x] : old.facts.values)
++          if (x.range) {
++            auto y = now.read(k);
++            if (!y.range || (y.range->contains(*x.range) && y.range != x.range))
++              ++weaker;
++          }
++        for (auto &[k, x] : now.differences.pairs) {
++          auto y = old.facts.delta(k.first, k.second);
++          if (!y || (y->contains(x) && *y != x)) ++tighter;
++        }
++        for (auto &[k, x] : old.facts.differences.pairs) {
++          auto y = now.delta(k.first, k.second);
++          if (!y || (y->contains(x) && *y != x)) ++weaker;
++        }
++      }
++      for (auto &[control, state] : changed.invariant)
++        added += !original.invariant.contains(control);
++      errs() << "COMPARE," << mode << "," << tighter << "," << weaker << ","
++             << dropped << "," << added << "\n";
++    }
++    return false;
++  }
++  int shift = std::atoi(std::getenv("PROBE"));
++  for (int n = 0; n < 4; ++n) {
++    int mode = (shift + n) % 4;
++    std::clock_t start = std::clock();
++    std::string result;
++    {
++      Proof p;
++      result = p.run(entry, mode);
++      result += "," + std::to_string(4000000 - p.budget) + "," + std::to_string(p.widened)
++              + "," + std::to_string(p.passes) + "," + std::to_string(p.changes);
++    }
++    errs() << "PROBE," << mode << "," << result << ","
++           << (std::clock() - start) * 1000000 / CLOCKS_PER_SEC << "\n";
+@@ -555 +771 @@ bool threadInvariant(Function &entry) {
+-  return true;
++  return false;
+diff --git a/src/driver/main.cpp b/src/driver/main.cpp
+index 869c4a808..7bc211916 100644
+--- a/src/driver/main.cpp
++++ b/src/driver/main.cpp
+@@ -2186,0 +2187,4 @@ static int run(int argc, char **argv) {
++  if (std::getenv("PROBE")) {
++    vereda::analysis::threadInvariant(*(*module)->getFunction(entry));
++    return 0;
++  }
