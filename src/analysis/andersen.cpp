@@ -214,6 +214,9 @@ struct PointsTo::Graph {
     if (!obj || !collapsed.insert(obj).second || limit())
       return;
     unsigned c = cell(obj);
+    // Once offsets are merged, overlapping representations can be assembled
+    // from different stores. Positive targets alone are no longer exhaustive.
+    markUnknown(c);
     auto it = objectFields.find(obj);
     if (it != objectFields.end()) {
       SmallVector<unsigned, 4> fs = it->second;
@@ -225,12 +228,21 @@ struct PointsTo::Graph {
   void escapeObject(const Value *obj) {
     if (!obj || !escapedObjects.insert(obj) || limit())
       return;
+    if (auto *callback = dyn_cast<Function>(obj); callback && !callback->isDeclaration()) {
+      functions.insert(callback);
+      for (const Argument &arg : callback->args())
+        if (arg.getType()->isPointerTy())
+          markUnknown(value(&arg));
+    }
     collapseObject(obj);
     addObj(escapedCell, obj);
     unsigned c = cell(obj);
     copy(c, escapedCell);
     copy(escapedCell, c);
     markUnknown(c);
+    // Opaque code can follow pointers stored in an argument object, including
+    // callbacks in aggregates, and can expose anything reachable from them.
+    escapeNode(c);
   }
 
   void copyObj(unsigned src, unsigned dst) {
@@ -256,14 +268,11 @@ struct PointsTo::Graph {
   }
 
   void wireDirectCall(const CallBase &call, const Function *callee) {
+    // Linked models have library semantics even when they have a body.
+    // Unknown models may move pointer representations through arbitrary bytes.
     if (ir::hasLibrarySemantics(*callee)) {
-      if (callee->isDeclaration() || isHeapAllocName(callee->getName()) ||
-          callee->getName() == "realloc" || callee->getName() == "pthread_create" ||
-          callee->getName() == "pthread_join" ||
-          isKnownNoPointerStore(call, callee->getName())) {
-        handleDeclaration(call, callee);
-        return;
-      }
+      handleDeclaration(call, callee);
+      return;
     }
     functions.insert(callee);
     if (callee->isVarArg()) {
@@ -298,7 +307,20 @@ struct PointsTo::Graph {
   }
 
   void handleDeclaration(const CallBase &call, const Function *callee) {
-    StringRef name = callee->getName();
+    StringRef name = ir::libraryName(*callee);
+    if ((name == "memcpy" || name == "memmove") && call.arg_size() >= 2) {
+      memCopies.emplace_back(value(call.getArgOperand(0)),
+                             value(call.getArgOperand(1)));
+      if (call.getType()->isPointerTy())
+        copy(value(call.getArgOperand(0)), value(&call));
+      return;
+    }
+    if (name == "memset" && call.arg_size() >= 2) {
+      invalidateBytes(value(call.getArgOperand(0)));
+      if (call.getType()->isPointerTy())
+        copy(value(call.getArgOperand(0)), value(&call));
+      return;
+    }
     if (auto *mc = dyn_cast<MemTransferInst>(&call)) {
       unsigned dst = value(mc->getRawDest());
       unsigned src = value(mc->getRawSource());
@@ -306,18 +328,16 @@ struct PointsTo::Graph {
       return;
     }
     if (auto *ms = dyn_cast<MemSetInst>(&call)) {
-      auto *c = dyn_cast<ConstantInt>(ms->getValue());
-      if (!c || !c->isZero()) {
-        // Non-zero memset can overwrite pointer bytes with arbitrary values.
-        unsigned dst = value(ms->getRawDest());
-        escapeNode(dst);
-      }
+      // Even zero bytes can partially overwrite a pointer representation.
+      invalidateBytes(value(ms->getRawDest()));
       return;
     }
     if (isHeapAllocName(name) && call.getType()->isPointerTy()) {
       unsigned dst = value(&call);
       addFact(dst, {&call, 0});
       addFact(dst, {nullptr, 0});
+      if ((name == "strdup" || name == "strndup") && !call.arg_empty())
+        memCopies.emplace_back(dst, value(call.getArgOperand(0)));
       return;
     }
     if (name == "realloc" && call.getType()->isPointerTy() && call.arg_size() >= 1) {
@@ -394,6 +414,10 @@ struct PointsTo::Graph {
       if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
         if (ce->getOpcode() == Instruction::PtrToInt) {
           escapeNode(value(ce->getOperand(0)));
+          if (owner) {
+            collapseObject(owner);
+            markUnknown(cell(owner));
+          }
           continue;
         }
       }
@@ -409,6 +433,10 @@ struct PointsTo::Graph {
           todo.emplace_back(child, *off + at);
         }
         continue;
+      }
+      if (owner && !cur->isNullValue() && cur->getNumOperands() == 0) {
+        collapseObject(owner);
+        markUnknown(cell(owner));
       }
       for (unsigned i = 0; i < cur->getNumOperands(); ++i)
         if (auto *child = dyn_cast<Constant>(cur->getOperand(i)))
@@ -496,8 +524,11 @@ struct PointsTo::Graph {
           copy(cell(obj), dst);
       } else {
         for (Target t : nodes[p].facts)
-          if (t.first)
+          if (t.first) {
+            if (ptrSize && (t.second % ptrSize) != 0)
+              collapseObject(t.first);
             copy(field(t), dst);
+          }
       }
       return;
     }
@@ -528,6 +559,27 @@ struct PointsTo::Graph {
     }
   }
 
+  // A byte write can overlap any field, including an unaligned pointer.
+  // Use an unknown store through a symbolic offset so current and future
+  // targets and field cells all receive the invalidation.
+  void invalidateBytes(unsigned ptr) {
+    unsigned unknown = make();
+    markUnknown(unknown);
+    markUnknownOffset(ptr);
+    wireStore(ptr, unknown);
+  }
+
+  void readBytes(const Value *address) {
+    unsigned ptr = value(address), contents = make();
+    markUnknownOffset(ptr);
+    nodes[ptr].loads.push_back(contents);
+    for (const Value *obj : nodes[ptr].objects)
+      copy(cell(obj), contents);
+    // Pointer bytes can flow through arbitrary integer arithmetic, calls,
+    // or globals. Expose their referents to unknown pointers conservatively.
+    escapeNode(contents);
+  }
+
   void scanFunction(const Function *f) {
     for (const Instruction &inst : instructions(f)) {
       if (limit())
@@ -547,10 +599,12 @@ struct PointsTo::Graph {
         unsigned ptrNode = value(s->getPointerOperand());
         if (val->getType()->isPointerTy()) {
           wireStore(ptrNode, value(val));
-        } else if (val->getType()->isAggregateType()) {
-          // Aggregate stores may contain pointer fields.
-          escapeNode(ptrNode);
+        } else {
+          invalidateBytes(ptrNode);
         }
+      } else if (auto *load = dyn_cast<LoadInst>(&inst)) {
+        if (!load->getType()->isPointerTy())
+          readBytes(load->getPointerOperand());
       } else if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
         if (rmw->getType()->isPointerTy()) {
           unsigned ptrNode = value(rmw->getPointerOperand());
@@ -568,10 +622,17 @@ struct PointsTo::Graph {
                 copy(field(t), dstNode);
           }
           wireStore(ptrNode, valNode);
+        } else {
+          readBytes(rmw->getPointerOperand());
+          invalidateBytes(value(rmw->getPointerOperand()));
         }
       } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
         if (cx->getNewValOperand()->getType()->isPointerTy())
           wireStore(value(cx->getPointerOperand()), value(cx->getNewValOperand()));
+        else {
+          readBytes(cx->getPointerOperand());
+          invalidateBytes(value(cx->getPointerOperand()));
+        }
       } else if (auto *ret = dyn_cast<ReturnInst>(&inst)) {
         if (f->getReturnType()->isPointerTy())
           copy(value(ret->getReturnValue()), result(f));
@@ -695,7 +756,7 @@ struct PointsTo::Graph {
             copy(f, dst);
           for (unsigned src : n.stores)
             copy(src, f);
-          if (!n.stores.empty() && ptrSize && (t.second % ptrSize) != 0)
+          if (ptrSize && (t.second % ptrSize) != 0)
             collapseObject(t.first);
         }
         progress = true;
@@ -741,7 +802,10 @@ struct PointsTo::Graph {
         if (nodes[src].unknown) {
           for (const Value *dObj : nodes[dst].objects) {
             collapseObject(dObj);
-            markUnknown(cell(dObj));
+            if (!nodes[cell(dObj)].unknown) {
+              markUnknown(cell(dObj));
+              progress = true;
+            }
           }
         }
         if (nodes[dst].unknown) {
@@ -752,6 +816,14 @@ struct PointsTo::Graph {
           for (const Value *dObj : nodes[dst].objects) {
             collapseObject(dObj);
             unsigned sc = cell(sObj), dc = cell(dObj);
+            // A partial or shifted transfer can assemble a representation
+            // different from either original pointer. Retain positive facts
+            // for hints, but never claim the resulting set is complete.
+            if (!nodes[dc].unknown) {
+              markUnknown(dc);
+              progress = true;
+            }
+            escapeNode(sc);
             if (sc != dc && !nodes[sc].copies.contains(dc)) {
               copy(sc, dc);
               progress = true;

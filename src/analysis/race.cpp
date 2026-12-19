@@ -374,10 +374,12 @@ public:
     // Collect any alloca whose address was stored into another object; such a
     // local could be observed by another dynamic thread invocation.
     SmallPtrSet<const Value *, 8> storedLocals;
+    bool unknownStored = false;
     for (const auto &[obj, list] : accesses) {
       auto stored = pt.stored(obj);
-      if (!stored.complete)
-        return false;
+      // Unknown byte contents may hide a local address. Disable the private
+      // local shortcut, but retain proofs from disjoint objects and ordering.
+      unknownStored |= !stored.complete;
       for (const Value *target : stored.objects)
         if (isa<AllocaInst>(target))
           storedLocals.insert(target);
@@ -387,7 +389,8 @@ public:
         return false;
       bool threadPrivateLocal = false;
       if (auto *local = dyn_cast<AllocaInst>(obj);
-          local && !pt.escaped(local) && !storedLocals.contains(local) && !list.empty()) {
+          local && !unknownStored && !pt.escaped(local) && !storedLocals.contains(local) &&
+          !list.empty()) {
         CallInst *owner = list[0].spawn;
         threadPrivateLocal =
             owner != nullptr &&

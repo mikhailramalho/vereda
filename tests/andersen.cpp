@@ -167,8 +167,62 @@ static void checkPointsTo() {
   assert(!rEscLoad.complete);
 }
 
+// Integer accesses must invalidate even partial and unaligned pointer slots.
+static void checkBytes(unsigned bits) {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @x = global i32 0
+    @src = global ptr @x
+    @dst = global ptr null
+    @atomic = global ptr @x
+    @cas = global ptr @x
+    @copied = global ptr null
+    @sorted = global ptr @x
+    @callbackslot = global ptr null
+    define void @callback(ptr %arg) {
+      store ptr @x, ptr @callbackslot
+      ret void
+    }
+    define ptr @memcpy(ptr %dst, ptr %src, i64 %n) !vereda.linked.model !0 {
+      ret ptr %dst
+    }
+    define void @qsort(ptr %base, ptr %callback) !vereda.linked.model !0 {
+      ret void
+    }
+    !0 = !{}
+    define void @main() {
+      %byte = load i8, ptr @src
+      %offset = getelementptr i8, ptr @dst, i32 1
+      store i8 %byte, ptr %offset
+      %loaded = load ptr, ptr @dst
+      %old = atomicrmw xchg ptr @atomic, i32 0 seq_cst
+      %atomicload = load ptr, ptr @atomic
+      %pair = cmpxchg ptr @cas, i32 0, i32 1 seq_cst seq_cst
+      %casload = load ptr, ptr @cas
+      %copy = call ptr @memcpy(ptr @copied, ptr @src, i64 1)
+      %copyload = load ptr, ptr @copied
+      call void @qsort(ptr @sorted, ptr @callback)
+      %sortload = load ptr, ptr @sorted
+      ret void
+    }
+  )", error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  auto *entry = module->getFunction("main");
+  PointsTo pt(*entry);
+  assert(pt.valid());
+  for (StringRef name : {"loaded", "atomicload", "casload", "copyload", "sortload"})
+    assert(!pt.targets(entry->getValueSymbolTable()->lookup(name)).complete);
+  assert(pt.escaped(module->getNamedGlobal("x")));
+  auto stored = pt.stored(module->getNamedGlobal("callbackslot"));
+  assert(is_contained(stored.objects, module->getNamedGlobal("x")));
+}
+
 int main() {
   check(32);
   check(64);
   checkPointsTo();
+  checkBytes(32);
+  checkBytes(64);
 }
