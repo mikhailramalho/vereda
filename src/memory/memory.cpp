@@ -1310,8 +1310,12 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   bool any = false;
   // An object read from memory with no known provenance could be any
   // exposed one: only the objects p is known to point into are checked.
+  // A pointer converted from an integer may be one past the object it names
+  // (#2259): check its objects too, but not those of the integer arm every
+  // pointer load carries, which would cost each load.
   bool read = false;
-  for (uint64_t o : candidates(p, /*integers=*/false, &read)) {
+  bool converted = fromInteger.count(obj.id());
+  for (uint64_t o : candidates(p, /*integers=*/converted, &read)) {
     if (o == 0 || o >= objects.size() || objects[o].unchecked)
       continue;
     real = t.lor(real, t.eq(obj, t.bv(o, ObjBits)));

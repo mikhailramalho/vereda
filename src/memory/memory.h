@@ -498,9 +498,10 @@ public:
   // Starts or ends the life of the local p points into (llvm.lifetime).
   void setLive(State &st, encode::Term p, bool live);
   // Where an access of n bytes at p does not fit in the object p points
-  // into: never object 0 (null, or memory outside the program), an object
-  // fromAddress made, an unchecked one, or the exposed objects a pointer read
-  // from memory with no known provenance might be in. heap and scalar
+  // into: never object 0 (null, or memory outside the program), an unchecked
+  // one, the exposed objects a pointer read from memory with no known
+  // provenance might be in, or an object fromAddress made, unless p itself
+  // was converted from an integer: that may be one past its object. heap and scalar
   // say whether every object checked is from the heap, and is no array (on
   // the heap, an object of exactly n bytes when its size is constant).
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
