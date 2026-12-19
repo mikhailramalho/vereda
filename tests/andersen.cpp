@@ -128,6 +128,7 @@ static void checkPointsTo() {
       %hload = load ptr, ptr @gptr
       %helem = getelementptr i32, ptr %hload, i64 %idx
       %gelem = getelementptr [10 x i32], ptr @arr, i64 0, i64 %idx
+      %fixed = getelementptr [10 x i32], ptr @arr, i64 0, i64 2
       %p2 = getelementptr i32, ptr @priv, i64 0
       call i32 @pthread_create(ptr %tid, ptr null, ptr @worker, ptr @gptr)
       call void @opaque(ptr @esc)
@@ -157,6 +158,12 @@ static void checkPointsTo() {
 
   auto rGelem = pt.targets(var(mainFn, "gelem"));
   assert(rGelem.complete && rGelem.objects.size() == 1 && rGelem.objects[0] == arr);
+
+  assert(!pt.singleton(var(mainFn, "gelem")));
+  assert(!pt.singleton(var(mainFn, "helem")));
+  assert(!pt.singleton(var(mainFn, "h")));
+  assert(!pt.singleton(var(mainFn, "escload")));
+  assert(pt.singleton(var(mainFn, "fixed")) == (PointsTo::Target{arr, 8}));
 
   auto rWorker = pt.targets(var(workerFn, "loaded"));
   assert(rWorker.complete && rWorker.objects.size() == 1 && rWorker.objects[0] == heap);

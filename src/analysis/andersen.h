@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <llvm/ADT/ArrayRef.h>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace llvm {
@@ -36,6 +37,8 @@ public:
   bool valid() const;
   Result targets(const llvm::Value *pointer) const;
   Result stored(const llvm::Value *object) const;
+  // Complete exact byte targets; unknown offsets and truncated facts refuse.
+  std::optional<Target> singleton(const llvm::Value *pointer) const;
   bool escaped(const llvm::Value *object) const;
   llvm::ArrayRef<Target> hints(const llvm::Value *pointer) const;
 
