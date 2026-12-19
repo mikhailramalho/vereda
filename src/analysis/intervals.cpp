@@ -1,4 +1,5 @@
 #include "analysis/intervals.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/persistent_array.h"
@@ -55,28 +56,11 @@ const DILocation *inlinedAt(const Instruction &i) {
 // (or the function's own) of that width, and cell's, both sorted.
 ConstantRange widen(const ConstantRange &old, const ConstantRange &now, const Thresholds &marks,
                     const DILocation *at, ArrayRef<APInt> cell) {
-  if (old.contains(now))
-    return old;
-  unsigned w = old.getBitWidth();
-  APInt lo = old.getSignedMin(), hi = old.getSignedMax();
   ArrayRef<APInt> sorted;
-  if (auto it = marks.find({at, w}); it != marks.end())
+  if (auto it = marks.find({at, old.getBitWidth()}); it != marks.end())
     sorted = it->second;
-  if (APInt m = now.getSignedMin(); m.slt(lo)) {
-    lo = APInt::getSignedMinValue(w);
-    for (ArrayRef<APInt> ts : {sorted, cell})
-      for (const APInt &t : ts)
-        if (t.sle(m) && t.sgt(lo))
-          lo = t;
-  }
-  if (APInt m = now.getSignedMax(); m.sgt(hi)) {
-    hi = APInt::getSignedMaxValue(w);
-    for (ArrayRef<APInt> ts : {sorted, cell})
-      for (const APInt &t : reverse(ts))
-        if (t.sge(m) && t.slt(hi))
-          hi = t;
-  }
-  return ConstantRange::getNonEmpty(lo, hi + 1);
+  ArrayRef<APInt> sets[2] = {sorted, cell};
+  return numerical::joinOrWiden(old, now, numerical::WidenPolicy::SignedThresholds, sets);
 }
 
 // The constants an instruction compares or switches with.
@@ -342,14 +326,14 @@ public:
             joined.globals = GlobalMap::combine(
                 joined.globals, it->second.globals,
                 [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
-                  return a.unionWith(b);
+                  return numerical::joinRange(a, b);
                 });
           }
           if (const Value *v = ret->getReturnValue(); v && v->getType()->isIntegerTy()) {
             ConstantRange r = get(it->second, v);
             auto old = joined.locals.find(fn);
             joined.locals.insert_or_assign(
-                fn, first || old == joined.locals.end() ? r : old->second.unionWith(r));
+                fn, first || old == joined.locals.end() ? r : numerical::joinRange(old->second, r));
           }
           first = false;
         }
@@ -442,16 +426,13 @@ private:
       return true;
     CmpInst::Predicate pred = holds ? cmp->getPredicate() : cmp->getInversePredicate();
     const Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
-    ConstantRange ra = get(e, a), rb = get(e, b);
-    ConstantRange na = ra.intersectWith(ConstantRange::makeAllowedICmpRegion(pred, rb));
-    ConstantRange nb = rb.intersectWith(
-        ConstantRange::makeAllowedICmpRegion(CmpInst::getSwappedPredicate(pred), ra));
-    if (na.isEmptySet() || nb.isEmptySet())
+    auto refined = numerical::refineICmp(pred, get(e, a), get(e, b));
+    if (!refined.feasible)
       return false;
     if (tracked(a))
-      e.locals.insert_or_assign(a, na);
+      e.locals.insert_or_assign(a, refined.lhs);
     if (tracked(b))
-      e.locals.insert_or_assign(b, nb);
+      e.locals.insert_or_assign(b, refined.rhs);
     return true;
   }
 
@@ -496,23 +477,16 @@ private:
       if (auto idx = program.indexOf(load->getPointerOperand()))
         return e.globals.get(*idx);
     if (auto *bo = dyn_cast<BinaryOperator>(&i))
-      return get(e, bo->getOperand(0)).binaryOp(bo->getOpcode(), get(e, bo->getOperand(1)));
+      return numerical::evalBinary(bo->getOpcode(), get(e, bo->getOperand(0)),
+                                   get(e, bo->getOperand(1)));
     if (auto *c = dyn_cast<CastInst>(&i); c && integer(c->getOperand(0)))
-      return get(e, c->getOperand(0)).castOp(c->getOpcode(), w);
-    if (auto *cmp = dyn_cast<ICmpInst>(&i); cmp && integer(cmp->getOperand(0))) {
-      ConstantRange a = get(e, cmp->getOperand(0)), b = get(e, cmp->getOperand(1));
-      if (a.icmp(cmp->getPredicate(), b))
-        return ConstantRange(APInt(1, 1));
-      if (a.icmp(cmp->getInversePredicate(), b))
-        return ConstantRange(APInt(1, 0));
-      return ConstantRange::getFull(1);
-    }
-    if (auto *s = dyn_cast<SelectInst>(&i); s && integer(s->getCondition())) {
-      ConstantRange c = get(e, s->getCondition());
-      if (const APInt *known = c.getSingleElement())
-        return get(e, known->isOne() ? s->getTrueValue() : s->getFalseValue());
-      return get(e, s->getTrueValue()).unionWith(get(e, s->getFalseValue()));
-    }
+      return numerical::evalCast(c->getOpcode(), get(e, c->getOperand(0)), w);
+    if (auto *cmp = dyn_cast<ICmpInst>(&i); cmp && integer(cmp->getOperand(0)))
+      return numerical::evalICmp(cmp->getPredicate(), get(e, cmp->getOperand(0)),
+                                 get(e, cmp->getOperand(1)));
+    if (auto *s = dyn_cast<SelectInst>(&i); s && integer(s->getCondition()))
+      return numerical::evalSelect(get(e, s->getCondition()), get(e, s->getTrueValue()),
+                                   get(e, s->getFalseValue()));
     if (auto *fr = dyn_cast<FreezeInst>(&i); fr && !isa<UndefValue>(fr->getOperand(0)))
       return get(e, fr->getOperand(0));
     if (auto *ii = dyn_cast<IntrinsicInst>(&i);
@@ -535,7 +509,7 @@ private:
       return now;
     return ascending ? widen(*old, now, thresholds, inlinedAt(*header->getTerminator()),
                              program.cell(v))
-                     : old->intersectWith(now);
+                     : numerical::narrowRange(*old, now);
   }
 
   bool set(const Value *v, const ConstantRange &r) {
@@ -574,7 +548,7 @@ private:
           e.globals = GlobalMap::combine(
               e.globals, pe.globals,
               [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
-                return a.unionWith(b);
+                return numerical::joinRange(a, b);
               });
         for (auto &[v, r] : edges[0].second.locals) {
           ConstantRange joined = r;
@@ -584,7 +558,7 @@ private:
               joined = ConstantRange::getFull(r.getBitWidth());
               break;
             }
-            joined = joined.unionWith(other->second);
+            joined = numerical::joinRange(joined, other->second);
           }
           if (!joined.isFullSet())
             e.locals.insert_or_assign(v, joined);
@@ -610,7 +584,7 @@ private:
           continue;
         ConstantRange r = ConstantRange::getEmpty(phi.getType()->getIntegerBitWidth());
         for (auto &[p, pe] : edges)
-          r = r.unionWith(get(pe, phi.getIncomingValueForBlock(p)));
+          r = numerical::joinRange(r, get(pe, phi.getIncomingValueForBlock(p)));
         auto old = values.find(&phi);
         changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r,
                                     header ? b : nullptr, ascending));
@@ -747,7 +721,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     GlobalMap nextGlobals = GlobalMap::combine(
         state.input.globals, seed.globals,
         [&](uint32_t i, const ConstantRange &old, const ConstantRange &now) {
-          ConstantRange joined = old.unionWith(now);
+          ConstantRange joined = numerical::joinRange(old, now);
           return widening ? widen(old, joined, state.thresholds, nullptr, cell(globals[i]))
                           : joined;
         });
@@ -757,7 +731,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
     }
     for (const auto &[v, r] : seed.locals) {
       auto old = state.input.locals.find(v);
-      ConstantRange joined = old->second.unionWith(r);
+      ConstantRange joined = numerical::joinRange(old->second, r);
       ConstantRange next =
           widening ? widen(old->second, joined, state.thresholds, nullptr, cell(v)) : joined;
       changed |= next != old->second;
@@ -783,11 +757,13 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
       returned.globals = GlobalMap::combine(
           state.returned.globals, returned.globals,
           [&](uint32_t i, const ConstantRange &old, const ConstantRange &now) {
-            return widen(old, old.unionWith(now), state.thresholds, nullptr, cell(globals[i]));
+            return widen(old, numerical::joinRange(old, now), state.thresholds, nullptr,
+                         cell(globals[i]));
           });
       for (auto &[v, r] : returned.locals)
         if (auto old = state.returned.locals.find(v); old != state.returned.locals.end())
-          r = widen(old->second, old->second.unionWith(r), state.thresholds, nullptr, cell(v));
+          r = widen(old->second, numerical::joinRange(old->second, r), state.thresholds, nullptr,
+                    cell(v));
     }
   }
   changed |= state.returned != returned || (!state.returns && run.canReturn());

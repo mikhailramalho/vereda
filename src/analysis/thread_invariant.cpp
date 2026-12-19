@@ -1,4 +1,5 @@
 #include "analysis/thread_invariant.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -61,29 +62,11 @@ struct Fact {
   }
 };
 
-// Widen on repeated growth at loop headers. A wrapped hull may cross
-// zero, so use unsigned extrema here.
-static Range hull(const Range &a, const Range &b, bool widen) {
-  if (a.contains(b))
-    return a;
-  Range joined = a.unionWith(b);
-  if (!widen)
-    return joined;
-  APInt lo = a.getUnsignedMin(), hi = a.getUnsignedMax();
-  if (joined.getUnsignedMin().ult(lo))
-    lo.clearAllBits();
-  if (joined.getUnsignedMax().ugt(hi))
-    hi.setAllBits();
-  return Range::getNonEmpty(lo, hi + 1);
-}
-
 struct Facts {
   std::map<Key, Fact> values;
   // A sparse set of modular x-y ranges, canonicalized by key. Keep a
   // bounded number of pairs so the product never carries a dense matrix.
-  using Pair = std::pair<Key, Key>;
-  std::map<Pair, Range> differences;
-  static constexpr size_t maxPairs = 32;
+  numerical::SparseDifferences<Key, 32> differences;
 
   Fact read(Key k) const {
     if (isa<ConstantInt>(k.second))
@@ -95,27 +78,20 @@ struct Facts {
     auto x = read(k);
     return x.range ? *x.range : Range::getFull(k.second->getType()->getIntegerBitWidth());
   }
-  static Range neg(const Range &a) {
-    return Range(APInt(a.getBitWidth(), 0)).sub(a);
-  }
   std::optional<Range> delta(Key a, Key b) const {
-    auto it = differences.find(std::minmax(a, b));
-    if (it != differences.end())
-      return a < b ? it->second : neg(it->second);
+    if (auto found = differences.find(a, b))
+      return found;
     auto x = read(a), y = read(b);
-    if (x.range && y.range && x.range->getBitWidth() == y.range->getBitWidth())
-      return x.range->sub(*y.range);
+    if (x.range && y.range)
+      return numerical::differenceFromRanges(*x.range, *y.range);
     return {};
   }
   void relate(Key a, Key b, Range d) {
-    if (a != b && !d.isFullSet() && !d.isEmptySet() && differences.size() < maxPairs)
-      differences.insert_or_assign(std::minmax(a, b), a < b ? d : neg(d));
+    differences.relate(a, b, d);
   }
   void forget(Key k) {
     values.erase(k);
-    std::erase_if(differences, [&](const auto &r) {
-      return r.first.first == k || r.first.second == k;
-    });
+    differences.forget(k);
   }
   void set(Key k, Fact v) {
     forget(k);
@@ -129,13 +105,7 @@ struct Facts {
     Fact v = read(y);
     if (v.range)
       v = Fact(v.range->add(offset));
-    SmallVector<std::pair<Key, Range>, 4> edges;
-    for (auto &[p, d] : differences) {
-      if (p.first == y)
-        edges.emplace_back(p.second, d.add(offset));
-      if (p.second == y)
-        edges.emplace_back(p.first, neg(d).add(offset));
-    }
+    auto edges = differences.shiftedFrom(y, offset);
     set(x, v);
     if (!v.handle && (!isa<Constant>(y.second) || isa<GlobalVariable>(y.second)))
       relate(x, y, offset);
@@ -146,21 +116,21 @@ struct Facts {
   bool refine(ICmpInst &cmp, ICmpInst::Predicate pred, unsigned id, Facts &next) const {
     if (!cmp.getOperand(0)->getType()->isIntegerTy())
       return true;
-    bool feasible = true;
-    for (unsigned j : {0u, 1u}) {
-      Key x{id, cmp.getOperand(j)}, y{id, cmp.getOperand(1 - j)};
-      auto allowed = Range::makeAllowedICmpRegion(pred, range(y));
-      auto refined = range(x).intersectWith(allowed);
-      feasible &= !refined.isEmptySet();
-      if (!isa<Constant>(x.second) && !refined.isFullSet() && !read(x).handle)
-        next.values[x] = Fact(refined);
+    Key lhsKey{id, cmp.getOperand(0)}, rhsKey{id, cmp.getOperand(1)};
+    auto refined = numerical::refineICmp(pred, range(lhsKey), range(rhsKey));
+    bool feasible = refined.feasible;
+    std::pair<Key, Range> sides[2] = {{lhsKey, refined.lhs}, {rhsKey, refined.rhs}};
+    for (const auto &[x, side] : sides) {
+      if (!isa<Constant>(x.second) && !side.isFullSet() && !read(x).handle)
+        next.values[x] = Fact(side);
       // A shared slot can be refined only if the relation to
       // its snapshot survived all intervening stores.
-      for (auto &[pair, d] : differences) {
+      for (const auto &[pair, d] : differences.pairs) {
         if (pair.first != x && pair.second != x)
           continue;
-        auto z = pair.first == x ? pair.second : pair.first;
-        auto r = pair.first == x ? refined.sub(d) : refined.add(d);
+        bool xFirst = pair.first == x;
+        auto z = xFirst ? pair.second : pair.first;
+        auto r = numerical::projectDifference(side, d, xFirst);
         if (auto old = next.read(z); !old.handle && !r.isFullSet()) {
           if (old.range)
             r = old.range->intersectWith(r);
@@ -169,12 +139,11 @@ struct Facts {
             next.values[z] = Fact(r);
         }
       }
-      pred = ICmpInst::getSwappedPredicate(pred);
     }
     return feasible;
   }
 
-  bool join(const Facts &other, bool widen) {
+  bool join(const Facts &other, numerical::WidenPolicy policy) {
     bool changed = false;
     // A pair of changing constants can acquire a common relative bound
     // even when neither variable keeps a constant value after the join.
@@ -194,26 +163,14 @@ struct Facts {
             relate(a, b, *d);
     // A first singleton arrival may already imply a relation from a
     // subsequent path, even if that path no longer knows the constants.
-    for (const auto &[pair, incoming] : other.differences) {
+    for (const auto &[pair, incoming] : other.differences.pairs) {
       if (differences.contains(pair))
         continue;
       if (auto old = delta(pair.first, pair.second); old && old->isSingleElement())
         relate(pair.first, pair.second, *old);
     }
-    for (auto it = differences.begin(); it != differences.end();) {
-      auto &[p, d] = *it;
-      auto incoming = other.delta(p.first, p.second);
-      if (incoming)
-        incoming = hull(d, *incoming, widen);
-      if (!incoming || incoming->isFullSet()) {
-        it = differences.erase(it);
-        changed = true;
-      } else {
-        changed |= d != *incoming;
-        d = *incoming;
-        ++it;
-      }
-    }
+    changed |= differences.joinWith(
+        [&](Key a, Key b) { return other.delta(a, b); }, policy);
     for (auto it = values.begin(); it != values.end();) {
       auto &[k, x] = *it;
       auto y = other.read(k);
@@ -222,7 +179,7 @@ struct Facts {
         continue;
       }
       if (x.range && y.range) {
-        auto joined = hull(*x.range, *y.range, widen);
+        auto joined = numerical::joinOrWiden(*x.range, *y.range, policy);
         if (!joined.isFullSet()) {
           changed |= joined != *x.range;
           x.range = joined;
@@ -263,7 +220,9 @@ struct Proof {
   void arrive(const Control &control, const Facts &facts, bool loop = false) {
     auto [it, fresh] = invariant.try_emplace(control, facts);
     auto &known = it->second;
-    if (fresh || known.facts.join(facts, loop && known.updates >= 3)) {
+    auto policy = loop && known.updates >= 3 ? numerical::WidenPolicy::UnsignedExtrema
+                                             : numerical::WidenPolicy::JoinOnly;
+    if (fresh || known.facts.join(facts, policy)) {
       ++known.updates;
       pending.push_back(it);
     }
@@ -289,7 +248,7 @@ struct Proof {
       arrive(c, f);
       return true;
     };
-    auto zero = [](Type *ty) { return Range(APInt(ty->getIntegerBitWidth(), 0)); };
+    auto zero = [](Type *ty) { return numerical::zeroRange(ty->getIntegerBitWidth()); };
     if (isa<CondBrInst, UncondBrInst, SwitchInst>(i)) {
       auto *b = dyn_cast<CondBrInst>(i);
       auto *cond = b ? get(b->getCondition()).constant(i->getContext()) : nullptr;
@@ -317,10 +276,12 @@ struct Proof {
         if (!to->phis().empty()) {
           auto before = next;
           for (auto &p : to->phis()) {
+            if (!p.getType()->isIntegerTy()) {
+              next.forget(keyOf(&p));
+              continue;
+            }
             Key src = keyOf(p.getIncomingValueForBlock(i->getParent()));
             next.set(keyOf(&p), before.read(src));
-            if (!p.getType()->isIntegerTy())
-              continue;
             for (auto &q : to->phis()) {
               if (&q == &p)
                 break;
@@ -383,20 +344,12 @@ struct Proof {
       auto key = std::make_pair(0u, (Value *)g);
       auto old = f.read(key);
       auto operand = get(rmw->getValOperand());
-      std::optional<Instruction::BinaryOps> op;
-      switch (rmw->getOperation()) {
-      case AtomicRMWInst::Add: op = Instruction::Add; break;
-      case AtomicRMWInst::Sub: op = Instruction::Sub; break;
-      case AtomicRMWInst::And: op = Instruction::And; break;
-      case AtomicRMWInst::Or: op = Instruction::Or; break;
-      case AtomicRMWInst::Xor: op = Instruction::Xor; break;
-      default: break;
-      }
+      auto op = numerical::atomicRMWBinaryOp(rmw->getOperation());
       Fact result;
       if (rmw->getOperation() == AtomicRMWInst::Xchg)
         result = operand;
       else if (op && old.range && operand.range)
-        result = old.range->binaryOp(*op, *operand.range);
+        result = numerical::evalBinary(*op, *old.range, *operand.range);
       f.set(key, result);
       return advance(old);
     }
@@ -416,34 +369,26 @@ struct Proof {
       Key x = keyOf(i->getOperand(0));
       auto a = f.range(x);
       if (auto *cast = dyn_cast<CastInst>(i))
-        return advance(a.castOp(cast->getOpcode(), i->getType()->getIntegerBitWidth()));
+        return advance(numerical::evalCast(cast->getOpcode(), a, i->getType()->getIntegerBitWidth()));
       Key y = keyOf(i->getOperand(1));
       auto b = f.range(y);
       if (auto *cmp = dyn_cast<ICmpInst>(i)) {
-        if (a.icmp(cmp->getPredicate(), b))
-          return advance(ConstantInt::getTrue(i->getContext()));
-        if (a.icmp(cmp->getInversePredicate(), b))
-          return advance(ConstantInt::getFalse(i->getContext()));
-        if (cmp->isEquality()) {
-          if (auto d = f.delta(x, y)) {
-            bool mayEqual = d->contains(APInt(d->getBitWidth(), 0));
-            if (!mayEqual || d->isSingleElement())
-              return advance(ConstantInt::getBool(
-                  i->getContext(), mayEqual == (cmp->getPredicate() == ICmpInst::ICMP_EQ)));
-          }
-        }
+        auto diff = cmp->isEquality() ? f.delta(x, y) : std::nullopt;
+        auto res = numerical::evalICmp(cmp->getPredicate(), a, b, diff ? &*diff : nullptr);
+        if (const APInt *known = res.getSingleElement())
+          return advance(ConstantInt::getBool(i->getContext(), known->isOne()));
         return advance();
       }
       if (isa<SelectInst>(i))
-        return advance(b.unionWith(f.range(keyOf(i->getOperand(2)))));
+        return advance(numerical::evalSelect(a, b, f.range(keyOf(i->getOperand(2)))));
       auto op = cast<BinaryOperator>(i)->getOpcode();
       if (op == Instruction::Sub)
         if (auto d = f.delta(x, y))
           return advance(*d);
       if ((op == Instruction::Add || op == Instruction::Sub) && b.isSingleElement() &&
           !f.read(x).handle)
-        return move(x, op == Instruction::Add ? b : Facts::neg(b));
-      return advance(a.binaryOp(op, b));
+        return move(x, op == Instruction::Add ? b : numerical::negateRange(b));
+      return advance(numerical::evalBinary(op, a, b));
     }
     auto *call = dyn_cast<CallInst>(i);
     // Old-style declarations may disagree with the call's type. Only a body
