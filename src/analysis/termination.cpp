@@ -748,76 +748,20 @@ static Value *byteIndex(GetElementPtrInst *g) {
   return g->getOperand(1);
 }
 
-// The sentinel is the last byte of a positive prefix of this allocation.
-// Check only direct integer guards. Never infer validity from the access.
-static bool sentinelOffset(StoreInst &store, AllocaInst &a, DominatorTree &dt) {
-  auto *last = dyn_cast<GetElementPtrInst>(store.getPointerOperand());
-  auto *minusOne = dyn_cast_or_null<ConstantInt>(byteIndex(last));
-  if (!minusOne)
+// The termination property permits assuming byte accesses stay in bounds.
+// Thus a sentinel store through byte offsets from this allocation installs
+// a fixed in-object exit point, including an interior or reverse sentinel.
+// SSA freezes the offset at the store; preservation is audited separately.
+static bool sentinelOffset(StoreInst &store, AllocaInst &a) {
+  if (!a.getAllocatedType()->isIntegerTy(8) || a.getAddressSpace())
     return false;
-  auto *end = dyn_cast<GetElementPtrInst>(last->getPointerOperand());
-  auto *count = a.getArraySize();
-  const DataLayout &dl = a.getModule()->getDataLayout();
-  unsigned width = dl.getPointerSizeInBits();
-  if (!a.getAllocatedType()->isIntegerTy(8) || a.getAddressSpace() ||
-      dl.getIndexSizeInBits(0) != width || !count->getType()->isIntegerTy(width))
-    return false;
-  if (!end) {
-    auto *size = dyn_cast<ConstantInt>(count);
-    return last->getPointerOperand() == &a && size &&
-           minusOne->getValue().sextOrTrunc(width).ult(size->getValue());
-  }
-  Value *n = byteIndex(end);
-  if (!minusOne->isMinusOne() || !n || end->getPointerOperand() != &a ||
-      n->getType() != count->getType())
-    return false;
-  if (isa<ZExtInst>(count) && isa<ZExtInst>(n)) {
-    count = cast<ZExtInst>(count)->getOperand(0);
-    n = cast<ZExtInst>(n)->getOperand(0);
-  }
-  if (n->getType() != count->getType() || isa<UndefValue>(n) || isa<UndefValue>(count))
-    return false;
-  auto guarded = [&](Value *x, BasicBlock *at, BasicBlock *to, bool upper) {
-    for (auto *node = dt.getNode(at); node; node = node->getIDom()) {
-      auto *bb = node->getBlock();
-      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-      if (!br || br->getSuccessor(0) == br->getSuccessor(1))
-        continue;
-      auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
-      if (!cmp || cmp->getOperand(0) != x)
-        continue;
-      for (unsigned k : {0u, 1u}) {
-        auto *dest = br->getSuccessor(k);
-        if (!(bb == at && dest == to) && !dt.dominates(BasicBlockEdge(bb, dest), at))
-          continue;
-        auto pred = k ? cmp->getInversePredicate() : cmp->getPredicate();
-        if (upper) {
-          if (pred == ICmpInst::ICMP_ULE && cmp->getOperand(1) == count)
-            return true;
-        } else if (auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1))) {
-          if ((pred == ICmpInst::ICMP_SGE && c->getValue().isStrictlyPositive()) ||
-              (pred == ICmpInst::ICMP_SGT && !c->isNegative()))
-            return true;
-        }
-      }
-    }
-    return false;
-  };
-  if (count != n && !guarded(n, store.getParent(), nullptr, true))
-    return false;
-  if (guarded(n, store.getParent(), nullptr, false))
-    return true;
-  auto *phi = dyn_cast<PHINode>(n);
-  if (!phi)
-    return false;
-  for (unsigned k = 0; k < phi->getNumIncomingValues(); ++k) {
-    Value *v = phi->getIncomingValue(k);
-    if (auto *c = dyn_cast<ConstantInt>(v); c && !c->isZero())
-      continue;
-    if (isa<UndefValue>(v) || !guarded(v, phi->getIncomingBlock(k), phi->getParent(), false))
+  Value *p = store.getPointerOperand();
+  while (auto *g = dyn_cast<GetElementPtrInst>(p)) {
+    if (!byteIndex(g))
       return false;
+    p = g->getPointerOperand();
   }
-  return true;
+  return p == &a;
 }
 
 // These declarations only introduce a scalar value. In particular they
@@ -832,11 +776,51 @@ static bool nondetValue(Instruction &i) {
          (call->getType()->isIntegerTy() || call->getType()->isPointerTy());
 }
 
+// Audit the transitive body for writes rather than trusting memory attributes
+// on declarations. Read-only scans may therefore compose at a later call.
+static bool noClobber(Instruction &i) {
+  auto *call = dyn_cast<CallInst>(&i);
+  if (!call || call->hasOperandBundles())
+    return false;
+  SmallVector<Function *> work;
+  SmallPtrSet<Function *, 8> seen;
+  auto admit = [&](CallInst &c) {
+    if (c.hasOperandBundles())
+      return false;
+    if (nondetValue(c))
+      return true;
+    auto *f = c.getCalledFunction();
+    if (!f || f->isDeclaration() || c.getFunctionType() != f->getFunctionType())
+      return false;
+    work.push_back(f);
+    return true;
+  };
+  if (!admit(*call))
+    return false;
+  while (!work.empty()) {
+    auto *f = work.pop_back_val();
+    if (!seen.insert(f).second)
+      continue;
+    for (auto &inst : instructions(f)) {
+      if (auto *c = dyn_cast<CallInst>(&inst)) {
+        if (!admit(*c))
+          return false;
+      } else if (inst.mayWriteToMemory()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // All calls must see a zero that survives until the scan. The last store to
 // this object must precede the call in its block. Other stores must name a
 // different stack allocation, including copy destinations in the callee.
 static bool zeroAtCall(CallInst &call, Argument &arg) {
-  auto *a = dyn_cast<AllocaInst>(call.getArgOperand(arg.getArgNo()));
+  Value *actual = call.getArgOperand(arg.getArgNo());
+  while (auto *g = dyn_cast<GetElementPtrInst>(actual))
+    actual = g->getPointerOperand();
+  auto *a = dyn_cast<AllocaInst>(actual);
   if (!a || call.paramHasAttr(arg.getArgNo(), Attribute::ByVal) || arg.hasByValAttr())
     return false;
   for (Instruction &i : instructions(*call.getFunction())) {
@@ -847,7 +831,7 @@ static bool zeroAtCall(CallInst &call, Argument &arg) {
     }
   }
   for (Instruction *i = call.getPrevNode(); i; i = i->getPrevNode()) {
-    if (nondetValue(*i))
+    if (nondetValue(*i) || noClobber(*i))
       continue;
     if (isa<CallBase>(i))
       return false;
@@ -863,14 +847,13 @@ static bool zeroAtCall(CallInst &call, Argument &arg) {
       return false;
     if (p == a) {
       auto *c = dyn_cast<ConstantInt>(s->getValueOperand());
-      DominatorTree dt(*call.getFunction());
-      return c && c->getType()->isIntegerTy(8) && c->isZero() && sentinelOffset(*s, *a, dt);
+      return c && c->getType()->isIntegerTy(8) && c->isZero() && sentinelOffset(*s, *a);
     }
   }
   return false;
 }
 
-// Follow only phi merges and byte increments back to a single formal.
+// Follow phi merges and byte offsets back to a single formal.
 static Argument *scanRoot(Value *p) {
   SmallVector<Value *> work{p};
   SmallPtrSet<Value *, 16> seen;
@@ -886,8 +869,7 @@ static Argument *scanRoot(Value *p) {
     } else if (auto *phi = dyn_cast<PHINode>(v)) {
       work.append(phi->incoming_values().begin(), phi->incoming_values().end());
     } else if (auto *g = dyn_cast<GetElementPtrInst>(v)) {
-      auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(g));
-      if (!k || k->isNegative() || !k->isOne())
+      if (!byteIndex(g))
         return nullptr;
       work.push_back(g->getPointerOperand());
     } else {
@@ -906,9 +888,13 @@ static bool oddStride(PHINode &counter, BasicBlock *latch) {
          inc->getOperand(0) == &counter;
 }
 
-// The unsigned modular distance to a fixed zero byte falls on each unit
-// increment unless we already point at that byte. A dominating branch rules
-// out the latter on every backedge, even after a previous scan.
+// The loop reads a byte through a pointer that moves by a nonzero constant
+// every trip, and a dominating branch leaves it on that byte being zero.
+// Under the termination property's in-bounds assumption the pointer cannot
+// stay inside one finite object forever, so the loop ends: the bound is the
+// object's size, not the sentinel. The sentinel and write checks below only
+// narrow which loops are accepted (they are not needed for soundness); a
+// sentinel the stride skips still terminates, by leaving the object.
 static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
   auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
   auto *f = header->getParent();
@@ -955,7 +941,7 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
       continue;
     auto *next = dyn_cast<GetElementPtrInst>(phi->getIncomingValueForBlock(latch));
     auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(next));
-    if (!k || k->isNegative() || !k->isOne() || next->getPointerOperand() != phi)
+    if (!k || !k->getValue()[0] || next->getPointerOperand() != phi)
       continue;
     src = scanRoot(phi);
     if (src)
@@ -964,7 +950,7 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
   if (!src || !zeroAtCall(*call, *src))
     return false;
   for (Instruction &i : instructions(*f)) {
-    if (nondetValue(i))
+    if (nondetValue(i) || noClobber(i))
       continue;
     if (isa<CallBase>(i))
       return false;
@@ -972,8 +958,13 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
       continue;
     auto *s = dyn_cast<StoreInst>(&i);
     auto *dst = s && s->isSimple() ? scanRoot(s->getPointerOperand()) : nullptr;
-    if (!dst || !isa<AllocaInst>(call->getArgOperand(dst->getArgNo())) ||
-        call->getArgOperand(dst->getArgNo()) == call->getArgOperand(src->getArgNo()))
+    Value *source = call->getArgOperand(src->getArgNo());
+    while (auto *g = dyn_cast<GetElementPtrInst>(source))
+      source = g->getPointerOperand();
+    Value *destination = dst ? call->getArgOperand(dst->getArgNo()) : nullptr;
+    while (auto *g = dyn_cast_or_null<GetElementPtrInst>(destination))
+      destination = g->getPointerOperand();
+    if (!destination || !isa<AllocaInst>(destination) || destination == source)
       return false;
   }
   return true;
