@@ -281,7 +281,9 @@ class Proof {
           !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
       auto g = resolveMutex(c.getArgOperand(0));
-      if (!g)
+      // Initialising a held mutex releases it in effect: refuse rather
+      // than keep the accesses after it protected.
+      if (!g || state.locks.count(*g))
         return false;
       mutexes.insert(*g);
       if (name == "__vereda_mutex_init") {
@@ -407,8 +409,9 @@ class Proof {
                 c && ir::calledFunction(*c) &&
                 ir::calledFunction(*c)->getName() == "pthread_mutex_trylock") {
               unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
-              if (next == br->getSuccessor(success))
-                edge.locks.insert(*resolveMutex(c->getArgOperand(0)));
+              auto g = resolveMutex(c->getArgOperand(0));
+              if (next == br->getSuccessor(success) && g)
+                edge.locks.insert(*g);
             }
           }
         }
