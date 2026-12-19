@@ -18,8 +18,8 @@ namespace vereda::analysis {
 // falling back to a per-object summary cell on symbolic offsets, unaligned
 // accesses, byte copies or escapes. Every non-null target a pointer can hold at
 // runtime is either in objects (when complete is true) or unknown (when
-// complete is false, meaning the pointer may also alias any escaped object or
-// external memory).
+// complete is false, meaning the pointer may also alias objects absent from
+// the set or external memory).
 class PointsTo {
 public:
   // Storage site and byte offset. A null site denotes the null pointer.

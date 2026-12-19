@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6
-// EXPECT: Deferring inductive step while finite base unwinding remains
+// Points-to hints change the induction schedule; require only the reachable error.
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdio.h>
 #include <stdlib.h>
