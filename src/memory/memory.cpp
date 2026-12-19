@@ -4696,7 +4696,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   auto addCond = [&](Term &dst, const Term &cond) {
     if (t.isFalse(cond) || t.isTrue(dst) || t.entails(cond, dst))
       return;
-    dst = t.lor(dst, cond);
+    dst = t.joinGuards(dst, cond);
   };
   auto addTarget = [&](uint64_t x, const Term &cond) {
     if (x >= objects.size() || objects[x].constant || t.isFalse(cond))
@@ -5116,7 +5116,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       return;
     auto [it, inserted] = to[o].try_emplace(x, cond);
     if (!inserted && !t.isTrue(it->second) && !t.entails(cond, it->second))
-      it->second = t.lor(it->second, cond);
+      it->second = t.joinGuards(it->second, cond);
   };
   // Exact, a store at index holds the pointer in o only where index points
   // into o, and a pointer read from memory points to an exposed object only
@@ -5301,7 +5301,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         for (size_t idx = inIt->second.size(); idx-- > 0;) {
           const Term &cond = inIt->second[idx];
           if (!t.isTrue(path) && !t.entails(cond, path))
-            path = t.lor(path, cond);
+            path = t.joinGuards(path, cond);
           if (t.isTrue(path))
             break;
         }

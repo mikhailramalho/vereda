@@ -39,7 +39,8 @@ folding available. Once the nested bound suffices, the walker retries the
 remaining summary admission checks. No condition depends on elapsed time, a guessed input value,
 or the number of generated symbols.
 
-The symmetric disjunction folding remains intact. The guarded pointer graph,
+The symmetric disjunction folding remains available for reachability joins.
+The guarded pointer graph,
 copy traversal, absolute-address metadata and summary lambdas are unchanged.
 The correction preserves every escape guard and does not discard any execution.
 
@@ -81,5 +82,13 @@ All 188 recorded review configurations preserve their exact PR verdicts,
 including 164 FALSE cases and 24 TRUE cases. The issue reproducer remains
 SUCCESSFUL. The escape graph, provenance guards and symmetric disjunction
 folding are unchanged.
+
+## Solver formula refinement
+
+Symmetric reductions are now explicit in Terms::joinGuards for memory graph
+conditions. Ordinary Terms::lor keeps main's formula shape after a floating-point
+solve-time regression was isolated to the global reductions. The specific
+nondeterministic-summary deferral and all folding/summary expectations remain
+intact. See [the solver-cost analysis](2026-12-19-reachability-disjunctions.md).
 
 Follow-up issues: none

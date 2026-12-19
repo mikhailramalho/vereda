@@ -2233,6 +2233,14 @@ Ref Terms::land(const Ref &a, const Ref &b) {
   }
 }
 Ref Terms::lor(const Ref &a, const Ref &b) {
+  return disjoin(a, b, false);
+}
+
+Ref Terms::joinGuards(const Ref &a, const Ref &b) {
+  return disjoin(a, b, true);
+}
+
+Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
   Ref lhs = a, rhs = b;
   for (;;) {
     if (isTrue(lhs) || isTrue(rhs)) return boolean(true);
@@ -2277,7 +2285,7 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
     }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
-      return land(na->a, lor(na->b, nb->b));
+      return land(na->a, disjoin(na->b, nb->b, symmetricChains));
     }
     // Disjunction chains from if / else-if / else rejoin when the last two
     // arms collapse to their shared parent guard:
@@ -2286,16 +2294,16 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
     auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, const Ref &other,
                            const Node *otherNode, bool otherAnd, bool &changed) -> Ref {
       Ref x = orNode->a, y = orNode->b;
-      if (x == other || y == other)
+      if ((symmetricChains && x == other) || y == other)
         return orTerm;
       const Node *nx = node(x), *ny = node(y);
-      if ((nx && nx->op == Op::Not && nx->a == other) ||
-          (otherNode && otherNode->op == Op::Not && otherNode->a == x) ||
+      if ((symmetricChains && nx && nx->op == Op::Not && nx->a == other) ||
+          (symmetricChains && otherNode && otherNode->op == Op::Not && otherNode->a == x) ||
           (ny && ny->op == Op::Not && ny->a == other) ||
           (otherNode && otherNode->op == Op::Not && otherNode->a == y))
         return boolean(true);
       bool andY = ny && ny->op == Op::And;
-      if (otherAnd && (otherNode->a == y || otherNode->a == x))
+      if (otherAnd && (otherNode->a == y || (symmetricChains && otherNode->a == x)))
         return orTerm;
       if (andY && ny->a == other) {
         lhs = x;
@@ -2322,7 +2330,7 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
       if (changed)
         continue;
     }
-    if (nb && nb->op == Op::Or) {
+    if (symmetricChains && nb && nb->op == Op::Or) {
       bool changed = false;
       if (Ref r = foldOrChain(nb, rhs, lhs, na, andA, changed))
         return r;

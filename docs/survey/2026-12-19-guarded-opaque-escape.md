@@ -20,10 +20,12 @@ its storage and produce a wrong `VERIFICATION FAILED`.
   folds incoming disjunctions back-to-front so `if / else-if / else` cascades
   collapse to their parent guard, deduplicates `(object, target, cond)` edges,
   and caches `shared` nodes only when reached under `true`.
-- **Symmetric disjunction folding (`Terms::lor`):** Extended the `Or`-chain
+- **Symmetric reachability disjunction folding (`Terms::joinGuards`):** Extended the `Or`-chain
   collapse rules to apply when either operand is an `Op::Or` and to check both
   arms of the `Or`, so join conditions arriving in reverse order still collapse
-  to `true` instead of lingering as large tautologies.
+  to `true` instead of lingering as large tautologies. Ordinary `Terms::lor`
+  retains its established solver formula shape; see the
+  [solver-cost analysis](2026-12-19-reachability-disjunctions.md).
 - **Single-pass SCC reachability and target merging (`Memory::havocCall`):**
   Aggregated root conditions across all pointers once per call, merged all
   write targets into one `havocTargets` map so each object receives at most one

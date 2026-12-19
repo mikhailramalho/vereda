@@ -90,4 +90,10 @@ under one 295-second limit. All four original suffix replay expectations pass.
 The 164 FALSE verdict review runs and the four memcpy verifier runs preserve
 their expectations; native sanitizer reruns agree.
 
+Symmetric Or-chain reductions are now explicit in Terms::joinGuards at memory
+reachability merges. Ordinary Terms::lor preserves its established solver
+formula shape after the floating-point regression described in
+[the disjunction analysis](2026-12-19-reachability-disjunctions.md). The guarded
+copy DAG and escape conditions are retained.
+
 Follow-up issues: none

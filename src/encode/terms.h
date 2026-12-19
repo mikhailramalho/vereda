@@ -276,6 +276,9 @@ public:
 
   Ref land(const Ref &a, const Ref &b);
   Ref lor(const Ref &a, const Ref &b);
+  // Merge graph reachability guards with symmetric Or-chain reduction.
+  // Keep ordinary lor's formula shape for downstream solver preprocessing.
+  Ref joinGuards(const Ref &a, const Ref &b);
   Ref lxor(const Ref &a, const Ref &b);
   Ref lnot(const Ref &a);
   Ref implies(const Ref &a, const Ref &b) { return lor(lnot(a), b); }
@@ -493,6 +496,7 @@ public:
   bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:
+  Ref disjoin(const Ref &a, const Ref &b, bool symmetricChains);
   struct Node;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
