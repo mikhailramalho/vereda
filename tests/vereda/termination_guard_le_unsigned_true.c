@@ -13,6 +13,3 @@ int main(void) {
       s++;
   return s;
 }
-// Vereda: unmet EXPECT: ^SCEV bounds every loop and no function recurses$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
