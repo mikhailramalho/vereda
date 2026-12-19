@@ -3,7 +3,7 @@
 // RUN: -m64 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // A crossing low heap allocation placed after two ordinary globals remains
-// disjoint from both, including when the second global takes the early slot (#2216).
+// disjoint from both, including when the second global takes arbitrary ordinary order (#2216, #2228).
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>

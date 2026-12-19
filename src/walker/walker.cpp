@@ -228,7 +228,7 @@ struct HistoricalObservationRefused {};
 // the relative address order of distinct objects: integer-pointer conversions,
 // ordered pointer comparisons, inline assembly, or direct pointer/integer
 // memory punning. Programs without any of these cannot distinguish a single
-// increasing layout chain from a two-range layout.
+// increasing layout chain from arbitrary disjoint layout.
 bool observesAddressOrder(const Module &m) {
   DenseSet<const Constant *> seen;
   SmallVector<const Constant *, 16> work;

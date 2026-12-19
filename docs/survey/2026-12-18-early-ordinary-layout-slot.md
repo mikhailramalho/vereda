@@ -1,85 +1,89 @@
-# Allowing ordinary objects to precede the first laid-out base (#2216)
+# Observable object address permutations (#2216, #2228)
 
-Found by `tests/metamorphic.py` (`dead-used` transform) on `esbmc/github_1539`,
-`esbmc/github_1539_2`, and `esbmc/function_address_signal_sentinels_fail`, and
-reproduced on `main` (`46e55942b`) both with `__attribute__((used))` and with
-plain live objects.
+## Encoding
 
-## Root cause
+The original bump chain fixed address order to allocation order. Retained
+metadata could also place dead functions before a live string, excluding its
+address 0x1000 (#2216). The retention cleanup ignores metadata-only
+`llvm.compiler.used` initializers and private functions without runtime users.
+The early slot allowed one object before the chain, fixing pairs but excluding
+reverse orders of three or more objects (#2228).
 
-Two effects combined to turn `VERIFICATION FAILED` into a wrong
-`VERIFICATION SUCCESSFUL` on constant-address equality checks at `0x1000`
-(`4096`):
+Replace the slot with disjointness involving exposed objects. The module's
+`observesAddressOrder` gate covers pointer/integer conversions, ordered pointer
+comparisons, assembly and memory punning. `exposed` conservatively tracks address
+escape through memory, calls and returns; analysis-limit fallbacks expose objects.
 
-1. **`@llvm.compiler.used` eagerly laid out unused symbols.** PR #2210
-   excluded private `GlobalVariable`s retained solely by `@llvm.compiler.used`
-   from `exposed()`, but left private `Function`s exposed. In addition,
-   `Memory::initialise` still called `storeConstant` on `@llvm.compiler.used`,
-   which evaluated the pointer entries' bases and eagerly ran `ensureLayout` on
-   retained dead functions and globals before `main` started.
-2. **Single increasing ordinary layout chain.** `Memory::place` constrained all
-   ordinary objects (`Static`, `Stack`, `Code`, and high `Heap`) into one
-   increasing sequence starting strictly above `FirstPage - 1` (`4095`). Only
-   the very first object laid out could reside at `0x1000`; every later object
-   was forced strictly above `4096 + sum(size_i + 1)`. That made
-   `assert(pb != (int *)0x1000)` and `assert(f2 != (void (*)(int))4096)`
-   unsatisfiable whenever another object was laid out first, and also made
-   `assert((uintptr_t)&a < (uintptr_t)&b)` unsoundly pass.
+When `flexibleOrder` holds, exposed objects have independent bases. For each pair
+of placed fresh objects with at least one exposed member, require
+`past_i < base_j || past_j < base_i`, guarded by both objects existing and neither
+placement reusing a freed address. Strict inequalities retain unique one-past
+addresses. Hidden objects stay in the bump chain; exposed placements never advance
+its frontier. Without `flexibleOrder`, all objects retain the original chain.
 
-## Design and alternatives measured
+Alignment, nonoverflow, the `FirstPage` floor for ordinary objects, nonzero heap
+starts, and existing reuse/lifetime checks remain. Pair constraints also separate
+exposed ranges from hidden low heaps crossing the first page. Layout rollback
+restores chain frontiers and `laidOut` flags; immutable exposure needs no additional
+pair registry. The early-slot state and layout-symbol counter are removed.
 
-1. **Compiler retention cleanup (always on):** extend the `@llvm.compiler.used`
-   check in `Walk::exposed` (`src/walker/walker.cpp`) from `GlobalVariable` to
-   `GlobalObject`, and skip `storeConstant` in `Memory::initialise`
-   (`src/memory/memory.cpp`) for an unused appending `@llvm.compiler.used`
-   global in section `llvm.metadata`.
-2. **Single early ordinary slot below `firstHigh` (gated on address
-   observation):** when `Memory::flexibleOrder` is enabled, any single exposed
-   ordinary object (`>= FirstPage`) may occupy an early slot strictly below
-   `firstHigh` (`4095 < b`, `b + size < firstHigh`, and `b > lowEnd` when low
-   heap objects exist), tracked by one boolean `earlyTaken` and a lightweight
-   list of `(inEarly, base)` pairs consulted only by crossing low heap
-   allocations. Conditional updates to `end` are pinned to a fresh symbol so
-   `Terms::ult` does not lift later layout inequalities through an `O(N)`-deep
-   `ite` chain.
-   `flexibleOrder` is enabled statically when the module contains `inttoptr`,
-   `ptrtoint`, ordered pointer `icmp`, inline assembly, `vereda.address-compares`,
-   or direct pointer/integer memory punning (ignoring pure struct-copy load/store
-   pairs), and dynamically whenever `Memory::fromAddress` runs.
+## Soundness
 
-Three design iterations were measured on cores 0–9 against `main` (`46e55942b`):
+Every order of the observable fresh objects is admitted, subject to alignment,
+bounds and live-range validity. No exposed object has a directed chain edge to
+another object: each relevant disjunction accepts either direction. Fix any
+observable permutation and choose separated aligned intervals in that order;
+hidden objects retain their canonical chain order without adding an
+observable-to-observable ordering edge. Hidden intervals can lie between exposed
+intervals because exposed placements do not move the hidden frontier.
 
-| Test | `main` wall (peak MB) | Uncond. 2-chain (`ite` end) | Uncond. 2-chain (pinned) | Gated single early slot |
+The conservative exposure contract makes hidden order unobservable; numeric
+address recovery considers only exposed objects. Provenance and memory contents
+retain their existing semantics. Hidden/hidden pairs omitted from disjointness
+are already separated by the chain. For E exposed and H hidden placed objects,
+pair constraints decrease from `(E+H)(E+H-1)/2` to `E*H + E(E-1)/2`, plus a linear
+hidden chain. Prior-object scans remain, but skipped pairs build no SMT terms.
+
+## Verdicts
+
+At both 32 and 64 bits, TRUE denotes SUCCESSFUL and FALSE denotes FAILED.
+
+| Test | Main | Early slot | All pairs | Exposed pairs |
+| --- | --- | --- | --- | --- |
+| Three-object reverse order | wrong TRUE | wrong TRUE | FALSE | FALSE |
+| Four-object permutation | wrong TRUE | wrong TRUE | FALSE | FALSE |
+| Impossible cyclic twin | TRUE | TRUE | TRUE | TRUE |
+| 0x1000 after-object assertions .1–.4 | wrong TRUE | FALSE | FALSE | FALSE |
+| 0x1000 union failure | wrong TRUE | FALSE | FALSE | FALSE |
+| Crossing low heap safety | TRUE | TRUE | TRUE | TRUE |
+| Hidden successor failure | FALSE | FALSE | FALSE | FALSE |
+
+The after-object test also retains failure .5 and successes .6/.7. Rollback checks
+cover reverse exposed order, hidden-chain order, live separation and absent-object
+freedom. Independent boundary-matrix unit cases preserve all assertions and stress
+depths with unchanged 60-second timeouts. The targeted regression group has no
+failures across 862 entries, including 11 existing skips.
+
+## Cost
+
+Median wall seconds / peak memory MB; main is `ce445bb60`, early slot `6fb17b542`.
+
+| Test | Main | Early slot | All pairs | Exposed pairs |
 | --- | ---: | ---: | ---: | ---: |
-| `vereda/sc_shared_heap_forward_safe` | 0.95 s (95 MB) | 1.43 s (114 MB) | 1.26 s (96 MB) | 0.94 s (94 MB) |
-| `vereda/sc_shared_heap_forward_false` | 0.83 s (95 MB) | 1.35 s (114 MB) | 1.19 s (96 MB) | 0.79 s (94 MB) |
-| `vereda/lib_sin_false` | 5.05 s (322 MB) | 14.32 s (364 MB) | 17.67 s (359 MB) | 4.76 s (322 MB) |
-| `esbmc/32_floppy` | 40.31 s (1,027 MB) | 109.03 s (1,544 MB) | 43.05 s (1,543 MB) | 34.32 s (1,240 MB) |
-| `esbmc/github_223` | 61.37 s (536 MB) | — | 68.79 s (516 MB) | 65.85 s (530 MB) |
-| `esbmc-unix2/26_exStbKey` | 21.64 s (729 MB) | — | >50 s | 22.48 s (729 MB) |
+| esbmc/32_floppy | 35.87 / 1,021 | 32.77 / 1,241 | 85.47 / 1,458 | 42.79 / 998 |
+| esbmc/github_223 | 64.78 / 531 | 71.65 / 540 | 70.29 / 537 | 63.49 / 533 |
+| esbmc-unix2/26_exStbKey | 21.28 / 749 | 24.19 / 743 | 23.90 / 741 | 21.43 / 732 |
+| vereda/lib_sin_false | 4.43 / 322 | 4.58 / 322 | 4.43 / 323 | 4.28 / 322 |
 
-- Unconditional 2-chain with `ite` frontier updates expanded `Terms::ult` via
-  `lift()` across `O(N)` `ite` layers, slowing `32_floppy` walk time 6.3x
-  (1.58 s to 10.00 s) and total time to 109 s.
-- Pinning frontier updates recovered `32_floppy` solve time (38.6 s), while
-  unconditional extra constraints still perturbed `lib_sin_false` (5.05 s to
-  17.67 s) and `26_exStbKey` (21.64 s to >50 s), neither of which observes
-  numeric addresses.
-- Gating on `flexibleOrder` with a single early slot (no `earlyEnd#` symbols
-  and no eager `firstEarly#` symbols) restores baseline performance on all
-  address-agnostic benchmarks and improves `32_floppy` to 34.32 s (solve
-  31.42 s vs 37.35 s).
+All four cost cases retain FAILED; `github_223` remains a KNOWNBUG fixture.
+`32_floppy` places 35 objects: 25 exposed (nine static, nine code, seven stack)
+and ten hidden. Its 550 fresh pairs replace 595 all-object pairs; the omitted
+45 hidden/hidden pairs are covered by the chain. Pair construction accounts for
+about 0.007 s. Memory is 2.3% below main, while wall time remains 19.3% higher.
+The residual cost is the `rangeBound` bound proof in `src/walker/walker.cpp`: its
+`checkSatAssuming` call tests the path guard together with `n > bound`. Under the
+new encoding it returns SAT after 10.16 s of a 10.37 s walk, proving no usable
+bound and taking the existing fallback. This solver query dominates the remaining
+cost rather than construction of the pair constraints.
 
-## Soundness and limitations
-
-With the single early slot, any exposed ordinary object can start at `0x1000`
-(or any valid aligned address `>= 4096`) regardless of how many objects were
-laid out before it, and any pair of exposed ordinary objects can appear in
-either address order (`a < b` or `b < a`). Non-overlap, one-past-the-end
-distinctness, `>= 4096` bounds on non-heap objects, signal sentinels (`1`,
-`-1`), crossing low heap disjointness, and `reuseFreed` checks all hold. A
-simultaneous reverse ordering of three or more ordinary objects
-(`&c < &b && &b < &a`) remains excluded because only one early slot sits below
-`firstHigh`.
-
-Follow-up issues: #2228
+Follow-up issues: none

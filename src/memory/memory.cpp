@@ -59,7 +59,6 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   end = t.bv(FirstPage - 1, ptrBits);
   lowEnd = firstHigh = t.bv(0, ptrBits);
   emptyHigh = t.boolean(true);
-  earlyTaken = t.boolean(false);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -109,9 +108,9 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
-// Each range grows independently, leaving one-past addresses unique.
-// Reuse may extend beyond the original request. The ordered chain
-// separates fresh placements only, so check reused ranges explicitly.
+// Fresh placements leave one-past addresses unique, using either a chain
+// or disjoint pairs. Reuse may extend beyond the original request, so
+// check reused ranges explicitly.
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -134,17 +133,33 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       t.addLayout(t.implies(t.land(both, either), separate));
     }
   }
+  if (flexibleOrder) {
+    // Pairs involving exposed objects may take either order. Hidden objects
+    // retain their chain below. Exposed objects never advance that chain.
+    // Reused ranges are checked above with the existing lifetime rules.
+    if (o.exposed) {
+      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), t.lnot(t.uaddo(b, o.size)));
+      if (o.kind != Kind::Heap)
+        layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
+      if (o.align > 1)
+        layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+      t.addLayout(t.implies(o.exists, layout));
+    }
+    for (size_t id = 1; id < objects.size(); ++id) {
+      const Object &other = objects[id];
+      if (&other == &o || !other.laidOut || (!o.exposed && !other.exposed)) continue;
+      Term fresh = t.land(o.exists, t.land(other.exists, t.lnot(reused)));
+      if (other.reused) fresh = t.land(fresh, t.lnot(other.reused));
+      if (t.isFalse(fresh)) continue;
+      Term separate = t.lor(t.ult(past, other.base),
+                            t.ult(t.add(other.base, other.size), b));
+      t.addLayout(t.implies(fresh, separate));
+    }
+    if (o.exposed)
+      return;
+  }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   Term empty = emptyHigh;
-  // When flexibleOrder is enabled, any single exposed ordinary object
-  // (>= FirstPage) may occupy an early slot strictly below firstHigh, so an
-  // earlier object never forces later objects past 0x1000 or fixes pairwise
-  // address order (#2216).
-  Term early = (!flexibleOrder || !o.exposed || t.isTrue(empty) || t.isTrue(earlyTaken))
-                   ? t.boolean(false)
-                   : t.land(t.lnot(low),
-                            t.land(t.lnot(empty),
-                                   t.land(t.lnot(earlyTaken), t.ult(b, firstHigh))));
   Term room, lowPast;
   // Before any ordinary base exists, a prior low object may extend
   // above the page. The first ordinary base must also follow it.
@@ -154,70 +169,37 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       after = t.land(after, t.ugt(b, lowEnd));
     return after;
   };
-  auto earlyRoom = [&] {
-    Term after = t.land(t.ugt(b, t.bv(FirstPage - 1, ptrBits)), t.ult(past, firstHigh));
-    if (lowEnd != t.bv(0, ptrBits))
-      after = t.land(after, t.ugt(b, lowEnd));
-    return after;
-  };
-  auto nonLowRoom = [&] {
-    return t.isFalse(early) ? ordinary() : t.ite(early, earlyRoom(), ordinary());
-  };
   if (o.kind == Kind::Heap) {
     // Only the page offset contributes to the end of a low allocation.
     Term within = t.bvand(b, t.bv(FirstPage - 1, ptrBits));
     lowPast = t.add(within, o.size);
     const APInt *size = t.constant(o.size);
     bool contained = isPowerOf2_64(o.align) && size && size->ult(o.align);
-    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits)) && t.isFalse(early)) {
+    if (contained && (t.isFalse(empty) || lowEnd == t.bv(0, ptrBits))) {
       // Even one past the last aligned low start fits on the page.
       // Compare once against the endpoint of the chosen range.
       room = t.ugt(b, t.ite(low, lowEnd, end));
     } else {
       Term below = t.lor(empty, t.ult(lowPast, firstHigh));
-      if (!contained)
-        for (const auto &[eCond, eBase] : earlyStarts)
-          below = t.land(below, t.implies(eCond, t.ult(lowPast, eBase)));
       Term lowRoom = contained ? t.ugt(within, lowEnd) : t.land(t.ugt(within, lowEnd), below);
-      room = t.ite(low, lowRoom, nonLowRoom());
+      room = t.ite(low, lowRoom, ordinary());
     }
   } else {
-    room = nonLowRoom();
+    room = ordinary();
   }
   Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
-  auto advanceBound = [&](Term &bound, Term cond, Term value, const char *prefix) {
-    if (t.isFalse(cond))
-      return;
-    if (t.isTrue(cond)) {
-      bound = value;
-      return;
-    }
-    // Pin conditional frontier updates to a symbol so Terms::ult does not
-    // lift later layout inequalities through an O(N)-deep ite chain.
-    Term next = t.symbol(std::string(prefix) + std::to_string(nextLayout++), s.mkBVSort(ptrBits));
-    t.addLayout(t.eq(next, t.ite(cond, value, bound)));
-    bound = next;
-  };
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
     lowEnd = t.ite(t.land(allocated, low), lowPast, lowEnd);
-  Term inEarly = t.land(allocated, early);
-  if (!t.isFalse(inEarly)) {
-    earlyStarts.push_back({inEarly, b});
-    earlyTaken = t.lor(earlyTaken, inEarly);
-  }
-  Term high = t.land(allocated, t.land(t.lnot(low), t.lnot(early)));
+  Term high = t.land(allocated, t.lnot(low));
   if (!t.isFalse(empty)) {
     firstHigh = t.ite(t.land(empty, high), b, firstHigh);
     emptyHigh = t.land(empty, t.lnot(high));
   }
-  if (flexibleOrder)
-    advanceBound(end, high, past, "end#");
-  else
-    end = t.ite(high, past, end);
+  end = t.ite(high, past, end);
 }
 
 void Memory::ensureLayout(uint64_t id) {
@@ -449,8 +431,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, earlyTaken, bases, sizes,
-                  earlyStarts.size(), flexibleOrder, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
+                  flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -462,8 +444,6 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
-  earlyTaken = mark.earlyTaken;
-  earlyStarts.resize(mark.earlyStarts);
   flexibleOrder = mark.flexibleOrder;
   bases = mark.bases;
   sizes = mark.sizes;
