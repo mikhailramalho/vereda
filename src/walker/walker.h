@@ -21,6 +21,8 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
+bool needsMutexLedger(const llvm::Module &module);
+// Includes sequential barriers that can block without a ledger.
 bool usesSynchronization(const llvm::Module &module);
 // Replace mutex calls only after proving every reachable call completes and
 // its return value is fixed by a global NORMAL-mutex ownership invariant.
