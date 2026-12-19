@@ -4475,20 +4475,30 @@ static bool canCheckOverflow(const Instruction &i) {
 // preserving the runtime size. The contents and written bits become
 // ordinary loop-carried state. Every access must be in range for the
 // actual allocation and reads must follow writes on the selected path.
-static void restrictLassoArray(AllocaInst &a) {
+static void restrictLassoArray(Instruction &a, bool scoped) {
   Function &f = *a.getFunction();
   const DataLayout &dl = f.getDataLayout();
-  if (!a.getAllocatedType()->isIntegerTy() || isa<Constant>(a.getArraySize()) ||
-      !a.getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
-      a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
-      a.hasPoisonGeneratingAnnotations())
+  auto *stack = dyn_cast<AllocaInst>(&a);
+  auto *heap = dyn_cast<CallInst>(&a);
+  if (stack && (!stack->getAllocatedType()->isIntegerTy() || isa<Constant>(stack->getArraySize()) ||
+                !stack->getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
+                stack->getAddressSpace() || stack->isUsedWithInAlloca() || stack->isSwiftError()))
     return;
+  if (heap && (!recurrentAllocationABI(*heap, false) ||
+               dl.getIndexSizeInBits(0) != dl.getPointerSizeInBits() ||
+               any_of(heap->args(), [](Value *v) { return isa<UndefValue>(v); })))
+    return;
+  if (a.hasPoisonGeneratingAnnotations())
+    return;
+  Type *allocated = stack ? stack->getAllocatedType() : Type::getInt8Ty(f.getContext());
+  Align alignment = stack ? stack->getAlign() : Align(16);
   DominatorTree dt(f);
   if (!dt.isReachableFromEntry(a.getParent()))
     return;
-  for (BasicBlock *succ : successors(a.getParent()))
-    if (isPotentiallyReachable(succ, a.getParent()))
-      return;
+  if (!scoped)
+    for (BasicBlock *succ : successors(a.getParent()))
+      if (isPotentiallyReachable(succ, a.getParent()))
+        return;
 
   // The base can be used directly or spilled once to a private slot.
   SmallVector<Instruction *> bases;
@@ -4524,14 +4534,29 @@ static void restrictLassoArray(AllocaInst &a) {
   SmallVector<GetElementPtrInst *> indices;
   Type *cell = nullptr;
   for (auto *base : bases) {
-    for (User *v : base->users()) {
+    for (User *v : make_early_inc_range(base->users())) {
       if (auto *cmp = dyn_cast<ICmpInst>(v); cmp && cmp->isEquality() &&
           isa<ConstantPointerNull>(cmp->getOperand(1)) && !cmp->hasPoisonGeneratingAnnotations()) {
         tests.push_back(cmp);
         continue;
       }
       auto *gep = dyn_cast<GetElementPtrInst>(v);
-      if (!gep || gep->getNumIndices() != 1 || gep->use_empty() ||
+      // A direct dereference addresses element zero. Give it the
+      // same bounds, initialization and alignment checks as indexing.
+      if (!gep) {
+        auto *ld = dyn_cast<LoadInst>(v);
+        auto *st = dyn_cast<StoreInst>(v);
+        if (!ld && (!st || st->getPointerOperand() != base))
+          return;
+        Type *ty = ld ? ld->getType() : st->getValueOperand()->getType();
+        if (!ty->isIntegerTy())
+          return;
+        auto *op = cast<Instruction>(v);
+        auto *zero = ConstantInt::get(dl.getIndexType(base->getType()), 0);
+        gep = GetElementPtrInst::Create(ty, base, {zero}, "", op->getIterator());
+        op->replaceUsesOfWith(base, gep);
+      }
+      if (gep->getNumIndices() != 1 || gep->use_empty() ||
           !gep->getOperand(1)->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
           isa<UndefValue>(gep->getOperand(1)) || gep->hasPoisonGeneratingMetadata())
         return;
@@ -4546,7 +4571,7 @@ static void restrictLassoArray(AllocaInst &a) {
       if (auto *i = dyn_cast<ConstantInt>(gep->getOperand(1));
           i && i->getValue().ult(recurrentArrayLimit))
         stride *= i->getZExtValue();
-      Align guaranteed = commonAlignment(a.getAlign(), stride);
+      Align guaranteed = commonAlignment(alignment, stride);
       for (User *use : gep->users()) {
         auto *op = cast<Instruction>(use);
         if (op->hasPoisonGeneratingAnnotations())
@@ -4564,7 +4589,7 @@ static void restrictLassoArray(AllocaInst &a) {
       indices.push_back(gep);
     }
   }
-  if (!cell || (a.getAllocatedType() != cell && !a.getAllocatedType()->isIntegerTy(8)))
+  if (!cell || (allocated != cell && !allocated->isIntegerTy(8)))
     return;
 
   auto cut = [&](Value *bad, Instruction *at) {
@@ -4573,22 +4598,37 @@ static void restrictLassoArray(AllocaInst &a) {
     b.CreateCall(f.getParent()->getOrInsertFunction("abort", b.getVoidTy()));
   };
   IRBuilder<> init(&a);
-  Value *size = a.getArraySize();
+  // On the success path the fresh heap object has no observable
+  // identity. Reject calloc overflow before narrowing the byte count.
+  bool zeroed = heap && heap->getCalledFunction()->getName() == "calloc";
+  Value *size = stack ? stack->getArraySize() : heap->getArgOperand(0);
+  if (zeroed) {
+    unsigned bits = dl.getPointerSizeInBits();
+    auto *wide = init.getIntNTy(2 * bits);
+    auto *bytes = init.CreateMul(init.CreateZExt(size, wide),
+                                 init.CreateZExt(heap->getArgOperand(1), wide));
+    size = init.CreateTrunc(bytes, size->getType());
+    auto *max = ConstantInt::get(wide, APInt::getSignedMaxValue(bits).getZExtValue());
+    cut(init.CreateICmpUGT(bytes, max), &a);
+    init.SetInsertPoint(&a);
+  }
   // A byte allocation may end in a partial cell. Count only complete
   // cells, without multiplying an untrusted element count.
-  uint64_t units = a.getAllocatedType() == cell ? 1 : dl.getTypeAllocSize(cell).getFixedValue();
+  uint64_t units = allocated == cell ? 1 : dl.getTypeAllocSize(cell).getFixedValue();
   Value *length = init.CreateUDiv(size, ConstantInt::get(size->getType(), units));
   auto *zero = ConstantInt::get(size->getType(), 0);
   auto *limit = ConstantInt::get(size->getType(), recurrentArrayLimit);
   cut(init.CreateOr(init.CreateICmpEQ(length, zero), init.CreateICmpUGT(length, limit)), &a);
 
   IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
+  // Each activation starts a fresh lifetime, even inside a loop.
+  init.SetInsertPoint(&a);
   AllocaInst *values[recurrentArrayLimit], *written[recurrentArrayLimit];
   for (unsigned i = 0; i < recurrentArrayLimit; ++i) {
     values[i] = entry.CreateAlloca(cell);
     written[i] = entry.CreateAlloca(entry.getInt1Ty());
-    entry.CreateStore(ConstantInt::get(cell, 0), values[i]);
-    entry.CreateStore(entry.getFalse(), written[i]);
+    init.CreateStore(ConstantInt::get(cell, 0), values[i]);
+    init.CreateStore(init.getInt1(zeroed), written[i]);
   }
   for (auto *gep : indices) {
     auto *index = gep->getOperand(1);
@@ -4635,11 +4675,93 @@ static void restrictLassoArray(AllocaInst &a) {
   a.eraseFromParent();
 }
 
+// Project a private record array onto its disjoint integer fields. The
+// original layout determines legal alignments. Each column keeps the
+// same length and index, with its own initialization and value state.
+static void restrictLassoRecords(AllocaInst &a, StructType &record, bool scoped) {
+  const auto &dl = a.getDataLayout();
+  if (a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
+      a.hasPoisonGeneratingAnnotations() || !record.isSized() ||
+      record.isScalableTy() || !a.getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)))
+    return;
+  auto *layout = dl.getStructLayout(&record);
+  uint64_t stride = layout->getSizeInBytes().getFixedValue();
+  if (stride > APInt::getSignedMaxValue(dl.getIndexSizeInBits(0)).getLimitedValue() /
+                   recurrentArrayLimit)
+    return;
+  SmallVector<GetElementPtrInst *> rows;
+  SmallVector<std::pair<GetElementPtrInst *, unsigned>> fields;
+  for (User *u : a.users()) {
+    auto *row = dyn_cast<GetElementPtrInst>(u);
+    if (!row || row->getSourceElementType() != &record || row->getNumIndices() != 1 ||
+        row->hasPoisonGeneratingMetadata() || row->use_empty() ||
+        row->getOperand(1)->getType() != a.getArraySize()->getType() ||
+        isa<UndefValue>(row->getOperand(1)))
+      return;
+    rows.push_back(row);
+    for (User *v : row->users()) {
+      auto *field = dyn_cast<GetElementPtrInst>(v);
+      if (!field || field->getSourceElementType() != &record || field->getNumIndices() != 2 ||
+          field->hasPoisonGeneratingMetadata() || !isa<ConstantInt>(field->getOperand(1)) ||
+          !cast<ConstantInt>(field->getOperand(1))->isZero() ||
+          !field->hasAllConstantIndices() || field->use_empty())
+        return;
+      auto *id = dyn_cast<ConstantInt>(field->getOperand(2));
+      if (!id || id->getValue().uge(record.getNumElements()))
+        return;
+      unsigned index = id->getZExtValue();
+      Type *ty = record.getElementType(index);
+      if (!ty->isIntegerTy() || !is_contained({8u, 16u, 32u, 64u}, ty->getIntegerBitWidth()))
+        return;
+      uint64_t offset = layout->getElementOffset(index).getFixedValue();
+      Align guaranteed = commonAlignment(commonAlignment(a.getAlign(), stride), offset);
+      if (auto *i = dyn_cast<ConstantInt>(row->getOperand(1));
+          i && i->getValue().ult(recurrentArrayLimit))
+        guaranteed = commonAlignment(a.getAlign(), offset + stride * i->getZExtValue());
+      for (User *use : field->users()) {
+        if (auto *ld = dyn_cast<LoadInst>(use)) {
+          if (ld->getType() != ty || ld->getAlign() > guaranteed)
+            return;
+        } else if (auto *st = dyn_cast<StoreInst>(use)) {
+          if (st->getValueOperand()->getType() != ty || st->getAlign() > guaranteed)
+            return;
+        } else
+          return;
+      }
+      fields.emplace_back(field, index);
+    }
+  }
+  if (fields.empty())
+    return;
+  DenseMap<unsigned, AllocaInst *> columns;
+  for (auto [field, index] : fields) {
+    auto *&column = columns[index];
+    if (!column)
+      column = IRBuilder<>(&a).CreateAlloca(record.getElementType(index), a.getArraySize());
+    auto *row = cast<GetElementPtrInst>(field->getPointerOperand());
+    auto *access = IRBuilder<>(field).CreateGEP(column->getAllocatedType(), column,
+                                               row->getOperand(1));
+    for (User *use : field->users()) {
+      if (auto *ld = dyn_cast<LoadInst>(use))
+        ld->setAlignment(Align(1));
+      else
+        cast<StoreInst>(use)->setAlignment(Align(1));
+    }
+    field->replaceAllUsesWith(access);
+    field->eraseFromParent();
+  }
+  for (auto *row : rows)
+    row->eraseFromParent();
+  a.eraseFromParent();
+  for (auto [index, column] : columns)
+    restrictLassoArray(*column, scoped);
+}
+
 // A saved stack pointer can only be removed if restoring it has no
 // observable effect. Require private tokens and a single stack of active
 // scopes at every CFG join. Only dynamic allocations can appear inside a
 // scope: they must still pass promotion and both recurrent-state audits.
-static bool stripLassoStack(Function &f) {
+static bool stripLassoStack(Function &f, SmallPtrSetImpl<AllocaInst *> &scoped) {
   SmallVector<IntrinsicInst *> saves, restores;
   for (Instruction &i : instructions(f)) {
     auto *c = dyn_cast<IntrinsicInst>(&i);
@@ -4722,22 +4844,50 @@ static bool stripLassoStack(Function &f) {
     }
   }
 
-  // Check all exits only after visiting every allocation. A GEP can
-  // precede the restore while the actual memory access follows it.
-  for (auto *restore : restores) {
-    auto *save = tokens.lookup(restore->getArgOperand(0));
-    if (!save || !incoming.contains(restore->getParent()))
+  // Follow both lifetime states around backedges. Every repeated
+  // allocation has to follow a restore, and even a pointer computed
+  // before the restore must not be dereferenced once it has expired.
+  for (auto *restore : restores)
+    if (!tokens.lookup(restore->getArgOperand(0)) || !incoming.contains(restore->getParent()))
       return false;
-    for (auto *a : locals[save])
-      for (User *u : a->users()) {
-        auto *gep = dyn_cast<GetElementPtrInst>(u);
-        if (!gep || isPotentiallyReachable(restore, gep))
-          return false;
-        for (User *op : gep->users())
-          if (isPotentiallyReachable(restore, cast<Instruction>(op)))
+  for (auto &[save, arrays] : locals)
+    for (auto *a : arrays) {
+      if (any_of(a->users(), [](User *u) { return !isa<GetElementPtrInst>(u); }))
+        return false;
+      SmallPtrSet<Instruction *, 16> accesses;
+      SmallVector<Value *> pointers{a};
+      while (!pointers.empty())
+        for (User *u : pointers.pop_back_val()->users()) {
+          auto *use = cast<Instruction>(u);
+          accesses.insert(use);
+          if (isa<GetElementPtrInst>(use))
+            pointers.push_back(use);
+          else if (!isa<LoadInst, StoreInst>(use))
             return false;
+        }
+      SmallPtrSet<BasicBlock *, 16> seen[2];
+      SmallVector<std::pair<BasicBlock *, bool>> states{{&f.getEntryBlock(), false}};
+      while (!states.empty()) {
+        auto [bb, live] = states.pop_back_val();
+        if (!seen[live].insert(bb).second)
+          continue;
+        for (Instruction &i : *bb) {
+          if (&i == a) {
+            if (live)
+              return false;
+            live = true;
+          } else if (auto *ii = dyn_cast<IntrinsicInst>(&i);
+                     ii && ii->getIntrinsicID() == Intrinsic::stackrestore &&
+                     tokens.lookup(ii->getArgOperand(0)) == save)
+            live = false;
+          else if (!live && accesses.contains(&i))
+            return false;
+        }
+        for (auto *succ : successors(bb))
+          states.emplace_back(succ, live);
       }
-  }
+      scoped.insert(a);
+    }
   for (auto *restore : restores)
     restore->eraseFromParent();
   for (auto *spill : spills)
@@ -4800,11 +4950,17 @@ static void restrictLassoRemainder(BinaryOperator &op) {
   op.eraseFromParent();
 }
 
-// On the private non-termination copy only, end execution before blocks
-// that could observe a scalar without a definition. Dropping a whole block
-// may lose a cycle, but cannot add a path back to a header. The remaining
-// prefix and cycle must pass both ordinary audits, including initialization.
-static void restrictLassoPaths(Module &m) {
+static bool hasHeapArray(Function &f) {
+  return any_of(instructions(f), [](Instruction &i) {
+    auto *call = dyn_cast<CallInst>(&i);
+    return call && recurrentAllocation(*call);
+  });
+}
+
+// On the private copy only, end paths before unsupported releases and
+// reads without a definition. The remaining prefix and cycle must pass
+// both ordinary audits, including initialization.
+static void restrictLassoPaths(Module &m, StringRef entry) {
   if (auto *value = m.getNamedValue("abort")) {
     auto *f = dyn_cast<Function>(value);
     if (!f || !f->isDeclaration() || !f->arg_empty() || !f->getReturnType()->isVoidTy())
@@ -4814,13 +4970,41 @@ static void restrictLassoPaths(Module &m) {
     if (f.isDeclaration() || f.hasPersonalityFn() ||
         any_of(f, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
       continue;
+    // Exclude releases before promotion. A cycle must remain inside
+    // one live allocation, and its address must not escape. Restrict
+    // heap promotion to the entry activation, never a repeated callee.
+    bool heap = f.getName() == entry && hasHeapArray(f);
+    if (heap) {
+      for (BasicBlock &bb : f)
+        for (Instruction &i : bb)
+          if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() &&
+              c->getCalledFunction()->isDeclaration() &&
+              c->getCalledFunction()->getName() == "free") {
+            IRBuilder<> b(c);
+            b.CreateCall(m.getOrInsertFunction("abort", b.getVoidTy()));
+            changeToUnreachable(c);
+            break;
+          }
+      EliminateUnreachableBlocks(f);
+    }
+    SmallVector<CallInst *> allocations;
+    if (heap)
+      for (Instruction &i : instructions(f))
+        if (auto *c = dyn_cast<CallInst>(&i); c && recurrentAllocation(*c))
+          allocations.push_back(c);
     SmallVector<AllocaInst *> arrays;
     for (Instruction &i : instructions(f))
       if (auto *a = dyn_cast<AllocaInst>(&i); a && !isa<Constant>(a->getArraySize()))
         arrays.push_back(a);
-    if (!arrays.empty() && stripLassoStack(f)) {
+    SmallPtrSet<AllocaInst *, 8> scoped;
+    if ((!arrays.empty() || !allocations.empty()) && stripLassoStack(f, scoped)) {
+      for (auto *c : allocations)
+        restrictLassoArray(*c, false);
       for (auto *a : arrays)
-        restrictLassoArray(*a);
+        if (auto *record = dyn_cast<StructType>(a->getAllocatedType()))
+          restrictLassoRecords(*a, *record, scoped.contains(a));
+        else
+          restrictLassoArray(*a, scoped.contains(a));
       SmallVector<BinaryOperator *> remainders;
       for (Instruction &i : instructions(f))
         if ((i.getOpcode() == Instruction::SRem || i.getOpcode() == Instruction::URem) &&
@@ -4864,6 +5048,27 @@ static void restrictLassoPaths(Module &m) {
   }
 }
 
+// A nondeterministic dispatch may have a closed execution that never
+// invokes a service. Trigger a separate call-restricted walk only after
+// the full graph failed its audit. The walk still has to reach a header
+// from entry and reproduce its complete state.
+static bool hasInputDispatch(Function &f) {
+  DominatorTree dt(f);
+  LoopInfo loops(dt);
+  bool input = false, service = false;
+  for (Instruction &i : instructions(f))
+    if (auto *c = dyn_cast<CallInst>(&i)) {
+      auto *fn = c->getCalledFunction();
+      if (fn && fn->isDeclaration() && fn->getName().starts_with("__VERIFIER_nondet_"))
+        input |= loops.getLoopFor(c->getParent()) != nullptr;
+      else if (!fn || (!fn->isIntrinsic() && !fn->getName().starts_with("__VERIFIER_")))
+        service |= c->getParent() != &f.getEntryBlock();
+      if (input && service)
+        return true;
+    }
+  return false;
+}
+
 // Search a subset of executions on the private lasso copy. Exclude whole
 // basic blocks so that argument evaluation (including loads through unknown
 // pointers) cannot contribute values to a surviving execution.
@@ -4890,6 +5095,25 @@ static void restrictLassoCalls(Function &entry) {
     changeToUnreachable(first);
   }
   EliminateUnreachableBlocks(entry);
+  // A cut service may have been the only observer of an aggregate.
+  // A lifetime marker alone cannot observe the object or its contents.
+  SmallVector<AllocaInst *> unused;
+  for (Instruction &i : entry.getEntryBlock()) {
+    auto *slot = dyn_cast<AllocaInst>(&i);
+    if (!slot || !slot->isStaticAlloca() || slot->isUsedWithInAlloca() ||
+        slot->isSwiftError() || slot->hasPoisonGeneratingAnnotations() ||
+        !all_of(slot->users(), [](User *u) {
+          auto *ii = dyn_cast<IntrinsicInst>(u);
+          return ii && ii->isLifetimeStartOrEnd();
+        }))
+      continue;
+    unused.push_back(slot);
+  }
+  for (auto *slot : unused) {
+    for (auto *u : make_early_inc_range(slot->users()))
+      cast<Instruction>(u)->eraseFromParent();
+    slot->eraseFromParent();
+  }
 }
 
 // Materialise the promises before any pass can consume them. An overflow
@@ -5057,7 +5281,9 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
       Attribute::ZExt);
   LibFunc lf;
-  if (f.isDeclaration() || f.isVarArg() || (entry && !f.arg_empty()) || f.doesNotReturn() ||
+  // A variadic helper that never reads its trailing arguments has
+  // ordinary scalar semantics. The audit rejects va_start and va_arg.
+  if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
       TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f.getName(), lf) ||
       f.hasFnAttribute(Attribute::WillReturn) ||
       f.getMemoryEffects() != MemoryEffects::unknown() ||
@@ -5183,6 +5409,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         return false;
       if (!callee->isDeclaration()) {
         if (c.getFunctionType() != callee->getFunctionType() || c.doesNotReturn() ||
+            (callee->isVarArg() && any_of(drop_begin(c.args(), callee->arg_size()),
+                                         [](Value *v) { return !v->getType()->isIntegerTy(); })) ||
             c.hasFnAttr(Attribute::WillReturn) ||
             c.getMemoryEffects() != MemoryEffects::unknown() ||
             c.getAttributes().getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
@@ -7715,7 +7943,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
   if (endOverflows && recurrentStates && !runtimeMain)
-    restrictLassoPaths(*module);
+    restrictLassoPaths(*module, entry);
   if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
     if (Function *f = module->getFunction(entry))
       restrictLassoCalls(*f);
@@ -7764,6 +7992,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             function->addFnAttr("vereda.recurrent.registers");
       } else if (!endOverflows && admit(true))
         f->addFnAttr("vereda.recurrent.checked");
+      else if (!endOverflows && !runtimeMain && hasHeapArray(*f))
+        f->addFnAttr("vereda.recurrent.restricted", "array");
+      else if (!endOverflows && !runtimeMain && hasInputDispatch(*f))
+        f->addFnAttr("vereda.recurrent.restricted", "dispatch");
       else if (!endOverflows && !runtimeMain && site) {
         auto *a = dyn_cast<AllocaInst>(site);
         auto *ii = dyn_cast<IntrinsicInst>(site);

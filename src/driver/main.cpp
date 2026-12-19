@@ -2145,6 +2145,7 @@ static int run(int argc, char **argv) {
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
   std::string callbackRefusal;
+  bool restrictDispatch = false;
   bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
@@ -2166,7 +2167,7 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       }, !callbackRefusal.empty(),
+                       }, restrictDispatch || !callbackRefusal.empty(),
                        property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
@@ -2384,7 +2385,9 @@ static int run(int argc, char **argv) {
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
     checkedUnavailable = false;
     // Allow a full traversal of the promoted cells and a header revisit.
-    bool array = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString() == "array";
+    auto reason = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString();
+    restrictDispatch = reason == "dispatch";
+    bool array = reason == "array";
     if (bound && addFalse(std::min(bound, array ? vereda::ir::recurrentArrayLimit + 1 : 2u)))
       return finish(1);
     checkedUnavailable = true;

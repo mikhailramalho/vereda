@@ -98,5 +98,6 @@ using RecurrentMemory =
 bool recurrentMemory(llvm::Function &entry, const llvm::DenseMap<llvm::Function *, bool> &functions,
                      bool prepared, RecurrentMemory &plan);
 bool recurrentAllocation(const llvm::CallInst &c);
+bool recurrentAllocationABI(llvm::CallInst &c, bool prepared);
 bool recurrentArrayCall(llvm::CallInst &c, bool prepared);
 } // namespace vereda::ir
