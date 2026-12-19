@@ -189,7 +189,9 @@ void Memory::ensureLayout(uint64_t id) {
 void Memory::pinBase(uint64_t id) {
   if (baseRows.insert(id).second) {
     Term b = id == uint32_t(GarbageProvenance) ? objects[0].base : objects[id].base;
-    t.addConstraint(t.eq(t.select(bases, t.bv(id, ObjBits)), b));
+    Term k = t.bv(id, ObjBits);
+    t.addConstraint(t.eq(t.select(bases, k), b));
+    t.pinSelect(bases, k, b);
   }
 }
 
@@ -4686,49 +4688,198 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
   // call finds it, with where the call reaches it: where the pointer
   // points into a root it is reached from and an object reached holds a
   // pointer to it (#505).
-  std::vector<std::vector<uint64_t>> roots(ps.size());
-  std::vector<llvm::MapVector<uint64_t, Term>> from(ps.size());
+  // Each object written by the call, with the combined condition under which
+  // any argument or reached path writes it. Merging targets across all pointers
+  // avoids stacking multiple fresh havoc arrays for the same object in one call.
+  llvm::MapVector<uint64_t, Term> havocTargets;
+  llvm::DenseMap<uint64_t, llvm::DenseSet<const void *>> targetSeen;
+  auto addCond = [&](Term &dst, const Term &cond) {
+    if (t.isFalse(cond) || t.isTrue(dst) || t.entails(cond, dst))
+      return;
+    dst = t.lor(dst, cond);
+  };
+  auto addTarget = [&](uint64_t x, const Term &cond) {
+    if (x >= objects.size() || objects[x].constant || t.isFalse(cond))
+      return;
+    if (!targetSeen[x].insert(cond.id()).second)
+      return;
+    auto [it, inserted] = havocTargets.insert({x, cond});
+    if (!inserted)
+      addCond(it->second, cond);
+  };
   // The objects the call may hold a pointer to, with where: those it gets
   // a pointer into, exposed (it can store no other: the rest were passed
   // where LLVM says nothing is captured), and those reached.
   llvm::MapVector<uint64_t, Term> held;
+  llvm::DenseMap<uint64_t, llvm::DenseSet<const void *>> heldSeen;
   auto hold = [&](uint64_t x, const Term &where) {
+    if (t.isFalse(where) || !heldSeen[x].insert(where.id()).second)
+      return;
     auto [it, inserted] = held.insert({x, where});
     if (!inserted)
-      it->second = t.lor(it->second, where);
+      addCond(it->second, where);
   };
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   if (reach)
     to = pointers(st);
+  // Collect root conditions across all pointers ps: start[r] is where any
+  // pointer in ps points into r (non-null for r == 0).
+  llvm::MapVector<uint64_t, Term> start;
+  llvm::DenseMap<uint64_t, llvm::DenseSet<const void *>> startSeen;
   for (size_t i = 0; i < ps.size(); ++i) {
+    if (i < written.size())
+      noteWrite(st, ps[i]);
     if (t.isTrue(t.eq(ps[i], null())))
       continue;
-    roots[i] = candidates(ps[i]);
-    llvm::MapVector<uint64_t, std::pair<Term, Term>> reached; // x: roots, edges
-    for (uint64_t r : roots[i]) {
-      if (r < objects.size() && objects[r].exposed)
-        hold(r, t.boolean(true));
-      Term root = t.eq(object(ps[i]), t.bv(r, ObjBits));
-      llvm::SmallVector<uint64_t, 8> work{r};
-      llvm::DenseSet<uint64_t> seen;
-      while (!work.empty()) {
-        auto it = to.find(work.pop_back_val());
-        if (it == to.end())
-          continue;
-        for (const auto &[x, cond] : it->second) {
-          auto [w, first] = reached.insert({x, {t.boolean(false), t.boolean(false)}});
-          w->second.second = t.lor(w->second.second, cond);
-          if (seen.insert(x).second) {
-            w->second.first = t.lor(w->second.first, root);
-            work.push_back(x);
-          }
+    std::vector<uint64_t> rs = candidates(ps[i]);
+    if (i < written.size()) {
+      if (const APInt *obj = t.constant(object(ps[i]))) {
+        uint64_t o = obj->getZExtValue();
+        std::optional<Key> k = key(ps[i]);
+        if (!(o == 0 && k && k->second == 0))
+          addTarget(o, t.boolean(true));
+      } else {
+        Term objTerm = object(ps[i]);
+        for (uint64_t o : rs) {
+          Term cond = t.eq(objTerm, t.bv(o, ObjBits));
+          if (o == 0)
+            cond = t.land(cond, t.lnot(isNull(ps[i])));
+          addTarget(o, cond);
         }
       }
     }
-    for (const auto &[x, conds] : reached) {
-      Term in = t.land(roots[i].size() == 1 ? t.boolean(true) : conds.first, conds.second);
-      from[i].insert({x, in});
-      hold(x, in);
+    for (uint64_t r : rs) {
+      Term root = rs.size() == 1 ? t.boolean(true) : t.eq(object(ps[i]), t.bv(r, ObjBits));
+      if (r == 0)
+        root = t.land(root, t.lnot(isNull(ps[i])));
+      if (t.isFalse(root))
+        continue;
+      if (r < objects.size() && objects[r].exposed)
+        hold(r, root);
+      if (startSeen[r].insert(root.id()).second) {
+        auto [it, inserted] = start.insert({r, root});
+        if (!inserted)
+          addCond(it->second, root);
+      }
+    }
+  }
+  if (reach && !start.empty()) {
+    // Condense all nodes reachable from any root into strongly connected
+    // components once (Tarjan) and propagate reachability conditions in a
+    // single topological pass. Every path reaching u by at least one edge
+    // either enters u's SCC directly at u (entry[u]) or enters/starts in the
+    // SCC (cActive) and arrives via an internal edge into u (internalIn[u]).
+    llvm::DenseMap<uint64_t, unsigned> index, low, compOf;
+    llvm::DenseSet<uint64_t> onStack;
+    llvm::SmallVector<uint64_t, 16> tarjanStack;
+    std::vector<llvm::SmallVector<uint64_t, 4>> sccs;
+    unsigned nextIdx = 0;
+    std::function<void(uint64_t)> strongConnect = [&](uint64_t v) {
+      index[v] = low[v] = nextIdx++;
+      tarjanStack.push_back(v);
+      onStack.insert(v);
+      if (auto it = to.find(v); it != to.end()) {
+        for (const auto &[w, cond] : it->second) {
+          if (t.isFalse(cond))
+            continue;
+          if (!index.count(w)) {
+            strongConnect(w);
+            low[v] = std::min(low[v], low[w]);
+          } else if (onStack.count(w)) {
+            low[v] = std::min(low[v], index[w]);
+          }
+        }
+      }
+      if (low[v] == index[v]) {
+        unsigned cid = sccs.size();
+        sccs.emplace_back();
+        while (true) {
+          uint64_t w = tarjanStack.pop_back_val();
+          onStack.erase(w);
+          compOf[w] = cid;
+          sccs.back().push_back(w);
+          if (w == v)
+            break;
+        }
+      }
+    };
+    for (const auto &[r, cond] : start) {
+      if (t.isFalse(cond))
+        continue;
+      if (auto it = to.find(r); it != to.end())
+        for (const auto &[w, eCond] : it->second)
+          if (!t.isFalse(eCond) && !index.count(w))
+            strongConnect(w);
+    }
+
+    std::vector<Term> cActive(sccs.size(), t.boolean(false));
+    llvm::DenseMap<uint64_t, Term> entry;
+    llvm::DenseMap<uint64_t, llvm::DenseSet<const void *>> entrySeen;
+
+    auto addEntry = [&](uint64_t w, const Term &cond) {
+      if (t.isFalse(cond))
+        return;
+      unsigned cid = compOf.at(w);
+      addCond(cActive[cid], cond);
+      if (!entrySeen[w].insert(cond.id()).second)
+        return;
+      auto [it, inserted] = entry.try_emplace(w, cond);
+      if (!inserted)
+        addCond(it->second, cond);
+    };
+
+    // Seed reachability from start's outgoing edges rather than activating
+    // start's own SCC directly, so an unconditional root in a cycle with an
+    // infeasible outgoing edge cannot bypass that edge.
+    for (const auto &[r, sCond] : start) {
+      if (t.isFalse(sCond))
+        continue;
+      if (auto it = to.find(r); it != to.end())
+        for (const auto &[w, eCond] : it->second)
+          if (Term step = t.land(sCond, eCond); !t.isFalse(step))
+            addEntry(w, step);
+    }
+
+    // Tarjan outputs SCCs in reverse topological order; walk backwards.
+    for (size_t cid = sccs.size(); cid-- > 0;) {
+      Term compCond = cActive[cid];
+      if (t.isFalse(compCond))
+        continue;
+      llvm::DenseMap<uint64_t, Term> internalIn;
+      llvm::DenseMap<uint64_t, llvm::DenseSet<const void *>> internalSeen;
+      for (uint64_t u : sccs[cid]) {
+        auto it = to.find(u);
+        if (it == to.end())
+          continue;
+        for (const auto &[w, cond] : it->second) {
+          if (t.isFalse(cond) || compOf.at(w) != cid)
+            continue;
+          if (!internalSeen[w].insert(cond.id()).second)
+            continue;
+          auto [inIt, inserted] = internalIn.try_emplace(w, cond);
+          if (!inserted)
+            addCond(inIt->second, cond);
+        }
+      }
+      for (uint64_t u : sccs[cid]) {
+        Term reachIn = entry.lookup(u);
+        if (!reachIn)
+          reachIn = t.boolean(false);
+        if (auto inIt = internalIn.find(u); inIt != internalIn.end())
+          addCond(reachIn, t.land(compCond, inIt->second));
+        if (t.isFalse(reachIn))
+          continue;
+        addTarget(u, reachIn);
+        hold(u, reachIn);
+        auto it = to.find(u);
+        if (it == to.end())
+          continue;
+        for (const auto &[w, cond] : it->second) {
+          if (t.isFalse(cond) || compOf.at(w) == cid)
+            continue;
+          addEntry(w, t.land(reachIn, cond));
+        }
+      }
     }
   }
   // Every object written may then hold a pointer to any of them, where the
@@ -4746,11 +4897,17 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
     uint64_t tag = 0;
     if (unwritten)
       prov = t.ite(t.eq(pick, t.bv(++tag, width)), t.bv(GarbageProvenance, ObjBits), prov);
-    for (const auto &[x, where] : held)
-      prov = t.ite(t.land(where, t.eq(pick, t.bv(++tag, width))),
-                   t.bv(x, ObjBits), prov);
-    if (!independentProvenance)
+    llvm::SmallVector<HavocProvTarget, 4> provTargets;
+    for (const auto &[x, where] : held) {
+      Term arm = t.land(where, t.eq(pick, t.bv(++tag, width)));
+      prov = t.ite(arm, t.bv(x, ObjBits), prov);
+      if (x && x < objects.size())
+        provTargets.push_back({x, where, arm});
+    }
+    if (!independentProvenance) {
+      havocProv.try_emplace(prov.id(), HavocProvEntry{prov, std::move(provTargets)});
       return prov;
+    }
     // Earlier iterations may have retained different pointers in different
     // bytes and objects. One shared selector cannot represent their union.
     Term choices = t.symbol("header_provenance_choices#" + id,
@@ -4762,30 +4919,26 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                           });
     // Reachability may conservatively follow every held destination.
     SmallVector<ProvEdge, 2> edges;
-    for (const auto &[x, where] : held)
-      edges.push_back({t.constArray(pointerSort(),
-                                    t.ite(where, t.bv(x, ObjBits),
-                                          t.bv(EnvProvenance, ObjBits))),
+    for (const auto &[x, where] : held) {
+      Term single = t.ite(where, t.bv(x, ObjBits), t.bv(EnvProvenance, ObjBits));
+      if (x && x < objects.size())
+        havocProv.try_emplace(single.id(), HavocProvEntry{single, {{x, where, where}}});
+      edges.push_back({t.constArray(pointerSort(), single),
                        std::nullopt, false, std::nullopt, true});
+    }
     provenanceEdges(array) = {array, std::move(edges)};
     return array;
   };
   Term prov = independentProvenance ? Term{} : provenance();
   auto choice = [&] { return independentProvenance ? provenance() : prov; };
-  for (size_t i = 0; i < ps.size(); ++i) {
-    if (i < written.size())
-      havocWith(st, ps[i], std::nullopt, choice(), false);
-    for (const auto &[x, in] : from[i]) {
-      if (objects[x].constant)
-        continue;
-      if (t.isTrue(in)) {
-        havocObject(st, x, choice());
-        continue;
-      }
-      State a = st;
-      havocObject(a, x, choice());
-      st = ite(in, a, st);
+  for (const auto &[x, in] : havocTargets) {
+    if (t.isTrue(in)) {
+      havocObject(st, x, choice());
+      continue;
     }
+    State a = st;
+    havocObject(a, x, choice());
+    st = ite(in, a, st);
   }
 }
 
@@ -4955,15 +5108,36 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // The objects a byte of provenance prov may point to, for each object in,
   // with each provenance looked up once.
   llvm::DenseMap<const void *, std::pair<std::vector<uint64_t>, bool>> targets;
+  llvm::DenseMap<uint64_t, llvm::DenseSet<std::pair<uint64_t, const void *>>> seenEdges;
   auto edge = [&](uint64_t o, uint64_t x, const Term &cond) {
+    if (t.isFalse(cond))
+      return;
+    if (!seenEdges[o].insert({x, cond.id()}).second)
+      return;
     auto [it, inserted] = to[o].try_emplace(x, cond);
-    if (!inserted)
+    if (!inserted && !t.isTrue(it->second) && !t.entails(cond, it->second))
       it->second = t.lor(it->second, cond);
   };
   // Exact, a store at index holds the pointer in o only where index points
   // into o, and a pointer read from memory points to an exposed object only
   // where its provenance is that object (#764).
-  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov, Term index = Term()) {
+  auto add = [&](llvm::ArrayRef<uint64_t> in, const Term &prov, Term index = Term(),
+                 Term path = Term()) {
+    if (path && t.isFalse(path))
+      return;
+    if (auto hIt = havocProv.find(prov.id()); hIt != havocProv.end()) {
+      bool guarded = exact && index && in.size() > 1;
+      Term active = path ? path : t.boolean(true);
+      for (uint64_t o : in) {
+        Term lands = guarded ? into(index, o, integers) : t.boolean(true);
+        Term base = t.land(active, lands);
+        if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
+          o = owner->second;
+        for (const HavocProvTarget &target : hIt->second.targets)
+          edge(o, target.object, t.land(base, exact ? target.exact : target.where));
+      }
+      return;
+    }
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
@@ -4977,18 +5151,27 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     bool small = exact ||
                  t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
     bool guarded = exact && index && in.size() > 1;
+    Term active = path ? path : t.boolean(true);
     for (uint64_t o : in) {
       Term lands = guarded ? into(index, o, integers) : t.boolean(true);
+      Term base = t.land(active, lands);
       if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
         o = owner->second;
       for (uint64_t x : xs)
-        edge(o, x, t.land(lands, small ? into(prov, x, integers) : t.boolean(true)));
+        edge(o, x, t.land(base, small ? into(prov, x, integers) : t.boolean(true)));
       if (read && exact)
         for (uint64_t x : exposed)
-          edge(o, x, t.land(lands, into(prov, x, integers)));
-      else if (read && !exposed.empty() && holdsRead.insert(o).second)
-        for (uint64_t x : exposed)
-          edge(o, x, t.boolean(true));
+          edge(o, x, t.land(base, into(prov, x, integers)));
+      else if (read && !exposed.empty()) {
+        if (t.isTrue(base)) {
+          if (holdsRead.insert(o).second)
+            for (uint64_t x : exposed)
+              edge(o, x, t.boolean(true));
+        } else if (!holdsRead.count(o)) {
+          for (uint64_t x : exposed)
+            edge(o, x, base);
+        }
+      }
     }
   };
   // A pointer's bytes share one provenance: add each once per object.
@@ -5005,51 +5188,117 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // object's own arrays have since replaced; in an object's own indexed by
   // offset, each for that object. A constant array is an object's own, all
   // for it. An object's own arrays may choose the shared ones on one side
-  // of a join, which the first walk has seen already.
+  // of a join, which the first walk has seen already (when walked under true).
+  // Propagate branch conditions topologically across choice DAGs so a pointer
+  // written only on one arm of a join carries that arm's condition (#2245).
   llvm::DenseSet<const void *> shared;
-  std::function<void(const Term &, std::optional<uint64_t>, std::optional<uint64_t>, bool)> walk =
-      [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
-          bool byOffset) {
-        llvm::DenseSet<const void *> local, &seen = dest ? local : shared;
+  std::function<void(const Term &, std::optional<uint64_t>, std::optional<uint64_t>, bool,
+                     const Term &)>
+      walk = [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
+                 bool byOffset, const Term &initialPath) {
+        if (t.isFalse(initialPath))
+          return;
+        auto skip = [&](const Term &n) {
+          return dest && source == dest && shared.count(n.id());
+        };
+        if (skip(arrays))
+          return;
+        llvm::DenseMap<const void *, unsigned> parents;
+        llvm::DenseSet<const void *> discovered{arrays.id()};
+        std::vector<Term> stack{arrays};
+        while (!stack.empty()) {
+          Term e = stack.back(), a, i, v, c;
+          stack.pop_back();
+          auto visitChild = [&](const Term &child) {
+            if (skip(child))
+              return;
+            ++parents[child.id()];
+            if (discovered.insert(child.id()).second)
+              stack.push_back(child);
+          };
+          if (t.stored(e, a, i, v))
+            visitChild(a);
+          else if (t.choice(e, c, a, v)) {
+            visitChild(a);
+            visitChild(v);
+          }
+        }
         llvm::DenseSet<const void *> replaced = overwritten(arrays);
+        llvm::DenseMap<const void *, llvm::SmallVector<Term, 4>> incoming;
+        incoming[arrays.id()].push_back(initialPath);
         std::vector<Term> work{arrays};
+        auto deliver = [&](const Term &child, const Term &cond) {
+          if (skip(child))
+            return;
+          if (!t.isFalse(cond))
+            incoming[child.id()].push_back(cond);
+          if (--parents[child.id()] == 0)
+            work.push_back(child);
+        };
         while (!work.empty()) {
           Term e = work.back(), a, i, v, c;
           work.pop_back();
-          if (!seen.insert(e.id()).second || (dest && source == dest && shared.count(e.id())))
-            continue;
+          Term path = t.boolean(false);
+          if (auto inIt = incoming.find(e.id()); inIt != incoming.end()) {
+            // Fold back-to-front so the deepest arms of an if / else-if / else
+            // cascade collapse pairwise back to their parent guard.
+            for (size_t idx = inIt->second.size(); idx-- > 0;) {
+              const Term &cond = inIt->second[idx];
+              if (!t.isTrue(path) && !t.entails(cond, path))
+                path = t.lor(path, cond);
+              if (t.isTrue(path))
+                break;
+            }
+            incoming.erase(inIt);
+          }
+          if (!dest && t.isTrue(path))
+            shared.insert(e.id());
           if (Term f = t.filledWith(e)) {
+            if (t.isFalse(path))
+              continue;
             if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv ||
                 f == t.bv(GarbageProvenance, ObjBits)) // no pointer
               continue;
             if (!dest)
               throw Unsupported("memory whose provenance is not known");
-            add(*dest, f);
+            add(*dest, f, Term(), path);
             continue;
           }
           if (t.stored(e, a, i, v)) {
             // A byte known at a constant key is newer than every store to
             // it in the arrays: those stores no longer hold a pointer (#764).
-            std::optional<Key> k = byOffset ? std::nullopt : key(i);
-            if (const APInt *off = byOffset ? t.constant(i) : nullptr)
-              k = Key{*dest, off->getZExtValue()};
-            if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv && !replaced.count(e.id()) &&
-                !(k && st.known.find(*k))) {
-              if (byOffset) {
-                add(*dest, v);
-              } else if (source && dest) {
-                std::vector<uint64_t> cs = candidates(i);
-                if (llvm::is_contained(cs, *source))
-                  add(*dest, v);
-              } else {
-                add(candidates(i), v, i);
+            if (!t.isFalse(path)) {
+              std::optional<Key> k = byOffset ? std::nullopt : key(i);
+              if (const APInt *off = byOffset ? t.constant(i) : nullptr)
+                k = Key{*dest, off->getZExtValue()};
+              if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
+                  !replaced.count(e.id()) && !(k && st.known.find(*k))) {
+                if (byOffset) {
+                  add(*dest, v, Term(), path);
+                } else if (source && dest) {
+                  std::vector<uint64_t> cs = candidates(i);
+                  if (llvm::is_contained(cs, *source))
+                    add(*dest, v, Term(), path);
+                } else {
+                  add(candidates(i), v, i, path);
+                }
               }
             }
-            work.push_back(a);
+            deliver(a, path);
           } else if (t.choice(e, c, a, v)) {
-            work.push_back(a);
-            work.push_back(v);
+            if (t.isFalse(path)) {
+              deliver(a, path);
+              deliver(v, path);
+            } else if (int pick = side(c); pick >= 0) {
+              deliver(pick ? a : v, path);
+              deliver(pick ? v : a, t.boolean(false));
+            } else {
+              deliver(a, t.land(path, c));
+              deliver(v, t.land(path, t.lnot(c)));
+            }
           } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+            if (t.isFalse(path))
+              continue;
             for (const ProvEdge &edge : it->second.second) {
               // The header alphabet is a may-set for call effects. A
               // guessed edge does not show that any byte keeps a heap
@@ -5057,23 +5306,24 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               if (exact && edge.speculative)
                 continue;
               if (!edge.fromObject)
-                work.push_back(edge.array);
+                walk(edge.array, source, dest, byOffset, path);
               // Pointers copied into another object than the one whose
               // bytes are followed are not its; those copied into it go on
               // to dest, which a later copy may have taken them into.
               else if (!source || !edge.toObject || *edge.toObject == *source)
                 walk(edge.array, edge.fromObject, dest ? dest : edge.toObject,
-                     edge.byOffset);
+                     edge.byOffset, path);
             }
-          } else {
+          } else if (!t.isFalse(path)) {
             throw Unsupported("memory whose provenance is not known");
           }
         }
       };
-  walk(st.prov, std::nullopt, std::nullopt, false);
+  Term always = t.boolean(true);
+  walk(st.prov, std::nullopt, std::nullopt, false, always);
   st.separate.forEach([&](Key k, const State::Cell &c) {
     if (!shifts.count(k.first))
-      walk(c.prov, k.first, k.first, owned.count(k.first));
+      walk(c.prov, k.first, k.first, owned.count(k.first), always);
   });
   return to;
 }

@@ -123,9 +123,13 @@ public:
     s.addConstraint(constraints.back());
     ++epoch;
   }
+  // Record a constant-index equality (= (select array index) value) that has
+  // already been asserted to the solver so subsequent selects at index fold
+  // directly to value (for example, after path facts simplify a symbolic row).
+  void pinSelect(const Ref &array, const Ref &index, const Ref &value);
   // One solver scope around the replayable suffix of an induction walk.
   struct ConstraintMark {
-    size_t constraints, definitions;
+    size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
   };
   ConstraintMark markConstraints();
@@ -746,6 +750,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
+  // Constant-index rows pinned by global constraints (for example, bases).
+  llvm::DenseMap<std::pair<const void *, const void *>, Ref> pinnedSelects;
+  std::vector<std::pair<const void *, const void *>> pinnedSelectOrder;
   bool arrayReadRanges = false;
   // Possible values of a read through stores, array choices and a filled
   // base. An empty list means the range is unknown.

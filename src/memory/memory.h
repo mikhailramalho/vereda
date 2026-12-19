@@ -768,6 +768,19 @@ private:
   using ProvEntry = std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>;
   llvm::DenseMap<const void *, ProvEntry> provBelow;
   ProvEntry &provenanceEdges(encode::Term array);
+  // Provenance choices built by havocCall (kept alive) -> each target object
+  // with its escape guard (where) and exact selector guard (where && pick==tag).
+  // Non-exact reachability uses where so unconstrained selectors do not chain
+  // across consecutive opaque calls, while exact leak queries keep the selector.
+  struct HavocProvTarget {
+    uint64_t object;
+    encode::Term where, exact;
+  };
+  struct HavocProvEntry {
+    encode::Term prov;
+    llvm::SmallVector<HavocProvTarget, 4> targets;
+  };
+  llvm::DenseMap<const void *, HavocProvEntry> havocProv;
   struct CandidateSet {
     llvm::SmallVector<uint64_t, 4> ids;
     bool fromMemory = false;

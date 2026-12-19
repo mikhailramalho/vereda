@@ -1,0 +1,44 @@
+// An infeasible indirect-call unknown-target fallback must not leak a
+// multi-hop object graph across multiple subsequent opaque calls (#2245).
+// RUN: -m32 --property unreach-call
+// RUN: -m64 --property unreach-call
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^VERIFICATION FAILED$
+extern void reach_error(void);
+extern long __VERIFIER_nondet_long(void);
+extern void *malloc(unsigned long);
+extern int ext(void);
+
+struct dev {
+  _Bool fast;
+};
+
+struct holder {
+  int (*notify)(struct holder *);
+  struct dev *dev;
+};
+
+static int dummy(struct holder *h) {
+  (void)h;
+  return 0;
+}
+
+int main(void) {
+  struct dev *d = malloc(sizeof *d);
+  struct holder *h = malloc(sizeof *h);
+  if (!d || !h)
+    return 0;
+  d->fast = __VERIFIER_nondet_long();
+  _Bool before = d->fast;
+  h->dev = d;
+  h->notify = dummy;
+  unsigned long x = __VERIFIER_nondet_long();
+  if (x * x == 2)
+    h->notify = (int (*)(struct holder *))0x1234;
+  h->notify(h);
+  ext();
+  ext();
+  if (before != d->fast)
+    reach_error();
+  return 0;
+}
