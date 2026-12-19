@@ -1,5 +1,6 @@
 // Stage driver: parses options, runs the stages, prints the verdict.
 #include "analysis/termination.h"
+#include "analysis/cycle_inputs.h"
 #include "driver/parallel.h"
 #include "analysis/candidates.h"
 #include "analysis/octagons.h"
@@ -606,7 +607,8 @@ enum class LassoResult { Open, Finished, Proven };
 // This reachable walk shares neither terms nor hypotheses with the original
 // proof. Only a satisfiable NonTermination claim can change its answer.
 static LassoResult checkedLasso(Function &fn, unsigned bound,
-                                 std::unique_ptr<BMCState> &state) {
+                                 std::unique_ptr<BMCState> &state,
+                                 ArrayRef<uint64_t> inputs = {}) {
   if (!state || !state->resumable()) {
     auto created = vereda::solver::create(solverKind, true);
     if (!created) {
@@ -615,6 +617,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
     }
     state = std::make_unique<BMCState>(std::move(*created), fn);
     vereda::walker::Options options;
+    options.cycleInputs = inputs;
     options.property = Property::Termination;
     options.showIterations = false;
     options.summarise = false;
@@ -2336,6 +2339,21 @@ static int run(int argc, char **argv) {
           checkedUnavailable = true;
           return false;
         }
+        if (!unwind.getNumOccurrences() && loopBounds.empty() && callbackRefusal.empty() &&
+            !fn->hasFnAttribute("vereda.recurrent.restricted")) {
+          Function &candidate = *checkedModule->getFunction(entry);
+          auto inputs = vereda::analysis::cycleInputs(candidate, maxKStep);
+          if (!inputs.empty()) {
+            progress("Replaying a candidate input cycle");
+            std::unique_ptr<BMCState> replay;
+            if (checkedLasso(candidate, inputs.size(), replay, inputs) == LassoResult::Proven) {
+              results();
+              outs() << "\nVERIFICATION FAILED\n";
+              svcomp("FALSE_TERMINATION");
+              return true;
+            }
+          }
+        }
         if (dumpIRToo)
           dump("ir-lasso.ll", [&](raw_ostream &os) { checkedModule->print(os, nullptr); });
       }
@@ -2358,6 +2376,18 @@ static int run(int argc, char **argv) {
     }
   };
 
+  if (fn->hasFnAttribute("vereda.recurrent.restricted") &&
+      property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
+    // One short, independent search on the restricted graph. An open
+    // bound contributes no evidence to the original termination query.
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    checkedUnavailable = false;
+    if (bound && addFalse(std::min(bound, 2u)))
+      return finish(1);
+    checkedUnavailable = true;
+    checkedState.reset();
+    checkedModule.reset();
+  }
   // A short cycle can bypass every opaque call. Only a checked repeated
   // state on the restricted copy can change the original UNKNOWN verdict.
   if (!callbackRefusal.empty()) {

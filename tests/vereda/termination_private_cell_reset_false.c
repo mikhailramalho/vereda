@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --unwind 1
 // RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 // The store in the body resets the recurrence on every iteration.
 int main(void) {
