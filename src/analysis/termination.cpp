@@ -736,6 +736,205 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   }
 }
 
+// Require a direct byte GEP. The walker computes offsets at pointer width.
+static Value *byteIndex(GetElementPtrInst *g) {
+  if (!g || g->getPointerAddressSpace() || !g->getSourceElementType()->isIntegerTy(8) ||
+      g->getNumIndices() != 1 || !g->getType()->isPointerTy())
+    return nullptr;
+  return g->getOperand(1);
+}
+
+// The sentinel is the last byte of a positive prefix of this allocation.
+// Check only direct integer guards. Never infer validity from the access.
+static bool sentinelOffset(StoreInst &store, AllocaInst &a, DominatorTree &dt) {
+  auto *last = dyn_cast<GetElementPtrInst>(store.getPointerOperand());
+  auto *minusOne = dyn_cast_or_null<ConstantInt>(byteIndex(last));
+  if (!minusOne)
+    return false;
+  auto *end = dyn_cast<GetElementPtrInst>(last->getPointerOperand());
+  auto *count = a.getArraySize();
+  const DataLayout &dl = a.getModule()->getDataLayout();
+  unsigned width = dl.getPointerSizeInBits();
+  if (!a.getAllocatedType()->isIntegerTy(8) || a.getAddressSpace() ||
+      dl.getIndexSizeInBits(0) != width || !count->getType()->isIntegerTy(width))
+    return false;
+  if (!end) {
+    auto *size = dyn_cast<ConstantInt>(count);
+    return last->getPointerOperand() == &a && size &&
+           minusOne->getValue().sextOrTrunc(width).ult(size->getValue());
+  }
+  Value *n = byteIndex(end);
+  if (!minusOne->isMinusOne() || !n || end->getPointerOperand() != &a ||
+      n->getType() != count->getType())
+    return false;
+  if (isa<ZExtInst>(count) && isa<ZExtInst>(n)) {
+    count = cast<ZExtInst>(count)->getOperand(0);
+    n = cast<ZExtInst>(n)->getOperand(0);
+  }
+  if (n->getType() != count->getType() || isa<UndefValue>(n) || isa<UndefValue>(count))
+    return false;
+  auto guarded = [&](Value *x, BasicBlock *at, BasicBlock *to, bool upper) {
+    for (auto *node = dt.getNode(at); node; node = node->getIDom()) {
+      auto *bb = node->getBlock();
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      if (!br || br->getSuccessor(0) == br->getSuccessor(1))
+        continue;
+      auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+      if (!cmp || cmp->getOperand(0) != x)
+        continue;
+      for (unsigned k : {0u, 1u}) {
+        auto *dest = br->getSuccessor(k);
+        if (!(bb == at && dest == to) && !dt.dominates(BasicBlockEdge(bb, dest), at))
+          continue;
+        auto pred = k ? cmp->getInversePredicate() : cmp->getPredicate();
+        if (upper) {
+          if (pred == ICmpInst::ICMP_ULE && cmp->getOperand(1) == count)
+            return true;
+        } else if (auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1))) {
+          if ((pred == ICmpInst::ICMP_SGE && c->getValue().isStrictlyPositive()) ||
+              (pred == ICmpInst::ICMP_SGT && !c->isNegative()))
+            return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (count != n && !guarded(n, store.getParent(), nullptr, true))
+    return false;
+  if (guarded(n, store.getParent(), nullptr, false))
+    return true;
+  auto *phi = dyn_cast<PHINode>(n);
+  if (!phi)
+    return false;
+  for (unsigned k = 0; k < phi->getNumIncomingValues(); ++k) {
+    Value *v = phi->getIncomingValue(k);
+    if (auto *c = dyn_cast<ConstantInt>(v); c && !c->isZero())
+      continue;
+    if (isa<UndefValue>(v) || !guarded(v, phi->getIncomingBlock(k), phi->getParent(), false))
+      return false;
+  }
+  return true;
+}
+
+// All calls must see a zero that survives until the scan. The last store to
+// this object must precede the call in its block. Other stores must name a
+// different stack allocation, including copy destinations in the callee.
+static bool zeroAtCall(CallInst &call, Argument &arg) {
+  auto *a = dyn_cast<AllocaInst>(call.getArgOperand(arg.getArgNo()));
+  if (!a || call.paramHasAttr(arg.getArgNo(), Attribute::ByVal) || arg.hasByValAttr())
+    return false;
+  for (Instruction &i : instructions(*call.getFunction())) {
+    if (auto *intr = dyn_cast<IntrinsicInst>(&i)) {
+      if (intr->getIntrinsicID() == Intrinsic::stackrestore ||
+          (isa<LifetimeIntrinsic>(intr) && intr->getArgOperand(0)->stripPointerCasts() == a))
+        return false;
+    }
+  }
+  for (Instruction *i = call.getPrevNode(); i; i = i->getPrevNode()) {
+    if (isa<CallBase>(i))
+      return false;
+    if (!i->mayWriteToMemory())
+      continue;
+    auto *s = dyn_cast<StoreInst>(i);
+    if (!s || !s->isSimple())
+      return false;
+    Value *p = s->getPointerOperand();
+    while (auto *g = dyn_cast<GetElementPtrInst>(p))
+      p = g->getPointerOperand();
+    if (!isa<AllocaInst>(p))
+      return false;
+    if (p == a) {
+      auto *c = dyn_cast<ConstantInt>(s->getValueOperand());
+      DominatorTree dt(*call.getFunction());
+      return c && c->getType()->isIntegerTy(8) && c->isZero() && sentinelOffset(*s, *a, dt);
+    }
+  }
+  return false;
+}
+
+// Follow only phi merges and byte increments back to a single formal.
+static Argument *scanRoot(Value *p) {
+  SmallVector<Value *> work{p};
+  SmallPtrSet<Value *, 16> seen;
+  Argument *root = nullptr;
+  while (!work.empty()) {
+    auto *v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (auto *a = dyn_cast<Argument>(v)) {
+      if (root && root != a)
+        return nullptr;
+      root = a;
+    } else if (auto *phi = dyn_cast<PHINode>(v)) {
+      work.append(phi->incoming_values().begin(), phi->incoming_values().end());
+    } else if (auto *g = dyn_cast<GetElementPtrInst>(v)) {
+      auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(g));
+      if (!k || k->isNegative() || !k->isOne())
+        return nullptr;
+      work.push_back(g->getPointerOperand());
+    } else {
+      return nullptr;
+    }
+  }
+  return root;
+}
+
+// The unsigned modular distance to a fixed zero byte falls on each unit
+// increment unless we already point at that byte. A dominating branch rules
+// out the latter on every backedge, even after a previous scan.
+static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
+  auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
+  auto *f = header->getParent();
+  if (!latch || f == &entry || !f->hasOneUse() || loop.getParentLoop())
+    return false;
+  auto *call = dyn_cast<CallInst>(*f->user_begin());
+  if (!call || call->getCalledFunction() != f || call->getFunction() != &entry ||
+      call->getFunctionType() != f->getFunctionType())
+    return false;
+  // In a short-circuit guard the test that excludes zero need not be
+  // the first one. Its continuing edge must dominate the unique latch.
+  Argument *src = nullptr;
+  for (BasicBlock *bb : loop.blocks()) {
+    auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+    if (!br || br->getSuccessor(0) == br->getSuccessor(1))
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp)
+      continue;
+    auto *load = dyn_cast<LoadInst>(cmp->getOperand(0));
+    auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1));
+    if (!load || !load->isSimple() || !load->getType()->isIntegerTy(8) || !limit)
+      continue;
+    auto *phi = dyn_cast<PHINode>(load->getPointerOperand());
+    if (!phi || phi->getParent() != header)
+      continue;
+    auto *next = dyn_cast<GetElementPtrInst>(phi->getIncomingValueForBlock(latch));
+    auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(next));
+    if (!k || k->isNegative() || !k->isOne() || next->getPointerOperand() != phi)
+      continue;
+    bool zero = ICmpInst::compare(APInt(8, 0), limit->getValue(), cmp->getPredicate());
+    if (!dt.dominates(BasicBlockEdge(bb, br->getSuccessor(zero ? 1 : 0)), latch))
+      continue;
+    src = scanRoot(phi);
+    if (src)
+      break;
+  }
+  if (!src || !zeroAtCall(*call, *src))
+    return false;
+  for (Instruction &i : instructions(*f)) {
+    if (isa<CallBase>(i))
+      return false;
+    if (!i.mayWriteToMemory() || (!loop.contains(&i) && dt.dominates(header, i.getParent())))
+      continue;
+    auto *s = dyn_cast<StoreInst>(&i);
+    auto *dst = s && s->isSimple() ? scanRoot(s->getPointerOperand()) : nullptr;
+    if (!dst || !isa<AllocaInst>(call->getArgOperand(dst->getArgNo())) ||
+        call->getArgOperand(dst->getArgNo()) == call->getArgOperand(src->getArgNo()))
+      return false;
+  }
+  return true;
+}
+
 // Whether l terminates without a ranking: SCEV counts it.
 static bool boundedAlone(Loop &l, Loops &loops) {
   return !isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l));
@@ -766,7 +965,7 @@ void Prover::visit(Function &entry) {
       Loops loops(*f, dt, li, tlii, {}, false);
       bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
-        if (!boundedAlone(*l, loops) &&
+        if (!boundedAlone(*l, loops) && !sentinelScan(*l, dt, entry) &&
             !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false))))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
