@@ -92,11 +92,76 @@ static void addressBoundaries(unsigned bits) {
     }
 }
 
+// A large reverse prefix and pending ranges exercise interleaving and a
+// shared run gap. Conditional objects can occupy the same address; a pending
+// interval inside a committed interval must be rejected.
+static void bufferedLayout(unsigned bits) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  vereda::memory::Memory mem(t, dl);
+  mem.flexibleOrder = true;
+  Term present = t.symbol("layout_present", (*solver)->mkBoolSort());
+  const unsigned capacity = bits, count = capacity + 4;
+  Term prefix = t.boolean(true);
+  for (unsigned i = 0; i < capacity; ++i) {
+    Term exists = i == 3 ? present : i == 4 ? t.lnot(present) : t.boolean(true);
+    Term base = mem.address(mem.allocate(t.bv(i == 1 ? 16 : 4, bits), 4, exists));
+    unsigned position = count - (i == 4 ? 3 : i);
+    prefix = t.land(prefix, t.eq(base, t.bv(4096 + 64 * position, bits)));
+  }
+  // Every suffix uses this same concrete prefix. Assert it once so the
+  // solver can simplify the committed runs before computing gap positions.
+  t.addConstraint(prefix);
+  auto objects = mem.markObjects();
+  auto layout = mem.markLayout();
+  auto constraints = t.markConstraints();
+  unsigned visit = 0;
+  auto suffix = [&](bool bothGuards) {
+    Term good = t.boolean(true), collision = good, last;
+    for (unsigned i = 0; i < 4; ++i) {
+      Term exists = i == 0 ? present : i == 1 ? t.lnot(present) : t.boolean(true);
+      Term base = mem.address(mem.allocate(t.bv(4, bits), 4, exists));
+      Term expected = t.bv(4096 + 64 * 5 + 16 * (i < 2 ? 1 : i), bits);
+      Term overlap = i == 3 ? t.bv(4096 + 64 * (count - 1) + 4, bits) : expected;
+      good = t.land(good, t.eq(base, expected));
+      collision = t.land(collision, t.eq(base, overlap));
+      last = base;
+    }
+    // The run gap itself must reject overlap, before numeric-owner lemmas.
+    assert((*solver)->checkSatAssuming({t.solverTerm(present), t.solverTerm(collision)}) ==
+           camada::CheckResult::UNSAT);
+    Term probe = t.symbol("layout_probe" + std::to_string(visit++), (*solver)->mkBVSort(bits));
+    mem.fromAddress(probe);
+    good = t.land(good, t.eq(probe, last));
+    collision = t.land(collision, t.eq(probe, last));
+    for (Term guard : {present, t.lnot(present)}) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(guard), t.solverTerm(good)}) ==
+             camada::CheckResult::SAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(guard), t.solverTerm(collision)}) ==
+             camada::CheckResult::UNSAT);
+      if (!bothGuards) break;
+    }
+  };
+  suffix(true);
+  t.rollbackConstraints(constraints);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(layout));
+  suffix(false);
+}
+
 int main(int argc, char **argv) {
-  if (argc == 2) {
+  if (argc == 2 || argc == 3) {
     std::string_view width(argv[1]);
     assert(width == "32" || width == "64");
-    addressBoundaries(width == "32" ? 32 : 64);
+    unsigned bits = width == "32" ? 32 : 64;
+    if (argc == 3) {
+      assert(std::string_view(argv[2]) == "buffer");
+      bufferedLayout(bits);
+    } else {
+      addressBoundaries(bits);
+    }
     return 0;
   }
   assert(argc == 1);

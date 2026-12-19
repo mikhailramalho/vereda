@@ -108,8 +108,8 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
-// Fresh placements leave one-past addresses unique, using either a chain
-// or disjoint pairs. Reuse may extend beyond the original request, so
+// Fresh placements leave one-past addresses unique, using sorted runs
+// or a chain. Reuse may extend beyond the original request, so
 // check reused ranges explicitly.
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
@@ -134,8 +134,8 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     }
   }
   if (flexibleOrder) {
-    // Pairs involving exposed objects may take either order. Hidden objects
-    // retain their chain below. Exposed objects never advance that chain.
+    // Exposed objects may take every order. Hidden objects retain their chain
+    // below. Exposed objects never advance that chain.
     // Reused ranges are checked above with the existing lifetime rules.
     if (o.exposed) {
       Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), t.lnot(t.uaddo(b, o.size)));
@@ -145,16 +145,95 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
       t.addLayout(t.implies(o.exists, layout));
     }
-    for (size_t id = 1; id < objects.size(); ++id) {
-      const Object &other = objects[id];
-      if (&other == &o || !other.laidOut || (!o.exposed && !other.exposed)) continue;
-      Term fresh = t.land(o.exists, t.land(other.exists, t.lnot(reused)));
-      if (other.reused) fresh = t.land(fresh, t.lnot(other.reused));
-      if (t.isFalse(fresh)) continue;
-      Term separate = t.lor(t.ult(past, other.base),
-                            t.ult(t.add(other.base, other.size), b));
-      t.addLayout(t.implies(fresh, separate));
+    // Buffer W exposed ranges (W is pointer width). Local pair work is
+    // O(NW); immutable sorted runs separate buffers in O(N log^2 N) work.
+    auto commit = [&](const LayoutRange &range) {
+      auto run = std::make_shared<LayoutRun>();
+      run->rows.push_back({range.active, t.ite(range.active, range.base, t.bv(0, ptrBits)),
+                                       t.ite(range.active, range.past, t.bv(0, ptrBits))});
+      run->count = t.ite(range.active, t.bv(1, 1), t.bv(0, 1));
+      size_t level = 0;
+      while (level < orderRuns.size() && orderRuns[level]) {
+        const auto &old = *orderRuns[level];
+        auto merged = std::make_shared<LayoutRun>();
+        merged->rows = old.rows;
+        merged->rows.insert(merged->rows.end(), run->rows.rbegin(), run->rows.rend());
+        auto &rows = merged->rows;
+        // Two increasing runs, one reversed, form a bitonic sequence.
+        for (size_t stride = rows.size() / 2; stride; stride /= 2)
+          for (size_t i = 0; i < rows.size(); ++i) {
+            size_t j = i ^ stride;
+            if (i >= j) continue;
+            auto a = rows[i], b = rows[j];
+            Term swap = t.lor(t.land(t.lnot(a.active), b.active),
+                t.land(t.land(a.active, b.active), t.ugt(a.base, b.base)));
+            rows[i] = {t.ite(swap, b.active, a.active), t.ite(swap, b.base, a.base),
+                       t.ite(swap, b.past, a.past)};
+            rows[j] = {t.ite(swap, a.active, b.active), t.ite(swap, a.base, b.base),
+                       t.ite(swap, a.past, b.past)};
+          }
+        for (size_t i = 1; i < rows.size(); ++i)
+          t.addLayout(t.implies(rows[i].active, t.ult(rows[i - 1].past, rows[i].base)));
+        merged->count = t.add(t.zext(old.count, 1), t.zext(run->count, 1));
+        run = std::move(merged);
+        orderRuns[level++].reset();
+      }
+      unsigned bits = run->count.width();
+      run->bases = run->pasts = t.constArray(s.mkBVSort(bits), t.bv(0, ptrBits));
+      for (size_t i = 0; i < run->rows.size(); ++i) {
+        run->bases = t.store(run->bases, t.bv(i, bits), run->rows[i].base);
+        run->pasts = t.store(run->pasts, t.bv(i, bits), run->rows[i].past);
+      }
+      if (level == orderRuns.size()) orderRuns.emplace_back();
+      orderRuns[level] = std::move(run);
+    };
+    auto gap = [&](const LayoutRange &range, const LayoutRun &run) {
+      unsigned bits = run.count.width();
+      Term rank = t.bv(0, bits);
+      // Count the live bases <= the new base. Inactive rows form a suffix.
+      for (size_t stride = run.rows.size(); stride; stride /= 2) {
+        Term probe = t.add(rank, t.bv(stride - 1, bits));
+        Term before = t.land(t.ult(probe, run.count),
+                             t.ule(t.select(run.bases, probe), range.base));
+        rank = t.ite(before, t.add(rank, t.bv(stride, bits)), rank);
+      }
+      Term lower = t.lor(t.eq(rank, t.bv(0, bits)),
+          t.ult(t.select(run.pasts, t.sub(rank, t.bv(1, bits))), range.base));
+      Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
+      t.addLayout(t.implies(range.active, t.land(lower, upper)));
+    };
+    auto reserve = [&](const Object &range, Term limit) {
+      Term active = t.land(range.exists, t.lnot(range.reused ? range.reused : t.boolean(false)));
+      if (t.isFalse(active)) return;
+      if (range.exposed && orderExposed.size() == ptrBits) {
+        for (const auto &old : orderPending) commit(old);
+        orderPending.clear();
+        orderExposed.clear();
+      }
+      auto separate = [&](const LayoutRange &old) {
+        Term disjoint = t.lor(t.ult(limit, old.base), t.ult(old.past, range.base));
+        t.addLayout(t.implies(t.land(active, old.active), disjoint));
+      };
+      if (range.exposed) {
+        for (const auto &old : orderPending) separate(old);
+      } else {
+        for (size_t i : orderExposed) separate(orderPending[i]);
+      }
+      LayoutRange next{range.base, limit, active};
+      if (range.exposed) orderExposed.push_back(orderPending.size());
+      for (const auto &run : orderRuns)
+        if (run) gap(next, *run);
+      orderPending.push_back(next);
+    };
+    if (!orderInitialized) {
+      orderInitialized = true;
+      for (size_t id = 1; id < objects.size(); ++id) {
+        const Object &other = objects[id];
+        if (&other != &o && other.laidOut)
+          reserve(other, t.add(other.base, other.size));
+      }
     }
+    reserve(o, past);
     if (o.exposed)
       return;
   }
@@ -265,15 +344,14 @@ Term Memory::base(Term obj) {
   for (uint64_t id : ids)
     if (id >= objects.size() && !provenanceTag(id))
       unknown = true;
-  if (!bases) {
-    // Preserve the exposed-object layout policy; only row publication is
-    // targeted here, so finite ID sets do not change address placement.
+  if (!bases)
+    bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+  if (unknown && !allBaseRows) {
+    // An opaque read can name every exposed object. Finite reads only need
+    // the rows below; creating their table must not place unrelated objects.
     for (unsigned id = 1; id < objects.size(); ++id)
       if (objects[id].exposed)
         ensureLayout(id);
-    bases = t.symbol("bases", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
-  }
-  if (unknown && !allBaseRows) {
     // An opaque ID may name even a future private allocation. Preserve the
     // general API's full-table invariant, including later materializations.
     allBaseRows = true;
@@ -410,7 +488,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     reused = t.land(t.select(freed->freedStarts, b),
                     t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
   }
-  if (defer && (!bases || !exposed)) {
+  if (defer && (!allBaseRows || !exposed)) {
     // ensureLayout records this object's place in the chain when its
     // address is first constructed. Terms can still withhold the chain if
     // the finished query and its model reads are independent of every base.
@@ -432,6 +510,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
+                  freshOwners, orderRuns, orderPending, orderExposed, orderInitialized,
                   flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
@@ -444,6 +523,11 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
+  freshOwners = mark.freshOwners;
+  orderRuns = std::move(mark.orderRuns);
+  orderPending = std::move(mark.orderPending);
+  orderExposed = std::move(mark.orderExposed);
+  orderInitialized = mark.orderInitialized;
   flexibleOrder = mark.flexibleOrder;
   bases = mark.bases;
   sizes = mark.sizes;
@@ -1021,6 +1105,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       // no other object holds a.
       Term x = t.sub(a, o.base);
       Term within = t.ule(x, o.size);
+      Term freshWithin = within;
       if (known) {
         int d = t.decide(within, known);
         if (d >= 0)
@@ -1032,8 +1117,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       // exists. Compare their shared endpoints instead of subtracting at
       // every address/object pair. Reused heaps have a disjunctive layout;
       // leave their modular containment test intact.
-      if ((!reuseFreed || o.kind != Kind::Heap) && !t.isTrue(within) && !t.isFalse(within))
+      if ((!reuseFreed || o.kind != Kind::Heap) && !t.isTrue(within) && !t.isFalse(within)) {
         within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
+        freshWithin = within;
+      }
       // An object smaller than its alignment stays in one block, including one past.
       // Compare that block and its low bits instead of range-testing a full subtraction.
       if (const APInt *size = t.constant(o.size);
@@ -1043,6 +1130,19 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         within = t.land(t.eq(t.extract(a, ptrBits - 1, low), t.extract(o.base, ptrBits - 1, low)),
                         t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
         matchedWithin = within;
+        freshWithin = within;
+      }
+      // Fresh intervals give each observed address one immutable owner.
+      // A shared function also relates distinct numeric lookups, without
+      // materializing pairs. Historical visibility and reuse stay separate.
+      Term freshInside = t.land(o.exists, freshWithin);
+      if (o.reused) freshInside = t.land(freshInside, t.lnot(o.reused));
+      if (!orderRuns.empty() && !t.isFalse(freshInside)) {
+        if (!freshOwners)
+          freshOwners = t.symbol("freshAddressOwner#" + std::to_string(fresh++),
+              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
+        t.addLayout(t.implies(freshInside,
+            t.eq(t.select(freshOwners, a), t.bv(id, ObjBits))));
       }
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
       Term inside = t.land(exists, within);

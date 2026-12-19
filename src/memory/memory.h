@@ -2,8 +2,8 @@
 // section 4.4). A pointer is one bitvector: a 32-bit object id above a
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
-// Each symbolic base is above the previous object's one-past address in
-// its range. Addresses matter only for ptrtoint,
+// Fresh ranges are disjoint, with a bump chain when order is unobserved
+// and every observable order admitted otherwise. Addresses matter for ptrtoint,
 // inttoptr, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
@@ -147,8 +147,19 @@ public:
   bool anyHeap() const { return firstHeap < objects.size(); }
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
+  struct LayoutRange { encode::Term base, past, active; };
+  struct LayoutRun {
+    struct Row { encode::Term active, base, past; };
+    std::vector<Row> rows;
+    encode::Term count, bases, pasts;
+  };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
+    encode::Term freshOwners;
+    std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
+    std::vector<LayoutRange> orderPending;
+    std::vector<size_t> orderExposed;
+    bool orderInitialized = false;
     bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
@@ -738,6 +749,12 @@ private:
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
   encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
+  // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
+  encode::Term freshOwners;
+  std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
+  std::vector<LayoutRange> orderPending;
+  std::vector<size_t> orderExposed;
+  bool orderInitialized = false;
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;

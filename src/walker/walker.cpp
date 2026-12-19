@@ -228,8 +228,9 @@ struct HistoricalObservationRefused {};
 // the relative address order of distinct objects: integer-pointer conversions,
 // ordered pointer comparisons, inline assembly, or direct pointer/integer
 // memory punning. Programs without any of these cannot distinguish a single
-// increasing layout chain from arbitrary disjoint layout.
-bool observesAddressOrder(const Module &m) {
+// increasing layout chain from arbitrary disjoint layout. A checked relation
+// whose failure prunes the path only compares offsets on surviving paths.
+bool observesAddressOrder(const Module &m, bool pruneCheckedRelations) {
   DenseSet<const Constant *> seen;
   SmallVector<const Constant *, 16> work;
   auto pushConst = [&](const Value *v) {
@@ -266,7 +267,8 @@ bool observesAddressOrder(const Module &m) {
       if (isa<IntToPtrInst, PtrToIntInst>(&inst))
         return true;
       if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-          cmp && cmp->getOperand(0)->getType()->isPointerTy() && !cmp->isEquality())
+          cmp && cmp->getOperand(0)->getType()->isPointerTy() && !cmp->isEquality() &&
+          !(pruneCheckedRelations && cmp->getMetadata("vereda.checked-pointer-relation")))
         return true;
       if (auto *c = dyn_cast<CallBase>(&inst); c && isa<InlineAsm>(c->getCalledOperand()))
         return true;
@@ -736,7 +738,8 @@ public:
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
     mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
-    mem.flexibleOrder = mem.reuseFreed || observesAddressOrder(m);
+    bool prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
+    mem.flexibleOrder = mem.reuseFreed || observesAddressOrder(m, prunedRelations);
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
