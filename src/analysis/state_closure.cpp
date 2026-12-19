@@ -57,6 +57,43 @@ struct State {
     return locals.lookup(v);
   }
 
+  // Restrict a snapshot and its still-equal copies, never a memory cell
+  // merely because the snapshot was loaded from that cell. Symbol plus
+  // modular offset identifies equality even across saved caller frames.
+  bool assume(Value *v, ConstantInt *c, ICmpInst::Predicate pred) {
+    Fact source = read(v);
+    auto allowed = ConstantRange::makeAllowedICmpRegion(
+        pred, ConstantRange(c->getValue()));
+    auto narrowed = source.range(c->getBitWidth()).intersectWith(allowed);
+    if (narrowed.isEmptySet())
+      return false;
+    auto restrict = [&](Fact &f) {
+      if (!source.input || f.input != source.input)
+        return;
+      auto shifted = narrowed.add(
+          ConstantRange(f.offset->getValue() - source.offset->getValue()));
+      auto range = f.range(c->getBitWidth()).intersectWith(shifted);
+      auto next = Fact::from(v->getContext(), range);
+      if (!next.constant()) {
+        next.input = f.input;
+        next.offset = f.offset;
+      }
+      f = next;
+    };
+    if (source.input) {
+      for (auto &item : globals)
+        restrict(item.second);
+      for (auto &item : locals)
+        restrict(item.second);
+      for (auto &frame : stack)
+        for (auto &item : frame.second)
+          restrict(item.second);
+    }
+    if (!source.input && !isa<ConstantInt>(v))
+      locals[v] = Fact::from(v->getContext(), narrowed);
+    return true;
+  }
+
   void fresh(CallInst *call) {
     // Invalidate copies from a previous invocation before reusing the
     // symbolic name. Otherwise two unrelated inputs could compare equal.
@@ -81,14 +118,7 @@ struct State {
     pc = &*to->getFirstNonPHIIt();
   }
 
-  // Only refine the actual fresh input on an equality edge. In particular,
-  // never refine a global from a comparison of an earlier load of it.
-  void refine(Value *v, ConstantInt *c) {
-    auto *call = dyn_cast<CallInst>(v);
-    if (call && call->getCalledFunction() && call->getCalledFunction()->isDeclaration() &&
-        call->getCalledFunction()->getName().starts_with("__VERIFIER_nondet_"))
-      locals[v] = c;
-  }
+
 };
 
 // The key includes suspended callers, since their saved values and return
@@ -101,6 +131,76 @@ void append(Key &key, const Values &values) {
       key.emplace_back(v, c);
   llvm::sort(key.begin() + start, key.end());
 }
+
+// Backward SSA liveness is only a projection: a value is discarded when
+// no continuation can read it. Include every phi operand on every incoming
+// edge; this deliberately retains more than edge-sensitive liveness would.
+// Memory facts are separate and are never removed by this projection.
+class Liveness {
+  using Live = SmallPtrSet<Value *, 16>;
+  DenseMap<Instruction *, Live> before;
+
+public:
+  void scan(Function &f) {
+    DenseMap<BasicBlock *, Live> entry;
+    auto transfer = [](Instruction &i, Live &live) {
+      live.erase(&i);
+      // Edge transfer also reads the comparison operands for refinement.
+      if (auto *br = dyn_cast<CondBrInst>(&i))
+        if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition()))
+          for (Value *v : cmp->operands())
+            if (isa<Instruction, Argument>(v))
+              live.insert(v);
+      for (Value *v : i.operands())
+        if (isa<Instruction, Argument>(v))
+          live.insert(v);
+    };
+    bool changed;
+    do {
+      changed = false;
+      for (BasicBlock &bb : llvm::reverse(f)) {
+        Live live;
+        for (BasicBlock *succ : successors(&bb)) {
+          for (Value *v : entry[succ])
+            live.insert(v);
+          for (PHINode &phi : succ->phis())
+            for (Value *v : phi.incoming_values())
+              if (isa<Instruction, Argument>(v))
+                live.insert(v);
+        }
+        for (Instruction &i : llvm::reverse(bb))
+          transfer(i, live);
+        auto &old = entry[&bb];
+        if (old.size() != live.size() ||
+            llvm::any_of(live, [&](Value *v) { return !old.contains(v); })) {
+          old = std::move(live);
+          changed = true;
+        }
+      }
+    } while (changed);
+    for (BasicBlock &bb : f) {
+      Live live;
+      for (BasicBlock *succ : successors(&bb)) {
+        for (Value *v : entry[succ])
+          live.insert(v);
+        for (PHINode &phi : succ->phis())
+          for (Value *v : phi.incoming_values())
+            if (isa<Instruction, Argument>(v))
+              live.insert(v);
+      }
+      for (Instruction &i : llvm::reverse(bb)) {
+        transfer(i, live);
+        before[&i] = live;
+      }
+    }
+  }
+
+  void project(Values &values, Instruction *pc) const {
+    const auto &live = before.find(pc)->second;
+    values.remove_if(
+        [&](const auto &item) { return !live.contains(item.first); });
+  }
+};
 
 // Arithmetic cells are widened independently for each control tuple.
 // Input symbols stay exact, including those passed through a helper.
@@ -129,7 +229,7 @@ std::optional<ConstantRange> delta(Fact a, Fact b) {
 
 struct Summary {
   BasicBlock *header = nullptr;
-  std::map<Value *, ConstantRange> ranges;
+  std::map<Value *, ConstantRange> ranges, regions;
   numerical::SparseDifferences<Value *> differences;
   unsigned visits = 0;
 
@@ -153,6 +253,8 @@ struct Summary {
         [&](Value *a, Value *b) { return delta(incoming.at(a), incoming.at(b)); }, policy);
     for (auto &[v, r] : ranges) {
       auto next = numerical::joinOrWiden(r, incoming.at(v).range(width(v)), policy);
+      if (auto bound = regions.find(v); bound != regions.end())
+        next = next.intersectWith(bound->second, ConstantRange::Unsigned);
       changed |= next != r;
       r = next;
     }
@@ -252,8 +354,10 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   SmallPtrSet<const BasicBlock *, 8> headers;
   SmallPtrSet<Function *, 8> scanned;
   DenseMap<Function *, std::unique_ptr<DominatorTree>> trees;
+  Liveness liveness;
   auto scan = [&](Function *f) {
     if (scanned.insert(f).second) {
+      liveness.scan(*f);
       SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 4> edges;
       FindFunctionBackedges(*f, edges);
       for (auto edge : edges)
@@ -265,6 +369,42 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   for (const auto &[g, f] : initial.globals)
     if (counter(g))
       counters.insert(g);
+  // Guard constants define a finite partition of each arithmetic cell.
+  // Keep the unsigned zero boundary so each region is an unsigned interval.
+  std::map<Value *, SmallVector<APInt, 8>> cuts;
+  for (Function &f : m)
+    for (BasicBlock &bb : f)
+      for (Instruction &inst : bb)
+        if (auto *cmp = dyn_cast<ICmpInst>(&inst)) {
+          Value *value = cmp->getOperand(0);
+          auto pred = cmp->getPredicate();
+          auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1));
+          if (!c) {
+            c = dyn_cast<ConstantInt>(value);
+            value = cmp->getOperand(1);
+            pred = ICmpInst::getSwappedPredicate(pred);
+          }
+          Value *cell = nullptr;
+          if (auto *load = dyn_cast<LoadInst>(value)) {
+            auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+            if (scalar(g, load->getType()) && counters.contains(g))
+              cell = g;
+          } else if (isa<PHINode>(value) && counter(value))
+            cell = value;
+          if (!c || !cell)
+            continue;
+          auto &points = cuts[cell];
+          points.push_back(APInt(c->getBitWidth(), 0));
+          auto allowed = ConstantRange::makeAllowedICmpRegion(pred, ConstantRange(c->getValue()));
+          if (!allowed.isFullSet() && !allowed.isEmptySet()) {
+            points.push_back(allowed.getLower());
+            points.push_back(allowed.getUpper());
+          }
+        }
+  for (auto &[v, points] : cuts) {
+    llvm::sort(points, [](const APInt &a, const APInt &b) { return a.ult(b); });
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+  }
   std::map<Key, Summary> seen;
   std::vector<State> pending;
   pending.push_back(std::move(initial));
@@ -273,7 +413,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   // Charge the whole live stack before forking, including values we
   // currently know nothing about. Large switches can otherwise multiply
   // a large caller state before we even reach a loop header.
-  auto affordable = [&](const State &s, size_t copies) {
+  auto affordable = [&](State &s, size_t copies) {
+    liveness.project(s.locals, s.pc);
     size_t size = 1 + s.globals.size() + s.locals.size();
     for (const auto &frame : s.stack)
       size += 1 + frame.second.size();
@@ -301,6 +442,38 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
                              ? !isa<PHINode>(def)
                              : !dt->dominates(def->getParent(), i->getParent()));
         });
+        liveness.project(s.locals, i);
+        std::map<Value *, ConstantRange> regions;
+        if (proposals)
+          for (auto &[v, points] : cuts) {
+            auto &facts = isa<GlobalVariable>(v) ? s.globals : s.locals;
+            auto found = facts.find(v);
+            if (found == facts.end())
+              continue;
+            auto fact = found->second;
+            if (isa_and_nonnull<CallInst>(fact.input) || points.size() < 2)
+              continue;
+            SmallVector<std::pair<ConstantRange, ConstantRange>, 8> parts;
+            for (size_t n = 0; n < points.size(); ++n) {
+              ConstantRange region(points[n], points[(n + 1) % points.size()]);
+              auto part = fact.range(width(v)).intersectWith(region, ConstantRange::Unsigned);
+              if (!part.isEmptySet())
+                parts.emplace_back(region, part);
+            }
+            if (parts.empty())
+              return false;
+            if (parts.size() > 1) {
+              if (!affordable(s, parts.size() - 1))
+                return false;
+              for (size_t n = 1; n < parts.size(); ++n) {
+                auto &other = pending.emplace_back(s);
+                (isa<GlobalVariable>(v) ? other.globals : other.locals)[v] =
+                    Fact::from(m.getContext(), parts[n].second);
+              }
+              facts[v] = Fact::from(m.getContext(), parts.front().second);
+            }
+            regions.emplace(v, parts.front().first);
+          }
         Numbers numbers;
         auto project = [&](Values &facts, bool current) {
           for (auto &[v, f] : facts) {
@@ -319,6 +492,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         project(s.locals, true);
         Key key;
         append(key, s.globals);
+        for (auto &[v, region] : regions)
+          key.emplace_back(v, Fact::from(m.getContext(), region));
         for (auto &[caller, values] : s.stack) {
           project(values, false);
           key.emplace_back(caller, nullptr);
@@ -330,6 +505,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           return false;
         auto &summary = seen[key];
         summary.header = i->getParent();
+        if (!summary.visits)
+          summary.regions = std::move(regions);
         abstracted |= !numbers.empty();
         if (summary.ranges.size() != numbers.size() && summary.visits)
           return false;
@@ -351,17 +528,31 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
       if (auto *b = dyn_cast<CondBrInst>(i)) {
         auto *cond = b->getCondition();
         auto *known = s.read(cond).constant();
+        auto assume = [&](State &state, bool edge) {
+          auto *cmp = dyn_cast<ICmpInst>(cond);
+          if (!cmp || !cmp->getOperand(0)->getType()->isIntegerTy())
+            return true;
+          auto pred = edge ? cmp->getPredicate() : cmp->getInversePredicate();
+          if (auto *c = state.read(cmp->getOperand(1)).constant())
+            return state.assume(cmp->getOperand(0), c, pred);
+          if (auto *c = state.read(cmp->getOperand(0)).constant())
+            return state.assume(cmp->getOperand(1), c,
+                                ICmpInst::getSwappedPredicate(pred));
+          return true;
+        };
         if (!known) {
           if (!affordable(s, 1))
             return false;
           auto &other = pending.emplace_back(s);
-          if (auto *cmp = dyn_cast<ICmpInst>(cond);
-              cmp && cmp->isEquality() && cmp->getParent() == i->getParent())
-            if (auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1)))
-              (cmp->getPredicate() == ICmpInst::ICMP_EQ ? s : other).refine(cmp->getOperand(0), c);
-          other.jump(b->getSuccessor(1));
+          if (assume(other, false))
+            other.jump(b->getSuccessor(1));
+          else
+            pending.pop_back();
         }
-        s.jump(b->getSuccessor(known && known->isZero()));
+        bool edge = !known || !known->isZero();
+        if (!known && !assume(s, edge))
+          break;
+        s.jump(b->getSuccessor(!edge));
         continue;
       }
       if (auto *sw = dyn_cast<SwitchInst>(i)) {
@@ -373,9 +564,16 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             return false;
           for (auto item : sw->cases()) {
             auto &other = pending.emplace_back(s);
-            other.refine(v, item.getCaseValue());
-            other.jump(item.getCaseSuccessor());
+            if (other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
+              other.jump(item.getCaseSuccessor());
+            else
+              pending.pop_back();
           }
+          bool feasible = true;
+          for (auto item : sw->cases())
+            feasible &= s.assume(v, item.getCaseValue(), ICmpInst::ICMP_NE);
+          if (!feasible)
+            break;
           s.jump(sw->getDefaultDest());
         }
         continue;
@@ -419,6 +617,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           Values args;
           for (Argument &a : f->args())
             args[&a] = s.read(call->getArgOperand(a.getArgNo()));
+          liveness.project(s.locals, call->getNextNode());
           s.stack.emplace_back(call, std::move(s.locals));
           s.locals = std::move(args);
           scan(f);
@@ -446,6 +645,10 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
                                                              b.range(bits), d ? &*d : nullptr));
         } else
           s.locals[i] = {};
+      } else if (auto *freeze = dyn_cast<FreezeInst>(i); freeze && i->getType()->isIntegerTy()) {
+        // Match the encoder's total bit-vector arithmetic. Undef and
+        // poison literals read as unknown, so freezing them stays unknown.
+        s.locals[i] = s.read(freeze->getOperand(0));
       } else if (isa<BinaryOperator, CastInst, SelectInst>(i) && i->getType()->isIntegerTy()) {
         auto operand = [&](unsigned n) {
           auto *v = i->getOperand(n);
