@@ -4901,7 +4901,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
     for (const auto &[x, where] : held) {
       Term arm = t.land(where, t.eq(pick, t.bv(++tag, width)));
       prov = t.ite(arm, t.bv(x, ObjBits), prov);
-      if (x && x < objects.size())
+      if (x < objects.size())
         provTargets.push_back({x, where, arm});
     }
     if (!independentProvenance) {
@@ -4921,7 +4921,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
     SmallVector<ProvEdge, 2> edges;
     for (const auto &[x, where] : held) {
       Term single = t.ite(where, t.bv(x, ObjBits), t.bv(EnvProvenance, ObjBits));
-      if (x && x < objects.size())
+      if (x < objects.size())
         havocProv.try_emplace(single.id(), HavocProvEntry{single, {{x, where, where}}});
       edges.push_back({t.constArray(pointerSort(), single),
                        std::nullopt, false, std::nullopt, true});
@@ -5189,142 +5189,207 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // offset, each for that object. A constant array is an object's own, all
   // for it. An object's own arrays may choose the shared ones on one side
   // of a join, which the first walk has seen already (when walked under true).
-  // Propagate branch conditions topologically across choice DAGs so a pointer
-  // written only on one arm of a join carries that arm's condition (#2245).
+  // Propagate branch conditions and overwritten-key sets topologically across
+  // the unified choice + provBelow DAG so each (array, source, dest, byOffset)
+  // state is visited at most once even when memcpy/joins create diamond graphs
+  // of provBelow edges (#2245).
+  constexpr uint64_t NoObj = UINT64_MAX;
+  struct WalkKey {
+    const void *array;
+    uint64_t source;
+    uint64_t dest;
+    bool byOffset;
+    bool operator==(const WalkKey &) const = default;
+  };
+  struct WalkKeyInfo {
+    static WalkKey getEmptyKey() {
+      return {reinterpret_cast<const void *>(~uintptr_t(0)), 0, 0, false};
+    }
+    static WalkKey getTombstoneKey() {
+      return {reinterpret_cast<const void *>(~uintptr_t(1)), 0, 0, false};
+    }
+    static unsigned getHashValue(const WalkKey &k) {
+      return llvm::hash_combine(k.array, k.source, k.dest, k.byOffset);
+    }
+    static bool isEqual(const WalkKey &a, const WalkKey &b) { return a == b; }
+  };
   llvm::DenseSet<const void *> shared;
-  std::function<void(const Term &, std::optional<uint64_t>, std::optional<uint64_t>, bool,
-                     const Term &)>
-      walk = [&](const Term &arrays, std::optional<uint64_t> source, std::optional<uint64_t> dest,
-                 bool byOffset, const Term &initialPath) {
-        if (t.isFalse(initialPath))
-          return;
-        auto skip = [&](const Term &n) {
-          return dest && source == dest && shared.count(n.id());
-        };
-        if (skip(arrays))
-          return;
-        llvm::DenseMap<const void *, unsigned> parents;
-        llvm::DenseSet<const void *> discovered{arrays.id()};
-        std::vector<Term> stack{arrays};
-        while (!stack.empty()) {
-          Term e = stack.back(), a, i, v, c;
-          stack.pop_back();
-          auto visitChild = [&](const Term &child) {
-            if (skip(child))
-              return;
-            ++parents[child.id()];
-            if (discovered.insert(child.id()).second)
-              stack.push_back(child);
-          };
-          if (t.stored(e, a, i, v))
-            visitChild(a);
-          else if (t.choice(e, c, a, v)) {
-            visitChild(a);
-            visitChild(v);
-          }
-        }
-        llvm::DenseSet<const void *> replaced = overwritten(arrays);
-        llvm::DenseMap<const void *, llvm::SmallVector<Term, 4>> incoming;
-        incoming[arrays.id()].push_back(initialPath);
-        std::vector<Term> work{arrays};
-        auto deliver = [&](const Term &child, const Term &cond) {
-          if (skip(child))
-            return;
-          if (!t.isFalse(cond))
-            incoming[child.id()].push_back(cond);
-          if (--parents[child.id()] == 0)
-            work.push_back(child);
-        };
-        while (!work.empty()) {
-          Term e = work.back(), a, i, v, c;
-          work.pop_back();
-          Term path = t.boolean(false);
-          if (auto inIt = incoming.find(e.id()); inIt != incoming.end()) {
-            // Fold back-to-front so the deepest arms of an if / else-if / else
-            // cascade collapse pairwise back to their parent guard.
-            for (size_t idx = inIt->second.size(); idx-- > 0;) {
-              const Term &cond = inIt->second[idx];
-              if (!t.isTrue(path) && !t.entails(cond, path))
-                path = t.lor(path, cond);
-              if (t.isTrue(path))
-                break;
-            }
-            incoming.erase(inIt);
-          }
-          if (!dest && t.isTrue(path))
-            shared.insert(e.id());
-          if (Term f = t.filledWith(e)) {
-            if (t.isFalse(path))
-              continue;
-            if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv ||
-                f == t.bv(GarbageProvenance, ObjBits)) // no pointer
-              continue;
-            if (!dest)
-              throw Unsupported("memory whose provenance is not known");
-            add(*dest, f, Term(), path);
+  auto runWalk = [&](llvm::ArrayRef<std::pair<Term, WalkKey>> roots) {
+    auto skip = [&](const WalkKey &k) {
+      return k.dest != NoObj && k.source == k.dest && shared.count(k.array);
+    };
+    llvm::DenseMap<WalkKey, unsigned, WalkKeyInfo> parents;
+    llvm::DenseMap<WalkKey, Term, WalkKeyInfo> terms;
+    std::vector<WalkKey> stack;
+    for (const auto &[term, key] : roots) {
+      if (skip(key))
+        continue;
+      if (terms.try_emplace(key, term).second)
+        stack.push_back(key);
+    }
+    auto forEachChild = [&](const WalkKey &u, const Term &e, auto &&fn) {
+      Term a, i, v, c;
+      if (t.stored(e, a, i, v)) {
+        fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
+      } else if (t.choice(e, c, a, v)) {
+        fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
+        fn(v, WalkKey{v.id(), u.source, u.dest, u.byOffset});
+      } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+        for (const ProvEdge &pe : it->second.second) {
+          if (exact && pe.speculative)
             continue;
-          }
-          if (t.stored(e, a, i, v)) {
-            // A byte known at a constant key is newer than every store to
-            // it in the arrays: those stores no longer hold a pointer (#764).
-            if (!t.isFalse(path)) {
-              std::optional<Key> k = byOffset ? std::nullopt : key(i);
-              if (const APInt *off = byOffset ? t.constant(i) : nullptr)
-                k = Key{*dest, off->getZExtValue()};
-              if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-                  !replaced.count(e.id()) && !(k && st.known.find(*k))) {
-                if (byOffset) {
-                  add(*dest, v, Term(), path);
-                } else if (source && dest) {
-                  std::vector<uint64_t> cs = candidates(i);
-                  if (llvm::is_contained(cs, *source))
-                    add(*dest, v, Term(), path);
-                } else {
-                  add(candidates(i), v, i, path);
-                }
-              }
-            }
-            deliver(a, path);
-          } else if (t.choice(e, c, a, v)) {
-            if (t.isFalse(path)) {
-              deliver(a, path);
-              deliver(v, path);
-            } else if (int pick = side(c); pick >= 0) {
-              deliver(pick ? a : v, path);
-              deliver(pick ? v : a, t.boolean(false));
-            } else {
-              deliver(a, t.land(path, c));
-              deliver(v, t.land(path, t.lnot(c)));
-            }
-          } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
-            if (t.isFalse(path))
-              continue;
-            for (const ProvEdge &edge : it->second.second) {
-              // The header alphabet is a may-set for call effects. A
-              // guessed edge does not show that any byte keeps a heap
-              // allocation alive. Drop it from the leak proof entirely.
-              if (exact && edge.speculative)
-                continue;
-              if (!edge.fromObject)
-                walk(edge.array, source, dest, byOffset, path);
-              // Pointers copied into another object than the one whose
-              // bytes are followed are not its; those copied into it go on
-              // to dest, which a later copy may have taken them into.
-              else if (!source || !edge.toObject || *edge.toObject == *source)
-                walk(edge.array, edge.fromObject, dest ? dest : edge.toObject,
-                     edge.byOffset, path);
-            }
-          } else if (!t.isFalse(path)) {
-            throw Unsupported("memory whose provenance is not known");
+          if (!pe.fromObject) {
+            fn(pe.array, WalkKey{pe.array.id(), u.source, u.dest, u.byOffset});
+          } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
+            uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
+            fn(pe.array, WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset});
           }
         }
-      };
-  Term always = t.boolean(true);
-  walk(st.prov, std::nullopt, std::nullopt, false, always);
+      }
+    };
+    while (!stack.empty()) {
+      WalkKey u = stack.back();
+      stack.pop_back();
+      Term e = terms.lookup(u);
+      forEachChild(u, e, [&](const Term &childTerm, const WalkKey &childKey) {
+        if (skip(childKey))
+          return;
+        ++parents[childKey];
+        if (terms.try_emplace(childKey, childTerm).second)
+          stack.push_back(childKey);
+      });
+    }
+    llvm::DenseMap<WalkKey, llvm::SmallVector<Term, 4>, WalkKeyInfo> incoming;
+    llvm::DenseMap<WalkKey, llvm::DenseSet<const void *>, WalkKeyInfo> written;
+    std::vector<WalkKey> work;
+    Term always = t.boolean(true);
+    for (const auto &[term, key] : roots) {
+      if (skip(key))
+        continue;
+      incoming[key].push_back(always);
+      written[key] = {};
+      if (!parents.lookup(key))
+        work.push_back(key);
+    }
+    auto deliver = [&](const WalkKey &childKey, const Term &cond,
+                       const llvm::DenseSet<const void *> &w, bool resetWritten) {
+      if (skip(childKey))
+        return;
+      if (!t.isFalse(cond)) {
+        incoming[childKey].push_back(cond);
+        if (resetWritten) {
+          written[childKey].clear();
+        } else {
+          auto [wIt, first] = written.try_emplace(childKey, w);
+          if (!first)
+            for (const void *k : llvm::make_early_inc_range(wIt->second))
+              if (!w.count(k))
+                wIt->second.erase(k);
+        }
+      }
+      if (--parents[childKey] == 0)
+        work.push_back(childKey);
+    };
+    while (!work.empty()) {
+      WalkKey u = work.back();
+      work.pop_back();
+      Term e = terms.lookup(u);
+      Term path = t.boolean(false);
+      if (auto inIt = incoming.find(u); inIt != incoming.end()) {
+        // Fold back-to-front so the deepest arms of an if / else-if / else
+        // cascade collapse pairwise back to their parent guard.
+        for (size_t idx = inIt->second.size(); idx-- > 0;) {
+          const Term &cond = inIt->second[idx];
+          if (!t.isTrue(path) && !t.entails(cond, path))
+            path = t.lor(path, cond);
+          if (t.isTrue(path))
+            break;
+        }
+        incoming.erase(inIt);
+      }
+      llvm::DenseSet<const void *> w;
+      if (auto wIt = written.find(u); wIt != written.end()) {
+        w = std::move(wIt->second);
+        written.erase(wIt);
+      }
+      if (u.dest == NoObj && t.isTrue(path))
+        shared.insert(e.id());
+      if (Term f = t.filledWith(e)) {
+        if (t.isFalse(path))
+          continue;
+        if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv ||
+            f == t.bv(GarbageProvenance, ObjBits)) // no pointer
+          continue;
+        if (u.dest == NoObj)
+          throw Unsupported("memory whose provenance is not known");
+        add(u.dest, f, Term(), path);
+        continue;
+      }
+      Term a, i, v, c;
+      if (t.stored(e, a, i, v)) {
+        // A byte known at a constant key is newer than every store to
+        // it in the arrays: those stores no longer hold a pointer (#764).
+        bool isReplaced = w.count(i.id());
+        if (!t.isFalse(path)) {
+          std::optional<Key> k = u.byOffset ? std::nullopt : key(i);
+          if (const APInt *off = u.byOffset ? t.constant(i) : nullptr)
+            k = Key{u.dest, off->getZExtValue()};
+          if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
+              !isReplaced && !(k && st.known.find(*k))) {
+            if (u.byOffset) {
+              add(u.dest, v, Term(), path);
+            } else if (u.source != NoObj && u.dest != NoObj) {
+              std::vector<uint64_t> cs = candidates(i);
+              if (llvm::is_contained(cs, u.source))
+                add(u.dest, v, Term(), path);
+            } else {
+              add(candidates(i), v, i, path);
+            }
+          }
+          if (!isReplaced && w.size() < MaxOverwritten)
+            w.insert(i.id());
+        }
+        deliver(WalkKey{a.id(), u.source, u.dest, u.byOffset}, path, w, false);
+      } else if (t.choice(e, c, a, v)) {
+        WalkKey ka{a.id(), u.source, u.dest, u.byOffset};
+        WalkKey kv{v.id(), u.source, u.dest, u.byOffset};
+        if (t.isFalse(path)) {
+          deliver(ka, path, w, false);
+          deliver(kv, path, w, false);
+        } else if (int pick = side(c); pick >= 0) {
+          deliver(pick ? ka : kv, path, w, false);
+          deliver(pick ? kv : ka, t.boolean(false), w, false);
+        } else {
+          deliver(ka, t.land(path, c), w, false);
+          deliver(kv, t.land(path, t.lnot(c)), w, false);
+        }
+      } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
+        for (const ProvEdge &pe : it->second.second) {
+          // The header alphabet is a may-set for call effects. A
+          // guessed edge does not show that any byte keeps a heap
+          // allocation alive. Drop it from the leak proof entirely.
+          if (exact && pe.speculative)
+            continue;
+          if (!pe.fromObject) {
+            deliver(WalkKey{pe.array.id(), u.source, u.dest, u.byOffset}, path, w, true);
+          } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
+            uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
+            deliver(WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset}, path, w, true);
+          }
+        }
+      } else if (!t.isFalse(path)) {
+        throw Unsupported("memory whose provenance is not known");
+      }
+    }
+  };
+  runWalk({{st.prov, WalkKey{st.prov.id(), NoObj, NoObj, false}}});
+  llvm::SmallVector<std::pair<Term, WalkKey>, 8> sepRoots;
   st.separate.forEach([&](Key k, const State::Cell &c) {
     if (!shifts.count(k.first))
-      walk(c.prov, k.first, k.first, owned.count(k.first), always);
+      sepRoots.push_back({c.prov, WalkKey{c.prov.id(), k.first, k.first, owned.count(k.first) != 0}});
   });
+  if (!sepRoots.empty())
+    runWalk(sepRoots);
   return to;
 }
 

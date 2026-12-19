@@ -7420,9 +7420,13 @@ private:
         // loops of the walk also share one budget of that many iterations past
         // the bound, as nested folded loops would multiply theirs. A bound
         // --unwindset gives the loop stays a hard cap.
+        // Guard folding can hide fresh nondeterministic inputs in the body.
+        // Keep those iterations on the normal bound schedule so a later
+        // bound can summarise the suffix rather than exhausting it here.
         const auto &progress = frame.unrolled.find(l)->second;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       i < opts.maxBoundedUnroll && foldBudget && reached == progress.entered &&
+                      t.symbolCount() == progress.symbolsAtEntry &&
                       openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.

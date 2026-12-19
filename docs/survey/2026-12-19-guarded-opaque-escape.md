@@ -83,4 +83,18 @@ Under `--incremental-bmc --k-induction`, `ttm.ko` no longer reports a wrong
 `FALSE_REACH` at `k = 1`; the inductive step is currently unavailable because
 of loop allocations (`ttm_bo_cleanup_refs_or_queue: sync_obj`).
 
+## Review corrections
+
+The provenance traversal now includes copy edges in its topological graph,
+retains overwritten-index information per traversal state, and preserves
+absolute-address targets in opaque provenance metadata. The memcpy regressions
+exercise 16 and 20 iterations with a failing 30-second limit. Details and
+additional measurements are in [the traversal analysis](2026-12-19-guarded-escape-dag.md).
+
+The suffix-summary replay expectations remain unchanged. A controlled
+comparison isolated their regression to symmetric disjunction folding
+activating an existing loop shortcut despite fresh symbolic inputs. The walker
+now keeps those iterations on the normal bound schedule; see
+[the suffix-summary analysis](2026-12-19-suffix-summary-guard-folding.md).
+
 Follow-up issues: #1440
