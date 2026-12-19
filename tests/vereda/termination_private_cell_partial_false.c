@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --unwind 1
 // RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 // This partial write is after initialization, so it must stay in the proof.
 int main(void) {

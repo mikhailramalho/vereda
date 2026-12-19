@@ -16,7 +16,13 @@ namespace vereda::ir {
 // Exact division can produce poison even with a safe divisor.
 inline bool recurrentDivision(const llvm::Instruction &inst) {
   auto *d = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
-  return d && !d->isZero() && !inst.isExact() &&
+  if (!d || d->isZero())
+    return false;
+  if (inst.getOpcode() == llvm::Instruction::URem)
+    return true;
+  if (inst.getOpcode() == llvm::Instruction::SRem)
+    return !d->isMinusOne();
+  return !inst.isExact() &&
          (inst.getOpcode() == llvm::Instruction::UDiv || !d->isMinusOne());
 }
 

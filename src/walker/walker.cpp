@@ -5593,6 +5593,8 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
+      case Instruction::SRem:
+      case Instruction::URem:
       case Instruction::SDiv:
       case Instruction::UDiv:
         if (!ir::recurrentDivision(inst))
@@ -11109,13 +11111,19 @@ private:
       // In a summarised iteration, element k of values fresh per iteration,
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
-      Term v =
-          summary ? t.select(t.symbol(nondet.tag + "#" + std::to_string(summaryCount) + "." +
-                                      std::to_string(summary->nondets++),
-                                  s.mkArraySort(s.mkBVSort(summary->index.width()),
-                                                enc.sort(c.getType()))),
-                         summary->index)
-              : enc.fresh(c.getType(), nondet.tag, true);
+      Term v;
+      if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+        v = t.bv(opts.cycleInputs.front(), 32);
+        opts.cycleInputs = opts.cycleInputs.drop_front();
+      } else
+        v = summary
+                ? t.select(
+                      t.symbol(nondet.tag + "#" + std::to_string(summaryCount) +
+                                   "." + std::to_string(summary->nondets++),
+                               s.mkArraySort(s.mkBVSort(summary->index.width()),
+                                             enc.sort(c.getType()))),
+                      summary->index)
+                : enc.fresh(c.getType(), nondet.tag, true);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without

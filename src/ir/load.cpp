@@ -4402,7 +4402,8 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
 // value it reads. A block-scope local in a loop, ended and started again on
 // every iteration, qualifies when each iteration writes it before reading it.
 // live says the slot has no marker and is live from the start.
-static bool liveWhenAccessed(AllocaInst &a, bool live) {
+static bool liveWhenAccessed(AllocaInst &a, bool live,
+                             SmallPtrSetImpl<BasicBlock *> *cuts = nullptr) {
   enum State : uint8_t { Dead, Live, Written };
   // What each block with an access or marker does to each state it may be
   // entered in, and whether its accesses are then defined.
@@ -4410,10 +4411,10 @@ static bool liveWhenAccessed(AllocaInst &a, bool live) {
     State out[3];
     bool ok[3];
   };
-  DenseMap<const BasicBlock *, SmallVector<Instruction *, 4>> uses;
+  DenseMap<BasicBlock *, SmallVector<Instruction *, 4>> uses;
   for (User *u : a.users())
     uses[cast<Instruction>(u)->getParent()].push_back(cast<Instruction>(u));
-  DenseMap<const BasicBlock *, Effect> effects;
+  DenseMap<BasicBlock *, Effect> effects;
   for (auto &[bb, insts] : uses) {
     sort(insts, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
     Effect &e = effects[bb];
@@ -4436,18 +4437,22 @@ static bool liveWhenAccessed(AllocaInst &a, bool live) {
   }
   // The weakest state each block is entered in; it only falls, so each
   // block is visited at most three times.
-  const BasicBlock *entry = &a.getFunction()->getEntryBlock();
-  DenseMap<const BasicBlock *, State> in{{entry, live ? Live : Dead}};
-  SmallVector<const BasicBlock *, 16> work{entry};
+  BasicBlock *entry = &a.getFunction()->getEntryBlock();
+  DenseMap<BasicBlock *, State> in{{entry, live ? Live : Dead}};
+  SmallVector<BasicBlock *, 16> work{entry};
   while (!work.empty()) {
-    const BasicBlock *bb = work.pop_back_val();
+    BasicBlock *bb = work.pop_back_val();
     State s = in.lookup(bb);
     if (auto e = effects.find(bb); e != effects.end()) {
-      if (!e->second.ok[s])
-        return false;
+      if (!e->second.ok[s]) {
+        if (!cuts)
+          return false;
+        cuts->insert(bb);
+        continue;
+      }
       s = e->second.out[s];
     }
-    for (const BasicBlock *succ : successors(bb))
+    for (BasicBlock *succ : successors(bb))
       if (auto [it, inserted] = in.try_emplace(succ, s); inserted || s < it->second) {
         it->second = s;
         work.push_back(succ);
@@ -4463,6 +4468,54 @@ static bool canCheckOverflow(const Instruction &i) {
           op->getOpcode() == Instruction::Mul) &&
          (op->hasNoSignedWrap() || op->hasNoUnsignedWrap()) &&
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
+}
+
+// On the private non-termination copy only, end execution before blocks
+// that could observe a scalar without a definition. Dropping a whole block
+// may lose a cycle, but cannot add a path back to a header. The remaining
+// prefix and cycle must pass both ordinary audits, including initialization.
+static void restrictLassoPaths(Module &m) {
+  if (auto *value = m.getNamedValue("abort")) {
+    auto *f = dyn_cast<Function>(value);
+    if (!f || !f->isDeclaration() || !f->arg_empty() || !f->getReturnType()->isVoidTy())
+      return;
+  }
+  for (Function &f : m) {
+    if (f.isDeclaration() || f.hasPersonalityFn() ||
+        any_of(f, [](BasicBlock &bb) { return bb.hasAddressTaken(); }))
+      continue;
+    SmallPtrSet<BasicBlock *, 8> cuts;
+    DominatorTree dt(f);
+    for (Instruction &i : f.getEntryBlock()) {
+      auto *a = dyn_cast<AllocaInst>(&i);
+      if (!a || a->isArrayAllocation() ||
+          (!a->getAllocatedType()->isIntegerTy() && !a->getAllocatedType()->isPointerTy()) ||
+          writtenBeforeRead(a, dt))
+        continue;
+      bool marked = false;
+      if (all_of(a->users(), [&](User *u) {
+            if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
+              marked = true;
+              return true;
+            }
+            if (auto *st = dyn_cast<StoreInst>(u))
+              return st->getPointerOperand() == a;
+            return isa<LoadInst>(u);
+          }))
+        liveWhenAccessed(*a, !marked, &cuts);
+    }
+    for (BasicBlock &bb : f) {
+      // Clang also emits empty unreachable defaults on cleanup switches.
+      if (!cuts.contains(&bb) && !(bb.size() == 1 && isa<UnreachableInst>(bb.getTerminator())))
+        continue;
+      Instruction *first = &*bb.getFirstNonPHIIt();
+      IRBuilder<> b(first);
+      b.CreateCall(m.getOrInsertFunction("abort", b.getVoidTy()));
+      changeToUnreachable(first);
+    }
+    if (!cuts.empty())
+      EliminateUnreachableBlocks(f);
+  }
 }
 
 // Search a subset of executions on the private lasso copy. Exclude whole
@@ -4697,7 +4750,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
       auto &a = cast<AllocaInst>(inst);
-      if (a.getAllocatedType()->isArrayTy())
+      if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
         break;
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (a.getParent() != &f.getEntryBlock() || !count || !count->isOne() ||
@@ -4732,6 +4785,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::GetElementPtr:
     case Instruction::ICmp:
       break; // Checked together by recurrentMemory.
+    case Instruction::SRem:
+    case Instruction::URem:
     case Instruction::SDiv:
     case Instruction::UDiv:
       if (!ir::recurrentDivision(inst))
@@ -7310,6 +7365,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
 
+  if (endOverflows && recurrentStates && !runtimeMain)
+    restrictLassoPaths(*module);
   if (endOverflows && restrictCalls && !runtimeMain && recurrentStates)
     if (Function *f = module->getFunction(entry))
       restrictLassoCalls(*f);
@@ -7320,6 +7377,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &f : *module) {
     f.removeFnAttr("vereda.recurrent.registers");
     f.removeFnAttr("vereda.recurrent.checked");
+    f.removeFnAttr("vereda.recurrent.restricted");
     f.removeFnAttr("vereda.recurrent.no-cycle");
   }
   if (recurrentStates)
@@ -7357,6 +7415,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             function->addFnAttr("vereda.recurrent.registers");
       } else if (!endOverflows && admit(true))
         f->addFnAttr("vereda.recurrent.checked");
+      else if (!endOverflows && !runtimeMain && site && isa<AllocaInst, UnreachableInst>(site))
+        f->addFnAttr("vereda.recurrent.restricted");
     }
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
