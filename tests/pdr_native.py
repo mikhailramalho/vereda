@@ -1,0 +1,33 @@
+"""Native sanitizer agreement for the scalar PDR C regressions."""
+import pathlib
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+
+clang, suite = sys.argv[1:]
+suite = pathlib.Path(suite)
+with tempfile.TemporaryDirectory(prefix="pdr-native-") as temp:
+    directory = pathlib.Path(temp)
+    harness = directory / "builtins.c"
+    harness.write_text('''
+unsigned __VERIFIER_nondet_uint(void) {
+  static unsigned count;
+  return ++count < 512 ? 1 : 0;
+}
+void reach_error(void) { __builtin_trap(); }
+''')
+    for name, safe in [("pdr_correlated_safe", True),
+                       ("pdr_symbolic_init_safe", True),
+                       ("pdr_reachable_false", False)]:
+        binary = directory / name
+        subprocess.run([clang, "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        str(suite / (name + ".c")), str(harness), "-o", str(binary)],
+                       check=True, timeout=30)
+        result = subprocess.run([str(binary)], capture_output=True, timeout=10,
+                                cwd=directory,
+                                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+        assert (result.returncode == 0) == safe, (name, result.returncode, result.stderr)
+        if not safe:
+            assert result.returncode == -signal.SIGILL, (name, result.returncode, result.stderr)

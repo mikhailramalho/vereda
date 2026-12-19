@@ -8223,8 +8223,22 @@ private:
     mem.setContext(guard);
     SmallVector<Term, 2> pre = headerState(fi, l, tr.preMem);
     tr.pre.assign(pre.begin(), pre.end());
+    if (opts.scalarSystem) {
+      tr.prefixBad = t.boolean(false);
+      for (const auto &check : checks)
+        tr.prefixBad = t.lor(tr.prefixBad, check.violated);
+      tr.initial = t.boolean(false);
+      for (const auto &a : arrivals) {
+        Term init = a.guard;
+        for (unsigned i = 0; i < pre.size(); ++i)
+          init = t.land(init, t.eq(pre[i], a.phiValues[i]));
+        tr.initial = t.lor(tr.initial, init);
+      }
+      guard = t.boolean(true);
+    }
     // The facts are about terms the loop does not change.
-    frame.arrivals[header].push_back({guard, pre, tr.preMem, common(arrivals)});
+    frame.arrivals[header].push_back({guard, pre, tr.preMem,
+                                    opts.scalarSystem ? encode::Encoder::Facts{} : common(arrivals)});
     BackedgeCheck prefix, bounds;
     if (opts.inductionHeader) {
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());

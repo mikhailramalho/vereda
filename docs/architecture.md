@@ -26,6 +26,8 @@ vereda/
 │   │                    and location.
 │   ├── solver/          camada glue: assumption literal per check, incremental
 │   │                    solving, timeouts, solver choice
+│   ├── pdr/             scalar-state clause frames, blocking and propagation;
+│   │                    exact queries and certificate checks through solver
 │   ├── witness/         trace from the model, violation and correctness witnesses,
 │   │                    validation mode
 │   ├── util/            options, diagnostics, logging

@@ -15,6 +15,7 @@
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "solver/solver.h"
+#include "pdr/pdr.h"
 #include "util/log.h"
 #include "walker/ranking.h"
 #include "walker/walker.h"
@@ -168,6 +169,7 @@ static cl::opt<bool> simplePath("simple-path",
     cl::desc("Restrict unreach-call k-induction to distinct audited loop states"));
 static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden);
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
+static cl::opt<bool> noPDR("no-pdr", cl::desc("Disable scalar property-directed reachability"));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
     cl::desc("Check bounds 1, 2, ... until the verdict does not depend on the bound (the "
@@ -2484,6 +2486,37 @@ static int run(int argc, char **argv) {
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
   std::unique_ptr<BMCState> retained;
+  std::unique_ptr<BMCState> pdrState;
+  std::unique_ptr<vereda::solver::PDRQueries> pdrQueries;
+  std::unique_ptr<vereda::pdr::Engine> scalarPDR;
+  if (sequentialInduction && !kInductionParallel && !noPDR && maxInductiveStep &&
+      property == Property::UnreachCall && !noAssertions && !multiProperty &&
+      !dumpSMTOnly && !dumpSMTToo) {
+    auto created = vereda::solver::create(solverKind, true);
+    if (created) {
+      pdrState = std::make_unique<BMCState>(std::move(*created), *fn);
+      vereda::walker::ScalarSystem system;
+      bool extracted = false;
+      try {
+        extracted = vereda::walker::scalarSystem(*fn, *pdrState->encoder,
+                                                *pdrState->memory, system, &pdrState->checks);
+      } catch (const vereda::Unsupported &) {
+        // A private extraction refusal cannot change the ordinary path.
+      }
+      if (extracted) {
+        pdrState->terms.publishLayout();
+        pdrQueries = std::make_unique<vereda::solver::PDRQueries>(
+            pdrState->terms, system.pre, system.post, system.initial, system.next, system.bad,
+            system.prefixBad);
+        scalarPDR = std::make_unique<vereda::pdr::Engine>(*pdrQueries);
+        info() << "Extracted exact scalar PDR system (" << system.pre.size() << " registers)\n";
+      } else {
+        pdrState.reset();
+      }
+    } else {
+      consumeError(created.takeError());
+    }
+  }
   vereda::walker::InductionCalls calls;
   auto stepHeaders = sequentialInduction ? vereda::walker::inductionHeaders(*fn, &calls)
                                         : std::vector<const BasicBlock *>{};
@@ -3233,6 +3266,22 @@ static int run(int argc, char **argv) {
         reportProperties(proofProperties.list, std::vector<vereda::solver::Status>(
             proofProperties.list.size(), vereda::solver::Status::Holds));
       return finish(successful(invariants));
+    }
+    if (scalarPDR) {
+      auto result = scalarPDR->advance();
+      if (result == vereda::pdr::Result::Proved) {
+        info() << "Proved by PDR with rechecked inductive frame at base bound " << k << "\n";
+        if (incomplete.empty())
+          reportProperties(pdrState->checks, std::vector<vereda::solver::Status>(
+              pdrState->checks.size(), vereda::solver::Status::Holds));
+        return finish(successful());
+      }
+      if (result == vereda::pdr::Result::Inconclusive) {
+        info() << "PDR inconclusive; continuing existing induction path\n";
+        scalarPDR.reset();
+        pdrQueries.reset();
+        pdrState.reset();
+      }
     }
     if (checkedCandidate && addFalse(k))
       return finish(1);

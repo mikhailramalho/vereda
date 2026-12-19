@@ -65,7 +65,10 @@ add_library(libvereda STATIC
   src/walker/ranking.cpp
   src/walker/synthesis.cpp
   src/walker/walker.cpp
+  src/walker/scalar_system.cpp
   src/solver/solver.cpp
+  src/solver/pdr_queries.cpp
+  src/pdr/pdr.cpp
   src/witness/counterexample.cpp
   src/witness/witness.cpp)
 set_target_properties(libvereda PROPERTIES OUTPUT_NAME vereda)

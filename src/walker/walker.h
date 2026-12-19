@@ -220,6 +220,9 @@ struct Options {
   bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
+  // Audited scalar extraction: retain initiation and remove prefix guards
+  // from the arbitrary-state iteration. Only scalarSystem() enables this.
+  bool scalarSystem = false;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of
@@ -249,6 +252,9 @@ llvm::Error walk(llvm::Function &entry, const Options &opts, encode::Encoder &en
 // built from the pre-state's symbols, so next with post = f(pre) is the
 // relation.
 struct Transition {
+  // Populated only by audited scalar extraction, before header havoc.
+  encode::Term initial;
+  encode::Term prefixBad;
   // Header phis in order. Memory outside the complete header may-write
   // set keeps its entry value; written bytes retain arbitrary provenance.
   std::vector<encode::Term> pre;
@@ -261,6 +267,18 @@ struct Transition {
   // violates it in this iteration.
   std::vector<std::pair<size_t, encode::Term>> checks;
 };
+
+// Exact single-loop scalar system. Terms belong to the caller's fresh,
+// nonabstract encoder. Refusal leaves the ordinary verification path intact.
+struct ScalarSystem {
+  std::vector<encode::Term> pre, post;
+  // Prefix errors must be excluded independently, even if initial is
+  // unsatisfiable and the loop invariant is consequently false.
+  encode::Term initial, next, bad, prefixBad;
+};
+bool scalarSystem(llvm::Function &entry, encode::Encoder &enc,
+                  memory::Memory &mem, ScalarSystem &out,
+                  checks::Checks *properties = nullptr);
 
 // CFG metadata for repeated scalar proof walks of one unchanged function.
 // The supplied analyses must be alive during every walk using this cache.

@@ -1,0 +1,60 @@
+// Compare PDR with exhaustive reachability for every two-bit deterministic map.
+#undef NDEBUG
+#include "pdr/pdr.h"
+#include "solver/solver.h"
+#include <cassert>
+using namespace vereda;
+int main() {
+  for (unsigned map = 0; map < 256; ++map) {
+    auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+    assert(created);
+    auto s = std::move(*created);
+    encode::Terms t(*s);
+    auto x = t.symbol("x", s->mkBVSort(2));
+    auto post = t.bv(0, 2);
+    for (unsigned i = 0; i < 4; ++i)
+      post = t.ite(t.eq(x, t.bv(i, 2)), t.bv((map >> (2 * i)) & 3, 2), post);
+    auto init = t.eq(x, t.bv(0, 2));
+    auto bad = t.eq(x, t.bv(3, 2));
+    solver::PDRQueries queries(t, {x}, {post}, init, t.boolean(true), bad);
+    pdr::Engine engine(queries);
+    unsigned seen = 0, state = 0;
+    while (!(seen & (1u << state))) {
+      seen |= 1u << state;
+      state = (map >> (2 * state)) & 3;
+    }
+    bool safe = !(seen & 8);
+    auto result = pdr::Result::Progress;
+    for (unsigned step = 0; step < 128 && result == pdr::Result::Progress;
+         ++step)
+      result = engine.advance();
+    assert(result == (safe ? pdr::Result::Proved : pdr::Result::Inconclusive));
+    if (safe)
+      assert(queries.certify(engine.invariant()));
+    // An invariant excluding the initial state is rejected independently.
+    assert(!queries.certify({{-1, -2}}));
+  }
+  // Nondeterministic inputs preserve a relation between two registers.
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto s = std::move(*created);
+  encode::Terms t(*s);
+  auto x = t.symbol("x", s->mkBVSort(3));
+  auto y = t.symbol("y", s->mkBVSort(3));
+  auto u = t.symbol("u", s->mkBVSort(3));
+  auto init = t.land(t.eq(x, t.bv(0, 3)), t.eq(y, t.bv(0, 3)));
+  solver::PDRQueries queries(t, {x, y}, {t.add(x, u), t.add(y, u)}, init,
+                             t.boolean(true), t.ult(x, y));
+  pdr::Engine engine(queries);
+  auto result = pdr::Result::Progress;
+  for (unsigned step = 0; step < 1024 && result == pdr::Result::Progress;
+       ++step)
+    result = engine.advance();
+  assert(result == pdr::Result::Proved);
+  // An unreachable loop cannot hide an error in the acyclic prefix.
+  solver::PDRQueries prefix(t, {x}, {x}, t.boolean(false), t.boolean(false),
+                            t.boolean(false), t.boolean(true));
+  assert(!prefix.certify({}));
+  pdr::Engine unreachableLoop(prefix);
+  assert(unreachableLoop.advance() == pdr::Result::Inconclusive);
+}

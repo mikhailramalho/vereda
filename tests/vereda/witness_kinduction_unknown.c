@@ -1,8 +1,8 @@
 // x stays even, but a havocked odd x gives a counterexample to the
 // inductive step at every k (the xor and odd multiplier are invertible).
-// The base case never closes the loop: the run is UNKNOWN and writes no witness.
-// RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
-// RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
+// With PDR disabled, the run is UNKNOWN and writes no witness.
+// RUN: -m32 --no-pdr --k-induction --property unreach-call --max-k-step 4 --witness -
+// RUN: -m64 --no-pdr --k-induction --property unreach-call --max-k-step 4 --witness -
 // EXPECT: Inductive step k = 4 inconclusive
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: entry_type

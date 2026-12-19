@@ -9,8 +9,9 @@ import yaml
 
 frontend, binary, clang, width = sys.argv[1:]
 prop = pathlib.Path(__file__).parent / "vereda/properties/unreach-call.prp"
+# These assertions exercise induction's claim validation and diagnostics.
 command = [sys.executable, frontend, "--bin", binary, "--clang", clang, width,
-           "--property-file", str(prop), "--max-k-step", "4"]
+           "--property-file", str(prop), "--max-k-step", "4", "--no-pdr"]
 
 
 def check(program, claims, *messages, status=0, induction=True, column=3, absent=()):
