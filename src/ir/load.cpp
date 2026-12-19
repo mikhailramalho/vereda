@@ -4471,27 +4471,17 @@ static bool canCheckOverflow(const Instruction &i) {
          !i.hasPoisonGeneratingAttributes() && !i.hasPoisonGeneratingMetadata();
 }
 
-// A runtime-sized stack array may have a two-cell execution even when
-// the full index range is unknown. Search only that slice on the private
-// checked graph. Keep the length expression and every index, and end
-// paths before invalid or uninitialized reads. Both the values and their
-// written bits become ordinary loop-carried state after promotion.
+// On the private checked graph, promote a bounded number of cells while
+// preserving the runtime size. The contents and written bits become
+// ordinary loop-carried state. Every access must be in range for the
+// actual allocation and reads must follow writes on the selected path.
 static void restrictLassoArray(AllocaInst &a) {
   Function &f = *a.getFunction();
   const DataLayout &dl = f.getDataLayout();
-  if (!a.getAllocatedType()->isIntegerTy(8) || isa<Constant>(a.getArraySize()) ||
-      !a.getArraySize()->getType()->isIntegerTy(dl.getPointerSizeInBits()) ||
+  if (!a.getAllocatedType()->isIntegerTy() || isa<Constant>(a.getArraySize()) ||
+      !a.getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)) ||
       a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
-      a.hasPoisonGeneratingAnnotations() || !a.hasOneUse())
-    return;
-
-  // Clang spills the base to a pointer local. It must contain only the
-  // allocation, with no escape, other definition or expired load.
-  auto *save = dyn_cast<StoreInst>(*a.user_begin());
-  auto *slot = save ? dyn_cast<AllocaInst>(save->getPointerOperand()) : nullptr;
-  if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() ||
-      slot->getAllocatedType() != a.getType() || !save->isSimple() ||
-      save->getAlign() > slot->getAlign() || save->hasPoisonGeneratingAnnotations())
+      a.hasPoisonGeneratingAnnotations())
     return;
   DominatorTree dt(f);
   if (!dt.isReachableFromEntry(a.getParent()))
@@ -4500,24 +4490,40 @@ static void restrictLassoArray(AllocaInst &a) {
     if (isPotentiallyReachable(succ, a.getParent()))
       return;
 
-  SmallVector<LoadInst *> bases;
+  // The base can be used directly or spilled once to a private slot.
+  SmallVector<Instruction *> bases;
+  auto *save = a.hasOneUse() ? dyn_cast<StoreInst>(*a.user_begin()) : nullptr;
+  if (save) {
+    auto *slot = dyn_cast<AllocaInst>(save->getPointerOperand());
+    if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() ||
+        slot->getAllocatedType() != a.getType() || !save->isSimple() ||
+        save->getAlign() > slot->getAlign() || save->hasPoisonGeneratingAnnotations())
+      return;
+    bool marked = false;
+    for (User *u : slot->users()) {
+      if (u == save)
+        continue;
+      if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
+        marked = true;
+        continue;
+      }
+      auto *base = dyn_cast<LoadInst>(u);
+      if (!base || !base->isSimple() || base->getType() != a.getType() ||
+          base->getAlign() > slot->getAlign() || base->hasPoisonGeneratingAnnotations() ||
+          !dt.dominates(save, base))
+        return;
+      bases.push_back(base);
+    }
+    if (!liveWhenAccessed(*slot, !marked))
+      return;
+  } else {
+    bases.push_back(&a);
+  }
+
   SmallVector<ICmpInst *> tests;
   SmallVector<GetElementPtrInst *> indices;
   Type *cell = nullptr;
-  bool marked = false;
-  for (User *u : slot->users()) {
-    if (u == save)
-      continue;
-    if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
-      marked = true;
-      continue;
-    }
-    auto *base = dyn_cast<LoadInst>(u);
-    if (!base || !base->isSimple() || base->getType() != a.getType() ||
-        base->getAlign() > slot->getAlign() || base->hasPoisonGeneratingAnnotations() ||
-        !dt.dominates(save, base))
-      return;
-    bases.push_back(base);
+  for (auto *base : bases) {
     for (User *v : base->users()) {
       if (auto *cmp = dyn_cast<ICmpInst>(v); cmp && cmp->isEquality() &&
           isa<ConstantPointerNull>(cmp->getOperand(1)) && !cmp->hasPoisonGeneratingAnnotations()) {
@@ -4552,7 +4558,7 @@ static void restrictLassoArray(AllocaInst &a) {
       indices.push_back(gep);
     }
   }
-  if (!cell || !liveWhenAccessed(*slot, !marked))
+  if (!cell || (a.getAllocatedType() != cell && !a.getAllocatedType()->isIntegerTy(8)))
     return;
 
   auto cut = [&](Value *bad, Instruction *at) {
@@ -4562,11 +4568,17 @@ static void restrictLassoArray(AllocaInst &a) {
   };
   IRBuilder<> init(&a);
   Value *size = a.getArraySize();
-  cut(init.CreateICmpNE(size, ConstantInt::get(size->getType(), 2 * dl.getTypeAllocSize(cell))),
-      &a);
+  // A byte allocation may end in a partial cell. Count only complete
+  // cells, without multiplying an untrusted element count.
+  uint64_t units = a.getAllocatedType() == cell ? 1 : dl.getTypeAllocSize(cell).getFixedValue();
+  Value *length = init.CreateUDiv(size, ConstantInt::get(size->getType(), units));
+  auto *zero = ConstantInt::get(size->getType(), 0);
+  auto *limit = ConstantInt::get(size->getType(), recurrentArrayLimit);
+  cut(init.CreateOr(init.CreateICmpEQ(length, zero), init.CreateICmpUGT(length, limit)), &a);
+
   IRBuilder<> entry(&*f.getEntryBlock().getFirstInsertionPt());
-  AllocaInst *values[2], *written[2];
-  for (unsigned i : {0u, 1u}) {
+  AllocaInst *values[recurrentArrayLimit], *written[recurrentArrayLimit];
+  for (unsigned i = 0; i < recurrentArrayLimit; ++i) {
     values[i] = entry.CreateAlloca(cell);
     written[i] = entry.CreateAlloca(entry.getInt1Ty());
     entry.CreateStore(ConstantInt::get(cell, 0), values[i]);
@@ -4576,23 +4588,28 @@ static void restrictLassoArray(AllocaInst &a) {
     auto *op = cast<Instruction>(*gep->user_begin());
     auto *index = gep->getOperand(1);
     IRBuilder<> b(gep);
-    Value *second = b.CreateICmpNE(index, ConstantInt::get(index->getType(), 0));
-    cut(b.CreateICmpUGT(index, ConstantInt::get(index->getType(), 1)), gep);
+    cut(b.CreateICmpUGE(index, length), gep);
     b.SetInsertPoint(op);
+    auto hit = [&](unsigned i) {
+      return b.CreateICmpEQ(index, ConstantInt::get(index->getType(), i));
+    };
     if (auto *ld = dyn_cast<LoadInst>(op)) {
-      auto read = [&](AllocaInst **cells) {
+      auto read = [&](ArrayRef<AllocaInst *> cells) {
         auto *ty = cells[0]->getAllocatedType();
-        return b.CreateSelect(second, b.CreateLoad(ty, cells[1]), b.CreateLoad(ty, cells[0]));
+        Value *result = b.CreateLoad(ty, cells[0]);
+        for (unsigned i = 1; i < cells.size(); ++i)
+          result = b.CreateSelect(hit(i), b.CreateLoad(ty, cells[i]), result);
+        return result;
       };
       ld->replaceAllUsesWith(read(values));
       cut(b.CreateNot(read(written)), ld);
     } else {
       auto *v = cast<StoreInst>(op)->getValueOperand();
-      for (unsigned i : {0u, 1u}) {
-        Value *hit = i ? second : b.CreateNot(second);
-        b.CreateStore(b.CreateSelect(hit, v, b.CreateLoad(cell, values[i])), values[i]);
+      for (unsigned i = 0; i < recurrentArrayLimit; ++i) {
+        Value *selected = hit(i);
+        b.CreateStore(b.CreateSelect(selected, v, b.CreateLoad(cell, values[i])), values[i]);
         auto *old = b.CreateLoad(b.getInt1Ty(), written[i]);
-        b.CreateStore(b.CreateOr(hit, old), written[i]);
+        b.CreateStore(b.CreateOr(selected, old), written[i]);
       }
     }
     op->eraseFromParent();
@@ -4602,9 +4619,11 @@ static void restrictLassoArray(AllocaInst &a) {
     cmp->replaceAllUsesWith(entry.getInt1(cmp->getPredicate() == ICmpInst::ICMP_NE));
     cmp->eraseFromParent();
   }
-  for (auto *base : bases)
-    base->eraseFromParent();
-  save->eraseFromParent();
+  if (save) {
+    for (auto *base : bases)
+      base->eraseFromParent();
+    save->eraseFromParent();
+  }
   a.eraseFromParent();
 }
 

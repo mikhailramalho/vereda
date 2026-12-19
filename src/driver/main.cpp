@@ -2383,9 +2383,9 @@ static int run(int argc, char **argv) {
     // bound contributes no evidence to the original termination query.
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
     checkedUnavailable = false;
-    // A two-cell array may need two writes before a two-step cycle.
+    // Allow a full traversal of the promoted cells and a header revisit.
     bool array = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString() == "array";
-    if (bound && addFalse(std::min(bound, array ? 4u : 2u)))
+    if (bound && addFalse(std::min(bound, array ? vereda::ir::recurrentArrayLimit + 1 : 2u)))
       return finish(1);
     checkedUnavailable = true;
     checkedState.reset();
