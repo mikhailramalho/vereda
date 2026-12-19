@@ -269,6 +269,12 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
           linked = true;
           continue;
         }
+        // Testing an optional output parameter for null reveals no
+        // address bits of the exact stack base passed to this helper.
+        if (auto *cmp = dyn_cast<ICmpInst>(i);
+            cmp && v == base && cmp->isEquality() &&
+            isa<ConstantPointerNull>(cmp->getOperand(1 - u.getOperandNo())))
+          continue;
         auto *c = dyn_cast<CallBase>(i);
         if (!c || !c->isArgOperand(&u))
           return false;
@@ -280,6 +286,12 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
             (c->doesNotCapture(n) && c->doesNotAccessMemory(n)) ||
             unusedArgument(u))
           continue;
+        // Noncapture concerns the argument itself. A read through it
+        // could still export a stored link, including via a byte copy.
+        if (f && f->isDeclaration() && c->doesNotCapture(n)) {
+          observed |= !c->onlyAccessesInaccessibleMemory() && !c->onlyWritesMemory(n);
+          continue;
+        }
         if (v != base || !f || f->isDeclaration() || f->getFunctionType() != c->getFunctionType() ||
             n >= f->arg_size() || c->paramHasAttr(n, Attribute::ByVal))
           return false;

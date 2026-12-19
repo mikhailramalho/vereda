@@ -1,0 +1,19 @@
+// RUN: --property unreach-call -m32 --k-induction --max-k-step 3
+// RUN: --property unreach-call -m64 --k-induction --max-k-step 3
+// EXPECT: Proved by k-induction
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+#include <stdlib.h>
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void reach_error(void);
+unsigned state = 2;
+void parse(const char *s) {
+  char *e;
+  unsigned long v = strtoul(s, &e, 10);
+  state = v + (e != s + 1);
+}
+int main(void) {
+  while (__VERIFIER_nondet_uint()) {
+    parse("2");
+    if (state != 2) reach_error();
+  }
+}
