@@ -1,5 +1,4 @@
 // RUN: --property-file %S/properties/unreach-call.prp --incremental-bmc --k-induction --max-k-step 4
-// MODE: FUTURE
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Earlier allocations survive the backedge and remain readable. Issue 1440.

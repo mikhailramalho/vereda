@@ -407,6 +407,7 @@ public:
                    llvm::ArrayRef<encode::Term> callSources = {});
   encode::Term headerPointer();
   bool hasHistory() const { return !history.empty(); }
+  size_t historyCount() const { return history.size(); }
   encode::Term historical(encode::Term p);
   encode::Term historicalLeak();
   // The constant globals p may point into, each with where it does: a write

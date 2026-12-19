@@ -4,6 +4,7 @@
 #include "ir/callee.h"
 #include "util/assert.h"
 
+#include "analysis/andersen.h"
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
@@ -632,6 +633,7 @@ public:
   }
 
   void entry(Function &f) {
+    entryFn = &f;
     if (opts.induction) {
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
@@ -8388,12 +8390,75 @@ private:
     }
   }
 
+  const analysis::PointsTo *getPointsTo() {
+    if (!entryFn)
+      return nullptr;
+    if (!pointsTo)
+      pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
+    return pointsTo.get();
+  }
+
+  bool mayBeHistorical(const Value *v) {
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
+    if (historySites.empty())
+      return false;
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid() || !v || !v->getType()->isPointerTy())
+      return true;
+    auto r = pt->targets(v);
+    if (!r.complete)
+      return true;
+    for (const Value *site : historySites)
+      if (llvm::is_contained(r.objects, site))
+        return true;
+    return false;
+  }
+
+  bool opaqueReachesHistory(const CallBase &c) {
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
+    if (historySites.empty())
+      return false;
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid())
+      return true;
+    for (const Value *site : historySites)
+      if (pt->escaped(site))
+        return true;
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const Value *, 16> work;
+    for (const Value *arg : c.args()) {
+      if (!arg->getType()->isPointerTy())
+        continue;
+      auto r = pt->targets(arg);
+      if (!r.complete)
+        return true;
+      for (const Value *obj : r.objects)
+        if (seen.insert(obj).second)
+          work.push_back(obj);
+    }
+    while (!work.empty()) {
+      const Value *obj = work.pop_back_val();
+      if (llvm::is_contained(historySites, obj))
+        return true;
+      auto st = pt->stored(obj);
+      if (!st.complete)
+        return true;
+      for (const Value *next : st.objects)
+        if (seen.insert(next).second)
+          work.push_back(next);
+    }
+    return false;
+  }
+
   // The IR effect inventory is independent of the cut. Bind addresses
   // and check their contents anew on every entry, including after failure.
   const analysis::HeaderWrites &headerEffects(FunctionInfo &fi, Loop *l) {
     auto &cached = fi.headerEffects[l];
     if (!cached)
-      cached = std::make_unique<analysis::HeaderWrites>(analysis::headerWrites(*l));
+      cached = std::make_unique<analysis::HeaderWrites>(
+          analysis::headerWritesWithPointsTo(*l, getPointsTo()));
     return *cached;
   }
 
@@ -8573,8 +8638,12 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
                                    writes.releases, slots, ranges, stores, sources);
+    for (const CallBase *site : writes.sites)
+      historySites.push_back(site);
     bool fixedArguments = sources.empty() && stores.empty();
     if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
@@ -9718,8 +9787,9 @@ private:
             continue;
           }
           if (!isa<Constant>(op) || isa<ConstantExpr>(op))
-            if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
-              opaque = t.lor(opaque, mem.historical(p));
+            if (mayBeHistorical(op))
+              if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
+                opaque = t.lor(opaque, mem.historical(p));
         }
         Term missed = t.land(guard, opaque);
         if (!t.isFalse(missed)) {
@@ -9808,12 +9878,12 @@ private:
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
     if (auto *l = dyn_cast<LoadInst>(&inst))
-      return l->isSimple() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+      return !l->isAtomic() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
     // Concrete destinations keep both address and provenance. Stores
     // to a summary row cannot constrain a later historical read.
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Type *ty = w->getValueOperand()->getType();
-      return w->isSimple() && (ty->isIntegerTy() || ty->isPointerTy());
+      return !w->isAtomic() && (ty->isIntegerTy() || ty->isPointerTy());
     }
     // An ordinary call binds the exact arguments. Check the first
     // observation in its body. By-value copies read memory at entry.
@@ -9822,6 +9892,10 @@ private:
       if (callee && callee->isDeclaration() && callee->getName() == "__vereda_object_size" &&
           c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
           c->getType()->isIntegerTy() && !c->hasOperandBundles() && !c->isByValArgument(0))
+        return true;
+      if (callee && callee->isDeclaration() && ir::libraryName(*callee) == "free" &&
+          c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
+          !c->hasOperandBundles())
         return true;
       // The linked formatter passes pointer tags through the variadic
       // save area. Its string loads, destination and count stores are
@@ -11397,7 +11471,8 @@ private:
                              c.getType()->getIntegerBitWidth(), false);
       // Two pointers with the same historical tag can refer to allocations
       // of different sizes. As for a load, forget each observation.
-      if (opts.induction && mem.hasHistory() && coversHistory(c)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(c) &&
+          mayBeHistorical(c.getArgOperand(0))) {
         Term old = mem.historical(p);
         if (!t.isFalse(old))
           room = t.ite(old, enc.fresh(c.getType(), "history.room"), room);
@@ -11611,7 +11686,8 @@ private:
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
       }
-      if ((other || libraryFormat) && opts.induction && mem.hasHistory()) {
+      if ((other || libraryFormat) && opts.induction && mem.hasHistory() &&
+          opaqueReachesHistory(c)) {
         // A bodyless call may follow links without an explicit LLVM
         // load. The overapproximating graph includes every possible
         // retained target, independent of the current arrival guard.
@@ -14004,7 +14080,8 @@ private:
       // The tag's bytes cannot stand for the bytes of every generation.
       // Forget them on each observation, including after stores. A link
       // may point to any concrete object or historical site, recursively.
-      if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(inst) &&
+          mayBeHistorical(l->getPointerOperand())) {
         Term old = mem.historical(p);
         if (!t.isFalse(old)) {
           if (onHistory) onHistory(l);
@@ -14826,8 +14903,21 @@ private:
       enc.learn(valid, enc.facts);
       guard = t.land(guard, valid);
     }
-    if (release)
+    if (release) {
+      if (opts.induction && mem.hasHistory() && mayBeHistorical(c.getArgOperand(0))) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old)) {
+          // Do not mark a summary tag dead: another generation from the same
+          // site may remain live. Release only concrete objects.
+          Term saved = mem.getContext();
+          mem.setContext(t.land(saved, t.lnot(old)));
+          mem.free(st, p);
+          mem.setContext(saved);
+          return guard;
+        }
+      }
       mem.free(st, p);
+    }
     return guard;
   }
 
@@ -14888,6 +14978,9 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  const Function *entryFn = nullptr;
+  std::unique_ptr<analysis::PointsTo> pointsTo;
+  SmallVector<const Value *, 4> historySites;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared extra iterations for folded paths and small exact counts.
   unsigned foldBudget = opts.maxBoundedUnroll;

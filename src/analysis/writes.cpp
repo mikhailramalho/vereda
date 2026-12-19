@@ -1,4 +1,5 @@
 #include "analysis/writes.h"
+#include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/guarded_range.h"
 #include "ir/callee.h"
@@ -291,6 +292,25 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
         if (f && f->isDeclaration() && c->doesNotCapture(n)) {
           observed |= !c->onlyAccessesInaccessibleMemory() && !c->onlyWritesMemory(n);
           continue;
+        }
+        if (f && ir::hasLibrarySemantics(*f)) {
+          StringRef fnName = ir::libraryName(*f);
+          if (is_contained<StringRef>({"strlen", "strnlen", "strcmp", "strncmp", "strcasecmp",
+                                       "strncasecmp", "memcmp", "bcmp"},
+                                      fnName)) {
+            observed = true;
+            continue;
+          }
+          if (isa<MemTransferInst>(c) ||
+              is_contained<StringRef>({"strcpy", "strncpy", "strcat", "strncat", "memcpy",
+                                       "memmove"},
+                                      fnName)) {
+            if (n == 1 || fnName == "strcat" || fnName == "strncat")
+              observed = true;
+            if (n == 0 && !c->use_empty() && c->getType()->isPointerTy())
+              work.push_back(c);
+            continue;
+          }
         }
         if (v != base || !f || f->isDeclaration() || f->getFunctionType() != c->getFunctionType() ||
             n >= f->arg_size() || c->paramHasAttr(n, Attribute::ByVal))
@@ -1197,6 +1217,10 @@ bool selfByteCopy(const StoreInst &store) {
 // (an integer round trip, loaded pointer, opaque call, ...) widens to all
 // storage, never to just the object that happened to be selected at entry.
 HeaderWrites headerWrites(const Loop &loop) {
+  return headerWritesWithPointsTo(loop, nullptr);
+}
+
+HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
   HeaderWrites writes;
   const Function *owner = loop.getHeader()->getParent();
   SmallVector<const Value *, 8> roots;
@@ -1499,6 +1523,43 @@ HeaderWrites headerWrites(const Loop &loop) {
       return true;
     });
   };
+  auto resolveWithPointsTo = [&](const Value *v) -> bool {
+    if (!pt || !pt->valid() || !v->getType()->isPointerTy())
+      return false;
+    auto r = pt->targets(v);
+    if (!r.complete)
+      return false;
+    for (const Value *obj : r.objects) {
+      if (isa<Function>(obj))
+        continue;
+      if (isa<GlobalVariable>(obj)) {
+        writes.roots.insert(obj);
+        continue;
+      }
+      if (auto *a = dyn_cast<AllocaInst>(obj)) {
+        if (a->getFunction() != owner)
+          continue;
+        if (!loop.contains(a)) {
+          writes.roots.insert(a);
+          continue;
+        }
+        return false;
+      }
+      if (auto *call = dyn_cast<CallBase>(obj)) {
+        if (writes.sites.contains(call)) {
+          writes.modifiedSites.insert(call);
+          continue;
+        }
+        if (call->getFunction() == owner && !loop.contains(call)) {
+          writes.roots.insert(call);
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    return true;
+  };
   SmallPtrSet<const Value *, 16> seen;
   while (!roots.empty() && !writes.unknown) {
     const Value *v = getUnderlyingObject(roots.pop_back_val());
@@ -1507,13 +1568,13 @@ HeaderWrites headerWrites(const Loop &loop) {
     if (auto *arg = dyn_cast<Argument>(v); arg && arg->getParent() != owner) {
       auto it = callers.find(arg->getParent());
       if (it == callers.end())
-        writes.unknown = true;
+        writes.unknown = !resolveWithPointsTo(v);
       else
         for (const CallBase *site : it->second) {
           if (const Value *actual = ir::calledArgument(*site, *arg))
             roots.push_back(actual);
           else
-            writes.unknown = true;
+            writes.unknown = !resolveWithPointsTo(v);
         }
     } else if (auto *a = dyn_cast<AllocaInst>(v); a && a->getFunction() != owner) {
       // inductionCalls has established that this callee-local object
@@ -1528,17 +1589,17 @@ HeaderWrites headerWrites(const Loop &loop) {
         roots.append({select->getTrueValue(), select->getFalseValue()});
       else if (auto *load = dyn_cast<LoadInst>(i);
                load && load->isSimple() && !load->getPointerAddressSpace())
-        writes.unknown = !slots(load);
+        writes.unknown = !slots(load) && !resolveWithPointsTo(v);
       else if (auto *call = dyn_cast<CallBase>(i); call && writes.sites.contains(call))
         writes.modifiedSites.insert(call);
       else if (auto *call = dyn_cast<CallBase>(i))
-        writes.unknown = !returns(*call, roots);
+        writes.unknown = !returns(*call, roots) && !resolveWithPointsTo(v);
       else
-        writes.unknown = true;
+        writes.unknown = !resolveWithPointsTo(v);
     } else if (isa<Instruction, Argument, GlobalVariable>(v))
       writes.roots.insert(v);
     else
-      writes.unknown = true;
+      writes.unknown = !resolveWithPointsTo(v);
   }
   return writes;
 }
