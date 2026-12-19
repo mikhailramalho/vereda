@@ -9,6 +9,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <cassert>
+#include <string_view>
 
 using vereda::encode::Term;
 using vereda::encode::Terms;
@@ -61,7 +62,44 @@ static void knownGlobal(unsigned bits) {
   assert(sample(word) == llvm::APInt(64, 0xf7f6f5f4f3f2f1f0ULL));
 }
 
-int main() {
+// Keep the independent boundary matrices separate from the deep-choice stress
+// checks so each unit has a small CPU budget under parallel CTest runs.
+static void addressBoundaries(unsigned bits) {
+  for (uint64_t align : {1u, 2u, 4u, 16u, 64u})
+    for (uint64_t size : {uint64_t(0), uint64_t(1), align - 1, align, align + 1}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      vereda::memory::Memory mem(t, dl);
+      Term exists = t.symbol("exists", (*solver)->mkBoolSort());
+      Term p = mem.allocate(t.bv(size, bits), align, exists);
+      Term base = mem.address(p);
+      Term a = t.symbol("address", (*solver)->mkBVSort(bits));
+      Term recovered = mem.fromAddress(a);
+      // Repeated CIL ptrtoint/inttoptr field accesses must not rebuild the
+      // base-table lookup and all object-range tests at every conversion.
+      assert(mem.address(recovered) == a);
+      Term expanded = t.add(mem.address(mem.ptr(mem.object(recovered), t.bv(0, bits))), mem.offset(recovered));
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(expanded, a)))}) ==
+             camada::CheckResult::UNSAT);
+      Term offset = t.sub(a, base);
+      Term inside = t.land(exists, t.ule(offset, t.bv(size, bits)));
+      Term expected = t.ite(inside, mem.ptr(mem.object(p), offset),
+                           mem.ptr(t.bv(0, mem.object(p).width()), a));
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(recovered, expected)))}) ==
+             camada::CheckResult::UNSAT);
+    }
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2) {
+    std::string_view width(argv[1]);
+    assert(width == "32" || width == "64");
+    addressBoundaries(width == "32" ? 32 : 64);
+    return 0;
+  }
+  assert(argc == 1);
   knownGlobal(32);
   knownGlobal(64);
 
@@ -90,6 +128,69 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // With flexibleOrder enabled, a later exposed ordinary object can take the
+  // address 0x1000 or precede the first base, while remaining disjoint
+  // from both earlier objects and crossing low heap allocations (#2216).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.flexibleOrder = true;
+    Term four = t.bv(4, bits);
+    Term a = mem.address(mem.allocate(four, 4, t.boolean(true), true));
+    Term b = mem.address(mem.allocate(four, 4, t.boolean(true), true));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(b, t.bv(4096, bits)))}) ==
+           camada::CheckResult::SAT);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.ult(b, a))}) ==
+           camada::CheckResult::SAT);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.ult(a, b))}) ==
+           camada::CheckResult::SAT);
+    Term overlap = t.land(t.ule(a, t.add(b, four)), t.ule(b, t.add(a, four)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(overlap)}) ==
+           camada::CheckResult::UNSAT);
+    Term heap = mem.address(
+        mem.allocate(t.bv(8192, bits), 8, t.boolean(true), true, vereda::memory::Memory::Kind::Heap));
+    Term lowOverlap = t.land(t.ult(heap, t.bv(4096, bits)), t.uge(t.add(heap, t.bv(8192, bits)), b));
+    assert((*solver)->checkSatAssuming({t.solverTerm(lowOverlap)}) ==
+           camada::CheckResult::UNSAT);
+  }
+
+  // A speculative suffix may first expose prefix objects. Rebuilding after
+  // rollback must restore every pair, including a simultaneous reverse order.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.flexibleOrder = true;
+    Term a = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+    Term hiddenExists = t.symbol("hidden_exists", (*solver)->mkBoolSort());
+    Term hidden1 = mem.allocate(t.bv(4, bits), 4, hiddenExists, false);
+    Term b = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+    Term hidden2 = mem.allocate(t.bv(4, bits), 4, t.boolean(true), false);
+    Term c = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+    auto layout = mem.markLayout();
+    auto constraints = t.markConstraints();
+    auto check = [&] {
+      Term h1 = mem.address(hidden1), h2 = mem.address(hidden2);
+      Term aa = mem.address(a), bb = mem.address(b), cc = mem.address(c);
+      Term reverse = t.land(t.ult(cc, bb), t.ult(bb, aa));
+      assert((*solver)->checkSatAssuming({t.solverTerm(hiddenExists), t.solverTerm(reverse)}) == camada::CheckResult::SAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(aa, cc))}) == camada::CheckResult::UNSAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(hiddenExists), t.solverTerm(t.uge(h1, h2))}) == camada::CheckResult::UNSAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(hiddenExists), t.solverTerm(t.eq(aa, h1))}) == camada::CheckResult::UNSAT);
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(hiddenExists)), t.solverTerm(t.eq(aa, h1))}) ==
+             camada::CheckResult::SAT);
+    };
+    check();
+    t.rollbackConstraints(constraints);
+    mem.rollbackLayout(std::move(layout));
+    check();
+  }
+
   // Nested projected choices fold only when every possible object agrees.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
@@ -113,33 +214,6 @@ int main() {
     Term unknown = t.symbol("unknown_object", (*solver)->mkBVSort(mem.object(p).width()));
     assert(!t.constant(mem.size(unknown)));
   }
-  for (unsigned bits : {32u, 64u})
-    for (uint64_t align : {1u, 2u, 4u, 16u, 64u})
-      for (uint64_t size : {uint64_t(0), uint64_t(1), align - 1, align, align + 1}) {
-        auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
-        assert(solver);
-        Terms t(**solver);
-        llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
-        vereda::memory::Memory mem(t, dl);
-        Term exists = t.symbol("exists", (*solver)->mkBoolSort());
-        Term p = mem.allocate(t.bv(size, bits), align, exists);
-        Term base = mem.address(p);
-        Term a = t.symbol("address", (*solver)->mkBVSort(bits));
-        Term recovered = mem.fromAddress(a);
-        // Repeated CIL ptrtoint/inttoptr field accesses must not rebuild the
-        // base-table lookup and all object-range tests at every conversion.
-        assert(mem.address(recovered) == a);
-        Term expanded = t.add(mem.address(mem.ptr(mem.object(recovered), t.bv(0, bits))), mem.offset(recovered));
-        assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(expanded, a)))}) ==
-               camada::CheckResult::UNSAT);
-        Term offset = t.sub(a, base);
-        Term inside = t.land(exists, t.ule(offset, t.bv(size, bits)));
-        Term expected = t.ite(inside, mem.ptr(mem.object(p), offset),
-                             mem.ptr(t.bv(0, mem.object(p).width()), a));
-        assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(recovered, expected)))}) ==
-               camada::CheckResult::UNSAT);
-      }
-
   // Unknown external code addresses and invalid object provenance differ.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);

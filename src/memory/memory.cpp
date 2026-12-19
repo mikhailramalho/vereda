@@ -108,9 +108,9 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
-// Each range grows independently, leaving one-past addresses unique.
-// Reuse may extend beyond the original request. The ordered chain
-// separates fresh placements only, so check reused ranges explicitly.
+// Fresh placements leave one-past addresses unique, using either a chain
+// or disjoint pairs. Reuse may extend beyond the original request, so
+// check reused ranges explicitly.
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -132,6 +132,31 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
       t.addLayout(t.implies(t.land(both, either), separate));
     }
+  }
+  if (flexibleOrder) {
+    // Pairs involving exposed objects may take either order. Hidden objects
+    // retain their chain below. Exposed objects never advance that chain.
+    // Reused ranges are checked above with the existing lifetime rules.
+    if (o.exposed) {
+      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), t.lnot(t.uaddo(b, o.size)));
+      if (o.kind != Kind::Heap)
+        layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
+      if (o.align > 1)
+        layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+      t.addLayout(t.implies(o.exists, layout));
+    }
+    for (size_t id = 1; id < objects.size(); ++id) {
+      const Object &other = objects[id];
+      if (&other == &o || !other.laidOut || (!o.exposed && !other.exposed)) continue;
+      Term fresh = t.land(o.exists, t.land(other.exists, t.lnot(reused)));
+      if (other.reused) fresh = t.land(fresh, t.lnot(other.reused));
+      if (t.isFalse(fresh)) continue;
+      Term separate = t.lor(t.ult(past, other.base),
+                            t.ult(t.add(other.base, other.size), b));
+      t.addLayout(t.implies(fresh, separate));
+    }
+    if (o.exposed)
+      return;
   }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
   Term empty = emptyHigh;
@@ -156,7 +181,8 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       room = t.ugt(b, t.ite(low, lowEnd, end));
     } else {
       Term below = t.lor(empty, t.ult(lowPast, firstHigh));
-      room = t.ite(low, t.land(t.ugt(within, lowEnd), below), ordinary());
+      Term lowRoom = contained ? t.ugt(within, lowEnd) : t.land(t.ugt(within, lowEnd), below);
+      room = t.ite(low, lowRoom, ordinary());
     }
   } else {
     room = ordinary();
@@ -405,7 +431,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
+                  flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -417,6 +444,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
+  flexibleOrder = mark.flexibleOrder;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
@@ -756,6 +784,7 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 }
 
 Term Memory::fromAddress(Term a) {
+  flexibleOrder = true;
   Term r = convertAddress(a);
   // Decoding searches the exposed objects that exist. Its object-zero arm
   // is an address the program supplied without an object, independently of
@@ -5666,6 +5695,9 @@ void Memory::initialise(State &st, const Module &m,
   initialising = true;
   for (const GlobalVariable &g : m.globals()) {
     if (!g.hasInitializer()) // extern: contents unknown
+      continue;
+    if (g.getName() == "llvm.compiler.used" && g.hasAppendingLinkage() &&
+        g.getSection() == "llvm.metadata" && g.use_empty())
       continue;
     const Constant *init = g.getInitializer();
     // Static storage zeroes padding, which storeConstant does not write.

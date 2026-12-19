@@ -149,6 +149,7 @@ public:
   // for prefix objects whose addresses were first used in the suffix.
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
+    bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
@@ -203,6 +204,9 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // Give exposed objects arbitrary disjoint order when addresses are observed.
+  // Other objects retain the allocation chain.
+  bool flexibleOrder = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -733,7 +737,7 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
-  encode::Term firstHigh, emptyHigh; // first ordinary base and whether absent
+  encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
