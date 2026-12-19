@@ -100,15 +100,21 @@ static bool argumentMemoryModel(const Function &root) {
   return visit(root);
 }
 
-bool usesSynchronization(const llvm::Module &module) {
+bool needsMutexLedger(const llvm::Module &module) {
   // A single thread still needs the synchronization ledger for mutex calls.
   return any_of(module, [](const Function &f) {
     return f.isDeclaration() && !f.use_empty() &&
            (f.getName().starts_with("pthread_mutex_") ||
             f.getName().starts_with("pthread_mutexattr_") ||
-            f.getName() == "__vereda_mutex_init" ||
-            f.getName() == "__vereda_sync_barrier_block");
+            f.getName() == "__vereda_mutex_init");
   });
+}
+
+bool usesSynchronization(const llvm::Module &module) {
+  // A barrier can block a structural termination proof. Its sequential
+  // model stores the count in memory and needs no mutex ledger.
+  auto *block = module.getFunction("__vereda_sync_barrier_block");
+  return (block && block->isDeclaration() && !block->use_empty()) || needsMutexLedger(module);
 }
 
 
@@ -596,7 +602,7 @@ public:
     // A summary writes the whole array at once, which another thread could
     // see half written.
     threads = (opts.deadlockCheck || ir::needsThreadModel(m)) && !opts.sequentialThreadPrefix;
-    mutexOnly = !threads && usesSynchronization(m) && !opts.sequentialThreadPrefix;
+    mutexOnly = !threads && needsMutexLedger(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
     preparePrefixPolynomials(m);
@@ -11593,7 +11599,7 @@ private:
           is_contained<StringRef>(
               {"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
               plain);
-      if (libraryFormat)
+      if (libraryFormat || (!threads && attributeArgsOnly(c, *callee)))
         other = false;
       // A pointer it only reads through may still hold pointers it follows.
       SmallVector<Term, 8> written, read;
@@ -13136,6 +13142,29 @@ private:
         (name.consume_front("__") && name.consume_back("_chk"));
     return is_contained<StringRef>(
         {"vscanf", "vfscanf", "vsscanf", "vswprintf", "vwscanf", "vfwscanf", "vswscanf"}, name);
+  }
+
+  // POSIX barrier and condition attribute operations only access their
+  // arguments. Keep the ordinary havoc and alias checks for those pointers,
+  // including getter outputs. Mutex attributes have their own type ledger.
+  static bool attributeArgsOnly(const CallBase &c, const Function &callee) {
+    StringRef op = callee.getName();
+    bool cond = op.consume_front("pthread_condattr_");
+    if (!cond && !op.consume_front("pthread_barrierattr_"))
+      return false;
+    if (!callee.isDeclaration() || callee.isVarArg() ||
+        callee.getCallingConv() != CallingConv::C || c.getCallingConv() != CallingConv::C ||
+        c.getFunctionType() != callee.getFunctionType() || !c.getType()->isIntegerTy(32) ||
+        c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy())
+      return false;
+    if (op == "init" || op == "destroy")
+      return c.arg_size() == 1;
+    if (c.arg_size() != 2)
+      return false;
+    Type *arg = c.getArgOperand(1)->getType();
+    if (op == "getpshared" || (cond && op == "getclock"))
+      return arg->isPointerTy();
+    return (op == "setpshared" || (cond && op == "setclock")) && arg->isIntegerTy(32);
   }
 
   static bool writesOnlyLock(StringRef name) {

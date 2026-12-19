@@ -1522,7 +1522,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   };
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
-                         vereda::walker::usesSynchronization(*fn.getParent()));
+                         vereda::walker::needsMutexLedger(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -2178,7 +2178,7 @@ static int run(int argc, char **argv) {
   // proof copy. This preserves the sequential simplifications available
   // before mutex modeling, without assuming that a lock can always return.
   if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
-      !vereda::ir::needsThreadModel(**module) && vereda::walker::usesSynchronization(**module)) {
+      !vereda::ir::needsThreadModel(**module) && vereda::walker::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
         f && vereda::walker::eraseTotalSynchronization(*f))
