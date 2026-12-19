@@ -10962,7 +10962,6 @@ private:
       }
     }
     using ir::StringOperation;
-    bool library = callee->isDeclaration() || callee->getMetadata("vereda.linked.model");
     auto operation = library ? ir::stringOperation(name) : StringOperation::None;
     // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
     // walker reads them whole below or the model's loop does.
