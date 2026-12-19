@@ -935,6 +935,89 @@ static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
   return true;
 }
 
+// Prove that v cannot equal bad at a use (or on a phi edge). Translate
+// equalities backwards through modular shifts. A descending outer index,
+// for example, cannot wrap to INT_MAX on a backedge guarded by i >= 0.
+static bool excludes(Value *v, const APInt &bad, BasicBlock *at, BasicBlock *to,
+                     DominatorTree &dt, Function &entry, unsigned &budget) {
+  if (!budget || !isa<Instruction, Argument, ConstantInt>(v))
+    return false;
+  --budget;
+  if (auto *c = dyn_cast<ConstantInt>(v))
+    return c->getValue() != bad;
+  for (auto *node = dt.getNode(at); node; node = node->getIDom()) {
+    auto *bb = node->getBlock();
+    auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+    if (!br || br->getSuccessor(0) == br->getSuccessor(1))
+      continue;
+    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp || cmp->getOperand(0) != v)
+      continue;
+    auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1));
+    if (!c)
+      continue;
+    unsigned impossible = ICmpInst::compare(bad, c->getValue(), cmp->getPredicate()) ? 1 : 0;
+    auto *dest = br->getSuccessor(impossible);
+    if ((bb == at && dest == to) || dt.dominates(BasicBlockEdge(bb, dest), at))
+      return true;
+  }
+  if (auto *op = dyn_cast<BinaryOperator>(v)) {
+    auto *c = dyn_cast<ConstantInt>(op->getOperand(1));
+    if (!c || (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub))
+      return false;
+    APInt delta = op->getOpcode() == Instruction::Add ? c->getValue() : -c->getValue();
+    return excludes(op->getOperand(0), bad - delta, op->getParent(), nullptr, dt, entry, budget);
+  }
+  if (auto *phi = dyn_cast<PHINode>(v)) {
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+      if (!excludes(phi->getIncomingValue(i), bad, phi->getIncomingBlock(i), phi->getParent(),
+                    dt, entry, budget))
+        return false;
+    return phi->getNumIncomingValues() != 0;
+  }
+  auto *arg = dyn_cast<Argument>(v);
+  if (!arg || arg->getParent() == &entry || !arg->getParent()->hasOneUse())
+    return false;
+  auto *call = dyn_cast<CallInst>(*arg->getParent()->user_begin());
+  if (!call || call->getCalledFunction() != arg->getParent() || call->getFunction() != &entry ||
+      call->getFunctionType() != arg->getParent()->getFunctionType())
+    return false;
+  DominatorTree caller(entry);
+  return excludes(call->getArgOperand(arg->getArgNo()), bad, call->getParent(), nullptr,
+                  caller, entry, budget);
+}
+
+// An odd stride visits every residue modulo 2^width, irrespective of the
+// start. The modular iteration distance to the type maximum decreases on
+// each backedge if that maximum cannot pass the inclusive header test.
+// The body may touch memory or contain independently proved loops.
+static bool inclusiveRank(Loop &l, DominatorTree &dt, Function &entry) {
+  auto *header = l.getHeader(), *latch = l.getLoopLatch();
+  auto *br = dyn_cast<CondBrInst>(header->getTerminator());
+  if (!latch || !br || l.contains(br->getSuccessor(0)) == l.contains(br->getSuccessor(1)))
+    return false;
+  auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+  if (!cmp)
+    return false;
+  auto pred = l.contains(br->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
+  bool swapped = pred == ICmpInst::ICMP_SGE || pred == ICmpInst::ICMP_UGE;
+  if (!swapped && pred != ICmpInst::ICMP_SLE && pred != ICmpInst::ICMP_ULE)
+    return false;
+  auto *counter = dyn_cast<PHINode>(cmp->getOperand(swapped ? 1 : 0));
+  if (!counter || counter->getParent() != header || !counter->getType()->isIntegerTy())
+    return false;
+  auto *inc = dyn_cast<BinaryOperator>(counter->getIncomingValueForBlock(latch));
+  auto *step = inc ? dyn_cast<ConstantInt>(inc->getOperand(1)) : nullptr;
+  if (!step || !step->getValue()[0] || inc->getOpcode() != Instruction::Add ||
+      inc->getOperand(0) != counter)
+    return false;
+  unsigned width = counter->getType()->getIntegerBitWidth();
+  unsigned budget = 64;
+  APInt max = ICmpInst::isSigned(pred) ? APInt::getSignedMaxValue(width)
+                                       : APInt::getMaxValue(width);
+  return excludes(cmp->getOperand(swapped ? 0 : 1), max, header, nullptr, dt, entry, budget);
+}
+
 // Whether l terminates without a ranking: SCEV counts it.
 static bool boundedAlone(Loop &l, Loops &loops) {
   return !isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l));
@@ -965,7 +1048,8 @@ void Prover::visit(Function &entry) {
       Loops loops(*f, dt, li, tlii, {}, false);
       bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
-        if (!boundedAlone(*l, loops) && !sentinelScan(*l, dt, entry) &&
+        if (!boundedAlone(*l, loops) && !inclusiveRank(*l, dt, entry) &&
+            !sentinelScan(*l, dt, entry) &&
             !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false))))
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
