@@ -7275,8 +7275,9 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
+    bool deferredNondetSummary = false;
     if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
-        summarise(frame, fi, l, start)) {
+        summarise(frame, fi, l, start, &deferredNondetSummary)) {
       uncheckedCandidates(l);
       return;
     }
@@ -7428,9 +7429,13 @@ private:
         // loops of the walk also share one budget of that many iterations past
         // the bound, as nested folded loops would multiply theirs. A bound
         // --unwindset gives the loop stays a hard cap.
+        // Preserve a suffix for a recognized nondeterministic summary that
+        // needs a larger nested bound. Other loops can still fold despite
+        // fresh memory symbols or nondeterministic inputs.
         const auto &progress = frame.unrolled.find(l)->second;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       i < opts.maxBoundedUnroll && foldBudget && reached == progress.entered &&
+                      !deferredNondetSummary &&
                       openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
@@ -7796,7 +7801,8 @@ private:
     return {};
   }
 
-  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin) {
+  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin,
+                 bool *deferredNondet = nullptr) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
     if (threads || summary || (iterated && l->contains(iterated)))
@@ -7886,8 +7892,11 @@ private:
                                                       : opts.unwind;
       // Exact composition consumes the entire nested transition. There
       // is no representative iteration to cut at the unwind limit.
-      if (limit && be >= limit && sum.finalValues.empty())
+      if (limit && be >= limit && sum.finalValues.empty()) {
+        if (deferredNondet)
+          *deferredNondet = sum.nondet;
         return false;
+      }
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();

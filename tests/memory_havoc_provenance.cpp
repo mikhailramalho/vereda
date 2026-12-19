@@ -507,4 +507,61 @@ int main() {
       unsat(t.land(t.eq(selector, t.bv(0, width)), t.lnot(t.eq(prov, integer))));
       unsat(t.land(t.ugt(selector, t.bv(count, width)), t.lnot(t.eq(prov, integer))));
     }
+
+  // An object passed to an opaque call only under guard G remains guarded
+  // through later joins and consecutive opaque calls, including multi-hop
+  // cycles, and stays unreachable when G cannot hold (#2245).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    Term outer = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true);
+    Term inner = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true);
+    mem.store(st, outer, inner, ptr);
+    mem.store(st, inner, t.bv(77, 8), byte);
+    Term x = t.symbol("x", (*solver)->mkBVSort(bits));
+    Term infeasible = t.eq(t.mul(x, x), t.bv(2, bits));
+    Term feasible = t.eq(t.mul(x, x), t.bv(4, bits));
+    auto checkEscape = [&](Term guard, camada::CheckResult expected) {
+      auto branch = st;
+      mem.havocCall(branch, {outer, mem.outside()}, {}, true);
+      auto joined = mem.ite(guard, branch, st);
+      mem.havocCall(joined, {mem.outside()}, {}, true);
+      mem.havocCall(joined, {mem.outside()}, {}, true);
+      Term val = mem.load(joined, inner, byte);
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(val, t.bv(77, 8))))}) ==
+             expected);
+    };
+    checkEscape(infeasible, camada::CheckResult::UNSAT);
+    checkEscape(feasible, camada::CheckResult::SAT);
+  }
+  // Absolute non-null addresses belong to object zero and remain reachable
+  // through pointers stored there across consecutive opaque calls.
+  for (unsigned bits : {32u, 64u})
+  for (bool independent : {false, true}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    auto absolute = mem.ptr(t.bv(0, 32), t.bv(4096, bits));
+    auto root = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true);
+    mem.store(st, absolute, root, llvm::PointerType::get(ctx, 0));
+    mem.havocCall(st, {absolute}, {}, true, independent);
+    mem.store(st, root, t.bv(77, 8), byte);
+    mem.havocCall(st, {mem.outside()}, {}, true, independent);
+    auto value = mem.load(st, root, byte);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(value, t.bv(77, 8))))}) ==
+           camada::CheckResult::SAT);
+  }
+
 }

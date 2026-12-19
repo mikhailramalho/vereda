@@ -141,18 +141,34 @@ void Terms::addDefinition(Ref c) {
   ++epoch;
 }
 
+void Terms::pinSelect(const Ref &array, const Ref &index, const Ref &value) {
+  if (!constant(index))
+    return;
+  auto key = std::make_pair(array.id(), index.id());
+  if (pinnedSelects.try_emplace(key, value).second) {
+    pinnedSelectOrder.push_back(key);
+    selects.erase(key);
+  }
+}
+
 Terms::ConstraintMark Terms::markConstraints() {
   // Publish the prefix before pushing. No deferred placement can cross
   // the scope boundary, even if the suffix first observes its address.
   publishLayout();
   s.push();
-  return {constraints.size(), definitions.size(), generation};
+  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  while (pinnedSelectOrder.size() > mark.pinnedSelects) {
+    auto key = pinnedSelectOrder.back();
+    pinnedSelectOrder.pop_back();
+    pinnedSelects.erase(key);
+    selects.erase(key);
+  }
   if (generation == mark.generation) {
     s.pop();
     for (size_t i = mark.definitions; i < definitions.size(); ++i)
@@ -2217,6 +2233,14 @@ Ref Terms::land(const Ref &a, const Ref &b) {
   }
 }
 Ref Terms::lor(const Ref &a, const Ref &b) {
+  return disjoin(a, b, false);
+}
+
+Ref Terms::joinGuards(const Ref &a, const Ref &b) {
+  return disjoin(a, b, true);
+}
+
+Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
   Ref lhs = a, rhs = b;
   for (;;) {
     if (isTrue(lhs) || isTrue(rhs)) return boolean(true);
@@ -2261,36 +2285,57 @@ Ref Terms::lor(const Ref &a, const Ref &b) {
     }
     if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
-      return land(na->a, lor(na->b, nb->b));
+      return land(na->a, disjoin(na->b, nb->b, symmetricChains));
     }
-    // Left-associated disjunction chains from if / else-if / else rejoin from the
-    // right when the last two arms collapse to their shared parent guard:
+    // Disjunction chains from if / else-if / else rejoin when the last two
+    // arms collapse to their shared parent guard:
     // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
     // chain back to the guard before the cascade without rebuilding shared nodes.
-    if (na && na->op == Op::Or) {
-      Ref x = na->a, y = na->b;
-      if (y == rhs)
-        return lhs;
-      const Node *ny = node(y);
-      if ((ny && ny->op == Op::Not && ny->a == rhs) ||
-          (nb && nb->op == Op::Not && nb->a == y))
+    auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, const Ref &other,
+                           const Node *otherNode, bool otherAnd, bool &changed) -> Ref {
+      Ref x = orNode->a, y = orNode->b;
+      if ((symmetricChains && x == other) || y == other)
+        return orTerm;
+      const Node *nx = node(x), *ny = node(y);
+      if ((symmetricChains && nx && nx->op == Op::Not && nx->a == other) ||
+          (symmetricChains && otherNode && otherNode->op == Op::Not && otherNode->a == x) ||
+          (ny && ny->op == Op::Not && ny->a == other) ||
+          (otherNode && otherNode->op == Op::Not && otherNode->a == y))
         return boolean(true);
       bool andY = ny && ny->op == Op::And;
-      if (andB && nb->a == y)
-        return lhs;
-      if (andY && ny->a == rhs) {
+      if (otherAnd && (otherNode->a == y || (symmetricChains && otherNode->a == x)))
+        return orTerm;
+      if (andY && ny->a == other) {
         lhs = x;
-        continue;
+        rhs = other;
+        changed = true;
+        return {};
       }
-      if (andY && andB && ny->a == nb->a) {
-        const Node *nc1 = node(ny->b), *nc2 = node(nb->b);
-        if ((nc1 && nc1->op == Op::Not && nc1->a == nb->b) ||
+      if (andY && otherAnd && ny->a == otherNode->a) {
+        const Node *nc1 = node(ny->b), *nc2 = node(otherNode->b);
+        if ((nc1 && nc1->op == Op::Not && nc1->a == otherNode->b) ||
             (nc2 && nc2->op == Op::Not && nc2->a == ny->b)) {
           lhs = x;
           rhs = ny->a;
-          continue;
+          changed = true;
+          return {};
         }
       }
+      return {};
+    };
+    if (na && na->op == Op::Or) {
+      bool changed = false;
+      if (Ref r = foldOrChain(na, lhs, rhs, nb, andB, changed))
+        return r;
+      if (changed)
+        continue;
+    }
+    if (symmetricChains && nb && nb->op == Op::Or) {
+      bool changed = false;
+      if (Ref r = foldOrChain(nb, rhs, lhs, na, andA, changed))
+        return r;
+      if (changed)
+        continue;
     }
     return make({Op::Or, lhs, rhs});
   }
@@ -2507,6 +2552,8 @@ Ref Terms::select(const Ref &array, const Ref &index) {
   if (!constant(index))
     return uncached(array, index);
   auto key = std::make_pair(array.id(), index.id());
+  if (auto it = pinnedSelects.find(key); it != pinnedSelects.end())
+    return it->second;
   if (auto it = selects.find(key); it != selects.end())
     return it->second;
   Ref r = uncached(array, index);

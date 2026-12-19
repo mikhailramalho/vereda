@@ -410,8 +410,8 @@
   {
     "name": "arbitrary-edges-not-roots",
     "file": "src/memory/memory.cpp",
-    "anchor": "if (exact && edge.speculative)",
-    "replacement": "if (false)",
+    "anchor": "Drop it from the leak proof entirely.\n          if (exact && pe.speculative)",
+    "replacement": "Drop it from the leak proof entirely.\n          if (false)",
     "test": "tests/vereda/kinduction_memory_leak_false.c"
   },
   {

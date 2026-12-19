@@ -469,7 +469,12 @@ foreach(suite IN LISTS suites)
     endif()
     # run.py stops the run itself and reports it as skipped; ctest's limit is
     # only a backstop.
-    math(EXPR backstop "${REGRESS_TIMEOUT} + 60")
+    set(test_timeout "${REGRESS_TIMEOUT}")
+    if(suite STREQUAL "vereda" AND name MATCHES "^opaque_escape_memcpy_loop_(false|safe)$")
+      # Bound the provenance-DAG regression independently of the suite limit.
+      set(test_timeout 30)
+    endif()
+    math(EXPR backstop "${test_timeout} + 60")
     # run.py exits 77 for a KNOWNBUG or FUTURE test that fails as expected.
     foreach(run_index RANGE 1 ${run_count})
       set(run_name "${suite}/${name}")
@@ -479,12 +484,12 @@ foreach(suite IN LISTS suites)
       add_test(NAME "${run_name}"
                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run.py"
                        --vereda "${CMAKE_SOURCE_DIR}/vereda.py" --bin $<TARGET_FILE:vereda>
-                       --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${REGRESS_TIMEOUT}"
+                       --clang "${LLVM_TOOLS_BINARY_DIR}/clang" --timeout "${test_timeout}"
                        --memory-limit "${REGRESS_MEMORY_LIMIT}" --run-index "${run_index}"
                        "${test}")
       set_tests_properties("${run_name}" PROPERTIES LABELS "${suite}" TIMEOUT "${backstop}")
-      # A blocked counterexample is the failure these regressions test.
-      if(NOT (suite STREQUAL "vereda" AND name MATCHES "^solver_(a1|a7b|big3|prime_branch)_false$"))
+      # Solver counterexamples and provenance cost regressions must not skip.
+      if(NOT (suite STREQUAL "vereda" AND name MATCHES "^(solver_(a1|a7b|big3|prime_branch)_false|opaque_escape_memcpy_loop_(false|safe))$"))
         set_tests_properties("${run_name}" PROPERTIES SKIP_RETURN_CODE 77)
       endif()
     endforeach()

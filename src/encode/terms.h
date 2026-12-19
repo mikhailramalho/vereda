@@ -123,9 +123,13 @@ public:
     s.addConstraint(constraints.back());
     ++epoch;
   }
+  // Record a constant-index equality (= (select array index) value) that has
+  // already been asserted to the solver so subsequent selects at index fold
+  // directly to value (for example, after path facts simplify a symbolic row).
+  void pinSelect(const Ref &array, const Ref &index, const Ref &value);
   // One solver scope around the replayable suffix of an induction walk.
   struct ConstraintMark {
-    size_t constraints, definitions;
+    size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
   };
   ConstraintMark markConstraints();
@@ -272,6 +276,9 @@ public:
 
   Ref land(const Ref &a, const Ref &b);
   Ref lor(const Ref &a, const Ref &b);
+  // Merge graph reachability guards with symmetric Or-chain reduction.
+  // Keep ordinary lor's formula shape for downstream solver preprocessing.
+  Ref joinGuards(const Ref &a, const Ref &b);
   Ref lxor(const Ref &a, const Ref &b);
   Ref lnot(const Ref &a);
   Ref implies(const Ref &a, const Ref &b) { return lor(lnot(a), b); }
@@ -489,6 +496,7 @@ public:
   bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:
+  Ref disjoin(const Ref &a, const Ref &b, bool symmetricChains);
   struct Node;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
@@ -746,6 +754,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.
   llvm::DenseMap<std::pair<const void *, const void *>, Ref> selects;
+  // Constant-index rows pinned by global constraints (for example, bases).
+  llvm::DenseMap<std::pair<const void *, const void *>, Ref> pinnedSelects;
+  std::vector<std::pair<const void *, const void *>> pinnedSelectOrder;
   bool arrayReadRanges = false;
   // Possible values of a read through stores, array choices and a filled
   // base. An empty list means the range is unknown.

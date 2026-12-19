@@ -32,6 +32,26 @@ int main() {
            camada::CheckResult::UNSAT);
   };
 
+  // Reachability joins collapse reverse-order cascades without changing
+  // the represented disjunction, including absorption and complements.
+  {
+    Term parent = g(1100), branch = g(1101), tail = g(1102);
+    Term yes = t.land(parent, branch), no = t.land(parent, t.lnot(branch));
+    Term chain = t.lor(tail, yes);
+    assert(t.joinGuards(chain, no) == t.lor(tail, parent));
+    assert(t.joinGuards(no, chain) == t.lor(tail, parent));
+    for (auto [a, b] : std::vector<std::pair<Term, Term>>{
+             {chain, no}, {no, chain}, {t.lor(t.lnot(branch), tail), branch},
+             {t.lor(parent, tail), t.land(parent, branch)}}) {
+      for (auto [left, right] : {std::make_pair(a, b), std::make_pair(b, a)}) {
+        auto original = (*solver)->mkOr(t.solverTerm(left), t.solverTerm(right));
+        auto same = (*solver)->mkEqual(original, t.solverTerm(t.joinGuards(left, right)));
+        assert((*solver)->checkSatAssuming({(*solver)->mkNot(same)}) ==
+               camada::CheckResult::UNSAT);
+      }
+    }
+  }
+
   Term innerChoice = t.ite(g(1), one, zero);
   equivalent(t.eq(innerChoice, one), innerChoice, one);
   Term mergedChoice = t.ite(g(2), zero, innerChoice);
