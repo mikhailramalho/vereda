@@ -6,6 +6,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/SmallPtrSet.h>
 
 using llvm::APInt;
 
@@ -267,6 +268,11 @@ void Terms::releaseWalkTables() {
   }
   decltype(entailPairCache)().swap(entailPairCache);
   decltype(arith)().swap(arith);
+  decltype(strides)().swap(strides);
+  if (!layoutDelayed) {
+    decltype(layoutBases)().swap(layoutBases);
+    decltype(baseFree)().swap(baseFree);
+  }
   decltype(filled)().swap(filled);
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
@@ -719,7 +725,7 @@ Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const 
 
 bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
   llvm::SmallVector<Ref, 16> work{e};
-  llvm::DenseSet<const void *> seen;
+  llvm::SmallPtrSet<const void *, 32> seen;
   while (!work.empty()) {
     Ref x = work.pop_back_val();
     if (!seen.insert(x.id()).second)
@@ -883,7 +889,7 @@ Ref Terms::make(Node n) {
     auto it = nodes.find(n.a.id());
     n.x = it == nodes.end() ? 0 : it->second.idx + 1;
   }
-  if (!lambdas.empty() && (n.op == Op::Store || n.op == Op::Ite)) {
+  if (!lambdas.empty() && (n.op == Op::Store || (n.op == Op::Ite && !r.isBV() && !r.isBool()))) {
     llvm::SmallVector<Ref, 4> kids;
     auto add = [&](const Ref &array) {
       if (lambdas.count(array.id())) {
@@ -2447,9 +2453,9 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
     const Node *root = node(value);
     if (!root || root->op != Op::Ite)
       continue;
-    llvm::DenseSet<const void *> excluded;
+    llvm::SmallPtrSet<const void *, 16> excluded;
     llvm::SmallVector<Ref, 16> work{guard, inequality};
-    llvm::DenseSet<const void *> seen;
+    llvm::SmallPtrSet<const void *, 32> seen;
     while (!work.empty()) {
       if (!remaining)
         return false;
@@ -2468,6 +2474,8 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
           excluded.insert(eq->a.id());
       }
     }
+    if (excluded.size() < 2)
+      continue;
     work.push_back(value);
     seen.clear();
     bool covered = true;
@@ -3888,8 +3896,10 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
   // A strict edge anywhere makes a composed path strict. Revisit a node
   // reached inclusively when a later path reaches it strictly.
   auto reaches = [](const OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
+    if (edges.empty() || !edges.count(a.id()))
+      return false;
     llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
-    llvm::DenseMap<const void *, unsigned> seen;
+    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
     while (!work.empty()) {
       auto [at, pathStrict] = work.pop_back_val();
       unsigned bit = pathStrict ? 2 : 1;

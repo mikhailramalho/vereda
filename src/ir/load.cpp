@@ -424,6 +424,8 @@ static void checkPointerRelations(Module &m) {
       CallInst *c = CallInst::Create(check, {cmp->getOperand(0), cmp->getOperand(1)}, "",
                                      cmp->getIterator());
       c->setDebugLoc(cmp->getDebugLoc());
+      // The walker may ignore order here only when this check prunes failures.
+      cmp->setMetadata("vereda.checked-pointer-relation", MDNode::get(ctx, {}));
     }
 }
 

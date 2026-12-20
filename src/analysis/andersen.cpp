@@ -669,6 +669,11 @@ struct PointsTo::Graph {
 
     unsigned scannedFunctions = 0;
     bool intToPtrEscaped = false;
+    struct MemCopyCursor {
+      size_t seenSrc = 0, seenDst = 0;
+      size_t seenDstForUnknownSrc = 0, seenSrcForUnknownDst = 0;
+    };
+    std::vector<MemCopyCursor> memCopyCursors;
     while (!exhausted) {
       bool progress = false;
       while (scannedFunctions < functions.size() && !exhausted) {
@@ -797,38 +802,55 @@ struct PointsTo::Graph {
         }
         progress = true;
       }
-      // Propagate memcpy / memmove / realloc cell-to-cell copies.
-      for (auto [dst, src] : memCopies) {
+      // Propagate memcpy / memmove / realloc cell-to-cell copies incrementally
+      // since each node's objects SetVector is append-only.
+      if (memCopyCursors.size() < memCopies.size())
+        memCopyCursors.resize(memCopies.size());
+      for (size_t idx = 0; idx < memCopies.size(); ++idx) {
+        auto [dst, src] = memCopies[idx];
+        MemCopyCursor &cur = memCopyCursors[idx];
+        size_t srcSize = nodes[src].objects.size();
+        size_t dstSize = nodes[dst].objects.size();
         if (nodes[src].unknown) {
-          for (const Value *dObj : nodes[dst].objects) {
+          for (size_t j = cur.seenDstForUnknownSrc; j < dstSize; ++j) {
+            const Value *dObj = nodes[dst].objects[j];
             collapseObject(dObj);
             if (!nodes[cell(dObj)].unknown) {
               markUnknown(cell(dObj));
               progress = true;
             }
           }
+          cur.seenDstForUnknownSrc = dstSize;
         }
         if (nodes[dst].unknown) {
-          for (const Value *sObj : nodes[src].objects)
-            escapeObject(sObj);
+          for (size_t i = cur.seenSrcForUnknownDst; i < srcSize; ++i)
+            escapeObject(nodes[src].objects[i]);
+          cur.seenSrcForUnknownDst = srcSize;
         }
-        for (const Value *sObj : nodes[src].objects)
-          for (const Value *dObj : nodes[dst].objects) {
-            collapseObject(dObj);
-            unsigned sc = cell(sObj), dc = cell(dObj);
-            // A partial or shifted transfer can assemble a representation
-            // different from either original pointer. Retain positive facts
-            // for hints, but never claim the resulting set is complete.
-            if (!nodes[dc].unknown) {
-              markUnknown(dc);
-              progress = true;
-            }
-            escapeNode(sc);
-            if (sc != dc && !nodes[sc].copies.contains(dc)) {
-              copy(sc, dc);
-              progress = true;
-            }
+        auto propagatePair = [&](const Value *sObj, const Value *dObj) {
+          collapseObject(dObj);
+          unsigned sc = cell(sObj), dc = cell(dObj);
+          // A partial or shifted transfer can assemble a representation
+          // different from either original pointer. Retain positive facts
+          // for hints, but never claim the resulting set is complete.
+          if (!nodes[dc].unknown) {
+            markUnknown(dc);
+            progress = true;
           }
+          escapeNode(sc);
+          if (sc != dc && !nodes[sc].copies.contains(dc)) {
+            copy(sc, dc);
+            progress = true;
+          }
+        };
+        for (size_t i = cur.seenSrc; i < srcSize; ++i)
+          for (size_t j = 0; j < dstSize; ++j)
+            propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+        for (size_t i = 0; i < cur.seenSrc; ++i)
+          for (size_t j = cur.seenDst; j < dstSize; ++j)
+            propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+        cur.seenSrc = srcSize;
+        cur.seenDst = dstSize;
       }
       if (!progress)
         break;
