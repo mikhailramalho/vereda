@@ -1133,8 +1133,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // known base); splitting purely symbolic branches would duplicate the
     // exposed-object scan for every leaf.
     {
-      unsigned probe = budget;
-      llvm::DenseSet<const void *> seen;
       Term c, left, right;
       // A chain with a direct-base (or null) arm at each step needs only
       // linear work. Keep splitting it after the speculative budget runs out;
@@ -1143,9 +1141,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         const APInt *v = t.constant(arm);
         return (v && v->isZero()) || bool(directBase(arm));
       };
-      bool speculative = budget && hasFoldableAddress(a, probe, seen);
       if (t.sumChoice(a, c, left, right) &&
-          (speculative || direct(left) || direct(right))) {
+          (direct(left) || direct(right) || [&] {
+            if (!budget)
+              return false;
+            unsigned probe = budget;
+            llvm::DenseSet<const void *> seen;
+            return hasFoldableAddress(a, probe, seen);
+          }())) {
         if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
@@ -1168,6 +1171,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
     Term heaps = obj, observedBase = t.boolean(false);
     bool matched = false;
+    if (known)
+      t.beginDecideBatch();
     for (unsigned id = 1; id < objects.size(); ++id) {
       if (!objects[id].exposed)
         continue;
@@ -1184,7 +1189,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       Term within = t.ule(x, o.size);
       Term freshWithin = within;
       if (known) {
-        int d = t.decide(within, known);
+        int d = t.decideReuse(within, known);
         if (d >= 0)
           within = t.boolean(d);
       }

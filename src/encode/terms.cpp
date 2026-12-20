@@ -3639,6 +3639,11 @@ int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
   return decided(cmp, known, truth);
 }
 
+int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
+  resetKnownBudgets();
+  return decided(cmp, known, truth);
+}
+
 int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);

@@ -428,6 +428,10 @@ public:
   // overflow checks can be ruled out by ranges or relative signs.
   // Decide not, and, or and Boolean ites through their operands.
   int decide(const Ref &cmp, Known known, KnownBool truth = {});
+  // Reuse scratch ranges across multiple decide queries under the same known
+  // callback: call beginDecideBatch() once before the batch, then decideReuse().
+  void beginDecideBatch() { clearScratch(); }
+  int decideReuse(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
   // !holds, bounds tighter than its range under known: x on one side of a
   // <, <= (unsigned or signed) or its negation, found as equalities finds
