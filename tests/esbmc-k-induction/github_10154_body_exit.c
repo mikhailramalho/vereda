@@ -17,6 +17,4 @@ int main(void)
 }
 // Imported from ESBMC regression/k-induction/github_10154_body_exit
 // RUN: --k-induction --max-k-step 10
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION (UNKNOWN|FAILED)$
-// Vereda: verdict UNKNOWN

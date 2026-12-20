@@ -24,6 +24,3 @@ int main()
 // Imported from ESBMC regression/esbmc/array_loop_summary_rejected
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
-// Vereda: unmet EXPECT: ^Summarised 1 array loop\(s\)$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
