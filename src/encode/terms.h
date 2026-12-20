@@ -21,6 +21,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Support/ErrorHandling.h>
@@ -321,6 +322,9 @@ public:
   // Whether guard entails lit by its and/or structure alone: lit is a
   // conjunct of guard, or implied by both sides of a disjunction.
   bool entails(const Ref &guard, const Ref &lit);
+  bool entailsNot(const Ref &guard, const Ref &lit);
+  // Bounded And-only entailment check for cheap subsumption before joinGuards.
+  bool entailsFast(const Ref &guard, const Ref &lit) const;
   // Calls f(x, y) for each term x that cond being true, or false when
   // !holds, makes equal to a bitvector y: an x = y found through the
   // conjuncts of cond, the disjuncts of its negation, and negations. y is
@@ -583,7 +587,19 @@ private:
   void memoGrow();
   void memoInsert(uint32_t idx, uint32_t h);
 
-  const Node *node(const Ref &e) const;
+  const Node *nodeSlow(const void *id) const;
+  const Node *node(const Ref &e) const {
+    if (!e || e.entry())
+      return nullptr;
+    const void *id = e.id();
+    if (!nodeCache.empty()) {
+      uintptr_t h = reinterpret_cast<uintptr_t>(id);
+      const NodeCacheEntry &ce = nodeCache[((h >> 4) ^ (h >> 16)) & (NodeCacheSize - 1)];
+      if (ce.id == id)
+        return ce.node;
+    }
+    return nodeSlow(id);
+  }
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
@@ -682,6 +698,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   struct Slot {
     uint32_t idx, decision = 0;
   };
+  struct NodeCacheEntry {
+    const void *id = nullptr;
+    const Node *node = nullptr;
+  };
+  static constexpr size_t NodeCacheSize = 8192;
+  mutable std::vector<NodeCacheEntry> nodeCache;
   llvm::DenseMap<const void *, Slot> nodes;
   // The symbols made during the walk, in order: with nodes, the order linear
   // sorts rebuilt summands in, the same on every run (ids are addresses).
@@ -724,8 +746,30 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);
   unsigned joinBudget = 0; // remaining ite splits in the current concat
-  llvm::DenseMap<std::pair<const void *, const void *>, bool> implied;
-  bool entails(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget);
+  struct EntailCache {
+    const void *guard = nullptr;
+    llvm::DenseSet<const void *> entailed;
+    bool exact = false;
+    uint64_t stamp = 0;
+  };
+  static constexpr int EntailCacheSlots = 8;
+  EntailCache entailCache[EntailCacheSlots];
+  uint64_t entailStamp = 0;
+  struct RecentEntail {
+    const void *guard = nullptr;
+    uint8_t hits = 0;
+  };
+  RecentEntail recentEntail[4];
+  unsigned recentEntailCursor = 0;
+  struct EntailPairEntry {
+    const void *guard = nullptr;
+    const void *lit = nullptr;
+    bool result = false;
+  };
+  static constexpr size_t EntailPairCacheSize = 16384;
+  mutable std::vector<EntailPairEntry> entailPairCache;
+  void buildEntailSet(const Ref &guard, llvm::DenseSet<const void *> &out, bool &exact) const;
+  bool entailsCached(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget) const;
   llvm::DenseMap<const void *, bool> arith;
   // Nonlinear arithmetic, value arithmetic and nonconstant-arm choices.
   llvm::DenseMap<const void *, unsigned> strides;
