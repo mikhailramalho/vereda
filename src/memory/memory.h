@@ -153,6 +153,7 @@ public:
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
+    encode::Term orderedEnd;
   };
   LayoutMark markLayout() const;
   void rollbackLayout(LayoutMark mark);
@@ -189,10 +190,12 @@ public:
   // whose new extent misses all live objects. In that mode a
   // heap allocation records its live start in the state, unless the
   // threaded walker supplies a reuse predicate bound by the SC schedule.
+  // freshStack keeps implicit argument storage in the ordinary placement
+  // chain while still retaining its state for stack overlap checks.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, State *freed = nullptr,
-                              encode::Term scheduledReuse = {});
+                              encode::Term scheduledReuse = {}, bool freshStack = false);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -512,7 +515,7 @@ public:
   // the locals it may point into.
   encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
   // Starts or ends the life of the local p points into (llvm.lifetime).
-  void setLive(State &st, encode::Term p, bool live);
+  void setLive(State &st, encode::Term p, bool live, bool stackLifetime = true);
   // Where an access of n bytes at p does not fit in the object p points
   // into: never object 0 (null, or memory outside the program), an unchecked
   // one, the exposed objects a pointer read from memory with no known
@@ -732,6 +735,10 @@ private:
     bool possiblyFreed = false;
     // A reused range can extend beyond the original request.
     encode::Term reused;
+    // Stack lifetime snapshot at allocation. Deferred placements can be
+    // observed in either order; the newer allocation decides overlap.
+    encode::Term allocationDead;
+    unsigned allocationDeadThrough = 0;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
   };
@@ -745,6 +752,7 @@ private:
   std::vector<Object> objects; // index = object id; 0 is null
   bool expiredStack = false;
   bool expiredExposedStack = false;
+  encode::Term orderedEnd;
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes

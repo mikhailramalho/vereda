@@ -116,6 +116,13 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term reused = o.reused ? o.reused : t.boolean(false);
   if (!past)
     past = t.add(b, o.size);
+  if (reuseStack && t.hasLayoutValidator()) {
+    // This is one side of an exhaustive solver case split, never a layout
+    // axiom. The other side retains all address-reuse executions.
+    Term lower = orderedEnd ? orderedEnd : end;
+    t.orderPlacement(t.implies(o.exists, t.ugt(b, lower)));
+    orderedEnd = t.ite(o.exists, past, lower);
+  }
   if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
@@ -123,20 +130,30 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       const Object &other = objects[id];
       if (&other == &o || !other.laidOut || (!o.reused && !other.reused)) continue;
       Term both = t.land(o.exists, other.exists);
-      if ((o.kind == Kind::Heap && other.kind == Kind::Heap) ||
-          (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack)) {
-        // The threaded walker checks heap pairs in schedule order. Stack
-        // reuse is sequential and always supplies its allocation-time state.
-        if (!lifetimes) {
-          if (o.kind == Kind::Heap) continue;
-        } else {
-          both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
+      if (t.isFalse(both)) continue;
+      if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
+        const Object &newer = &o > &other ? o : other;
+        size_t older = &o > &other ? id : &o - objects.data();
+        if (newer.allocationDead && older <= newer.allocationDeadThrough) {
+          Term dead = t.select(newer.allocationDead, t.bv(older, ObjBits));
+          // A returned object's death may be conditional on the same
+          // guard as its existence. Avoid constructing a range constraint
+          // when the pair's existence already implies that death.
+          if (t.entails(both, dead)) continue;
+          both = t.land(both, t.lnot(dead));
         }
+      } else if (o.kind == Kind::Heap && other.kind == Kind::Heap) {
+        // The threaded walker checks heap pairs in schedule order.
+        if (!lifetimes) continue;
+        both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
       }
       if (t.isFalse(both)) continue;
       Term either = other.reused ? t.lor(reused, other.reused) : reused;
-      Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
-      t.addLayout(t.implies(t.land(both, either), separate));
+      Term guard = t.land(both, either), otherPast = t.add(other.base, other.size);
+      if (reuseStack && t.deferSeparation(guard, b, past, other.base, otherPast))
+        continue;
+      Term separate = t.lor(t.ult(past, other.base), t.ult(otherPast, b));
+      t.addLayout(t.implies(guard, separate));
     }
   }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
@@ -330,7 +347,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      State *freed, Term scheduledReuse) {
+                      State *freed, Term scheduledReuse, bool freshStack) {
   rootAddressReads.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
@@ -394,10 +411,11 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // only at an earlier object's start. Choose any aligned nonwrapping stack
   // extent disjoint from non-stack storage and live stack objects; place
   // checks every laid-out pair.
-  bool stackReuse = reuseStack && kind == Kind::Stack && freed && !t.isFalse(exists);
+  bool stackReuse = reuseStack && !freshStack && kind == Kind::Stack && freed && !t.isFalse(exists);
   Term reused = scheduledReuse ? scheduledReuse : t.boolean(stackReuse);
-  if (scheduledReuse || reuse || stackReuse) {
-    // Reused extents require their allocation-time lifetime state.
+  if (scheduledReuse || reuse) {
+    // Heap reuse updates the physical-start ledger immediately. Stack
+    // placement can wait for an address observation using its snapshot.
     t.publishLayout();
     defer = false;
   }
@@ -410,10 +428,19 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // address is first constructed. Terms can still withhold the chain if
     // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
+    if (!t.isFalse(reused)) objects.back().reused = reused;
+    if (kind == Kind::Stack && freed) {
+      objects.back().allocationDead = freed->dead;
+      objects.back().allocationDeadThrough = freed->deadThrough;
+    }
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
   if (!t.isFalse(reused)) objects.back().reused = reused;
+  if (kind == Kind::Stack && freed) {
+    objects.back().allocationDead = freed->dead;
+    objects.back().allocationDeadThrough = freed->deadThrough;
+  }
   place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
     pinBase(id);
@@ -426,7 +453,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}};
+  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes, baseRows, allBaseRows, {}, {}};
+  mark.orderedEnd = orderedEnd;
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -442,6 +470,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
   allBaseRows = mark.allBaseRows;
+  orderedEnd = mark.orderedEnd;
   for (size_t i = 0; i < objects.size(); ++i)
     objects[i].laidOut = mark.laidOut[i];
   nullEq.clear();
@@ -1860,7 +1889,7 @@ Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
   return t.land(any, t.select(st.dead, obj));
 }
 
-void Memory::setLive(State &st, Term p, bool live) {
+void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
   invalidateSCForwarding(st, p);
   Term obj = object(p);
   uint64_t through = st.deadThrough;
@@ -1871,8 +1900,10 @@ void Memory::setLive(State &st, Term p, bool live) {
     through = std::max(through, id);
     if (!live && objects[id].kind == Kind::Stack) {
       objects[id].possiblyFreed = true;
-      expiredStack = true;
-      expiredExposedStack |= objects[id].exposed;
+      if (stackLifetime) {
+        expiredStack = true;
+        expiredExposedStack |= objects[id].exposed;
+      }
     }
     if (!reuseFreed || objects[id].kind != Kind::Heap)
       continue;
@@ -1902,7 +1933,10 @@ void Memory::free(State &st, Term p) {
   Term obj = object(p);
   if (const APInt *id = t.constant(obj); id && id->isZero())
     return;
-  setLive(st, p, false);
+  // An abstract invalid free can include stack candidates, but it cannot
+  // end an automatic lifetime or create reusable stack storage. Keep the
+  // existing dead-state abstraction without enabling physical stack reuse.
+  setLive(st, p, false, false);
 }
 
 void Memory::markInitialisedObject(State &st, uint64_t o) {

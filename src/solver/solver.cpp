@@ -20,6 +20,44 @@ namespace vereda::solver {
 
 #if CAMADA_HAVE_BITWUZLA
 namespace {
+// A relaxed SAT answer is usable only when its model satisfies every omitted
+// separation. Each refinement adds valid layout constraints, so an UNSAT
+// answer is already sound and every SAT answer below has a complete layout.
+bool refineStackLayout(encode::Terms &t) {
+  if (t.separationsEager() || t.separations().empty()) return false;
+  Model model(t.solver(), t);
+  SmallVector<size_t, 8> bad;
+  SmallVector<encode::Terms::Separation, 0> pairs(t.separations());
+  for (size_t i = 0; i < pairs.size(); ++i) {
+    const auto &p = pairs[i];
+    const APInt *guard = model.value(p.guard);
+    if (!guard) {
+      t.flushSeparations();
+      return true;
+    }
+    if (guard->isZero()) continue;
+    const APInt *begin = model.value(p.begin), *end = model.value(p.end),
+                *otherBegin = model.value(p.otherBegin), *otherEnd = model.value(p.otherEnd);
+    if (!begin || !end || !otherBegin || !otherEnd) {
+      t.flushSeparations();
+      return true;
+    }
+    if (!end->ult(*otherBegin) && !otherEnd->ult(*begin))
+      bad.push_back(i);
+  }
+  // Finish reading this model before the first assertion invalidates it.
+  if (pairs.size() != t.separations().size()) {
+    t.flushSeparations();
+    return true;
+  }
+  if (std::getenv("VEREDA_TRACE_QUERIES"))
+    outs() << "[INFO] Solver layout pairs: " << pairs.size() << " checked, "
+           << bad.size() << " violated\n";
+  for (size_t i : bad)
+    t.addConstraint(t.separationConstraint(pairs[i]));
+  return !bad.empty();
+}
+
 // Bitwuzla with bv-cnf-scope=permanent. Each checkSatAssuming pushes a level
 // for its assumption. Under the default, adaptive, the clauses that define the
 // AIG nodes a check needs mostly take that level, so they carry its activation
@@ -33,13 +71,122 @@ struct Bitwuzla : camada::BitwuzlaSolver {
   bool inductionStep;
   bool traceQueries = std::getenv("VEREDA_TRACE_QUERIES") != nullptr;
   uint64_t querySerial = 0;
+  bool assumedCheck = false;
+  bool partitionCore = false;
+  std::vector<camada::SMTExprRef> partitionInputs;
   Bitwuzla(bool incremental, bool inductionStep)
       : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
     throwOnAbort();
+    if (!inductionStep)
+      encode::Terms::setLayoutValidator(*this, refineStackLayout);
+  }
+  ~Bitwuzla() override { encode::Terms::setLayoutValidator(*this, {}); }
+  template<class Check>
+  camada::CheckResult checkLayouts(Check check,
+      const std::chrono::steady_clock::time_point *sharedDeadline = nullptr) {
+    uint64_t timeout = TimeoutMs;
+    auto deadline = sharedDeadline ? *sharedDeadline :
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+    auto restore = scope_exit([&] { TimeoutMs = timeout; });
+    unsigned refinements = 0;
+    for (;;) {
+      if (timeout) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          ModelAvailable = false;
+          noteUnknownReason(camada::UnknownReason::Timeout);
+          return camada::CheckResult::UNKNOWN;
+        }
+        TimeoutMs = std::max<int64_t>(1, std::chrono::duration_cast<
+            std::chrono::milliseconds>(deadline - now).count());
+      }
+      auto begin = traceQueries ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+      ModelAvailable = false;
+      auto result = check();
+      if (traceQueries)
+        outs() << "[INFO] Solver backend seconds: " << std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - begin).count() << "\n";
+      if (result != camada::CheckResult::SAT) return result;
+      // The native backend has a model now. Camada's outer check wrapper
+      // publishes this flag only after this hook returns; validation needs
+      // its ordinary guarded getters while still inside the hook.
+      ModelAvailable = true;
+      begin = traceQueries ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{};
+      bool refined = encode::Terms::refineSolverLayouts(*this);
+      if (traceQueries)
+        outs() << "[INFO] Solver layout validation seconds: " << std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - begin).count() << "\n";
+      if (!refined) return result;
+      if (traceQueries)
+        outs() << "[INFO] Solver layout refinement: " << ++refinements << "\n";
+    }
+  }
+  camada::CheckResult checkImpl() override {
+    // A backend may implement an assumption check by calling checkImpl.
+    // Its outer loop must reissue the assumptions on every refinement.
+    if (assumedCheck) return BitwuzlaSolver::checkImpl();
+    partitionCore = false;
+    partitionInputs.clear();
+    return checkLayouts([&] { return BitwuzlaSolver::checkImpl(); });
+  }
+  camada::CheckResult checkAssumedLayouts(
+      const std::vector<camada::SMTExprRef> &inputs) {
+    partitionCore = false;
+    partitionInputs.clear();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(TimeoutMs);
+    auto ordered = encode::Terms::orderedLayouts(*this);
+    auto ask = [&](const std::vector<camada::SMTExprRef> &a) {
+      return checkLayouts([&] {
+        LastAssumptions = a;
+        return BitwuzlaSolver::checkSatAssumingImpl(a);
+      }, &deadline);
+    };
+    if (ordered.empty()) return ask(inputs);
+    auto conjunction = [&](auto &&self, size_t begin, size_t end) -> camada::SMTExprRef {
+      if (end - begin == 1) return ordered[begin];
+      size_t middle = begin + (end - begin) / 2;
+      return mkAnd(self(self, begin, middle), self(self, middle, end));
+    };
+    auto condition = conjunction(conjunction, 0, ordered.size());
+    auto cases = inputs;
+    cases.push_back(condition);
+    if (traceQueries) outs() << "[INFO] Solver layout case: ordered\n";
+    auto first = ask(cases);
+    if (first == camada::CheckResult::SAT) return first;
+    auto firstUnknown = LastUnknown;
+    cases.back() = mkNot(condition);
+    if (traceQueries) outs() << "[INFO] Solver layout case: unordered\n";
+    auto second = ask(cases);
+    if (second == camada::CheckResult::SAT) return second;
+    if (first == camada::CheckResult::UNSAT && second == camada::CheckResult::UNSAT) {
+      // The union of the two cases is the caller's query. Its entire input
+      // set is a valid (possibly nonminimal) core; the native last-case core
+      // alone could depend on the internal partition assumption.
+      partitionCore = true;
+      partitionInputs = inputs;
+      return camada::CheckResult::UNSAT;
+    }
+    ModelAvailable = false;
+    if (first == camada::CheckResult::UNKNOWN) LastUnknown = firstUnknown;
+    return camada::CheckResult::UNKNOWN;
+  }
+  camada::SMTResult<std::vector<camada::SMTExprRef>> getUnsatAssumptionsImpl() override {
+    if (partitionCore) return partitionInputs;
+    return BitwuzlaSolver::getUnsatAssumptionsImpl();
   }
   camada::CheckResult checkSatAssumingImpl(
       const std::vector<camada::SMTExprRef> &assumptions) override {
+    // Adding a refinement invalidates Camada's last-query metadata. Keep
+    // independent inputs for every retry and restore the caller's core map.
+    const auto originalAssumptions = assumptions;
+    auto callerAssumptions = LastAssumptions;
+    auto restoreInputs = scope_exit([&] { LastAssumptions = std::move(callerAssumptions); });
+    bool previous = assumedCheck;
+    assumedCheck = true;
+    auto restoreAssumed = scope_exit([&] { assumedCheck = previous; });
     const auto serial = ++querySerial;
     const auto started = traceQueries ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
@@ -59,14 +206,14 @@ struct Bitwuzla : camada::BitwuzlaSolver {
     });
     // Camada uses this hook for deadlines. Leave an armed deadline alone.
     if (!JointQuery::active || TimeoutMs)
-      return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
+      return checkAssumedLayouts(originalAssumptions);
     bitwuzla_set_termination_callback(context(), [](void *state) -> int32_t {
       return static_cast<JointQuery *>(state)->poll();
     }, JointQuery::active);
     auto disconnect = scope_exit([&] {
       bitwuzla_set_termination_callback(context(), nullptr, nullptr);
     });
-    return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
+    return checkAssumedLayouts(originalAssumptions);
   }
   void configureOptions(BitwuzlaOptions *o) override {
     if (inductionStep)

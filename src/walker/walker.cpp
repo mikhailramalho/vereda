@@ -13219,7 +13219,8 @@ private:
           align = std::max(align, a->value());
         if (MaybeAlign a = arg.getParamAlign())
           align = std::max(align, a->value());
-        Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
+        Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg),
+                                  memory::Memory::Kind::Stack, &st, {}, true);
         mem.setRootType(copy, byValTy);
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
@@ -13416,7 +13417,8 @@ private:
       if (i < callee.arg_size())
         named = onStack;
     }
-    Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard);
+    Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard, true,
+                                  memory::Memory::Kind::Stack, &st, {}, true);
     va.stack = mem.advance(stackArea, t.bv(named, bits));
     for (unsigned i = callee.arg_size(); i < c.arg_size(); ++i) {
       Value *arg = c.getArgOperand(i);

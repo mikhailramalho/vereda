@@ -1054,6 +1054,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         return false;
       }
       if (dumpSMTOnly || dumpSMTToo) {
+        state.terms.flushSeparations();
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
@@ -1688,6 +1689,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
+    terms.flushSeparations();
     // The checks are assumptions in decide(); here their disjunction is
     // asserted, in a scope of its own, so the script stands alone.
     vereda::encode::Term anyViolated = terms.boolean(false);

@@ -611,6 +611,158 @@ int main() {
           camada::CheckResult::UNSAT);
   }
 
+  // Abstract free candidates can include automatic storage when invalid-free
+  // checks are off. This does not expire its C lifetime for physical reuse.
+  // Actual return/lifetime events must still enable that reuse.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    Term local = mem.allocate(t.bv(16, bits), 8, t.boolean(true), true,
+                              Memory::Kind::Stack, &st);
+    mem.free(st, local);
+    mem.address(local);
+    assert(!mem.stackMayHaveExpired());
+    std::vector<uint64_t> locals;
+    assert(t.isTrue(mem.expired(st, local, locals)));
+    mem.setLive(st, local, true);
+    mem.setLive(st, local, false);
+    assert(mem.stackMayHaveExpired());
+  }
+
+  // Address observations can arrive after either object's lifetime changes,
+  // and in the opposite order from their allocations. Layout must use the
+  // newer allocation's snapshot, not the state at observation time.
+  for (unsigned bits : {32u, 64u}) {
+    for (unsigned scenario : {0u, 1u, 2u, 3u}) {
+      bool newestFirst = scenario & 1;
+      bool freshReplacement = scenario & 2;
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      t.delayLayout();
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      mem.reuseStack = true;
+      auto st = mem.initial();
+      auto local = [&](bool freshStack = false) {
+        return mem.allocate(t.bv(16, bits), 8, t.boolean(true), false,
+                            Memory::Kind::Stack, &st, {}, freshStack);
+      };
+      Term ancestor = local(), expired = local();
+      mem.setLive(st, expired, false);
+      Term fresh = local(freshReplacement);
+      mem.setLive(st, ancestor, false);
+      // No query has observed any physical address yet.
+      assert(t.delayingLayout());
+      Term freshBase, expiredBase;
+      if (newestFirst) {
+        freshBase = mem.address(fresh);
+        expiredBase = mem.address(expired);
+      } else {
+        expiredBase = mem.address(expired);
+        freshBase = mem.address(fresh);
+      }
+      assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(freshBase, expiredBase))}) ==
+             camada::CheckResult::SAT);
+      // It is dead now but was live when fresh was created.
+      Term ancestorBase = mem.address(ancestor);
+      assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(freshBase, ancestorBase))}) ==
+             camada::CheckResult::UNSAT);
+    }
+  }
+
+  // Every SAT query, including a later one with different assumptions, needs
+  // a valid layout. Prefix separations refined inside a suffix must survive
+  // rollback as pending obligations; suffix-only ones must disappear.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    Term exists = t.symbol("conditional.stack", (*solver)->mkBoolSort());
+    auto local = [&] {
+      return mem.allocate(t.bv(16, bits), 8, exists, true, Memory::Kind::Stack, &st);
+    };
+    Term a = mem.address(local()), b = mem.address(local());
+    assert(!t.separations().empty());
+    assert((*solver)->checkSatAssuming({t.queryTerm(t.lnot(exists))}) ==
+           camada::CheckResult::SAT);
+    t.renew();
+    auto mark = t.markConstraints();
+    Term same = t.eq(a, b);
+    auto collision = [&] {
+      return (*solver)->checkSatAssuming({t.queryTerm(exists), t.queryTerm(same)});
+    };
+    assert(collision() == camada::CheckResult::UNSAT);
+    t.rollbackConstraints(mark);
+    assert(collision() == camada::CheckResult::UNSAT);
+    // Plain check(), eager dump materialization, and rollback must agree.
+    for (bool eager : {false, true}) {
+      auto suffix = t.markConstraints();
+      assert(t.deferSeparation(t.boolean(true), t.bv(4096, bits), t.bv(4112, bits),
+                              t.bv(4096, bits), t.bv(4112, bits)));
+      if (eager) t.flushSeparations();
+      assert((*solver)->check() == camada::CheckResult::UNSAT);
+      t.rollbackConstraints(suffix);
+      assert((*solver)->checkSatAssuming({t.queryTerm(t.lnot(exists))}) ==
+             camada::CheckResult::SAT);
+    }
+  }
+
+  // Multiple builders sharing a backend are all validated. Destruction of a
+  // temporary builder must unregister it without losing the surviving one.
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms first(**solver);
+    llvm::DataLayout dl("e-p:64:64");
+    Memory m(first, dl);
+    m.reuseStack = true;
+    auto st = m.initial();
+    Term c1 = first.symbol("first.exists", (*solver)->mkBoolSort()), c2;
+    Term a = m.allocate(first.bv(16, 64), 8, c1, true, Memory::Kind::Stack, &st);
+    Term b = m.allocate(first.bv(16, 64), 8, c1, true, Memory::Kind::Stack, &st);
+    Term same = first.eq(m.address(a), m.address(b));
+    {
+      Terms second(**solver);
+      Memory n(second, dl);
+      n.reuseStack = true;
+      auto state = n.initial();
+      c2 = second.symbol("second.exists", (*solver)->mkBoolSort());
+      Term x = n.allocate(second.bv(16, 64), 8, c2, true, Memory::Kind::Stack, &state);
+      Term y = n.allocate(second.bv(16, 64), 8, c2, true, Memory::Kind::Stack, &state);
+      assert((*solver)->checkSatAssuming({first.queryTerm(first.lnot(c1)),
+          second.queryTerm(c2), second.queryTerm(second.eq(n.address(x), n.address(y)))}) ==
+             camada::CheckResult::UNSAT);
+    }
+    assert((*solver)->checkSatAssuming({first.queryTerm(c1), first.queryTerm(first.lnot(c2)),
+                                       first.queryTerm(same)}) == camada::CheckResult::UNSAT);
+  }
+
+  // A backend without model validation retains the eager memory contract.
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms::setLayoutValidator(**solver, {});
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:64:64");
+    Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    Term a = mem.allocate(t.bv(16, 64), 8, t.boolean(true), true, Memory::Kind::Stack, &st);
+    Term b = mem.allocate(t.bv(16, 64), 8, t.boolean(true), true, Memory::Kind::Stack, &st);
+    assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(mem.address(a), mem.address(b)))}) ==
+           camada::CheckResult::UNSAT);
+    assert(t.separations().empty());
+  }
+
   // Private variable-sized call storage can reuse addresses without exposing
   // otherwise inaccessible objects to arbitrary external integer pointers.
   for (unsigned bits : {32u, 64u}) {
