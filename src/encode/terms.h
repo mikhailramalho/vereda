@@ -236,9 +236,10 @@ public:
   // Includes native solver literals not interned as APInts.
   bool isLiteral(const Ref &value) const;
   // Charge new nonconstant dependencies, up to limit. With countUse, a
-  // repeated scalar observation also pays for one retained reference.
+  // repeated scalar observation also pays for one retained reference. Symbols
+  // can be charged separately by the caller, once per creation.
   size_t chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen, size_t limit,
-                      bool countUse = false) const;
+                      bool countUse = false, bool symbolsCharged = false) const;
   size_t symbolCount() const { return symbols.size(); }
   // Unique arena entries and retained cache records. Canonical indices into
   // entries/constants do not count the same term a second time.

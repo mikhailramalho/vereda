@@ -84,6 +84,27 @@ static void checkDiff(const Map &a, const Ref &ra, const Map &b, const Ref &rb) 
 }
 
 int main() {
+  const auto empty = Map::liveNodeCount();
+  {
+    Map m;
+    m.set({0, 0}, 1);
+    m.set({0, 1}, 2);
+    assert(Map::liveNodeCount() == empty + 3);
+    Map snapshot = m;
+    assert(Map::liveNodeCount() == empty + 3);
+    m.set({0, 0}, 3);
+    assert(Map::liveNodeCount() == empty + 5);
+    for (int i = 4; i < 100; ++i) {
+      Map transient = m;
+      m.set({0, 0}, i);
+      assert(Map::liveNodeCount() == empty + 7);
+    }
+    assert(Map::liveNodeCount() == empty + 5);
+    m.clear();
+    assert(Map::liveNodeCount() == empty + 3);
+  }
+  assert(Map::liveNodeCount() == empty);
+
   std::mt19937_64 rng(5);
   for (int round = 0; round < 200; ++round) {
     Map m;

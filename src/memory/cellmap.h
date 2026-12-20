@@ -27,8 +27,8 @@ public:
   using Key = std::pair<uint64_t, uint64_t>;
 
   size_t size() const { return root ? nodeSize(root.get()) : 0; }
-  // Monotone allocation count, including paths retained by old snapshots.
-  static uint64_t allocationCount() { return allocations; }
+  // Nodes still retained by any map or snapshot, counted once despite sharing.
+  static uint64_t liveNodeCount() { return liveNodes; }
   bool same(const Trie &o) const { return root == o.root; }
   // The lowest object id, without visiting its bytes.
   std::optional<uint64_t> firstObject() const {
@@ -85,7 +85,7 @@ public:
   }
 
 private:
-  inline static uint64_t allocations = 0;
+  inline static uint64_t liveNodes = 0;
   using U = unsigned __int128;
   static constexpr uint8_t LeafBit = 255;
 
@@ -97,8 +97,9 @@ private:
     uint8_t bitPos; // LeafBit for a leaf; 0..127 for a branch's distinguishing bit
     uint64_t prefixHi, prefixLo;
     Node(uint8_t b, U p) : bitPos(b), prefixHi(uint64_t(p >> 64)), prefixLo(uint64_t(p)) {
-      ++allocations;
+      ++liveNodes;
     }
+    ~Node() { --liveNodes; }
     bool isBranch() const { return bitPos != LeafBit; }
     U prefix() const { return (U(prefixHi) << 64) | prefixLo; }
     U bit() const { return U(1) << bitPos; }

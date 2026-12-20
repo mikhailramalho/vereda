@@ -398,6 +398,7 @@ struct Frame {
     uint64_t cyclePower = 1, cycleSpan = 0;
     bool cycles = false;
     uint64_t storageAtEntry = 0;
+    uint64_t instructionsAtHeader = 0, maxIterationInstructions = 0;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -646,7 +647,6 @@ public:
   }
 
   void entry(Function &f) {
-    MapAllocationScope allocations(*this);
     if (opts.induction) {
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
@@ -3973,10 +3973,11 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
-    MapAllocationScope allocations(*this);
     SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
+    if (opts.induction && opts.induction != bound)
+      inductionStorageEntries.clear();
     if (opts.induction)
       opts.induction = bound;
     truncatedInner = false;
@@ -7414,11 +7415,9 @@ private:
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
-    // A second allowance bounds arena/trace/snapshot storage even when every
-    // expression is constant. Normalize it by the static region's size: a
-    // large folded body may retain more than a tiny counter loop. This is a
-    // storage bound, never permission to discard a reachable continuation.
-    const auto [storageLimit, retainedLimit] = storageAllowance(l);
+    // Retained storage can decline extensions, never ordinary scheduled rounds.
+    // Normalize by the instructions actually visited in an iteration, including
+    // its taken call paths, rather than every block of every possible callee.
     // Termination inputs are assumed UB-free (2026-12-07 policy), including
     // source UB erased by clang. The proof still rejects partial operations.
     bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
@@ -7458,6 +7457,21 @@ private:
       if (i == 0) {
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
         frame.unrolled[l].storageAtEntry = retainedSize();
+        frame.unrolled[l].instructionsAtHeader = executedInstructions;
+        // Existing header state is the baseline, not new extension terms.
+        t.chargeGrowth(entryGuard, growthTerms, foldBudget, false, true);
+        for (const Arrival &arrival : it->second)
+          for (Term value : arrival.phiValues)
+            t.chargeGrowth(value, growthTerms, foldBudget, false, true);
+      } else if (i == start) {
+        // A resumed header starts a new observation span rather than
+        // crediting work from before suspension to this resumed span.
+        frame.unrolled[l].instructionsAtHeader = executedInstructions;
+      } else {
+        auto &progress = frame.unrolled[l];
+        progress.maxIterationInstructions = std::max(progress.maxIterationInstructions,
+            executedInstructions - progress.instructionsAtHeader);
+        progress.instructionsAtHeader = executedInstructions;
       }
       if (cycleState && it->second.size() == 1) {
         auto &progress = frame.unrolled[l];
@@ -7501,26 +7515,10 @@ private:
       }
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        // A resumed ordinary bound must not bypass the retained-state ceiling.
-        // Keep the reachable cut and all preceding checks. The driver's normal
-        // incomplete-walk path queries failures before returning UNKNOWN.
         const uint64_t retained = retainedSize();
-        if (opts.induction && opts.inductionStorageStop && opts.foldedTermBudget &&
-            retained > frame.unrolled[l].storageAtEntry &&
-            retained - frame.unrolled[l].storageAtEntry >= storageLimit) {
-          *opts.inductionStorageStop = "retained induction storage budget exhausted";
-          throw Unsupported(*opts.inductionStorageStop);
-        }
-        if (incremental && opts.incomplete && opts.foldedTermBudget && !pragma &&
-            set == opts.loopBounds.end() &&
-            retained > frame.unrolled[l].storageAtEntry &&
-            retained - frame.unrolled[l].storageAtEntry >= retainedLimit) {
-          if (opts.incomplete->empty())
-            *opts.incomplete = "retained loop storage budget exhausted";
-          unwound(Unwound::Loop, number, loopLocation(l), reached, l);
-          it->second.clear();
-          return;
-        }
+        const uint64_t storageLimit = storageAllowance(frame.unrolled[l].maxIterationInstructions);
+        if (opts.induction)
+          checkInductionStorage(l);
         if (observableAwait && i >= awaitReads && i >= unwind) {
           // Keep the recheck and its real release/reacquisition, including
           // any counterexamples in that prefix. Further cycles are visible,
@@ -7596,11 +7594,11 @@ private:
           pendingGrowth = 0;
           chargedSymbols = t.symbolCount();
           if (cost < foldBudget)
-            cost += t.chargeGrowth(reached, growthTerms, foldBudget - cost);
+            cost += t.chargeGrowth(reached, growthTerms, foldBudget - cost, false, true);
           for (const Arrival &arrival : it->second)
             for (Term value : arrival.phiValues)
               if (cost < foldBudget)
-                cost += t.chargeGrowth(value, growthTerms, foldBudget - cost);
+                cost += t.chargeGrowth(value, growthTerms, foldBudget - cost, false, true);
           foldBudget -= std::min(size_t(foldBudget), cost);
         }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
@@ -9819,86 +9817,48 @@ private:
         }
   }
 
-  std::pair<uint64_t, uint64_t> storageAllowance(Loop *l) {
-    auto [storage, newStorage] = storageLimits.try_emplace(l, std::pair<uint64_t, uint64_t>{0, 0});
-    uint64_t regionSize = 0, writeFootprint = 0;
-    SmallPtrSet<const Function *, 8> storageFunctions;
-    SmallVector<const BasicBlock *, 16> storageBlocks;
-    if (newStorage) storageBlocks.append(l->block_begin(), l->block_end());
-    while (!storageBlocks.empty())
-      for (const Instruction &inst : *storageBlocks.pop_back_val()) {
-        ++regionSize;
-        // A concrete byte write can copy an entire path through the 128-bit
-        // byte map. Account for that static representation in the hard ceiling.
-        Type *written = nullptr;
-        if (auto *store = dyn_cast<StoreInst>(&inst)) written = store->getValueOperand()->getType();
-        if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) written = rmw->getValOperand()->getType();
-        if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) written = cx->getNewValOperand()->getType();
-        if (written)
-          writeFootprint += 2 * (2 * 64 + 2) *
-                            mem.layout().getTypeStoreSize(written).getKnownMinValue();
-        if (auto *call = dyn_cast<CallBase>(&inst))
-          if (auto *f = call->getCalledFunction(); f && !f->isDeclaration() &&
-              storageFunctions.insert(f).second)
-            for (const BasicBlock &bb : *f)
-              storageBlocks.push_back(&bb);
-      }
-    if (newStorage) {
-      storage->second.first = uint64_t(opts.foldedTermBudget) * regionSize * 16;
-      storage->second.second = uint64_t(opts.foldedTermBudget) * (regionSize + writeFootprint) * 768;
-    }
-    return storage->second;
+  uint64_t storageAllowance(uint64_t iterationInstructions) const {
+    return uint64_t(opts.foldedTermBudget) * std::max(uint64_t(1), iterationInstructions) * 16;
   }
+  struct InductionStorage {
+    uint64_t entry, instructions, maxIteration = 0;
+  };
   void checkInductionStorage(Loop *l) {
     if (!opts.inductionStorageStop || !opts.foldedTermBudget)
       return;
-    uint64_t retained = retainedSize();
-    auto [entry, fresh] = inductionStorageEntries.try_emplace(l, retained);
-    if (retained > entry->second && retained - entry->second >= storageAllowance(l).first) {
+    const uint64_t retained = retainedSize();
+    auto [entry, fresh] = inductionStorageEntries.try_emplace(l,
+        InductionStorage{retained, executedInstructions});
+    auto &progress = entry->second;
+    progress.maxIteration = std::max(progress.maxIteration,
+                                     executedInstructions - progress.instructions);
+    progress.instructions = executedInstructions;
+    if (retained > progress.entry &&
+        retained - progress.entry >= storageAllowance(progress.maxIteration)) {
       *opts.inductionStorageStop = "retained induction storage budget exhausted";
       throw Unsupported(*opts.inductionStorageStop);
     }
   }
 
-  static uint64_t mapAllocationWork() {
-    return 2 * memory::CellMap::allocationCount() +
-           memory::Trie<Term>::allocationCount() + memory::Trie<bool>::allocationCount();
-  }
-  // Retained base walks are idle while separate induction walks execute.
-  // Charge map construction only while this walk is active, not those retries.
-  struct MapAllocationScope {
-    Walk &walk;
-    bool outer;
-    explicit MapAllocationScope(Walk &walk) : walk(walk), outer(!walk.countingMaps) {
-      if (outer) {
-        walk.mapWorkStart = mapAllocationWork();
-        walk.countingMaps = true;
-      }
-    }
-    ~MapAllocationScope() {
-      if (outer) {
-        walk.mapWork += mapAllocationWork() - walk.mapWorkStart;
-        walk.countingMaps = false;
-      }
-    }
-  };
   uint64_t retainedSize() const {
-    // Each byte-map node reserves two term slots; trace steps retain four.
-    // Allocation counts also charge nodes later freed by overwriting snapshots.
-    return t.retainedCount() + mapWork +
-           (countingMaps ? mapAllocationWork() - mapWorkStart : 0) +
+    // Count shared map nodes once while alive, including snapshots retained by
+    // other walks. Freed construction paths no longer consume storage. The
+    // remaining arenas and trace belong to this walk.
+    return t.retainedCount() + 2 * memory::CellMap::liveNodeCount() +
+           memory::Trie<Term>::liveNodeCount() + memory::Trie<bool>::liveNodeCount() +
            4 * trace.size() + mem.objectCount() + 2 * rangeObservations;
   }
 
   void observeGrowth(Term value, bool countUse = true, bool foldValue = true) {
     if (incremental && pendingGrowth < foldBudget)
       pendingGrowth += t.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
-                                      foldBudget - pendingGrowth, countUse);
+                                      foldBudget - pendingGrowth, countUse, true);
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      ++executedInstructions;
       if (mutexOnly && !isa<PHINode>(inst)) {
         // The SC encoder fixes these clocks to program order for one thread.
         trace.clock = enc.fresh(Type::getInt64Ty(inst.getContext()), "sc_clock");
@@ -15230,12 +15190,10 @@ private:
   llvm::DenseSet<uint64_t> growthTerms;
   size_t chargedSymbols = t.symbolCount();
   size_t pendingGrowth = 0;
-  DenseMap<const Loop *, std::pair<uint64_t, uint64_t>> storageLimits;
   DenseMap<const Loop *, bool> stateCycles;
-  DenseMap<const Loop *, uint64_t> inductionStorageEntries;
+  DenseMap<const Loop *, InductionStorage> inductionStorageEntries;
   uint64_t rangeObservations = 0;
-  uint64_t mapWork = 0, mapWorkStart = 0;
-  bool countingMaps = false;
+  uint64_t executedInstructions = 0;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

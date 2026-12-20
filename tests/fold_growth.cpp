@@ -43,6 +43,9 @@ int main() {
   assert(t.chargeGrowth(x, seen, 1024) == 1);
   assert(t.chargeGrowth(x, seen, 1024) == 0);
   assert(t.chargeGrowth(x, seen, 1024, true) == 1);
+  llvm::DenseSet<uint64_t> separatelyCharged;
+  assert(t.chargeGrowth(x, separatelyCharged, 1024, false, true) == 0);
+  assert(t.chargeGrowth(x, separatelyCharged, 1024, true, true) == 1);
   auto symbolic = t.mul(x, x);
   assert(t.chargeGrowth(symbolic, seen, 1024) > 0);
   assert(t.chargeGrowth(symbolic, seen, 1024) == 0);

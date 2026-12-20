@@ -1,5 +1,5 @@
-// EXPECT: Checking bound k = 1$
 // RUN: --incremental-bmc --max-k-step 2 --no-summarize-array-loops
+// EXPECT: Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
@@ -14,7 +14,7 @@ int main(void) {
       ++left;
     else
       ++right;
-  } while (1);
-  __VERIFIER_assert(prefix == 3);
-  __VERIFIER_assert(left + right == 2);
+  } while (__VERIFIER_nondet_uint());
+  __VERIFIER_assert(prefix >= 1 && prefix <= 3);
+  __VERIFIER_assert(left + right == (prefix < 3 ? prefix : 2));
 }

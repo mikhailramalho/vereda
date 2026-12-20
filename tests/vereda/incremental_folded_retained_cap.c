@@ -1,9 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp --max-k-step 1000001 --folded-term-budget 16
 // RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 1000001 --folded-term-budget 16
-// EXPECT: ^VERIFICATION UNKNOWN.*retained (loop|induction) storage budget exhausted
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
-// Retained-state ceilings bound ordinary resumptions and induction graphs.
+// Storage limits may decline extensions, but ordinary resumption must finish.
 extern void reach_error(void);
 int main(void) {
   unsigned x = 1;

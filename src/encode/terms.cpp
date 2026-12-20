@@ -76,7 +76,7 @@ bool Terms::isLiteral(const Ref &value) const {
 }
 
 size_t Terms::chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen,
-                           size_t limit, bool countUse) const {
+                           size_t limit, bool countUse, bool symbolsCharged) const {
   if (!limit)
     return 0;
   llvm::SmallVector<Ref, 16> work{value};
@@ -105,6 +105,8 @@ size_t Terms::chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen,
         ++cost;
       continue;
     }
+    if (symbolsCharged && symbol != symbols.end())
+      continue;
     if (++cost >= limit)
       return cost;
     if (const Node *n = node(next)) {
