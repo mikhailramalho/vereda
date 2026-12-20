@@ -4414,10 +4414,13 @@ Term Memory::historical(Term p) {
   return any;
 }
 
-void Memory::havocHistory(State &st) {
+void Memory::havocHistory(State &st, ArrayRef<unsigned> partitions) {
   SmallVector<Term, 8> roots;
-  for (uint64_t id : history)
-    roots.push_back(ptr({id, 0}));
+  for (unsigned index : partitions) {
+    if (index >= history.size())
+      throw Unsupported("historical partition outside the active header");
+    roots.push_back(ptr({history[index], 0}));
+  }
   // Exact roots select only historical rows. Header provenance includes
   // every concrete object and historical site, even private objects. A
   // fresh row per observation must not inherit a previous strong store.

@@ -6,6 +6,8 @@
 
 namespace vereda::analysis {
 
+class PointsTo;
+
 // The store puts the same representation byte back at its source.
 bool selfByteCopy(const llvm::StoreInst &store);
 
@@ -62,6 +64,7 @@ struct HeaderWrites {
 };
 
 HeaderWrites headerWrites(const llvm::Loop &loop);
+HeaderWrites headerWritesWithPointsTo(const llvm::Loop &loop, const PointsTo *pt);
 
 // Explicit accesses of the step, including those in direct callees. For
 // an exact replay the caller first excludes implicit and unknown effects.

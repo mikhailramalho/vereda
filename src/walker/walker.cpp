@@ -4,6 +4,7 @@
 #include "ir/callee.h"
 #include "util/assert.h"
 
+#include "analysis/andersen.h"
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
@@ -638,6 +639,7 @@ public:
   }
 
   void entry(Function &f) {
+    entryFn = &f;
     if (opts.induction) {
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
@@ -8405,12 +8407,84 @@ private:
     }
   }
 
+  const analysis::PointsTo *getPointsTo() {
+    if (!entryFn)
+      return nullptr;
+    if (!pointsTo)
+      pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
+    return pointsTo.get();
+  }
+
+  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
+    const size_t count = mem.historyCount();
+    if (historySites.size() > count)
+      historySites.resize(count);
+    SmallVector<unsigned, 4> partitions;
+    if (!count)
+      return partitions;
+    analysis::PointsTo::Result targets;
+    const auto *pt = getPointsTo();
+    // The rows are appended in the same order as historySites at each cut.
+    // A missing association is unknown, never an empty points-to set.
+    if (historySites.size() == count && pt && pt->valid() && v &&
+        v->getType()->isPointerTy())
+      targets = pt->targets(v);
+    for (size_t i = 0; i < count; ++i)
+      if (!targets.complete || llvm::is_contained(targets.objects, historySites[i]))
+        partitions.push_back(i);
+    return partitions;
+  }
+
+  bool mayBeHistorical(const Value *v) {
+    return !historyPartitions(v).empty();
+  }
+
+  bool opaqueReachesHistory(const CallBase &c) {
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
+    if (historySites.size() != mem.historyCount())
+      return true;
+    if (historySites.empty())
+      return false;
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid())
+      return true;
+    for (const Value *site : historySites)
+      if (pt->escaped(site))
+        return true;
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const Value *, 16> work;
+    for (const Value *arg : c.args()) {
+      if (!arg->getType()->isPointerTy())
+        continue;
+      auto r = pt->targets(arg);
+      if (!r.complete)
+        return true;
+      for (const Value *obj : r.objects)
+        if (seen.insert(obj).second)
+          work.push_back(obj);
+    }
+    while (!work.empty()) {
+      const Value *obj = work.pop_back_val();
+      if (llvm::is_contained(historySites, obj))
+        return true;
+      auto st = pt->stored(obj);
+      if (!st.complete)
+        return true;
+      for (const Value *next : st.objects)
+        if (seen.insert(next).second)
+          work.push_back(next);
+    }
+    return false;
+  }
+
   // The IR effect inventory is independent of the cut. Bind addresses
   // and check their contents anew on every entry, including after failure.
   const analysis::HeaderWrites &headerEffects(FunctionInfo &fi, Loop *l) {
     auto &cached = fi.headerEffects[l];
     if (!cached)
-      cached = std::make_unique<analysis::HeaderWrites>(analysis::headerWrites(*l));
+      cached = std::make_unique<analysis::HeaderWrites>(
+          analysis::headerWritesWithPointsTo(*l, getPointsTo()));
     return *cached;
   }
 
@@ -8590,8 +8664,12 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
                                    writes.releases, slots, ranges, stores, sources);
+    for (const CallBase *site : writes.sites)
+      historySites.push_back(site);
     bool fixedArguments = sources.empty() && stores.empty();
     if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
@@ -9735,8 +9813,9 @@ private:
             continue;
           }
           if (!isa<Constant>(op) || isa<ConstantExpr>(op))
-            if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
-              opaque = t.lor(opaque, mem.historical(p));
+            if (mayBeHistorical(op))
+              if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
+                opaque = t.lor(opaque, mem.historical(p));
         }
         Term missed = t.land(guard, opaque);
         if (!t.isFalse(missed)) {
@@ -9812,7 +9891,8 @@ private:
               opts.induction && mem.hasHistory() && coversHistory(inst)) {
             Term old = t.lor(mem.historical(enc.value(cmp->getOperand(0))),
                              mem.historical(enc.value(cmp->getOperand(1))));
-            if (!t.isFalse(old))
+            if (!t.isFalse(old) && (mayBeHistorical(cmp->getOperand(0)) ||
+                                     mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
           }
           if (prefixProducts.contains(&inst))
@@ -9841,14 +9921,12 @@ private:
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
     if (auto *l = dyn_cast<LoadInst>(&inst))
-      // In a sequential walk, volatile and atomic observations have the
-      // same arbitrary value domain. No cross-thread ordering is inferred.
-      return l->getType()->isIntegerTy() || l->getType()->isPointerTy();
+      return !l->isAtomic() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
     // Concrete destinations keep both address and provenance. Stores
     // to a summary row cannot constrain a later historical read.
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Type *ty = w->getValueOperand()->getType();
-      return ty->isIntegerTy() || ty->isPointerTy();
+      return !w->isAtomic() && (ty->isIntegerTy() || ty->isPointerTy());
     }
     // An ordinary call binds the exact arguments. Check the first
     // observation in its body. By-value copies read memory at entry.
@@ -9857,7 +9935,7 @@ private:
       if (callee && callee->isDeclaration() && c->arg_size() == 1 &&
           c->getArgOperand(0)->getType()->isPointerTy() &&
           !c->hasOperandBundles() && !c->isByValArgument(0) &&
-          (callee->getName() == "free" || callee->getName() == "__vereda_check_free"))
+          (ir::libraryName(*callee) == "free" || callee->getName() == "__vereda_check_free"))
         return true;
       if (callee && c->arg_size() >= 3 && !c->hasOperandBundles() &&
           none_of(c->args(), [&](const Use &arg) {
@@ -11465,7 +11543,8 @@ private:
                              c.getType()->getIntegerBitWidth(), false);
       // Two pointers with the same historical tag can refer to allocations
       // of different sizes. As for a load, forget each observation.
-      if (opts.induction && mem.hasHistory() && coversHistory(c)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(c) &&
+          mayBeHistorical(c.getArgOperand(0))) {
         Term old = mem.historical(p);
         if (!t.isFalse(old))
           room = t.ite(old, enc.fresh(c.getType(), "history.room"), room);
@@ -11679,7 +11758,8 @@ private:
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
       }
-      if ((other || libraryFormat) && opts.induction && mem.hasHistory()) {
+      if ((other || libraryFormat) && opts.induction && mem.hasHistory() &&
+          opaqueReachesHistory(c)) {
         // A bodyless call may follow links without an explicit LLVM
         // load. The overapproximating graph includes every possible
         // retained target, independent of the current arrival guard.
@@ -14095,7 +14175,8 @@ private:
       // The tag's bytes cannot stand for the bytes of every generation.
       // Forget them on each observation, including after stores. A link
       // may point to any concrete object or historical site, recursively.
-      if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(inst) &&
+          mayBeHistorical(l->getPointerOperand())) {
         Term old = mem.historical(p);
         if (!t.isFalse(old)) {
           if (onHistory) onHistory(l);
@@ -14476,7 +14557,7 @@ private:
       Term len = enc.value(c.getArgOperand(2));
       if (copy && opts.induction && mem.hasHistory() && coversHistory(c) &&
           !t.isFalse(mem.historical(v)))
-        mem.havocHistory(st);
+        mem.havocHistory(st, historyPartitions(c.getArgOperand(1)));
       if (copy)
         lengthCheck(c, guard, len, {dst, v},
                     "dereference failure: memcpy length exceeds object bounds",
@@ -14896,12 +14977,6 @@ private:
     if (release)
       trace.heapAliases = false;
     Term p = enc.value(c.getArgOperand(0));
-    // Historical lifetimes are arbitrary at entry and no covered read uses
-    // a summary row's dead bit. Releasing one generation must not kill all
-    // generations sharing its tag. History reserves no concrete address
-    // space, so allocations already admit reuse of an old address.
-    if (opts.induction && mem.hasHistory() && coversHistory(c))
-      p = t.ite(mem.historical(p), mem.null(), p);
     if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
                               opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
@@ -14926,8 +15001,21 @@ private:
       enc.learn(valid, enc.facts);
       guard = t.land(guard, valid);
     }
-    if (release)
+    if (release) {
+      if (opts.induction && mem.hasHistory() && mayBeHistorical(c.getArgOperand(0))) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old)) {
+          // Do not mark a summary tag dead: another generation from the same
+          // site may remain live. Release only concrete objects.
+          Term saved = mem.getContext();
+          mem.setContext(t.land(saved, t.lnot(old)));
+          mem.free(st, p);
+          mem.setContext(saved);
+          return guard;
+        }
+      }
       mem.free(st, p);
+    }
     return guard;
   }
 
@@ -14988,6 +15076,9 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  const Function *entryFn = nullptr;
+  std::unique_ptr<analysis::PointsTo> pointsTo;
+  SmallVector<const Value *, 4> historySites;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared extra iterations for folded paths and small exact counts.
   unsigned foldBudget = opts.maxBoundedUnroll;
