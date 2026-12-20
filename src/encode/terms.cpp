@@ -2645,21 +2645,15 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
 static constexpr unsigned SpineBound = 64;
 
 int Terms::conjunct(const Ref &g, const Ref &c) const {
-  auto find = [this](const void *e) -> const Node * {
-    if (!e || (reinterpret_cast<uintptr_t>(e) & 1))
-      return nullptr;
-    auto it = nodes.find(e);
-    return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
-  };
-  const Node *nc = find(c.id());
+  const Node *nc = nodeById(c.id());
   const void *e = g.id();
   for (unsigned i = 0; i < SpineBound; ++i) {
-    const Node *n = find(e);
+    const Node *n = nodeById(e);
     bool isAnd = n && n->op == Op::And;
     const void *lit = isAnd ? n->b.id() : e; // the bottom is a conjunct too
     if (lit == c.id())
       return 1;
-    const Node *nl = find(lit);
+    const Node *nl = nodeById(lit);
     if ((nc && nc->op == Op::Not && nc->a.id() == lit) ||
         (nl && nl->op == Op::Not && nl->a == c))
       return -1;
