@@ -12,15 +12,17 @@ struct RankingAnalysis {
   analysis::Loops &loops;
   std::shared_ptr<TransitionAnalysis> transition;
   std::optional<bool> totalFunction;
+  // The last successful call used a structural orbit certificate, not a rank.
+  bool objectOrbit = false;
   RankingAnalysis(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
                   analysis::Loops &loops)
       : dt(dt), li(li), loops(loops), transition(transitionAnalysis(f, dt, li, loops)) {}
 };
 
-// Proves strict descent under facts valid on every visit to the loop header.
+// Proves termination by a structural orbit certificate or checked ranking.
 // Includes every finite inner exit. The client must also prove every child
 // loop independently, even if the outer relation has no backedges.
-// Object-offset projections use the termination property's in-bounds-access
+// Object-offset orbit certificates use the termination property's in-bounds-access
 // premise. They never assume that signed arithmetic cannot overflow.
 // unsatisfiable answers one query; for a satisfiable one it fills values with
 // its model's value of each term of watch, or leaves it empty if one is unknown.

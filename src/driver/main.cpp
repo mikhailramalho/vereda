@@ -2312,6 +2312,7 @@ static int run(int argc, char **argv) {
   }
   if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
+    bool orbitBounded = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
@@ -2354,6 +2355,7 @@ static int run(int argc, char **argv) {
             }
             return answer == camada::CheckResult::UNSAT;
           }, rankingAnalysis.get());
+      orbitBounded |= proven && rankingAnalysis->objectOrbit;
       ranked |= proven;
       return proven;
     };
@@ -2365,7 +2367,9 @@ static int run(int argc, char **argv) {
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
-      if (ranked)
+      if (orbitBounded)
+        outs() << "\nObject-offset orbits and loop bounds prove termination\n\n";
+      else if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
       else
         outs() << "\nSCEV bounds every loop and no function recurses\n\n";

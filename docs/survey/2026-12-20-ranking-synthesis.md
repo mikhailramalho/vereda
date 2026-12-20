@@ -1,6 +1,6 @@
-# Ranking synthesis refusals and compulsory object-offset ranks
+# Ranking synthesis refusals and compulsory object-offset orbits
 
-The supplied gap list predates several proof routes. At baseline 513e994cb,
+The historical gap list predates several proof routes. At baseline 513e994cb,
 18 of a seeded 80 expected-true gaps prove and 62 reach the 120-second deadline.
 The residual problem is not absence of linear or lexicographic synthesis.
 
@@ -19,7 +19,7 @@ transition extraction, observation collection, coefficient solving and solver
 queries. Cap only its subsequent bounded walk at one. It reproduces all 18
 proofs and completes every rejected synthesis attempt without a solver timeout
 or UNKNOWN solver answer. The temporary logging is removed from the patch.
-The worktree report records all 80 task identities, first reasons and evidence.
+All 80 task identities, first reasons and evidence were recorded.
 
 | First reason | Tasks |
 | --- | ---: |
@@ -27,7 +27,7 @@ The worktree report records all 80 task identities, first reasons and evidence.
 | Moving pointer PHI rejected with an opaque byte root | 6 |
 | Supporting invariant or nested transition too weak | 15 |
 | Richer template needed on the admitted relation | 9 |
-| Modular infinite execution in a supplied true task | 4 |
+| Modular infinite execution in a historical true task | 4 |
 | Decreasing indexed memory cell absent from observations | 1 |
 | Recursive call graph rejected before synthesis | 2 |
 | Already proved | 18 |
@@ -39,7 +39,7 @@ model nor retain caller facts about strings. A moving cursor is a different
 observation from a fixed byte cell.
 
 Among the admitted relations, an empty coefficient cone is measured evidence
-against the supplied observations and supporting facts, not evidence that the
+against the available observations and supporting facts, not evidence that the
 program diverges. Zero-step stutters in the doubling and divided-step examples
 are excluded by reachable initialization facts that this checker loses.
 The array12 and array16 examples lose the initialized element sign/parity;
@@ -61,49 +61,52 @@ also admit a modular infinite execution at n=0 and k=INT_MAX. No new proof
 assumes signed-overflow freedom. Polynomial identities and reachable invariants
 would still be needed in other examples even under a different overflow rule.
 
-## A solver-checked projection of compulsory accesses
+## Compulsory byte-access orbit certificate
 
-For a header pointer PHI, require a unique latch whose incoming value adds
-a constant nonzero byte stride d to that same PHI. Require compulsory simple
-byte accesses through constant byte offsets from the PHI. Pointer and index
-widths must agree. Every continuing iteration then performs an access at offset o
-of the same object and updates o to o+d modulo 2^w. Calls and enclosed loops
+This is a structural certificate, not solver-checked decrease. Its gate requires
+an address-space-zero pointer PHI in the loop header, a single latch, and a latch
+value that is exactly a byte GEP of that PHI with one constant nonzero index.
+Pointer and index widths must agree. Resets, select/PHI latch values and
+conditional steps fail that gate. Follow constant byte GEPs from the header PHI
+and require simple byte reads or writes covering a consecutive window of
+g = gcd(d, 2^w) offsets, each executed on every backedge.
+
+The PHI's offsets follow o0 + n*d modulo 2^w in one object. This orbit visits
+every offset in its residue class modulo g. Translating by the constant window
+origin preserves that fact. Eventually the window start lies in
+[2^w-g, 2^w-1], so one of the required bytes has offset 2^w-1. Even an object
+with the largest representable size has no byte at that offset. Termination
+proofs may assume in-bounds accesses, hence no infinite execution meeting that
+premise exists. Signed-overflow freedom is not assumed. Children and callees
 retain their independent termination obligations.
 
-Under the termination property's permitted in-bounds-access premise, o cannot
-equal 2^w-1: even an object of the largest representable size has no byte at
-that offset. This reasoning uses object-relative offsets, not absolute virtual
-addresses or a presumed sentinel. It needs no root separation, memory contents,
-caller invariant, or signed-overflow assumption.
+Compulsory-access detection first uses dominance. For short-circuit joins,
+remove the access block and propagate possible boolean PHI values through an
+acyclic iteration. Unknown conditions permit both edges, including undef/poison;
+merging loses correlations conservatively. A surviving backedge or unsupported
+cycle declines this check. A true PHI arm allowing an access-free backedge is
+retained by the negative regression.
 
-For odd d, multiplication by d permutes the w-bit words. The finite
-unsigned rank is d-inverse times (2^w-1-o), modulo 2^w. For every offset other
-than the excluded one, a step reduces that rank by one without rank wrap.
-Parameterize o as (2^w-1)-d*r to avoid a dense inverse multiplier in SMT.
-Check that the actual modular pointer update agrees with decoding r-1, that
-the unsigned lower-bound obligation is unsatisfiable, and that the guarded
-failure of strict descent is unsatisfiable. Any inconclusive query declines
-this proof. The projection havocs all other state and preserves the original
-pointer width. Conditional increments, resets, and non-compulsory loads cannot
-supply this transition. An even stride needs a compulsory window of
-g = gcd(d, 2^w) consecutive bytes. Such a window excludes the highest offset quotient for every low-bit
-residue. Apply the same rank to the quotient of the window start offset by g,
-with odd stride d/g. The solver checks the full-width update after decoding
-the rank and an arbitrary invariant low-bit residue. Sparse even-stride
-accesses remain refused: their orbit need not encounter an excluded offset.
-A byte store supplies exactly the same necessary bound as a byte load.
+The old solver queries checked identities of an artificial rank encoding,
+without any program state or loop guard. They did not establish this certificate
+and have been removed. No rank expression is constructed or exported, whether
+through witness invariants or ranking output. In particular there is no formula
+based on the PHI's own offset that would be wrong for p[1] or a shifted window
+p[5], p[6]. The driver identifies this path as an object-offset orbit proof,
+rather than claiming a linear ranking. Witness handling receives only the
+boolean termination result, and termination witnesses contain no rank invariant.
+The new nonzero-delta regression covers both shifted-access examples at both
+data models.
 
-Dominance proves most compulsory accesses. For a short-circuit boolean-PHI
-join, remove the access block and propagate possible boolean values through
-an acyclic iteration. Constants and PHIs supply a two-bit domain; every other
-condition permits both outcomes, including undef and poison. Merging loses
-correlations conservatively. A remaining backedge or unsupported cycle declines
-this check. Thus a false PHI arm cannot fabricate a bypass, while the negative
-control's true arm retains its real access-free backedge.
+The certificate remains before the fixed-root audit in walker/ranking.cpp.
+Without a caller analysis, its DominatorTree is reused by the ordinary ranking
+fallback instead of being built a second time.
 
-The mechanism runs before the fixed-root audit in walker/ranking.cpp. This
-keeps symbolic terms and solver callbacks in the walker, as the architecture
-requires, and preserves the existing synthesis path for other loops.
+The odd-stride configurations of ranking_zero_scan_refuse.c from #2252 move to
+ranking_zero_scan_unseeded_safe.c because termination proofs may assume in-bounds
+accesses, including when selected with --property termination. An installed zero
+is unnecessary for that orbit proof, even if an alias overwrites a former
+sentinel. The sparse even-stride configurations remain conservative refusals.
 
 ## ESBMC reference
 
@@ -132,7 +135,10 @@ current implementation proves these 80 tasks. No ESBMC or competitor binaries
 were run for this change, and the TSV times do not identify winning internal
 proof components.
 
-## Paired measurement and validation
+## Historical paired measurement and validation
+
+The following comparison measures 8c12a67ac against baseline 513e994cb.
+The correction validation below is separate and does not repeat that comparison.
 
 Select 30 false controls and 30 already-proved true controls from nightly
 50573653417, with independently seeded Random(20261220) streams over sorted
@@ -156,12 +162,12 @@ strpbrk, openbsd_cstrstr and substring. Their remaining inner/indexed or mixed
 cursor relations do not meet this projection's full-width, constant-stride
 premises. Among the 80, the final unanswered results are 33 deadline timeouts
 and one address-space exhaustion in McCarthy91. None is treated as a proof.
-Wrong counts compare with supplied labels; no independent witness validator
-or competitor binary was run. Final measurements use one unchanged source
+Wrong counts compare with task labels; no independent witness validator
+or competitor binary was run. Those measurements used one unchanged source
 and executable, verified by hashes; development comparisons are excluded.
 
 The focused set passes 44/44 configurations. The expanded termination/ranking
-group reports 100% tests passed, 0 tests failed out of 1330, with 1271 passes
+group gives 100% tests passed, 0 tests failed out of 1330, with 1271 passes
 and 59 existing skips. No new regression is skipped. All newly added C variants
 compile and execute natively with ASan+UBSan on the 64-bit host: twelve positive
 variants return normally, while the conditional-step and reset controls repeat
@@ -179,6 +185,21 @@ compiles native pthread code and never invokes the verifier; its source is
 unchanged. The second shard reaches 4237/4501 before the required 295-second
 kill deadline, with 4173 passes, 64 skips and no observed failure. There is no
 full-suite pass: 264 configurations remain unverified by these shards. The
-worktree report preserves the per-task table, exact summary lines and limits.
+recorded diagnosis includes per-task evidence and validation limits.
+
+## Orbit-certificate correction validation
+
+The corrected implementation rebuilds successfully. The previous 44 focused
+configurations and four new nonzero-delta configurations pass, 48/48 total.
+The termination/ranking group gives 100% tests passed, 0 tests failed out of
+1334: 1275 pass and 59 existing configurations skip. Both new C variants also
+compile and run with ASan+UBSan, return zero and produce no diagnostics.
+
+Rechecking only the 46 previously proved members of the 80-task sample retains
+all 28 gains and all 18 existing proofs. Each run uses its original data model,
+k-induction, the termination property file, a 120-second wall limit and an
+8 GiB address-space cap, on CPUs 72–79 with at most six processes. The remaining
+34 sampled tasks, the 60 controls and baseline are not rerun for this correction.
+The earlier broad-suite limits above remain unchanged.
 
 Follow-up issues: none

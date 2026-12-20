@@ -971,20 +971,6 @@ static bool strideRank(Loop &loop, PHINode &phi, encode::Term x, encode::Term y,
 }
 } // namespace
 
-// Project a compulsory byte access onto its object-relative offset. A GEP
-// preserves the object and adds modulo the pointer width. An in-bounds byte
-// access cannot have offset UINTPTR_MAX: even the largest object has at most
-// UINTPTR_MAX bytes. This uses the termination property's in-bounds premise,
-// not facts about the byte read, the caller, or other potentially aliased roots.
-// For an odd stride d, inv*d = 1 modulo 2^w, so
-//   inv * (UINTPTR_MAX - offset)
-// falls by one, without wrapping, until that excluded offset is reached.
-// For an even stride, a compulsory window of gcd(d, 2^w) consecutive bytes
-// excludes the highest offset quotient for every invariant low-bit residue.
-// Apply the same rank to that quotient, whose stride is odd.
-// Check the projected transition with the solver; arbitrary values of all
-// other state over-approximate every iteration. Children and callees retain
-// their independent termination obligations in the analysis-stage caller.
 // Short-circuit joins may have a syntactic path to the latch whose boolean
 // PHI is false on exactly that path. Remove the access block and propagate
 // possible boolean values through the remaining acyclic iteration. Unknown
@@ -1047,12 +1033,25 @@ static bool compulsoryAccess(Loop &loop, DominatorTree &dt, BasicBlock *access) 
   return processed == loop.getNumBlocks() && !edges.contains({latch, header});
 }
 
-static bool objectOffsetRank(Loop &loop, DominatorTree &dt,
-                             encode::Encoder &enc, memory::Memory &mem,
-                             RankQuery query) {
+// Structural orbit certificate under termination's in-bounds-access premise.
+// Require a header pointer PHI with one latch, whose incoming value is exactly
+// gep i8 PHI, constK, with nonzero stride d at the pointer/index width. Resets,
+// select/PHI latch values and conditional steps fail that gate. Follow constant
+// byte GEPs from the PHI and require simple byte loads/stores on every backedge
+// covering a consecutive window of g = gcd(d, 2^w) offsets.
+// On an infinite run the same object's offsets are o0 + n*d modulo 2^w.
+// They visit every value in their residue class modulo g. Translating by the
+// window origin preserves this orbit; some iteration places the window start
+// in [2^w-g, 2^w-1]. One required byte then has offset 2^w-1, outside even the
+// largest representable object. Hence an infinite in-bounds run is impossible.
+// No signed-overflow premise is used. Children/callees terminate separately.
+// This returns only a structural result: no rank term or invariant is built
+// or exported, in particular none incorrectly based on the PHI's own offset
+// when the required access/window has a nonzero origin. No solver is involved.
+static bool objectOffsetOrbit(Loop &loop, DominatorTree &dt) {
   auto *latch = loop.getLoopLatch();
   auto &dl = loop.getHeader()->getModule()->getDataLayout();
-  unsigned width = mem.pointerBits();
+  unsigned width = dl.getPointerSizeInBits(0);
   if (!latch || dl.getIndexSizeInBits(0) != width)
     return false;
   DenseMap<BasicBlock *, bool> compulsory;
@@ -1069,7 +1068,7 @@ static bool objectOffsetRank(Loop &loop, DominatorTree &dt,
     APInt stride = index->getValue().sextOrTrunc(width);
     if (stride.isZero())
       continue;
-    unsigned lowBits = stride.countr_zero(), rankWidth = width - lowBits;
+    unsigned lowBits = stride.countr_zero();
     // A block of compulsory accesses can cover the residues skipped by an
     // even stride. Follow only constant byte offsets from this header PHI.
     DenseSet<APInt> accesses;
@@ -1122,35 +1121,7 @@ static bool objectOffsetRank(Loop &loop, DominatorTree &dt,
     }
     if (!covered)
       continue;
-    auto &t = enc.terms();
-    auto freshBits = [&](unsigned bits, const char *name) {
-      auto *type = IntegerType::get(phi.getContext(), bits);
-      auto value = enc.fresh(type, name);
-      return value.isBool() ? t.ite(value, t.bv(1, 1), t.bv(0, 1)) : value;
-    };
-    // Parameterize the offset by the rank through the bijection
-    // offset = UINTPTR_MAX - d*rank. This avoids a dense inverse multiplier
-    // in the solver while covering every possible original offset.
-    auto before = freshBits(rankWidth, "rank.distance");
-    auto last = t.bv(APInt::getAllOnes(rankWidth));
-    auto step = t.bv(stride.lshr(lowBits).zextOrTrunc(rankWidth));
-    auto offset = t.sub(last, t.mul(step, before));
-    auto after = t.sub(before, t.bv(1, rankWidth));
-    auto decodedNext = t.sub(last, t.mul(step, after));
-    auto fullOffset = offset;
-    if (lowBits) {
-      auto residue = freshBits(lowBits, "rank.residue");
-      fullOffset = t.concat(offset, residue);
-      decodedNext = t.concat(decodedNext, residue);
-    }
-    auto actualNext = t.add(fullOffset, t.bv(stride));
-    auto guard = t.lnot(t.eq(offset, last));
-    std::vector<APInt> unused;
-    // Unsigned finite values supply the lower bound, including at loop exit.
-    if (query(t.lnot(t.eq(actualNext, decodedNext)), {}, unused) &&
-        query(t.land(guard, t.ult(before, t.bv(0, rankWidth))), {}, unused) &&
-        query(t.land(guard, t.lnot(t.ult(after, before))), {}, unused))
-      return true;
+    return true;
   }
   return false;
 }
@@ -1161,12 +1132,16 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
                  unsatisfiable, RankingAnalysis *analysis) {
   Function &entry = *target.getHeader()->getParent();
   // This projection needs no caller memory or root-separation assumption.
-  std::unique_ptr<DominatorTree> offsetDT;
+  std::unique_ptr<DominatorTree> ownedDT;
   if (!analysis)
-    offsetDT = std::make_unique<DominatorTree>(entry);
-  if (objectOffsetRank(target, analysis ? analysis->dt : *offsetDT, enc, mem,
-                       unsatisfiable))
+    ownedDT = std::make_unique<DominatorTree>(entry);
+  if (analysis)
+    analysis->objectOrbit = false;
+  if (objectOffsetOrbit(target, analysis ? analysis->dt : *ownedDT)) {
+    if (analysis)
+      analysis->objectOrbit = true;
     return true;
+  }
   // The entry walk assumes argc >= 1 with argv, but C permits zero.
   // If a pointer is unused, rank only from the scalar transition,
   // which leaves argc arbitrary.
@@ -1255,13 +1230,11 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   }
   // Standalone clients may omit a context. The termination prover supplies
   // its own analyses and retains the walk metadata across every loop.
-  std::unique_ptr<DominatorTree> ownedDT;
   std::unique_ptr<LoopInfo> ownedLI;
   std::unique_ptr<TargetLibraryInfoImpl> ownedTLI;
   std::unique_ptr<analysis::Loops> ownedLoops;
   std::unique_ptr<RankingAnalysis> ownedAnalysis;
   if (!analysis) {
-    ownedDT = std::make_unique<DominatorTree>(entry);
     ownedLI = std::make_unique<LoopInfo>(*ownedDT);
     ownedTLI = std::make_unique<TargetLibraryInfoImpl>(entry.getParent()->getTargetTriple());
     ownedLoops = std::make_unique<analysis::Loops>(
