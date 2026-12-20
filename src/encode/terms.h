@@ -87,7 +87,6 @@ private:
     return bits & 1 ? reinterpret_cast<const Constant *>(bits - 1) : nullptr;
   }
   // Null for either kind of local entry.
-  bool isLocal() const { return (bits & 3) != 0; }
   camada::SMTExprRef ref() const {
     return bits & 3 ? camada::SMTExprRef() : std::bit_cast<camada::SMTExprRef>(bits);
   }
@@ -590,7 +589,7 @@ private:
 
   const Node *nodeSlow(const void *id) const;
   const Node *node(const Ref &e) const {
-    if (!e || e.isLocal())
+    if (!e || e.entry())
       return nullptr;
     const void *id = e.id();
     if (!nodeCache.empty()) {

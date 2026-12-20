@@ -14,7 +14,7 @@ On `vmwgfx` SV-COMP tasks (`--unwind 1 --no-unwinding-assertions --property unre
 
 ## Changes
 
-1. **`Terms::node` direct-mapped cache (`src/encode/terms.{h,cpp}`):** Added an 8192-entry (128 KB) direct-mapped `nodeCache` inlined in `Terms::node`, updated on `Terms::make` insertion and freed in `releaseWalkTables()`. Also skipped `nodes` lookup for `Deferred` local terms via `Term::isLocal()`.
+1. **`Terms::node` direct-mapped cache (`src/encode/terms.{h,cpp}`):** Added an 8192-entry (128 KB) direct-mapped `nodeCache` inlined in `Terms::node`, updated on `Terms::make` insertion and freed in `releaseWalkTables()`.
 2. **`Terms::entails` hybrid cache, `entailsNot`, and `entailsFast` (`src/encode/terms.{h,cpp}`, `src/memory/memory.cpp`):**
    - Added zero-allocation `Terms::entailsNot` (using `memoFind` for `Op::Not`) and switched `Memory::side` and guard-splitting sites to it.
    - Replaced the unbounded `DenseMap` `implied` pair table with an 8-slot exact `entailCache` (promoted after 4 hits, with 8-step outer `And`-peeling and zero-sort `DenseSet` intersection for `Or` nodes) backed by a fixed 16384-entry (384 KB) direct-mapped `entailPairCache` for one-shot queries.
