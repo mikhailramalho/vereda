@@ -73,7 +73,7 @@ Term Memory::advance(Term p, Term delta) {
   return preserveNoObject(p, r);
 }
 Term Memory::preserveNoObject(Term p, Term r) {
-  if (hasNoObjectAddresses && r != p && !t.constant(r)) {
+  if (trackGarbage && hasNoObjectAddresses && r != p && !t.constant(r)) {
     Term none = firstPage(p, true);
     if (!t.isFalse(none)) {
       noObjectOf.try_emplace(r.id(), r, none);
@@ -874,7 +874,7 @@ Term Memory::outsideAddress(Term a) {
   // choice made the driver formulas twice as slow to solve.
   t.addConstraint(t.lor(t.eq(a, t.bv(0, ptrBits)), t.uge(a, t.bv(FirstPage, ptrBits))));
   Term r = convertAddress(a);
-  if (!t.constant(r))
+  if (trackGarbage && !t.constant(r))
     firstPageOf.try_emplace(r.id(), r, t.boolean(false));
   return r;
 }
@@ -937,15 +937,17 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 
 Term Memory::fromAddress(Term a) {
   Term r = convertAddress(a);
-  // Decoding searches the exposed objects that exist. Its object-zero arm
-  // is an address the program supplied without an object, independently of
-  // whether the integer was a literal, arithmetic, a choice, or copied bytes.
-  Term none = t.land(t.eq(object(r), t.bv(0, ObjBits)),
-                     t.lnot(t.eq(a, t.bv(0, ptrBits))));
-  hasNoObjectAddresses |= !t.isFalse(none);
-  if (!t.constant(r)) {
-    firstPageOf.try_emplace(r.id(), r, none);
-    noObjectOf.try_emplace(r.id(), r, none);
+  if (trackGarbage) {
+    // Decoding searches the exposed objects that exist. Its object-zero arm
+    // is an address the program supplied without an object, independently of
+    // whether the integer was a literal, arithmetic, a choice, or copied bytes.
+    Term none = t.land(t.eq(object(r), t.bv(0, ObjBits)),
+                       t.lnot(t.eq(a, t.bv(0, ptrBits))));
+    hasNoObjectAddresses |= !t.isFalse(none);
+    if (!t.constant(r)) {
+      firstPageOf.try_emplace(r.id(), r, none);
+      noObjectOf.try_emplace(r.id(), r, none);
+    }
   }
   return r;
 }
@@ -3714,13 +3716,16 @@ void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner) {
         obj = pick ? yes : no;
     }
     Term made = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(t.eq(offset(v), t.bv(0, ptrBits))));
-    // An integer address that names no object keeps
-    // that mark, on the paths where it is one: where an object may lie at
-    // that address, the mark is the condition that none does. One in the
-    // first page needs no mark, as a load decodes it again.
-    Term none = firstPage(v, true);
-    Term madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), t.bv(IntProvenance, ObjBits));
-    noObjectStored |= !t.isFalse(t.land(made, none));
+    Term madeProv = t.bv(IntProvenance, ObjBits);
+    if (trackGarbage && !t.isFalse(made)) {
+      // An integer address that names no object keeps
+      // that mark, on the paths where it is one: where an object may lie at
+      // that address, the mark is the condition that none does. One in the
+      // first page needs no mark, as a load decodes it again.
+      Term none = firstPage(v, true);
+      madeProv = t.ite(none, t.bv(NoObjectProvenance, ObjBits), madeProv);
+      noObjectStored |= !t.isFalse(t.land(made, none));
+    }
     Term bits = obj == object(v) ? address(v) : t.add(base(obj), offset(v));
     storeBytes(st, p, bits, t.ite(made, madeProv, obj));
     return;
@@ -3966,7 +3971,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         return mayBe(obj, v) ? t.eq(obj, t.bv(v, ObjBits)) : t.boolean(false);
       };
       Term env = is(EnvProvenance), a = bits;
-      Term noObject = is(NoObjectProvenance);
+      Term noObject = trackGarbage ? is(NoObjectProvenance) : t.boolean(false);
       Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
@@ -3991,10 +3996,10 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // A low address read from integer or environment bytes is invalid
       // only when it decodes to no object. A stored heap pointer already
       // carries its provenance.
-      if (!t.constant(r)) {
+      if (trackGarbage && !t.constant(r)) {
+        bool hasInt = mayBe(obj, IntProvenance);
         Term low = t.boolean(false);
-        if (mayBe(obj, IntProvenance) || mayBe(obj, EnvProvenance) ||
-            mayBe(obj, GarbageProvenance))
+        if (hasInt || !t.isFalse(env) || mayBe(obj, GarbageProvenance))
           low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
         // A stored address that named no object names one now if an object
@@ -4013,7 +4018,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         // bytes stay an integer's and decode again, and keeping it out of
         // noObjectOf keeps the stored provenance of programs with none of
         // them constant. Environment and runtime bytes stay open-world.
-        if (conv && mayBe(obj, IntProvenance))
+        if (conv && hasInt)
           none = t.lor(none, t.land(t.land(t.eq(obj, t.bv(IntProvenance, ObjBits)),
                                            t.uge(bits, t.bv(FirstPage, ptrBits))),
                                     decoded));
