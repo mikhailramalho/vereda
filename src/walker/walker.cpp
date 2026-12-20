@@ -5674,6 +5674,322 @@ private:
     return audited[&f] = true;
   }
 
+  // This deliberately small domain admits only a single scalar path. Every
+  // operation is total at its original bit width; no overflow premise is
+  // borrowed from the termination ranking proof.
+  DenseSet<const Loop *> recurrentSetsTried;
+  void recurrentSet(Loop *loop, Term reached, ArrayRef<Term> phis) {
+    if (!recurrentSetsTried.insert(loop).second || !loop->getSubLoops().empty())
+      return;
+    auto bindings = enc.markBindings();
+    auto facts = std::exchange(enc.facts, {});
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(bindings);
+      enc.facts = std::move(facts);
+    });
+    DenseMap<Value *, Term> env, roots;
+    SmallVector<Term, 4> predicates;
+    SmallVector<APInt, 4> constants;
+    SmallVector<Value *> variables;
+    SmallVector<Term> actual;
+    unsigned index = 0;
+    auto root = [&](Value *v, Term value) {
+      Term x = enc.fresh(v->getType(), "recurrent.set");
+      env[v] = roots[v] = x;
+      enc.bind(v, x);
+      variables.push_back(v);
+      actual.push_back(value);
+      return x;
+    };
+    for (auto &phi : loop->getHeader()->phis()) {
+      if (!phi.getType()->isIntegerTy() || phi.getType()->isIntegerTy(1))
+        return;
+      root(&phi, phis[index++]);
+    }
+    std::function<Term(Value *)> get = [&](Value *v) -> Term {
+      if (auto *c = dyn_cast<ConstantInt>(v))
+        return c->getType()->isIntegerTy(1) ? t.boolean(!c->isZero()) : t.bv(c->getValue());
+      if (auto it = env.find(v); it != env.end())
+        return it->second;
+      if (!v->getType()->isIntegerTy() || !loop->isLoopInvariant(v))
+        return {};
+      Term value = enc.bound(v);
+      if (!value)
+        return {};
+      return root(v, value);
+    };
+    auto encodeScalar = [&](Instruction &i) -> bool {
+      if (auto *call = dyn_cast<CallInst>(&i)) {
+        Function *fn = ir::calledFunction(*call);
+        if (!fn || !fn->isDeclaration() || !call->arg_empty() ||
+            !fn->getName().starts_with("__VERIFIER_nondet_") ||
+            !call->getType()->isIntegerTy() || call->getType() != fn->getReturnType() ||
+            !fn->arg_empty() ||
+            call->getCallingConv() != CallingConv::C || fn->getCallingConv() != CallingConv::C ||
+            call->hasPoisonGeneratingAnnotations() || call->hasOperandBundles() ||
+            call->doesNotReturn() || fn->doesNotReturn())
+          return false;
+        // A fresh frozen parameter describes a constant input strategy. The
+        // reachability query chooses its value; closure holds for every value
+        // admitted by the candidate. This is never a program-defined function.
+        root(call, enc.fresh(call->getType(), "recurrent.input"));
+        return true;
+      }
+      if (!i.getType()->isIntegerTy() || i.hasPoisonGeneratingFlags())
+        return false;
+      switch (i.getOpcode()) {
+      case Instruction::Add:
+      case Instruction::Sub:
+      case Instruction::Mul:
+      case Instruction::And:
+      case Instruction::Or:
+      case Instruction::Xor:
+      case Instruction::ICmp:
+      case Instruction::Select:
+      case Instruction::Trunc:
+      case Instruction::ZExt:
+      case Instruction::SExt:
+        break;
+      default:
+        return false;
+      }
+      for (Value *v : i.operands()) {
+        if (auto *c = dyn_cast<ConstantInt>(v);
+            c && !c->getType()->isIntegerTy(1) && constants.size() < 16 &&
+            !any_of(constants, [&](const APInt &old) {
+              return old.getBitWidth() == c->getBitWidth() && old == c->getValue();
+            }))
+          constants.push_back(c->getValue());
+        if (!get(v))
+          return false;
+      }
+      // Use exactly the ordinary walk's instruction semantics, with fresh
+      // roots and no path facts. Only total scalar operations reach here.
+      enc.encode(i);
+      env[&i] = enc.bound(&i);
+      if (isa<ICmpInst>(i))
+        predicates.push_back(env[&i]);
+
+      return true;
+    };
+    Term path = t.boolean(true);
+    BasicBlock *bb = loop->getHeader(), *latch = nullptr, *previous = nullptr;
+    SmallPtrSet<BasicBlock *, 8> visited;
+    while (visited.insert(bb).second) {
+      for (Instruction &i : *bb) {
+        if (isa<PHINode>(i)) {
+          if (!env.count(&i)) {
+            auto &phi = cast<PHINode>(i);
+            if (!previous || phi.getBasicBlockIndex(previous) < 0)
+              return;
+            Term value = get(phi.getIncomingValueForBlock(previous));
+            if (!value)
+              return;
+            env[&i] = value;
+            enc.bind(&i, value);
+          }
+          continue;
+        }
+        if (i.isTerminator())
+          break;
+        if (!encodeScalar(i))
+          return;
+      }
+      BasicBlock *next;
+      if (auto *br = dyn_cast<UncondBrInst>(bb->getTerminator()))
+        next = br->getSuccessor(0);
+      else if (auto *br = dyn_cast<CondBrInst>(bb->getTerminator())) {
+        bool a = loop->contains(br->getSuccessor(0));
+        bool b = loop->contains(br->getSuccessor(1));
+        Term condition = get(br->getCondition());
+        if (!condition)
+          return;
+        if (t.isTrue(condition) || t.isFalse(condition)) {
+          next = br->getSuccessor(t.isFalse(condition));
+          if (!loop->contains(next))
+            return;
+        } else if (a && b) {
+          // Encode both total scalar arms and merge their simultaneous phis.
+          // Untaken expressions have no side effects or poison.
+          BasicBlock *left = br->getSuccessor(0), *right = br->getSuccessor(1);
+          if (left == right || left == loop->getHeader() || right == loop->getHeader() ||
+              visited.contains(left) || visited.contains(right))
+            return;
+          auto armTarget = [](BasicBlock *block) -> BasicBlock * {
+            auto *jump = dyn_cast<UncondBrInst>(block->getTerminator());
+            return jump ? jump->getSuccessor(0) : nullptr;
+          };
+          BasicBlock *join = nullptr, *predLeft = bb, *predRight = bb;
+          if (armTarget(left) == right) {
+            join = right;
+            predLeft = left;
+          } else if (armTarget(right) == left) {
+            join = left;
+            predRight = right;
+          } else if (armTarget(left) && armTarget(left) == armTarget(right)) {
+            join = armTarget(left);
+            predLeft = left;
+            predRight = right;
+          }
+          if (!join || join == loop->getHeader() || !loop->contains(join) || visited.contains(join))
+            return;
+          auto encodeArm = [&](BasicBlock *arm) {
+            if (arm == join)
+              return true;
+            if (visited.contains(arm) || !arm->phis().empty())
+              return false;
+            for (Instruction &inst : *arm)
+              if (!inst.isTerminator() && !encodeScalar(inst))
+                return false;
+            visited.insert(arm);
+            return true;
+          };
+          if (!encodeArm(left) || !encodeArm(right))
+            return;
+          SmallVector<std::pair<PHINode *, Term>> selected;
+          for (auto &phi : join->phis()) {
+            if (!phi.getType()->isIntegerTy())
+              return;
+            Term x = get(phi.getIncomingValueForBlock(predLeft));
+            Term y = get(phi.getIncomingValueForBlock(predRight));
+            if (!x || !y)
+              return;
+            selected.push_back({&phi, t.ite(condition, x, y)});
+          }
+          for (auto [phi, value] : selected) {
+            env[phi] = value;
+            enc.bind(phi, value);
+          }
+          next = join;
+        } else {
+          if (!a && !b)
+            return;
+          path = t.land(path, a ? condition : t.lnot(condition));
+          next = br->getSuccessor(a ? 0 : 1);
+        }
+      } else
+        return;
+      if (next == loop->getHeader()) {
+        latch = bb;
+        break;
+      }
+      if (!loop->contains(next))
+        return;
+      previous = bb;
+      bb = next;
+    }
+    if (!latch)
+      return;
+    for (auto &phi : loop->getHeader()->phis())
+      if (!get(phi.getIncomingValueForBlock(latch)))
+        return;
+    if (variables.size() > 16)
+      return;
+    SmallVector<Term> before, after;
+    for (Value *v : variables) {
+      before.push_back(roots.lookup(v));
+      auto *phi = dyn_cast<PHINode>(v);
+      Term value = phi && phi->getParent() == loop->getHeader()
+                       ? get(phi->getIncomingValueForBlock(latch)) : roots.lookup(v);
+      if (!value)
+        return;
+      after.push_back(value);
+    }
+    // Fresh temporary symbols make substitution simultaneous even when two
+    // phis exchange values. They never enter a global constraint.
+    auto replace = [&](Term formula, ArrayRef<Term> values) {
+      SmallVector<Term> temps;
+      for (unsigned j = 0; j < before.size(); ++j) {
+        temps.push_back(enc.fresh(variables[j]->getType(), "recurrent.rename"));
+        formula = t.substitute(formula, before[j], temps.back());
+      }
+      for (unsigned j = 0; j < before.size(); ++j)
+        formula = t.substitute(formula, temps[j], values[j]);
+      return formula;
+    };
+    SmallVector<Term> candidates{path};
+    for (unsigned a = 0; a < before.size(); ++a)
+      for (unsigned b = a+1; b < before.size(); ++b)
+        if (before[a].isBV() && before[b].isBV())
+          candidates.push_back(t.land(path, t.lnot(t.eq(t.extract(before[a],0,0),
+                                                       t.extract(before[b],0,0)))));
+    for (Term value : before) {
+      if (!value.isBV())
+        continue;
+      for (unsigned bits = 1; bits <= std::min(5u, value.width()); ++bits) {
+        Term zero = t.eq(t.extract(value,bits-1,0), t.bv(0,bits));
+        candidates.push_back(t.land(path, zero));
+        candidates.push_back(t.land(path, t.lnot(zero)));
+      }
+    }
+    // A reset counter remains below its reset threshold, while the target
+    // can lie above it. These are proposals; closure still checks every bit.
+    for (const APInt &constant : constants) {
+      if (constant.isZero())
+        continue;
+      for (unsigned a = 0; a < before.size(); ++a)
+        for (unsigned b = 0; b < before.size(); ++b)
+          if (a != b && before[a].isBV() && before[b].isBV() &&
+              before[a].width() == constant.getBitWidth() &&
+              before[b].width() == constant.getBitWidth()) {
+            Term bound = t.bv(constant);
+            candidates.push_back(t.land(path, t.land(t.ult(before[a], bound),
+                                                    t.ule(bound, before[b]))));
+            candidates.push_back(t.land(path, t.land(t.ule(before[a], bound),
+                                                    t.ult(bound, before[b]))));
+          }
+    }
+    // Preserve the exact signedness and strictness of invariant loop tests,
+    // including comparisons canonicalized from n >= 8 into n > 7.
+    size_t guarded = candidates.size();
+    for (Term predicate : predicates) {
+      if (replace(predicate, after) != predicate)
+        predicate = replace(predicate, after);
+      if (t.isTrue(predicate) || t.isFalse(predicate) || replace(predicate, after) != predicate)
+        continue;
+      for (size_t k = 0; k < guarded && candidates.size() + 2 <= 128; ++k) {
+        candidates.push_back(t.land(candidates[k], predicate));
+        candidates.push_back(t.land(candidates[k], t.lnot(predicate)));
+      }
+    }
+    // A loop-invariant step can select a closed subset of the inputs, e.g.
+    // x += step with an even step. These predicates are checked with the
+    // candidate, rather than assumed from a few observed iterations.
+    size_t initial = candidates.size();
+    for (unsigned j = 0; j < before.size(); ++j) {
+      if (before[j] != after[j])
+        continue;
+      if (!before[j].isBV()) {
+        for (size_t k = 0; k < initial && candidates.size() + 2 <= 128; ++k) {
+          candidates.push_back(t.land(candidates[k], before[j]));
+          candidates.push_back(t.land(candidates[k], t.lnot(before[j])));
+        }
+        continue;
+      }
+      for (size_t k = 0; k < initial && candidates.size() < 128; ++k) {
+        candidates.push_back(t.land(candidates[k], t.eq(t.extract(before[j],0,0), t.bv(0,1))));
+        for (const APInt &constant : constants)
+          if (constant.getBitWidth() == before[j].width() && candidates.size() + 3 <= 128) {
+            candidates.push_back(t.land(candidates[k], t.eq(before[j], t.bv(constant))));
+            candidates.push_back(t.land(candidates[k], t.ult(before[j], t.bv(constant))));
+            candidates.push_back(t.land(candidates[k], t.ule(t.bv(constant), before[j])));
+          }
+      }
+    }
+    for (Term candidate : candidates) {
+      Term bad = t.land(candidate, t.lnot(replace(candidate, after)));
+      // These fresh roots are disjoint from all reachable-walk constraints.
+      // A later SAT reachability claim also proves those constraints consistent.
+      auto answer = encode::checked(s, s.checkSatAssuming({t.solverTerm(bad)}));
+      if (answer != camada::CheckResult::UNSAT)
+        continue;
+      static const char setClaim = 0;
+      claim(checks::Property::NonTermination, loopLocation(loop),
+            "reachable closed recurrent set", "", 0,
+            t.land(reached, replace(candidate, actual)), {loop, &setClaim});
+    }
+  }
+
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
                       std::vector<Term> *equalities = nullptr) {
     Term reached = anyGuard(arrivals);
@@ -5704,6 +6020,9 @@ private:
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
+    if (!equalities && opts.property == Property::Termination &&
+        stack.front()->hasFnAttribute("vereda.recurrent.registers"))
+      recurrentSet(l, reached, phis);
     if (state.phis.empty())
       state.phis = phis;
     // Replay only depends on what a step can read. Simple-path pruning

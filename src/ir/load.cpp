@@ -5305,6 +5305,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   for (Instruction &inst : instructions(f)) {
     site = &inst;
     if (inst.hasPoisonGeneratingAnnotations() &&
+        !recurrentBooleanLoad(inst) &&
         !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
         !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
         !(checkedArithmetic && canCheckOverflow(inst)))

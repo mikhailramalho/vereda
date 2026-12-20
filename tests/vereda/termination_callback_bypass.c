@@ -1,6 +1,6 @@
 // RUN: -m32 --property termination --unwind 2
 // RUN: -m64 --property termination --incremental-bmc --k-induction
-// EXPECT: repeated loop-header state
+// EXPECT: (repeated loop-header state|reachable closed recurrent set)
 // EXPECT: ^VERIFICATION FAILED$
 // Repeatedly bypassing the callback is a concrete infinite execution.
 extern int __VERIFIER_nondet_int(void);

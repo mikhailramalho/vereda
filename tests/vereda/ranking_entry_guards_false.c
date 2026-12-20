@@ -1,7 +1,8 @@
 // RUN: -m32 -DCASE=3 --property termination --max-k-step 2
 // RUN: -m64 -DCASE=3 --property termination --max-k-step 2
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
+// k=1, x=0, and y=4 reach a loop over multiples of four, avoiding ULONG_MAX.
 extern long __VERIFIER_nondet_long(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {
