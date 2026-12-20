@@ -2301,6 +2301,12 @@ static int run(int argc, char **argv) {
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
+  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+      vereda::analysis::protocolRaceInvariant(*fn)) {
+    results();
+    outs() << "\nProtocol invariant excludes every conflicting access pair\n\n";
+    return finish(successful());
+  }
   std::unique_ptr<Module> rankingModule;
   Function *rankingEntry = fn;
   bool totalSynchronization = true;
