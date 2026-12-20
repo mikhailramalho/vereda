@@ -4644,6 +4644,8 @@ private:
         continue;
       }
       if (mayHoldAddress(other)) {
+        if (pointerDifference(u))
+          continue;
         const Value *x = addressRoot(v), *y = addressRoot(other);
         if ((opcode == Instruction::Sub || opcode == Instruction::ICmp) && x && y &&
             sameObject(x, y))
@@ -4679,6 +4681,16 @@ private:
             work.push_back(op);
     }
     return false;
+  }
+  // A C pointer subtraction, as clang emits it: the difference of two
+  // pointers into different objects is undefined (C17 6.5.6p9), so it is
+  // taken as one within an object and observes no layout. Vereda does not
+  // check that the two pointers share an object (#2275). An integer
+  // difference of two converted addresses is defined and still counts.
+  static bool pointerDifference(const User *u) {
+    auto *sub = dyn_cast<BinaryOperator>(u);
+    return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
+           isa<PtrToIntOperator>(sub->getOperand(0)) && isa<PtrToIntOperator>(sub->getOperand(1));
   }
   bool unobservedAddress(const User *cast) {
     SmallPtrSet<const Value *, 8> seen;

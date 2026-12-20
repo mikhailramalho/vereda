@@ -18,8 +18,9 @@ passes it to `Memory::allocate` (`Memory::observing`, stored as
 through casts, getelementptrs, phis, selects, defined calls and their
 returns (as `exposed` follows it), reaches:
 
-- a ptrtoint whose integer does more than offsets and masks, a same-object
-  difference or compare, a compare with a constant below the first page,
+- a ptrtoint whose integer does more than offsets and masks, a C pointer
+  subtraction (see the assumption below), a same-object integer difference
+  or compare, a compare with a constant below the first page,
   passing to a defined function that uses it so, to a C library model, to an
   external Vereda knows nothing of (its result is unconstrained whatever it
   gets) or to a call the walk ends at (a Rust panic or exit), a store into a
@@ -55,6 +56,15 @@ only heap blocks of the low layout lie (two such compares on two blocks
 could tell their order). Counting the first made every escaping object in a
 list program observed; the last is how the Linux driver harnesses test for
 error pointers.
+
+The predicate assumes something Vereda does not check: a C pointer
+subtraction (clang's `sub.ptr.sub` of two converted pointers) is a
+difference within one object, as C17 6.5.6p9 makes the subtraction of
+pointers into different objects undefined. Such a difference therefore
+observes no layout, whatever the pointers. A program that subtracts pointers
+into two objects gets the answer of the gapped chain rather than of every
+layout. An integer difference of two converted addresses is defined and
+still counts.
 
 ## Layout and recovery
 
@@ -130,26 +140,26 @@ pointer, so its escaping objects are observed.
 
 The twelve tests #2228's bench flagged, one run each (wall, peak memory):
 `rust_heap_assert`, `rust_heap_safe`, `mem_uintptr_choice_false`, both
-`05_pfscan` and `04_bzip2smp` are back at main's time and memory, and
-`kinduction_heap_format_delayed` is within half a second. Five stay slower,
+`05_pfscan`, `04_bzip2smp`, `kinduction_heap_format_delayed` and both
+`mem_roundtrip_table` tests (whose `p - &g0` the pointer-subtraction
+assumption covers) are back at main's time and memory. Three stay slower,
 each for an observation the predicate cannot rule out statically:
 
 | test | main | this change | why |
 |---|---|---|---|
-| mem_roundtrip_table_fail | 1.9 s, 93 MB | 8.4 s, 196 MB | `p - &g0` with p loaded from a table |
-| mem_roundtrip_table_safe | 2.9 s, 94 MB | 10.9 s, 203 MB | the same |
-| 23_picosat | 1.8 s, 104 MB | 7.0 s, 404 MB | a tagged pointer's address used as an index |
-| rust_string_vec_zeroed_assert | 0.9 s, 63 MB | 2.7 s, 294 MB | `copy_nonoverlapping`'s precondition orders a loaded pointer |
-| rust_vec_push_i32 | 2.1 s, 129 MB | 5.6 s, 489 MB | a `Result` read through integer bytes stored by an out-parameter |
+| 23_picosat | 1.8 s, 104 MB | 6.5 s, 409 MB | a tagged pointer's address used as an index |
+| rust_string_vec_zeroed_assert | 0.9 s, 63 MB | 2.5 s, 294 MB | `copy_nonoverlapping`'s precondition orders a loaded pointer |
+| rust_vec_push_i32 | 2.1 s, 129 MB | 4.8 s, 490 MB | a `Result` read through integer bytes stored by an out-parameter |
 
 The 151 tasks the sequential k-induction BenchExec run of #2228 lost, at 60 s
-each: this change solves 70; main solves 34 more of them at that limit, and
-neither solves the other 47 (they need longer). Most of the 34 are Linux
-drivers and C++ vectors that subtract two pointers loaded from a structure
-(`skb_headroom`, a vector's `end - begin`), where C makes a difference between
-two objects undefined but the predicate does not assume that; the rest
-compare loaded pointers with function addresses where the module makes up
-addresses, or order the arguments of a hand-written `memcpy`. None gives a
-wrong verdict.
+each: main solves 110 and this change 81, with no wrong verdict on either
+side. The rest need longer than 60 s on both. Of the tasks main solves and
+this change does not, most are Linux drivers in which a pointer the module
+cannot attribute is compared with a function or a global's address where the
+module makes up addresses, or whose address goes through arithmetic with
+non-constant integers (the driver harnesses' `ldv_ptr_err` returns
+`2012 - ptr`); the others order the arguments of a hand-written `memcpy`
+(aws-c-common); two C++ programs (cir2c-esbmc) were not
+analysed.
 
-Follow-up issues: none
+Follow-up issues: #2275
