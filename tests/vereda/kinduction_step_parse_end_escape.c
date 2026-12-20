@@ -1,7 +1,7 @@
 // RUN: --property unreach-call -m32 --k-induction --max-k-step 3
 // RUN: --property unreach-call -m64 --k-induction --max-k-step 3
-// EXPECT: k-induction with allocation in the loop or its calls: parse: e
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 #include <stdlib.h>
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

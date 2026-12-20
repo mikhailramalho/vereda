@@ -2,8 +2,9 @@
 // section 4.4). A pointer is one bitvector: a 32-bit object id above a
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
-// Each symbolic base is above the previous object's one-past address in
-// its range. Addresses matter only for ptrtoint,
+// Fresh symbolic bases follow the previous object's one-past address in
+// their range. Reused heap and stack extents instead exclude live objects.
+// Addresses matter only for ptrtoint,
 // inttoptr, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
@@ -203,6 +204,14 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // Arbitrary-state walks admitting captured callee locals also admit stack
+  // address reuse. Identities remain fresh even when physical extents overlap
+  // expired stack storage. allocate receives that path's lifetime state.
+  bool reuseStack = false;
+  // A replacement can be reached through a saved address only after an
+  // exposed local ends, or from a captured generation in an arbitrary header.
+  bool exposeReusedStack = false;
+  bool stackMayHaveExpired() const { return expiredStack; }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -407,7 +416,7 @@ public:
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
                    llvm::ArrayRef<HeaderRange> ranges = {},
                    llvm::ArrayRef<HeaderStore> stores = {},
-                   llvm::ArrayRef<encode::Term> callSources = {});
+                   llvm::ArrayRef<encode::Term> callSources = {}, unsigned stackSites = 0);
   encode::Term headerPointer();
   // Forget summary contents before a bulk observation. Bytes and provenance
   // may describe any generation; concrete object contents remain intact.
@@ -734,6 +743,8 @@ private:
   const llvm::DataLayout &dl;
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
+  bool expiredStack = false;
+  bool expiredExposedStack = false;
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes

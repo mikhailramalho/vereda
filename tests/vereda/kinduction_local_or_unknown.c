@@ -1,6 +1,6 @@
 // RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 3
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: k-induction with allocation in the loop or its calls
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned long saved;

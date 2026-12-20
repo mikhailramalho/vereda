@@ -1239,7 +1239,10 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
   SmallVector<const StoreInst *, 8> stores;
   SmallSetVector<const Value *, 4> arguments;
   auto scan = [&](const Instruction &i) {
-    if (auto *s = dyn_cast<StoreInst>(&i)) {
+    if (auto *a = dyn_cast<AllocaInst>(&i)) {
+      if (a->getFunction() != owner && !framePrivateLocal(a))
+        writes.stackSites.insert(a);
+    } else if (auto *s = dyn_cast<StoreInst>(&i)) {
       if (selfByteCopy(*s))
         return;
       stores.push_back(s);

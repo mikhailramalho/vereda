@@ -4481,6 +4481,14 @@ private:
     return it->second;
   }
 
+  // Address bytes can outlive a call without capturing pointer provenance.
+  bool capturedStackLocal(const AllocaInst &a) {
+    auto [it, first] = stackCaptures.try_emplace(&a, true);
+    if (first)
+      it->second = !analysis::framePrivateLocal(&a);
+    return it->second;
+  }
+
   // Whether the walk follows local a's life (llvm.lifetime): ir found an
   // access to it that may come after its end (keepExpiredLocals), or its
   // address, or one into it, goes somewhere it can outlive the local (a
@@ -5135,7 +5143,7 @@ private:
       // An arbitrary header pointer can name even an unexposed array
       // at any byte offset. Keep the source storage intact for those
       // indirect reads and writes throughout the inductive step.
-      if (opts.induction)
+      if (opts.induction || mem.exposeReusedStack)
         return;
       if (const FieldLayout *fields = fieldLayout(v, dl))
         mem.ownFields(st, p, fields->stride, fields->fields);
@@ -5854,16 +5862,23 @@ private:
       // address nor its provenance leaves the call (only unobserved
       // private links, ignored arguments, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
-      // it. Dynamic allocas,
-      // those of the loop's own function and captured ones remain refused.
+      // it. Captured call locals instead need a dead summary for earlier
+      // calls and physical address reuse between concrete activations. A
+      // symbolic size is supported when the instruction executes at most
+      // once per call. Loop-owned allocations remain refused.
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
                analysis::framePrivateLocal(a);
       };
-      if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
-        throw Unsupported("k-induction with allocation in the loop or its calls: " +
-                          f.getName().str() + ": " + i.getName().str());
+      if (inside && isa<AllocaInst>(i) && !privateLocal(&i)) {
+        auto &a = cast<AllocaInst>(i);
+        if (!body || local || threads || mutexOnly)
+          throw Unsupported("k-induction with allocation in the loop or its calls: " +
+                            f.getName().str() + ": " + i.getName().str());
+        mem.reuseStack = true;
+        mem.exposeReusedStack |= capturedStackLocal(a);
+      }
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
@@ -5879,7 +5894,8 @@ private:
       if (inside) {
         if (isa<LifetimeIntrinsic>(c)) {
           const Value *v = c->getArgOperand(0);
-          if (privateLocal(v))
+          if (privateLocal(v) || (body && isa<AllocaInst>(v) &&
+                                  (cast<AllocaInst>(v)->isStaticAlloca() || !local)))
             continue;
           // In the loop's own frame the allocation survives the backedge.
           // Admit only private storage whose markers leave both lifetime
@@ -5900,7 +5916,7 @@ private:
       }
       // Memory effects, including external calls and allocations, belong
       // to headerWrites. This walk only bounds the call/loop structure and
-      // excludes stack generations and implicit state we cannot project.
+      // excludes frame structures and implicit state we cannot project.
       if (callee->isDeclaration()) {
         bool privateVaList = (callee->getIntrinsicID() == Intrinsic::vastart ||
                               callee->getIntrinsicID() == Intrinsic::vaend ||
@@ -8542,7 +8558,7 @@ private:
     };
     SmallVector<memory::Memory::HeaderRange, 4> ranges;
     bool fixed = !writes.external && !writes.releases && writes.sites.empty() &&
-                 !opts.uninitCheck;
+                 writes.stackSites.empty() && !opts.uninitCheck;
     for (auto [base, offset, bytes] : writes.ranges) {
       auto p = binding(base);
       if (!p) {
@@ -8595,7 +8611,7 @@ private:
     SmallVector<Term, 8> closure;
     SmallVector<Term, 4> sources;
     if (writes.external && !writes.unknown && !writes.addsEdges &&
-        writes.sites.empty() && !mem.hasHistory()) {
+        writes.sites.empty() && writes.stackSites.empty() && !mem.hasHistory()) {
       SmallVector<Term, 8> args{mem.outside()};
       for (auto *g : externs)
         args.push_back(mem.global(g));
@@ -8667,8 +8683,11 @@ private:
     if (historySites.size() > mem.historyCount())
       historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
-                                   writes.releases, slots, ranges, stores, sources);
+                                   writes.releases, slots, ranges, stores, sources,
+                                   writes.stackSites.size());
     for (const CallBase *site : writes.sites)
+      historySites.push_back(site);
+    for (const AllocaInst *site : writes.stackSites)
       historySites.push_back(site);
     bool fixedArguments = sources.empty() && stores.empty();
     if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)
@@ -9846,6 +9865,14 @@ private:
           // covered observations. Once a first hypothesis needs an uncovered
           // identity, continuing the walk cannot make the step usable.
           if (tr && opts.induction == 1 && assumingIteration &&
+              !tr->missingHistory && std::getenv("VEREDA_TRACE_QUERIES")) {
+            auto loc = ir::location(inst);
+            util::info() << "Historical coverage query: " << inst.getOpcodeName()
+                         << " in " << loc.function << " line " << loc.line << "\n";
+            inst.print(util::info());
+            util::info() << "\n";
+          }
+          if (tr && opts.induction == 1 && assumingIteration &&
               !tr->missingHistory && !unreachable(missed)) {
             tr->missingHistory = true;
             if (incremental)
@@ -10978,7 +11005,10 @@ private:
         bool shared = a && sharedSites.contains(a);
         if (shared && name.starts_with("llvm.lifetime.end"))
           endStack(enc.value(a), guard);
-        if (!shared && (!accessChecked() || !a || !mortal(*a)))
+        bool reusableStack = opts.induction && mem.reuseStack;
+        bool captured = a && !threads && !mutexOnly && capturedStackLocal(*a);
+        if (!shared && (!a || (!reusableStack && !captured &&
+                               (!accessChecked() || !mortal(*a)))))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -13983,7 +14013,15 @@ private:
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
-    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    bool captured = !threads && !mutexOnly && capturedStackLocal(a);
+    // Exact prefixes need reuse too: otherwise a finite native counterexample
+    // comparing two calls' saved addresses can become a complete-unwinding TRUE.
+    // Before any tracked stack lifetime ends, ordinary placement suffices.
+    bool dynamicCallLocal = !a.isStaticAlloca() && stack.size() > 1;
+    mem.reuseStack |= !threads && !mutexOnly &&
+                      (dynamicCallLocal || mem.stackMayHaveExpired());
+    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a),
+                          memory::Memory::Kind::Stack, &st);
     if (threads || mutexOnly) collectSyncFields(a.getAllocatedType(), p);
     if (threads && sharedSites.contains(&a)) {
       sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
@@ -14007,7 +14045,10 @@ private:
     enc.bind(&a, p);
     if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
-    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) || (accessChecked() && mortal(a)))
+    // Address-only escapes need no provenance lifetime checks in the base,
+    // but their extents must become reusable when a step call returns too.
+    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
+        mem.reuseStack || captured || (accessChecked() && mortal(a)))
       frame.locals.push_back(p);
   }
 
@@ -15240,6 +15281,7 @@ private:
   FunctionInfo *proofInfo = nullptr;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
+  DenseMap<const AllocaInst *, bool> stackCaptures;
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
   DenseMap<const Instruction *, bool> renewing; // renews, per lifetime.start
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function

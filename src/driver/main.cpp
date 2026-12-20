@@ -1006,6 +1006,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+      stepInfo() << "Walking inductive step k = " << k << "\n";
+      outs().flush();
       vereda::util::Stopwatch walkTime;
       // An inner loop may fold past the current depth. When it reaches
       // the next base bound, let the reachable walk catch up. Give the
@@ -1023,7 +1025,15 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // advance it again. Only a terminal base verdict cancels the step.
       SmallPtrSet<const Instruction *, 16> historical;
       auto onHistory = [&](const Instruction *load) {
-        if (historical.insert(load).second && advanceBase(BaseYield::History))
+        if (!historical.insert(load).second)
+          return;
+        if (std::getenv("VEREDA_TRACE_QUERIES")) {
+          auto loc = vereda::ir::location(*load);
+          stepInfo() << "Historical load site: " << historical.size() << " in "
+                     << loc.function << " line " << loc.line << "\n";
+          outs().flush();
+        }
+        if (advanceBase(BaseYield::History))
           throw BaseFinished{};
       };
       Error e = yieldAt ? state.walk->advance(k, onFold, onHistory) : state.walk->advance(k);
@@ -1036,7 +1046,9 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       stepInfo() << "Inductive step walk time: " << walkTime.elapsed() << " ("
              << state.checks.size() << " checks, " << state.encoder->symbolCount()
-             << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+             << " symbols, " << state.memory->objectCount() << " objects, "
+             << state.memory->historyCount() << " historical objects, peak memory "
+             << vereda::util::peakMemory() << ")\n";
       if (state.transition.missingHistory && !dumpSMTOnly && !dumpSMTToo) {
         stepInfo() << "Inductive step k = " << k << " inconclusive (historical allocation)\n";
         return false;
@@ -1565,18 +1577,24 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
   bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver);
   progress((state->resumable() ? "Resuming " : "Walking ") + entry);
+  if (std::getenv("VEREDA_TRACE_QUERIES")) {
+    info() << "Base walk bound = " << bound << "\n";
+    outs().flush();
+  }
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
   auto &checks = state->checks;
   auto &trace = state->trace;
   unsigned symbols = 0;
+  size_t objects = 0, historicalObjects = 0;
   // Peak memory after the walk covers the walker and the terms it built;
   // the growth during solving is the solver's search. Printed also for a
   // walk that fails, so its time shows in the log.
   auto walked = [&] {
     info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
            << (checks.size() == 1 ? " check, " : " checks, ") << symbols
-           << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+           << " symbols, " << objects << " objects, " << historicalObjects
+           << " historical objects, peak memory " << vereda::util::peakMemory() << ")\n";
   };
   {
     auto &enc = *state->encoder;
@@ -1635,6 +1653,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     Error e = state->walk ? state->walk->advance(bound)
                           : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
+    objects = memory.objectCount();
+    historicalObjects = memory.historyCount();
     if (e) {
       walked();
       if (floatInput) {

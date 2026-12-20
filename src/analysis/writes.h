@@ -21,6 +21,10 @@ struct HeaderWrites {
   llvm::SmallSetVector<const llvm::Value *, 4> roots;
   llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
   llvm::SmallSetVector<const llvm::CallBase *, 2> modifiedSites;
+  // Captured locals of descendant calls. Admission excludes allocation
+  // instructions in their own loops. Each prior activation has
+  // returned at the header; the summary identities are permanently dead.
+  llvm::SmallSetVector<const llvm::AllocaInst *, 2> stackSites;
   // Speculative invariant pointer loads. All their sources must be
   // disjoint from the final destination union, including their own targets.
   struct Slot {

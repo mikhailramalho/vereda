@@ -564,4 +564,78 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // Stack identities stay fresh across physical reuse, including overlap at
+  // different offsets and sizes. Live ancestors still exclude the extent.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    auto local = [&](unsigned size) {
+      return mem.allocate(t.bv(size, bits), 8, t.boolean(true), true,
+                          Memory::Kind::Stack, &st);
+    };
+    auto check = [&](Term condition, camada::CheckResult result) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(condition)}) == result);
+    };
+    Term ancestor = local(64), old = local(64);
+    Term ancestorBase = mem.address(ancestor), oldBase = mem.address(old);
+    check(t.eq(ancestorBase, oldBase), camada::CheckResult::UNSAT);
+    mem.setLive(st, old, false);
+    Term fresh = mem.allocate(t.bv(16, bits), 8, t.boolean(true), false,
+                              Memory::Kind::Stack, &st);
+    Term base = mem.address(fresh);
+    check(t.eq(base, oldBase), camada::CheckResult::SAT);
+    check(t.eq(base, t.add(oldBase, t.bv(8, bits))), camada::CheckResult::SAT);
+    check(t.eq(base, ancestorBase), camada::CheckResult::UNSAT);
+    assert(t.isFalse(t.eq(mem.object(old), mem.object(fresh))));
+    std::vector<uint64_t> expired;
+    assert(t.isTrue(mem.expired(st, old, expired)));
+    assert(t.isFalse(mem.expired(st, fresh, expired)));
+    // Reconstructing saved integer bits selects the newest existing object,
+    // whereas an old provenance-bearing pointer remains expired.
+    Term decoded = mem.fromAddress(oldBase);
+    check(t.land(t.eq(base, oldBase),
+                 t.lnot(t.eq(mem.object(decoded), mem.object(fresh)))),
+          camada::CheckResult::UNSAT);
+    // Earlier callee activations are dead at the header. They share the
+    // same summary/provenance machinery, not the heap's live-bit abstraction.
+    mem.havocHeader(st, {}, false, 0, false, {}, {}, {}, {}, 1);
+    Term any = mem.headerPointer();
+    Term historical = mem.historical(any);
+    check(historical, camada::CheckResult::SAT);
+    check(t.land(historical, t.lnot(mem.expired(st, any, expired))),
+          camada::CheckResult::UNSAT);
+  }
+
+  // Private variable-sized call storage can reuse addresses without exposing
+  // otherwise inaccessible objects to arbitrary external integer pointers.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    Term size = t.symbol("private.size", (*solver)->mkBVSort(bits));
+    t.addConstraint(t.eq(size, t.bv(16, bits)));
+    Term old = mem.allocate(size, 8, t.boolean(true), false, Memory::Kind::Stack, &st);
+    Term oldBase = mem.address(old);
+    mem.setLive(st, old, false);
+    Term fresh = mem.allocate(size, 8, t.boolean(true), false, Memory::Kind::Stack, &st);
+    Term freshBase = mem.address(fresh);
+    assert(!mem.exposeReusedStack);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(oldBase, freshBase))}) ==
+           camada::CheckResult::SAT);
+    Term raw = t.symbol("external.address", (*solver)->mkBVSort(bits));
+    Term decoded = mem.fromAddress(raw);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.land(t.eq(raw, freshBase),
+        t.lnot(t.eq(mem.object(decoded), t.bv(0, mem.object(decoded).width())))))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
 }

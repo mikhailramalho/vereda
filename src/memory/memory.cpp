@@ -116,18 +116,24 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term reused = o.reused ? o.reused : t.boolean(false);
   if (!past)
     past = t.add(b, o.size);
-  if (reuseFreed && firstHeap < objects.size()) {
+  if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
-    for (size_t id = o.reused ? 1 : firstHeap; id < objects.size(); ++id) {
+    for (size_t id = (reuseStack || o.reused) ? 1 : firstHeap; id < objects.size(); ++id) {
       const Object &other = objects[id];
       if (&other == &o || !other.laidOut || (!o.reused && !other.reused)) continue;
       Term both = t.land(o.exists, other.exists);
-      if (o.kind == Kind::Heap && other.kind == Kind::Heap) {
-        // The threaded walker checks these pairs in schedule order.
-        if (!lifetimes) continue;
-        both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
+      if ((o.kind == Kind::Heap && other.kind == Kind::Heap) ||
+          (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack)) {
+        // The threaded walker checks heap pairs in schedule order. Stack
+        // reuse is sequential and always supplies its allocation-time state.
+        if (!lifetimes) {
+          if (o.kind == Kind::Heap) continue;
+        } else {
+          both = t.land(both, t.lnot(deadAt(*lifetimes, id)));
+        }
       }
+      if (t.isFalse(both)) continue;
       Term either = other.reused ? t.lor(reused, other.reused) : reused;
       Term separate = t.lor(t.ult(past, other.base), t.ult(t.add(other.base, other.size), b));
       t.addLayout(t.implies(t.land(both, either), separate));
@@ -162,6 +168,8 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     room = ordinary();
   }
   Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
+  if (reuseStack && o.kind == Kind::Stack)
+    layout = t.land(layout, t.ugt(b, t.bv(FirstPage, ptrBits)));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
@@ -326,6 +334,12 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   rootAddressReads.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
+  // A saved integer address can reach a replacement local even when that
+  // local never exposes its own address directly.
+  if (reuseStack && kind == Kind::Stack && freed) {
+    exposeReusedStack |= expiredExposedStack;
+    exposed |= exposeReusedStack;
+  }
   unsigned id = objects.size();
   Term b = t.symbol("base#" + std::to_string(nextBase++), s.mkBVSort(ptrBits));
   t.layoutBase(b);
@@ -376,9 +390,14 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
   if (reuse && !freed)
     throw Unsupported("address-reusing allocation without a lifetime state");
-  Term reused = scheduledReuse ? scheduledReuse : t.boolean(false);
-  if (scheduledReuse || reuse) {
-    // Both the SC ledger and the vacancy summary observe heap starts.
+  // A returned frame can be replaced at a different offset and size, not
+  // only at an earlier object's start. Choose any aligned nonwrapping stack
+  // extent disjoint from non-stack storage and live stack objects; place
+  // checks every laid-out pair.
+  bool stackReuse = reuseStack && kind == Kind::Stack && freed && !t.isFalse(exists);
+  Term reused = scheduledReuse ? scheduledReuse : t.boolean(stackReuse);
+  if (scheduledReuse || reuse || stackReuse) {
+    // Reused extents require their allocation-time lifetime state.
     t.publishLayout();
     defer = false;
   }
@@ -789,13 +808,14 @@ Term Memory::convertAddress(Term a) {
     Term p = fromAddress(a, budget, memo);
     // Address decoding selects the newest existing match, including
     // one-past. A concrete allocation after the cut therefore wins over
-    // every older generation, even at a reused address. No heap can
-    // overlap the initial non-heap objects or contain address zero.
+    // every older generation, even at a reused address. With captured stack
+    // generations a decoded prefix object can also be an expired frame's
+    // address. Include that uncertainty, but never reinterpret address zero.
     Term selected = object(p);
     Term outside = t.eq(selected, t.bv(0, ObjBits));
-    Term maybeHeap = t.land(t.ule(t.bv(firstHeap, ObjBits), selected),
+    Term maybeEarlier = t.land(t.ule(t.bv(exposeReusedStack ? 1 : firstHeap, ObjBits), selected),
                             t.ult(selected, t.bv(history.back(), ObjBits)));
-    Term unknown = t.land(t.lnot(t.eq(a, t.bv(0, ptrBits))), t.lor(outside, maybeHeap));
+    Term unknown = t.land(t.lnot(t.eq(a, t.bv(0, ptrBits))), t.lor(outside, maybeEarlier));
     if (t.isFalse(unknown))
       return p;
     Term concrete = p;
@@ -1849,6 +1869,11 @@ void Memory::setLive(State &st, Term p, bool live) {
     if (id >= objects.size())
       continue;
     through = std::max(through, id);
+    if (!live && objects[id].kind == Kind::Stack) {
+      objects[id].possiblyFreed = true;
+      expiredStack = true;
+      expiredExposedStack |= objects[id].exposed;
+    }
     if (!reuseFreed || objects[id].kind != Kind::Heap)
       continue;
     Term chosen = t.eq(obj, t.bv(id, ObjBits));
@@ -4457,7 +4482,7 @@ Term Memory::heapRange(Term base, uint64_t delta, uint64_t bytes) {
 bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
                          unsigned sites, bool releases, ArrayRef<Term> slots,
                          ArrayRef<HeaderRange> ranges, ArrayRef<HeaderStore> stores,
-                         ArrayRef<Term> callSources) {
+                         ArrayRef<Term> callSources, unsigned stackSites) {
   st.predicateCounts.clear();
   st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
   DenseSet<uint64_t> targets;
@@ -4536,20 +4561,26 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
   // redirect any later call, invalidating even the provenance bound.
   for (Term slot : callSources) {
     auto src = key(slot);
-    if (!src || targets.contains(src->first) || !ranges.empty() || sites || releases)
+    if (!src || targets.contains(src->first) || !ranges.empty() || sites || stackSites || releases)
       unknown = true;
   }
   // A failed allocator returns null. An unchecked write through that
   // result, including one reached through a wrapper, can hit object 0.
   if (sites)
     targets.insert(0);
-  for (unsigned i = 0; i < sites; ++i) {
+  for (unsigned i = 0; i < sites + stackSites; ++i) {
     // This is a tag, not one concrete block shared by every old pointer.
     // Do not consume address space or require an allocation to succeed.
     auto size = t.symbol("history.size#" + std::to_string(fresh++), s.mkBVSort(ptrBits));
-    allocate(size, 1, t.boolean(false), true, Kind::Heap, &st);
+    bool stack = i >= sites;
+    allocate(size, 1, t.boolean(false), true, stack ? Kind::Stack : Kind::Heap, &st);
     history.push_back(objects.size() - 1);
     targets.insert(history.back());
+    if (stack) {
+      objects.back().possiblyFreed = true;
+      st.deadThrough = std::max(st.deadThrough, history.back());
+      st.dead = t.store(st.dead, t.bv(history.back(), ObjBits), t.boolean(true));
+    }
   }
   if (releases || sites) {
     for (uint64_t id = firstHeap; id < objects.size(); ++id) {

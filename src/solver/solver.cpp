@@ -4,6 +4,8 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <camada/camadafeatures.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
@@ -29,6 +31,8 @@ namespace {
 struct Bitwuzla : camada::BitwuzlaSolver {
   bool incremental;
   bool inductionStep;
+  bool traceQueries = std::getenv("VEREDA_TRACE_QUERIES") != nullptr;
+  uint64_t querySerial = 0;
   Bitwuzla(bool incremental, bool inductionStep)
       : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
@@ -36,6 +40,23 @@ struct Bitwuzla : camada::BitwuzlaSolver {
   }
   camada::CheckResult checkSatAssumingImpl(
       const std::vector<camada::SMTExprRef> &assumptions) override {
+    const auto serial = ++querySerial;
+    const auto started = traceQueries ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (traceQueries) {
+      outs() << "[INFO] Solver query begin: " << (inductionStep ? "step" : "base")
+             << " #" << serial << " assumptions=" << assumptions.size() << "\n";
+      outs().flush();
+    }
+    auto finished = scope_exit([&] {
+      if (traceQueries) {
+        const auto elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+        outs() << "[INFO] Solver query end: " << (inductionStep ? "step" : "base")
+               << " #" << serial << " seconds=" << elapsed << "\n";
+        outs().flush();
+      }
+    });
     // Camada uses this hook for deadlines. Leave an armed deadline alone.
     if (!JointQuery::active || TimeoutMs)
       return BitwuzlaSolver::checkSatAssumingImpl(assumptions);
@@ -223,6 +244,12 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
         size_t winner = SIZE_MAX;
+        if (std::getenv("VEREDA_TRACE_QUERIES")) {
+          const auto &check = checks[g.indices[0]];
+          outs() << "[INFO] Solver claim: " << check.comment << " at "
+                 << check.loc.str() << "\n";
+          outs().flush();
+        }
         auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
                                   incrementalBMC && !unwinding, joint, winner);
         if (winner != SIZE_MAX) {
