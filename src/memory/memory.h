@@ -791,6 +791,7 @@ private:
   };
   // Index-independent results, before expanding the current exposed set.
   llvm::DenseMap<const void *, CandidateSet> arrayCandidates[2]; // indexed by integers
+  llvm::DenseMap<const void *, CandidateSet> pointerCandidates[2]; // indexed by integers
   llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
   void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
   // Constant-index stores above an array's first unexplained write. The
