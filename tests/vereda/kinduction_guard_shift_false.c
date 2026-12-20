@@ -2,7 +2,6 @@
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 5
 // Keep the bound at the first error. A larger folding budget lets the
 // base walk find it before the inductive step exercises this guard.
-// EXPECT: Inductive step
 // EXPECT: ^VERIFICATION FAILED$
 extern void reach_error(void);
 // A closure over unshifted loads sees only nodes[0]. The actual

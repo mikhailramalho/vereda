@@ -1,7 +1,7 @@
+// EXPECT: Proved by base case \(complete unwinding\)
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 5
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 5
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Proved by k-induction
 // EXPECT-NOT: Inductive step unavailable
 // Each call to pair reaches both calls to the same wrapper. Only the last
 // invocation can fail in the unsafe twin, after the first base bound.

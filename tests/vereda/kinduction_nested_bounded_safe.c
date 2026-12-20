@@ -1,7 +1,7 @@
+// EXPECT: Proved by base case \(complete unwinding\)
 // RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Proved by k-induction
 // The inner loop is bounded. Its state is written across outer iterations.
 extern void __VERIFIER_error(void);
 static unsigned value;

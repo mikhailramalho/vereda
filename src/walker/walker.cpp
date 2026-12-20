@@ -390,6 +390,14 @@ struct Frame {
     size_t claimsBefore;
     uint64_t cutsAtEntry;
     size_t symbolsAtEntry;
+    bool symbolicExit = false, symbolicControl = false;
+    Term cycleGuard;
+    SmallVector<Term, 2> cyclePhis;
+    std::optional<memory::State> cycleMemory;
+    size_t cycleSymbols = 0;
+    uint64_t cyclePower = 1, cycleSpan = 0;
+    bool cycles = false;
+    uint64_t storageAtEntry = 0;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -638,6 +646,7 @@ public:
   }
 
   void entry(Function &f) {
+    MapAllocationScope allocations(*this);
     if (opts.induction) {
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
@@ -3964,6 +3973,7 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
+    MapAllocationScope allocations(*this);
     SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
     opts.unwind = bound;
@@ -6690,6 +6700,7 @@ private:
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
+    checkInductionStorage(l);
     BackedgeCheck prefix, bounds;
     if (!start) {
       auto arrivals = std::move(in->second);
@@ -6744,6 +6755,7 @@ private:
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;
     for (unsigned i = start; i <= opts.induction; ++i) {
+      if (!frame.arrivals[header].empty()) checkInductionStorage(l);
       // Retain the hypotheses and havoc, but replay this checked iteration as
       // a hypothesis at the next bound. The ordinary checkpoint machinery
       // restores its checks, bindings, memory and trace before that replay.
@@ -6820,6 +6832,7 @@ private:
     for (unsigned i = start; i < opts.induction; ++i) {
       if (frame.arrivals[header].empty())
         break;
+      checkInductionStorage(l);
       if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
       size_t depth = callStack.size();
@@ -6883,8 +6896,14 @@ private:
                               ranges.find(difference.right)->second.getBitWidth());
         auto range = observed(x && y ? t.sub(enc.resize(x, w, false), enc.resize(y, w, false))
                                      : Term(), w);
-        if (!is_contained(difference.allowed, range))
-          difference.allowed.push_back(range);
+        bool fresh = range.isSingleElement() && w <= 32
+                         ? difference.singletons.insert((uint64_t(w) << 32) |
+                                                        range.getLower().getZExtValue()).second
+                         : difference.observed.insert({range.getLower(), range.getUpper()}).second;
+        if (fresh) {
+          difference.append(range);
+          ++rangeObservations;
+        }
       }
     }
   }
@@ -6942,6 +6961,63 @@ private:
       CallBase *call = caller.state.call;
       return info(*call->getFunction()).li.getLoopFor(call->getParent()) != nullptr;
     });
+  }
+
+  // Exact state repetition returns to the ordinary schedule; it creates no
+  // proof or assumed exit. Ordinary loads and stores are allowed only with
+  // a matching memory snapshot. Exclude external observations/fresh choices.
+  bool stateCycle(Loop *l) {
+    if (threads || mutexOnly)
+      return false;
+    auto [cached, fresh] = stateCycles.try_emplace(l, false);
+    if (!fresh)
+      return cached->second;
+    SmallVector<BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
+    SmallPtrSet<Function *, 8> functions;
+    while (!blocks.empty())
+      for (Instruction &inst : *blocks.pop_back_val()) {
+        if (auto *call = dyn_cast<CallBase>(&inst)) {
+          Function *f = ir::calledFunction(*call);
+          if (!f)
+            return false;
+          if (!f->isDeclaration()) {
+            if (functions.insert(f).second)
+              for (BasicBlock &bb : *f)
+                blocks.push_back(&bb);
+            continue;
+          }
+          if (auto *intrinsic = dyn_cast<MemIntrinsic>(call); intrinsic && intrinsic->isVolatile())
+            return false;
+          StringRef name = f->getName();
+          bool memory = name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") ||
+                        name.starts_with("llvm.memset") || name.starts_with("llvm.lifetime.") ||
+                        is_contained<StringRef>({"memcpy", "memmove", "memset"}, name);
+          bool check = is_contained<StringRef>({"reach_error", "__VERIFIER_error",
+                                               "__VERIFIER_assert", "__VERIFIER_assume",
+                                               "llvm.assume"}, name);
+          if (name.starts_with("__VERIFIER_nondet_") ||
+              (!memory && !check && call->mayHaveSideEffects()))
+            return false;
+        } else if (auto *load = dyn_cast<LoadInst>(&inst)) {
+          if (load->isAtomic() || load->isVolatile())
+            return false;
+        } else if (auto *store = dyn_cast<StoreInst>(&inst)) {
+          if (store->isAtomic() || store->isVolatile())
+            return false;
+        } else if (inst.mayReadOrWriteMemory() || isa<AllocaInst, FenceInst>(inst))
+          return false;
+      }
+    cached->second = true;
+    return true;
+  }
+
+  static bool sameCycleMemory(const memory::State &a, const memory::State &b) {
+    return a.data == b.data && a.prov == b.prov && a.known.same(b.known) &&
+           a.separate.same(b.separate) && a.init == b.init &&
+           a.knownInit.same(b.knownInit) && a.objInit.same(b.objInit) &&
+           a.initFlushed.same(b.initFlushed) && a.dead == b.dead &&
+           a.deadThrough == b.deadThrough && a.freedStarts == b.freedStarts &&
+           a.heapLive == b.heapLive;
   }
 
   bool stateless(Loop *l) {
@@ -7141,6 +7217,7 @@ private:
         bool outer = std::exchange(exactNest, true);
         size_t depth = callStack.size();
         for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
+          checkInductionStorage(l);
           if (i > limit)
             throw Unsupported("finite induction loop still has a back edge");
           if (selected)
@@ -7337,12 +7414,15 @@ private:
     std::string locDisplay;
     if (opts.showIterations)
       locDisplay = loopLocation(l).display();
-    // Per the user's 2026-12-07 decision, termination inputs are assumed
-    // UB-free, including source UB clang erased before emitting IR (extending
-    // the 2026-12-05 termination policy). This does not permit UB-dependent
-    // transitions: both input and prepared-IR audits still reject partial
-    // operations and wrapping signed arithmetic in the proof itself.
+    // A second allowance bounds arena/trace/snapshot storage even when every
+    // expression is constant. Normalize it by the static region's size: a
+    // large folded body may retain more than a tiny counter loop. This is a
+    // storage bound, never permission to discard a reachable continuation.
+    const auto [storageLimit, retainedLimit] = storageAllowance(l);
+    // Termination inputs are assumed UB-free (2026-12-07 policy), including
+    // source UB erased by clang. The proof still rejects partial operations.
     bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
+    bool cycleState = incremental && stateCycle(l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
     // A path a cut stops inside the body (an inner loop's or a callee's)
@@ -7375,8 +7455,34 @@ private:
         recurrentVisit(frame, l, i, it->second);
       if (i == start)
         entryGuard = anyGuard(it->second);
-      if (i == 0)
+      if (i == 0) {
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
+        frame.unrolled[l].storageAtEntry = retainedSize();
+      }
+      if (cycleState && it->second.size() == 1) {
+        auto &progress = frame.unrolled[l];
+        const Arrival &arrival = it->second.front();
+        if (progress.cycleGuard && progress.cycleSymbols == t.symbolCount()) {
+          progress.cycles |= progress.cycleGuard == arrival.guard &&
+                             progress.cyclePhis == arrival.phiValues &&
+                             sameCycleMemory(*progress.cycleMemory, arrival.mem);
+          ++progress.cycleSpan;
+        }
+        // Brent's power-of-two checkpoints detect an exact state cycle
+        // with one snapshot, without retaining every concrete iteration.
+        if (!progress.cycleGuard || progress.cycleSymbols != t.symbolCount() ||
+            progress.cycleSpan == progress.cyclePower) {
+          if (progress.cycleGuard && progress.cycleSymbols == t.symbolCount())
+            progress.cyclePower *= 2;
+          else
+            progress.cyclePower = 1;
+          progress.cycleGuard = arrival.guard;
+          progress.cyclePhis = arrival.phiValues;
+          progress.cycleMemory = arrival.mem;
+          progress.cycleSymbols = t.symbolCount();
+          progress.cycleSpan = 0;
+        }
+      }
       if (i == 1 && awaitReads == 2 && !observableAwait) {
         // Header registers and lock ownership are restored, but shared
         // reads must be fresh. Replay the entire predicate in CFG order,
@@ -7395,6 +7501,26 @@ private:
       }
       if (i > 0) {
         Term reached = anyGuard(it->second);
+        // A resumed ordinary bound must not bypass the retained-state ceiling.
+        // Keep the reachable cut and all preceding checks. The driver's normal
+        // incomplete-walk path queries failures before returning UNKNOWN.
+        const uint64_t retained = retainedSize();
+        if (opts.induction && opts.inductionStorageStop && opts.foldedTermBudget &&
+            retained > frame.unrolled[l].storageAtEntry &&
+            retained - frame.unrolled[l].storageAtEntry >= storageLimit) {
+          *opts.inductionStorageStop = "retained induction storage budget exhausted";
+          throw Unsupported(*opts.inductionStorageStop);
+        }
+        if (incremental && opts.incomplete && opts.foldedTermBudget && !pragma &&
+            set == opts.loopBounds.end() &&
+            retained > frame.unrolled[l].storageAtEntry &&
+            retained - frame.unrolled[l].storageAtEntry >= retainedLimit) {
+          if (opts.incomplete->empty())
+            *opts.incomplete = "retained loop storage budget exhausted";
+          unwound(Unwound::Loop, number, loopLocation(l), reached, l);
+          it->second.clear();
+          return;
+        }
         if (observableAwait && i >= awaitReads && i >= unwind) {
           // Keep the recheck and its real release/reacquisition, including
           // any counterexamples in that prefix. Further cycles are visible,
@@ -7419,27 +7545,23 @@ private:
           it->second.clear();
           return;
         }
-        // Under incremental BMC, an iteration reached on every path that
-        // reached the loop, each exit test on the way having folded, does
-        // not need a larger bound: unrolling on is exact. When the previous
-        // iteration also left no claim open (no check, no cut inner loop),
-        // there is nothing for the solver to find in it either, so the loop
-        // goes past the bound (#1325), though never past the largest one,
-        // opts.maxBoundedUnroll, so a loop that folds forever stays cut. All
-        // loops of the walk also share one budget of that many iterations past
-        // the bound, as nested folded loops would multiply theirs. A bound
-        // --unwindset gives the loop stays a hard cap.
-        // Preserve a suffix for a recognized nondeterministic summary that
-        // needs a larger nested bound. Other loops can still fold despite
-        // fresh memory symbols or nondeterministic inputs.
+        // Folded iterations remain exact beyond the scheduled bound. Charge
+        // new nonconstant expressions and symbols, rather than iterations:
+        // constant computation can finish without enlarging the formula.
+        // Explicit per-loop bounds remain hard caps.
         const auto &progress = frame.unrolled.find(l)->second;
+        const bool storageAvailable = retained <= progress.storageAtEntry ||
+                                      retained - progress.storageAtEntry < storageLimit;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
-                      i < opts.maxBoundedUnroll && foldBudget && reached == progress.entered &&
-                      !deferredNondetSummary &&
+                      foldBudget && storageAvailable &&
+                      !deferredNondetSummary && !progress.cycles &&
+                      (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty()) &&
+                      !progress.symbolicExit && !progress.symbolicControl &&
                       openClaims == progress.claimsBefore;
         // A folded inner visit keeps the exact entry state and all effects.
         // Never extend the induction hypothesis or assume a loop finishes.
-        // This folding permission stops when a guard or claim changes.
+        // A symbolic exit retains the ordinary schedule even when path facts
+        // settle it on later visits. Open claims also stop the extension.
         if (opts.induction)
           folded &= inner && i <= maxBackedges;
         // Keep every check and path guard, even when an assertion aborts.
@@ -7449,8 +7571,8 @@ private:
         bool guarded = finiteBackedges && finiteWindow &&
                        finiteBackedges->getAPInt().uge(i) &&
                        finiteBackedges->getAPInt().ult(finiteWindow);
-        // A small exact count lets us spend the shared folding budget
-        // despite symbolic checks or a changed guard. Execute every round,
+        // A small exact count permits extension despite symbolic checks or
+        // a changed guard, subject to both resource allowances. Keep each round,
         // including its checks, and cut normally if nested work exhausts it.
         // A nested cut can become a suffix summary on resume at a larger
         // bound. Keep its checkpoint. With fresh symbolic inputs each round
@@ -7463,11 +7585,23 @@ private:
         bool exact = allowExact && pathCuts == cutsAtEntry &&
                      (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
                      i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
-                     knownBackedges - i < foldBudget;
+                     foldBudget && storageAvailable;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
             onFold(i);
-          --foldBudget;
+          // Include scalar observations since the last extension and logical
+          // state carried at this back edge, rather than byte-array lowering.
+          // New dependencies are traversed once across nested extensions.
+          size_t cost = pendingGrowth + t.symbolCount() - chargedSymbols;
+          pendingGrowth = 0;
+          chargedSymbols = t.symbolCount();
+          if (cost < foldBudget)
+            cost += t.chargeGrowth(reached, growthTerms, foldBudget - cost);
+          for (const Arrival &arrival : it->second)
+            for (Term value : arrival.phiValues)
+              if (cost < foldBudget)
+                cost += t.chargeGrowth(value, growthTerms, foldBudget - cost);
+          foldBudget -= std::min(size_t(foldBudget), cost);
         }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
@@ -7567,6 +7701,10 @@ private:
       }
       frame.iteration[l] = i;
       frame.unrolled[l].claimsBefore = openClaims;
+      // Body exits can settle as constant memory is initialized. Header and
+      // latch control stay sticky; storage and logical growth remain bounded.
+      frame.unrolled[l].symbolicExit = frame.unrolled[l].symbolicControl;
+
       region(frame, fi, l);
       if (pendingCall || (stopped && stopped->immediate))
         return;
@@ -9681,6 +9819,83 @@ private:
         }
   }
 
+  std::pair<uint64_t, uint64_t> storageAllowance(Loop *l) {
+    auto [storage, newStorage] = storageLimits.try_emplace(l, std::pair<uint64_t, uint64_t>{0, 0});
+    uint64_t regionSize = 0, writeFootprint = 0;
+    SmallPtrSet<const Function *, 8> storageFunctions;
+    SmallVector<const BasicBlock *, 16> storageBlocks;
+    if (newStorage) storageBlocks.append(l->block_begin(), l->block_end());
+    while (!storageBlocks.empty())
+      for (const Instruction &inst : *storageBlocks.pop_back_val()) {
+        ++regionSize;
+        // A concrete byte write can copy an entire path through the 128-bit
+        // byte map. Account for that static representation in the hard ceiling.
+        Type *written = nullptr;
+        if (auto *store = dyn_cast<StoreInst>(&inst)) written = store->getValueOperand()->getType();
+        if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) written = rmw->getValOperand()->getType();
+        if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) written = cx->getNewValOperand()->getType();
+        if (written)
+          writeFootprint += 2 * (2 * 64 + 2) *
+                            mem.layout().getTypeStoreSize(written).getKnownMinValue();
+        if (auto *call = dyn_cast<CallBase>(&inst))
+          if (auto *f = call->getCalledFunction(); f && !f->isDeclaration() &&
+              storageFunctions.insert(f).second)
+            for (const BasicBlock &bb : *f)
+              storageBlocks.push_back(&bb);
+      }
+    if (newStorage) {
+      storage->second.first = uint64_t(opts.foldedTermBudget) * regionSize * 16;
+      storage->second.second = uint64_t(opts.foldedTermBudget) * (regionSize + writeFootprint) * 768;
+    }
+    return storage->second;
+  }
+  void checkInductionStorage(Loop *l) {
+    if (!opts.inductionStorageStop || !opts.foldedTermBudget)
+      return;
+    uint64_t retained = retainedSize();
+    auto [entry, fresh] = inductionStorageEntries.try_emplace(l, retained);
+    if (retained > entry->second && retained - entry->second >= storageAllowance(l).first) {
+      *opts.inductionStorageStop = "retained induction storage budget exhausted";
+      throw Unsupported(*opts.inductionStorageStop);
+    }
+  }
+
+  static uint64_t mapAllocationWork() {
+    return 2 * memory::CellMap::allocationCount() +
+           memory::Trie<Term>::allocationCount() + memory::Trie<bool>::allocationCount();
+  }
+  // Retained base walks are idle while separate induction walks execute.
+  // Charge map construction only while this walk is active, not those retries.
+  struct MapAllocationScope {
+    Walk &walk;
+    bool outer;
+    explicit MapAllocationScope(Walk &walk) : walk(walk), outer(!walk.countingMaps) {
+      if (outer) {
+        walk.mapWorkStart = mapAllocationWork();
+        walk.countingMaps = true;
+      }
+    }
+    ~MapAllocationScope() {
+      if (outer) {
+        walk.mapWork += mapAllocationWork() - walk.mapWorkStart;
+        walk.countingMaps = false;
+      }
+    }
+  };
+  uint64_t retainedSize() const {
+    // Each byte-map node reserves two term slots; trace steps retain four.
+    // Allocation counts also charge nodes later freed by overwriting snapshots.
+    return t.retainedCount() + mapWork +
+           (countingMaps ? mapAllocationWork() - mapWorkStart : 0) +
+           4 * trace.size() + mem.objectCount() + 2 * rangeObservations;
+  }
+
+  void observeGrowth(Term value, bool countUse = true, bool foldValue = true) {
+    if (incremental && pendingGrowth < foldBudget)
+      pendingGrowth += t.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
+                                      foldBudget - pendingGrowth, countUse);
+  }
+
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
@@ -9954,6 +10169,23 @@ private:
         return;
       }
       Term c = enc.value(br->getCondition());
+      bool symbolic = !t.isLiteral(c);
+      if (auto *cmp = dyn_cast<CmpInst>(br->getCondition()))
+        if (cmp->getOperand(0)->getType()->isIntegerTy())
+          for (Value *operand : cmp->operands()) {
+            Term raw = enc.bound(operand);
+            if (!raw) raw = enc.value(operand);
+            symbolic |= !t.isLiteral(raw);
+          }
+      if (symbolic)
+        for (Loop *l = info(*bb->getParent()).li.getLoopFor(bb); l; l = l->getParentLoop())
+          if (!l->contains(br->getSuccessor(0)) || !l->contains(br->getSuccessor(1))) {
+            frame.unrolled[l].symbolicExit = true;
+            // Taking a symbolic control test can teach facts that settle
+            // later visits. Keep its original scheduling constraint.
+            if (bb == l->getHeader() || l->isLoopLatch(bb))
+              frame.unrolled[l].symbolicControl = true;
+          }
       Term taken[2] = {t.land(guard, c), t.land(guard, t.lnot(c))};
       // A direct nondeterministic exit supplies a real path through
       // every assumed outer visit. A property failure on that subset
@@ -9998,6 +10230,13 @@ private:
         arrive(frame, bb, sw->findCaseValue(ci)->getCaseSuccessor(), guard, st);
         return;
       }
+      if (!t.isLiteral(cond))
+        for (Loop *l = info(*bb->getParent()).li.getLoopFor(bb); l; l = l->getParentLoop())
+          if (llvm::any_of(successors(bb), [&](BasicBlock *succ) { return !l->contains(succ); })) {
+            frame.unrolled[l].symbolicExit = true;
+            if (bb == l->getHeader() || l->isLoopLatch(bb))
+              frame.unrolled[l].symbolicControl = true;
+          }
       Term anyCase = t.boolean(false);
       MapVector<BasicBlock *, Term> taken; // in case order, for a stable formula
       for (const auto &c : sw->cases()) {
@@ -14066,11 +14305,20 @@ private:
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
+      if (v->getType()->isPointerTy()) {
+        observeGrowth(mem.object(enc.value(v)));
+        observeGrowth(mem.offset(enc.value(v)));
+      } else {
+        observeGrowth(enc.value(v));
+      }
+      observeGrowth(guard, false, false);
       if (mutexOnly)
         if (auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(w->getPointerOperand()));
             g && is_contained<StringRef>({"stdout", "stderr"}, g->getName()))
           standardStreamsIntact = false;
       Term p = enc.value(w->getPointerOperand());
+      observeGrowth(mem.object(p));
+      observeGrowth(mem.offset(p));
       sequentialMutexAccess(p, mem.layout().getTypeStoreSize(v->getType()).getFixedValue(), guard);
       // The synthetic nondeterministic leaf stores are already represented
       // by the allocation's initial bytes, including opaque record fields.
@@ -14149,6 +14397,9 @@ private:
       if (!ty->isIntegerTy() && !ty->isPointerTy())
         throw Unsupported("instruction " + encode::describe(&inst));
       Term p = enc.value(cx->getPointerOperand());
+      observeGrowth(guard, false, false);
+      observeGrowth(mem.object(p));
+      observeGrowth(mem.offset(p));
       if ((threads || mutexOnly) && mutexStorage(cx->getPointerOperand(), p))
         throw Unsupported("raw mutex atomic access");
       accessChecks(inst, guard, p, ty, st);
@@ -14165,6 +14416,7 @@ private:
         ok = t.land(ok, enc.fresh(Type::getInt1Ty(inst.getContext()), "cmpxchg_weak"));
       writes(inst, t.land(guard, ok), p);
       Term updated = t.ite(ok, enc.value(cx->getNewValOperand()), old);
+      observeGrowth(updated);
       if (shared) threadAtomicWrite(ty, old, updated, ok);
       else mem.store(st, p, enc.toBits(updated, ty), ty);
       // {old, success}: a packed struct holds field 0 in the low bits.
@@ -14354,6 +14606,9 @@ private:
                 : !ty->isIntegerTy() && !(ty->isPointerTy() && op == AtomicRMWInst::Xchg))
       throw Unsupported("instruction " + encode::describe(&rmw));
     Term p = enc.value(rmw.getPointerOperand());
+    observeGrowth(guard, false, false);
+    observeGrowth(mem.object(p));
+    observeGrowth(mem.offset(p));
     bool shared = threads && !privateAddress(p);
     Term old = shared ? threadAtomicRead(rmw, p, ty, guard, st)
                       : enc.fromBits(mem.load(st, p, ty), ty);
@@ -14397,6 +14652,7 @@ private:
       r = t.eq(r, t.bv(1, 1));
       old = t.eq(old, t.bv(1, 1));
     }
+    observeGrowth(r);
     if (shared) threadAtomicWrite(ty, old, r);
     else mem.store(st, p, enc.toBits(r, ty), ty);
     enc.bind(&rmw, old);
@@ -14431,6 +14687,16 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
+      observeGrowth(guard, false, false);
+      observeGrowth(mem.object(dst));
+      observeGrowth(mem.offset(dst));
+      if (copy) {
+        observeGrowth(mem.object(v));
+        observeGrowth(mem.offset(v));
+      } else {
+        observeGrowth(v);
+      }
+      observeGrowth(len);
       if (copy)
         lengthCheck(c, guard, len, {dst, v},
                     "dereference failure: memcpy length exceeds object bounds",
@@ -14449,6 +14715,28 @@ private:
       }
       if (t.isFalse(guard))
         return true;
+      if (copy && pendingGrowth < foldBudget) {
+        const APInt *object = t.constant(mem.object(v));
+        const APInt *offset = t.constant(mem.offset(v));
+        if (n && object && offset && object->getActiveBits() <= 64 &&
+            offset->getActiveBits() <= 64) {
+          uint64_t id = object->getZExtValue(), start = offset->getZExtValue();
+          if (*n) {
+            uint64_t last = start + std::min(*n - 1, UINT64_MAX - start);
+            st.known.forRange(id, start, last, [&](auto, const memory::State::Cell &cell) {
+              observeGrowth(cell.data);
+              observeGrowth(cell.prov);
+            });
+          }
+          if (const auto *cell = st.separate.find({id, 0})) {
+            observeGrowth(cell->data);
+            observeGrowth(cell->prov);
+          }
+        } else {
+          observeGrowth(st.data);
+          observeGrowth(st.prov);
+        }
+      }
       if (n) {
         if (*n)
           writes(c, guard, dst);
@@ -14937,8 +15225,17 @@ private:
   TargetLibraryInfoImpl tlii;
   bool incremental;
   size_t openClaims = 0; // claims made whose violation did not fold to false
-  // Shared extra iterations for folded paths and small exact counts.
-  unsigned foldBudget = opts.maxBoundedUnroll;
+  // Shared logical growth allowance; each loop also has a storage allowance.
+  unsigned foldBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
+  llvm::DenseSet<uint64_t> growthTerms;
+  size_t chargedSymbols = t.symbolCount();
+  size_t pendingGrowth = 0;
+  DenseMap<const Loop *, std::pair<uint64_t, uint64_t>> storageLimits;
+  DenseMap<const Loop *, bool> stateCycles;
+  DenseMap<const Loop *, uint64_t> inductionStorageEntries;
+  uint64_t rangeObservations = 0;
+  uint64_t mapWork = 0, mapWorkStart = 0;
+  bool countingMaps = false;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {

@@ -1,8 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
-// EXPECT: ^VERIFICATION (FAILED|UNKNOWN)
+// EXPECT: ^VERIFICATION FAILED
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// EXPECT: Inductive step k = 3 inconclusive
 // The inner loop is bounded. Its state is written across outer iterations.
 extern void __VERIFIER_error(void);
 static unsigned value;

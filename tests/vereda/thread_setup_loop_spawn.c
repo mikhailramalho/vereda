@@ -1,5 +1,5 @@
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Checking bound k = [2-9]
+// EXPECT: Checking bound k = 1$
 #include <pthread.h>
 #include <assert.h>
 

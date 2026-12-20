@@ -36,6 +36,13 @@ static void check(const Map &m, const Ref &r) {
       ++i;
     });
     assert(i == r.end() || i->first.first != o);
+    auto first = r.lower_bound({o, 8}), last = r.upper_bound({o, 31});
+    m.forRange(o, 8, 31, [&](Key k, int v) {
+      assert(first != last && first->first == k && first->second == v);
+      ++first;
+    });
+    assert(first == last);
+    m.forRange(o, 31, 8, [](Key, int) { assert(false); });
   }
 }
 

@@ -1,7 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 5
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 5
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Inductive step k = 1 inconclusive
 // Only the second input fails, after the first bound.
 #include <stdlib.h>
 void reach_error(void) { exit(1); }

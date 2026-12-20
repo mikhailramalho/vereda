@@ -1,6 +1,6 @@
 // RUN: --incremental-bmc --max-k-step 2 --no-summarize-array-loops
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: Resuming main
+// EXPECT: Checking bound k = 1$
 extern void __VERIFIER_assert(int);
 volatile unsigned counter;
 __attribute__((noinline)) int test(void) { return counter++ < 4; }

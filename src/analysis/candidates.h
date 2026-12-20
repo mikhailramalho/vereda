@@ -8,6 +8,7 @@
 // verdict (docs/survey/2026-12-07-interval-candidates.md).
 #pragma once
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
@@ -233,6 +234,39 @@ struct HeaderDifference {
   const llvm::Value *left;
   const llvm::Value *right;
   llvm::SmallVector<llvm::ConstantRange, 2> allowed;
+  // Endpoint pairs of widths up to 32 fit in one word. Preserve visit order
+  // without retaining two APInts per concrete observation.
+  llvm::SmallVector<uint64_t, 2> compactAllowed;
+  unsigned width = 0;
+  bool empty() const { return allowed.empty() && compactAllowed.empty(); }
+  bool uninformative() const {
+    if (empty()) return true;
+    for (const auto &range : allowed)
+      if (range.isFullSet() || range.isEmptySet()) return true;
+    for (uint64_t pair : compactAllowed)
+      if (uint32_t(pair) == uint32_t(pair >> 32)) return true;
+    return false;
+  }
+  void append(const llvm::ConstantRange &range) {
+    assert(!width || width == range.getBitWidth());
+    width = range.getBitWidth();
+    if (width <= 32)
+      compactAllowed.push_back(range.getLower().getZExtValue() |
+                               (range.getUpper().getZExtValue() << 32));
+    else
+      allowed.push_back(range);
+  }
+  template <class F> void forEach(F &&f) const {
+    for (const auto &range : allowed) f(range);
+    for (uint64_t pair : compactAllowed)
+      f(llvm::ConstantRange(llvm::APInt(width, uint32_t(pair)),
+                            llvm::APInt(width, pair >> 32)));
+  }
+  // Membership is separate so witness proposals keep their observation order.
+  llvm::DenseSet<std::pair<llvm::APInt, llvm::APInt>> observed;
+  // Small singleton observations need one machine word, not two APInts.
+  // The high word encodes the width; neither DenseSet sentinel can occur.
+  llvm::DenseSet<uint64_t> singletons;
 };
 struct HeaderRanges : llvm::MapVector<const llvm::Value *, llvm::ConstantRange> {
   // Keep separate arrival ranges: joining the initializer with a backedge

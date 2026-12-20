@@ -1016,14 +1016,12 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
   for (const auto &[value, range] : ranges)
     propose(value, range);
   for (const auto &difference : ranges.differences) {
-    if (difference.allowed.empty() || any_of(difference.allowed, [](const ConstantRange &r) {
-          return r.isFullSet() || r.isEmptySet();
-        }))
+    if (difference.uninformative())
       continue;
-    unsigned w = difference.allowed.front().getBitWidth();
+    unsigned w = difference.width;
     Candidate c{&header, {{difference.left, APInt(w, 1)},
                          {difference.right, APInt::getAllOnes(w)}}, {}};
-    c.allowed.append(difference.allowed.begin(), difference.allowed.end());
+    difference.forEach([&](const ConstantRange &range) { c.allowed.push_back(range); });
     c.zeroExtendTerms = true;
     result.push_back(std::move(c));
   }

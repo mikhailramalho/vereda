@@ -1,9 +1,10 @@
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by base case \(complete unwinding\)
 // RUN: -m32 --k-induction --max-k-step 6 --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 6 --no-summarize-array-loops
-// EXPECT: Inductive step k = 6 inconclusive
-// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 6$
 // EXPECT-NOT: VERIFICATION FAILED
-// The arbitrary initial atomic value prevents an inductive proof.
+// An arbitrary initial atomic value prevents an inductive proof. The
+// complete base walk starts at zero and proves safety.
 #include <stdatomic.h>
 extern void __VERIFIER_error(void);
 static _Atomic unsigned value;

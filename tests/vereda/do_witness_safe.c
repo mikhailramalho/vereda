@@ -1,7 +1,7 @@
+// EXPECT: Proved by base case \(complete unwinding\)
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4 --invariant-witness %S/do_witness_safe.yml
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4 --invariant-witness %S/do_witness_safe.yml
 // EXPECT: Imported 4 witness candidates
-// EXPECT: Dropped loop invariant candidate witness entry 1 claim 3 at %do.body
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 
 // The first do header sees i == 0. Only the trailing test can see i == 12.

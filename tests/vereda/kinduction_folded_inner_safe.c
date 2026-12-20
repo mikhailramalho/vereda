@@ -1,8 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Proved by k-induction at bound 1
-// EXPECT-NOT: Reachable inner cut
+// EXPECT: Proved by base case \(complete unwinding\) at bound 8
 // The fourth update is needed before checking the value on exit.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_error(void);

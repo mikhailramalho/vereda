@@ -151,8 +151,8 @@ struct Options {
   // Maximum SCEV constant max backedge-taken count for which a non-summarised
   // loop unrolls to completion in one walk (and skips per-iteration solver
   // feasibility queries), 0 when explicit --unwind N is active. Under
-  // incremental BMC, loops with folded exits or small exact counts share
-  // this many extra iterations past the bound over the walk.
+  // incremental BMC it caps the shared formula-growth allowance together
+  // with foldedTermBudget.
   unsigned maxBoundedUnroll = 0;
   // --unwindsetname: the bound of some loops, by function and loop number,
   // in place of unwind.
@@ -220,6 +220,10 @@ struct Options {
   bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
   bool sequentialThreadPrefix = false;
+  // Maximum shared nonconstant work for folded extensions; zero disables it.
+  unsigned foldedTermBudget = 1024;
+  // An exhausted induction graph cannot justify a proof or a deeper retry.
+  std::string *inductionStorageStop = nullptr;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

@@ -1,5 +1,5 @@
 // RUN: --incremental-bmc --max-k-step 2 --no-summarize-array-loops
-// EXPECT: Resuming main
+// EXPECT: Checking bound k = 1$
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void __VERIFIER_assert(int);
 unsigned counter;
