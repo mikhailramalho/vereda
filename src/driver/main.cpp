@@ -11,6 +11,7 @@
 #include "analysis/state_closure.h"
 #include "analysis/race.h"
 #include "analysis/thread_invariant.h"
+#include "analysis/thread_modular.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -835,7 +836,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, Retry };
+enum class BaseYield { Fold, History, Retry, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -1179,7 +1180,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           // that counterexample. Checking their entry and preservation first
           // cannot turn this step into a proof; leave them for a step that
           // can use them, and let the reachable base case advance.
-          if (propertyFirst) {
+          if (propertyFirst && !exact) {
             vereda::checks::Checks properties;
             std::vector<size_t> positions;
             for (size_t i = 0; i < state.checks.size(); ++i)
@@ -1248,6 +1249,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           stepInfo() << (state.terms.hasAbstractFloatingPoint()
               ? "Inductive step FP abstraction SAT; solving exact step\n"
               : "Inductive step division abstraction SAT; solving exact step\n");
+          // Refining an arbitrary-state division model supplies no reachable
+          // prefix. Give the base its next configured bound once before the
+          // exact division query; skip when the step has abstract FP, since
+          // unrolling exact IEEE-754 operations in BMC is much heavier than
+          // a single exact step.
+          if (state.terms.hasAbstractDivisions() && !state.terms.hasAbstractFloatingPoint() &&
+              advanceBase && advanceBase(BaseYield::Exact))
+            return false;
           // Keep exact equations out of the next bound's abstract query.
           state.solver->push();
           state.terms.constrainDivisions();
@@ -1515,7 +1524,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
-               bool betweenRetries = false) {
+               bool betweenRetries = false, const APFloat *floatInput = nullptr) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
     if (stop.empty())
@@ -1561,6 +1570,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
       }
     } catch (const vereda::Unsupported &e) {
+      if (floatInput)
+        return BoundTooSmall;
       return walkUnknown(Twine("unsupported: ") + e.what());
     }
   }
@@ -1602,6 +1613,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      boundedUnrollLimit(bound),
                                      loopBounds};
     walkOpts.foldedTermBudget = foldedTermBudget;
+    walkOpts.floatInput = floatInput;
+    if (floatInput)
+      walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;
     if (property == Property::Termination && fn.hasFnAttribute("vereda.recurrent.checked")) {
@@ -1640,6 +1654,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     symbols = enc.symbolCount();
     if (e) {
       walked();
+      if (floatInput) {
+        consumeError(std::move(e));
+        return BoundTooSmall;
+      }
       if (threaded && property != Property::Termination) {
         std::string refusal = toString(std::move(e));
         info() << "Thread encoding unavailable: " << refusal
@@ -1707,6 +1725,19 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       *unwindsAt = least;
       return BoundTooSmall;
     }
+  }
+
+  // Candidate evaluation is never a proof of safety. Only an error check the
+  // fixed inputs leave open goes on to the ordinary solver and witness path;
+  // uninitialised pointers or unfolded memory can keep it symbolic.
+  if (floatInput && !llvm::any_of(checks, [&](const auto &c) {
+        return !c.isUnwinding() && !terms.isFalse(c.violated);
+      }))
+    return BoundTooSmall;
+  if (floatInput) {
+    SmallString<32> text;
+    floatInput->toString(text);
+    info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
   // Witness replay substitutes concrete indices in summarised trace terms.
@@ -1905,6 +1936,9 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
+  if (floatInput && (verdict.kind != vereda::solver::Verdict::Violated ||
+                     verdict.check->isUnwinding()))
+    return BoundTooSmall;
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))
@@ -2157,6 +2191,8 @@ static int run(int argc, char **argv) {
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
   std::string callbackRefusal;
+  using vereda::ir::LassoSearch;
+  LassoSearch search = LassoSearch::Ordinary;
   bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
@@ -2178,7 +2214,7 @@ static int run(int argc, char **argv) {
                          sourceCongruences.clear();
                          if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
-                       }, !callbackRefusal.empty(),
+                       }, callbackRefusal.empty() ? search : LassoSearch::Dispatch,
                        property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
@@ -2195,6 +2231,46 @@ static int run(int argc, char **argv) {
     if (auto *f = proof->getFunction(entry);
         f && vereda::walker::eraseTotalSynchronization(*f))
       *module = std::move(proof);
+  }
+  // A disposable child runs the ordinary sequential proof machinery on the
+  // interference abstraction. Its counterexamples never escape to the user.
+  if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
+      !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
+      !noUnwindingAssertions &&
+      (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
+      vereda::ir::needsThreadModel(**module)) {
+    auto proof = CloneModule(**module);
+    auto *f = proof->getFunction(entry);
+    if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
+      outs().flush();
+      errs().flush();
+      pid_t parent = getpid();
+      pid_t child = fork();
+      if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+          std::_Exit(6);
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, STDOUT_FILENO) < 0 || dup2(sink, STDERR_FILENO) < 0)
+          std::_Exit(6);
+        close(sink);
+        *module = std::move(proof);
+        // One complete base/step attempt. Failure resumes the threaded search.
+        maxKStep = 1;
+        unlimitedKSteps = false;
+        kInductionParallel = false;
+        witnessFile = "";
+      } else if (child > 0) {
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        if (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          info() << "Thread-modular sequential induction proves every thread\n";
+          if (!witnessFile.empty())
+            witnessInfo = vereda::witness::extractModuleInfo(**module);
+          return successful();
+        }
+      }
+    }
   }
   // Sequential candidates can read loop-header memory directly. The
   // thread proof also accounts for intervening writes by other threads.
@@ -2245,6 +2321,12 @@ static int run(int argc, char **argv) {
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
+  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+      vereda::analysis::protocolRaceInvariant(*fn)) {
+    results();
+    outs() << "\nProtocol invariant excludes every conflicting access pair\n\n";
+    return finish(successful());
+  }
   std::unique_ptr<Module> rankingModule;
   Function *rankingEntry = fn;
   bool totalSynchronization = true;
@@ -2256,6 +2338,7 @@ static int run(int argc, char **argv) {
   }
   if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
+    bool orbitBounded = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
@@ -2298,6 +2381,7 @@ static int run(int argc, char **argv) {
             }
             return answer == camada::CheckResult::UNSAT;
           }, rankingAnalysis.get());
+      orbitBounded |= proven && rankingAnalysis->objectOrbit;
       ranked |= proven;
       return proven;
     };
@@ -2309,7 +2393,9 @@ static int run(int argc, char **argv) {
       return finish(unknown(unseen));
     if (unbounded.empty()) {
       results();
-      if (ranked)
+      if (orbitBounded)
+        outs() << "\nObject-offset orbits and loop bounds prove termination\n\n";
+      else if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
       else
         outs() << "\nSCEV bounds every loop and no function recurses\n\n";
@@ -2353,7 +2439,7 @@ static int run(int argc, char **argv) {
           return false;
         }
         if (!unwind.getNumOccurrences() && loopBounds.empty() && callbackRefusal.empty() &&
-            !fn->hasFnAttribute("vereda.recurrent.restricted")) {
+            search == LassoSearch::Ordinary && !fn->hasFnAttribute("vereda.recurrent.restricted")) {
           Function &candidate = *checkedModule->getFunction(entry);
           auto inputs = vereda::analysis::cycleInputs(candidate, maxKStep);
           if (!inputs.empty()) {
@@ -2389,19 +2475,31 @@ static int run(int argc, char **argv) {
     }
   };
 
-  if (fn->hasFnAttribute("vereda.recurrent.restricted") &&
-      property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
-    // One short, independent search on the restricted graph. An open
-    // bound contributes no evidence to the original termination query.
+  if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
+    // Always give the original search its full opportunity. Cutting
+    // calls may remove a necessary initializer, and a fixed heap object
+    // can be audited even when it exceeds the promotion capacity.
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
-    checkedUnavailable = false;
-    // Allow a full traversal of the promoted cells and a header revisit.
-    bool array = fn->getFnAttribute("vereda.recurrent.restricted").getValueAsString() == "array";
-    if (bound && addFalse(std::min(bound, array ? vereda::ir::recurrentArrayLimit + 1 : 2u)))
+    auto probe = [&](LassoSearch kind, unsigned limit) {
+      search = kind;
+      checkedUnavailable = false;
+      bool proven = bound && addFalse(std::min(bound, limit));
+      // In particular, an open bound contributes no state or evidence
+      // to a subsequent search on a different graph.
+      checkedUnavailable = true;
+      checkedState.reset();
+      checkedModule.reset();
+      return proven;
+    };
+    constexpr unsigned traversal = vereda::ir::recurrentArrayLimit + 1;
+    auto site = fn->getFnAttribute("vereda.recurrent.restricted");
+    if (site.isValid() &&
+        probe(LassoSearch::Ordinary, site.getValueAsString() == "array" ? traversal : 2u))
       return finish(1);
-    checkedUnavailable = true;
-    checkedState.reset();
-    checkedModule.reset();
+    if (fn->hasFnAttribute("vereda.recurrent.heap") && probe(LassoSearch::Heap, traversal))
+      return finish(1);
+    if (fn->hasFnAttribute("vereda.recurrent.dispatch") && probe(LassoSearch::Dispatch, 2u))
+      return finish(1);
   }
   // A short cycle can bypass every opaque call. Only a checked repeated
   // state on the restricted copy can change the original UNKNOWN verdict.
@@ -2479,6 +2577,84 @@ static int run(int argc, char **argv) {
       info() << (proof == Exclusion::Invariant ? "Invariant global loads exclude all error calls\n"
                                               : "No reachable error calls\n");
       return finish(successful(scalarInvariants(*fn, facts, witnessBits)));
+    }
+  }
+  // Restrict probes to scalar numeric nondeterminism. Other input models
+  // retain their existing search. Constants include assumed interval ends.
+  std::vector<APFloat> floatInputs;
+  bool numericInputs = true, hasFloatInput = false;
+  std::vector<const fltSemantics *> inputSemantics;
+  for (auto &function : *fn->getParent())
+    for (auto &block : function)
+      for (auto &instruction : block) {
+        if (auto *call = dyn_cast<CallBase>(&instruction))
+          if (auto *callee = dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts()))
+            if (callee->getName().starts_with("__VERIFIER_nondet_")) {
+              auto *type = call->getType();
+              hasFloatInput |= type->isFloatingPointTy();
+              if (type->isFloatingPointTy() &&
+                  !llvm::is_contained(inputSemantics, &type->getFltSemantics()))
+                inputSemantics.push_back(&type->getFltSemantics());
+              // IR preparation's stand-ins for uninitialised memory are not
+              // inputs; a pointer one stays symbolic in the probe.
+              numericInputs &= type->isIntegerTy() || type->isFloatingPointTy() ||
+                               callee->getName().starts_with("__VERIFIER_nondet_uninitialised");
+            }
+      }
+  if (numericInputs && hasFloatInput && property == Property::UnreachCall &&
+      !multiProperty && !dumpSMTOnly && !vereda::ir::needsThreadModel(*fn->getParent())) {
+    auto add = [&](APFloat value) {
+      if (!llvm::any_of(floatInputs, [&](const APFloat &old) {
+            return &old.getSemantics() == &value.getSemantics() &&
+                   old.bitcastToAPInt() == value.bitcastToAPInt();
+          }))
+        floatInputs.push_back(value);
+    };
+    for (const auto *semantics : inputSemantics) {
+      for (bool negative : {false, true}) {
+        add(APFloat::getZero(*semantics, negative));
+        add(APFloat::getInf(*semantics, negative));
+        add(APFloat::getSmallest(*semantics, negative));
+        add(APFloat::getSmallestNormalized(*semantics, negative));
+        auto largestSubnormal = APFloat::getSmallestNormalized(*semantics, negative);
+        largestSubnormal.next(!negative);
+        add(largestSubnormal);
+        add(APFloat::getLargest(*semantics, negative));
+      }
+    }
+    add(APFloat(1.0));
+    add(APFloat(-1.0));
+    add(APFloat::getNaN(APFloat::IEEEdouble()));
+    for (auto &function : *fn->getParent())
+      for (auto &block : function)
+        for (auto &instruction : block)
+          if (isa<FCmpInst>(instruction))
+            for (auto &operand : instruction.operands())
+              if (auto *constant = dyn_cast<ConstantFP>(operand)) {
+                add(constant->getValueAPF());
+                for (const auto *semantics : inputSemantics) {
+                  auto endpoint = constant->getValueAPF();
+                  bool losesInfo;
+                  endpoint.convert(*semantics, APFloat::rmNearestTiesToEven, &losesInfo);
+                  add(endpoint);
+                  auto below = endpoint, above = endpoint;
+                  below.next(true);
+                  above.next(false);
+                  add(below);
+                  add(above);
+                }
+              }
+    for (const auto &input : floatInputs) {
+      unsigned ignored = 0;
+      int result;
+      try {
+        result = bmc(*fn, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
+                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &input);
+      } catch (const vereda::Unsupported &) {
+        continue;
+      }
+      if (result == 1)
+        return result;
     }
   }
   if (!incrementalBMC)
@@ -2587,6 +2763,7 @@ static int run(int argc, char **argv) {
   bool latestFiniteBase = false;
   bool firstWalk = true;
   bool inductionStorageExhausted = false;
+  bool baseHasAdvanced = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!inductionStorageStop.empty()) {
       if (workers.step())
@@ -2630,6 +2807,7 @@ static int run(int argc, char **argv) {
       baseHolds.assign(data.begin() + flags + 2 * stepHeaders.size(), data.end());
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         witnessReached[stepHeaders[j]] = data[flags + stepHeaders.size() + j];
+      baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
     } else if (k <= walked) {
       finishedLoops = latestFinished;
@@ -2642,6 +2820,7 @@ static int run(int argc, char **argv) {
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
                       sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
         return r;
+      baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
@@ -2784,6 +2963,8 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
+            if (reason == BaseYield::Exact && baseHasAdvanced)
+              return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
@@ -2798,7 +2979,9 @@ static int run(int argc, char **argv) {
                 return false;
               next = walked + kStep;
             }
-            const char *phase = reason == BaseYield::History ? " during historical read" :
+            baseHasAdvanced = true;
+            const char *phase = reason == BaseYield::Exact ? " before exact inductive solving" :
+                                reason == BaseYield::History ? " during historical read" :
                                 reason == BaseYield::Fold ? " during inductive walk" :
                                                           " between inductive retries";
             progress("Checking base bound k = " + std::to_string(next) + phase);
@@ -2806,7 +2989,7 @@ static int run(int argc, char **argv) {
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
                         &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
-                        /*threadRefusal=*/{}, /*betweenRetries=*/true);
+                        /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;
@@ -2821,10 +3004,14 @@ static int run(int argc, char **argv) {
                                  ? nextDoublingBound(walked) : 0;
           firstWalk = false;
           auto runStep = [&] {
+            bool hasPacked = any_of(stepCandidates[j].list, [](const auto &c) {
+              return c.zeroExtendTerms && c.allowed.size() > 1;
+            });
             return inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
-                                 additionalHypotheses && stepHeaders.size() > 1,
+                                 (!baseHasAdvanced && hasPacked) ||
+                                     (additionalHypotheses && stepHeaders.size() > 1),
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
                                  std::exchange(yieldAt, 0));

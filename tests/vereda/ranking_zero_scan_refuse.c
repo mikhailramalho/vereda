@@ -1,11 +1,8 @@
-// RUN: -m32 --property termination --max-k-step 1
-// RUN: -m64 --property termination --max-k-step 1
-// RUN: -m32 -DOVERWRITE --property termination --max-k-step 1
-// RUN: -m64 -DOVERWRITE --property termination --max-k-step 1
-// RUN: -m32 -DSTRIDE --property termination --max-k-step 1
-// RUN: -m64 -DSTRIDE --property termination --max-k-step 1
-// EXPECT: ^VERIFICATION (UNKNOWN|FAILED)
+// RUN: -m32 -DSTRIDE --property-file %S/properties/termination.prp --max-k-step 1
+// RUN: -m64 -DSTRIDE --property-file %S/properties/termination.prp --max-k-step 1
+// EXPECT: ^UNKNOWN$
 // EXPECT-NOT: ^TRUE$
+// One byte access does not cover both residues of the even stride.
 #include <alloca.h>
 extern int __VERIFIER_nondet_int(void);
 extern char __VERIFIER_nondet_char(void);

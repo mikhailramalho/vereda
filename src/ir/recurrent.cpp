@@ -15,25 +15,9 @@ bool recurrentAllocation(const CallInst &c) {
   return fn && fn->isDeclaration() && is_contained({"malloc", "calloc"}, fn->getName());
 }
 
-namespace {
-
-// A read observes the union of possible slices. Only a store with a
-// unique destination guarantees a write, and only in their intersection.
-struct Access {
-  const Instruction *site;
-  uint64_t begin, end;
-  bool read;
-};
-
-struct Object {
-  uint64_t size = 0, alignment = 1;
-  bool initialized = false;
-  SmallVector<Access, 4> accesses;
-  const CondBrInst *test = nullptr;
-  unsigned success = 0;
-};
-
-bool allocation(CallInst &c, Object &object, bool prepared) {
+bool recurrentAllocationABI(CallInst &c, bool prepared) {
+  if (!recurrentAllocation(c))
+    return false;
   Function &f = *c.getFunction();
   Function &fn = *c.getCalledFunction();
   const DataLayout &dl = f.getDataLayout();
@@ -45,14 +29,8 @@ bool allocation(CallInst &c, Object &object, bool prepared) {
       c.arg_size() != (zeroed ? 2u : 1u) || c.hasOperandBundles() ||
       c.getCallingConv() != CallingConv::C || fn.getCallingConv() != CallingConv::C)
     return false;
-  uint64_t size = 1, max = (uint64_t(1) << (bits - 1)) - 1;
-  for (Value *arg : c.args()) {
-    auto *n = dyn_cast<ConstantInt>(arg);
-    if (!n || !n->getType()->isIntegerTy(bits) || n->isZero() ||
-        n->getZExtValue() > max / size)
-      return false;
-    size *= n->getZExtValue();
-  }
+  if (any_of(c.args(), [bits](Value *arg) { return !arg->getType()->isIntegerTy(bits); }))
+    return false;
   // Do not let a promise on the original allocation erase the null path
   // or change the meaning of a successful return during preparation.
   if (!prepared) {
@@ -75,6 +53,39 @@ bool allocation(CallInst &c, Object &object, bool prepared) {
           return false;
       }
     }
+  }
+  return true;
+}
+
+namespace {
+
+// A read observes the union of possible slices. Only a store with a
+// unique destination guarantees a write, and only in their intersection.
+struct Access {
+  const Instruction *site;
+  uint64_t begin, end;
+  bool read;
+};
+
+struct Object {
+  uint64_t size = 0, alignment = 1;
+  bool initialized = false;
+  SmallVector<Access, 4> accesses;
+  const CondBrInst *test = nullptr;
+  unsigned success = 0;
+};
+
+bool allocation(CallInst &c, Object &object, bool prepared) {
+  if (!recurrentAllocationABI(c, prepared))
+    return false;
+  unsigned bits = c.getFunction()->getDataLayout().getPointerSizeInBits();
+  bool zeroed = c.getCalledFunction()->getName() == "calloc";
+  uint64_t size = 1, max = (uint64_t(1) << (bits - 1)) - 1;
+  for (Value *arg : c.args()) {
+    auto *n = dyn_cast<ConstantInt>(arg);
+    if (!n || n->isZero() || n->getZExtValue() > max / size)
+      return false;
+    size *= n->getZExtValue();
   }
   object.size = size;
   object.alignment = 16; // Walk::allocateHeap

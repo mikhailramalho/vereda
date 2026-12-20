@@ -863,6 +863,19 @@ PointsTo::Result PointsTo::stored(const Value *object) const {
   return {n.objects.getArrayRef(), !n.unknown};
 }
 
+std::optional<PointsTo::Target> PointsTo::singleton(const Value *pointer) const {
+  if (!valid() || !pointer)
+    return std::nullopt;
+  auto it = graph->values.find(pointer);
+  if (it == graph->values.end())
+    return std::nullopt;
+  const auto &n = graph->nodes[it->second];
+  if (n.unknown || n.unknownOffset || n.factsOverflow || n.facts.size() != 1 ||
+      !n.facts.front().first)
+    return std::nullopt;
+  return n.facts.front();
+}
+
 bool PointsTo::escaped(const Value *object) const {
   if (!valid() || !object)
     return true;
