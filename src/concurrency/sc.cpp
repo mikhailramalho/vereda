@@ -238,6 +238,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     cells[i] = &cell;
     cell.accesses.push_back(i);
   }
+  llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 4>> atomicEnds;
+  if (!regions.empty())
+    for (size_t i = 0; i < events.size(); ++i)
+      if (events[i].kind == Event::AtomicEnd)
+        atomicEnds[events[i].thread].push_back(i);
+  llvm::DenseMap<const void *, llvm::SmallVector<const Events::Initial *, 2>> initialByObj;
+  for (const auto &init : ledger.initial)
+    initialByObj[init.object.id()].push_back(&init);
   for (size_t i = 0; i < events.size(); ++i) {
     if (!cells[i]) continue;
     auto &cell = *cells[i];
@@ -258,9 +266,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (r.kind != Event::Write) {
         Term initial = r.initialValue;
         if (!r.memory)
-          for (const auto &init : ledger.initial)
-            if (init.object == r.object && init.width == r.width)
-              initial = init.value;
+          if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
+            for (const Events::Initial *init : it->second)
+              if (init->width == r.width)
+                initial = init->value;
         Term ok = initial ? matches(initial) : t.boolean(false);
         if (cell.written)
           ok = t.ite(cell.written, matches(cell.value), ok);
@@ -280,9 +289,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (cell.stores > 1 && cell.common && cell.common.width() == r.width) {
       Term initial = r.initialValue ? matches(r.initialValue) : t.boolean(false);
       if (!r.memory)
-        for (const auto &init : ledger.initial)
-          if (init.object == r.object && init.width == r.width)
-            initial = t.lor(initial, matches(init.value));
+        if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
+          for (const Events::Initial *init : it->second)
+            if (init->width == r.width)
+              initial = t.lor(initial, matches(init->value));
       if (initial == matches(cell.common)) {
         require(r.guard, initial);
         continue;
@@ -322,11 +332,19 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term choices = t.boolean(false);
     Term laterLocal = t.boolean(false);
     Term endedAfter = t.boolean(false);
-    for (size_t k = regions.empty() ? cell.accesses.size() : events.size(); k-- > 0;) {
-      size_t j = regions.empty() ? cell.accesses[k] : k;
+    const llvm::SmallVector<size_t, 4> *ends = nullptr;
+    size_t endIdx = 0;
+    if (!regions.empty()) {
+      if (auto it = atomicEnds.find(r.thread); it != atomicEnds.end()) {
+        ends = &it->second;
+        endIdx = std::lower_bound(ends->begin(), ends->end(), i) - ends->begin();
+      }
+    }
+    for (size_t k = cell.accesses.size(); k-- > 0;) {
+      size_t j = cell.accesses[k];
+      while (ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
+        endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
       const auto &w = events[j];
-      if (w.thread == r.thread && j < i && w.kind == Event::AtomicEnd)
-        endedAfter = t.lor(endedAfter, w.guard);
       if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(alias(r, w)))
         continue;
       // Program order excludes future local sources. Of the preceding local
@@ -362,10 +380,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (r.initialValue)
       choices = t.lor(choices, t.land(t.lnot(laterLocal),
           t.land(t.eq(source, t.bv(0, 64)), matches(r.initialValue))));
-    for (const auto &init : ledger.initial)
-      if (!r.memory && init.object == r.object && init.width == r.width)
-        choices = t.lor(choices, t.land(t.lnot(laterLocal),
-            t.land(t.eq(source, t.bv(0, 64)), matches(init.value))));
+    if (!r.memory)
+      if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
+        for (const Events::Initial *init : it->second)
+          if (init->width == r.width)
+            choices = t.lor(choices, t.land(t.lnot(laterLocal),
+                t.land(t.eq(source, t.bv(0, 64)), matches(init->value))));
     require(r.guard, t.land(choices, t.ult(source, r.clock)));
   }
   // Rank compression above preserves every order. No round or context cap.
