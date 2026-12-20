@@ -8224,9 +8224,7 @@ private:
     SmallVector<Term, 2> pre = headerState(fi, l, tr.preMem);
     tr.pre.assign(pre.begin(), pre.end());
     if (opts.scalarSystem) {
-      tr.prefixBad = t.boolean(false);
-      for (const auto &check : checks)
-        tr.prefixBad = t.lor(tr.prefixBad, check.violated);
+      tr.entered = enc.fresh(Type::getInt1Ty(header->getContext()), "pdr.entered");
       tr.initial = t.boolean(false);
       for (const auto &a : arrivals) {
         Term init = a.guard;
@@ -8234,7 +8232,7 @@ private:
           init = t.land(init, t.eq(pre[i], a.phiValues[i]));
         tr.initial = t.lor(tr.initial, init);
       }
-      guard = t.boolean(true);
+      guard = tr.entered;
     }
     // The facts are about terms the loop does not change.
     frame.arrivals[header].push_back({guard, pre, tr.preMem,

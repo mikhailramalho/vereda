@@ -10,6 +10,10 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  add_test(NAME vereda/pdr_witness COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/pdr_witness.py"
+    "${CMAKE_SOURCE_DIR}/vereda.py" $<TARGET_FILE:vereda>
+    "${LLVM_TOOLS_BINARY_DIR}/clang" "${CMAKE_CURRENT_SOURCE_DIR}/vereda")
+  set_tests_properties(vereda/pdr_witness PROPERTIES LABELS vereda TIMEOUT 300)
   add_test(NAME vereda/pdr_native COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/pdr_native.py"
     "${LLVM_TOOLS_BINARY_DIR}/clang" "${CMAKE_CURRENT_SOURCE_DIR}/vereda")
   set_tests_properties(vereda/pdr_native PROPERTIES LABELS vereda TIMEOUT 120)

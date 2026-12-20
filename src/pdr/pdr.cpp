@@ -1,10 +1,10 @@
-// Stage pdr: blocking, literal-dropping generalization and clause propagation.
+// Stage pdr: resumable blocking, generalization and clause propagation.
 #include "pdr/pdr.h"
 
 namespace vereda::pdr {
 using solver::BitCube;
 using solver::QueryAnswer;
-Result Engine::advance() {
+Result Engine::advance(uint64_t work) {
   if (stopped)
     return Result::Inconclusive;
   auto stop = [&] {
@@ -12,57 +12,97 @@ Result Engine::advance() {
     return Result::Inconclusive;
   };
   BitCube model;
-  for (;;) {
-    while (!pending.empty()) {
-      auto [cube, level] = pending.back();
-      auto initiation = q.initial(cube);
-      if (initiation != QueryAnswer::Unsat || level == 0)
-        return stop();
-      auto answer = q.predecessor(frames[level - 1], level == 1, cube, model);
+  while (work--) {
+    switch (phase) {
+    case Phase::Bad: {
+      auto answer = q.bad(frames.back(), model);
       if (answer == QueryAnswer::Unknown)
         return stop();
       if (answer == QueryAnswer::Sat) {
-        pending.push_back({std::move(model), level - 1});
-        continue;
+        pending.push_back({std::move(model), frames.size() - 1});
+        phase = Phase::Initial;
+      } else {
+        frames.emplace_back();
+        propagationLevel = 1;
+        propagation.assign(frames[1].begin(), frames[1].end());
+        propagationIndex = 0;
+        phase = Phase::Propagate;
       }
-      // Keep every learned clause initiated, including when its relative
-      // predecessor query alone would permit dropping an initial-state bit.
-      for (size_t bit = cube.size(); bit-- > 0;) {
-        BitCube smaller = cube;
-        smaller.erase(smaller.begin() + bit);
-        if (q.initial(smaller) == QueryAnswer::Unsat &&
-            q.predecessor(frames[level - 1], level == 1, smaller, model) ==
-                QueryAnswer::Unsat)
-          cube = std::move(smaller);
+      break;
+    }
+    case Phase::Initial:
+      if (!pending.back().level ||
+          q.initial(pending.back().cube) != QueryAnswer::Unsat)
+        return stop();
+      phase = Phase::Predecessor;
+      break;
+    case Phase::Predecessor: {
+      auto &o = pending.back();
+      auto answer =
+          q.predecessor(frames[o.level - 1], o.level == 1, o.cube, model);
+      if (answer == QueryAnswer::Unknown)
+        return stop();
+      if (answer == QueryAnswer::Sat) {
+        pending.push_back({std::move(model), o.level - 1});
+        phase = Phase::Initial;
+      } else {
+        generalized = o.cube;
+        drop = generalized.size();
+        phase = Phase::DropInitial;
       }
-      for (size_t i = 1; i <= level; ++i)
-        frames[i].insert(cube);
-      pending.pop_back();
+      break;
     }
-    auto answer = q.bad(frames.back(), model);
-    if (answer == QueryAnswer::Unknown)
-      return stop();
-    if (answer == QueryAnswer::Sat) {
-      pending.push_back({std::move(model), frames.size() - 1});
-      continue;
+    case Phase::DropInitial:
+      if (!drop) {
+        for (size_t i = 1; i <= pending.back().level; ++i)
+          frames[i].insert(generalized);
+        pending.pop_back();
+        phase = pending.empty() ? Phase::Bad : Phase::Initial;
+      } else {
+        smaller = generalized;
+        smaller.erase(smaller.begin() + drop - 1);
+        if (q.initial(smaller) == QueryAnswer::Unsat)
+          phase = Phase::DropPredecessor;
+        else
+          --drop;
+      }
+      break;
+    case Phase::DropPredecessor: {
+      auto level = pending.back().level;
+      if (q.predecessor(frames[level - 1], level == 1, smaller, model) ==
+          QueryAnswer::Unsat)
+        generalized = std::move(smaller);
+      --drop;
+      phase = Phase::DropInitial;
+      break;
     }
-    break;
-  }
-  frames.emplace_back();
-  for (size_t i = 1; i + 1 < frames.size(); ++i) {
-    for (const auto &cube : frames[i]) {
-      if (frames[i + 1].contains(cube))
-        continue;
-      auto push = q.predecessor(frames[i], false, cube, model);
-      if (push == QueryAnswer::Unknown)
+    case Phase::Propagate:
+      if (propagationIndex < propagation.size()) {
+        auto &cube = propagation[propagationIndex++];
+        if (frames[propagationLevel + 1].contains(cube))
+          break;
+        auto answer =
+            q.predecessor(frames[propagationLevel], false, cube, model);
+        if (answer == QueryAnswer::Unknown)
+          return stop();
+        if (answer == QueryAnswer::Unsat)
+          frames[propagationLevel + 1].insert(cube);
+      } else if (frames[propagationLevel] == frames[propagationLevel + 1]) {
+        phase = Phase::Certify;
+      } else if (++propagationLevel + 1 < frames.size()) {
+        propagation.assign(frames[propagationLevel].begin(),
+                           frames[propagationLevel].end());
+        propagationIndex = 0;
+      } else {
+        phase = Phase::Bad;
+        return Result::Progress;
+      }
+      break;
+    case Phase::Certify:
+      // Four additional queries, independent of all search answers.
+      if (!q.certify(frames[propagationLevel]))
         return stop();
-      if (push == QueryAnswer::Unsat)
-        frames[i + 1].insert(cube);
-    }
-    if (frames[i] == frames[i + 1]) {
-      if (!q.certify(frames[i]))
-        return stop();
-      frames.back() = frames[i];
+      frames.back() = frames[propagationLevel];
       stopped = true;
       return Result::Proved;
     }

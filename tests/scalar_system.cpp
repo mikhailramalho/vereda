@@ -1,6 +1,7 @@
 // Scalar extraction preserves initialization, backedges and exit errors.
 #undef NDEBUG
 #include "solver/solver.h"
+#include "solver/pdr_queries.h"
 #include "walker/walker.h"
 #include <cassert>
 #include <llvm/AsmParser/Parser.h>
@@ -128,5 +129,53 @@ error:
       br label %loop
     }
   )");
+
+  auto bypassModule = llvm::parseAssemblyString(R"(
+    target datalayout = "e-p:64:64"
+    declare i8 @__VERIFIER_nondet_uchar()
+    declare i1 @__VERIFIER_nondet_bool()
+    declare void @reach_error()
+    define i32 @main() {
+    entry:
+      %p = call i8 @__VERIFIER_nondet_uchar()
+      %square = mul i8 %p, %p
+      %sum = add i8 %square, %p
+      %bit = and i8 %sum, 1
+      %enter = icmp ne i8 %bit, 0
+      br i1 %enter, label %loop, label %done
+    loop:
+      %x = phi i8 [0, %entry], [%next, %body]
+      %again = call i1 @__VERIFIER_nondet_bool()
+      br i1 %again, label %body, label %done
+    body:
+      %inc = add i8 %x, 1
+      %next = and i8 %inc, 15
+      br label %loop
+    done:
+      %result = phi i8 [0, %entry], [%x, %loop]
+      %p50 = icmp eq i8 %p, 50
+      %zero = icmp eq i8 %result, 0
+      %bad = and i1 %p50, %zero
+      br i1 %bad, label %error, label %return
+    error:
+      call void @reach_error()
+      unreachable
+    return: ret i32 0
+    }
+  )", diagnostic, context);
+  assert(bypassModule);
+  auto backend = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(backend);
+  encode::Terms bt(**backend);
+  memory::Memory bm(bt, bypassModule->getDataLayout());
+  encode::Encoder be(bt, bm);
+  walker::ScalarSystem bypass;
+  assert(walker::scalarSystem(*bypassModule->getFunction("main"), be, bm, bypass));
+  solver::PDRQueries certificate(bt, bypass.pre, bypass.post, bypass.initial,
+                                bypass.next, bypass.bad, bypass.prefixBad);
+  assert(certificate.initial({}) == solver::QueryAnswer::Unsat);
+  // A false invariant satisfies the loop obligations vacuously, but cannot
+  // certify an error on the path that never entered that loop.
+  assert(!certificate.certify({{}}));
 
 }

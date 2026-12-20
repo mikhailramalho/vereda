@@ -1040,4 +1040,56 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
   return result;
 }
 
+std::optional<std::pair<ir::SourceLoc, std::string>> sourceBitFrame(
+    const BasicBlock &header, const std::vector<std::vector<int>> &clauses,
+    const WitnessDeclarations &declarations, const ir::WitnessBits &bits) {
+  DominatorTree dt(*const_cast<Function *>(header.getParent()));
+  LoopInfo loops(dt);
+  auto *loop = loops.getLoopFor(&header);
+  if (!loop || loop->getHeader() != &header || !loop->getStartLoc() ||
+      loop->getStartLoc().getInlinedAt())
+    return std::nullopt;
+  std::vector<std::pair<const PHINode *, unsigned>> state;
+  for (const auto &phi : header.phis()) {
+    if (!phi.getType()->isIntegerTy())
+      return std::nullopt;
+    for (unsigned bit = 0; bit < phi.getType()->getIntegerBitWidth(); ++bit)
+      state.emplace_back(&phi, bit);
+  }
+  auto loc = ir::location(loop->getStartLoc(), header.getParent()->getName());
+  // Comparisons yield 0/1. Bitwise connectives keep witness marker reads in
+  // one scalar DAG instead of introducing short-circuit control flow.
+  std::string expression;
+  for (const auto &cube : clauses) {
+    std::string clause;
+    for (int literal : cube) {
+      int64_t signedIndex = literal;
+      uint64_t index = signedIndex < 0 ? -signedIndex : signedIndex;
+      if (!index || index > state.size())
+        return std::nullopt;
+      auto [value, bit] = state[index - 1];
+      unsigned width = value->getType()->getIntegerBitWidth();
+      APInt half = APInt::getOneBitSet(width, bit);
+      APInt upper = bit + 1 == width ? APInt(width, 0) : half.shl(1);
+      // A clause negates its stored cube: positive cube bits become zero.
+      Candidate c{&header,
+                  {{value, APInt(width, 1)}},
+                  {literal > 0 ? ConstantRange(APInt(width, 0), half)
+                               : ConstantRange(half, upper)}};
+      if (bit + 1 < width)
+        c.modulus = upper;
+      auto source = sourceInvariant(c, declarations, &bits);
+      if (!source)
+        return std::nullopt;
+      clause += (clause.empty() ? "" : " | ") + ("(" + source->second + ")");
+    }
+    if (clause.empty())
+      clause = "0";
+    expression += (expression.empty() ? "" : " & ") + ("(" + clause + ")");
+  }
+  if (expression.empty())
+    expression = "1";
+  return std::pair{loc, expression};
+}
+
 } // namespace vereda::analysis

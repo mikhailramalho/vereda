@@ -340,16 +340,18 @@ static bool violationWitnesses() {
 // (walker::Options::incomplete): no violation then is UNKNOWN.
 static std::string incomplete;
 
-// TRUE under an SV-COMP property gets a correctness witness. Without
-// unwinding assertions the answer holds only up to the bound, so it gets none.
+// TRUE under an SV-COMP property can carry a correctness witness. Proofs
+// without an exportable invariant can decline it. Without unwinding assertions
+// the answer holds only up to the bound, so it gets none.
 // The exit code: 0, or 2 after an incomplete walk.
-static int successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
+static int successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {},
+                      bool emitWitness = true) {
   if (!incomplete.empty()) {
     outs() << "\nVERIFICATION UNKNOWN: incomplete: " << incomplete << "\n";
     svcomp("UNKNOWN");
     return 2;
   }
-  if (witnessInfo && specification() && !noUnwindingAssertions) {
+  if (emitWitness && witnessInfo && specification() && !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
     raw_fd_ostream os(witnessFile, ec);
@@ -3268,13 +3270,27 @@ static int run(int argc, char **argv) {
       return finish(successful(invariants));
     }
     if (scalarPDR) {
-      auto result = scalarPDR->advance();
+      // Diagonal scheduling: shallow BMC bugs get early base opportunities,
+      // while the proof search receives increasing finite query budgets.
+      auto result = scalarPDR->advance(2 * uint64_t(k) * k);
       if (result == vereda::pdr::Result::Proved) {
         info() << "Proved by PDR with rechecked inductive frame at base bound " << k << "\n";
         if (incomplete.empty())
-          reportProperties(pdrState->checks, std::vector<vereda::solver::Status>(
-              pdrState->checks.size(), vereda::solver::Status::Holds));
-        return finish(successful());
+          if (retained)
+            reportProperties(retained->checks, std::vector<vereda::solver::Status>(
+                retained->checks.size(), vereda::solver::Status::Holds));
+        std::vector<vereda::witness::LoopInvariant> invariants;
+        if (witnessInfo) {
+          DominatorTree dt(*fn);
+          LoopInfo loops(dt);
+          auto &frame = scalarPDR->invariant();
+          std::vector<std::vector<int>> clauses(frame.begin(), frame.end());
+          if (loops.getTopLevelLoops().size() == 1)
+            if (auto source = vereda::analysis::sourceBitFrame(
+                    *(*loops.begin())->getHeader(), clauses, witnessDeclarations(), witnessBits))
+              invariants.push_back({source->first, source->second});
+        }
+        return finish(successful(invariants, !invariants.empty()));
       }
       if (result == vereda::pdr::Result::Inconclusive) {
         info() << "PDR inconclusive; continuing existing induction path\n";

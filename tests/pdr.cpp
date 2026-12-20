@@ -24,10 +24,12 @@ int main() {
       state = (map >> (2 * state)) & 3;
     }
     bool safe = !(seen & 8);
+    // Yield after each query, including inside literal dropping and propagation.
+    assert(engine.advance(0) == pdr::Result::Progress);
     auto result = pdr::Result::Progress;
-    for (unsigned step = 0; step < 128 && result == pdr::Result::Progress;
+    for (unsigned step = 0; step < 8192 && result == pdr::Result::Progress;
          ++step)
-      result = engine.advance();
+      result = engine.advance(1);
     assert(result == (safe ? pdr::Result::Proved : pdr::Result::Inconclusive));
     if (safe)
       assert(queries.certify(engine.invariant()));
@@ -47,14 +49,14 @@ int main() {
                              t.boolean(true), t.ult(x, y));
   pdr::Engine engine(queries);
   auto result = pdr::Result::Progress;
-  for (unsigned step = 0; step < 1024 && result == pdr::Result::Progress;
+  for (unsigned step = 0; step < 65536 && result == pdr::Result::Progress;
        ++step)
-    result = engine.advance();
+    result = engine.advance(1);
   assert(result == pdr::Result::Proved);
   // An unreachable loop cannot hide an error in the acyclic prefix.
   solver::PDRQueries prefix(t, {x}, {x}, t.boolean(false), t.boolean(false),
                             t.boolean(false), t.boolean(true));
   assert(!prefix.certify({}));
   pdr::Engine unreachableLoop(prefix);
-  assert(unreachableLoop.advance() == pdr::Result::Inconclusive);
+  assert(unreachableLoop.advance(64) == pdr::Result::Inconclusive);
 }

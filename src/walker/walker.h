@@ -254,7 +254,8 @@ llvm::Error walk(llvm::Function &entry, const Options &opts, encode::Encoder &en
 struct Transition {
   // Populated only by audited scalar extraction, before header havoc.
   encode::Term initial;
-  encode::Term prefixBad;
+  // Symbolic path marker used to separate bypass checks after CFG merges.
+  encode::Term entered;
   // Header phis in order. Memory outside the complete header may-write
   // set keeps its entry value; written bytes retain arbitrary provenance.
   std::vector<encode::Term> pre;

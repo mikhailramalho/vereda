@@ -45,7 +45,8 @@ bool scalarSystem(Function &entry, encode::Encoder &enc, memory::Memory &mem,
             auto *phi = dyn_cast<PHINode>(&i);
             if (!phi || phi->getParent() != header)
               return false;
-            for (unsigned incoming = 0; incoming < phi->getNumIncomingValues(); ++incoming)
+            for (unsigned incoming = 0; incoming < phi->getNumIncomingValues();
+                 ++incoming)
               if (phi->getIncomingValue(incoming) == def &&
                   loop->contains(phi->getIncomingBlock(incoming)))
                 return false;
@@ -90,7 +91,8 @@ bool scalarSystem(Function &entry, encode::Encoder &enc, memory::Memory &mem,
         // Old-style C declarations such as nondet_uint() are variadic in
         // LLVM. A zero-argument verifier input still has exact semantics.
         if (f->isDeclaration() && name.starts_with("__VERIFIER_nondet_") &&
-            call.arg_empty() && f->arg_empty() && call.getType()->isIntegerTy() &&
+            call.arg_empty() && f->arg_empty() &&
+            call.getType()->isIntegerTy() &&
             f->getReturnType() == call.getType())
           break;
         if (f->isVarArg() || call.getFunctionType() != f->getFunctionType())
@@ -141,12 +143,21 @@ bool scalarSystem(Function &entry, encode::Encoder &enc, memory::Memory &mem,
   if (!tr.initial || tr.pre.empty() || tr.pre.size() != tr.post.size())
     return false;
   auto bad = t.boolean(false);
+  auto bypass = t.boolean(false);
   for (const auto &check : checks) {
     if (check.isUnwinding())
       return false;
-    bad = t.lor(bad, check.violated);
+    // A check may join paths through the header with paths bypassing it.
+    // Project its path marker, rather than classifying by visitation order.
+    bypass = t.lor(bypass,
+                   t.substitute(check.violated, tr.entered, t.boolean(false)));
+    bad = t.lor(bad, t.substitute(check.violated, tr.entered, t.boolean(true)));
   }
-  out = {tr.pre, tr.post, tr.initial, tr.next, bad, tr.prefixBad};
+  auto next = t.substitute(tr.next, tr.entered, t.boolean(true));
+  auto post = tr.post;
+  for (auto &value : post)
+    value = t.substitute(value, tr.entered, t.boolean(true));
+  out = {tr.pre, std::move(post), tr.initial, next, bad, bypass};
   if (properties)
     *properties = std::move(checks);
   return true;

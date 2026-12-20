@@ -16,11 +16,15 @@ unsigned __VERIFIER_nondet_uint(void) {
   static unsigned count;
   return ++count < 512 ? 1 : 0;
 }
+unsigned char __VERIFIER_nondet_uchar(void) { return 50; }
+_Bool __VERIFIER_nondet_bool(void) { return 0; }
 void reach_error(void) { __builtin_trap(); }
 ''')
     for name, safe in [("pdr_correlated_safe", True),
                        ("pdr_symbolic_init_safe", True),
-                       ("pdr_reachable_false", False)]:
+                       ("pdr_reachable_false", False),
+                       ("pdr_bypass_pathcond_false", False),
+                       ("pdr_bypass_suffix_false", False)]:
         binary = directory / name
         subprocess.run([clang, "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         str(suite / (name + ".c")), str(harness), "-o", str(binary)],
