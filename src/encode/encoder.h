@@ -457,7 +457,7 @@ private:
   // formula grew by 9% and took a quarter longer to solve.
   Facts assumedFacts;
   llvm::DenseMap<const void *, Term> assumedCache;
-  Terms::Assumed assumedNodes, assumedBoolNodes;
+  Terms::Assumed assumedNodes;
   // Terms::scratchClears after the last assuming(): while it is unchanged,
   // Terms' scratch holds ranges under assumedFacts only.
   uint64_t assumedClears = 0;
