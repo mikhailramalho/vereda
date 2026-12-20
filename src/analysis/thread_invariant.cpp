@@ -1,16 +1,22 @@
 #include "analysis/thread_invariant.h"
+#include "analysis/andersen.h"
 #include "analysis/numerical.h"
 #include "ir/callee.h"
+#include "ir/mutex.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ConstantRange.h"
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 
 using namespace llvm;
 
@@ -32,6 +38,9 @@ struct Control {
   std::map<CallInst *, unsigned> children;
   // The thread inside a __VERIFIER_atomic_begin section, and its nesting.
   unsigned atomic = 0, depth = 0;
+  // Exact observations partition the numeric domain instead of joining away
+  // correlations between protocol flags and snapshots read by each thread.
+  std::vector<std::tuple<unsigned, Value *, uint64_t>> observations;
   auto operator<=>(const Control &) const = default;
 };
 
@@ -103,6 +112,9 @@ struct Facts {
   // Wrapping is intentional, including at the unsigned maximum.
   void assign(Key x, Key y, Range offset) {
     Fact v = read(y);
+    // Opaque pthread handles survive copies, never numeric adjustment.
+    if (v.handle && (!offset.isSingleElement() || !offset.getSingleElement()->isZero()))
+      v = Fact{};
     if (v.range)
       v = Fact(v.range->add(offset));
     auto edges = differences.shiftedFrom(y, offset);
@@ -201,6 +213,10 @@ struct Assertion {
 };
 
 struct Proof {
+  bool race = false, refused = false;
+  std::map<GlobalVariable *, std::set<uint64_t>> domains;
+  std::set<Value *> finite;
+  explicit Proof(bool r = false) : race(r) {}
   std::map<Control, Assertion> invariant;
   std::deque<decltype(invariant)::iterator> pending;
 
@@ -218,7 +234,34 @@ struct Proof {
   }
 
   void arrive(const Control &control, const Facts &facts, bool loop = false) {
-    auto [it, fresh] = invariant.try_emplace(control, facts);
+    if (race) {
+      if (refused) return;
+      if (invariant.size() >= 100000) { refused = true; return; }
+      // Enumerate all feasible finite values, never truncate a range. The
+      // discovery fixpoint proves that every tracked store stays in domain.
+      for (const auto &[g, domain] : domains) {
+        auto value = facts.read({0, g});
+        if (value.range && value.range->isSingleElement()) continue;
+        for (uint64_t n : domain) {
+          APInt bits(g->getValueType()->getIntegerBitWidth(), n);
+          if (value.range && !value.range->contains(bits)) continue;
+          auto branch = facts;
+          branch.set({0, g}, Range(bits));
+          arrive(control, branch, loop);
+          if (refused) break;
+        }
+        return;
+      }
+    }
+    Control partition = control;
+    if (race) {
+      partition.observations.clear();
+      for (const auto &[key, fact] : facts.values)
+        if (finite.contains(key.second) && fact.range && fact.range->isSingleElement())
+          partition.observations.emplace_back(key.first, key.second,
+              fact.range->getSingleElement()->getZExtValue());
+    }
+    auto [it, fresh] = invariant.try_emplace(std::move(partition), facts);
     auto &known = it->second;
     auto policy = loop && known.updates >= 3 ? numerical::WidenPolicy::UnsignedExtrema
                                              : numerical::WidenPolicy::JoinOnly;
@@ -289,6 +332,17 @@ struct Proof {
                 if (auto d = before.delta(src, keyOf(q.getIncomingValueForBlock(i->getParent()))))
                   next.relate(keyOf(&p), keyOf(&q), *d);
             }
+          }
+        }
+        if (race && b) {
+          // Forget single-use observations after committing the branch. Even
+          // if a loop reuses the SSA definition, havoc is an over-approximation.
+          SmallVector<Value *, 8> dead{b->getCondition()};
+          while (!dead.empty()) {
+            auto *def = dyn_cast<Instruction>(dead.pop_back_val());
+            if (!def || !def->hasOneUse()) continue;
+            if (finite.contains(def)) next.forget(keyOf(def));
+            for (Value *operand : def->operands()) dead.push_back(operand);
           }
         }
         t.pc = &*to->getFirstNonPHIIt();
@@ -394,9 +448,23 @@ struct Proof {
     // Old-style declarations may disagree with the call's type. Only a body
     // the thread enters needs its parameters to match the arguments.
     Function *fn = call ? ir::calledFunction(*call) : nullptr;
-    if (!fn || call->hasOperandBundles())
+    if (race && call)
+      for (unsigned a = 0; a < call->arg_size(); ++a)
+        if (call->isByValArgument(a)) return false;
+    if (!fn || call->hasOperandBundles() ||
+        (race && llvm::any_of(fn->args(), [](Argument &a) { return a.hasByValAttr(); })))
       return false;
     auto name = fn->getName();
+    // Condition storage and destruction need a separate lifecycle domain.
+    if (race && (name.starts_with("pthread_cond_") || name == "pthread_mutex_destroy"))
+      return false;
+    if (race && name == "pthread_exit" &&
+        (call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isPointerTy() ||
+         !call->getType()->isVoidTy())) return false;
+    if (race && name.starts_with("pthread_") && name != "pthread_exit" &&
+        !call->getType()->isIntegerTy(32)) return false;
+    if (race && (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") &&
+        (!call->arg_empty() || !call->getType()->isVoidTy())) return false;
     if (name == "reach_error" || name == "__vereda_error_label")
       return false;
     bool library = fn->isDeclaration() || fn->getMetadata("vereda.linked.model");
@@ -450,6 +518,9 @@ struct Proof {
           !a->getAllocatedType()->isIntegerTy(
               i->getModule()->getDataLayout().getPointerSizeInBits()) ||
           !worker || worker->isDeclaration() || worker->getName() == "reach_error" ||
+          (race && (!call->getArgOperand(3)->getType()->isPointerTy() ||
+                    worker->arg_size() != 1 || !worker->getArg(0)->getType()->isPointerTy() ||
+                    !worker->getReturnType()->isPointerTy())) ||
           !isa<ConstantPointerNull>(call->getArgOperand(1)) || c.children.contains(call))
         return false;
       unsigned child = c.threads.size() + 1;
@@ -471,7 +542,7 @@ struct Proof {
         call->arg_size() == 1u + (name == "pthread_mutex_init")) {
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(0));
       // Only a free mutex may be (re)initialized or destroyed.
-      if (!m || m->isThreadLocal() || !m->hasInitializer() ||
+      if (!m || (race && !ir::defaultMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
           !m->getInitializer()->isNullValue() || !m->getValueType()->isAggregateType() ||
           c.owners.contains(m) ||
           (call->arg_size() == 2 && !isa<ConstantPointerNull>(call->getArgOperand(1))))
@@ -484,7 +555,7 @@ struct Proof {
       if (call->arg_size() != 1u + wait || (wait && !fn->getMetadata("vereda.linked.model")))
         return false;
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(wait));
-      if (!m || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
+      if (!m || (race && !ir::defaultMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
           !m->getValueType()->isAggregateType())
         return false;
       if (name == "pthread_mutex_unlock" || (wait && !t.waiting)) {
@@ -522,8 +593,80 @@ struct Proof {
 };
 } // namespace
 
-bool threadInvariant(Function &entry) {
-  Proof proof;
+static bool invariantProof(Function &entry, bool race) {
+  Proof proof(race);
+  if (race) {
+    Module &m = *entry.getParent();
+    if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
+        m.getNamedGlobal("llvm.global_dtors")) return false;
+    for (auto &g : m.globals()) {
+      if (g.isThreadLocal() || g.isExternallyInitialized()) return false;
+      auto *init = dyn_cast_or_null<ConstantInt>(g.hasInitializer() ? g.getInitializer() : nullptr);
+      if (init && init->getBitWidth() <= 64)
+        proof.domains[&g].insert(init->getZExtValue());
+    }
+    // A finite lattice: values only accumulate, and more than eight values
+    // becomes top permanently. Copies propagate domains to a closed fixpoint;
+    // known bits cover Boolean expressions and masked small enums.
+    size_t discoveryBudget = 1'000'000;
+    bool changed;
+    do {
+      changed = false;
+      for (auto it = proof.domains.begin(); it != proof.domains.end();) {
+        auto *g = it->first;
+        auto domain = it->second;
+        bool exact = true;
+        for (auto *u : g->users()) {
+          if (!discoveryBudget--) return false;
+          if (auto *l = dyn_cast<LoadInst>(u); l && l->getPointerOperand() == g) continue;
+          auto *store = dyn_cast<StoreInst>(u);
+          if (!store || store->getPointerOperand() != g ||
+              store->getValueOperand()->getType() != g->getValueType()) {
+            exact = false;
+            break;
+          }
+          Value *value = store->getValueOperand();
+          auto *load = dyn_cast<LoadInst>(value);
+          auto *source = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+          if (source) {
+            auto found = proof.domains.find(source);
+            if (found == proof.domains.end()) { exact = false; break; }
+            domain.insert(found->second.begin(), found->second.end());
+          } else {
+            auto bits = computeKnownBits(value, m.getDataLayout());
+            APInt unknown = ~(bits.Zero | bits.One);
+            if (unknown.popcount() > 3) { exact = false; break; }
+            SmallVector<unsigned, 3> positions;
+            for (unsigned n = 0; n < unknown.getBitWidth(); ++n)
+              if (unknown[n]) positions.push_back(n);
+            for (unsigned mask = 0; mask < (1u << positions.size()); ++mask) {
+              APInt v = bits.One;
+              for (unsigned n = 0; n < positions.size(); ++n)
+                if (mask & (1u << n)) v.setBit(positions[n]);
+              domain.insert(v.getZExtValue());
+            }
+          }
+          if (domain.size() > 8) { exact = false; break; }
+        }
+        if (!exact) {
+          it = proof.domains.erase(it);
+          changed = true;
+        } else {
+          changed |= domain != it->second;
+          it->second = std::move(domain);
+          ++it;
+        }
+      }
+    } while (changed);
+    for (const auto &[g, domain] : proof.domains) {
+      proof.finite.insert(g);
+      for (auto *u : g->users())
+        if (isa<LoadInst>(u)) proof.finite.insert(u);
+    }
+    // Comparisons preserve the selected control alternative across branches.
+    for (auto &f : m) for (auto &i : instructions(f))
+      if (isa<ICmpInst>(i)) proof.finite.insert(&i);
+  }
   Facts initial;
   for (auto &g : entry.getParent()->globals())
     if (g.hasInitializer() && isa<ConstantInt>(g.getInitializer()))
@@ -534,12 +677,50 @@ bool threadInvariant(Function &entry) {
   // A loop can keep nesting atomic sections. Even with balanced sections
   // the control product can dwarf the bounded walk. Limit the work copied
   // for enabled steps and never certify a partially explored product.
-  size_t budget = 4'000'000;
+  size_t budget = race ? 40'000'000 : 4'000'000;
+  std::optional<PointsTo> points;
+  if (race) {
+    points.emplace(entry);
+    if (!points->valid()) return false;
+  }
   while (!proof.pending.empty()) {
+    if (proof.refused) return false;
     auto it = proof.pending.front();
     proof.pending.pop_front();
     const auto &[control, state] = *it;
     const auto &facts = state.facts;
+    if (race) {
+      // A refusal is never a counterexample: the bounded search remains
+      // responsible for reporting violations. Private allocas belong to the
+      // dynamic thread, even when two threads execute the same function.
+      struct Access { Value *pointer; bool write, atomic; };
+      auto access = [](Instruction *i) -> std::optional<Access> {
+        if (auto *l = dyn_cast_or_null<LoadInst>(i))
+          return Access{l->getPointerOperand(), false, l->isAtomic()};
+        if (auto *s = dyn_cast_or_null<StoreInst>(i))
+          return Access{s->getPointerOperand(), true, s->isAtomic()};
+        if (auto *r = dyn_cast_or_null<AtomicRMWInst>(i))
+          return Access{r->getPointerOperand(), true, true};
+        return {};
+      };
+      for (unsigned a = 0; a < control.threads.size(); ++a) {
+        auto x = access(control.threads[a].pc);
+        if (!x) continue;
+        for (unsigned b = 0; b < a; ++b) {
+          auto y = access(control.threads[b].pc);
+          if (!y || (!x->write && !y->write)) continue;
+          // Atomic sections restrict scheduling, but a plain access poised
+          // outside a section can still race with an access inside it.
+          // Classify the owner's access as atomic without suppressing peers.
+          if ((x->atomic || control.atomic == a + 1) &&
+              (y->atomic || control.atomic == b + 1)) continue;
+          auto px = points->targets(x->pointer), py = points->targets(y->pointer);
+          if (!px.complete || !py.complete) return false;
+          for (auto *obj : px.objects)
+            if (is_contained(py.objects, obj) && !isa<AllocaInst>(obj)) return false;
+        }
+      }
+    }
     for (unsigned id = 1; id <= control.threads.size(); ++id) {
       if ((control.atomic && control.atomic != id) || !control.threads[id - 1].pc)
         continue;
@@ -552,6 +733,8 @@ bool threadInvariant(Function &entry) {
       budget -= cost;
     }
   }
-  return true;
+  return !proof.refused;
 }
+bool threadInvariant(Function &entry) { return invariantProof(entry, false); }
+bool protocolRaceInvariant(Function &entry) { return invariantProof(entry, true); }
 } // namespace vereda::analysis

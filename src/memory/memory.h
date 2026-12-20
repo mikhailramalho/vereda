@@ -2,8 +2,8 @@
 // section 4.4). A pointer is one bitvector: a 32-bit object id above a
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
-// Each symbolic base is above the previous object's one-past address in
-// its range. Addresses matter only for ptrtoint,
+// Fresh ranges are disjoint, with a bump chain when order is unobserved
+// and every observable order admitted otherwise. Addresses matter for ptrtoint,
 // inttoptr, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
@@ -147,8 +147,21 @@ public:
   bool anyHeap() const { return firstHeap < objects.size(); }
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
+  // An ordering range: base holds its start and past its end (place()).
+  struct LayoutRange { encode::Term base, past, active; };
+  struct LayoutRun {
+    struct Row { encode::Term active, base, past; };
+    std::vector<Row> rows;
+    encode::Term count, bases, pasts;
+  };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
+    encode::Term freshOwners;
+    std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
+    std::vector<LayoutRange> orderPending;
+    std::vector<size_t> orderExposed;
+    bool orderInitialized = false;
+    bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
@@ -160,8 +173,11 @@ public:
     uint64_t reserved = FirstPage;
     bool endBounded = true;
     size_t codeAddresses = 0;
+    uint64_t certainBytes = 0;
   };
-  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded, codeAddresses.size()}; }
+  ObjectMark markObjects() const {
+    return {objects.size(), reserved, endBounded, codeAddresses.size(), certainBytes};
+  }
   void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
@@ -203,11 +219,21 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // The next allocate() makes an object whose address the program can observe
+  // (relative order, or adjacency to another object's one-past address): the
+  // walker's static over-approximation. Reset by allocate().
+  bool observing = false;
+  // Some object made so far is observed.
+  bool anyObserved = false;
+  // Observed objects take any disjoint order and may meet at one past; set
+  // at the first one placed. Other objects retain the gapped allocation chain.
+  bool flexibleOrder = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
   void allocateGlobals(const llvm::Module &m,
-                       const std::function<bool(const llvm::GlobalValue *)> &exposed);
+                       const std::function<bool(const llvm::GlobalValue *)> &exposed,
+                       const std::function<bool(const llvm::GlobalValue *)> &observed = {});
   encode::Term global(const llvm::GlobalValue *g) const;
   void bindGlobal(const llvm::GlobalValue *g, encode::Term pointer) { globals[g] = pointer; }
   // g's object, or no term for a function whose address is not taken.
@@ -721,8 +747,11 @@ private:
     encode::Term reused;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
+    // Its order and adjacency are observable (observing).
+    bool observed = false;
   };
 
+  encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
 
   encode::Terms &t;
@@ -737,8 +766,15 @@ private:
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
-  encode::Term firstHigh, emptyHigh; // first ordinary base and whether absent
+  encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
+  // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
+  encode::Term freshOwners;
+  std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
+  std::vector<LayoutRange> orderPending;
+  std::vector<size_t> orderExposed;
+  bool orderInitialized = false;
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
+  uint64_t certainBytes = 0; // room the objects allocate checks take
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays
@@ -791,6 +827,7 @@ private:
   };
   // Index-independent results, before expanding the current exposed set.
   llvm::DenseMap<const void *, CandidateSet> arrayCandidates[2]; // indexed by integers
+  llvm::DenseMap<const void *, CandidateSet> pointerCandidates[2]; // indexed by integers
   llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
   void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
   // Constant-index stores above an array's first unexplained write. The
