@@ -2192,7 +2192,7 @@ void Memory::writeInitRange(State &st, Term p, uint64_t n, Term val) {
       markInitialisedObject(st, k->first);
       return;
     }
-  if (n <= MaxBytes) {
+  if (n < MinSeparate) {
     writeInitBytes(st, p, n, val);
     return;
   }
@@ -2213,7 +2213,7 @@ void Memory::initRange(State &st, Term p, Term len, Term val) {
 void Memory::copyInitBytes(State &st, Term dst, Term src, uint64_t n) {
   if (!trackInit || !n || dst == src)
     return;
-  if (n <= MaxBytes) {
+  if (n < MinSeparate) {
     setInitBytes(st, dst, initBytes(st, src, n));
     return;
   }
