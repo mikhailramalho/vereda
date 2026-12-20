@@ -730,6 +730,14 @@ Term Memory::alignedMemo(Term root, uint64_t align, DenseMap<const void *, Term>
 }
 
 Term Memory::aligned(Term p, uint64_t align) {
+  Term c, x, y;
+  if (!t.choice(p, c, x, y)) {
+    const APInt *id = t.constant(object(p));
+    bool own = id && !id->isZero() && id->ult(objects.size()) &&
+               objects[id->getZExtValue()].align >= align;
+    return t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)),
+                t.bv(0, ptrBits));
+  }
   DenseMap<const void *, Term> memo;
   return alignedMemo(p, align, memo);
 }
@@ -1354,7 +1362,14 @@ Term Memory::garbage(Term p) {
   // leaf may be garbage. A worklist, as isNullMemo: the choices can chain
   // once per loop iteration, too deep to recurse through (#852).
   Term id = t.bv(GarbageProvenance, ObjBits), root = object(p);
-  DenseMap<const void *, Term> memo;
+  if (t.constant(root))
+    return t.lor(low, t.boolean(root == id));
+  if (auto it = garbageOf.find(root.id()); it != garbageOf.end())
+    return t.lor(low, it->second.second);
+  Term rc, rx, ry;
+  if (!t.projectedChoice(root, rc, rx, ry))
+    return t.lor(low, t.eq(root, id));
+  llvm::SmallDenseMap<const void *, Term, 16> memo;
   SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
   while (!work.empty()) {
     auto [o, ready] = work.pop_back_val();
@@ -1389,8 +1404,42 @@ Term Memory::garbage(Term p) {
 
 Term Memory::firstPage(Term root, bool noObjectOnly) {
   auto &loaded = noObjectOnly ? noObjectOf : firstPageOf;
+  auto leaf = [&](Term p) -> Term {
+    // An object that is a choice of objects in the program, as one under
+    // a pointer's object bits (atoi's p + 1 past a sign), is never 0.
+    Term obj = object(p);
+    bool program = true;
+    SmallVector<Term, 8> objs{obj};
+    SmallPtrSet<const void *, 16> seen;
+    while (program && !objs.empty()) {
+      Term o = objs.pop_back_val(), oc, ox, oy;
+      if (!seen.insert(o.id()).second)
+        continue;
+      if (t.projectedChoice(o, oc, ox, oy))
+        objs.append({ox, oy});
+      else if (const APInt *id = t.constant(o); !id || id->isZero())
+        program = false;
+    }
+    // A literal address in object 0 names none of the program's objects
+    // (fromAddress would have picked one), wherever it lies: no
+    // environment gave it, as its pointers have symbolic addresses.
+    const APInt *off = t.constant(offset(p));
+    if (program)
+      return t.boolean(false);
+    if (off && !off->isZero() && (!noObjectOnly || off->uge(FirstPage)))
+      return t.eq(obj, t.bv(0, ObjBits));
+    if (noObjectOnly)
+      return t.boolean(false);
+    return t.land(t.eq(obj, t.bv(0, ObjBits)),
+                  t.ult(t.sub(offset(p), t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
+  };
+  if (auto it = loaded.find(root.id()); it != loaded.end())
+    return it->second.second;
+  Term rc, rx, ry;
+  if (!t.choice(root, rc, rx, ry))
+    return leaf(root);
   // A worklist, as isNullMemo: the choices can chain once per iteration.
-  DenseMap<const void *, Term> memo;
+  llvm::SmallDenseMap<const void *, Term, 16> memo;
   SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
   while (!work.empty()) {
     auto [p, ready] = work.pop_back_val();
@@ -1402,35 +1451,7 @@ Term Memory::firstPage(Term root, bool noObjectOnly) {
     }
     Term c, x, y;
     if (!t.choice(p, c, x, y)) {
-      // An object that is a choice of objects in the program, as one under
-      // a pointer's object bits (atoi's p + 1 past a sign), is never 0.
-      Term obj = object(p);
-      bool program = true;
-      SmallVector<Term, 8> objs{obj};
-      SmallPtrSet<const void *, 16> seen;
-      while (program && !objs.empty()) {
-        Term o = objs.pop_back_val(), oc, ox, oy;
-        if (!seen.insert(o.id()).second)
-          continue;
-        if (t.projectedChoice(o, oc, ox, oy))
-          objs.append({ox, oy});
-        else if (const APInt *id = t.constant(o); !id || id->isZero())
-          program = false;
-      }
-      // A literal address in object 0 names none of the program's objects
-      // (fromAddress would have picked one), wherever it lies: no
-      // environment gave it, as its pointers have symbolic addresses.
-      const APInt *off = t.constant(offset(p));
-      if (program)
-        memo[p.id()] = t.boolean(false);
-      else if (off && !off->isZero() && (!noObjectOnly || off->uge(FirstPage)))
-        memo[p.id()] = t.eq(obj, t.bv(0, ObjBits));
-      else if (noObjectOnly)
-        memo[p.id()] = t.boolean(false);
-      else
-        memo[p.id()] = t.land(t.eq(obj, t.bv(0, ObjBits)),
-                              t.ult(t.sub(offset(p), t.bv(1, ptrBits)),
-                                    t.bv(FirstPage - 1, ptrBits)));
+      memo[p.id()] = leaf(p);
       continue;
     }
     if (!ready) {
@@ -3520,11 +3541,15 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
 // too deep to recurse through (#852). A choice is visited first to pick the
 // sides it keeps, then again once they are done.
 Term Memory::nonNull(Term root) {
+  Term rc, rx, ry;
+  if (!t.choice(root, rc, rx, ry))
+    return root;
   enum Step { New, Both, OnlyX, OnlyY };
   // Null identities are stable during this traversal. Keep empty results in
   // the memo too: an absent special identity is distinct from Boolean false.
   // The next access needs a fresh memo because loads may install nullEq entries.
-  DenseMap<const void *, Term> memo, nullMemo;
+  llvm::SmallDenseMap<const void *, Term, 16> memo;
+  DenseMap<const void *, Term> nullMemo;
   SmallVector<std::pair<Term, Step>, 16> work{{root, New}};
   while (!work.empty()) {
     auto [p, step] = work.pop_back_val();
