@@ -830,7 +830,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, Retry };
+enum class BaseYield { Fold, History, Retry, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -1172,7 +1172,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           // that counterexample. Checking their entry and preservation first
           // cannot turn this step into a proof; leave them for a step that
           // can use them, and let the reachable base case advance.
-          if (propertyFirst) {
+          if (propertyFirst && !exact) {
             vereda::checks::Checks properties;
             std::vector<size_t> positions;
             for (size_t i = 0; i < state.checks.size(); ++i)
@@ -1241,6 +1241,14 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           stepInfo() << (state.terms.hasAbstractFloatingPoint()
               ? "Inductive step FP abstraction SAT; solving exact step\n"
               : "Inductive step division abstraction SAT; solving exact step\n");
+          // Refining an arbitrary-state division model supplies no reachable
+          // prefix. Give the base its next configured bound once before the
+          // exact division query; skip when the step has abstract FP, since
+          // unrolling exact IEEE-754 operations in BMC is much heavier than
+          // a single exact step.
+          if (state.terms.hasAbstractDivisions() && !state.terms.hasAbstractFloatingPoint() &&
+              advanceBase && advanceBase(BaseYield::Exact))
+            return false;
           // Keep exact equations out of the next bound's abstract query.
           state.solver->push();
           state.terms.constrainDivisions();
@@ -2736,6 +2744,7 @@ static int run(int argc, char **argv) {
   std::vector<bool> latestBaseHolds;
   bool latestFiniteBase = false;
   bool firstWalk = true;
+  bool baseHasAdvanced = false;
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
@@ -2770,6 +2779,7 @@ static int run(int argc, char **argv) {
       baseHolds.assign(data.begin() + flags + 2 * stepHeaders.size(), data.end());
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         witnessReached[stepHeaders[j]] = data[flags + stepHeaders.size() + j];
+      baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
     } else if (k <= walked) {
       finishedLoops = latestFinished;
@@ -2782,6 +2792,7 @@ static int run(int argc, char **argv) {
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
                       sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
         return r;
+      baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
@@ -2924,6 +2935,8 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
+            if (reason == BaseYield::Exact && baseHasAdvanced)
+              return false;
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
@@ -2938,7 +2951,9 @@ static int run(int argc, char **argv) {
                 return false;
               next = walked + kStep;
             }
-            const char *phase = reason == BaseYield::History ? " during historical read" :
+            baseHasAdvanced = true;
+            const char *phase = reason == BaseYield::Exact ? " before exact inductive solving" :
+                                reason == BaseYield::History ? " during historical read" :
                                 reason == BaseYield::Fold ? " during inductive walk" :
                                                           " between inductive retries";
             progress("Checking base bound k = " + std::to_string(next) + phase);
@@ -2946,7 +2961,7 @@ static int run(int argc, char **argv) {
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
                         &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
-                        /*threadRefusal=*/{}, /*betweenRetries=*/true);
+                        /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;
@@ -2961,10 +2976,14 @@ static int run(int argc, char **argv) {
                                  ? nextDoublingBound(walked) : 0;
           firstWalk = false;
           auto runStep = [&] {
+            bool hasPacked = any_of(stepCandidates[j].list, [](const auto &c) {
+              return c.zeroExtendTerms && c.allowed.size() > 1;
+            });
             return inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
-                                 additionalHypotheses && stepHeaders.size() > 1,
+                                 (!baseHasAdvanced && hasPacked) ||
+                                     (additionalHypotheses && stepHeaders.size() > 1),
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
                                  std::exchange(yieldAt, 0));
