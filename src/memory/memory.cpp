@@ -5359,6 +5359,15 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     terms.try_emplace(rootKey, rootArray);
     stack.push_back(rootKey);
 
+    auto skipSpeculative = [&](const ProvEdge &pe) {
+      // The header alphabet is a may-set for call effects. A
+      // guessed edge does not show that any byte keeps a heap
+      // allocation alive. Drop it from the leak proof entirely.
+      if (exact && pe.speculative)
+        return true;
+      return false;
+    };
+
     auto forEachLocalChild = [&](const LocalKey &u, const Term &e, auto &&fn) {
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
@@ -5374,7 +5383,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
         for (const ProvEdge &pe : it->second.edges) {
-          if (exact && pe.speculative)
+          if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject)
             fn(pe.array, LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u});
@@ -5500,7 +5509,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
         for (const ProvEdge &pe : it->second.edges) {
-          if (exact && pe.speculative)
+          if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
             deliver(LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u}, path, w, true);
@@ -5517,7 +5526,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
 
     auto collectSource = [&](const ProvEdge &src, PointerBag &dst, const Term &weight) {
-      if (exact && src.speculative)
+      if (skipSpeculative(src))
         return;
       const ArraySummary &ss = summarize(src.array, src.byOffset, true, std::nullopt);
       mergeBag(dst, ss.allObj, weight);
