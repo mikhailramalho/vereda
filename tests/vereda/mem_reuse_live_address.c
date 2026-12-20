@@ -17,8 +17,8 @@ int main(void) {
   char *big = malloc(64);
   char local[4];
   if (big && (intptr_t)big == old) {
-    assert((uintptr_t)b - (uintptr_t)big > 64);
-    assert((uintptr_t)local - (uintptr_t)big > 64);
+    assert((uintptr_t)b - (uintptr_t)big >= 64);
+    assert((uintptr_t)local - (uintptr_t)big >= 64);
   }
   assert((intptr_t)local != old && (intptr_t)local != (intptr_t)b);
   free(b);

@@ -230,89 +230,6 @@ bool eraseTotalSynchronization(Function &f) {
 namespace {
 struct HistoricalObservationRefused {};
 
-// Whether the module can observe absolute object addresses (>= FirstPage) or
-// the relative address order of distinct objects: integer-pointer conversions,
-// ordered pointer comparisons, inline assembly, or direct pointer/integer
-// memory punning. Programs without any of these cannot distinguish a single
-// increasing layout chain from arbitrary disjoint layout. A checked relation
-// whose failure prunes the path only compares offsets on surviving paths.
-bool observesAddressOrder(const Module &m, bool pruneCheckedRelations) {
-  DenseSet<const Constant *> seen;
-  SmallVector<const Constant *, 16> work;
-  auto pushConst = [&](const Value *v) {
-    if (auto *c = dyn_cast<Constant>(v))
-      if (!isa<ConstantInt, ConstantFP, ConstantPointerNull, ConstantDataSequential>(c) &&
-          seen.insert(c).second)
-        work.push_back(c);
-  };
-  auto checkConsts = [&]() {
-    while (!work.empty()) {
-      const Constant *c = work.pop_back_val();
-      if (auto *ce = dyn_cast<ConstantExpr>(c)) {
-        if (ce->getOpcode() == Instruction::IntToPtr ||
-            ce->getOpcode() == Instruction::PtrToInt)
-          return true;
-      }
-      for (const Use &u : c->operands())
-        pushConst(u.get());
-    }
-    return false;
-  };
-  for (const GlobalVariable &g : m.globals())
-    if (g.hasInitializer()) {
-      pushConst(g.getInitializer());
-      if (checkConsts())
-        return true;
-    }
-  for (const Function &f : m) {
-    if (f.isDeclaration())
-      continue;
-    // Track pointer operands accessed as both pointer and integer (union pun).
-    DenseMap<const Value *, unsigned> accessKind; // bit 1 = ptr, bit 2 = int
-    for (const Instruction &inst : instructions(f)) {
-      if (isa<IntToPtrInst, PtrToIntInst>(&inst))
-        return true;
-      if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-          cmp && cmp->getOperand(0)->getType()->isPointerTy() && !cmp->isEquality() &&
-          !(pruneCheckedRelations && cmp->getMetadata("vereda.checked-pointer-relation")))
-        return true;
-      if (auto *c = dyn_cast<CallBase>(&inst); c && isa<InlineAsm>(c->getCalledOperand()))
-        return true;
-      const Value *ptrOp = nullptr;
-      unsigned bit = 0;
-      if (auto *ld = dyn_cast<LoadInst>(&inst)) {
-        ptrOp = ld->getPointerOperand();
-        Type *valTy = ld->getType();
-        if (valTy->isPointerTy()) {
-          bit = 1u;
-        } else if (valTy->isIntegerTy() &&
-                   any_of(ld->users(), [&](const User *u) {
-                     auto *st = dyn_cast<StoreInst>(u);
-                     return !st || st->getValueOperand() != ld;
-                   })) {
-          // Ignore pure struct-copy loads fed solely into stores.
-          bit = 2u;
-        }
-      } else if (auto *st = dyn_cast<StoreInst>(&inst)) {
-        ptrOp = st->getPointerOperand();
-        Type *valTy = st->getValueOperand()->getType();
-        if (valTy->isPointerTy()) {
-          bit = 1u;
-        } else if (valTy->isIntegerTy() && !isa<LoadInst>(st->getValueOperand())) {
-          bit = 2u;
-        }
-      }
-      if (ptrOp && bit && ((accessKind[ptrOp] |= bit) == 3u))
-        return true;
-      for (const Use &u : inst.operands())
-        pushConst(u.get());
-      if (checkConsts())
-        return true;
-    }
-  }
-  return false;
-}
-
 // Test an interval on each possible value of a merged cell. Literal
 // assignments in the interval then fold to true, leaving only the paths
 // carrying an unchecked value. Visit the choice DAG once, bottom up.
@@ -744,13 +661,16 @@ public:
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
     mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
-    bool prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
-    mem.flexibleOrder = mem.reuseFreed || observesAddressOrder(m, prunedRelations);
+    // A counted relation check that prunes failures needs no order freedom:
+    // surviving comparisons stay within one object.
+    prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
+    entryFunction = &f;
+    observationFacts(m);
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
       return g->isDeclaration() || exposed(g);
-    });
+    }, [this](const GlobalValue *g) { return observed(g); });
     trace.pointerBits = mem.pointerBits();
     for (GlobalVariable &g : m.globals())
       if (const NamedObject *var = namedObject(&g))
@@ -3275,6 +3195,7 @@ public:
       for (auto [global, original] : exposedTLS) {
         const auto &dl = mem.layout();
         uint64_t size = dl.getTypeAllocSize(global->getValueType()).getFixedValue();
+        mem.observing = observed(global);
         Term pointer = mem.allocate(t.bv(size, mem.pointerBits()),
             global->getPointerAlignment(dl).value(), worker.guard, true,
             memory::Memory::Kind::Static);
@@ -4407,6 +4328,7 @@ private:
       uint64_t cap = (uint64_t(1) << (bits - 2)) / bytes - 1;
       t.addConstraint(t.ule(n, t.bv(cap, bits)));
       Term size = t.mul(t.add(n, t.bv(1, bits)), t.bv(bytes, bits));
+      mem.observing = observed(f.getArg(2));
       Term envp = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(2)),
                                memory::Memory::Kind::Static);
       mem.runtimePointers(st, envp, size);
@@ -4429,6 +4351,7 @@ private:
     Term size = t.add(offset, t.bv(bytes, bits));
     // The runtime's storage, live for the whole program: static, so an entry
     // past the modelled ones is an unknown pointer, not bytes nothing wrote.
+    mem.observing = observed(f.getArg(1));
     Term argv = mem.allocate(size, bytes, t.boolean(true), exposed(f.getArg(1)),
                              memory::Memory::Kind::Static);
     enc.bind(f.getArg(1), argv);
@@ -4452,6 +4375,7 @@ private:
     LLVMContext &ctx = f.getContext();
     for (unsigned i = 0; i <= MaxArgs; ++i) {
       Term at = mem.advance(argv, t.bv(i * bytes, bits));
+      mem.observing = observedUnattributed();
       Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)),
                               memory::Memory::Kind::Static);
       mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
@@ -4564,6 +4488,479 @@ private:
           PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
       }
       it->second = tracker.exposed;
+    }
+    return it->second;
+  }
+
+  // Where the program can observe an object's address beyond its provenance:
+  // its relative order or its adjacency to another object. Only such objects
+  // need a free place (Memory::Object::observed); every other one keeps the
+  // gapped chain. Static and conservative over the IR:
+  // - a pointer into v reaches a ptrtoint whose integer relates it to other
+  //   addresses (unobservedAddress), an ordered compare with a pointer that
+  //   may be into another object (not a relation the bounds check prunes), an
+  //   equality compare with another identified object, or inline assembly;
+  // - v escapes (stored, or passed where Vereda cannot follow it) and the
+  //   program so observes a pointer no object's tracker follows (tracked), or
+  //   reads pointer bytes as integers it so uses (ObservationFacts::indirect);
+  // - where the program makes up addresses (converts to a pointer an integer
+  //   it did not rebuild from pointers, rebuiltAddress, or takes a pointer
+  //   from an unknown external or a nondet call: ObservationFacts::intToPtr),
+  //   v is compared for equality with any pointer.
+  // Not counted, so as on main: an equality compare between pointers neither
+  // of which can be attributed, and a made-up address dereferenced without
+  // a compare.
+  struct ObservationFacts {
+    bool intToPtr, indirect;
+  };
+  std::optional<ObservationFacts> observation;
+  bool prunedRelations = false;
+  const Function *entryFunction = nullptr;
+  DenseMap<const Value *, bool> observes;
+
+  // Allocation sites a pointer can be attributed to.
+  static bool identifiedObject(const Value *root) {
+    if (isa<AllocaInst, GlobalObject>(root))
+      return true;
+    auto *call = dyn_cast<CallBase>(root);
+    const Function *f = call ? ir::calledFunction(*call) : nullptr;
+    return f && f->isDeclaration() &&
+           is_contained<StringRef>({"malloc", "calloc"}, f->getName());
+  }
+  static const Value *identified(const Value *p) {
+    SmallPtrSet<const Function *, 8> active;
+    const Value *root = differenceObject(p, active);
+    return root && identifiedObject(root) ? root : nullptr;
+  }
+  // Whether every object p may point into is one whose own tracker
+  // (observed) reaches p: an allocation site, an object reaching p through
+  // defined calls and returns, or a formal of the entry or of a function
+  // called only directly with such actuals. A pointer loaded from memory, made
+  // from an integer or returned by a bodyless call is not.
+  bool tracked(const Value *p, SmallPtrSetImpl<const Value *> &active) {
+    SmallVector<const Value *, 4> roots;
+    getUnderlyingObjects(p, roots, nullptr, 0);
+    for (const Value *root : roots) {
+      if (identifiedObject(root) || isa<ConstantPointerNull>(root) || !active.insert(root).second)
+        continue;
+      if (auto *arg = dyn_cast<Argument>(root)) {
+        const Function *f = arg->getParent();
+        if (f == entryFunction)
+          continue;
+        if (f->hasAddressTaken() || arg->hasByValAttr())
+          return false;
+        for (const Use &use : f->uses()) {
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isCallee(&use) || arg->getArgNo() >= call->arg_size() ||
+              !tracked(call->getArgOperand(arg->getArgNo()), active))
+            return false;
+        }
+        continue;
+      }
+      auto *call = dyn_cast<CallBase>(root);
+      const Function *f = call ? ir::calledFunction(*call) : nullptr;
+      if (!f || f->isDeclaration())
+        return false;
+      for (const BasicBlock &bb : *f)
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          if (!tracked(ret->getReturnValue(), active))
+            return false;
+    }
+    return true;
+  }
+  bool tracked(const Value *p) {
+    SmallPtrSet<const Value *, 8> active;
+    return tracked(p, active);
+  }
+  static bool sameObject(const Value *a, const Value *b) {
+    SmallPtrSet<const Function *, 8> active;
+    const Value *x = differenceObject(a, active);
+    active.clear();
+    return x && x == differenceObject(b, active);
+  }
+  // Whether integer v, computed from one pointer's address, reveals nothing
+  // of where objects lie relative to each other. It may be combined with
+  // integers holding no address (mayHoldAddress), compared with a constant
+  // below the first page, converted back to a pointer, kept in a local only
+  // written, passed to a library model, to an external Vereda knows nothing
+  // of (its result is unconstrained anyway), to a call that ends the path (a
+  // Rust panic or exit, never walked) or to a defined function that uses it
+  // so, returned to calls that do (aggregates are followed whole), and
+  // subtracted from or compared with an address in the same object. A
+  // compare with a larger constant counts: it can tell an address the chain
+  // could never give.
+  bool unobservedAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+    for (const Use &use : v->uses()) {
+      const User *u = use.getUser();
+      unsigned opcode = Operator::getOpcode(u);
+      if (!seen.insert(u).second || opcode == Instruction::IntToPtr)
+        continue;
+      if (auto *call = dyn_cast<CallBase>(u)) {
+        const Function *f = ir::calledFunction(*call);
+        if (endsPath(*call) || (f && (isModel(*f) || unknownExternal(*f))))
+          continue;
+        if (f && !f->isDeclaration() && call->isArgOperand(&use) &&
+            call->getArgOperandNo(&use) < f->arg_size() &&
+            unobservedAddress(f->getArg(call->getArgOperandNo(&use)), seen))
+          continue;
+        return false;
+      }
+      if (auto *store = dyn_cast<StoreInst>(u)) {
+        auto *slot = dyn_cast<AllocaInst>(store->getPointerOperand());
+        if (use.getOperandNo() == 0 && slot && all_of(slot->users(), [&](const User *w) {
+              auto *other = dyn_cast<StoreInst>(w);
+              return (other && other->getPointerOperand() == slot) ||
+                     (isa<IntrinsicInst>(w) && cast<IntrinsicInst>(w)->isLifetimeStartOrEnd());
+            }))
+          continue;
+        return false;
+      }
+      if (isa<PHINode, CastInst, InsertValueInst, ExtractValueInst>(u) ||
+          (isa<SelectInst>(u) && u->getOperand(0) != v)) {
+        if (!unobservedAddress(u, seen))
+          return false;
+        continue;
+      }
+      if (auto *ret = dyn_cast<ReturnInst>(u)) {
+        const Function *f = ret->getFunction();
+        if (f == entryFunction || f->hasAddressTaken())
+          return false;
+        for (const User *call : f->users())
+          if (!unobservedAddress(call, seen))
+            return false;
+        continue;
+      }
+      if (!isa<BinaryOperator, ICmpInst>(u) && !(isa<ConstantExpr>(u) && Instruction::isBinaryOp(opcode)))
+        return false;
+      const Value *other = u->getOperand(use.getOperandNo() ^ 1);
+      // Two addresses compared for equality are two pointers so compared
+      // (CIL writes every pointer compare so): count it as comparesObjects
+      // would, for the object v's pointer is attributed to.
+      auto *x = dyn_cast<PtrToIntOperator>(v), *y = dyn_cast<PtrToIntOperator>(other);
+      if (x && y && isa<ICmpInst>(u) && cast<ICmpInst>(u)->isEquality()) {
+        if (identified(x->getPointerOperand()) &&
+            equalityObserves(x->getPointerOperand(), y->getPointerOperand()))
+          return false;
+        continue;
+      }
+      if (mayHoldAddress(other)) {
+        const Value *x = addressRoot(v), *y = addressRoot(other);
+        if ((opcode == Instruction::Sub || opcode == Instruction::ICmp) && x && y &&
+            sameObject(x, y))
+          continue;
+        return false;
+      }
+      if (opcode == Instruction::ICmp) {
+        auto *c = dyn_cast<ConstantInt>(other);
+        if (!c || c->getValue().uge(memory::Memory::FirstPage))
+          return false;
+        continue;
+      }
+      if (!unobservedAddress(u, seen))
+        return false;
+    }
+    return true;
+  }
+  // Whether integer v may hold bits of an address: a ptrtoint feeds it
+  // through integer arithmetic, casts, phis or selects.
+  static bool mayHoldAddress(const Value *v) {
+    SmallVector<const Value *, 8> work{v};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!work.empty()) {
+      const Value *x = work.pop_back_val();
+      if (!seen.insert(x).second)
+        continue;
+      if (seen.size() > 64 || isa<PtrToIntOperator>(x))
+        return true;
+      if (isa<PHINode, SelectInst, CastInst, BinaryOperator>(x) ||
+          (isa<ConstantExpr>(x) && Instruction::isBinaryOp(Operator::getOpcode(x))))
+        for (const Value *op : cast<User>(x)->operands())
+          if (op->getType()->isIntegerTy())
+            work.push_back(op);
+    }
+    return false;
+  }
+  bool unobservedAddress(const User *cast) {
+    SmallPtrSet<const Value *, 8> seen;
+    return integerDifference(cast) || unobservedAddress(cast, seen);
+  }
+  // The pointer whose address integer v holds, up to constant offsets and
+  // masks clearing low bits.
+  static const Value *addressRoot(const Value *v) {
+    for (unsigned depth = 0; depth < 8; ++depth) {
+      if (auto *cast = dyn_cast<PtrToIntOperator>(v))
+        return cast->getPointerOperand();
+      unsigned opcode = Operator::getOpcode(v);
+      if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And)
+        return nullptr;
+      v = cast<User>(v)->getOperand(0);
+    }
+    return nullptr;
+  }
+  // A C library model (ir links them for calls without a body). What a model
+  // does with an address is the C library's specified behaviour, which does
+  // not depend on where objects lie, so it observes nothing; only the text
+  // %p prints does, and a program that parses it back is not modelled.
+  static bool isModel(const Function &f) { return f.getMetadata("vereda.linked.model"); }
+  // A bodyless function the walker knows nothing of: its result is
+  // unconstrained whatever integers it gets, so it reads none of them.
+  bool unknownExternal(const Function &f) const {
+    LibFunc lib;
+    return f.isDeclaration() && !f.isIntrinsic() && !f.getName().starts_with("__VERIFIER_") &&
+           !f.getName().starts_with("__vereda") && !tlii.getLibFunc(f.getName(), lib);
+  }
+  // A call the walker ends the path at without walking the callee.
+  bool endsPath(const CallBase &c) {
+    const Function *f = ir::calledFunction(c);
+    if (!f || !(f->getName().starts_with("_R") || f->getName().starts_with("_ZN")))
+      return false;
+    RustCallInfo info = rustCallInfo(f);
+    return info.kind == RustCallInfo::Kind::Exit || info.kind == RustCallInfo::Kind::Panic ||
+           (info.kind == RustCallInfo::Kind::LibraryPanic &&
+            (c.doesNotReturn() || isa_and_nonnull<UnreachableInst>(c.getNextNode())));
+  }
+  // Whether integer v only rebuilds addresses read from pointers, up to
+  // constant offsets and low bits set or cleared (tagged pointers): an
+  // inttoptr of it names no address the program made up.
+  static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+    if (!seen.insert(v).second || isa<PtrToIntOperator>(v))
+      return true;
+    if (auto *phi = dyn_cast<PHINode>(v))
+      return all_of(phi->incoming_values(), [&](const Value *in) { return rebuiltAddress(in, seen); });
+    if (auto *sel = dyn_cast<SelectInst>(v))
+      return rebuiltAddress(sel->getTrueValue(), seen) && rebuiltAddress(sel->getFalseValue(), seen);
+    unsigned opcode = Operator::getOpcode(v);
+    if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And &&
+        opcode != Instruction::Or && opcode != Instruction::Xor)
+      return false;
+    auto *op = cast<User>(v);
+    bool swap = opcode != Instruction::Sub && isa<ConstantInt>(op->getOperand(0));
+    auto *c = dyn_cast<ConstantInt>(op->getOperand(swap ? 0 : 1));
+    if (!c)
+      return false;
+    APInt low = opcode == Instruction::And ? ~c->getValue() : c->getValue();
+    if (opcode != Instruction::Add && opcode != Instruction::Sub &&
+        low.uge(memory::Memory::FirstPage))
+      return false;
+    return rebuiltAddress(op->getOperand(swap ? 1 : 0), seen);
+  }
+  // A null pointer, or a constant one below the first page, as the integer
+  // compares in unobservedAddress take them.
+  static bool lowConstant(const Value *p) {
+    if (isa<ConstantPointerNull>(p))
+      return true;
+    auto *ce = dyn_cast<ConstantExpr>(p);
+    auto *c = ce && ce->getOpcode() == Instruction::IntToPtr
+                  ? dyn_cast<ConstantInt>(ce->getOperand(0))
+                  : nullptr;
+    return c && c->getValue().ult(memory::Memory::FirstPage);
+  }
+  // Where the program makes up addresses, a pointer it compares for
+  // equality may be one; the object compared can then be told apart by
+  // where it lies.
+  bool equalityObserves(const Value *a, const Value *b) {
+    if (lowConstant(a) || lowConstant(b) || sameObject(a, b))
+      return false;
+    return (identified(a) || identified(b)) &&
+           ((identified(a) && identified(b)) || observation->intToPtr);
+  }
+  // Whether cmp observes more than equality to null or a same-object relation.
+  bool comparesObjects(const ICmpInst *cmp) {
+    const Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
+    if (cmp->isEquality())
+      return equalityObserves(a, b);
+    if (lowConstant(a) || lowConstant(b) || sameObject(a, b))
+      return false;
+    return !prunedRelations || !cmp->getMetadata("vereda.checked-pointer-relation");
+  }
+  const ObservationFacts &observationFacts(const Module &m) {
+    if (observation)
+      return *observation;
+    ObservationFacts &facts = observation.emplace(ObservationFacts{});
+    SmallVector<const Constant *, 16> work;
+    DenseSet<const Constant *> seen;
+    auto constants = [&](const Value *v) {
+      if (auto *c = dyn_cast<Constant>(v); c && !isa<GlobalValue>(c) && seen.insert(c).second)
+        work.push_back(c);
+      while (!work.empty()) {
+        const Constant *c = work.pop_back_val();
+        if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr) {
+          SmallPtrSet<const Value *, 8> rebuilt;
+          facts.intToPtr |= !lowConstant(ce) && !rebuiltAddress(ce->getOperand(0), rebuilt);
+        }
+        for (const Use &u : c->operands())
+          if (auto *k = dyn_cast<Constant>(u.get()); k && !isa<GlobalValue>(k) && seen.insert(k).second)
+            work.push_back(k);
+      }
+    };
+    for (const GlobalVariable &g : m.globals())
+      if (g.hasInitializer())
+        constants(g.getInitializer());
+    for (const Function &f : m) {
+      if (f.isDeclaration() || isModel(f))
+        continue;
+      // Per address operand: accessed as a pointer, stored as an integer,
+      // and the integer loads. Bytes of a pointer read as an integer hold
+      // an address; an integer read as a pointer is a made-up address.
+      struct Access {
+        bool pointer = false, pointerLoad = false, intStore = false;
+        SmallVector<const LoadInst *, 2> intLoads;
+      };
+      MapVector<const Value *, Access> access;
+      for (const Instruction &inst : instructions(f)) {
+        for (const Use &u : inst.operands())
+          constants(u.get());
+        if (isa<IntToPtrInst>(inst)) {
+          SmallPtrSet<const Value *, 8> seen;
+          if (!rebuiltAddress(inst.getOperand(0), seen))
+            facts.intToPtr = true;
+        } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
+          if (!unobservedAddress(cast) && !tracked(cast->getPointerOperand()))
+            facts.indirect = true;
+        } else if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+                   cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
+          if (!cmp->isEquality() && comparesObjects(cmp) &&
+              (!tracked(cmp->getOperand(0)) || !tracked(cmp->getOperand(1))))
+            facts.indirect = true;
+        } else if (auto *call = dyn_cast<CallBase>(&inst)) {
+          // An unknown external or a nondet call returns a pointer as a
+          // made-up address. The value ir gives an uninitialised local is
+          // indeterminate: comparing it is undefined.
+          const Function *callee = ir::calledFunction(*call);
+          StringRef name = callee ? callee->getName() : "";
+          facts.indirect |= call->isInlineAsm();
+          facts.intToPtr |= call->getType()->isPointerTy() && callee &&
+                            (unknownExternal(*callee) ||
+                             (name.starts_with("__VERIFIER_nondet") &&
+                              !name.starts_with("__VERIFIER_nondet_uninitialised.")));
+        }
+        if (auto *load = dyn_cast<LoadInst>(&inst)) {
+          Access &a = access[load->getPointerOperand()];
+          if (load->getType()->isPointerTy())
+            a.pointer = a.pointerLoad = true;
+          else if (load->getType()->isIntegerTy())
+            a.intLoads.push_back(load);
+        } else if (auto *store = dyn_cast<StoreInst>(&inst)) {
+          Access &a = access[store->getPointerOperand()];
+          Type *ty = store->getValueOperand()->getType();
+          a.pointer |= ty->isPointerTy();
+          a.intStore |= ty->isIntegerTy();
+        }
+      }
+      // Integer bytes only copied to memory (a struct copied field by
+      // field) inspect nothing; their destination holds pointer bytes then.
+      SmallVector<const Value *, 8> work;
+      for (const auto &[at, a] : access)
+        if (a.pointer)
+          work.push_back(at);
+      DenseSet<const Value *> done;
+      while (!work.empty()) {
+        const Value *at = work.pop_back_val();
+        if (!done.insert(at).second)
+          continue;
+        for (const LoadInst *load : access[at].intLoads) {
+          bool copied = all_of(load->users(), [&](const User *u) {
+            auto *store = dyn_cast<StoreInst>(u);
+            return store && store->getValueOperand() == load;
+          });
+          if (!copied) {
+            facts.indirect |= !unobservedAddress(load);
+            continue;
+          }
+          for (const User *u : load->users())
+            work.push_back(cast<StoreInst>(u)->getPointerOperand());
+        }
+      }
+      for (const auto &[at, a] : access)
+        facts.intToPtr |= a.pointerLoad && a.intStore;
+    }
+    return facts;
+  }
+
+  // An object with no IR value of its own (a thread's copy of a thread-local,
+  // a library buffer, a variadic area): observed wherever the program observes
+  // addresses it cannot attribute.
+  bool observedUnattributed() const { return observation->indirect; }
+  bool observed(const Value *v) {
+    const ObservationFacts &facts = *observation;
+    struct Tracker : CaptureTracker {
+      Walk &walk;
+      bool observed = false, escaped = false;
+      SmallVector<const Value *, 8> work;
+      SmallPtrSet<const Value *, 16> seen;
+      explicit Tracker(Walk &walk) : walk(walk) {}
+      void tooManyUses() override { observed = true; }
+      Action captured(const Use *u, UseCaptureInfo) override {
+        const User *user = u->getUser();
+        if (auto *inst = dyn_cast<Instruction>(user);
+            inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
+          return Continue;
+        if (auto *ce = dyn_cast<ConstantExpr>(user)) {
+          if (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
+              ce->getOpcode() == Instruction::AddrSpaceCast) {
+            work.push_back(ce);
+            return ContinueIgnoringReturn;
+          }
+          if (ce->getOpcode() == Instruction::PtrToInt) {
+            observed = !walk.unobservedAddress(ce);
+            return observed ? Stop : Continue;
+          }
+          escaped = true;
+          return Continue;
+        }
+        // A volatile access through the pointer keeps its address.
+        if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
+          return Continue;
+        if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
+          observed = !walk.unobservedAddress(cast);
+          return observed ? Stop : Continue;
+        }
+        if (auto *cmp = dyn_cast<ICmpInst>(user)) {
+          observed = walk.comparesObjects(cmp);
+          return observed ? Stop : Continue;
+        }
+        if (auto *call = dyn_cast<CallBase>(user)) {
+          if (call->isInlineAsm()) {
+            observed = true;
+            return Stop;
+          }
+          const Function *f = ir::calledFunction(*call);
+          if (call->isArgOperand(u)) {
+            unsigned i = call->getArgOperandNo(u);
+            if (f && !f->isDeclaration() && i < f->arg_size() &&
+                !call->paramHasAttr(i, Attribute::ByVal) &&
+                !call->paramHasAttr(i, Attribute::InAlloca)) {
+              work.push_back(f->getArg(i));
+              return ContinueIgnoringReturn;
+            }
+          }
+        }
+        if (auto *ret = dyn_cast<ReturnInst>(user)) {
+          const Function *f = ret->getFunction();
+          for (const Use &use : f->uses()) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
+              escaped = true;
+              return Continue;
+            }
+            work.push_back(call);
+          }
+          return ContinueIgnoringReturn;
+        }
+        escaped = true;
+        return Continue;
+      }
+    };
+    auto [it, inserted] = observes.try_emplace(v, true);
+    if (inserted) {
+      Tracker tracker(*this);
+      tracker.work.push_back(v);
+      while (!tracker.work.empty() && !tracker.observed) {
+        const Value *p = tracker.work.pop_back_val();
+        if (tracker.seen.insert(p).second)
+          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
+      }
+      it->second = tracker.observed || (tracker.escaped && facts.indirect);
     }
     return it->second;
   }
@@ -12996,6 +13393,7 @@ private:
         storeChecks(c, touched, p, ptr, st);
         memory::State written = st;
         size_t first = mem.objectCount();
+        mem.observing = observedUnattributed();
         Term buffer = mem.allocate(size, 16, touched, true, memory::Memory::Kind::Heap, &written);
         trace.heapObjects(first, mem.objectCount());
         mem.havoc(written, buffer);
@@ -13146,6 +13544,7 @@ private:
           align = std::max(align, a->value());
         if (MaybeAlign a = arg.getParamAlign())
           align = std::max(align, a->value());
+        mem.observing = observed(&arg);
         Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
         mem.setRootType(copy, byValTy);
         mem.copy(st, copy, val, size);
@@ -13343,6 +13742,7 @@ private:
       if (i < callee.arg_size())
         named = onStack;
     }
+    mem.observing = observedUnattributed();
     Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard);
     va.stack = mem.advance(stackArea, t.bv(named, bits));
     for (unsigned i = callee.arg_size(); i < c.arg_size(); ++i) {
@@ -13940,6 +14340,7 @@ private:
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
+    mem.observing = observed(&a);
     Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
     if (threads || mutexOnly) collectSyncFields(a.getAllocatedType(), p);
     if (threads && sharedSites.contains(&a)) {
@@ -14980,6 +15381,7 @@ private:
     Term reused;
     if (threads && mem.reuseFreed)
       reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
+    mem.observing = observed(&c);
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
                           &st, reused);
     trace.heapObjects(firstObject, mem.objectCount());

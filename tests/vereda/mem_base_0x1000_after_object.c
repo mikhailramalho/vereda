@@ -36,7 +36,7 @@ int main(void) {
   assert((uintptr_t)pa > (uintptr_t)pb);
   assert(f2 != (void (*)(int))1 && f2 != (void (*)(int))-1);
   assert((uintptr_t)pa >= 4096 && (uintptr_t)pb >= 4096 &&
-         ((uintptr_t)pa + sizeof(int) < (uintptr_t)pb ||
-          (uintptr_t)pb + sizeof(int) < (uintptr_t)pa));
+         ((uintptr_t)pa + sizeof(int) <= (uintptr_t)pb ||
+          (uintptr_t)pb + sizeof(int) <= (uintptr_t)pa));
   return 0;
 }

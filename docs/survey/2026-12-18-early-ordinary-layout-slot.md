@@ -1,5 +1,8 @@
 # Observable object address permutations (#2216, #2228)
 
+2026-12-19-observed-objects.md narrows this to objects whose address the
+program observes, decided per object, and lets those meet at one past.
+
 Metadata-only retention could put a dead function before a string at 0x1000
 (#2216); cleanup ignores `llvm.compiler.used` metadata. The early slot fixes pairs
 but excludes reverse orders of three or more objects (#2228).
@@ -30,8 +33,7 @@ run. Several pending intervals may share a gap and interleave with committed one
 Ground fresh-owner equations at numeric lookups strengthen unique ownership.
 
 Fresh construction costs O(NW + N log² N), with no hidden-only scans. Alignment,
-nonoverflow, `FirstPage`, low heaps, unique one-past addresses and reuse/lifetime
-checks remain. Rollback restores runs, buffers, exposure indices, owners and flags.
+nonoverflow, `FirstPage`, low heaps and reuse/lifetime checks remain. Rollback restores runs, buffers, exposure indices, owners and flags.
 
 ## Soundness
 

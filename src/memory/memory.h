@@ -147,6 +147,7 @@ public:
   bool anyHeap() const { return firstHeap < objects.size(); }
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
+  // An ordering range: base holds its start and past its end (place()).
   struct LayoutRange { encode::Term base, past, active; };
   struct LayoutRun {
     struct Row { encode::Term active, base, past; };
@@ -215,14 +216,21 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
-  // Give exposed objects arbitrary disjoint order when addresses are observed.
-  // Other objects retain the allocation chain.
+  // The next allocate() makes an object whose address the program can observe
+  // (relative order, or adjacency to another object's one-past address): the
+  // walker's static over-approximation. Reset by allocate().
+  bool observing = false;
+  // Some object made so far is observed.
+  bool anyObserved = false;
+  // Observed objects take any disjoint order and may meet at one past; set
+  // at the first one placed. Other objects retain the gapped allocation chain.
   bool flexibleOrder = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
   void allocateGlobals(const llvm::Module &m,
-                       const std::function<bool(const llvm::GlobalValue *)> &exposed);
+                       const std::function<bool(const llvm::GlobalValue *)> &exposed,
+                       const std::function<bool(const llvm::GlobalValue *)> &observed = {});
   encode::Term global(const llvm::GlobalValue *g) const;
   void bindGlobal(const llvm::GlobalValue *g, encode::Term pointer) { globals[g] = pointer; }
   // g's object, or no term for a function whose address is not taken.
@@ -736,6 +744,8 @@ private:
     encode::Term reused;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
+    // Its order and adjacency are observable (observing).
+    bool observed = false;
   };
 
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);

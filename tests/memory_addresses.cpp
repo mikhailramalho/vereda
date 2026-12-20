@@ -101,12 +101,12 @@ static void bufferedLayout(unsigned bits) {
   Terms t(**solver);
   llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
   vereda::memory::Memory mem(t, dl);
-  mem.flexibleOrder = true;
   Term present = t.symbol("layout_present", (*solver)->mkBoolSort());
   const unsigned capacity = bits, count = capacity + 4;
   Term prefix = t.boolean(true);
   for (unsigned i = 0; i < capacity; ++i) {
     Term exists = i == 3 ? present : i == 4 ? t.lnot(present) : t.boolean(true);
+    mem.observing = true;
     Term base = mem.address(mem.allocate(t.bv(i == 1 ? 16 : 4, bits), 4, exists));
     unsigned position = count - (i == 4 ? 3 : i);
     prefix = t.land(prefix, t.eq(base, t.bv(4096 + 64 * position, bits)));
@@ -122,6 +122,7 @@ static void bufferedLayout(unsigned bits) {
     Term good = t.boolean(true), collision = good, last;
     for (unsigned i = 0; i < 4; ++i) {
       Term exists = i == 0 ? present : i == 1 ? t.lnot(present) : t.boolean(true);
+      mem.observing = true;
       Term base = mem.address(mem.allocate(t.bv(4, bits), 4, exists));
       Term expected = t.bv(4096 + 64 * 5 + 16 * (i < 2 ? 1 : i), bits);
       Term overlap = i == 3 ? t.bv(4096 + 64 * (count - 1) + 4, bits) : expected;
@@ -168,6 +169,77 @@ int main(int argc, char **argv) {
   knownGlobal(32);
   knownGlobal(64);
 
+  // Observed objects may meet in every range, but bytes and empty starts stay distinct.
+  for (unsigned bits : {32u, 64u})
+    for (auto kind : {vereda::memory::Memory::Kind::Static,
+                      vereda::memory::Memory::Kind::Stack,
+                      vereda::memory::Memory::Kind::Heap})
+      for (bool low : {false, true}) {
+        if (low && kind != vereda::memory::Memory::Kind::Heap) continue;
+        auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+        assert(solver);
+        Terms t(**solver);
+        llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+        vereda::memory::Memory mem(t, dl);
+        auto alloc = [&](unsigned n) {
+          mem.observing = true;
+          return mem.allocate(t.bv(n, bits), 1, t.boolean(true), true, kind);
+        };
+        Term p = alloc(4), q = alloc(4), z = alloc(0), zz = alloc(0);
+        Term a = mem.address(p), b = mem.address(q);
+        Term fixed = t.eq(a, t.bv(low ? 16 : 8192, bits));
+        Term adjacent = t.land(fixed, t.eq(b, t.add(a, t.bv(4, bits))));
+        Term equal = mem.equal(mem.advance(p, t.bv(4, bits)), q);
+        assert((*solver)->checkSatAssuming({t.queryTerm(adjacent), t.queryTerm(equal)}) ==
+               camada::CheckResult::SAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(fixed),
+               t.queryTerm(t.eq(b, t.add(a, t.bv(3, bits))))}) == camada::CheckResult::UNSAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(mem.equal(z, zz))}) ==
+               camada::CheckResult::UNSAT);
+        assert((*solver)->checkSatAssuming({t.queryTerm(mem.equal(q, z))}) ==
+               camada::CheckResult::UNSAT);
+      }
+
+  // An observed base wins over a one-past match even when deferred layout
+  // reverses IDs.
+  for (unsigned bits : {32u, 64u})
+    for (bool reversed : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      t.delayLayout();
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      vereda::memory::Memory mem(t, dl);
+      mem.observing = true;
+      Term first = mem.allocate(t.bv(4, bits), 1, t.boolean(true));
+      mem.observing = true;
+      Term second = mem.allocate(t.bv(4, bits), 1, t.boolean(true));
+      Term below = reversed ? second : first, above = reversed ? first : second;
+      Term b = mem.address(below), a = mem.address(above);
+      Term end = t.add(b, t.bv(4, bits));
+      Term adjacent = t.eq(end, a);
+      Term x = t.symbol("rebuilt-address", (*solver)->mkBVSort(bits));
+      // Explicit inclusive containment also exercises the entailed-match shortcut.
+      Term context = t.land(t.ule(t.sub(x, b), t.bv(4, bits)), t.eq(x, a));
+      mem.setContext(context);
+      Term generic = mem.fromAddress(x), direct = mem.fromAddress(end);
+      auto reject = [&](Term bad) {
+        assert((*solver)->checkSatAssuming({t.queryTerm(context), t.queryTerm(adjacent),
+                                           t.queryTerm(bad)}) == camada::CheckResult::UNSAT);
+      };
+      reject(t.lnot(t.eq(generic, above)));
+      reject(t.lnot(t.eq(direct, above)));
+      mem.setContext({});
+      // Without an adjacent base, recovery retains the one-past offset and
+      // bounds checking must inspect this integer-decoded selector.
+      Term gap = t.ult(end, a);
+      Term recovered = mem.fromProgramAddress(x);
+      bool heap, scalar;
+      Term bad = mem.outOfBounds(recovered, 1, heap, scalar);
+      assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(x, end)), t.queryTerm(gap),
+                                         t.queryTerm(t.lnot(bad))}) == camada::CheckResult::UNSAT);
+    }
+
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.
   for (unsigned bits : {32u, 64u}) {
@@ -193,18 +265,19 @@ int main(int argc, char **argv) {
            camada::CheckResult::SAT);
   }
 
-  // With flexibleOrder enabled, a later exposed ordinary object can take the
-  // address 0x1000 or precede the first base, while remaining disjoint
-  // from both earlier objects and crossing low heap allocations (#2216).
+  // A later observed ordinary object can take the address 0x1000 or precede
+  // the first base, while remaining disjoint from both earlier objects and
+  // crossing low heap allocations (#2216); it may meet them at one past.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
     assert(solver);
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     vereda::memory::Memory mem(t, dl);
-    mem.flexibleOrder = true;
     Term four = t.bv(4, bits);
+    mem.observing = true;
     Term a = mem.address(mem.allocate(four, 4, t.boolean(true), true));
+    mem.observing = true;
     Term b = mem.address(mem.allocate(four, 4, t.boolean(true), true));
     assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(b, t.bv(4096, bits)))}) ==
            camada::CheckResult::SAT);
@@ -212,12 +285,13 @@ int main(int argc, char **argv) {
            camada::CheckResult::SAT);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.ult(a, b))}) ==
            camada::CheckResult::SAT);
-    Term overlap = t.land(t.ule(a, t.add(b, four)), t.ule(b, t.add(a, four)));
+    Term overlap = t.land(t.ult(a, t.add(b, four)), t.ult(b, t.add(a, four)));
     assert((*solver)->checkSatAssuming({t.solverTerm(overlap)}) ==
            camada::CheckResult::UNSAT);
+    mem.observing = true;
     Term heap = mem.address(
         mem.allocate(t.bv(8192, bits), 8, t.boolean(true), true, vereda::memory::Memory::Kind::Heap));
-    Term lowOverlap = t.land(t.ult(heap, t.bv(4096, bits)), t.uge(t.add(heap, t.bv(8192, bits)), b));
+    Term lowOverlap = t.land(t.ult(heap, t.bv(4096, bits)), t.ugt(t.add(heap, t.bv(8192, bits)), b));
     assert((*solver)->checkSatAssuming({t.solverTerm(lowOverlap)}) ==
            camada::CheckResult::UNSAT);
   }
@@ -230,12 +304,14 @@ int main(int argc, char **argv) {
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     vereda::memory::Memory mem(t, dl);
-    mem.flexibleOrder = true;
+    mem.observing = true;
     Term a = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
     Term hiddenExists = t.symbol("hidden_exists", (*solver)->mkBoolSort());
     Term hidden1 = mem.allocate(t.bv(4, bits), 4, hiddenExists, false);
+    mem.observing = true;
     Term b = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
     Term hidden2 = mem.allocate(t.bv(4, bits), 4, t.boolean(true), false);
+    mem.observing = true;
     Term c = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
     auto layout = mem.markLayout();
     auto constraints = t.markConstraints();

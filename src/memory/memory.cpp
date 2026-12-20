@@ -108,9 +108,10 @@ Term Memory::bytePtr(Term p, uint64_t i) {
     return p;
   return advance(p, t.bv(i, ptrBits));
 }
-// Fresh placements leave one-past addresses unique, using sorted runs
-// or a chain. Reuse may extend beyond the original request, so
-// check reused ranges explicitly.
+// Fresh placements: objects whose address the program cannot observe keep
+// a gapped chain, so their one-past addresses are unique; observed objects
+// take any disjoint order (sorted runs) and may meet at one past. Reuse may
+// extend beyond the original request, so check reused ranges explicitly.
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -133,11 +134,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       t.addLayout(t.implies(t.land(both, either), separate));
     }
   }
+  // Until an observed object is placed, every layout is main's chain.
+  if (o.observed)
+    flexibleOrder = true;
   if (flexibleOrder) {
-    // Exposed objects may take every order. Hidden objects retain their chain
-    // below. Exposed objects never advance that chain.
+    // Observed objects may take every order. Hidden objects retain their chain
+    // below. Observed objects never advance that chain.
     // Reused ranges are checked above with the existing lifetime rules.
-    if (o.exposed) {
+    if (o.observed) {
       Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), t.lnot(t.uaddo(b, o.size)));
       if (o.kind != Kind::Heap)
         layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
@@ -145,7 +149,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
       t.addLayout(t.implies(o.exists, layout));
     }
-    // Buffer W exposed ranges (W is pointer width). Local pair work is
+    // Buffer W observed ranges (W is pointer width). Local pair work is
     // O(NW); immutable sorted runs separate buffers in O(N log^2 N) work.
     auto commit = [&](const LayoutRange &range) {
       auto run = std::make_shared<LayoutRun>();
@@ -202,25 +206,35 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
       t.addLayout(t.implies(range.active, t.land(lower, upper)));
     };
+    // A range runs from its start to its end, inclusive of neither: two
+    // ranges are disjoint when one's end is below the other's start. An
+    // observed object spans its own bytes (an empty one keeps one), so two of
+    // them may meet at one past; a hidden one adds a byte on each side, which
+    // keeps its one-past address and its base off every other object.
     auto reserve = [&](const Object &range, Term limit) {
       Term active = t.land(range.exists, t.lnot(range.reused ? range.reused : t.boolean(false)));
       if (t.isFalse(active)) return;
-      if (range.exposed && orderExposed.size() == ptrBits) {
+      Term one = t.bv(1, ptrBits), zero = t.bv(0, ptrBits);
+      Term start = range.observed ? range.base : t.sub(range.base, one);
+      Term end = range.observed
+          ? t.add(range.base, t.ite(t.eq(range.size, zero), zero, t.sub(range.size, one)))
+          : limit;
+      if (range.observed && orderExposed.size() == ptrBits) {
         for (const auto &old : orderPending) commit(old);
         orderPending.clear();
         orderExposed.clear();
       }
       auto separate = [&](const LayoutRange &old) {
-        Term disjoint = t.lor(t.ult(limit, old.base), t.ult(old.past, range.base));
+        Term disjoint = t.lor(t.ult(end, old.base), t.ult(old.past, start));
         t.addLayout(t.implies(t.land(active, old.active), disjoint));
       };
-      if (range.exposed) {
+      if (range.observed) {
         for (const auto &old : orderPending) separate(old);
       } else {
         for (size_t i : orderExposed) separate(orderPending[i]);
       }
-      LayoutRange next{range.base, limit, active};
-      if (range.exposed) orderExposed.push_back(orderPending.size());
+      LayoutRange next{start, end, active};
+      if (range.observed) orderExposed.push_back(orderPending.size());
       for (const auto &run : orderRuns)
         if (run) gap(next, *run);
       orderPending.push_back(next);
@@ -234,7 +248,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       }
     }
     reserve(o, past);
-    if (o.exposed)
+    if (o.observed)
       return;
   }
   Term low = o.kind == Kind::Heap ? t.ult(b, t.bv(FirstPage, ptrBits)) : t.boolean(false);
@@ -493,9 +507,13 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // address is first constructed. Terms can still withhold the chain if
     // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
+    objects.back().observed = std::exchange(observing, false);
+  anyObserved |= objects.back().observed;
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  objects.back().observed = std::exchange(observing, false);
+  anyObserved |= objects.back().observed;
   if (!t.isFalse(reused)) objects.back().reused = reused;
   place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
@@ -566,9 +584,11 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
 }
 
 void Memory::allocateGlobals(const Module &m,
-                             const std::function<bool(const GlobalValue *)> &exposed) {
+                             const std::function<bool(const GlobalValue *)> &exposed,
+                             const std::function<bool(const GlobalValue *)> &observed) {
   for (const GlobalVariable &g : m.globals()) {
     uint64_t size = dl.getTypeAllocSize(g.getValueType());
+    observing = observed && observed(&g);
     globals[&g] = allocate(t.bv(size, ptrBits), g.getPointerAlignment(dl).value(),
                            t.boolean(true), exposed(&g), Kind::Static);
     objects.back().scalar = !g.getValueType()->isArrayTy();
@@ -591,6 +611,7 @@ void Memory::allocateGlobals(const Module &m,
   // pointer to it is an ordinary pointer: stored, compared and called.
   for (const Function &f : m)
     if (f.hasAddressTaken(nullptr, false, true, false, false, /*IgnoreCastedDirectCall=*/true)) {
+      observing = observed && observed(&f);
       globals[&f] = allocate(t.bv(1, ptrBits), f.getAlign().valueOrOne().value(),
                              t.boolean(true), exposed(&f), Kind::Code);
       objects.back().constant = &f;
@@ -748,6 +769,23 @@ Term Memory::equal(Term p, Term q) {
     return trackGarbage ? t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits))) : r;
   };
   Term outside = t.lor(out(p), out(q));
+  // One past an observed object may be the base of another observed object
+  // (C17 6.5.9p6): compare addresses there, keeping both provenances.
+  // Every other object keeps a gap, so no other boundary is shared.
+  auto observedAt = [&](Term x) {
+    if (!anyObserved)
+      return false;
+    if (const APInt *id = t.constant(object(x)))
+      return id->ult(objects.size()) && objects[id->getZExtValue()].observed;
+    return any_of(candidates(x), [&](uint64_t id) { return objects[id].observed; });
+  };
+  if (observedAt(p) && observedAt(q) && object(p) != object(q)) {
+    auto boundary = [&](Term x, Term y) {
+      Term atBase = t.eq(offset(y), t.bv(0, ptrBits));
+      return t.isFalse(atBase) ? atBase : t.land(atBase, t.eq(offset(x), size(object(x))));
+    };
+    outside = t.lor(outside, t.lor(boundary(p, q), boundary(q, p)));
+  }
   if (t.isFalse(outside))
     return t.eq(p, q);
   return t.lor(t.land(outside, t.eq(address(p), address(q))),
@@ -868,7 +906,6 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
 }
 
 Term Memory::fromAddress(Term a) {
-  flexibleOrder = true;
   Term r = convertAddress(a);
   // Decoding searches the exposed objects that exist. Its object-zero arm
   // is an address the program supplied without an object, independently of
@@ -1010,7 +1047,9 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       ensureLayout(*id);
       const Object &o = objects[*id];
       Term x = t.sub(a, o.base);
-      Term within = t.ule(x, o.size);
+      // Another observed object may start one past an observed one.
+      Term within = o.observed ? t.lor(t.ult(x, o.size), t.eq(x, t.bv(0, ptrBits)))
+                               : t.ule(x, o.size);
       if (known) {
         int d = t.decide(within, known);
         if (d >= 0)
@@ -1097,7 +1136,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // Test each exposed object created so far. Keep the object selector
     // separate from the offset, so object() remains a choice of constants.
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
-    Term heaps = obj;
+    Term heaps = obj, observedBase = t.boolean(false);
     bool matched = false;
     for (unsigned id = 1; id < objects.size(); ++id) {
       if (!objects[id].exposed)
@@ -1155,15 +1194,28 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
       Term inside = t.land(exists, within);
       Term matchedInside = t.land(exists, matchedWithin);
+      // One past an observed object, where another observed object may
+      // start. The integer carries no provenance (PNVI-ae-udi), so that
+      // object wins whatever the IDs or the order deferred layout placed
+      // them in; a possibly freed start does not, as the later object may
+      // be the live one.
+      Term onePast = t.boolean(false);
+      if (o.observed)
+        onePast = t.land(t.eq(a, t.add(o.base, o.size)), t.lnot(t.eq(o.size, t.bv(0, ptrBits))));
+      matchedInside = t.land(matchedInside, t.lnot(onePast));
       if (wins(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
         memo[a.id()] = ptr(t.bv(id, ObjBits), x);
         matched = true;
         break;
       }
+      Term choose = t.land(inside, t.lnot(t.land(onePast, observedBase)));
+      if (o.observed && wins(id))
+        observedBase = t.lor(observedBase, t.land(inside, t.eq(a, o.base)));
+      // Memtrack reachability: one past a heap block still refers to it.
       if (recordingAddress && o.kind == Kind::Heap)
         heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
-      obj = t.ite(inside, t.bv(id, ObjBits), obj);
-      selectedBase = t.ite(inside, o.base, selectedBase);
+      obj = t.ite(choose, t.bv(id, ObjBits), obj);
+      selectedBase = t.ite(choose, o.base, selectedBase);
     }
     if (matched)
       continue;
