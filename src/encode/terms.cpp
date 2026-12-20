@@ -588,7 +588,7 @@ Ref Terms::make(Node n) {
     auto it = nodes.find(n.a.id());
     n.x = it == nodes.end() ? 0 : it->second.idx + 1;
   }
-  if (!lambdas.empty() && (n.op == Op::Store || n.op == Op::Ite)) {
+  if (!lambdas.empty() && (n.op == Op::Store || (n.op == Op::Ite && !r.isBV() && !r.isBool()))) {
     llvm::SmallVector<Ref, 4> kids;
     auto add = [&](const Ref &array) {
       if (lambdas.count(array.id())) {
