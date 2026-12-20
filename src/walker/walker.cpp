@@ -11136,7 +11136,8 @@ private:
                       &losesInfo);
         v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
       } else if (opts.floatInput && c.getType()->isIntegerTy()) {
-        v = t.bv(0, c.getType()->getIntegerBitWidth());
+        // The encoder represents i1 as Bool, including fixed probe inputs.
+        v = enc.value(llvm::ConstantInt::get(c.getType(), 0));
       } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
         opts.cycleInputs = opts.cycleInputs.drop_front();
