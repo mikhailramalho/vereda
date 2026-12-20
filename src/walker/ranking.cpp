@@ -971,11 +971,202 @@ static bool strideRank(Loop &loop, PHINode &phi, encode::Term x, encode::Term y,
 }
 } // namespace
 
+// Project a compulsory byte access onto its object-relative offset. A GEP
+// preserves the object and adds modulo the pointer width. An in-bounds byte
+// access cannot have offset UINTPTR_MAX: even the largest object has at most
+// UINTPTR_MAX bytes. This uses the termination property's in-bounds premise,
+// not facts about the byte read, the caller, or other potentially aliased roots.
+// For an odd stride d, inv*d = 1 modulo 2^w, so
+//   inv * (UINTPTR_MAX - offset)
+// falls by one, without wrapping, until that excluded offset is reached.
+// For an even stride, a compulsory window of gcd(d, 2^w) consecutive bytes
+// excludes the highest offset quotient for every invariant low-bit residue.
+// Apply the same rank to that quotient, whose stride is odd.
+// Check the projected transition with the solver; arbitrary values of all
+// other state over-approximate every iteration. Children and callees retain
+// their independent termination obligations in the analysis-stage caller.
+// Short-circuit joins may have a syntactic path to the latch whose boolean
+// PHI is false on exactly that path. Remove the access block and propagate
+// possible boolean values through the remaining acyclic iteration. Unknown
+// conditions allow both edges, including undef/poison: no correlation between
+// their uses is assumed. Losing correlations only adds bypass paths.
+static bool compulsoryAccess(Loop &loop, DominatorTree &dt, BasicBlock *access) {
+  auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
+  if (dt.dominates(access, latch))
+    return true;
+  if (!loop.isInnermost())
+    return false;
+  DenseMap<BasicBlock *, unsigned> degree;
+  SmallVector<BasicBlock *> ready;
+  for (BasicBlock *b : loop.blocks())
+    for (BasicBlock *next : successors(b))
+      if (next != header && loop.contains(next))
+        ++degree[next];
+  for (BasicBlock *b : loop.blocks())
+    if (!degree.lookup(b))
+      ready.push_back(b);
+  DenseSet<std::pair<BasicBlock *, BasicBlock *>> edges;
+  DenseMap<Value *, unsigned> booleans;
+  auto values = [&](Value *v) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return c->isZero() ? 1u : 2u;
+    auto it = booleans.find(v);
+    return it == booleans.end() ? 3u : it->second;
+  };
+  unsigned processed = 0;
+  while (!ready.empty()) {
+    BasicBlock *b = ready.pop_back_val();
+    ++processed;
+    bool reachable = b == header;
+    for (BasicBlock *pred : predecessors(b))
+      if (b != header && edges.contains({pred, b}))
+        reachable = true;
+    reachable &= b != access;
+    for (PHINode &phi : b->phis()) {
+      if (!phi.getType()->isIntegerTy(1) || b == header)
+        continue;
+      unsigned possible = 0;
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+        if (edges.contains({phi.getIncomingBlock(i), b}))
+          possible |= values(phi.getIncomingValue(i));
+      booleans[&phi] = possible;
+    }
+    auto *branch = b->getTerminator();
+    auto *conditional = dyn_cast<CondBrInst>(branch);
+    if (!conditional && !isa<UncondBrInst>(branch))
+      return false;
+    unsigned possible = conditional ? values(conditional->getCondition()) : 3;
+    for (unsigned i = 0; i < branch->getNumSuccessors(); ++i) {
+      BasicBlock *next = branch->getSuccessor(i);
+      if (reachable && (!conditional || (possible & (i ? 1u : 2u))))
+        edges.insert({b, next});
+      if (next != header && loop.contains(next) && !--degree[next])
+        ready.push_back(next);
+    }
+  }
+  return processed == loop.getNumBlocks() && !edges.contains({latch, header});
+}
+
+static bool objectOffsetRank(Loop &loop, DominatorTree &dt,
+                             encode::Encoder &enc, memory::Memory &mem,
+                             RankQuery query) {
+  auto *latch = loop.getLoopLatch();
+  auto &dl = loop.getHeader()->getModule()->getDataLayout();
+  unsigned width = mem.pointerBits();
+  if (!latch || dl.getIndexSizeInBits(0) != width)
+    return false;
+  DenseMap<BasicBlock *, bool> compulsory;
+  for (PHINode &phi : loop.getHeader()->phis()) {
+    if (!phi.getType()->isPointerTy() || phi.getType()->getPointerAddressSpace())
+      continue;
+    auto *next = dyn_cast_or_null<GetElementPtrInst>(phi.getIncomingValueForBlock(latch));
+    if (!next || next->getPointerOperand() != &phi || next->getNumIndices() != 1 ||
+        !next->getSourceElementType()->isIntegerTy(8))
+      continue;
+    auto *index = dyn_cast<ConstantInt>(next->getOperand(1));
+    if (!index)
+      continue;
+    APInt stride = index->getValue().sextOrTrunc(width);
+    if (stride.isZero())
+      continue;
+    unsigned lowBits = stride.countr_zero(), rankWidth = width - lowBits;
+    // A block of compulsory accesses can cover the residues skipped by an
+    // even stride. Follow only constant byte offsets from this header PHI.
+    DenseSet<APInt> accesses;
+    SmallVector<std::pair<Value *, APInt>, 8> pending{{&phi, APInt(width, 0)}};
+    SmallPtrSet<Value *, 16> seen;
+    while (!pending.empty()) {
+      auto [pointer, delta] = pending.pop_back_val();
+      if (!seen.insert(pointer).second)
+        continue;
+      for (User *user : pointer->users()) {
+        auto *inst = dyn_cast<Instruction>(user);
+        if (!inst || !loop.contains(inst))
+          continue;
+        bool byteAccess = false;
+        if (auto *load = dyn_cast<LoadInst>(inst))
+          byteAccess = load->isSimple() && load->getPointerOperand() == pointer &&
+                       load->getType()->isIntegerTy(8);
+        if (auto *store = dyn_cast<StoreInst>(inst))
+          byteAccess = store->isSimple() && store->getPointerOperand() == pointer &&
+                       store->getValueOperand()->getType()->isIntegerTy(8);
+        if (byteAccess) {
+          BasicBlock *block = inst->getParent();
+          auto [it, inserted] = compulsory.try_emplace(block, false);
+          if (inserted)
+            it->second = compulsoryAccess(loop, dt, block);
+          if (it->second)
+            accesses.insert(delta);
+        }
+        auto *gep = dyn_cast<GetElementPtrInst>(inst);
+        if (!gep || gep->getPointerOperand() != pointer || gep->getNumIndices() != 1 ||
+            !gep->getSourceElementType()->isIntegerTy(8))
+          continue;
+        if (auto *k = dyn_cast<ConstantInt>(gep->getOperand(1)))
+          pending.emplace_back(gep, delta + k->getValue().sextOrTrunc(width));
+      }
+    }
+    uint64_t block = APInt::getOneBitSet(width, lowBits).getLimitedValue();
+    if (block > accesses.size())
+      continue;
+    bool covered = false;
+    for (const APInt &origin : accesses) {
+      covered = true;
+      for (uint64_t i = 0; i < block; ++i)
+        if (!accesses.contains(origin + APInt(width, i))) {
+          covered = false;
+          break;
+        }
+      if (covered)
+        break;
+    }
+    if (!covered)
+      continue;
+    auto &t = enc.terms();
+    auto freshBits = [&](unsigned bits, const char *name) {
+      auto *type = IntegerType::get(phi.getContext(), bits);
+      auto value = enc.fresh(type, name);
+      return value.isBool() ? t.ite(value, t.bv(1, 1), t.bv(0, 1)) : value;
+    };
+    // Parameterize the offset by the rank through the bijection
+    // offset = UINTPTR_MAX - d*rank. This avoids a dense inverse multiplier
+    // in the solver while covering every possible original offset.
+    auto before = freshBits(rankWidth, "rank.distance");
+    auto last = t.bv(APInt::getAllOnes(rankWidth));
+    auto step = t.bv(stride.lshr(lowBits).zextOrTrunc(rankWidth));
+    auto offset = t.sub(last, t.mul(step, before));
+    auto after = t.sub(before, t.bv(1, rankWidth));
+    auto decodedNext = t.sub(last, t.mul(step, after));
+    auto fullOffset = offset;
+    if (lowBits) {
+      auto residue = freshBits(lowBits, "rank.residue");
+      fullOffset = t.concat(offset, residue);
+      decodedNext = t.concat(decodedNext, residue);
+    }
+    auto actualNext = t.add(fullOffset, t.bv(stride));
+    auto guard = t.lnot(t.eq(offset, last));
+    std::vector<APInt> unused;
+    // Unsigned finite values supply the lower bound, including at loop exit.
+    if (query(t.lnot(t.eq(actualNext, decodedNext)), {}, unused) &&
+        query(t.land(guard, t.ult(before, t.bv(0, rankWidth))), {}, unused) &&
+        query(t.land(guard, t.lnot(t.ult(after, before))), {}, unused))
+      return true;
+  }
+  return false;
+}
+
 bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
                  unsatisfiable, RankingAnalysis *analysis) {
   Function &entry = *target.getHeader()->getParent();
+  // This projection needs no caller memory or root-separation assumption.
+  std::unique_ptr<DominatorTree> offsetDT;
+  if (!analysis)
+    offsetDT = std::make_unique<DominatorTree>(entry);
+  if (objectOffsetRank(target, analysis ? analysis->dt : *offsetDT, enc, mem,
+                       unsatisfiable))
+    return true;
   // The entry walk assumes argc >= 1 with argv, but C permits zero.
   // If a pointer is unused, rank only from the scalar transition,
   // which leaves argc arbitrary.
