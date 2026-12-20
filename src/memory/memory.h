@@ -767,9 +767,20 @@ private:
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
   };
+  // Factored many-to-many copy provenance: every destination in dests (or the
+  // enclosing separate object when dests is empty) may receive pointers from
+  // any source in sources. Stored factored instead of as sources x dests edges.
+  struct ProvCopy {
+    llvm::SmallVector<ProvEdge, 2> sources;
+    llvm::SmallVector<uint64_t, 4> dests;
+  };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
-  using ProvEntry = std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>;
+  struct ProvEntry {
+    encode::Term array;
+    llvm::SmallVector<ProvEdge, 2> edges;
+    llvm::SmallVector<ProvCopy, 1> copies;
+  };
   llvm::DenseMap<const void *, ProvEntry> provBelow;
   ProvEntry &provenanceEdges(encode::Term array);
   // Provenance choices built by havocCall (kept alive) -> each target object
