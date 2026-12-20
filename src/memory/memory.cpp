@@ -471,6 +471,26 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // Conditional objects still count towards reserved. It bounds the space
   // needed by a packed placement, even if every allocation exists.
   bool unconditional = t.isTrue(exists);
+  // An object no layout can hold would make the paths it exists on
+  // infeasible and hide their failures: refuse it, and refuse a static or
+  // stack object that, with those allocated before, cannot all fit (counted
+  // whether or not they share a path). The room, the space between the
+  // first and last pages less a gap and alignment per object, is below what
+  // a layout can hold, so a refusal may be spurious but a vacuous path is
+  // not. Heap objects count alone: a freed block's space may be reused, and
+  // one that may not exist is the allocator returning null.
+  if (const APInt *sz = t.constant(size);
+      sz && !t.isFalse(exists) && kind != Kind::Code && (kind != Kind::Heap || unconditional)) {
+    using U = unsigned __int128;
+    U room = (U(1) << ptrBits) - 2 * FirstPage;
+    U need = sz->getActiveBits() <= 64 ? U(sz->getZExtValue()) + 2 + std::max<uint64_t>(align, 1)
+                                       : room + 1;
+    bool counted = kind != Kind::Heap;
+    if ((counted ? U(certainBytes) : U(0)) + need > room)
+      throw Unsupported("objects too large for the address space");
+    if (counted)
+      certainBytes += static_cast<uint64_t>(need);
+  }
   bool defer = false;
   if (!t.isFalse(exists)) {
     using U = unsigned __int128;
@@ -588,6 +608,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
   endBounded = mark.endBounded;
+  certainBytes = mark.certainBytes;
 }
 
 void Memory::allocateGlobals(const Module &m,

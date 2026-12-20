@@ -173,8 +173,11 @@ public:
     uint64_t reserved = FirstPage;
     bool endBounded = true;
     size_t codeAddresses = 0;
+    uint64_t certainBytes = 0;
   };
-  ObjectMark markObjects() const { return {objects.size(), reserved, endBounded, codeAddresses.size()}; }
+  ObjectMark markObjects() const {
+    return {objects.size(), reserved, endBounded, codeAddresses.size(), certainBytes};
+  }
   void rollbackObjects(const ObjectMark &mark);
   const llvm::DataLayout &layout() const { return dl; }
   camada::SMTSortRef pointerSort();
@@ -771,6 +774,7 @@ private:
   std::vector<size_t> orderExposed;
   bool orderInitialized = false;
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
+  uint64_t certainBytes = 0; // room the objects allocate checks take
   bool endBounded = true;
   llvm::DenseMap<const llvm::GlobalValue *, encode::Term> globals;
   llvm::DenseMap<uint64_t, State::Cell> owned; // object id -> its initial arrays

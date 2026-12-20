@@ -91,6 +91,23 @@ space, as none lies in the first: that page holds the error pointers
 (Linux's `ERR_PTR`, `MAP_FAILED`), so a compare with a constant there has
 one answer for every pointer into an object or one past it.
 
+An object no layout can hold used to leave its paths without a model, so a
+failure on them vanished: main answers SUCCESSFUL for a 32-bit global of
+2^32 - 4000 bytes whose first byte an assertion reads, and the last-page
+rule made `struct_fields_stride_summary_wrap32_false` (sized to end where
+the first page begins on main) do the same. `Memory::allocate` now refuses,
+as unknown, a constant-size object that needs more than the room between
+the first and last pages, counting a gap byte, an end byte and its alignment,
+and a static or stack object that, with those allocated before it (whether
+or not they share a path), needs more. Heap objects count alone, since a
+freed block's space may be reused (`github_775-1` allocates and frees 4 GiB
+at 32 bits), and one that may not exist is left to the allocator, which
+returns null. The refusal can be spurious near the bound
+but no path goes vacuous through a constant size
+(`layout_too_large_unknown`, `layout_too_large_pair_unknown`). The stride
+test and its safe twin (whose SUCCESSFUL was as vacuous) now end 104 bytes
+short of that room and still wrap to offset 8.
+
 Until the first observed object is placed, layout is main's chain. From then
 on observed objects take any disjoint order through the sorted runs of
 #2228, and hidden objects keep their chain. A range now runs from its first
