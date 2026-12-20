@@ -239,6 +239,11 @@ void Terms::releaseWalkTables() {
   decltype(made)().swap(made);
   decltype(implied)().swap(implied);
   decltype(arith)().swap(arith);
+  decltype(strides)().swap(strides);
+  if (!layoutDelayed) {
+    decltype(layoutBases)().swap(layoutBases);
+    decltype(baseFree)().swap(baseFree);
+  }
   decltype(filled)().swap(filled);
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
