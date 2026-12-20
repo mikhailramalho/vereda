@@ -26,7 +26,7 @@ selects. It refuses memory, calls other than canonical input declarations, other
 internal joins, nested loops, undefined operands, and poison-generating flags.
 A narrow original-IR audit exception admits Clang Boolean spill metadata only
 for unescaped byte slots whose every store is zero, one, or a zero extension of
-a defined i1 value. The ordinary initialization and lifetime audits still apply.
+an i1 value. The ordinary initialization and lifetime audits still apply.
 Other promises remain refused.
 The existing whole-prefix
 recurrent audit and memory bounds requirements remain mandatory. No signed
