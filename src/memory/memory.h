@@ -409,6 +409,9 @@ public:
                    llvm::ArrayRef<HeaderStore> stores = {},
                    llvm::ArrayRef<encode::Term> callSources = {});
   encode::Term headerPointer();
+  // Forget summary contents before a bulk observation. Bytes and provenance
+  // may describe any generation; concrete object contents remain intact.
+  void havocHistory(State &st);
   bool hasHistory() const { return !history.empty(); }
   encode::Term historical(encode::Term p);
   encode::Term historicalLeak();

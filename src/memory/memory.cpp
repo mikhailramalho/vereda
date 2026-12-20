@@ -4414,6 +4414,16 @@ Term Memory::historical(Term p) {
   return any;
 }
 
+void Memory::havocHistory(State &st) {
+  SmallVector<Term, 8> roots;
+  for (uint64_t id : history)
+    roots.push_back(ptr({id, 0}));
+  // Exact roots select only historical rows. Header provenance includes
+  // every concrete object and historical site, even private objects. A
+  // fresh row per observation must not inherit a previous strong store.
+  havocHeader(st, roots, false, 0, false);
+}
+
 Term Memory::historicalLeak() {
   // Even if every surviving reference names a released generation, another
   // allocation at the very same site may be live and entirely unreachable.

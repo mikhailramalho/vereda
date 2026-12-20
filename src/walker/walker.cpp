@@ -9753,6 +9753,9 @@ private:
                          << " inconclusive\n";
             util::info() << "Historical observation is not modeled for the "
                             "selected property\n";
+            auto loc = ir::location(inst);
+            util::info() << "Historical observation: " << inst.getOpcodeName()
+                         << " in " << loc.function << " line " << loc.line << "\n";
             throw HistoricalObservationRefused{};
           };
           // Non-reachability properties need per-generation size, lifetime
@@ -9798,6 +9801,20 @@ private:
       else {
         if (!memoryAccess(frame, inst, guard, st)) {
           enc.encode(inst);
+          // A historical site names several generations, including dangling
+          // ones. Equality of their tags and offsets is not object equality.
+          // Independent choices include every concrete comparison outcome;
+          // do not constrain a later comparison using this observation.
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+              cmp && cmp->isEquality() && cmp->getOperand(0)->getType()->isPointerTy() &&
+              !isa<ConstantPointerNull>(cmp->getOperand(0)) &&
+              !isa<ConstantPointerNull>(cmp->getOperand(1)) &&
+              opts.induction && mem.hasHistory() && coversHistory(inst)) {
+            Term old = t.lor(mem.historical(enc.value(cmp->getOperand(0))),
+                             mem.historical(enc.value(cmp->getOperand(1))));
+            if (!t.isFalse(old))
+              enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
+          }
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -9817,25 +9834,43 @@ private:
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
-    // Ordered comparisons use addresses. A historical tag is never
-    // null. Other equality tests can distinguish generations.
+    // Ordered comparisons use addresses. Equality involving history is
+    // abstracted independently after encoding, since tags merge generations.
     if (auto *cmp = dyn_cast<ICmpInst>(&inst); cmp && cmp->getOperand(0)->getType()->isPointerTy())
-      return !cmp->isEquality() || isa<ConstantPointerNull>(cmp->getOperand(0)) ||
-             isa<ConstantPointerNull>(cmp->getOperand(1));
+      return true;
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
     if (auto *l = dyn_cast<LoadInst>(&inst))
-      return l->isSimple() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+      // In a sequential walk, volatile and atomic observations have the
+      // same arbitrary value domain. No cross-thread ordering is inferred.
+      return l->getType()->isIntegerTy() || l->getType()->isPointerTy();
     // Concrete destinations keep both address and provenance. Stores
     // to a summary row cannot constrain a later historical read.
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Type *ty = w->getValueOperand()->getType();
-      return w->isSimple() && (ty->isIntegerTy() || ty->isPointerTy());
+      return ty->isIntegerTy() || ty->isPointerTy();
     }
     // An ordinary call binds the exact arguments. Check the first
     // observation in its body. By-value copies read memory at entry.
     if (auto *c = dyn_cast<CallBase>(&inst)) {
       auto *callee = c->getCalledFunction();
+      if (callee && callee->isDeclaration() && c->arg_size() == 1 &&
+          c->getArgOperand(0)->getType()->isPointerTy() &&
+          !c->hasOperandBundles() && !c->isByValArgument(0) &&
+          (callee->getName() == "free" || callee->getName() == "__vereda_check_free"))
+        return true;
+      if (callee && c->arg_size() >= 3 && !c->hasOperandBundles() &&
+          none_of(c->args(), [&](const Use &arg) {
+            return c->isByValArgument(c->getArgOperandNo(&arg));
+          })) {
+        StringRef name = callee->getName();
+        // Bulk reads refresh the summary rows before copying bytes and
+        // provenance. A bulk write cannot constrain later historical reads.
+        if (name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") ||
+            name.starts_with("llvm.memset") || name == "memcpy" ||
+            name == "memmove" || name == "memset")
+          return true;
+      }
       if (callee && callee->isDeclaration() && callee->getName() == "__vereda_object_size" &&
           c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
           c->getType()->isIntegerTy() && !c->hasOperandBundles() && !c->isByValArgument(0))
@@ -14439,6 +14474,9 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
+      if (copy && opts.induction && mem.hasHistory() && coversHistory(c) &&
+          !t.isFalse(mem.historical(v)))
+        mem.havocHistory(st);
       if (copy)
         lengthCheck(c, guard, len, {dst, v},
                     "dereference failure: memcpy length exceeds object bounds",
@@ -14858,6 +14896,12 @@ private:
     if (release)
       trace.heapAliases = false;
     Term p = enc.value(c.getArgOperand(0));
+    // Historical lifetimes are arbitrary at entry and no covered read uses
+    // a summary row's dead bit. Releasing one generation must not kill all
+    // generations sharing its tag. History reserves no concrete address
+    // space, so allocations already admit reuse of an old address.
+    if (opts.induction && mem.hasHistory() && coversHistory(c))
+      p = t.ite(mem.historical(p), mem.null(), p);
     if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
                               opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
