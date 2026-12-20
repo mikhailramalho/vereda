@@ -11,7 +11,8 @@ int main(void) {
   __UINTPTR_TYPE__ base = (__UINTPTR_TYPE__)&first;
   saved = &second;
   // Observing first's base publishes second's queued layout row (#1664); with
-  // arbitrary ordinary order (#2216, #2228), second may precede first so ~0 - 1 is reachable.
-  if (base == ~(__UINTPTR_TYPE__)0 - 1)
+  // arbitrary ordinary order (#2216, #2228), second may precede first so
+  // first may end where the last page, which no object enters, starts.
+  if (base == ~(__UINTPTR_TYPE__)0 - 4096)
     reach_error();
 }

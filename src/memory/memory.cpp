@@ -112,6 +112,13 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 // a gapped chain, so their one-past addresses are unique; observed objects
 // take any disjoint order (sorted runs) and may meet at one past. Reuse may
 // extend beyond the original request, so check reused ranges explicitly.
+// No object reaches into the last page, which holds the error pointers
+// (Linux's ERR_PTR, MAP_FAILED) as the first holds null: a compare with a
+// constant in either page can then tell nothing of where objects lie.
+Term Memory::belowLastPage(Term b, Term size) {
+  Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
+  return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
+}
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -142,7 +149,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     // below. Observed objects never advance that chain.
     // Reused ranges are checked above with the existing lifetime rules.
     if (o.observed) {
-      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), t.lnot(t.uaddo(b, o.size)));
+      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), belowLastPage(b, o.size));
       if (o.kind != Kind::Heap)
         layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
       if (o.align > 1)
@@ -280,7 +287,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   } else {
     room = ordinary();
   }
-  Term layout = t.land(t.lor(reused, room), t.lnot(t.uaddo(b, o.size)));
+  Term layout = t.land(t.lor(reused, room), belowLastPage(b, o.size));
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));

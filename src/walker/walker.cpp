@@ -4606,14 +4606,22 @@ private:
         return false;
       }
       if (auto *store = dyn_cast<StoreInst>(u)) {
-        auto *slot = dyn_cast<AllocaInst>(store->getPointerOperand());
-        if (use.getOperandNo() == 0 && slot && all_of(slot->users(), [&](const User *w) {
-              auto *other = dyn_cast<StoreInst>(w);
-              return (other && other->getPointerOperand() == slot) ||
+        // A local or global the program only loads and stores directly
+        // (the driver harnesses keep error codes in such globals): follow
+        // what its loads give.
+        const Value *slot = store->getPointerOperand();
+        if (use.getOperandNo() != 0 || !isa<AllocaInst, GlobalVariable>(slot) ||
+            !all_of(slot->users(), [&](const User *w) {
+              if (auto *other = dyn_cast<StoreInst>(w))
+                return other->getPointerOperand() == slot && other->getValueOperand() != slot;
+              return isa<LoadInst>(w) ||
                      (isa<IntrinsicInst>(w) && cast<IntrinsicInst>(w)->isLifetimeStartOrEnd());
             }))
-          continue;
-        return false;
+          return false;
+        for (const User *w : slot->users())
+          if (isa<LoadInst>(w) && !unobservedAddress(w, seen))
+            return false;
+        continue;
       }
       if (isa<PHINode, CastInst, InsertValueInst, ExtractValueInst>(u) ||
           (isa<SelectInst>(u) && u->getOperand(0) != v)) {
@@ -4647,6 +4655,13 @@ private:
         if (pointerDifference(u))
           continue;
         const Value *x = addressRoot(v), *y = addressRoot(other);
+        // A compare with a function's address tells nothing; a difference
+        // from one is followed, as it can be added back.
+        if (codeAddress(x) || codeAddress(y)) {
+          if (opcode != Instruction::ICmp && !unobservedAddress(u, seen))
+            return false;
+          continue;
+        }
         if ((opcode == Instruction::Sub || opcode == Instruction::ICmp) && x && y &&
             sameObject(x, y))
           continue;
@@ -4654,7 +4669,10 @@ private:
       }
       if (opcode == Instruction::ICmp) {
         auto *c = dyn_cast<ConstantInt>(other);
-        if (!c || c->getValue().uge(memory::Memory::FirstPage))
+        // An address itself in the last page: an integer made from it by
+        // arithmetic may be in any page.
+        if (!c || !(c->getValue().ult(memory::Memory::FirstPage) ||
+                    (isa<PtrToIntOperator>(v) && pageConstant(c, pointerBits(u)))))
           return false;
         continue;
       }
@@ -4718,8 +4736,10 @@ private:
   // unconstrained whatever integers it gets, so it reads none of them.
   bool unknownExternal(const Function &f) const {
     LibFunc lib;
-    return f.isDeclaration() && !f.isIntrinsic() && !f.getName().starts_with("__VERIFIER_") &&
-           !f.getName().starts_with("__vereda") && !tlii.getLibFunc(f.getName(), lib);
+    StringRef name = f.getName();
+    return f.isDeclaration() && !f.isIntrinsic() && !name.starts_with("__VERIFIER_") &&
+           (!name.starts_with("__vereda") || name.starts_with("__vereda_unknown_target")) &&
+           !tlii.getLibFunc(name, lib);
   }
   // A call the walker ends the path at without walking the callee.
   bool endsPath(const CallBase &c) {
@@ -4756,32 +4776,64 @@ private:
       return false;
     return rebuiltAddress(op->getOperand(swap ? 1 : 0), seen);
   }
-  // A null pointer, or a constant one below the first page, as the integer
-  // compares in unobservedAddress take them.
-  static bool lowConstant(const Value *p) {
+  // A constant no object's address or one-past address can equal or lie
+  // beyond: one in the first page, or, at the width of a pointer, in the
+  // last (Memory::belowLastPage), where the error pointers lie.
+  static bool pageConstant(const ConstantInt *c, unsigned bits) {
+    const APInt &v = c->getValue();
+    return v.ult(memory::Memory::FirstPage) ||
+           (v.getBitWidth() == bits && (-v).ule(memory::Memory::FirstPage));
+  }
+  static unsigned pointerBits(const User *u) {
+    auto *i = dyn_cast<Instruction>(u);
+    return i ? i->getModule()->getDataLayout().getPointerSizeInBits() : 0;
+  }
+  // A null pointer, or a constant one in the first or last page, as the
+  // integer compares in unobservedAddress take them.
+  static bool lowConstant(const Value *p, unsigned bits) {
     if (isa<ConstantPointerNull>(p))
       return true;
     auto *ce = dyn_cast<ConstantExpr>(p);
     auto *c = ce && ce->getOpcode() == Instruction::IntToPtr
                   ? dyn_cast<ConstantInt>(ce->getOperand(0))
                   : nullptr;
-    return c && c->getValue().ult(memory::Memory::FirstPage);
+    return c && pageConstant(c, bits);
   }
   // Where the program makes up addresses, a pointer it compares for
   // equality may be one; the object compared can then be told apart by
   // where it lies.
   bool equalityObserves(const Value *a, const Value *b) {
-    if (lowConstant(a) || lowConstant(b) || sameObject(a, b))
+    if (unrelated(a, b))
       return false;
     return (identified(a) || identified(b)) &&
            ((identified(a) && identified(b)) || observation->intToPtr);
+  }
+  // A function's address: code and data addresses never meet, and a
+  // function's address can only equal another function's or null, whatever
+  // the layout, so comparing it with, or subtracting it from, any pointer
+  // but a constant address observes no object.
+  static bool codeAddress(const Value *p) {
+    return p && isa<Function>(getUnderlyingObject(p));
+  }
+  static bool constantAddress(const Value *p) {
+    auto *ce = dyn_cast<ConstantExpr>(p);
+    return ce && ce->getOpcode() == Instruction::IntToPtr && isa<ConstantInt>(ce->getOperand(0));
+  }
+  // Two pointers whose compare tells nothing of where objects lie: one is
+  // null or a constant in the first or last page, one is a function's
+  // address and the other no constant address, or both are into one object.
+  bool unrelated(const Value *a, const Value *b) {
+    unsigned bits = mem.pointerBits();
+    return lowConstant(a, bits) || lowConstant(b, bits) ||
+           (codeAddress(a) && !constantAddress(b)) || (codeAddress(b) && !constantAddress(a)) ||
+           sameObject(a, b);
   }
   // Whether cmp observes more than equality to null or a same-object relation.
   bool comparesObjects(const ICmpInst *cmp) {
     const Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
     if (cmp->isEquality())
       return equalityObserves(a, b);
-    if (lowConstant(a) || lowConstant(b) || sameObject(a, b))
+    if (unrelated(a, b))
       return false;
     return !prunedRelations || !cmp->getMetadata("vereda.checked-pointer-relation");
   }
@@ -4798,7 +4850,8 @@ private:
         const Constant *c = work.pop_back_val();
         if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr) {
           SmallPtrSet<const Value *, 8> rebuilt;
-          facts.intToPtr |= !lowConstant(ce) && !rebuiltAddress(ce->getOperand(0), rebuilt);
+          facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) &&
+                            !rebuiltAddress(ce->getOperand(0), rebuilt);
         }
         for (const Use &u : c->operands())
           if (auto *k = dyn_cast<Constant>(u.get()); k && !isa<GlobalValue>(k) && seen.insert(k).second)

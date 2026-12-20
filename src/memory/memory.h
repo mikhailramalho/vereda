@@ -748,6 +748,7 @@ private:
     bool observed = false;
   };
 
+  encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
 
   encode::Terms &t;

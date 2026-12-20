@@ -20,22 +20,39 @@ returns (as `exposed` follows it), reaches:
 
 - a ptrtoint whose integer does more than offsets and masks, a C pointer
   subtraction (see the assumption below), a same-object integer difference
-  or compare, a compare with a constant below the first page,
+  or compare, a compare with a constant in the first page (or in the
+  last, of the converted address itself),
   passing to a defined function that uses it so, to a C library model, to an
   external Vereda knows nothing of (its result is unconstrained whatever it
   gets) or to a call the walk ends at (a Rust panic or exit), a store into a
-  local never read, or a round trip back to a pointer; two addresses
+  local or global the program only loads and stores directly whose loads
+  are used so, or a round trip back to a pointer; two addresses
   compared for equality count as the two pointers would (CIL writes every
   pointer compare that way);
 - an ordered compare with a pointer that may be into another object, unless
   the counted relation check prunes it (as before), or a constant pointer
-  below the first page (the Linux driver harnesses' error pointers);
+  in the first or last page (the Linux error pointers);
 - an equality compare with another identified object, or, where the module
   makes up addresses (an inttoptr of an integer not rebuilt from pointers up
   to constant offsets and tagged low bits, integer bytes read as a pointer,
   or a pointer an unknown external or a nondet call returns), with any
   pointer;
 - inline assembly.
+
+A compare with a function's address observes nothing, for either object:
+code and data addresses never meet, and a function's address can only equal
+another function's or null. A constant address is the exception:
+`f == (void (*)(void))0x1000` asks where f lies, and still counts
+(`mem_base_0x1000_after_object` checks it). An integer difference from a
+function's address is followed like any other arithmetic, since the address
+can be added back (`layout_function_difference_fail`). The
+`layout_function_compare_*` tests check that a compare with a function finds
+no adjacency but leaves a data compare that does, and
+`layout_error_pointer_safe` that no object or one-past address is an error
+pointer. The same does
+not hold for a global's address: one past a data object may be a global's
+base (`a + 4 == b`, which a native build confirms), and that is exactly the
+adjacency #2243 lets the program see, so compares with globals keep counting.
 
 A pointer the per-object trackers cannot follow (loaded from memory, made from
 an integer, returned by a bodyless call, a formal of an address-taken
@@ -54,8 +71,9 @@ made-up address dereferenced without a compare, the text printf and its kin
 make of an address, and compares with constants below the first page, where
 only heap blocks of the low layout lie (two such compares on two blocks
 could tell their order). Counting the first made every escaping object in a
-list program observed; the last is how the Linux driver harnesses test for
-error pointers.
+list program observed; the last is how the older Linux driver harnesses test
+for error pointers (`ptr > 2012`). The last page needs no such exception:
+no object reaches into it (below).
 
 The predicate assumes something Vereda does not check: a C pointer
 subtraction (clang's `sub.ptr.sub` of two converted pointers) is a
@@ -67,6 +85,11 @@ layout. An integer difference of two converted addresses is defined and
 still counts.
 
 ## Layout and recovery
+
+No object, observed or not, reaches into the last page of the address
+space, as none lies in the first: that page holds the error pointers
+(Linux's `ERR_PTR`, `MAP_FAILED`), so a compare with a constant there has
+one answer for every pointer into an object or one past it.
 
 Until the first observed object is placed, layout is main's chain. From then
 on observed objects take any disjoint order through the sorted runs of
@@ -105,7 +128,9 @@ gives:
 - a heap block one past whose end a global starts (`r6`) is FAILED, as any
   order lets the block precede the global.
 
-One probe got slower: `u_ord66` at -m64 (66 observed globals, four ordered
+`layout_hidden_successor` asked whether a global may lie at the
+second-highest address; no object reaches into the last page now, so it asks
+for the highest base left, one page lower. One probe got slower: `u_ord66` at -m64 (66 observed globals, four ordered
 compares) is FAILED in 30 s with the order-only PR and times out at 60 s
 here, as the ranges now end at their last byte. The tests of both PRs carry
 over. Four tests that asserted a gap now assert only disjointness:
@@ -152,14 +177,32 @@ each for an observation the predicate cannot rule out statically:
 | rust_vec_push_i32 | 2.1 s, 129 MB | 4.8 s, 490 MB | a `Result` read through integer bytes stored by an out-parameter |
 
 The 151 tasks the sequential k-induction BenchExec run of #2228 lost, at 60 s
-each: main solves 110 and this change 81, with no wrong verdict on either
-side. The rest need longer than 60 s on both. Of the tasks main solves and
-this change does not, most are Linux drivers in which a pointer the module
-cannot attribute is compared with a function or a global's address where the
-module makes up addresses, or whose address goes through arithmetic with
-non-constant integers (the driver harnesses' `ldv_ptr_err` returns
-`2012 - ptr`); the others order the arguments of a hand-written `memcpy`
-(aws-c-common); two C++ programs (cir2c-esbmc) were not
-analysed.
+each: main solves 110 and this change 80, with no wrong verdict on either
+side; the rest need longer than 60 s on both. Before the rules on function
+addresses, the last page and slots only loaded and stored, this change
+solved 81; the one task between the two runs (`pals_lcr.4` Problem12) took
+56 s before and observes no object. The rules did not turn any of the 30
+tasks main solves and this change does not: each of those observes objects
+for more than one reason. Most are Linux drivers that compare pointers
+with error constants outside both pages (the LDV models' `IS_ERR` tests
+against `0x0ffffffffffff000` or `4294967295` on 64 bits), do arithmetic on
+converted addresses (page frame numbers, `sub` of two converted addresses
+outside a C pointer subtraction, addresses kept in integer fields or in
+constant `pci_device_id` tables), or return an address-derived integer from
+a callback whose address is taken. The others order the arguments of a
+hand-written `memcpy` (aws-c-common), compare pointers in a C++ ordering
+operator (cir2c-esbmc), or stop at a thread that receives a shared pointer
+(`thread-join-binomial-race-3`, unknown at once).
+
+The `2012 - ptr` of the driver harnesses' `ldv_ptr_err` is an integer
+difference from a converted address, never turned back into a pointer, and
+only stored, truncated and returned; the callers test it against zero. It
+needs no observation as such: the slot rule follows it through the globals
+the harness keeps error codes in, and a compare with a first-page constant
+observes nothing. What still counts is the return out of a driver callback
+whose address is taken. Following such a return through the direct calls
+`lowerCalls` leaves (sound except for thread start routines, whose result
+`pthread_join` reads) turned none of the 30 tasks at 60 s, since each also
+observes for another reason above, so it was not kept.
 
 Follow-up issues: #2275

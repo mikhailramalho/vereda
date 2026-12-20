@@ -257,7 +257,8 @@ int main(int argc, char **argv) {
     std::string formula;
     (*solver)->dump(formula);
     assert(formula.find("base#") == std::string::npos);
-    Term last = t.eq(first, t.bv(-2, bits));
+    // The first object ends where the last page starts (Memory::belowLastPage).
+    Term last = t.eq(first, t.bv(-int64_t(vereda::memory::Memory::FirstPage) - 1, bits));
     assert((*solver)->checkSatAssuming({t.queryTerm(last), t.queryTerm(guard)}) ==
            camada::CheckResult::UNSAT);
     t.renew();
