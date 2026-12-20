@@ -84,7 +84,7 @@ struct Candidate {
   // before testing allowed. The modulus has the sum's width and is nonzero.
   std::optional<llvm::APInt> modulus = std::nullopt;
   // When present, claim the range only if the signed comparison holds.
-  // Both values must be loop-invariant integers available at the header.
+  // Both values must be header phis or loop-invariant integers available there.
   std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
   // Stable identity across candidate list edits, used to key retained claims.
   // Builders that copy and change a proposal must give the result a fresh id.

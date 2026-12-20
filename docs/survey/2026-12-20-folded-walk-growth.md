@@ -47,18 +47,31 @@ measures retained state rather than allocation work. Other retained walks'
 live maps are included conservatively in the process-wide map component.
 A suspension does not treat another walk's activity as executed instructions.
 
-An activation's storage allowance is 16 times the configured term budget times
-the largest observed span of instructions actually visited within its
-iterations, with a minimum footprint of one. Header resumption starts a new
-observation span. Only instructions on taken paths can supply allowance;
-suspended or unvisited code cannot increase the recorded footprint. Unvisited switch arms and other unvisited callee blocks
-supply no allowance. This replaces transitive static callee-size normalization,
-which let a short path through a 3,000-case switch buy millions of iterations.
-The storage snapshot survives ordinary suspension/resumption, but only gates
-folded and small exact-count extensions. Explicit bounds retain their ordinary
-meaning. A small exact count uses both resource meters, without a minimum
-iteration charge. No elapsed-time test selects an allowance or verification
-strategy.
+An activation's storage allowance is 32 times the configured term budget times
+the largest observed span of its own executed instructions, with a minimum
+footprint of one. Instructions in a child loop belong only to that child's
+activation. Loop-free callees credit their nearest enclosing caller loop;
+unvisited switch arms and other unvisited callee blocks supply no allowance.
+Header resumption starts a new observation span. This replaces both transitive
+static callee-size normalization and inclusive dynamic instruction counts.
+A small body calling a large switch, or repeatedly executing a large inner
+loop, cannot buy an allowance proportional to that unrelated work.
+
+Each bound also has one retained-growth origin and one shared allowance,
+using the largest exclusive footprint observed at that bound. Footprints are
+neither summed nor multiplied by nesting depth, activation count or child
+trip counts. Every extension must pass both its local retained-growth limit
+and this shared limit. The local delta includes retained state from children,
+so a small parent cannot borrow its large child's footprint. Re-entering a
+child does not refill the shared allowance. Ordinary scheduled work also
+consumes that window; exhaustion can only decline extensions. One actual
+iteration may cross the ceiling, as it can during ordinary bounded execution;
+the next backedge then cuts normally. The coefficient converts instruction
+work to retained records, rather than imposing a byte, iteration or time cap.
+It leaves room for operand, result, trace and persistent-map records, including
+the fixed-input hash walks. Explicit bounds retain their ordinary meaning.
+A small exact count uses both resource meters, without a minimum iteration
+charge. No elapsed-time test selects an allowance or verification strategy.
 
 Induction's outer, sequential-prefix and exact finite paths bound newly
 retained graph growth too. Starting counts reset when a reused step advances
@@ -110,23 +123,66 @@ Witness source locations were updated with the declarations. The closed twin
 still requires 200 visits without a second bound. Only three dedicated budget
 fixtures set a budget; ordinary fixtures use the default.
 
-The final 60-row repeat preserves all 42 TRUE answers, with 16 timeouts and
-two out-of-memory UNKNOWN results; no definite YAML answer is wrong. Mono3_1
-now returns FALSE in 11.54 seconds, and the default-budget 700,000-iteration
-p36 error is found. The switch probes' isolated paired medians are 0.512 seconds
-against main's 0.512 for 600 cases, and 1.387 against 1.586 for 3,000 cases,
-with comparable peak memory. The ten-million-iteration mono-crafted_10 task
-now completes TRUE, retaining more state than main's much shorter timed-out
-prefix; ordinary search is deliberately not terminated by the extension meter.
+The scalar mono-crafted counter is a different retention source: it has no
+nested loop, and ordinary base execution can reach ten million states after
+an inconclusive first step. Aborting that schedule would reintroduce the lost
+late counterexamples. Instead, the existing conditional-candidate mechanism
+now proposes the two affine pieces of a thresholded unit counter: for a counter
+starting at zero and a second counter starting at a positive constant T,
+propose z = T before
+x reaches T, and z - x = 0 afterwards. Both entry and full preservation,
+including the threshold crossing and integer wrap, are checked by the existing
+candidate gate. The detection only suggests hypotheses; it assumes no relation
+from the source syntax. Reversed updates are rejected by the false companion
+fixture. Header-PHI guard operands are read from the same Arrival as the
+candidate expression, rather than a later encoder binding. Fresh/resumed-step
+unit cases cover entry rejection, preservation and wrap rejection, in entry
+and callee loops. Applicability controls accept own-header guards while still
+rejecting body-PHI guards. Source invariant rendering supports these same header guards.
 
-Both CTest parity halves cover 8,889 unique configurations: 8,763 pass and
-126 expected non-CORE cases skip, with zero CORE skips or unresolved failures.
-All 20 pinned CI mutations are caught, including every previously surviving
-mutation. A further retry fixture uses nondeterministic delay without changing
-its completed sums, restoring its cooperative-base-retry assertion. Native
-ASan/UBSan runs of all 25 edited/new C fixtures agree with their selected
-completing behaviors. All 17 definite deep TRUE answers are preserved; the
-slow proof returns TRUE in 74.77 seconds on its isolated rerun (main: 86.52).
-The remaining deep task times out on both main and this change under load. The mock harness that timed out under load passes alone unchanged.
+The four bounded unsafe fixtures now admit nondeterministic exits and still
+require an inductive step before finding their original errors. Their bounds
+allow the necessary ordinary unsafe prefix. The two atomic safe fixtures also
+have nondeterministic exits. A load guard that is redundant on every reachable
+prefix bounds arbitrary atomic state in their induction steps; the original
+atomic operations and error checks remain. They require proof by induction.
+The thread setup fixture still creates exactly three workers, using a symbolic
+trip count constrained to three, and again requires a bound beyond one.
+The load-only nested regression retains its inner computation and checks a
+suffix property; the extension meter must return control to induction instead
+of retaining millions of outer states. Only the three dedicated budget
+fixtures configure a budget; no ordinary test opts out.
+
+The final 60-row repeat preserves all 42 TRUE answers, with 12 timeouts and
+six address-space out-of-memory UNKNOWN results; no definite YAML answer is
+wrong. The load-only 256/4096-entry probes now return TRUE in paired checks at
+0.359/0.512 seconds and 47/57 MiB. The independent check of the committed
+revision had measured 14.3 seconds and 1.13 GB for the first, and out of memory
+at 7.85 GB for the second. Their bounded-prefix overhead relative to main is
+about 0.10/0.26 seconds. The scalar mono-crafted task now proves TRUE at k = 1
+in 0.362 seconds and 52 MiB, instead of retaining ten million base states. The
+previous revision used 51.5 seconds and 6.0 GB; fresh main times out
+at 120 seconds.
+
+All 48 review probe C files, covering 50 property configurations, ran against
+main and final with 120 s and 8 GB limits. No definite main verdict is lost or
+contradicted. Paired checks without CTest load keep the four long probes
+p36/p39/p40/p42 within 1.2 times main's elapsed time, with lower peak memory.
+The 600/3,000-case switch probes have median times 0.412/1.336 seconds against
+main's 0.412/1.540, with comparable memory. The new positive-threshold fixture
+improves from UNKNOWN to TRUE at k = 1; its reversed-update companion remains
+FALSE and rejects incorrect candidates. The nested-load fixture is TRUE on
+both main and final. No ordinary-storage abort is introduced to reduce work.
+
+Both final CTest parity halves cover 8,892 unique configurations: 8,766 pass and
+126 expected non-CORE cases skip, with zero failures or CORE skips. Both
+header-guard unit contracts now exercise supported guards while retaining
+malformed-guard rejection; the original non-PHI dominance rejection is kept
+alongside the new body-PHI and own-header controls. All 20 pinned CI mutations
+are caught, with zero survivors. Native ASan/UBSan runs of all three new and
+seven edited C fixtures agree with their selected completing behaviors.
+The auxiliary-query skip remains sound for the completed-base reason above.
+Timings are guides on the shared machine. The implementation and
+model hashes stayed fixed throughout the final verifier repeats.
 
 Follow-up issues: none

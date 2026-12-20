@@ -544,7 +544,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
   }
   if (c.ifSignedLE) {
     auto signedOperand = [&](const Value *v) -> std::optional<std::string> {
-      if (!v || !v->getType()->isIntegerTy(width) || !loop->isLoopInvariant(v))
+      if (!v || !v->getType()->isIntegerTy(width) ||
+          (!loop->isLoopInvariant(v) &&
+           !(isa<PHINode>(v) && llvm::cast<PHINode>(v)->getParent() == c.header)))
         return std::nullopt;
       if (auto *constant = dyn_cast<ConstantInt>(v))
         return number(constant->getValue(), false);

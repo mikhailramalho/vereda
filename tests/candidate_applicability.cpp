@@ -33,6 +33,7 @@ head:
   %more = icmp ne i32 %choice, 0
   br i1 %more, label %body, label %exit
 body:
+  %bodyphi = phi i32 [%i, %head]
   %next = add i32 %i, 1
 )IR";
   ir += safe ? "  %bad = icmp ne i32 %i, %i\n" : "  %bad = icmp eq i32 %i, 50\n";
@@ -73,7 +74,7 @@ unreachable:
       {"candidate-coefficient", [](auto &c) { c.terms[0].second = llvm::APInt(16, 1); }},
       {"candidate-global-width", [&](auto &c) { c.terms[0].first = module->getNamedGlobal("wide"); }},
       {"candidate-width", [&](auto &c) { c.terms[0].first = wide; }},
-      {"candidate-dominance", [&](auto &c) { c.terms[0].first = &body->front(); }},
+      {"candidate-dominance", [&](auto &c) { c.terms[0].first = &*std::next(body->begin()); }},
       {"candidate-kind", [&](auto &c) { c.terms[0].first = llvm::UndefValue::get(zero->getType()); }},
       {"candidate-modulus", [](auto &c) { c.modulus = llvm::APInt(32, 0); }},
       {"candidate-modulus-width", [](auto &c) { c.modulus = llvm::APInt(16, 3); }},
@@ -83,7 +84,7 @@ unreachable:
          c.allowed = {llvm::ConstantRange::getFull(1)};
          c.ifSignedLE = {{b, b}};
        }},
-      {"candidate-condition-invariant", [&](auto &c) { c.ifSignedLE = {{phi, zero}}; }},
+      {"candidate-condition-invariant", [&](auto &c) { c.ifSignedLE = {{&body->front(), zero}}; }},
       {"candidate-condition-dominance", [&](auto &c) { c.ifSignedLE = {{unavailable, zero}}; }},
       {"candidate-condition-owner", [&](auto &c) {
          c.ifSignedLE = {{module->getFunction("foreign")->getArg(0), zero}};
@@ -102,6 +103,7 @@ unreachable:
   // Positive controls prevent rejection of every proposal in either branch.
   edits.push_back({"valid", [](auto &) {}});
   edits.push_back({"valid-condition", [&](auto &c) { c.ifSignedLE = {{zero, one}}; }});
+  edits.push_back({"valid-header-condition", [&](auto &c) { c.ifSignedLE = {{phi, zero}}; }});
   edits.push_back({"valid-product", [&](auto &c) { c.positiveProduct = {{one, one}}; }});
   for (const auto &[name, edit] : edits) {
     auto created = solver::create(camada::SolverKind::Bitwuzla, true);

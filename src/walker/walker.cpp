@@ -398,7 +398,7 @@ struct Frame {
     uint64_t cyclePower = 1, cycleSpan = 0;
     bool cycles = false;
     uint64_t storageAtEntry = 0;
-    uint64_t instructionsAtHeader = 0, maxIterationInstructions = 0;
+    uint64_t instructions = 0, instructionsAtHeader = 0, maxIterationInstructions = 0;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
@@ -3975,6 +3975,10 @@ public:
                function_ref<void(const Instruction *)> history) {
     SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
+    if (opts.unwind != bound) {
+      storageWindow.reset();
+      storageWindowInstructions = 0;
+    }
     opts.unwind = bound;
     if (opts.induction && opts.induction != bound)
       inductionStorageEntries.clear();
@@ -5985,8 +5989,11 @@ private:
         return false;
     if (c.ifSignedLE)
       for (const Value *v : {c.ifSignedLE->first, c.ifSignedLE->second}) {
-        if (!v || !v->getType()->isIntegerTy(w) || !l->isLoopInvariant(v))
+        if (!v || !v->getType()->isIntegerTy(w))
           return false;
+        if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header)
+          continue;
+        if (!l->isLoopInvariant(v)) return false;
         if (auto *i = dyn_cast<Instruction>(v)) {
           if (i->getFunction() != c.header->getParent() || i->getParent() == c.header ||
               !fi.dt.dominates(i->getParent(), c.header))
@@ -6224,7 +6231,7 @@ private:
         in = t.lor(in, candidateInRange(t, sum, r));
     }
     if (c.ifSignedLE)
-      in = t.lor(t.lnot(t.sle(enc.value(c.ifSignedLE->first), enc.value(c.ifSignedLE->second))), in);
+      in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
     return in;
   }
 
@@ -6701,7 +6708,7 @@ private:
     auto in = frame.arrivals.find(header);
     if (in == frame.arrivals.end() || in->second.empty())
       return;
-    checkInductionStorage(l);
+    checkInductionStorage(frame, l);
     BackedgeCheck prefix, bounds;
     if (!start) {
       auto arrivals = std::move(in->second);
@@ -6756,7 +6763,7 @@ private:
     // Also disables optimisations that assume an iteration starts at entry.
     iterating = &iteration;
     for (unsigned i = start; i <= opts.induction; ++i) {
-      if (!frame.arrivals[header].empty()) checkInductionStorage(l);
+      if (!frame.arrivals[header].empty()) checkInductionStorage(frame, l);
       // Retain the hypotheses and havoc, but replay this checked iteration as
       // a hypothesis at the next bound. The ordinary checkpoint machinery
       // restores its checks, bindings, memory and trace before that replay.
@@ -6833,7 +6840,7 @@ private:
     for (unsigned i = start; i < opts.induction; ++i) {
       if (frame.arrivals[header].empty())
         break;
-      checkInductionStorage(l);
+      checkInductionStorage(frame, l);
       if (i + 1 == opts.induction && canCheckpoint(anyGuard(frame.arrivals[header])))
         checkpoint(frame, l, i);
       size_t depth = callStack.size();
@@ -7218,7 +7225,7 @@ private:
         bool outer = std::exchange(exactNest, true);
         size_t depth = callStack.size();
         for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
-          checkInductionStorage(l);
+          checkInductionStorage(frame, l);
           if (i > limit)
             throw Unsupported("finite induction loop still has a back edge");
           if (selected)
@@ -7455,9 +7462,11 @@ private:
       if (i == start)
         entryGuard = anyGuard(it->second);
       if (i == 0) {
+        uint64_t ownInstructions = frame.unrolled[l].instructions;
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
+        frame.unrolled[l].instructions = ownInstructions;
         frame.unrolled[l].storageAtEntry = retainedSize();
-        frame.unrolled[l].instructionsAtHeader = executedInstructions;
+        frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
         // Existing header state is the baseline, not new extension terms.
         t.chargeGrowth(entryGuard, growthTerms, foldBudget, false, true);
         for (const Arrival &arrival : it->second)
@@ -7466,12 +7475,12 @@ private:
       } else if (i == start) {
         // A resumed header starts a new observation span rather than
         // crediting work from before suspension to this resumed span.
-        frame.unrolled[l].instructionsAtHeader = executedInstructions;
+        frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
       } else {
         auto &progress = frame.unrolled[l];
         progress.maxIterationInstructions = std::max(progress.maxIterationInstructions,
-            executedInstructions - progress.instructionsAtHeader);
-        progress.instructionsAtHeader = executedInstructions;
+            progress.instructions - progress.instructionsAtHeader);
+        progress.instructionsAtHeader = progress.instructions;
       }
       if (cycleState && it->second.size() == 1) {
         auto &progress = frame.unrolled[l];
@@ -7517,8 +7526,13 @@ private:
         Term reached = anyGuard(it->second);
         const uint64_t retained = retainedSize();
         const uint64_t storageLimit = storageAllowance(frame.unrolled[l].maxIterationInstructions);
+        if (!storageWindow) storageWindow = retained;
+        storageWindowInstructions = std::max(storageWindowInstructions,
+                                             frame.unrolled[l].maxIterationInstructions);
+        const bool windowAvailable = retained <= *storageWindow ||
+            retained - *storageWindow < storageAllowance(storageWindowInstructions);
         if (opts.induction)
-          checkInductionStorage(l);
+          checkInductionStorage(frame, l);
         if (observableAwait && i >= awaitReads && i >= unwind) {
           // Keep the recheck and its real release/reacquisition, including
           // any counterexamples in that prefix. Further cycles are visible,
@@ -7548,8 +7562,9 @@ private:
         // constant computation can finish without enlarging the formula.
         // Explicit per-loop bounds remain hard caps.
         const auto &progress = frame.unrolled.find(l)->second;
-        const bool storageAvailable = retained <= progress.storageAtEntry ||
-                                      retained - progress.storageAtEntry < storageLimit;
+        const bool storageAvailable = windowAvailable &&
+            (retained <= progress.storageAtEntry ||
+             retained - progress.storageAtEntry < storageLimit);
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       foldBudget && storageAvailable &&
                       !deferredNondetSummary && !progress.cycles &&
@@ -9818,21 +9833,24 @@ private:
   }
 
   uint64_t storageAllowance(uint64_t iterationInstructions) const {
-    return uint64_t(opts.foldedTermBudget) * std::max(uint64_t(1), iterationInstructions) * 16;
+    return uint64_t(opts.foldedTermBudget) * std::max(uint64_t(1), iterationInstructions) * 32;
   }
   struct InductionStorage {
     uint64_t entry, instructions, maxIteration = 0;
   };
-  void checkInductionStorage(Loop *l) {
+  void checkInductionStorage(Frame &frame, Loop *l) {
     if (!opts.inductionStorageStop || !opts.foldedTermBudget)
       return;
     const uint64_t retained = retainedSize();
+    uint64_t instructions = frame.unrolled[l].instructions;
     auto [entry, fresh] = inductionStorageEntries.try_emplace(l,
-        InductionStorage{retained, executedInstructions});
+        InductionStorage{retained, instructions});
+    if (instructions < entry->second.instructions)
+      entry->second = {retained, instructions};
     auto &progress = entry->second;
     progress.maxIteration = std::max(progress.maxIteration,
-                                     executedInstructions - progress.instructions);
-    progress.instructions = executedInstructions;
+                                     instructions - progress.instructions);
+    progress.instructions = instructions;
     if (retained > progress.entry &&
         retained - progress.entry >= storageAllowance(progress.maxIteration)) {
       *opts.inductionStorageStop = "retained induction storage budget exhausted";
@@ -9858,7 +9876,20 @@ private:
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
     for (Instruction &inst : make_range(from, from->getParent()->end())) {
-      ++executedInstructions;
+      // Child loops own their work. A loop-free callee credits only its
+      // nearest enclosing caller loop, never every enclosing activation.
+      Loop *owner = info(*inst.getFunction()).li.getLoopFor(inst.getParent());
+      if (owner) {
+        ++frame.unrolled[owner].instructions;
+      } else {
+        for (auto &caller : reverse(callStack)) {
+          auto *call = caller.state.call;
+          if (Loop *l = info(*call->getFunction()).li.getLoopFor(call->getParent())) {
+            ++caller.frame.unrolled[l].instructions;
+            break;
+          }
+        }
+      }
       if (mutexOnly && !isa<PHINode>(inst)) {
         // The SC encoder fixes these clocks to program order for one thread.
         trace.clock = enc.fresh(Type::getInt64Ty(inst.getContext()), "sc_clock");
@@ -15193,7 +15224,8 @@ private:
   DenseMap<const Loop *, bool> stateCycles;
   DenseMap<const Loop *, InductionStorage> inductionStorageEntries;
   uint64_t rangeObservations = 0;
-  uint64_t executedInstructions = 0;
+  std::optional<uint64_t> storageWindow;
+  uint64_t storageWindowInstructions = 0;
   memory::Memory::LeakGraph exitGraph;
   DenseMap<unsigned, Term> leakGuards;
   struct Stopped {
