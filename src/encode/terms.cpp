@@ -6,6 +6,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/SmallPtrSet.h>
 
 using llvm::APInt;
 
@@ -15,11 +16,26 @@ using Ref = Terms::Ref;
 
 static const APInt False(1, 0), True(1, 1);
 
-Terms::Terms(camada::SMTSolver &s) : s(s), bools{Ref(s.mkBool(false)), Ref(s.mkBool(true))} {}
+Terms::Terms(camada::SMTSolver &s)
+    : s(s), nodeCache(NodeCacheSize), bools{Ref(s.mkBool(false)), Ref(s.mkBool(true))},
+      entailPairCache(EntailPairCacheSize) {}
 
 uint32_t Terms::hashKey(const Key &k) {
-  return static_cast<uint32_t>(
-      llvm::hash_combine(static_cast<uint8_t>(k.op), k.a, k.b, k.c, k.x, k.y));
+  auto mix = [](uint64_t x) -> uint64_t {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  };
+  uint64_t h = static_cast<uint64_t>(k.op) ^ (static_cast<uint64_t>(k.x) << 8) ^
+               (static_cast<uint64_t>(k.y) << 36);
+  h = mix(h ^ reinterpret_cast<uintptr_t>(k.a));
+  if (k.b)
+    h = mix(h ^ reinterpret_cast<uintptr_t>(k.b));
+  if (k.c)
+    h = mix(h ^ reinterpret_cast<uintptr_t>(k.c));
+  return static_cast<uint32_t>(h);
 }
 
 Ref Terms::memoFind(const Key &k) const {
@@ -68,11 +84,14 @@ const APInt *Terms::constant(const Ref &e) const {
   return isTrue(e) ? &True : isFalse(e) ? &False : nullptr;
 }
 
-const Terms::Node *Terms::node(const Ref &e) const {
-  if (!e || e.entry())
-    return nullptr;
-  auto it = nodes.find(e.id());
-  return it == nodes.end() ? nullptr : &entries[it->second.idx].n;
+const Terms::Node *Terms::nodeSlow(const void *id) const {
+  auto it = nodes.find(id);
+  const Node *res = it == nodes.end() ? nullptr : &entries[it->second.idx].n;
+  if (!nodeCache.empty()) {
+    uintptr_t h = reinterpret_cast<uintptr_t>(id);
+    nodeCache[((h >> 4) ^ (h >> 16)) & (NodeCacheSize - 1)] = {id, res};
+  }
+  return res;
 }
 
 Ref Terms::bv(const APInt &v) {
@@ -233,12 +252,27 @@ void Terms::releaseWalkTables() {
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
   decltype(nodes)().swap(nodes);
+  decltype(nodeCache)().swap(nodeCache);
   decltype(symbols)().swap(symbols);
   decltype(floating)().swap(floating);
   decltype(bvs)().swap(bvs);
   decltype(made)().swap(made);
-  decltype(implied)().swap(implied);
+  for (auto &r : recentEntail)
+    r = {};
+  recentEntailCursor = 0;
+  for (auto &slot : entailCache) {
+    slot.guard = nullptr;
+    decltype(slot.entailed)().swap(slot.entailed);
+    slot.exact = false;
+    slot.stamp = 0;
+  }
+  decltype(entailPairCache)().swap(entailPairCache);
   decltype(arith)().swap(arith);
+  decltype(strides)().swap(strides);
+  if (!layoutDelayed) {
+    decltype(layoutBases)().swap(layoutBases);
+    decltype(baseFree)().swap(baseFree);
+  }
   decltype(filled)().swap(filled);
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
@@ -265,32 +299,299 @@ Ref Terms::fromSolver(const camada::SMTExprRef &e) const {
   return it == made.end() ? Ref(e) : it->second;
 }
 
-bool Terms::entails(const Ref &guard, const Ref &lit) {
-  static constexpr size_t MaxImplied = 1 << 16;
-  if (implied.size() >= MaxImplied)
-    implied.clear();
-  unsigned budget = 512;
-  return entails(guard, lit, 0, budget);
+void Terms::buildEntailSet(const Ref &root, llvm::DenseSet<const void *> &out,
+                           bool &exact) const {
+  out.clear();
+  exact = true;
+  llvm::DenseMap<const void *, llvm::DenseSet<const void *>> memo;
+  unsigned andBudget = 512;
+  unsigned orBudget = 128;
+
+  auto populateAnd = [&](const Ref &g, llvm::DenseSet<const void *> &dst,
+                         auto &collectRef) -> void {
+    llvm::SmallVector<Ref, 16> work{g};
+    llvm::SmallVector<Ref, 4> ors;
+    while (!work.empty()) {
+      Ref x = work.pop_back_val();
+      const void *xid = x.id();
+      if (dst.contains(xid))
+        continue;
+      if (auto mit = memo.find(xid); mit != memo.end()) {
+        if (dst.empty() && mit->second.size() > 8) {
+          dst = mit->second;
+        } else {
+          for (const void *p : mit->second)
+            dst.insert(p);
+        }
+        continue;
+      }
+      bool reused = false;
+      for (const auto &slot : entailCache) {
+        if (slot.guard == xid && slot.exact) {
+          if (dst.empty() && slot.entailed.size() > 8) {
+            dst = slot.entailed;
+          } else {
+            for (const void *p : slot.entailed)
+              dst.insert(p);
+          }
+          reused = true;
+          break;
+        }
+      }
+      if (reused)
+        continue;
+      dst.insert(xid);
+      const Node *n = node(x);
+      if (!n)
+        continue;
+      if (n->op == Op::And) {
+        if (andBudget) {
+          --andBudget;
+          work.push_back(n->b);
+          work.push_back(n->a);
+        } else {
+          exact = false;
+        }
+      } else if (n->op == Op::Or) {
+        ors.push_back(x);
+      }
+    }
+    for (const Ref &o : ors) {
+      collectRef(o, collectRef);
+      for (const void *p : memo[o.id()])
+        dst.insert(p);
+    }
+  };
+
+  auto collect = [&](const Ref &g, auto &self) -> void {
+    const void *gid = g.id();
+    if (memo.count(gid))
+      return;
+    for (const auto &slot : entailCache) {
+      if (slot.guard == gid && slot.exact) {
+        memo.try_emplace(gid, slot.entailed);
+        return;
+      }
+    }
+    const Node *gn = node(g);
+    if (!gn || (gn->op != Op::And && gn->op != Op::Or)) {
+      llvm::DenseSet<const void *> s;
+      s.insert(gid);
+      memo.try_emplace(gid, std::move(s));
+      return;
+    }
+    if (gn->op == Op::Or) {
+      if (!orBudget) {
+        exact = false;
+        llvm::DenseSet<const void *> s;
+        s.insert(gid);
+        memo.try_emplace(gid, std::move(s));
+        return;
+      }
+      --orBudget;
+      Ref a = gn->a, b = gn->b;
+      self(a, self);
+      self(b, self);
+      const auto &sa = memo[a.id()];
+      const auto &sb = memo[b.id()];
+      const auto &small = sa.size() <= sb.size() ? sa : sb;
+      const auto &large = sa.size() <= sb.size() ? sb : sa;
+      llvm::DenseSet<const void *> res;
+      res.reserve(small.size() + 1);
+      res.insert(gid);
+      for (const void *p : small)
+        if (large.contains(p))
+          res.insert(p);
+      memo.try_emplace(gid, std::move(res));
+      return;
+    }
+    llvm::DenseSet<const void *> res;
+    populateAnd(g, res, self);
+    memo.try_emplace(gid, std::move(res));
+  };
+
+  const Node *rn = node(root);
+  if (rn && rn->op == Op::And) {
+    populateAnd(root, out, collect);
+  } else {
+    collect(root, collect);
+    out = std::move(memo[root.id()]);
+  }
 }
 
-bool Terms::entails(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget) {
+bool Terms::entailsCached(const Ref &guard, const Ref &lit, unsigned depth,
+                          unsigned &budget) const {
   if (guard == lit || isTrue(lit) || isFalse(guard))
     return true;
+  const void *gid = guard.id();
+  const void *lid = lit.id();
+  EntailPairEntry *ce = nullptr;
+  if (!entailPairCache.empty()) {
+    uintptr_t h = (reinterpret_cast<uintptr_t>(gid) >> 4) ^
+                  ((reinterpret_cast<uintptr_t>(lid) >> 4) * 2654435761ULL) ^
+                  (reinterpret_cast<uintptr_t>(gid) >> 18);
+    ce = &entailPairCache[h & (EntailPairCacheSize - 1)];
+    if (ce->guard == gid && ce->lit == lid)
+      return ce->result;
+  }
   const Node *n = node(guard);
-  // Deep or wide guards give up, which only loses a fold.
-  if (!n || (n->op != Op::And && n->op != Op::Or) || depth > 1000)
+  if (!n || (n->op != Op::And && n->op != Op::Or) || depth > 1000) {
+    if (ce)
+      *ce = {gid, lid, false};
     return false;
-  if (auto it = implied.find({guard.id(), lit.id()}); it != implied.end())
-    return it->second;
+  }
   if (!budget)
     return false;
   --budget;
   Ref a = n->a, b = n->b;
-  bool r = n->op == Op::And ? entails(a, lit, depth + 1, budget) || entails(b, lit, depth + 1, budget)
-                            : entails(a, lit, depth + 1, budget) && entails(b, lit, depth + 1, budget);
-  if (r || budget)
-    implied[{guard.id(), lit.id()}] = r;
-  return r;
+  bool ans = false;
+  if (n->op == Op::And) {
+    ans = a == lit || b == lit ||
+          entailsCached(a, lit, depth + 1, budget) ||
+          entailsCached(b, lit, depth + 1, budget);
+  } else {
+    ans = entailsCached(a, lit, depth + 1, budget) &&
+          entailsCached(b, lit, depth + 1, budget);
+  }
+  if (ce && (ans || budget > 0))
+    *ce = {gid, lid, ans};
+  return ans;
+}
+
+bool Terms::entails(const Ref &guard, const Ref &lit) {
+  if (guard == lit || isTrue(lit) || isFalse(guard))
+    return true;
+  const void *gid = guard.id();
+  const void *lid = lit.id();
+  for (auto &slot : entailCache) {
+    if (slot.guard == gid) {
+      slot.stamp = ++entailStamp;
+      if (slot.entailed.contains(lid))
+        return true;
+      if (slot.exact)
+        return false;
+      unsigned budget = 128;
+      return entailsCached(guard, lit, 0, budget);
+    }
+  }
+  const Node *n = node(guard);
+  if (!n || (n->op != Op::And && n->op != Op::Or))
+    return false;
+  if (n->op == Op::And) {
+    // Fast peel of up to 8 outer And layers against the 8-slot cache: resolves
+    // And(cached, leaf) in O(1) without rebuilding or copying a DenseSet.
+    auto findCached = [&](const void *id) -> const EntailCache * {
+      for (const auto &slot : entailCache)
+        if (slot.guard == id && slot.exact)
+          return &slot;
+      return nullptr;
+    };
+    Ref cur = guard;
+    const Node *cn = n;
+    for (int step = 0; step < 8 && cn && cn->op == Op::And; ++step) {
+      if (cn->a == lit || cn->b == lit)
+        return true;
+      if (const EntailCache *as = findCached(cn->a.id())) {
+        if (as->entailed.contains(lid))
+          return true;
+        const Node *bn = node(cn->b);
+        if (!bn || (bn->op != Op::And && bn->op != Op::Or))
+          return false;
+        if (const EntailCache *bs = findCached(cn->b.id()))
+          return bs->entailed.contains(lid);
+        cur = cn->b;
+        cn = bn;
+        continue;
+      }
+      if (const EntailCache *bs = findCached(cn->b.id())) {
+        if (bs->entailed.contains(lid))
+          return true;
+        const Node *an = node(cn->a);
+        if (!an || (an->op != Op::And && an->op != Op::Or))
+          return false;
+        cur = cn->a;
+        cn = an;
+        continue;
+      }
+      const Node *bn = node(cn->b);
+      if (!bn || (bn->op != Op::And && bn->op != Op::Or)) {
+        cur = cn->a;
+        cn = node(cur);
+        continue;
+      }
+      const Node *an = node(cn->a);
+      if (!an || (an->op != Op::And && an->op != Op::Or)) {
+        cur = cn->b;
+        cn = bn;
+        continue;
+      }
+      break;
+    }
+    if (!cn || (cn->op != Op::And && cn->op != Op::Or))
+      return false;
+  }
+  bool promote = false;
+  for (auto &r : recentEntail) {
+    if (r.guard == gid) {
+      if (++r.hits >= 4) {
+        promote = true;
+        r = {};
+      }
+      goto checked_recent;
+    }
+  }
+  recentEntail[recentEntailCursor++ & 3] = {gid, 1};
+checked_recent:
+  if (promote) {
+    EntailCache *victim = &entailCache[0];
+    for (int i = 1; i < EntailCacheSlots; ++i)
+      if (entailCache[i].stamp < victim->stamp)
+        victim = &entailCache[i];
+    victim->guard = nullptr;
+    buildEntailSet(guard, victim->entailed, victim->exact);
+    victim->guard = gid;
+    victim->stamp = ++entailStamp;
+    if (victim->entailed.contains(lid))
+      return true;
+    if (victim->exact)
+      return false;
+    unsigned budget = 128;
+    return entailsCached(guard, lit, 0, budget);
+  }
+  unsigned budget = 128;
+  return entailsCached(guard, lit, 0, budget);
+}
+
+bool Terms::entailsFast(const Ref &guard, const Ref &lit) const {
+  if (guard == lit || isTrue(lit) || isFalse(guard))
+    return true;
+  Ref work[16];
+  unsigned top = 0;
+  work[top++] = guard;
+  for (unsigned steps = 0; top && steps < 16; ++steps) {
+    Ref cur = work[--top];
+    const Node *n = node(cur);
+    if (!n || n->op != Op::And)
+      continue;
+    if (n->a == lit || n->b == lit)
+      return true;
+    if (top + 2 <= 16) {
+      work[top++] = n->b;
+      work[top++] = n->a;
+    }
+  }
+  return false;
+}
+
+bool Terms::entailsNot(const Ref &guard, const Ref &lit) {
+  if (isFalse(lit) || isFalse(guard))
+    return true;
+  if (isTrue(lit))
+    return false;
+  if (const Node *n = node(lit); n && n->op == Op::Not)
+    return entails(guard, n->a);
+  Ref neg = memoFind({Op::Not, lit.id(), nullptr, nullptr, 0, 0});
+  return neg ? entails(guard, neg) : false;
 }
 
 void Terms::equalities(const Ref &cond, bool holds,
@@ -424,7 +725,7 @@ Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const 
 
 bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
   llvm::SmallVector<Ref, 16> work{e};
-  llvm::DenseSet<const void *> seen;
+  llvm::SmallPtrSet<const void *, 32> seen;
   while (!work.empty()) {
     Ref x = work.pop_back_val();
     if (!seen.insert(x.id()).second)
@@ -588,7 +889,7 @@ Ref Terms::make(Node n) {
     auto it = nodes.find(n.a.id());
     n.x = it == nodes.end() ? 0 : it->second.idx + 1;
   }
-  if (!lambdas.empty() && (n.op == Op::Store || n.op == Op::Ite)) {
+  if (!lambdas.empty() && (n.op == Op::Store || (n.op == Op::Ite && !r.isBV() && !r.isBool()))) {
     llvm::SmallVector<Ref, 4> kids;
     auto add = [&](const Ref &array) {
       if (lambdas.count(array.id())) {
@@ -612,7 +913,10 @@ Ref Terms::make(Node n) {
   uint32_t idx = static_cast<uint32_t>(entries.size());
   entries.push_back(Entry{std::move(n), r});
   memoInsert(idx, h);
-  nodes.try_emplace(r.id(), Slot{idx});
+  if (nodes.try_emplace(r.id(), Slot{idx}).second && !nodeCache.empty()) {
+    uintptr_t nh = reinterpret_cast<uintptr_t>(r.id());
+    nodeCache[((nh >> 4) ^ (nh >> 16)) & (NodeCacheSize - 1)] = {r.id(), &entries[idx].n};
+  }
   return r;
 }
 
@@ -2149,9 +2453,9 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
     const Node *root = node(value);
     if (!root || root->op != Op::Ite)
       continue;
-    llvm::DenseSet<const void *> excluded;
+    llvm::SmallPtrSet<const void *, 16> excluded;
     llvm::SmallVector<Ref, 16> work{guard, inequality};
-    llvm::DenseSet<const void *> seen;
+    llvm::SmallPtrSet<const void *, 32> seen;
     while (!work.empty()) {
       if (!remaining)
         return false;
@@ -2170,6 +2474,8 @@ bool Terms::excludesChoice(const Ref &guard, const Ref &inequality) const {
           excluded.insert(eq->a.id());
       }
     }
+    if (excluded.size() < 2)
+      continue;
     work.push_back(value);
     seen.clear();
     bool covered = true;
@@ -3596,8 +3902,10 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
   // A strict edge anywhere makes a composed path strict. Revisit a node
   // reached inclusively when a later path reaches it strictly.
   auto reaches = [](const OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
+    if (edges.empty() || !edges.count(a.id()))
+      return false;
     llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
-    llvm::DenseMap<const void *, unsigned> seen;
+    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
     while (!work.empty()) {
       auto [at, pathStrict] = work.pop_back_val();
       unsigned bit = pathStrict ? 2 : 1;
