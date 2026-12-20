@@ -179,6 +179,7 @@ Term Encoder::assuming(Term e) {
       });
     assumedCache.clear();
     assumedNodes.clear();
+    assumedBoolNodes.clear();
     assumedFacts = facts;
   }
   if (auto it = assumedCache.find(e.id()); it != assumedCache.end())
@@ -208,7 +209,7 @@ Term Encoder::assuming(Term e) {
   // value built over many steps is then walked one step per query instead
   // of to the node budget, so a fact far below it still folds (#1258).
   bool keep = same && t.scratchClears == assumedClears;
-  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, &assumedBoolNodes, keep)
                       : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
   assumedClears = t.scratchClears;
   if (r != e)
