@@ -11,6 +11,7 @@
 #include "analysis/state_closure.h"
 #include "analysis/race.h"
 #include "analysis/thread_invariant.h"
+#include "analysis/thread_modular.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
@@ -2183,6 +2184,46 @@ static int run(int argc, char **argv) {
     if (auto *f = proof->getFunction(entry);
         f && vereda::walker::eraseTotalSynchronization(*f))
       *module = std::move(proof);
+  }
+  // A disposable child runs the ordinary sequential proof machinery on the
+  // interference abstraction. Its counterexamples never escape to the user.
+  if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
+      !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
+      !noUnwindingAssertions &&
+      (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
+      vereda::ir::needsThreadModel(**module)) {
+    auto proof = CloneModule(**module);
+    auto *f = proof->getFunction(entry);
+    if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
+      outs().flush();
+      errs().flush();
+      pid_t parent = getpid();
+      pid_t child = fork();
+      if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+          std::_Exit(6);
+        int sink = open("/dev/null", O_WRONLY);
+        if (sink < 0 || dup2(sink, STDOUT_FILENO) < 0 || dup2(sink, STDERR_FILENO) < 0)
+          std::_Exit(6);
+        close(sink);
+        *module = std::move(proof);
+        // One complete base/step attempt. Failure resumes the threaded search.
+        maxKStep = 1;
+        unlimitedKSteps = false;
+        kInductionParallel = false;
+        witnessFile = "";
+      } else if (child > 0) {
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        if (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          info() << "Thread-modular sequential induction proves every thread\n";
+          if (!witnessFile.empty())
+            witnessInfo = vereda::witness::extractModuleInfo(**module);
+          return successful();
+        }
+      }
+    }
   }
   // Sequential candidates can read loop-header memory directly. The
   // thread proof also accounts for intervening writes by other threads.
