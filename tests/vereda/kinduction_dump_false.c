@@ -3,9 +3,10 @@
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern void __VERIFIER_assert(int);
+extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {
   unsigned x = 0;
-  while (x < 100) {
+  while (x < 100 && __VERIFIER_nondet_uint()) {
     __VERIFIER_assert(x != 2);
     ++x;
   }

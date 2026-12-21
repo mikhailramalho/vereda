@@ -544,7 +544,9 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
   }
   if (c.ifSignedLE) {
     auto signedOperand = [&](const Value *v) -> std::optional<std::string> {
-      if (!v || !v->getType()->isIntegerTy(width) || !loop->isLoopInvariant(v))
+      if (!v || !v->getType()->isIntegerTy(width) ||
+          (!loop->isLoopInvariant(v) &&
+           !(isa<PHINode>(v) && llvm::cast<PHINode>(v)->getParent() == c.header)))
         return std::nullopt;
       if (auto *constant = dyn_cast<ConstantInt>(v))
         return number(constant->getValue(), false);
@@ -1016,14 +1018,12 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
   for (const auto &[value, range] : ranges)
     propose(value, range);
   for (const auto &difference : ranges.differences) {
-    if (difference.allowed.empty() || any_of(difference.allowed, [](const ConstantRange &r) {
-          return r.isFullSet() || r.isEmptySet();
-        }))
+    if (difference.uninformative())
       continue;
-    unsigned w = difference.allowed.front().getBitWidth();
+    unsigned w = difference.width;
     Candidate c{&header, {{difference.left, APInt(w, 1)},
                          {difference.right, APInt::getAllOnes(w)}}, {}};
-    c.allowed.append(difference.allowed.begin(), difference.allowed.end());
+    difference.forEach([&](const ConstantRange &range) { c.allowed.push_back(range); });
     c.zeroExtendTerms = true;
     result.push_back(std::move(c));
   }

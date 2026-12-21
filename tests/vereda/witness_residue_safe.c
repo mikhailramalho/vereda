@@ -7,6 +7,7 @@
 // The first store breaks parity inside the callee. Only the caller
 // header is a valid location for the even residue.
 extern void reach_error(void);
+extern unsigned __VERIFIER_nondet_uint(void);
 extern unsigned value;
 static void inner(void) {
   for (unsigned j = 0; j < 2; ++j)
@@ -14,7 +15,7 @@ static void inner(void) {
 }
 int main(void) {
   unsigned outer = 0;
-  while (outer < 300) {
+  while (outer < 300 && __VERIFIER_nondet_uint()) {
     inner();
     if (value % 2 != 0)
       reach_error();

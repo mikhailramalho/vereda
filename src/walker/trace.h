@@ -21,13 +21,13 @@ struct Step {
   // ScalarSummary: an unreplayed scalar loop precedes the remaining trace.
   // Its guard says the loop executes, independently of its symbolic index.
   enum Kind : uint8_t { Assignment, Assumption, Check, Call, Branch, ScalarSummary, Blocked } kind;
-  bool isUnsigned = false; // from the debug type; bitvectors carry no sign
-  bool isFloat = false; // a half, float, double, x86 long double or fp128,
+  bool isUnsigned : 1 = false; // from the debug type; bitvectors carry no sign
+  bool isFloat : 1 = false; // a half, float, double, x86 long double or fp128,
                         // printed from its bits
-  bool isPointer = false; // an object id above an offset (Trace::pointerBits)
-  bool isArtificial = false; // a variable the compiler made (a VLA's length):
+  bool isPointer : 1 = false; // an object id above an offset (Trace::pointerBits)
+  bool isArtificial : 1 = false; // a variable the compiler made (a VLA's length):
                              // its value sizes a VLA's indices, but it is no state
-  bool pointerLocal = false; // a whole SSA local whose debug updates can be followed
+  bool pointerLocal : 1 = false; // a whole SSA local whose debug updates can be followed
   // Interned indices into Trace's location and string tables: a long unrolled
   // loop repeats the same few source locations and variable names hundreds of
   // thousands of times.
@@ -37,6 +37,7 @@ struct Step {
   uint32_t frame = 0; // the invocation owning a pointer local; zero is unknown
   // Path condition at the step; for Check, the violation; for Branch, the
   // path condition with the branch taken.
+  unsigned thread = 0;
   encode::Term guard;
   encode::Term value; // assignments and calls only
   // A store into a named variable kept in memory: the variable's debug type
@@ -48,7 +49,6 @@ struct Step {
   // A store into a local of constant size: that size in bytes, from which
   // the witness works out a VLA length the trace has no value for (#573).
   uint64_t size = 0;
-  unsigned thread = 0;
   encode::Term clock;
 };
 
@@ -97,9 +97,8 @@ public:
            const llvm::DIType *valueType = nullptr, uint64_t size = 0,
            uint32_t frame = 0, bool pointerLocal = false) {
     steps.push_back({kind, isUnsigned, isFloat, isPointer, isArtificial, pointerLocal,
-                     locId, textId, check, frame, guard, value, type, offset,
+                     locId, textId, check, frame, thread, guard, value, type, offset,
                      valueType, size});
-    steps.back().thread = thread;
     steps.back().clock = clock;
   }
 

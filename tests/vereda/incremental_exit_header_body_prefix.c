@@ -14,7 +14,7 @@ int main(void) {
       ++left;
     else
       ++right;
-  } while (1);
-  __VERIFIER_assert(prefix == 3);
-  __VERIFIER_assert(left + right == 2);
+  } while (__VERIFIER_nondet_uint());
+  __VERIFIER_assert(prefix >= 1 && prefix <= 3);
+  __VERIFIER_assert(left + right == (prefix < 3 ? prefix : 2));
 }

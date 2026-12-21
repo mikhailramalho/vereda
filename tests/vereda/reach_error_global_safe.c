@@ -11,10 +11,11 @@ void reach_error(void) {
   __assert_fail("0", __FILE__, __LINE__, "reach_error");
 }
 
+extern unsigned __VERIFIER_nondet_uint(void);
 static unsigned state;
 
 static void count(void) {
-  for (unsigned i = 0; i < 100; ++i) {
+  for (unsigned i = 0; i < 100 && __VERIFIER_nondet_uint(); ++i) {
     if (state == 1)
       state = 0;
     else

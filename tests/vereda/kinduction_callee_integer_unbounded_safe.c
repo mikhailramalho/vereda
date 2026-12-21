@@ -2,9 +2,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp -m64 --k-induction --max-k-step 8
 // A same-frame use is insufficient: an unbounded offset can name a global.
 // The assumption keeps the native program safe but is not a static range proof.
-// EXPECT: k-induction with allocation in the loop or its calls
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned char state = 3;

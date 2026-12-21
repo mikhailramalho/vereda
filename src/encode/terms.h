@@ -112,6 +112,7 @@ public:
     return {};
   }
   explicit Terms(camada::SMTSolver &s);
+  ~Terms();
   Terms(const Terms &) = delete; // its terms point into it
   camada::SMTSolver &solver() { return s; }
   // Adds a global constraint to the solver and advances constraintsEpoch()
@@ -132,6 +133,8 @@ public:
   struct ConstraintMark {
     size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
+    size_t separations;
+    bool eagerSeparations;
   };
   ConstraintMark markConstraints();
   void rollbackConstraints(ConstraintMark mark);
@@ -144,6 +147,19 @@ public:
       layoutBases.insert(base.id());
   }
   void addLayout(Ref constraint);
+  struct Separation {
+    Ref guard, begin, end, otherBegin, otherEnd;
+  };
+  // Backends accepting deferred separations validate every SAT model before
+  // publishing it. Other backends retain eager constraints.
+  using LayoutValidator = std::function<bool(Terms &)>;
+  static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
+  static bool refineSolverLayouts(camada::SMTSolver &);
+  bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
+  llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
+  bool separationsEager() const { return eagerSeparations; }
+  Ref separationConstraint(const Separation &);
+  void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
   void setChainOrder(Ref lit, std::function<void()> release,
@@ -264,7 +280,28 @@ public:
     return bv(llvm::APInt(width, v, /*isSigned=*/v < 0));
   }
   Ref boolean(bool b);
+  // Includes native solver literals not interned as APInts.
+  bool isLiteral(const Ref &value) const;
+  // Charge new nonconstant dependencies, up to limit. With countUse, a
+  // repeated scalar observation also pays for one retained reference. Symbols
+  // can be charged separately by the caller, once per creation.
+  size_t chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen, size_t limit,
+                      bool countUse = false, bool symbolsCharged = false) const;
   size_t symbolCount() const { return symbols.size(); }
+  // Unique arena entries and retained cache records. Canonical indices into
+  // entries/constants do not count the same term a second time.
+  size_t retainedCount() const {
+    return entries.size() + constants.size() + nativeBits.size() + deferred.size() +
+           symbols.size() + floating.size() + made.size() + growthOrdinals.size() +
+           arith.size() +
+           strides.size() + filled.size() + constArrays.size() + lambdas.size() +
+           preservedArrays.size() + under.size() + constrained.size() + reduced.size() +
+           selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
+           scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
+           ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
+           constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
+           pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
+  }
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
     if (!walkDone)
@@ -756,6 +793,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     uint32_t order, birth;
   };
   llvm::DenseMap<const void *, Symbol> symbols;
+  // Native wrappers and deferred slices have arena-stable addresses until
+  // this Terms instance dies. Give observations ordinals in that lifetime.
+  mutable llvm::DenseMap<const void *, uint64_t> growthOrdinals;
   std::deque<Term::NativeBits> nativeBits;
   std::deque<Term::Deferred> deferred;
   llvm::DenseMap<const void *, Ref> floating;
@@ -918,6 +958,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Per symbol, the terms found not to contain it (unique_ptr keeps each
   // set stable across recursive substitute calls).
   llvm::DenseMap<const void *, std::unique_ptr<llvm::DenseSet<const void *>>> freeOf;
+  size_t freeOfEntries = 0;
   std::vector<camada::SMTExprRef> constraints; // what addConstraint asserted
   // Definitions belong to hash-consed terms. A cache hit after rollback
   // can reuse the term without visiting its builder again.
@@ -933,6 +974,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
+  std::vector<Separation> pendingSeparations;
+  bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;
 };

@@ -261,6 +261,62 @@ int main(int argc, char **argv) {
   knownGlobal(32);
   knownGlobal(64);
 
+  // Both ordinary and observed placements stop before the reserved error page.
+  // Symbolic extents must preserve the exact boundary, reject wrapping ranges,
+  // and impose no capacity constraint on an allocation that does not exist.
+  for (unsigned bits : {32u, 64u})
+    for (bool observed : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      vereda::memory::Memory mem(t, dl);
+      Term size = t.symbol("extent", (*solver)->mkBVSort(bits));
+      Term exists = t.symbol("exists", (*solver)->mkBoolSort());
+      mem.observing = observed;
+      Term base = mem.address(mem.allocate(size, 1, exists));
+      Term top = t.bv(-int64_t(vereda::memory::Memory::FirstPage), bits);
+      auto possible = [&](Term live, Term n, Term b) {
+        return (*solver)->checkSatAssuming({t.queryTerm(live),
+            t.queryTerm(t.eq(size, n)), t.queryTerm(t.eq(base, b))});
+      };
+      for (Term n : {t.bv(0, bits), t.bv(1, bits), t.bv(17, bits),
+                     t.sub(top, t.bv(vereda::memory::Memory::FirstPage, bits))}) {
+        Term last = t.sub(top, n);
+        assert(possible(exists, n, last) == camada::CheckResult::SAT);
+        assert(possible(exists, n, t.add(last, t.bv(1, bits))) ==
+               camada::CheckResult::UNSAT);
+      }
+      for (Term n : {t.add(top, t.bv(1, bits)), t.bv(-1, bits)}) {
+        Term low = t.bv(vereda::memory::Memory::FirstPage, bits);
+        assert(possible(exists, n, low) == camada::CheckResult::UNSAT);
+        assert(possible(t.lnot(exists), n, low) == camada::CheckResult::SAT);
+      }
+    }
+
+  // Fixed reusable stack ranges have the same inclusive endpoint limit.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    Term exists = t.symbol("stack.live", (*solver)->mkBoolSort());
+    Term size = t.bv(17, bits);
+    Term base = mem.address(mem.allocate(size, 1, exists, false,
+                                         vereda::memory::Memory::Kind::Stack, &st));
+    Term last = t.sub(t.bv(-int64_t(vereda::memory::Memory::FirstPage), bits), size);
+    auto possible = [&](Term active, Term start) {
+      return (*solver)->checkSatAssuming({t.queryTerm(active), t.queryTerm(t.eq(base, start))});
+    };
+    assert(possible(exists, last) == camada::CheckResult::SAT);
+    assert(possible(exists, t.add(last, t.bv(1, bits))) == camada::CheckResult::UNSAT);
+    assert(possible(exists, t.bv(-1, bits)) == camada::CheckResult::UNSAT);
+    assert(possible(t.lnot(exists), t.bv(-1, bits)) == camada::CheckResult::SAT);
+  }
+
   // Observed objects may meet in every range, but bytes and empty starts stay distinct.
   for (unsigned bits : {32u, 64u})
     for (auto kind : {vereda::memory::Memory::Kind::Static,
@@ -311,6 +367,9 @@ int main(int argc, char **argv) {
       Term end = t.add(b, t.bv(4, bits));
       Term adjacent = t.eq(end, a);
       Term x = t.symbol("rebuilt-address", (*solver)->mkBVSort(bits));
+      // Recover before learning which interval contains x as well: this
+      // exercises the complete selector and its starting-base priority.
+      Term unconstrained = mem.fromAddress(x);
       // Explicit inclusive containment also exercises the entailed-match shortcut.
       Term context = t.land(t.ule(t.sub(x, b), t.bv(4, bits)), t.eq(x, a));
       mem.setContext(context);
@@ -320,6 +379,7 @@ int main(int argc, char **argv) {
                                            t.queryTerm(bad)}) == camada::CheckResult::UNSAT);
       };
       reject(t.lnot(t.eq(generic, above)));
+      reject(t.lnot(t.eq(unconstrained, above)));
       reject(t.lnot(t.eq(direct, above)));
       mem.setContext({});
       // Without an adjacent base, recovery retains the one-past offset and
@@ -331,6 +391,31 @@ int main(int argc, char **argv) {
       assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(x, end)), t.queryTerm(gap),
                                          t.queryTerm(t.lnot(bad))}) == camada::CheckResult::UNSAT);
     }
+
+  // An absent starting object must leave the one-past owner intact.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term active = t.symbol("starting-object-exists", (*solver)->mkBoolSort());
+    mem.observing = true;
+    Term first = mem.allocate(t.bv(4, bits), 1, t.boolean(true));
+    mem.observing = true;
+    Term second = mem.allocate(t.bv(4, bits), 1, active);
+    Term end = t.add(mem.address(first), t.bv(4, bits));
+    Term x = t.symbol("conditional-start-address", (*solver)->mkBVSort(bits));
+    Term recovered = mem.fromAddress(x);
+    Term setup = t.land(t.eq(x, end), t.eq(end, mem.address(second)));
+    for (bool present : {false, true}) {
+      Term condition = t.land(setup, present ? active : t.lnot(active));
+      assert((*solver)->checkSatAssuming({t.queryTerm(condition)}) == camada::CheckResult::SAT);
+      Term expected = present ? second : mem.ptr(mem.object(first), t.bv(4, bits));
+      assert((*solver)->checkSatAssuming({t.queryTerm(condition),
+          t.queryTerm(t.lnot(t.eq(recovered, expected)))}) == camada::CheckResult::UNSAT);
+    }
+  }
 
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.
@@ -589,6 +674,19 @@ int main(int argc, char **argv) {
     Term rec = mem.fromAddress(a);
     Term adj = t.land(t.eq(t.add(mem.address(last), t.bv(4, 32)), mem.address(first)),
                       t.eq(a, mem.address(first)));
+    // This is an existential SAT check. Supply a concrete witness instead of
+    // asking the solver to discover an arbitrary order of 34 free addresses.
+    // The last pending object ends at the first committed object's base;
+    // every other range is disjoint. A wrong one-past owner axiom must still
+    // reject this layout, so the extra constraints strengthen the SAT check.
+    Term layout = t.boolean(true);
+    for (unsigned i = 0; i < objs.size(); ++i) {
+      unsigned address = i + 1 == objs.size() ? 8188 : 8192 + 16 * i;
+      layout = t.land(layout, t.eq(mem.address(objs[i]), t.bv(address, 32)));
+    }
+    // Construct generic recovery before asserting the witness, so it cannot
+    // bypass the original lookup path using the extra layout facts.
+    t.addConstraint(layout);
     // Adjacent layout with last+4 == first must stay SAT (freshOwners broke this).
     assert((*solver)->checkSatAssuming({t.solverTerm(adj)}) == camada::CheckResult::SAT);
   }

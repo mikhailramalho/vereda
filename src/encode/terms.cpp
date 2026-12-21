@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <numeric>
 #include <map>
+#include <mutex>
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
@@ -16,9 +17,89 @@ using Ref = Terms::Ref;
 
 static const APInt False(1, 0), True(1, 1);
 
+namespace {
+struct LayoutBackend {
+  Terms::LayoutValidator validate;
+  std::vector<Terms *> terms;
+};
+struct LayoutRegistry {
+  std::mutex mutex;
+  std::map<camada::SMTSolver *, LayoutBackend> backends;
+};
+LayoutRegistry &layoutRegistry() {
+  static LayoutRegistry registry;
+  return registry;
+}
+}
+
 Terms::Terms(camada::SMTSolver &s)
     : s(s), nodeCache(NodeCacheSize), bools{Ref(s.mkBool(false)), Ref(s.mkBool(true))},
-      entailPairCache(EntailPairCacheSize) {}
+      entailPairCache(EntailPairCacheSize) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    it->second.terms.push_back(this);
+}
+
+Terms::~Terms() {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    std::erase(it->second.terms, this);
+}
+
+void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (!validate)
+    registry.backends.erase(&s);
+  else
+    registry.backends[&s].validate = std::move(validate);
+}
+
+bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
+  LayoutBackend backend;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    auto it = registry.backends.find(&s);
+    if (it == registry.backends.end()) return false;
+    backend.validate = it->second.validate;
+    for (Terms *t : it->second.terms)
+      if (!t->pendingSeparations.empty() && !t->eagerSeparations)
+        backend.terms.push_back(t);
+  }
+  // A refinement invalidates this model. Recheck before visiting another
+  // term builder sharing the backend.
+  for (Terms *t : backend.terms)
+    if (backend.validate(*t)) return true;
+  return false;
+}
+
+bool Terms::deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd) {
+  if (isFalse(guard)) return true;
+  if (eagerSeparations) return false;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    if (!registry.backends.contains(&s)) return false;
+  }
+  pendingSeparations.push_back({guard, begin, end, otherBegin, otherEnd});
+  ++epoch;
+  return true;
+}
+
+Terms::Ref Terms::separationConstraint(const Separation &p) {
+  return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
+}
+
+void Terms::flushSeparations() {
+  if (eagerSeparations) return;
+  eagerSeparations = true;
+  if (!pendingSeparations.empty()) publishLayout();
+  for (const Separation &p : pendingSeparations)
+    addLayout(separationConstraint(p));
+}
 
 uint32_t Terms::hashKey(const Key &k) {
   auto mix = [](uint64_t x) -> uint64_t {
@@ -76,6 +157,62 @@ void Terms::memoInsert(uint32_t idx, uint32_t h) {
     i = (i + 1) & mask;
   memoBuckets[i] = {idx, h};
   ++memoCount;
+}
+
+bool Terms::isLiteral(const Ref &value) const {
+  if (!value)
+    return false;
+  if (constant(value))
+    return true;
+  if (value.deferred())
+    return false;
+  auto kind = value.ref()->getKind();
+  return kind == camada::SMTExprKind::BoolConst || kind == camada::SMTExprKind::BVConst ||
+         kind == camada::SMTExprKind::FPConst || kind == camada::SMTExprKind::IntConst ||
+         kind == camada::SMTExprKind::RealConst || kind == camada::SMTExprKind::RMConst;
+}
+
+size_t Terms::chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen,
+                           size_t limit, bool countUse, bool symbolsCharged) const {
+  if (!limit)
+    return 0;
+  llvm::SmallVector<Ref, 16> work{value};
+  size_t cost = 0;
+  while (!work.empty()) {
+    Ref next = work.pop_back_val();
+    if (!next || isLiteral(next))
+      continue;
+    // Use walk-local ordinals. Memo nodes, native solver wrappers and local
+    // deferred slices all stay alive in their arenas for this entire walk.
+    auto entry = nodes.find(next.id());
+    auto symbol = symbols.find(next.id());
+    std::optional<uint64_t> identity;
+    if (entry != nodes.end())
+      identity = uint64_t(entry->second.idx) << 2;
+    else if (symbol != symbols.end())
+      identity = (uint64_t(symbol->second.order) << 2) | 1;
+    else {
+      auto [it, inserted] = growthOrdinals.try_emplace(next.id(), growthOrdinals.size());
+      identity = (it->second << 2) | 2;
+    }
+    if (!seen.insert(*identity).second) {
+      // A retained scalar observation still costs one reference when its
+      // dependencies were already charged by an earlier instruction.
+      if (!cost && countUse)
+        ++cost;
+      continue;
+    }
+    if (symbolsCharged && symbol != symbols.end())
+      continue;
+    if (++cost >= limit)
+      return cost;
+    if (const Node *n = node(next)) {
+      work.push_back(n->a);
+      work.push_back(n->b);
+      work.push_back(n->c);
+    }
+  }
+  return cost;
 }
 
 const APInt *Terms::constant(const Ref &e) const {
@@ -175,13 +312,16 @@ Terms::ConstraintMark Terms::markConstraints() {
   // the scope boundary, even if the suffix first observes its address.
   publishLayout();
   s.push();
-  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation};
+  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
+          pendingSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  pendingSeparations.resize(mark.separations);
+  eagerSeparations = mark.eagerSeparations;
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
     auto key = pinnedSelectOrder.back();
     pinnedSelectOrder.pop_back();
@@ -288,6 +428,7 @@ void Terms::releaseWalkTables() {
   decltype(sranges)().swap(sranges);
   decltype(zeroBits)().swap(zeroBits);
   decltype(freeOf)().swap(freeOf);
+  freeOfEntries = 0;
   decltype(polynomialVariables)().swap(polynomialVariables);
   walkDone = true;
 }
@@ -2597,7 +2738,8 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
     // arms collapse to their shared parent guard:
     // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
     // chain back to the guard before the cascade without rebuilding shared nodes.
-    auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, const Ref &other,
+    // other is a copy: the mirrored call passes lhs, which a fold reassigns.
+    auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, Ref other,
                            const Node *otherNode, bool otherAnd, bool &changed) -> Ref {
       Ref x = orNode->a, y = orNode->b;
       if ((symmetricChains && x == other) || y == other)
@@ -2980,7 +3122,11 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       if (lambdas.count(cur.id())) {
         // A havoc definition itself contains a select of cur. Its presence
         // does not mean the preservation equation has been asserted.
-        addDefinition(eq(make({Op::Select, cur, index}), reduce(cur, index)));
+        // Built as is: eq() may rewrite the select under the definition's
+        // own guard (pushed) into the definition, which leaves it free.
+        Ref read = make({Op::Select, cur, index}), def = reduce(cur, index);
+        if (read != def)
+          addDefinition(makeComm(Op::Eq, read, def));
       } else if (auto u = under.find(cur.id()); u != under.end()) {
         llvm::SmallVector<Ref, 2> kids = u->second;
         for (const Ref &k : kids)
@@ -3098,7 +3244,7 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
       continue;
     stack.pop_back();
     if (now[0] == kids[0] && now[1] == kids[1] && now[2] == kids[2])
-      same.insert(x.id());
+      freeOfEntries += same.insert(x.id()).second;
     else
       done.try_emplace(x.id(), rebuild(n, now[0], now[1], now[2]));
   }

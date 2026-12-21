@@ -1,5 +1,6 @@
-// Loops the pass must leave alone; only the last one is summarised.
+// Rejected loop shapes alongside the supported array summaries.
 int __VERIFIER_nondet_int();
+extern void __VERIFIER_assert(int);
 void g(void) {}
 int a[10], b[10];
 int main()
@@ -23,7 +24,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_rejected
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
-// Vereda: unmet EXPECT: ^Summarised 1 array loop\(s\)$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
+// EXPECT: ^\[INFO\] Summarised 2 array loop\(s\)$

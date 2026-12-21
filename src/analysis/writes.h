@@ -6,6 +6,8 @@
 
 namespace vereda::analysis {
 
+class PointsTo;
+
 // The store puts the same representation byte back at its source.
 bool selfByteCopy(const llvm::StoreInst &store);
 
@@ -19,6 +21,10 @@ struct HeaderWrites {
   llvm::SmallSetVector<const llvm::Value *, 4> roots;
   llvm::SmallSetVector<const llvm::CallBase *, 2> sites;
   llvm::SmallSetVector<const llvm::CallBase *, 2> modifiedSites;
+  // Captured locals of descendant calls. Admission excludes allocation
+  // instructions in their own loops. Each prior activation has
+  // returned at the header; the summary identities are permanently dead.
+  llvm::SmallSetVector<const llvm::AllocaInst *, 2> stackSites;
   // Speculative invariant pointer loads. All their sources must be
   // disjoint from the final destination union, including their own targets.
   struct Slot {
@@ -62,6 +68,7 @@ struct HeaderWrites {
 };
 
 HeaderWrites headerWrites(const llvm::Loop &loop);
+HeaderWrites headerWritesWithPointsTo(const llvm::Loop &loop, const PointsTo *pt);
 
 // Explicit accesses of the step, including those in direct callees. For
 // an exact replay the caller first excludes implicit and unknown effects.

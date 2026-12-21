@@ -1,17 +1,18 @@
-// RUN: -m32 --k-induction --max-k-step 3 --no-summarize-array-loops
-// RUN: -m64 --k-induction --max-k-step 3 --no-summarize-array-loops
-// EXPECT: ^VERIFICATION (FAILED|UNKNOWN)
+// RUN: -m32 --k-induction --max-k-step 301 --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 301 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION FAILED
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
-// EXPECT: Inductive step k = 3 inconclusive
+// EXPECT: Inductive step
 // The inner loop is bounded. Its state is written across outer iterations.
 extern void __VERIFIER_error(void);
+extern unsigned __VERIFIER_nondet_uint(void);
 static unsigned value;
 int main(void) {
   unsigned outer = 0;
-  while (outer < 300) {
-  for (unsigned j = 0; j < 2; ++j) {
-    ++value;
-  }
+  while (outer < 300 && __VERIFIER_nondet_uint()) {
+    for (unsigned j = 0; j < 2; ++j) {
+      ++value;
+    }
     if (value == 402) __VERIFIER_error();
     ++outer;
   }
