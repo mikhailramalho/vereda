@@ -2309,20 +2309,14 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
     if (c) {
+      // Reject constants outside the image of the extension. For values
+      // in range keep the shared extended operand. Narrowing equality to
+      // the extracted bits can make the solver rebuild the same test.
       if (const Node *nx = node(x)) {
         const APInt &cv = *constant(*c);
-        if (nx->op == Op::ZExt) {
-          unsigned w = nx->a.width();
-          if (cv.getActiveBits() > w)
-            return boolean(false);
-          return eq(nx->a, bv(cv.trunc(w)));
-        }
-        if (nx->op == Op::SExt) {
-          unsigned w = nx->a.width();
-          if (!cv.isSignedIntN(w))
-            return boolean(false);
-          return eq(nx->a, bv(cv.trunc(w)));
-        }
+        if ((nx->op == Op::ZExt && cv.getActiveBits() > nx->a.width()) ||
+            (nx->op == Op::SExt && !cv.isSignedIntN(nx->a.width())))
+          return boolean(false);
       }
       const Node *choice = node(x);
       const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;

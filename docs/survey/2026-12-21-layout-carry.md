@@ -25,7 +25,7 @@ itself is constrained. Leave standalone overflow checks free to use the
 comparison. Unsigned borrow is already unsigned less-than, so the old
 borrow node and the second pair of order probes are redundant.
 
-Against main the final build took 3.36 vs 3.09 seconds for csmith04,
+Against main the layout fix took 3.36 vs 3.09 seconds for csmith04,
 8.24 vs 8.34 for the mutex case and 21.58 vs 19.33 for return_address.
 All three passed the paired benchmark. The floppy driver was noisier.
 One paired run flagged 82.86 seconds against 64.09, but running it again
@@ -33,5 +33,22 @@ alongside the three variants omitting the comparison, store or overflow
 folds gave 82.29 against 98.05 on main. The variants took 83.41, 100.61
 and 106.67 respectively. All reported the expected violation. These
 observations do not establish a speedup for the driver.
+
+## Equality with a constant
+
+CI on 88384ba9d cleared the original three regressions. It flagged two
+others, lib_sinf_false and the second 32_floppy configuration. Both compare
+zero-extended extracts to constants. Removing only the equality changes
+restored local times, while removing only the same-extension pair fold
+still took 22.41 seconds on lib_sinf_false. Keeping the out-of-range
+constant test but leaving fitting constants at the original width took
+12.78 seconds there. A separate paired run gave 12.80 on main and 13.09
+with that policy.
+
+For 32_floppy@run2 the isolated main and no-equality-change builds took
+159.22 and 161.07 seconds. Keeping the range test alone for constants
+took 146.55 seconds in a separate run. All three returned FAILED. The
+remaining equality fold still cancels matching extensions on two terms.
+Ordered comparisons still narrow against fitting constants.
 
 Follow-up issues: none
