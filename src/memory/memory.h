@@ -851,7 +851,11 @@ private:
   // Virtual super-nodes used by non-exact pointers() to factor O(|readers| * |targets|)
   // edges into O(|readers| + |targets|) edges. Distinct from DenseMap empty/tombstone keys.
   static constexpr uint64_t ExposedSuperNode = UINT64_MAX - 2;
-  static constexpr uint64_t HeaderSuperNode = UINT64_MAX - 3;
+  static constexpr uint64_t HeaderSuperNodeMax = UINT64_MAX - 3;
+  static constexpr uint64_t HeaderSuperNodeMin = UINT64_MAX - 65536;
+  static bool isSuperNode(uint64_t id) {
+    return id == ExposedSuperNode || (id >= HeaderSuperNodeMin && id <= HeaderSuperNodeMax);
+  }
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
