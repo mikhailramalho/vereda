@@ -1,0 +1,7 @@
+case,bound,trial,version,exit,wall,total,walk,solve,peak,instructions,bounds
+loop-acceleration/array_4.i,1025,1,vereda,0,4.829,4.649,0.369,4.242,74,19175338519,513
+loop-acceleration/array_4.i,1025,1,project,0,4.929,4.681,0.338,4.257,74,19173171628,513
+loop-acceleration/array_4.i,1025,1,learn,0,5.43,5.248,0.397,4.765,74,19190515595,513
+loop-acceleration/array_4.i,1025,2,learn,0,5.031,4.792,0.392,4.329,74,19164611935,513
+loop-acceleration/array_4.i,1025,2,project,0,4.93,4.759,0.36,4.311,74,19179578217,513
+loop-acceleration/array_4.i,1025,2,vereda,0,5.031,4.787,0.365,4.322,74,19170043746,513
