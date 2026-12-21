@@ -12,6 +12,54 @@
 #include <llvm/IR/IntrinsicInst.h>
 
 namespace vereda::ir {
+// Clang annotates a spilled _Bool load with range [0,2) and noundef.
+// Those promises follow from whole-byte stores of defined Boolean values,
+// provided the ordinary scalar-slot audit also proves initialization and
+// lifetime. Do not extend this exception to escaping or aliased storage.
+inline bool recurrentBooleanLoad(const llvm::Instruction &inst) {
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
+  auto *slot = load ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+  if (!slot || !load->isSimple() || !load->getType()->isIntegerTy(8) ||
+      slot->getAllocatedType() != load->getType() || !slot->isStaticAlloca() ||
+      !llvm::cast<llvm::ConstantInt>(slot->getArraySize())->isOne() ||
+      inst.hasPoisonGeneratingFlags())
+    return false;
+  llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 4> metadata;
+  inst.getAllMetadata(metadata);
+  for (auto [kind, node] : metadata) {
+    if (kind == llvm::LLVMContext::MD_dbg || kind == llvm::LLVMContext::MD_tbaa)
+      continue;
+    if (kind == llvm::LLVMContext::MD_noundef && !node->getNumOperands())
+      continue;
+    if (kind != llvm::LLVMContext::MD_range || node->getNumOperands() != 2)
+      return false;
+    auto *lo = llvm::mdconst::dyn_extract<llvm::ConstantInt>(node->getOperand(0));
+    auto *hi = llvm::mdconst::dyn_extract<llvm::ConstantInt>(node->getOperand(1));
+    if (!lo || !hi || !lo->getType()->isIntegerTy(8) || hi->getType() != lo->getType() ||
+        !lo->isZero() || hi->getZExtValue() != 2)
+      return false;
+  }
+  for (const llvm::User *user : slot->users()) {
+    if (auto *read = llvm::dyn_cast<llvm::LoadInst>(user)) {
+      if (read->getType() != load->getType() || !read->isSimple())
+        return false;
+    } else if (auto *write = llvm::dyn_cast<llvm::StoreInst>(user)) {
+      if (write->getPointerOperand() != slot || !write->isSimple())
+        return false;
+      auto *constant = llvm::dyn_cast<llvm::ConstantInt>(write->getValueOperand());
+      auto *extend = llvm::dyn_cast<llvm::ZExtInst>(write->getValueOperand());
+      if (!(constant && constant->getType()->isIntegerTy(8) &&
+            (constant->isZero() || constant->isOne())) &&
+          !(extend && extend->getType()->isIntegerTy(8) &&
+            extend->getOperand(0)->getType()->isIntegerTy(1)))
+        return false;
+    } else if (auto *marker = llvm::dyn_cast<llvm::IntrinsicInst>(user);
+               !marker || !marker->isLifetimeStartOrEnd())
+      return false;
+  }
+  return true;
+}
+
 // For every dividend, exclude division by zero and signed MIN / -1.
 // Exact division can produce poison even with a safe divisor.
 inline bool recurrentDivision(const llvm::Instruction &inst) {

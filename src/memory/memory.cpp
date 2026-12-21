@@ -119,6 +119,135 @@ Term Memory::belowLastPage(Term b, Term size) {
   Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
   return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
 }
+void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
+                          const DeferredRange &r) {
+  auto &s = t.solver();
+  auto commit = [&](const LayoutRange &range) {
+    auto run = std::make_shared<LayoutRun>();
+    run->rows.push_back({range.active, t.ite(range.active, range.base, t.bv(0, ptrBits)),
+                                     t.ite(range.active, range.past, t.bv(0, ptrBits))});
+    run->count = t.ite(range.active, t.bv(1, 1), t.bv(0, 1));
+    size_t level = 0;
+    while (level < st.runs.size() && st.runs[level]) {
+      const auto &old = *st.runs[level];
+      auto merged = std::make_shared<LayoutRun>();
+      merged->rows = old.rows;
+      merged->rows.insert(merged->rows.end(), run->rows.rbegin(), run->rows.rend());
+      auto &rows = merged->rows;
+      // Two increasing runs, one reversed, form a bitonic sequence.
+      for (size_t stride = rows.size() / 2; stride; stride /= 2)
+        for (size_t i = 0; i < rows.size(); ++i) {
+          size_t j = i ^ stride;
+          if (i >= j) continue;
+          auto a = rows[i], b = rows[j];
+          Term swap = t.lor(t.land(t.lnot(a.active), b.active),
+              t.land(t.land(a.active, b.active), t.ugt(a.base, b.base)));
+          rows[i] = {t.ite(swap, b.active, a.active), t.ite(swap, b.base, a.base),
+                     t.ite(swap, b.past, a.past)};
+          rows[j] = {t.ite(swap, a.active, b.active), t.ite(swap, a.base, b.base),
+                     t.ite(swap, a.past, b.past)};
+        }
+      for (size_t i = 1; i < rows.size(); ++i)
+        t.addLayout(t.implies(rows[i].active, t.ult(rows[i - 1].past, rows[i].base)));
+      merged->count = t.add(t.zext(old.count, 1), t.zext(run->count, 1));
+      run = std::move(merged);
+      st.runs[level++].reset();
+    }
+    unsigned bits = run->count.width();
+    run->bases = run->pasts = t.constArray(s.mkBVSort(bits), t.bv(0, ptrBits));
+    for (size_t i = 0; i < run->rows.size(); ++i) {
+      run->bases = t.store(run->bases, t.bv(i, bits), run->rows[i].base);
+      run->pasts = t.store(run->pasts, t.bv(i, bits), run->rows[i].past);
+    }
+    if (level == st.runs.size()) st.runs.emplace_back();
+    st.runs[level] = std::move(run);
+  };
+  auto gap = [&](const LayoutRange &range, const LayoutRun &run) {
+    unsigned bits = run.count.width();
+    Term rank = t.bv(0, bits);
+    // Count the live bases <= the new base. Inactive rows form a suffix.
+    for (size_t stride = run.rows.size(); stride; stride /= 2) {
+      Term probe = t.add(rank, t.bv(stride - 1, bits));
+      Term before = t.land(t.ult(probe, run.count),
+                           t.ule(t.select(run.bases, probe), range.base));
+      rank = t.ite(before, t.add(rank, t.bv(stride, bits)), rank);
+    }
+    Term lower = t.lor(t.eq(rank, t.bv(0, bits)),
+        t.ult(t.select(run.pasts, t.sub(rank, t.bv(1, bits))), range.base));
+    Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
+    t.addLayout(t.implies(range.active, t.land(lower, upper)));
+  };
+  if (r.observed && st.exposed.size() == ptrBits) {
+    for (const auto &old : st.pending) commit(old);
+    st.pending.clear();
+    st.exposed.clear();
+  }
+  auto separate = [&](const LayoutRange &old) {
+    Term disjoint;
+    // Both bases are multiples of their common power-of-two alignment.
+    // In alignment units, overlap is one circular interval [-left,right].
+    // Translating it by left makes disjointness a single unsigned test.
+    // Arbitrary-header queries retain endpoint order atoms for sorted-run
+    // propagation. Otherwise use a singleton inequality, or distance only
+    // at the original width, without a quotient extraction.
+    const APInt *aSize = t.constant(r.size), *bSize = t.constant(old.size);
+    uint64_t alignment = std::min(std::max<uint64_t>(r.align, 1),
+                                  std::max<uint64_t>(old.align, 1));
+    if (!st.endpointDisjointness && aSize && bSize &&
+        aSize->getActiveBits() <= 64 && bSize->getActiveBits() <= 64 &&
+        isPowerOf2_64(std::max<uint64_t>(r.align, 1)) &&
+        isPowerOf2_64(std::max<uint64_t>(old.align, 1))) {
+      using U = unsigned __int128;
+      unsigned shift = Log2_64(alignment);
+      if (shift < ptrBits) {
+        U a = aSize->getZExtValue(), b = bSize->getZExtValue();
+        U aEnd = r.observed ? (a ? a - 1 : 0) : a;
+        U bEnd = old.observed ? (b ? b - 1 : 0) : b;
+        U left = (bEnd + !r.observed) / alignment;
+        U right = (aEnd + !old.observed) / alignment;
+        unsigned bits = ptrBits - shift;
+        if (left + right < (U(1) << bits)) {
+          if (!left && !right) {
+            disjoint = t.lnot(t.eq(r.origin, old.origin));
+          } else if (!shift) {
+            Term delta = t.sub(old.origin, r.origin);
+            disjoint = t.ugt(t.add(delta, t.bv(uint64_t(left), bits)),
+                             t.bv(uint64_t(left + right), bits));
+          }
+        }
+      }
+    }
+    if (!disjoint)
+      disjoint = t.lor(t.ult(r.past, old.base), t.ult(old.past, r.base));
+    t.addLayout(t.implies(t.land(r.active, old.active), disjoint));
+  };
+  if (r.observed) {
+    for (const auto &old : st.pending) separate(old);
+  } else {
+    for (size_t i : st.exposed) separate(st.pending[i]);
+  }
+  LayoutRange next = r;
+  if (r.observed) st.exposed.push_back(st.pending.size());
+  for (const auto &run : st.runs)
+    if (run) gap(next, *run);
+  st.pending.push_back(next);
+}
+
+void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &st) {
+  if (st.emitted)
+    return;
+  st.emitted = true;
+  if (st.chainOrder) {
+    t.addLayout(t.lnot(st.chainOrder));
+    if (t.chainOrder() == st.chainOrder)
+      t.setChainOrder({}, {});
+  }
+  auto pending = std::move(st.deferred);
+  st.deferred.clear();
+  for (const auto &r : pending)
+    reserveRange(t, ptrBits, st, r);
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -156,95 +285,31 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
       t.addLayout(t.implies(o.exists, layout));
     }
-    // Buffer W observed ranges (W is pointer width). Local pair work is
-    // O(NW); immutable sorted runs separate buffers in O(N log^2 N) work.
-    auto commit = [&](const LayoutRange &range) {
-      auto run = std::make_shared<LayoutRun>();
-      run->rows.push_back({range.active, t.ite(range.active, range.base, t.bv(0, ptrBits)),
-                                       t.ite(range.active, range.past, t.bv(0, ptrBits))});
-      run->count = t.ite(range.active, t.bv(1, 1), t.bv(0, 1));
-      size_t level = 0;
-      while (level < orderRuns.size() && orderRuns[level]) {
-        const auto &old = *orderRuns[level];
-        auto merged = std::make_shared<LayoutRun>();
-        merged->rows = old.rows;
-        merged->rows.insert(merged->rows.end(), run->rows.rbegin(), run->rows.rend());
-        auto &rows = merged->rows;
-        // Two increasing runs, one reversed, form a bitonic sequence.
-        for (size_t stride = rows.size() / 2; stride; stride /= 2)
-          for (size_t i = 0; i < rows.size(); ++i) {
-            size_t j = i ^ stride;
-            if (i >= j) continue;
-            auto a = rows[i], b = rows[j];
-            Term swap = t.lor(t.land(t.lnot(a.active), b.active),
-                t.land(t.land(a.active, b.active), t.ugt(a.base, b.base)));
-            rows[i] = {t.ite(swap, b.active, a.active), t.ite(swap, b.base, a.base),
-                       t.ite(swap, b.past, a.past)};
-            rows[j] = {t.ite(swap, a.active, b.active), t.ite(swap, a.base, b.base),
-                       t.ite(swap, a.past, b.past)};
-          }
-        for (size_t i = 1; i < rows.size(); ++i)
-          t.addLayout(t.implies(rows[i].active, t.ult(rows[i - 1].past, rows[i].base)));
-        merged->count = t.add(t.zext(old.count, 1), t.zext(run->count, 1));
-        run = std::move(merged);
-        orderRuns[level++].reset();
-      }
-      unsigned bits = run->count.width();
-      run->bases = run->pasts = t.constArray(s.mkBVSort(bits), t.bv(0, ptrBits));
-      for (size_t i = 0; i < run->rows.size(); ++i) {
-        run->bases = t.store(run->bases, t.bv(i, bits), run->rows[i].base);
-        run->pasts = t.store(run->pasts, t.bv(i, bits), run->rows[i].past);
-      }
-      if (level == orderRuns.size()) orderRuns.emplace_back();
-      orderRuns[level] = std::move(run);
-    };
-    auto gap = [&](const LayoutRange &range, const LayoutRun &run) {
-      unsigned bits = run.count.width();
-      Term rank = t.bv(0, bits);
-      // Count the live bases <= the new base. Inactive rows form a suffix.
-      for (size_t stride = run.rows.size(); stride; stride /= 2) {
-        Term probe = t.add(rank, t.bv(stride - 1, bits));
-        Term before = t.land(t.ult(probe, run.count),
-                             t.ule(t.select(run.bases, probe), range.base));
-        rank = t.ite(before, t.add(rank, t.bv(stride, bits)), rank);
-      }
-      Term lower = t.lor(t.eq(rank, t.bv(0, bits)),
-          t.ult(t.select(run.pasts, t.sub(rank, t.bv(1, bits))), range.base));
-      Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
-      t.addLayout(t.implies(range.active, t.land(lower, upper)));
-    };
-    // A range runs from its start to its end, inclusive of neither: two
+    // A range includes both its start and its end: two
     // ranges are disjoint when one's end is below the other's start. An
     // observed object spans its own bytes (an empty one keeps one), so two of
     // them may meet at one past; a hidden one adds a byte on each side, which
     // keeps its one-past address and its base off every other object.
-    auto reserve = [&](const Object &range, Term limit) {
+    auto makeRange = [&](const Object &range, Term limit) -> std::optional<DeferredRange> {
       Term active = t.land(range.exists, t.lnot(range.reused ? range.reused : t.boolean(false)));
-      if (t.isFalse(active)) return;
+      if (t.isFalse(active)) return std::nullopt;
       Term one = t.bv(1, ptrBits), zero = t.bv(0, ptrBits);
       Term start = range.observed ? range.base : t.sub(range.base, one);
-      Term end = range.observed
+      Term last = range.observed
           ? t.add(range.base, t.ite(t.eq(range.size, zero), zero, t.sub(range.size, one)))
           : limit;
-      if (range.observed && orderExposed.size() == ptrBits) {
-        for (const auto &old : orderPending) commit(old);
-        orderPending.clear();
-        orderExposed.clear();
-      }
-      auto separate = [&](const LayoutRange &old) {
-        Term disjoint = t.lor(t.ult(end, old.base), t.ult(old.past, start));
-        t.addLayout(t.implies(t.land(active, old.active), disjoint));
-      };
-      if (range.observed) {
-        for (const auto &old : orderPending) separate(old);
+      return DeferredRange{start, last, active, range.base, range.size, range.align, range.observed};
+    };
+    auto reserve = [&](const Object &range, Term limit) {
+      auto r = makeRange(range, limit);
+      if (!r) return;
+      if (deferFreeOrder && !freeOrder->emitted) {
+        freeOrder->deferred.push_back(*r);
+        if (r->observed)
+          ++freeOrder->observedCount;
       } else {
-        for (size_t i : orderExposed) separate(orderPending[i]);
+        reserveRange(t, ptrBits, *freeOrder, *r);
       }
-      LayoutRange next{start, end, active};
-      if (range.observed) orderExposed.push_back(orderPending.size());
-      for (const auto &run : orderRuns)
-        if (run) gap(next, *run);
-      orderPending.push_back(next);
     };
     if (!orderInitialized) {
       orderInitialized = true;
@@ -256,6 +321,16 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         if (lowEnd != t.bv(0, ptrBits))
           t.addLayout(t.ule(lowEnd, top));
       }
+      if (deferFreeOrder && !freeOrder->emitted) {
+        freeOrder->chainOrder = t.symbol("chainOrder#" + std::to_string(fresh++), s.mkBoolSort());
+        freeOrder->chainEnd = end;
+        auto st = freeOrder;
+        unsigned bits = ptrBits;
+        t.setChainOrder(
+            freeOrder->chainOrder,
+            [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+            [bits, st] { return st->observedCount >= bits; });
+      }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
         if (&other != &o && other.laidOut)
@@ -263,6 +338,19 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       }
     }
     reserve(o, past);
+    // The chain starts each range (as reserve() widens it) above the end of
+    // the previous one, so every chain layout is a free-order layout: a
+    // hidden object keeps its byte after an empty observed one too.
+    if (deferFreeOrder && !freeOrder->emitted)
+      if (auto r = makeRange(o, past)) {
+        Term above = t.ugt(r->base, freeOrder->chainEnd);
+        if (o.kind == Kind::Heap)
+          above = t.land(above, t.uge(b, t.bv(FirstPage, ptrBits)));
+        if (lowEnd != t.bv(0, ptrBits))
+          above = t.land(above, t.ugt(r->base, lowEnd));
+        t.addLayout(t.implies(t.land(freeOrder->chainOrder, r->active), above));
+        freeOrder->chainEnd = t.ite(r->active, r->past, freeOrder->chainEnd);
+      }
     if (o.observed)
       return;
   }
@@ -327,6 +415,15 @@ void Memory::pinBase(uint64_t id) {
     Term k = t.bv(id, ObjBits);
     t.addConstraint(t.eq(t.select(bases, k), b));
     t.pinSelect(bases, k, b);
+  }
+}
+
+void Memory::pinSize(uint64_t id) {
+  if (sizeRows.insert(id).second) {
+    Term sz = objects[id].size;
+    Term k = t.bv(id, ObjBits);
+    t.addConstraint(t.eq(t.select(sizes, k), sz));
+    t.pinSelect(sizes, k, sz);
   }
 }
 
@@ -411,11 +508,21 @@ Term Memory::size(Term obj) {
   auto row = [this](Term o) {
     if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
       return objects[id->getZExtValue()].size;
-    if (!sizes) {
+    bool unknown = false;
+    auto ids = candidates(o, true, &unknown);
+    for (uint64_t id : ids)
+      if (id >= objects.size() && !provenanceTag(id))
+        unknown = true;
+    if (!sizes)
       sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+    if (unknown && !allSizeRows) {
+      allSizeRows = true;
       for (unsigned id = 0; id < objects.size(); ++id)
-        t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+        pinSize(id);
     }
+    for (uint64_t id : ids)
+      if (id < objects.size())
+        pinSize(id);
     return t.select(sizes, o);
   };
   // Through every choice down to constant IDs, as a pointer loaded from a
@@ -431,10 +538,7 @@ Term Memory::size(Term obj) {
       continue;
     Term c, x, y;
     if (t.constant(o)) {
-      Term size = row(o);
-      if (!t.constant(size))
-        return row(obj);
-      memo[o.id()] = size;
+      memo[o.id()] = row(o);
     } else if (!t.projectedChoice(o, c, x, y)) {
       return row(obj);
     } else if (!ready) {
@@ -523,8 +627,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (kind == Kind::Heap)
     firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
-  if (sizes)
-    t.addConstraint(t.eq(t.select(sizes, obj), size));
   // Allocators may round requests up. The requested size of the old
   // object does not bound what can be allocated at a vacant start.
   bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
@@ -546,7 +648,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
     objects.back().observed = std::exchange(observing, false);
-  anyObserved |= objects.back().observed;
+    anyObserved |= objects.back().observed;
+    if (allSizeRows)
+      pinSize(id);
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
@@ -556,6 +660,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
     pinBase(id);
+  if (allSizeRows)
+    pinSize(id);
   if (reuse) {
     Term old = t.select(freed->heapLive, b);
     freed->heapLive = t.store(freed->heapLive, b,
@@ -566,8 +672,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
-                  orderRuns, orderPending, orderExposed, orderInitialized,
-                  flexibleOrder, reserveLastPage, baseRows, allBaseRows, {}};
+                  *freeOrder, orderInitialized, flexibleOrder, reserveLastPage,
+                  baseRows, allBaseRows, sizeRows, allSizeRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -579,16 +685,26 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
-  orderRuns = std::move(mark.orderRuns);
-  orderPending = std::move(mark.orderPending);
-  orderExposed = std::move(mark.orderExposed);
+  freeOrder = std::make_shared<FreeOrderState>(std::move(mark.freeOrder));
   orderInitialized = mark.orderInitialized;
   flexibleOrder = mark.flexibleOrder;
   reserveLastPage = mark.reserveLastPage;
+  if (freeOrder->chainOrder && !freeOrder->emitted) {
+    auto st = freeOrder;
+    unsigned bits = ptrBits;
+    t.setChainOrder(
+        freeOrder->chainOrder,
+        [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+        [bits, st] { return st->observedCount >= bits; });
+  } else {
+    t.setChainOrder({}, {});
+  }
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
   allBaseRows = mark.allBaseRows;
+  sizeRows = std::move(mark.sizeRows);
+  allSizeRows = mark.allSizeRows;
   obsBaseOwner = {};
   obsBaseCount = 0;
   obsBaseStored = 0;
@@ -609,6 +725,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   for (size_t id = mark.objects; id < objects.size(); ++id) {
     baseToObj.erase(objects[id].base.id());
     baseRows.erase(id);
+    sizeRows.erase(id);
     owned.erase(id);
     unresolvedWrites.erase(id);
     shifts.erase(id);
@@ -1651,8 +1768,10 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     heap = scalar = false;
     return t.boolean(false);
   }
-  Term size = this->size(obj), len = t.bv(n, ptrBits);
-  Term fits = t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+  Term size = this->size(obj);
+  Term fits = n == 1 ? t.ult(offset(p), size)
+                     : t.land(t.ule(t.bv(n, ptrBits), size),
+                              t.ule(offset(p), t.sub(size, t.bv(n, ptrBits))));
   return t.land(real, t.lnot(fits));
 }
 
@@ -1673,8 +1792,9 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
         isa_and_nonnull<Function>(objects[o].constant))
       continue;
     const auto &obj = objects[o];
-    Term fits = t.land(t.ule(len, obj.size),
-                      t.ule(offset(p), t.sub(obj.size, len)));
+    Term fits = n == 1 ? t.ult(offset(p), obj.size)
+                       : t.land(t.ule(len, obj.size),
+                                t.ule(offset(p), t.sub(obj.size, len)));
     Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), obj.exists);
     known = t.lor(known, t.land(here, fits));
   }
@@ -2236,7 +2356,11 @@ void Memory::flushInitObject(State &st, uint64_t o) {
       st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                          "init#" + std::to_string(fresh++),
                          [this, objId, val, prev](const Term &j) {
-                           return t.ite(t.eq(object(j), objId), val, t.select(prev, j));
+                           Term in = t.eq(object(j), objId);
+                           return t.isTrue(in) ? val : t.isFalse(in) ? t.select(prev, j)
+                                                                   : t.ite(in, val, t.select(prev, j));
+                         }, prev, [this, objId](const Term &j) {
+                           return t.isFalse(t.eq(object(j), objId));
                          });
     }
     st.objInit.eraseObject(o);
@@ -2313,7 +2437,11 @@ void Memory::initRange(State &st, Term p, Term len, Term val) {
                      "init#" + std::to_string(fresh++),
                      [this, obj, off, len, val, prev](const Term &j) {
                        Term in = t.land(t.eq(object(j), obj), t.ult(t.sub(offset(j), off), len));
-                       return t.ite(in, val, t.select(prev, j));
+                       return t.isTrue(in) ? val : t.isFalse(in) ? t.select(prev, j)
+                                                             : t.ite(in, val, t.select(prev, j));
+                     }, prev, [this, obj, off, len](const Term &j) {
+                       return t.isFalse(t.land(t.eq(object(j), obj),
+                                               t.ult(t.sub(offset(j), off), len)));
                      });
 }
 
@@ -2336,7 +2464,13 @@ void Memory::copyInitRange(State &st, Term dst, Term src, Term len) {
                      [this, dObj, dOff, src, len, prev](const Term &j) {
                        Term d = t.sub(offset(j), dOff);
                        Term in = t.land(t.eq(object(j), dObj), t.ult(d, len));
-                       return t.ite(in, t.select(prev, advance(src, d)), t.select(prev, j));
+                       if (t.isFalse(in))
+                         return t.select(prev, j);
+                       Term value = t.select(prev, advance(src, d));
+                       return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+                     }, prev, [this, dObj, dOff, len](const Term &j) {
+                       return t.isFalse(t.land(t.eq(object(j), dObj),
+                                               t.ult(t.sub(offset(j), dOff), len)));
                      });
 }
 
@@ -2708,8 +2842,8 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
     Term size = t.mul(count, t.bv(field.bytes, ptrBits));
     // These are storage partitions, never allocations or program pointers.
     objects.push_back({t.bv(0, ptrBits), size, t.boolean(false), 1, false, true});
-    if (sizes)
-      t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), size));
+    if (allSizeRows)
+      pinSize(id);
     Term at = ptr(t.bv(id, ObjBits), t.bv(0, ptrBits));
     fieldOwners[id] = root;
     own(st, at, field.pointer ? 8 : 8 * field.bytes);
@@ -2877,7 +3011,7 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   };
   // The element at index j of the arrays: whether the loop wrote it, and
   // what, unless j is in another object.
-  auto at = [=, this](const Term &j) -> std::pair<Term, Term> {
+  auto at = [=, this](const Term &j, bool needValue = true) -> std::pair<Term, Term> {
     Term in = byOffset ? t.boolean(true) : t.eq(object(j), objectId);
     if (t.isFalse(in))
       return {in, {}};
@@ -2890,8 +3024,13 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
       n = t.udiv(d, t.bv(stride, ptrBits));
       b = t.urem(d, t.bv(stride, ptrBits));
     }
+    in = t.land(in, t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))));
+    if (t.isFalse(in))
+      return {in, {}};
     auto [stored, v] = iteration(n);
-    in = t.land(in, t.land(t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))), stored));
+    in = t.land(in, stored);
+    if (t.isFalse(in) || !needValue)
+      return {in, {}};
     if (ty->isIntegerTy(1))
       v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
     else if (v.width() < bits)
@@ -2908,6 +3047,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   State::Cell after{t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), "summary#" + n,
                              [=, this](const Term &j) {
                                auto [in, v] = at(j);
+                               if (t.isTrue(in))
+                                 return v;
                                Term old = t.select(below.data, j);
                                return t.isFalse(in) ? old : t.ite(in, v, old);
                              },
@@ -2919,11 +3060,14 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   if (!shift && t.filledWith(below.prov) != intProv) {
     after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)), "summary_provenance#" + n,
                           [=, this](const Term &j) {
+                            Term in = at(j, false).first;
+                            if (t.isTrue(in))
+                              return intProv;
                             Term old = t.select(below.prov, j);
-                            return old == intProv ? old : t.ite(at(j).first, intProv, old);
+                            return t.isFalse(in) || old == intProv ? old : t.ite(in, intProv, old);
                           },
                           below.prov, misses);
-    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}}; // the pointers it may hold
+    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}, {}}; // the pointers it may hold
   }
   updateArrays(st, o, after);
 }
@@ -3197,8 +3341,11 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
         // The summaries include every pointer the lambda may contain.
         // Ignoring copy-source/destination filters is conservative for a
         // query independent of the selected index.
-        for (const ProvEdge &edge : it->second.second)
+        for (const ProvEdge &edge : it->second.edges)
           arrayWork.push_back(edge.array);
+        for (const ProvCopy &cp : it->second.copies)
+          for (const ProvEdge &src : cp.sources)
+            arrayWork.push_back(src.array);
       }
       continue;
     }
@@ -4031,7 +4178,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // Its address is its bits (base), so ptr(obj, bits - base(obj)) below
       // is that pointer.
       Term garbageId = t.bv(GarbageProvenance, ObjBits),
-           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false), tame = wild;
+           wild = (trackGarbage && mayBe(obj, GarbageProvenance)) ? t.eq(obj, garbageId)
+                                                                  : t.boolean(false),
+           tame = wild;
       if (!t.isFalse(wild)) {
         Term own = t.boolean(false), at = object(p);
         for (uint64_t o : candidates(p))
@@ -4050,9 +4199,10 @@ Term Memory::load(State &st, Term p, Type *ty) {
       auto is = [&](int64_t v) {
         return mayBe(obj, v) ? t.eq(obj, t.bv(v, ObjBits)) : t.boolean(false);
       };
+      Term intProv = is(IntProvenance);
       Term env = is(EnvProvenance), a = bits;
       Term noObject = trackGarbage ? is(NoObjectProvenance) : t.boolean(false);
-      Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
+      Term isInt = t.lor(t.lor(t.lor(intProv, env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = conv;
@@ -4068,19 +4218,18 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // distinguishing a wild out-of-bounds pointer (obj != 0, bits == 0)
       // from null.
       if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
-        nullEq[r.id()] = {r, t.lor(t.land(isInt, t.eq(a, t.bv(0, ptrBits))),
-                                   t.land(t.eq(obj, t.bv(0, ObjBits)),
-                                          t.eq(bits, t.bv(0, ptrBits))))};
+        nullEq[r.id()] = {r, t.land(t.eq(a, t.bv(0, ptrBits)),
+                                    t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
       if (Term o = object(r); trackGarbage && !t.constant(o))
         garbageOf.try_emplace(o.id(), o, wild);
       // A low address read from integer or environment bytes is invalid
       // only when it decodes to no object. A stored heap pointer already
       // carries its provenance.
       if (trackGarbage && !t.constant(r)) {
-        bool hasInt = mayBe(obj, IntProvenance);
+        bool hasInt = !t.isFalse(intProv);
         Term low = t.boolean(false);
-        if (hasInt || !t.isFalse(env) || mayBe(obj, GarbageProvenance))
-          low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
+        if (hasInt || !t.isFalse(env) || !t.isFalse(tame))
+          low = t.land(t.lor(t.lor(intProv, env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
         // A stored address that named no object names one now if an object
         // allocated since covers it, as a fresh conversion would (#75).
@@ -4099,7 +4248,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         // noObjectOf keeps the stored provenance of programs with none of
         // them constant. Environment and runtime bytes stay open-world.
         if (conv && hasInt)
-          none = t.lor(none, t.land(t.land(t.eq(obj, t.bv(IntProvenance, ObjBits)),
+          none = t.lor(none, t.land(t.land(intProv,
                                            t.uge(bits, t.bv(FirstPage, ptrBits))),
                                     decoded));
         firstPageOf.try_emplace(r.id(), r, t.lor(low, none));
@@ -4572,7 +4721,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
                                                                    : t.ite(in, intProv, old);
                           },
                           below.prov, misses);
-    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}};
+    provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}, {}};
   }
   updateArrays(st, o, after);
   return true;
@@ -4734,6 +4883,13 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
     // Only the decoded alternatives name objects in the graph.
     if (provenanceTag(id))
       continue;
+    if (id == ExposedSuperNode) {
+      if (auto found = edges.find(id); found != edges.end())
+        for (const auto &[next, condition] : found->second)
+          if (seen.insert(next).second)
+            pending.push_back(next);
+      continue;
+    }
     if (id >= objects.size())
       throw Unsupported("a loop asm write into an unknown object");
     // Field storage shares its containing object's pointer edges. Include
@@ -4961,11 +5117,11 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     return t.substitute(alternatives, pick, t.select(selectors, j));
   });
   auto &below = provenanceEdges(prov);
-  below.first = prov;
+  below.array = prov;
   for (uint64_t id = 0; id < objects.size(); ++id)
     if (!fieldOwners.count(id))
-      below.second.push_back({t.constArray(pointerSort(), t.bv(id, ObjBits)),
-                              std::nullopt, false, std::nullopt, true});
+      below.edges.push_back({t.constArray(pointerSort(), t.bv(id, ObjBits)),
+                             std::nullopt, false, std::nullopt, true});
   Term shared = t.symbol(name + ".data", s.mkArraySort(pointerSort(), s.mkBVSort(8)));
   if (!unknown)
     for (auto [p, bytes] : ranges)
@@ -4999,7 +5155,13 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       Term prev = st.init, which = t.bv(id, ObjBits);
       st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                          name + ".init." + std::to_string(id), [this, init, prev, which](Term j) {
-        return t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j));
+        Term in = t.eq(object(j), which);
+        if (t.isFalse(in))
+          return t.select(prev, j);
+        Term value = t.select(init, j);
+        return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+      }, prev, [this, which](const Term &j) {
+        return t.isFalse(t.eq(object(j), which));
       });
     }
   }
@@ -5056,10 +5218,10 @@ void Memory::havocLoopCall(State &st, ArrayRef<Term> ps) {
     // could incorrectly suppress a subsequent body call's writes. A
     // possible target still cannot keep an allocation alive on exit.
     auto &below = provenanceEdges(cell.prov);
-    below.first = cell.prov;
+    below.array = cell.prov;
     for (Term p : ps)
-      below.second.push_back({t.constArray(index, object(p)), std::nullopt,
-                              owned.count(id) != 0, std::nullopt, true});
+      below.edges.push_back({t.constArray(index, object(p)), std::nullopt,
+                             owned.count(id) != 0, std::nullopt, true});
     st.separate.set({id, 0}, cell);
   }
 }
@@ -5256,8 +5418,10 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
           addCond(reachIn, t.land(compCond, inIt->second));
         if (t.isFalse(reachIn))
           continue;
-        addTarget(u, reachIn);
-        hold(u, reachIn);
+        if (u != ExposedSuperNode) {
+          addTarget(u, reachIn);
+          hold(u, reachIn);
+        }
         auto it = to.find(u);
         if (it == to.end())
           continue;
@@ -5313,7 +5477,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
       edges.push_back({t.constArray(pointerSort(), single),
                        std::nullopt, false, std::nullopt, true});
     }
-    provenanceEdges(array) = {array, std::move(edges)};
+    provenanceEdges(array) = {array, std::move(edges), {}};
     return array;
   };
   Term prov = independentProvenance ? Term{} : provenance();
@@ -5420,7 +5584,7 @@ void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
                      "header_object_provenance#" + id, [this, prov, o](Term j) {
                        return t.select(prov, ptr(t.bv(o, ObjBits), j));
                      });
-    provenanceEdges(bytes) = {bytes, {{prov, std::nullopt, false}}};
+    provenanceEdges(bytes) = {bytes, {{prov, std::nullopt, false}}, {}};
   }
   st.separate.set({o, 0}, {t.symbol("havoc#" + id, s.mkArraySort(index, s.mkBVSort(8 << shift))),
                            bytes});
@@ -5492,6 +5656,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (objects[id].exposed)
       exposed.push_back(id);
   llvm::DenseSet<uint64_t> holdsRead;
+  bool usedExposedSuper = false;
   // The objects a byte of provenance prov may point to, for each object in,
   // with each provenance looked up once.
   llvm::DenseMap<const void *, std::pair<std::vector<uint64_t>, bool>> targets;
@@ -5551,12 +5716,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           edge(o, x, t.land(base, into(prov, x, integers)));
       else if (read && !exposed.empty()) {
         if (t.isTrue(base)) {
-          if (holdsRead.insert(o).second)
-            for (uint64_t x : exposed)
-              edge(o, x, t.boolean(true));
+          if (holdsRead.insert(o).second) {
+            edge(o, ExposedSuperNode, t.boolean(true));
+            usedExposedSuper = true;
+          }
         } else if (!holdsRead.count(o)) {
-          for (uint64_t x : exposed)
-            edge(o, x, base);
+          edge(o, ExposedSuperNode, base);
+          usedExposedSuper = true;
         }
       }
     }
@@ -5570,43 +5736,65 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         added.insert({k.first, c.prov.id()}).second)
       add(k.first, c.prov);
   });
-  // The provenance stored in the arrays: in those indexed by pointer, each
-  // store for the objects its index may be in, which may count a store an
-  // object's own arrays have since replaced; in an object's own indexed by
-  // offset, each for that object. A constant array is an object's own, all
-  // for it. An object's own arrays may choose the shared ones on one side
-  // of a join, which the first walk has seen already (when walked under true).
-  // Propagate branch conditions and overwritten-key sets topologically across
-  // the unified choice + provBelow DAG so each (array, source, dest, byOffset)
-  // state is visited at most once even when memcpy/joins create diamond graphs
-  // of provBelow edges (#2245).
-  constexpr uint64_t NoObj = UINT64_MAX;
-  struct WalkKey {
-    const void *array;
-    uint64_t source;
-    uint64_t dest;
-    bool byOffset;
-    bool operator==(const WalkKey &) const = default;
+  // Summarize each provenance array (array, byOffset) at most once, factoring
+  // out source/dest copy fan-out so many-to-many writeRange copies never
+  // multiply the array DAG walk (#2245, #2282).
+  struct PointerBag {
+    llvm::DenseMap<uint64_t, Term> edges;
+    Term readCond;
   };
-  struct WalkKeyInfo {
-    static WalkKey getEmptyKey() {
-      return {reinterpret_cast<const void *>(~uintptr_t(0)), 0, 0, false};
-    }
-    static WalkKey getTombstoneKey() {
-      return {reinterpret_cast<const void *>(~uintptr_t(1)), 0, 0, false};
-    }
-    static unsigned getHashValue(const WalkKey &k) {
-      uint64_t h = reinterpret_cast<uintptr_t>(k.array);
-      h ^= (k.source * 0x9e3779b97f4a7c15ULL) ^ (k.dest * 0xbf58476d1ce4e5b9ULL) ^
-           (k.byOffset ? 0x94d049bb133111ebULL : 0ULL);
-      h ^= h >> 30;
-      h *= 0xbf58476d1ce4e5b9ULL;
-      h ^= h >> 27;
-      return static_cast<unsigned>(h);
-    }
-    static bool isEqual(const WalkKey &a, const WalkKey &b) { return a == b; }
+  auto mergeEdge = [&](PointerBag &bag, uint64_t x, const Term &cond) {
+    if (t.isFalse(cond))
+      return;
+    auto [it, inserted] = bag.edges.try_emplace(x, cond);
+    if (!inserted && !t.isTrue(it->second) && !t.entailsFast(cond, it->second))
+      it->second = t.joinGuards(it->second, cond);
   };
-  llvm::DenseSet<const void *> shared;
+  auto mergeRead = [&](PointerBag &bag, const Term &cond) {
+    if (t.isFalse(cond) || exposed.empty())
+      return;
+    if (!bag.readCond)
+      bag.readCond = cond;
+    else if (!t.isTrue(bag.readCond) && !t.entailsFast(cond, bag.readCond))
+      bag.readCond = t.joinGuards(bag.readCond, cond);
+  };
+  auto mergeBag = [&](PointerBag &dst, const PointerBag &src, const Term &weight) {
+    if (t.isFalse(weight))
+      return;
+    bool trivial = t.isTrue(weight);
+    for (const auto &[x, c] : src.edges)
+      mergeEdge(dst, x, trivial ? c : t.land(weight, c));
+    if (src.readCond)
+      mergeRead(dst, trivial ? src.readCond : t.land(weight, src.readCond));
+  };
+  auto addProvToBag = [&](PointerBag &bag, const Term &prov, const Term &base) {
+    if (t.isFalse(base))
+      return;
+    if (auto hIt = havocProv.find(prov.id()); hIt != havocProv.end()) {
+      for (const HavocProvTarget &target : hIt->second.targets)
+        mergeEdge(bag, target.object, t.land(base, exact ? target.exact : target.where));
+      return;
+    }
+    auto [it, inserted] = targets.try_emplace(prov.id());
+    auto &[xs, read] = it->second;
+    if (inserted)
+      for (uint64_t x : candidates(prov, integers, &read))
+        if (x && x < objects.size())
+          xs.push_back(x);
+    bool small = exact ||
+                 t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
+    for (uint64_t x : xs)
+      mergeEdge(bag, x, t.land(base, small ? into(prov, x, integers) : t.boolean(true)));
+    if (read && exact)
+      for (uint64_t x : exposed)
+        mergeEdge(bag, x, t.land(base, into(prov, x, integers)));
+    else if (read && !exposed.empty())
+      mergeRead(bag, base);
+  };
+  struct ArraySummary {
+    PointerBag allObj; // constArrays, byOffset arrays, or un-attributed copies
+    llvm::DenseMap<uint64_t, PointerBag> byObj;
+  };
   llvm::DenseMap<const void *, int8_t> choicePick;
   auto pickOf = [&](const Term &c) -> int {
     auto [it, inserted] = choicePick.try_emplace(c.id(), -2);
@@ -5614,79 +5802,98 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       it->second = static_cast<int8_t>(side(c));
     return it->second;
   };
-  auto runWalk = [&](llvm::ArrayRef<std::pair<Term, WalkKey>> roots) {
-    auto skip = [&](const WalkKey &k) {
-      return k.dest != NoObj && k.source == k.dest && shared.count(k.array);
-    };
-    llvm::DenseMap<WalkKey, unsigned, WalkKeyInfo> parents;
-    llvm::DenseMap<WalkKey, Term, WalkKeyInfo> terms;
-    std::vector<WalkKey> stack;
-    for (const auto &[term, key] : roots) {
-      if (skip(key))
-        continue;
-      if (terms.try_emplace(key, term).second)
-        stack.push_back(key);
+  llvm::DenseMap<std::pair<const void *, unsigned>, std::unique_ptr<ArraySummary>> summaries;
+  ArraySummary emptySummary;
+  Term garbageProv = t.bv(GarbageProvenance, ObjBits);
+  std::function<const ArraySummary &(const Term &, bool, bool, bool, std::optional<uint64_t>)>
+      summarize = [&](const Term &rootArray, bool rootByOffset, bool allowConst, bool filterKnown,
+                      std::optional<uint64_t> knownOwner) -> const ArraySummary & {
+    std::pair<const void *, unsigned> sumKey{
+        rootArray.id(), (rootByOffset ? 1u : 0u) | (filterKnown ? 2u : 0u)};
+    if (Term f = t.filledWith(rootArray)) {
+      if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv || f == garbageProv)
+        return emptySummary;
+      if (!allowConst && !rootByOffset)
+        throw Unsupported("memory whose provenance is not known");
+      if (auto it = summaries.find(sumKey); it != summaries.end())
+        return *it->second;
+      auto resultPtr = std::make_unique<ArraySummary>();
+      addProvToBag(resultPtr->allObj, f, t.boolean(true));
+      return *summaries.try_emplace(sumKey, std::move(resultPtr)).first->second;
     }
-    auto forEachChild = [&](const WalkKey &u, const Term &e, auto &&fn) {
+    if (!knownOwner) {
+      if (auto it = summaries.find(sumKey); it != summaries.end())
+        return *it->second;
+    }
+    auto resultPtr = std::make_unique<ArraySummary>();
+    ArraySummary &res = *resultPtr;
+
+    using LocalKey = std::pair<const void *, unsigned>;
+    llvm::DenseMap<LocalKey, unsigned> parents;
+    llvm::DenseMap<LocalKey, Term> terms;
+    std::vector<LocalKey> stack;
+    LocalKey rootKey{rootArray.id(), rootByOffset ? 1u : 0u};
+    terms.try_emplace(rootKey, rootArray);
+    stack.push_back(rootKey);
+
+    auto skipSpeculative = [&](const ProvEdge &pe) {
+      // The header alphabet is a may-set for call effects. A
+      // guessed edge does not show that any byte keeps a heap
+      // allocation alive. Drop it from the leak proof entirely.
+      if (exact && pe.speculative)
+        return true;
+      return false;
+    };
+
+    auto forEachLocalChild = [&](const LocalKey &u, const Term &e, auto &&fn) {
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
-        fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
+        fn(a, LocalKey{a.id(), u.second});
       } else if (t.choice(e, c, a, v)) {
         int pick = pickOf(c);
         if (pick >= 0) {
           const Term &live = pick ? a : v;
-          fn(live, WalkKey{live.id(), u.source, u.dest, u.byOffset});
+          fn(live, LocalKey{live.id(), u.second});
         } else {
-          fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
-          fn(v, WalkKey{v.id(), u.source, u.dest, u.byOffset});
+          fn(a, LocalKey{a.id(), u.second});
+          fn(v, LocalKey{v.id(), u.second});
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
-        for (const ProvEdge &pe : it->second.second) {
-          if (exact && pe.speculative)
+        for (const ProvEdge &pe : it->second.edges) {
+          if (skipSpeculative(pe))
             continue;
-          if (!pe.fromObject) {
-            fn(pe.array, WalkKey{pe.array.id(), u.source, u.dest, u.byOffset});
-          } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
-            uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
-            fn(pe.array, WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset});
-          }
+          if (!pe.fromObject)
+            fn(pe.array, LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u});
         }
       }
     };
     while (!stack.empty()) {
-      WalkKey u = stack.back();
+      LocalKey u = stack.back();
       stack.pop_back();
       Term e = terms.lookup(u);
-      forEachChild(u, e, [&](const Term &childTerm, const WalkKey &childKey) {
-        if (skip(childKey))
-          return;
+      forEachLocalChild(u, e, [&](const Term &childTerm, const LocalKey &childKey) {
         ++parents[childKey];
         if (terms.try_emplace(childKey, childTerm).second)
           stack.push_back(childKey);
       });
     }
-    llvm::DenseMap<WalkKey, llvm::SmallVector<Term, 4>, WalkKeyInfo> incoming;
-    llvm::DenseMap<WalkKey, llvm::DenseSet<const void *>, WalkKeyInfo> written;
-    std::vector<WalkKey> work;
-    Term always = t.boolean(true);
-    for (const auto &[term, key] : roots) {
-      if (skip(key))
-        continue;
-      incoming[key].push_back(always);
-      written[key] = {};
-      if (!parents.lookup(key))
-        work.push_back(key);
-    }
-    auto deliver = [&](const WalkKey &childKey, const Term &cond,
-                       const llvm::DenseSet<const void *> &w, bool resetWritten) {
-      if (skip(childKey))
-        return;
+
+    llvm::DenseMap<LocalKey, llvm::SmallVector<Term, 4>> incoming;
+    llvm::DenseMap<LocalKey, llvm::DenseSet<const void *>> written;
+    std::vector<LocalKey> work;
+    incoming[rootKey].push_back(t.boolean(true));
+    written[rootKey] = {};
+    if (!parents.lookup(rootKey))
+      work.push_back(rootKey);
+
+    auto deliver = [&](const LocalKey &childKey, const Term &cond,
+                       llvm::DenseSet<const void *> w, bool resetWritten) {
       if (!t.isFalse(cond)) {
         incoming[childKey].push_back(cond);
         if (resetWritten) {
           written[childKey].clear();
         } else {
-          auto [wIt, first] = written.try_emplace(childKey, w);
+          auto [wIt, first] = written.try_emplace(childKey, std::move(w));
           if (!first)
             for (const void *k : llvm::make_early_inc_range(wIt->second))
               if (!w.count(k))
@@ -5696,14 +5903,24 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       if (--parents[childKey] == 0)
         work.push_back(childKey);
     };
+
+    struct DeferredEdge {
+      ProvEdge edge;
+      Term path;
+    };
+    struct DeferredCopy {
+      const ProvCopy *copy;
+      Term path;
+    };
+    llvm::SmallVector<DeferredEdge, 4> deferredEdges;
+    llvm::SmallVector<DeferredCopy, 4> deferredCopies;
+
     while (!work.empty()) {
-      WalkKey u = work.back();
+      LocalKey u = work.back();
       work.pop_back();
       Term e = terms.lookup(u);
       Term path = t.boolean(false);
       if (auto inIt = incoming.find(u); inIt != incoming.end()) {
-        // Fold back-to-front so the deepest arms of an if / else-if / else
-        // cascade collapse pairwise back to their parent guard.
         for (size_t idx = inIt->second.size(); idx-- > 0;) {
           const Term &cond = inIt->second[idx];
           if (!t.isTrue(path) && !t.entailsFast(cond, path))
@@ -5718,84 +5935,159 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         w = std::move(wIt->second);
         written.erase(wIt);
       }
-      if (u.dest == NoObj && t.isTrue(path))
-        shared.insert(e.id());
       if (Term f = t.filledWith(e)) {
         if (t.isFalse(path))
           continue;
-        if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv ||
-            f == t.bv(GarbageProvenance, ObjBits)) // no pointer
+        if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv || f == garbageProv)
           continue;
-        if (u.dest == NoObj)
+        if (!allowConst && !u.second)
           throw Unsupported("memory whose provenance is not known");
-        add(u.dest, f, Term(), path);
+        addProvToBag(res.allObj, f, path);
         continue;
       }
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
-        // A byte known at a constant key is newer than every store to
-        // it in the arrays: those stores no longer hold a pointer (#764).
         bool isReplaced = w.count(i.id());
         if (!t.isFalse(path)) {
-          std::optional<Key> k = u.byOffset ? std::nullopt : key(i);
-          if (const APInt *off = u.byOffset ? t.constant(i) : nullptr)
-            k = Key{u.dest, off->getZExtValue()};
+          std::optional<Key> k = u.second ? std::nullopt : key(i);
+          if (u.second && knownOwner) {
+            if (const APInt *off = t.constant(i))
+              k = Key{*knownOwner, off->getZExtValue()};
+          }
+          // Copy edges retain the old destination array for bytes outside the
+          // range. Resolve constant root keys in current memory so an old
+          // pointer inside the overwritten range cannot keep an allocation alive.
+          if (filterKnown && k && !st.known.find(*k))
+            v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-              !isReplaced && !(k && st.known.find(*k))) {
-            if (u.byOffset) {
-              add(u.dest, v, Term(), path);
-            } else if (u.source != NoObj && u.dest != NoObj) {
-              std::vector<uint64_t> cs = candidates(i);
-              if (llvm::is_contained(cs, u.source))
-                add(u.dest, v, Term(), path);
+              !isReplaced && !(filterKnown && k && st.known.find(*k))) {
+            if (u.second) {
+              addProvToBag(res.allObj, v, path);
             } else {
-              add(candidates(i), v, i, path);
+              std::vector<uint64_t> cs = candidates(i);
+              bool guarded = exact && cs.size() > 1;
+              for (uint64_t o : cs) {
+                Term base = guarded ? t.land(path, into(i, o, integers)) : path;
+                addProvToBag(res.byObj[o], v, base);
+              }
             }
           }
           if (!isReplaced && w.size() < MaxOverwritten)
             w.insert(i.id());
         }
-        deliver(WalkKey{a.id(), u.source, u.dest, u.byOffset}, path, w, false);
+        deliver(LocalKey{a.id(), u.second}, path, std::move(w), false);
       } else if (t.choice(e, c, a, v)) {
-        WalkKey ka{a.id(), u.source, u.dest, u.byOffset};
-        WalkKey kv{v.id(), u.source, u.dest, u.byOffset};
+        LocalKey ka{a.id(), u.second}, kv{v.id(), u.second};
         int pick = pickOf(c);
         if (pick >= 0) {
-          deliver(pick ? ka : kv, path, w, false);
+          deliver(pick ? ka : kv, path, std::move(w), false);
         } else if (t.isFalse(path)) {
-          deliver(ka, path, w, false);
-          deliver(kv, path, w, false);
+          deliver(ka, path, {}, false);
+          deliver(kv, path, {}, false);
         } else {
           deliver(ka, t.land(path, c), w, false);
-          deliver(kv, t.land(path, t.lnot(c)), w, false);
+          deliver(kv, t.land(path, t.lnot(c)), std::move(w), false);
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
-        for (const ProvEdge &pe : it->second.second) {
-          // The header alphabet is a may-set for call effects. A
-          // guessed edge does not show that any byte keeps a heap
-          // allocation alive. Drop it from the leak proof entirely.
-          if (exact && pe.speculative)
+        for (const ProvEdge &pe : it->second.edges) {
+          if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(WalkKey{pe.array.id(), u.source, u.dest, u.byOffset}, path, w, true);
-          } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
-            uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
-            deliver(WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset}, path, w, true);
+            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, {}, true);
+          } else if (!t.isFalse(path)) {
+            deferredEdges.push_back({pe, path});
           }
         }
+        if (!t.isFalse(path))
+          for (const ProvCopy &cp : it->second.copies)
+            deferredCopies.push_back({&cp, path});
       } else if (!t.isFalse(path)) {
         throw Unsupported("memory whose provenance is not known");
       }
     }
+
+    auto collectSource = [&](const ProvEdge &src, PointerBag &dst, const Term &weight) {
+      if (skipSpeculative(src))
+        return;
+      // Copy sources are historical snapshots; never filter them against
+      // current-state known bytes, which may have overwritten the source
+      // after the copy (#2284, #2300).
+      const ArraySummary &ss = summarize(src.array, src.byOffset, true, false, std::nullopt);
+      mergeBag(dst, ss.allObj, weight);
+      if (!src.byOffset && src.fromObject) {
+        if (auto it = ss.byObj.find(*src.fromObject); it != ss.byObj.end())
+          mergeBag(dst, it->second, weight);
+      }
+    };
+    for (const DeferredEdge &de : deferredEdges) {
+      if (rootByOffset || !de.edge.toObject)
+        collectSource(de.edge, res.allObj, de.path);
+      else
+        collectSource(de.edge, res.byObj[*de.edge.toObject], de.path);
+    }
+    for (const DeferredCopy &dc : deferredCopies) {
+      PointerBag srcUnion;
+      Term always = t.boolean(true);
+      for (const ProvEdge &src : dc.copy->sources)
+        collectSource(src, srcUnion, always);
+      if (srcUnion.edges.empty() && !srcUnion.readCond)
+        continue;
+      if (rootByOffset || dc.copy->dests.empty()) {
+        mergeBag(res.allObj, srcUnion, dc.path);
+      } else {
+        for (uint64_t d : dc.copy->dests)
+          mergeBag(res.byObj[d], srcUnion, dc.path);
+      }
+    }
+
+    if (!knownOwner) {
+      auto [it, inserted] = summaries.try_emplace(sumKey, std::move(resultPtr));
+      return *it->second;
+    }
+    // Keep knownOwner-specialized summary alive until pointers() returns.
+    auto [it, inserted] =
+        summaries.try_emplace({rootArray.id(), 4u + static_cast<unsigned>(*knownOwner)},
+                              std::move(resultPtr));
+    return *it->second;
   };
-  runWalk({{st.prov, WalkKey{st.prov.id(), NoObj, NoObj, false}}});
-  llvm::SmallVector<std::pair<Term, WalkKey>, 8> sepRoots;
+
+  auto emitBag = [&](uint64_t o, const PointerBag &bag) {
+    if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
+      o = owner->second;
+    for (const auto &[x, cond] : bag.edges)
+      edge(o, x, cond);
+    if (bag.readCond && !exposed.empty()) {
+      if (t.isTrue(bag.readCond)) {
+        if (holdsRead.insert(o).second) {
+          edge(o, ExposedSuperNode, t.boolean(true));
+          usedExposedSuper = true;
+        }
+      } else if (!holdsRead.count(o)) {
+        edge(o, ExposedSuperNode, bag.readCond);
+        usedExposedSuper = true;
+      }
+    }
+  };
+
+  const ArraySummary &sharedSum = summarize(st.prov, false, false, true, std::nullopt);
+  for (const auto &[o, bag] : sharedSum.byObj)
+    emitBag(o, bag);
+
   st.separate.forEach([&](Key k, const State::Cell &c) {
-    if (!shifts.count(k.first))
-      sepRoots.push_back({c.prov, WalkKey{c.prov.id(), k.first, k.first, owned.count(k.first) != 0}});
+    if (shifts.count(k.first))
+      return;
+    bool byOff = owned.count(k.first) != 0;
+    const ArraySummary &sepSum = summarize(
+        c.prov, byOff, true, true, byOff ? std::optional<uint64_t>(k.first) : std::nullopt);
+    emitBag(k.first, sepSum.allObj);
+    if (!byOff) {
+      if (auto it = sepSum.byObj.find(k.first); it != sepSum.byObj.end())
+        emitBag(k.first, it->second);
+    }
   });
-  if (!sepRoots.empty())
-    runWalk(sepRoots);
+  if (usedExposedSuper)
+    for (uint64_t x : exposed)
+      edge(ExposedSuperNode, x, t.boolean(true));
   return to;
 }
 
@@ -5806,6 +6098,12 @@ void Memory::set(State &st, Term p, Term byte, uint64_t n) {
     writeInitRange(st, p, n, t.boolean(true));
   if (fillObject(st, p, byte, n) || fillRange(st, p, byte, n))
     return;
+  if (n >= MinSeparate && (ptrBits >= 64 || n < (uint64_t(1) << ptrBits))) {
+    State::Cell c{byte, t.bv(IntProvenance, ObjBits)};
+    if (!writeRange(st, nonNull(p), t.bv(n, ptrBits), "fill",
+                    [c](const Term &, bool) { return c; }, {}))
+      return;
+  }
   if (n > MaxBytes) {
     // The range representation also covers nullable and symbolic pointers.
     // In multi-property mode an invalid access can continue after its check;
@@ -6047,7 +6345,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
         wholeDst ? Term() : below.prov, misses);
     if (!wholeDst)
       provEdges.push_back({below.prov, std::nullopt, byOffset});
-    provenanceEdges(newProv) = {newProv, std::move(provEdges)};
+    provenanceEdges(newProv) = {newProv, std::move(provEdges), {}};
   }
 
   st.separate.set({dstObj, 0}, {newData, newProv});
@@ -6088,6 +6386,30 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   }
   if (copyArray(st, dst, src, n))
     return;
+  if (n >= MinSeparate && (ptrBits >= 64 || n < (uint64_t(1) << ptrBits))) {
+    Term d = nonNull(dst), s = nonNull(src);
+    std::vector<uint64_t> srcObjs = candidates(s);
+    if (none_of(srcObjs, [&](uint64_t o) { return fieldStorage.count(o); })) {
+      for (uint64_t o : srcObjs)
+        flush(st, o);
+      State before = st;
+      before.known.clear();
+      llvm::SmallVector<ProvEdge, 2> from;
+      for (uint64_t o : srcObjs) {
+        if (shifts.count(o))
+          continue;
+        const State::Cell *own = before.separate.find({o, 0});
+        Term prov = own ? own->prov : before.prov;
+        if (t.filledWith(prov) != t.bv(IntProvenance, ObjBits))
+          from.push_back({prov, o, own && owned.count(o)});
+      }
+      auto value = [this, before, s](const Term &off, bool withProvenance) {
+        return readArrays(before, advance(s, off), withProvenance);
+      };
+      if (!writeRange(st, d, t.bv(n, ptrBits), "copy", value, from))
+        return;
+    }
+  }
   if (n > MaxBytes)
     throw Unsupported("a copy of " + std::to_string(n) + " bytes");
   // Read everything first, so overlapping ranges copy as memmove does.
@@ -6275,14 +6597,15 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
     auto def = [=, this](bool prov) {
       return [=, this](const Term &j) {
         auto [in, d] = inRange(j);
-        Term old = t.select(prov ? below.prov : below.data, j);
         if (t.isFalse(in))
-          return old;
+          return t.select(prov ? below.prov : below.data, j);
         State::Cell c = value(d, prov);
         if (!prov)
           for (unsigned b = 1; b < (1u << shift); ++b)
             c.data = t.concat(value(t.add(d, t.bv(b, ptrBits)), false).data, c.data);
-        return t.ite(in, prov ? c.prov : c.data, old);
+        Term written = prov ? c.prov : c.data;
+        return t.isTrue(in) ? written
+                            : t.ite(in, written, t.select(prov ? below.prov : below.data, j));
       };
     };
     // Aligned integer havoc needs only to preserve elements outside the
@@ -6297,18 +6620,23 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
       after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
                             name + ("_provenance#" + id), def(true), below.prov, misses);
       // The shared arrays' pointers go to the objects of their indices,
-      // which for those copied are the source's: name the destinations.
+      // which for those copied are the source's: store the copy factored as
+      // (sources, dests) so Memory::pointers summarizes each source once.
       llvm::SmallVector<ProvEdge, 2> edges;
-      for (const ProvEdge &e : from) {
-        if (o)
-          edges.push_back(e);
-        else
+      edges.push_back({below.prov, std::nullopt, byOffset});
+      llvm::SmallVector<ProvCopy, 1> copies;
+      if (!from.empty()) {
+        ProvCopy cp;
+        cp.sources.assign(from.begin(), from.end());
+        if (!o) {
           for (uint64_t to : objs)
             if (!st.separate.find({to, 0}))
-              edges.push_back({e.array, e.fromObject, e.byOffset, to, e.speculative});
+              cp.dests.push_back(to);
+        }
+        if (o || !cp.dests.empty())
+          copies.push_back(std::move(cp));
       }
-      edges.push_back({below.prov, std::nullopt, byOffset});
-      provenanceEdges(after.prov) = {after.prov, std::move(edges)};
+      provenanceEdges(after.prov) = {after.prov, std::move(edges), std::move(copies)};
     }
     return after;
   };

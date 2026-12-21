@@ -148,22 +148,38 @@ public:
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
   // An ordering range: base holds its start and past its end (place()).
-  struct LayoutRange { encode::Term base, past, active; };
+  struct DeferredRange {
+    encode::Term base, past, active;
+    encode::Term origin, size;
+    uint64_t align;
+    bool observed;
+  };
+  using LayoutRange = DeferredRange;
   struct LayoutRun {
     struct Row { encode::Term active, base, past; };
     std::vector<Row> rows;
     encode::Term count, bases, pasts;
   };
+  struct FreeOrderState {
+    std::vector<std::shared_ptr<const LayoutRun>> runs;
+    std::vector<LayoutRange> pending;
+    std::vector<size_t> exposed;
+    std::vector<DeferredRange> deferred;
+    encode::Term chainOrder, chainEnd;
+    size_t observedCount = 0;
+    bool emitted = false;
+    bool endpointDisjointness = false;
+  };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
-    std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
-    std::vector<LayoutRange> orderPending;
-    std::vector<size_t> orderExposed;
+    FreeOrderState freeOrder;
     bool orderInitialized = false;
     bool flexibleOrder = false;
     bool reserveLastPage = true;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
+    llvm::DenseSet<uint64_t> sizeRows;
+    bool allSizeRows;
     std::vector<bool> laidOut;
   };
   LayoutMark markLayout() const;
@@ -232,6 +248,15 @@ public:
   // Observed objects take any disjoint order and may meet at one past; set
   // at the first one placed. Other objects retain the gapped allocation chain.
   bool flexibleOrder = false;
+  // Defer free-order disjointness until a solver query is UNSAT under the
+  // retractable chain order. Disabled by default for direct unit tests.
+  bool deferFreeOrder = false;
+  // Arbitrary-header queries need order propagation through sorted runs.
+  // Select the equivalent endpoint encoding before placing any ranges.
+  void useEndpointDisjointness() {
+    assert(!orderInitialized);
+    freeOrder->endpointDisjointness = true;
+  }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -602,6 +627,7 @@ private:
   encode::Term bytePtr(encode::Term p, uint64_t i);
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
+  void pinSize(uint64_t id);
   encode::Term base(encode::Term obj);
   bool matchingBases(encode::Term obj, encode::Term bits);
   encode::Term isNull(encode::Term p);
@@ -757,6 +783,9 @@ private:
 
   encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
+  static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
+                           const DeferredRange &r);
+  static void emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &st);
 
   encode::Terms &t;
   camada::SMTSolver &s;
@@ -767,6 +796,8 @@ private:
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
   bool allBaseRows = false;        // an opaque ID can also name future objects
+  llvm::DenseSet<uint64_t> sizeRows; // size rows published for symbolic size()
+  bool allSizeRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
@@ -777,9 +808,8 @@ private:
   size_t obsBaseStored = 0;
   size_t obsExposedCount = 0;
   // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
-  std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
-  std::vector<LayoutRange> orderPending;
-  std::vector<size_t> orderExposed;
+  // Shared with Terms so deferred free-order release survives Memory reset before solving.
+  std::shared_ptr<FreeOrderState> freeOrder = std::make_shared<FreeOrderState>();
   bool orderInitialized = false;
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   uint64_t certainBytes = 0; // room the objects allocate checks take
@@ -799,6 +829,9 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
+  // Virtual super-node used by non-exact pointers() to factor O(|readers| * |exposed|)
+  // edges into O(|readers| + |exposed|) edges. Distinct from DenseMap empty/tombstone keys.
+  static constexpr uint64_t ExposedSuperNode = UINT64_MAX - 2;
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
@@ -811,9 +844,20 @@ private:
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
   };
+  // Factored many-to-many copy provenance: every destination in dests (or the
+  // enclosing separate object when dests is empty) may receive pointers from
+  // any source in sources. Stored factored instead of as sources x dests edges.
+  struct ProvCopy {
+    llvm::SmallVector<ProvEdge, 2> sources;
+    llvm::SmallVector<uint64_t, 4> dests;
+  };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
-  using ProvEntry = std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>;
+  struct ProvEntry {
+    encode::Term array;
+    llvm::SmallVector<ProvEdge, 2> edges;
+    llvm::SmallVector<ProvCopy, 1> copies;
+  };
   llvm::DenseMap<const void *, ProvEntry> provBelow;
   ProvEntry &provenanceEdges(encode::Term array);
   // Provenance choices built by havocCall (kept alive) -> each target object

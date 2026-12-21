@@ -10,6 +10,7 @@
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
+#include "solver/solver.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
@@ -3056,8 +3057,18 @@ public:
         Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
         if (t.isFalse(alias)) continue;
         Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
-        Term overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, y.width())),
-                             t.ult(t.sub(y, x), t.bv(a.bytes, x.width())));
+        unsigned w = x.width();
+        Term overlap;
+        if (a.bytes == 1 && b.bytes == 1) {
+          overlap = t.eq(x, y);
+        } else if (a.bytes > 0 && b.bytes > 0 && a.bytes <= UINT64_MAX - b.bytes &&
+                   (w >= 64 || a.bytes + b.bytes - 1 < (uint64_t(1) << w))) {
+          overlap = t.ult(t.add(t.sub(x, y), t.bv(a.bytes - 1, w)),
+                          t.bv(a.bytes + b.bytes - 1, w));
+        } else {
+          overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, w)),
+                          t.ult(t.sub(y, x), t.bv(a.bytes, w)));
+        }
         if (t.isFalse(overlap)) continue;
         Term conflict = t.land(t.land(a.guard, b.guard), t.land(alias, overlap));
         // A failed compare-exchange only reads.
@@ -3633,8 +3644,11 @@ public:
         Term matches = t.land(exists, t.eq(object, mem.object(pointer)));
         if (t.isFalse(matches)) return;
         Term size = mem.size(mem.object(pointer));
-        Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
-        Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
+        Term off = mem.offset(access.pointer);
+        Term fits = access.bytes == 1
+                        ? t.ult(off, size)
+                        : t.land(t.ule(t.bv(access.bytes, mem.pointerBits()), size),
+                                 t.ule(off, t.sub(size, t.bv(access.bytes, mem.pointerBits()))));
         if (access.invalid) admitted = t.lor(admitted, matches);
         Term dead = released(pointer, access.clock);
         fits = t.land(fits, t.lnot(dead));
@@ -3645,6 +3659,7 @@ public:
             (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
           include(mem.global(&g), t.boolean(true));
       for (auto [owner, pointer, global] : tlsCopies) {
+        if (t.isFalse(t.eq(object, mem.object(pointer)))) continue;
         Term live = t.boolean(true);
         if (owner) {
           const auto &worker = workers[owner - 1];
@@ -3661,7 +3676,8 @@ public:
           admitted = t.lor(admitted, t.eq(object, mem.object(pointer)));
       }
       for (const auto &heap : threadHeap)
-        include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+        if (!t.isFalse(t.eq(object, mem.object(heap.pointer))))
+          include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
       for (const auto &local : sharedStack)
         if (!t.isFalse(t.eq(object, mem.object(local.pointer))))
           include(local.pointer, stackLive(local, access.clock));
@@ -4013,6 +4029,7 @@ public:
       recursionNumber = std::move(saved.recursionNumber);
       recursionsIn = std::move(saved.recursionsIn);
       summarised = std::move(saved.summarised);
+      recurrentSetsTried = std::move(saved.recurrentSetsTried);
     }
     // An immediate checkpoint saves neither the bindings nor the shadows:
     // nothing ran after it, so the live ones are still the prefix's.
@@ -4079,6 +4096,7 @@ private:
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
+    cp.recurrentSetsTried = recurrentSetsTried;
     cp.bindingsMark = enc.markCheckpoint();
     cp.shadows = shadows;
     cp.stack = stack;
@@ -6255,6 +6273,396 @@ private:
     return audited[&f] = true;
   }
 
+  // This deliberately small domain admits only a single scalar path. Every
+  // operation is total at its original bit width; no overflow premise is
+  // borrowed from the termination ranking proof.
+  DenseSet<const Loop *> recurrentSetsTried;
+  void recurrentSet(Loop *loop, Term reached, ArrayRef<Term> phis) {
+    if (!recurrentSetsTried.insert(loop).second || !loop->getSubLoops().empty())
+      return;
+    auto bindings = enc.markBindings();
+    auto facts = std::exchange(enc.facts, {});
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(bindings);
+      enc.facts = std::move(facts);
+    });
+    DenseMap<Value *, Term> env, roots;
+    SmallVector<Term, 4> predicates;
+    SmallVector<APInt, 4> constants;
+    SmallVector<Value *> variables;
+    SmallVector<Term> actual;
+    unsigned index = 0;
+    auto root = [&](Value *v, Term value) {
+      Term x = enc.fresh(v->getType(), "recurrent.set");
+      env[v] = roots[v] = x;
+      enc.bind(v, x);
+      variables.push_back(v);
+      actual.push_back(value);
+      return x;
+    };
+    for (auto &phi : loop->getHeader()->phis()) {
+      if (!phi.getType()->isIntegerTy() || phi.getType()->isIntegerTy(1))
+        return;
+      root(&phi, phis[index++]);
+    }
+    std::function<Term(Value *)> get = [&](Value *v) -> Term {
+      if (auto *c = dyn_cast<ConstantInt>(v))
+        return c->getType()->isIntegerTy(1) ? t.boolean(!c->isZero()) : t.bv(c->getValue());
+      if (auto it = env.find(v); it != env.end())
+        return it->second;
+      if (!v->getType()->isIntegerTy() || !loop->isLoopInvariant(v))
+        return {};
+      Term value = enc.bound(v);
+      if (!value)
+        return {};
+      return root(v, value);
+    };
+    auto encodeScalar = [&](Instruction &i) -> bool {
+      if (auto *call = dyn_cast<CallInst>(&i)) {
+        Function *fn = ir::calledFunction(*call);
+        if (!fn || !fn->isDeclaration() || !call->arg_empty() ||
+            !fn->getName().starts_with("__VERIFIER_nondet_") ||
+            !call->getType()->isIntegerTy() || call->getType() != fn->getReturnType() ||
+            !fn->arg_empty() ||
+            call->getCallingConv() != CallingConv::C || fn->getCallingConv() != CallingConv::C ||
+            call->hasPoisonGeneratingAnnotations() || call->hasOperandBundles() ||
+            call->doesNotReturn() || fn->doesNotReturn())
+          return false;
+        // A fresh frozen parameter describes a constant input strategy. The
+        // reachability query chooses its value; closure holds for every value
+        // admitted by the candidate. This is never a program-defined function.
+        root(call, enc.fresh(call->getType(), "recurrent.input"));
+        return true;
+      }
+      if (!i.getType()->isIntegerTy() || i.hasPoisonGeneratingFlags())
+        return false;
+      switch (i.getOpcode()) {
+      case Instruction::Add:
+      case Instruction::Sub:
+      case Instruction::Mul:
+      case Instruction::And:
+      case Instruction::Or:
+      case Instruction::Xor:
+      case Instruction::ICmp:
+      case Instruction::Select:
+      case Instruction::Trunc:
+      case Instruction::ZExt:
+      case Instruction::SExt:
+        break;
+      default:
+        return false;
+      }
+      for (Value *v : i.operands()) {
+        if (auto *c = dyn_cast<ConstantInt>(v);
+            c && !c->getType()->isIntegerTy(1) && constants.size() < 16 &&
+            !any_of(constants, [&](const APInt &old) {
+              return old.getBitWidth() == c->getBitWidth() && old == c->getValue();
+            }))
+          constants.push_back(c->getValue());
+        if (!get(v))
+          return false;
+      }
+      // Use exactly the ordinary walk's instruction semantics, with fresh
+      // roots and no path facts. Only total scalar operations reach here.
+      enc.encode(i);
+      env[&i] = enc.bound(&i);
+      if (isa<ICmpInst>(i))
+        predicates.push_back(env[&i]);
+
+      return true;
+    };
+    Term path = t.boolean(true);
+    BasicBlock *bb = loop->getHeader(), *latch = nullptr, *previous = nullptr;
+    SmallPtrSet<BasicBlock *, 8> visited;
+    while (visited.insert(bb).second) {
+      for (Instruction &i : *bb) {
+        if (isa<PHINode>(i)) {
+          if (!env.count(&i)) {
+            auto &phi = cast<PHINode>(i);
+            if (!previous || phi.getBasicBlockIndex(previous) < 0)
+              return;
+            Term value = get(phi.getIncomingValueForBlock(previous));
+            if (!value)
+              return;
+            env[&i] = value;
+            enc.bind(&i, value);
+          }
+          continue;
+        }
+        if (i.isTerminator())
+          break;
+        if (!encodeScalar(i))
+          return;
+      }
+      BasicBlock *next;
+      if (auto *br = dyn_cast<UncondBrInst>(bb->getTerminator()))
+        next = br->getSuccessor(0);
+      else if (auto *br = dyn_cast<CondBrInst>(bb->getTerminator())) {
+        bool a = loop->contains(br->getSuccessor(0));
+        bool b = loop->contains(br->getSuccessor(1));
+        Term condition = get(br->getCondition());
+        if (!condition)
+          return;
+        if (t.isTrue(condition) || t.isFalse(condition)) {
+          next = br->getSuccessor(t.isFalse(condition));
+          if (!loop->contains(next))
+            return;
+        } else if (a && b) {
+          // Encode both total scalar arms and merge their simultaneous phis.
+          // Untaken expressions have no side effects or poison.
+          BasicBlock *left = br->getSuccessor(0), *right = br->getSuccessor(1);
+          if (left == right || left == loop->getHeader() || right == loop->getHeader() ||
+              visited.contains(left) || visited.contains(right))
+            return;
+          auto armTarget = [](BasicBlock *block) -> BasicBlock * {
+            auto *jump = dyn_cast<UncondBrInst>(block->getTerminator());
+            return jump ? jump->getSuccessor(0) : nullptr;
+          };
+          BasicBlock *join = nullptr, *predLeft = bb, *predRight = bb;
+          if (armTarget(left) == right) {
+            join = right;
+            predLeft = left;
+          } else if (armTarget(right) == left) {
+            join = left;
+            predRight = right;
+          } else if (armTarget(left) && armTarget(left) == armTarget(right)) {
+            join = armTarget(left);
+            predLeft = left;
+            predRight = right;
+          }
+          if (!join || join == loop->getHeader() || !loop->contains(join) || visited.contains(join))
+            return;
+          auto encodeArm = [&](BasicBlock *arm) {
+            if (arm == join)
+              return true;
+            if (visited.contains(arm) || !arm->phis().empty())
+              return false;
+            for (Instruction &inst : *arm)
+              if (!inst.isTerminator() && !encodeScalar(inst))
+                return false;
+            visited.insert(arm);
+            return true;
+          };
+          if (!encodeArm(left) || !encodeArm(right))
+            return;
+          SmallVector<std::pair<PHINode *, Term>> selected;
+          for (auto &phi : join->phis()) {
+            if (!phi.getType()->isIntegerTy())
+              return;
+            Term x = get(phi.getIncomingValueForBlock(predLeft));
+            Term y = get(phi.getIncomingValueForBlock(predRight));
+            if (!x || !y)
+              return;
+            selected.push_back({&phi, t.ite(condition, x, y)});
+          }
+          for (auto [phi, value] : selected) {
+            env[phi] = value;
+            enc.bind(phi, value);
+          }
+          next = join;
+        } else {
+          if (!a && !b)
+            return;
+          path = t.land(path, a ? condition : t.lnot(condition));
+          next = br->getSuccessor(a ? 0 : 1);
+        }
+      } else
+        return;
+      if (next == loop->getHeader()) {
+        latch = bb;
+        break;
+      }
+      if (!loop->contains(next))
+        return;
+      previous = bb;
+      bb = next;
+    }
+    if (!latch)
+      return;
+    for (auto &phi : loop->getHeader()->phis())
+      if (!get(phi.getIncomingValueForBlock(latch)))
+        return;
+    if (variables.size() > 16)
+      return;
+    SmallVector<Term> before, after;
+    for (Value *v : variables) {
+      before.push_back(roots.lookup(v));
+      auto *phi = dyn_cast<PHINode>(v);
+      Term value = phi && phi->getParent() == loop->getHeader()
+                       ? get(phi->getIncomingValueForBlock(latch)) : roots.lookup(v);
+      if (!value)
+        return;
+      after.push_back(value);
+    }
+    // Rebuild once with all roots mapped simultaneously. In particular, two
+    // phis may exchange values without either replacement being substituted.
+    auto replace = [&](Term formula, ArrayRef<Term> values) {
+      DenseMap<const void *, Term> mapped;
+      for (unsigned j = 0; j < before.size(); ++j)
+        mapped[before[j].id()] = values[j];
+      return t.copyScalar(formula, t, mapped);
+    };
+    SmallVector<Term> candidates{path};
+    for (unsigned a = 0; a < before.size(); ++a)
+      for (unsigned b = a+1; b < before.size(); ++b)
+        if (before[a].isBV() && before[b].isBV())
+          candidates.push_back(t.land(path, t.lnot(t.eq(t.extract(before[a],0,0),
+                                                       t.extract(before[b],0,0)))));
+    for (Term value : before) {
+      if (!value.isBV())
+        continue;
+      for (unsigned bits = 1; bits <= std::min(5u, value.width()); ++bits) {
+        Term zero = t.eq(t.extract(value,bits-1,0), t.bv(0,bits));
+        candidates.push_back(t.land(path, zero));
+        candidates.push_back(t.land(path, t.lnot(zero)));
+      }
+    }
+    // A reset counter remains below its reset threshold, while the target
+    // can lie above it. These are proposals; closure still checks every bit.
+    for (const APInt &constant : constants) {
+      if (constant.isZero())
+        continue;
+      for (unsigned a = 0; a < before.size(); ++a)
+        for (unsigned b = 0; b < before.size(); ++b)
+          if (a != b && before[a].isBV() && before[b].isBV() &&
+              before[a].width() == constant.getBitWidth() &&
+              before[b].width() == constant.getBitWidth()) {
+            Term bound = t.bv(constant);
+            candidates.push_back(t.land(path, t.land(t.ult(before[a], bound),
+                                                    t.ule(bound, before[b]))));
+            candidates.push_back(t.land(path, t.land(t.ule(before[a], bound),
+                                                    t.ult(bound, before[b]))));
+          }
+    }
+    // Preserve the exact signedness and strictness of invariant loop tests,
+    // including comparisons canonicalized from n >= 8 into n > 7.
+    size_t guarded = candidates.size();
+    for (Term predicate : predicates) {
+      Term next = replace(predicate, after);
+      if (!next)
+        return;
+      if (next != predicate)
+        predicate = next;
+      next = replace(predicate, after);
+      if (!next)
+        return;
+      if (t.isTrue(predicate) || t.isFalse(predicate) || next != predicate)
+        continue;
+      for (size_t k = 0; k < guarded && candidates.size() + 2 <= 128; ++k) {
+        candidates.push_back(t.land(candidates[k], predicate));
+        candidates.push_back(t.land(candidates[k], t.lnot(predicate)));
+      }
+    }
+    // A loop-invariant step can select a closed subset of the inputs, e.g.
+    // x += step with an even step. These predicates are checked with the
+    // candidate, rather than assumed from a few observed iterations.
+    size_t initial = candidates.size();
+    for (unsigned j = 0; j < before.size(); ++j) {
+      if (before[j] != after[j])
+        continue;
+      if (!before[j].isBV()) {
+        for (size_t k = 0; k < initial && candidates.size() + 2 <= 128; ++k) {
+          candidates.push_back(t.land(candidates[k], before[j]));
+          candidates.push_back(t.land(candidates[k], t.lnot(before[j])));
+        }
+        continue;
+      }
+      for (size_t k = 0; k < initial && candidates.size() < 128; ++k) {
+        candidates.push_back(t.land(candidates[k], t.eq(t.extract(before[j],0,0), t.bv(0,1))));
+        for (const APInt &constant : constants)
+          if (constant.getBitWidth() == before[j].width() && candidates.size() + 3 <= 128) {
+            candidates.push_back(t.land(candidates[k], t.eq(before[j], t.bv(constant))));
+            candidates.push_back(t.land(candidates[k], t.ult(before[j], t.bv(constant))));
+            candidates.push_back(t.land(candidates[k], t.ule(t.bv(constant), before[j])));
+          }
+      }
+    }
+    // Closure contains only fresh scalar roots. Keep it independent of the
+    // walk's prefix constraints, search state, and array encoding.
+    auto created = solver::create(s.getSolverKind(), true);
+    if (!created) {
+      consumeError(created.takeError());
+      return;
+    }
+    auto &closureSolver = **created;
+    encode::Terms closure(closureSolver);
+    DenseMap<const void *, Term> copies;
+    for (unsigned j = 0; j < before.size(); ++j) {
+      Term x = before[j];
+      auto sort = x.isBool() ? closureSolver.mkBoolSort() : closureSolver.mkBVSort(x.width());
+      copies[x.id()] = closure.symbol("recurrent.root." + std::to_string(j), sort);
+    }
+    DenseSet<const void *> triedCandidates;
+    DenseMap<const void *, Term> violations;
+    auto violation = [&](Term candidate) -> Term {
+      if (auto it = violations.find(candidate.id()); it != violations.end())
+        return it->second;
+      Term next = replace(candidate, after);
+      if (!next)
+        return {};
+      return violations[candidate.id()] = t.land(candidate, t.lnot(next));
+    };
+    for (unsigned i = 0; i < candidates.size(); ++i) {
+      Term candidate = candidates[i];
+      if (!triedCandidates.insert(candidate.id()).second)
+        continue;
+      Term sourceBad = violation(candidate);
+      if (!sourceBad)
+        continue;
+      Term bad = t.copyScalar(sourceBad, closure, copies);
+      if (!bad)
+        continue;
+      auto answer = encode::checked(closureSolver,
+          closureSolver.checkSatAssuming({closure.solverTerm(bad)}));
+      if (answer == camada::CheckResult::SAT) {
+        // Read each root once, then fold the remaining violations at this
+        // concrete point. Querying the backend for every compound formula
+        // repeats its preprocessing. A true G(s) && !G(F(s)) is a witness
+        // against that template, so no closed template can be discarded.
+        solver::Model model(closureSolver, closure);
+        DenseMap<const void *, Term> point;
+        for (Term root : before)
+          if (const APInt *value = model.value(copies.lookup(root.id())))
+            point[root.id()] = root.isBool() ? closure.boolean(!value->isZero())
+                                            : closure.bv(*value);
+        for (unsigned j = i + 1; j < candidates.size(); ++j) {
+          Term other = candidates[j];
+          if (triedCandidates.contains(other.id()))
+            continue;
+          Term refutation = violation(other);
+          if (!refutation)
+            continue;
+          Term value = t.copyScalar(refutation, closure, point);
+          if (value && closure.isTrue(value))
+            triedCandidates.insert(other.id());
+        }
+        continue;
+      }
+      if (answer != camada::CheckResult::UNSAT)
+        continue;
+      // Empty templates are vacuously closed. Discard them here too, so they
+      // never ask the prefix solver to establish their unreachability.
+      Term nonempty = t.copyScalar(candidate, closure, copies);
+      if (!nonempty || encode::checked(closureSolver,
+              closureSolver.checkSatAssuming({closure.solverTerm(nonempty)})) !=
+              camada::CheckResult::SAT)
+        continue;
+      Term instance = replace(candidate, actual);
+      if (!instance)
+        return;
+      Term reachable = t.land(reached, instance);
+      // A closed candidate can be empty or miss this reachable prefix. Only
+      // stop after finding a reachable one; later candidates may intersect it.
+      if (encode::checked(s, s.checkSatAssuming({t.solverTerm(reachable)})) !=
+          camada::CheckResult::SAT)
+        continue;
+      static const char setClaim = 0;
+      claim(checks::Property::NonTermination, loopLocation(loop),
+            "reachable closed recurrent set", "", 0, reachable, {loop, &setClaim});
+      return;
+    }
+  }
+
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
                       std::vector<Term> *equalities = nullptr) {
     Term reached = anyGuard(arrivals);
@@ -6285,6 +6693,9 @@ private:
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
+    if (!equalities && opts.property == Property::Termination &&
+        stack.front()->hasFnAttribute("vereda.recurrent.registers"))
+      recurrentSet(l, reached, phis);
     if (state.phis.empty())
       state.phis = phis;
     // Replay only depends on what a step can read. Simple-path pruning
@@ -11920,7 +12331,8 @@ private:
             guard, t.lor(t.decide(sum, {}) == 0 ? t.boolean(false) : sum, // the ranges fit
                          t.land(into, t.saddo(mem.offset(p), t.add(a, b)))));
         if (!t.isFalse(violated))
-          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+          assertion(c.getDebugLoc() || !site ? c : *site,
+                    t.land(guard, enc.assuming(t.given(violated, guard, true))),
                     "array bounds violated: pointer arithmetic overflow", "", nullptr,
                     checks::Property::ArrayBounds);
       }
@@ -11953,6 +12365,8 @@ private:
       Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
       Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
+      if (t.isFalse(touched))
+        return guard;
       // Path facts discharge repeated null tests. Memory::side consults the
       // same facts when selecting the live arm of a nullable pointer.
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
@@ -11969,12 +12383,12 @@ private:
         holds = t.lnot(null);
       }
       if (!t.isFalse(freed)) {
-        assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
+        assertion(at, t.land(guard, enc.assuming(t.given(freed, guard, true))), "dereference failure: invalidated dynamic object",
                   "", &freedCheck[kind], checks::Property::UseAfterFree);
         holds = t.land(holds, t.lnot(freed));
       }
       if (!t.isFalse(invalid)) {
-        assertion(at, t.land(guard, invalid), "dereference failure: invalid pointer", "",
+        assertion(at, t.land(guard, enc.assuming(t.given(invalid, guard, true))), "dereference failure: invalid pointer", "",
                   &invalidCheck[kind], checks::Property::InvalidPointer);
         holds = t.land(holds, t.lnot(invalid));
       }
@@ -14026,13 +14440,17 @@ private:
   // precondition would prune paths.
   void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
                    const memory::State &st, bool checkWrites = true) {
+    if (t.isFalse(guard))
+      return;
     if (checkWrites)
       writes(inst, guard, p);
     if (!accessChecked())
       return;
+    // Keep the check slot even when path facts prove it safe. Folding before
+    // the emission test would renumber subsequent properties.
     Term null = t.land(guard, mem.equal(p, mem.null()));
     if (!t.isFalse(null))
-      assertion(inst, null, "dereference failure: NULL pointer", "", &nullCheck[0],
+      assertion(inst, t.land(guard, enc.assuming(t.given(null, guard, true))), "dereference failure: NULL pointer", "", &nullCheck[0],
                 checks::Property::NullDereference);
     readChecks(inst, guard, p, n, st);
   }
@@ -14040,15 +14458,15 @@ private:
   // storeChecks' checks of a read of n bytes at p, but for null and writes.
   void readChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
                   const memory::State &st) {
-    if (!accessChecked())
+    if (t.isFalse(guard) || !accessChecked())
       return;
     Term freed = t.land(guard, mem.freed(st, p));
     if (!t.isFalse(freed))
-      assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
+      assertion(inst, t.land(guard, enc.assuming(t.given(freed, guard, true))), "dereference failure: invalidated dynamic object", "",
                 &freedCheck[0], checks::Property::UseAfterFree);
     Term invalid = t.land(guard, mem.garbage(p));
     if (!t.isFalse(invalid))
-      assertion(inst, invalid, "dereference failure: invalid pointer", "", &invalidCheck[0],
+      assertion(inst, t.land(guard, enc.assuming(t.given(invalid, guard, true))), "dereference failure: invalid pointer", "", &invalidCheck[0],
                 checks::Property::InvalidPointer);
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
@@ -15010,6 +15428,9 @@ private:
     if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
       return;
     Term n = enc.resize(len, mem.pointerBits(), false);
+    Term touched = t.lnot(t.eq(n, t.bv(0, n.width())));
+    if (t.isFalse(touched) || t.isFalse(guard))
+      return;
     Term fitsAll = t.boolean(true);
     for (const Term &p : ptrs) {
       Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
@@ -15017,10 +15438,10 @@ private:
                        t.lor(t.eq(obj, t.bv(0, obj.width())),
                              t.land(t.ule(off, size), t.ule(n, t.sub(size, off)))));
     }
-    Term violated = t.land(t.land(guard, t.lnot(t.eq(n, t.bv(0, n.width())))),
-                           t.lnot(fitsAll));
+    Term violated = t.land(t.land(guard, touched), t.lnot(fitsAll));
     if (!t.isFalse(violated))
-      assertion(c.getDebugLoc() || !site ? c : *site, violated, comment, "", nullptr, property);
+      assertion(c.getDebugLoc() || !site ? c : *site,
+                t.land(guard, enc.assuming(t.given(violated, guard, true))), comment, "", nullptr, property);
   }
 
   // memcpy, memmove and memset, as intrinsics or library calls.
@@ -15566,6 +15987,7 @@ private:
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
+    DenseSet<const Loop *> recurrentSetsTried;
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
