@@ -2,7 +2,7 @@
 """Exercise independent RUN executions and new-fixture performance comparisons."""
 import contextlib
 import fcntl
-import importlib.util
+from importlib.machinery import SourceFileLoader
 import io
 import json
 import os
@@ -80,10 +80,8 @@ class Configurations(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def test_stale_temporaries_follow_the_lock(self):
-        spec = importlib.util.spec_from_file_location(
-            "frontend", Path(__file__).resolve().parent.parent / "vereda.py")
-        frontend = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(frontend)
+        path = str(Path(__file__).resolve().parent.parent / "vereda")
+        frontend = SourceFileLoader("frontend", path).load_module()
         with tempfile.TemporaryDirectory() as root:
             old = tempfile.tempdir
             tempfile.tempdir = root
