@@ -66,4 +66,25 @@ Both builds agreed on the safe and false twins for shared heap pointers,
 CAS pointers, pointer aliases, private pointer aliases and prefix pointer
 bytes at both widths. Each returned 10 SUCCESSFUL and 10 FAILED.
 
+## Assertion order on ordinary schedules
+
+[The first CI benchmark](https://github.com/mikhailramalho/vereda/actions/runs/50894376775/job/157111047901)
+measured `vereda/thread_heap_reuse_decode` at 0.18 s on base and 1.20 s
+on the PR. Its source and header were identical across branches. The
+benchmark compares property paths after expanding `%S`, so different
+checkout directories explain the fixture note. Using a single fixture
+for both binaries also reproduced the slowdown locally.
+
+Moving SC linking after the heap constraints changed SAT search even on
+a small ledger with no serial query. Decide eligibility immediately
+after collecting mutex sections. Preserve the previous assertion order
+unless the ledger can run a serial probe.
+
+With `tests/bench.py --list` and the same fixture on both sides, main
+`4a847bcdf` took 0.42 s and the merged PR took 2.75 s before this change
+(0.13 s and 2.47 s solving). The paired rerun after this change took
+0.69 s on main and 0.61 s on the PR (0.20 s and 0.18 s solving). The
+machine was busier on the second pair. All twelve heap reuse cases at
+the two target widths kept their verdicts and passed the benchmark.
+
 Follow-up issues: none

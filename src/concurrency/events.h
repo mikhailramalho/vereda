@@ -2,6 +2,7 @@
 #pragma once
 #include "encode/terms.h"
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace vereda::concurrency {
@@ -39,7 +40,11 @@ struct Events {
 // Scheduling coverage is independent of the cuts used to build the ledger.
 enum class ScheduleCoverage { Partial, Complete };
 ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &);
+// Return the first join if the ledger fits the serial probe budget.
+// Decide before scheduling so other ledgers keep their assertion order.
+std::optional<size_t> serialEscapeJoin(encode::Terms &, const Events &);
 // Try one order for a concrete violation of a pointer admission obligation.
 // A miss says nothing about other schedules. No temporary constraints remain.
-bool serialEscape(encode::Terms &, const Events &, const std::vector<Term> &invalid);
+bool serialEscape(encode::Terms &, const Events &, size_t join,
+                  const std::vector<Term> &invalid);
 } // namespace vereda::concurrency

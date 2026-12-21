@@ -487,10 +487,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   return ScheduleCoverage::Complete;
 }
 
-bool serialEscape(encode::Terms &t, const Events &ledger, const std::vector<Term> &invalid) {
+std::optional<size_t> serialEscapeJoin(encode::Terms &t, const Events &ledger) {
   const auto &events = ledger.events;
-  if (invalid.empty() || !t.solver().supports(camada::SolverFeature::Timeouts))
-    return false;
+  if (!t.solver().supports(camada::SolverFeature::Timeouts))
+    return std::nullopt;
   size_t join = events.size(), reads = 0, writes = 0;
   size_t loads = 0, stores = 0;
   bool symbolic = false;
@@ -500,7 +500,7 @@ bool serialEscape(encode::Terms &t, const Events &ledger, const std::vector<Term
       join = i;
     if (!e.memory) continue;
     if (e.kind != Event::Write && e.kind != Event::Read && e.kind != Event::RMW)
-      return false;
+      return std::nullopt;
     if (!i || !events[i - 1].memory || events[i - 1].clock != e.clock) {
       loads += e.kind != Event::Write;
       stores += e.kind != Event::Read;
@@ -513,7 +513,13 @@ bool serialEscape(encode::Terms &t, const Events &ledger, const std::vector<Term
   // fit the pair budget used by the regular encoding.
   if (!symbolic || !reads || writes <= MaxPairs / reads || join == events.size() ||
       !loads || stores > MaxPairs / loads)
-    return false;
+    return std::nullopt;
+  return join;
+}
+
+bool serialEscape(encode::Terms &t, const Events &ledger, size_t join,
+                  const std::vector<Term> &invalid) {
+  const auto &events = ledger.events;
   Term bad = t.boolean(false);
   for (Term violation : invalid)
     bad = t.lor(bad, violation);

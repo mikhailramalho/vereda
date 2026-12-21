@@ -48,15 +48,21 @@ int main() {
       ledger.events.push_back({Event::Write, 1, j, enabled, worker,
                                t.advancePointer(addr, t.bv(j, 32)), changed, 40, 0, true});
     ledger.edges.push_back({ledger.events.size() - 1, 256, enabled});
+    auto joinIndex = concurrency::serialEscapeJoin(t, ledger);
+    assert(joinIndex == 256);
+    auto concrete = ledger;
+    for (unsigned j = 0; j < 8; ++j)
+      concrete.events[513 + j].object = t.bv(j, 64);
+    assert(!concurrency::serialEscapeJoin(t, concrete));
     auto overwritten = t.eq(reads[0], changed);
     auto partial = t.land(t.lnot(aligned), t.eq(reads[1], changed));
-    assert(concurrency::serialEscape(t, ledger, {overwritten}));
-    assert(!concurrency::serialEscape(t, ledger, {t.land(t.lnot(enabled), overwritten)}));
-    assert(!concurrency::serialEscape(t, ledger, {partial}));
+    assert(concurrency::serialEscape(t, ledger, *joinIndex, {overwritten}));
+    assert(!concurrency::serialEscape(t, ledger, *joinIndex, {t.land(t.lnot(enabled), overwritten)}));
+    assert(!concurrency::serialEscape(t, ledger, *joinIndex, {partial}));
     auto narrow = ledger;
     narrow.events.resize(narrow.events.size() - 4);
     narrow.edges.front().from = narrow.events.size() - 1;
-    assert(!concurrency::serialEscape(t, narrow, {overwritten}));
+    assert(!concurrency::serialEscape(t, narrow, *joinIndex, {overwritten}));
     concurrency::sequentiallyConsistent(t, ledger);
     auto check = [&](encode::Term condition) {
       return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
