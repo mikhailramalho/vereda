@@ -3818,7 +3818,12 @@ public:
   void finishLeaks() {
     if (leakGuards.empty())
       return;
-    Term lost = mem.untracked(exitGraph);
+    // The deferred exit graph appears only positively in violation
+    // queries. Each incremental bound gets fresh auxiliaries. The trace
+    // uses the original arrival guards, never the graph membership flags.
+    using Query = memory::Memory::LeakQuery;
+    Term lost = mem.untracked(exitGraph, incremental && !opts.induction
+                                             ? Query::ExistsLeak : Query::ExactReachability);
     for (const auto &[index, guard] : leakGuards)
       checks[index].violated = t.lor(checks[index].violated, t.land(guard, lost));
   }

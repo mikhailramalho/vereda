@@ -562,7 +562,10 @@ public:
                   llvm::ArrayRef<encode::Term> stackRoots);
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
-  encode::Term untracked(const LeakGraph &graph);
+  // ExistsLeak is only for a positive query with fresh existential
+  // auxiliaries. Its model need not label every unreachable node as such.
+  enum class LeakQuery { ExactReachability, ExistsLeak };
+  encode::Term untracked(const LeakGraph &graph, LeakQuery query = LeakQuery::ExactReachability);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets

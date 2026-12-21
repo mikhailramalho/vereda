@@ -2228,7 +2228,7 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   return untracked(graph);
 }
 
-Term Memory::untracked(const LeakGraph &graph) {
+Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
   const auto &from = graph.from;
   auto predicate = [&](const LeakGraph::Entry &run) {
     if (!run.predicate)
@@ -2247,6 +2247,12 @@ Term Memory::untracked(const LeakGraph &graph) {
   //   rooted(x) or some reach(y) and live(y) and y points to x => reach(x),
   //   reach(x) => rooted(x) or some reach(y) and ... and rank(y) < rank(x),
   // hold exactly for the objects a chain from a root reaches.
+  // A positive leak query only needs a closed set containing the roots
+  // and missing a live reportable node. Every such set includes all
+  // reachable nodes. Conversely the reachable set itself witnesses any
+  // leak, even a lost cycle. Only exact membership needs the reverse
+  // implication with a strictly lower predecessor rank.
+  const bool exact = query == LeakQuery::ExactReachability;
   llvm::DenseMap<uint64_t, Term> reach;
   auto rootedAt = [&](uint64_t x) {
     return predicate(graph.rooted.lookup(x));
@@ -2265,17 +2271,20 @@ Term Memory::untracked(const LeakGraph &graph) {
     for (uint64_t x : nodes) {
       std::string n = std::to_string(fresh++);
       reach[x] = t.symbol("reach#" + n, s.mkBoolSort());
-      rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
+      if (exact)
+        rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
     }
     for (uint64_t x : nodes) {
       Term some = rootedAt(x), lower = some;
       for (const auto &[y, cond] : from.lookup(x)) {
         Term step = t.land(reach[y], t.land(live(y), predicate(cond)));
         some = t.lor(some, step);
-        lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
+        if (exact)
+          lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
       }
       constrain(t.implies(some, reach[x]));
-      constrain(t.implies(reach[x], lower));
+      if (exact)
+        constrain(t.implies(reach[x], lower));
     }
   }
   Term any = t.boolean(false);
