@@ -238,6 +238,47 @@ static void hiddenChainBoundaries(unsigned bits) {
   }
 }
 
+// Two observed objects still generate a full budget of pair comparisons
+// against a long hidden chain. The optional order must be retractable even
+// after rollback, and adjacency is legal only between the observed objects.
+static void mixedOrder(unsigned bits) {
+  for (unsigned count : {1u, bits / 2}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.deferFreeOrder = true;
+    auto place = [&](bool observed) {
+      mem.observing = observed;
+      return mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true)));
+    };
+    Term first = place(true);
+    Term hidden = place(false);
+    for (unsigned i = 1; i < count; ++i)
+      place(false);
+    Term last = place(true);
+    Term adjacent = t.eq(first, t.add(last, t.bv(4, bits)));
+    Term overlap = t.eq(hidden, last);
+    auto check = [&] {
+      assert(t.hasDeferredFreeOrder() == (count > 1));
+      if (count > 1) {
+        assert((*solver)->checkSatAssuming(t.withChainOrder({t.queryTerm(adjacent)})) ==
+               camada::CheckResult::UNSAT);
+        t.releaseChainOrder();
+      }
+      assert((*solver)->checkSatAssuming({t.queryTerm(adjacent)}) == camada::CheckResult::SAT);
+      assert((*solver)->checkSatAssuming({t.queryTerm(overlap)}) == camada::CheckResult::UNSAT);
+    };
+    auto layout = mem.markLayout();
+    auto mark = t.markConstraints();
+    check();
+    t.rollbackConstraints(mark);
+    mem.rollbackLayout(std::move(layout));
+    check();
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 || argc == 3) {
     std::string_view width(argv[1]);
@@ -247,6 +288,7 @@ int main(int argc, char **argv) {
       if (std::string_view(argv[2]) == "separation") {
         separationBoundaries(bits);
         hiddenChainBoundaries(bits);
+        mixedOrder(bits);
       }
       else {
         assert(std::string_view(argv[2]) == "buffer");

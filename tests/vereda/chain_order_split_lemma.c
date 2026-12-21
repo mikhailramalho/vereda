@@ -9,8 +9,8 @@ extern int __VERIFIER_nondet_int(void);
 int a, b;
 volatile int sink;
 int g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, g17, g18, g19, g20, g21, g22, g23, g24, g25, g26, g27, g28, g29, g30, g31;
-// Observe 32 more addresses: below one per pointer bit (-m32), all are
-// decided in the exact order at once and the chain order is never tried.
+// Observe 32 additional addresses so the observed objects alone reach
+// the chain threshold on -m32, independent of any hidden ranges.
 static void pad(void) {
   if ((uintptr_t)&g0 == 0x2000) __VERIFIER_nondet_int();
   if ((uintptr_t)&g1 == 0x2000) __VERIFIER_nondet_int();
