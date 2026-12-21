@@ -9137,7 +9137,7 @@ private:
     frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
     // an entry iteration. A scalar model state is not a concrete prefix replay.
-    if (!sum.element && !sum.nondet) {
+    if (!opts.induction && !sum.element && !sum.nondet) {
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
         trace.add(Step::ScalarSummary, entered,
@@ -9155,7 +9155,7 @@ private:
       drive(frame, l, baseDepth);
       // Counterexamples also need to distinguish a symbolic iteration from
       // a concrete prefix, including when no witness was requested.
-      if (sum.element || sum.nondet)
+      if (!opts.induction && (sum.element || sum.nondet))
         trace.summarise(traceBegin, k, trips, guard, lower);
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
@@ -10923,13 +10923,15 @@ private:
       for (const DbgRecord &rec : inst.getDbgRecordRange()) {
         if (trackExitRoots)
           updateNamedRoot(frame, rec, arrival);
-        if (const CachedDbgAssign *a = cachedDbgAssign(rec)) {
-          if (Term v = traceValue(a->value))
-            trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
-                      {}, a->isFloat, a->isPointer, a->artificial, a->type, 0,
-                      frame.traceInvocation, a->pointerLocal);
-          else if (a->pointerLocal)
-            trace.heapAliases = false;
+        if (!opts.induction) {
+          if (const CachedDbgAssign *a = cachedDbgAssign(rec)) {
+            if (Term v = traceValue(a->value))
+              trace.add(Step::Assignment, guard, a->locId, a->textId, v, a->isUnsigned, 0, nullptr,
+                        {}, a->isFloat, a->isPointer, a->artificial, a->type, 0,
+                        frame.traceInvocation, a->pointerLocal);
+            else if (a->pointerLocal)
+              trace.heapAliases = false;
+          }
         }
       }
       if (isa<PHINode>(inst))
@@ -11280,7 +11282,7 @@ private:
           }
         }
       }
-      if (opts.witness && !t.constant(c))
+      if (!opts.induction && opts.witness && !t.constant(c))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
@@ -12482,12 +12484,13 @@ private:
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
       // without the "...", but returns the same type.
-      if (opts.witness && c.getType() == callee->getReturnType())
+      if (!opts.induction && opts.witness && c.getType() == callee->getReturnType())
         trace.add(Step::Call, guard, nondet.locId, nondet.textId, v);
       return guard;
     }
     if (name == "__VERIFIER_assume") {
-      trace.add(Step::Assumption, guard, ir::location(c), ir::callArgumentText(c));
+      if (!opts.induction)
+        trace.add(Step::Assumption, guard, ir::location(c), ir::callArgumentText(c));
       Term holds = enc.isTrue(c.getArgOperand(0));
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
@@ -15099,8 +15102,9 @@ private:
                        std::string expr, unsigned index, Term violated, unsigned slot,
                        bool inserted) {
     bool viaReachError = reachError || comment == "reach_error";
-    trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
-              viaReachError ? "reach_error" : "", {}, false, slot);
+    if (!opts.induction)
+      trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
+                viaReachError ? "reach_error" : "", {}, false, slot);
     if (iterating)
       iterating->checks.push_back({slot, violated});
     if (assumingIteration && property != checks::Property::Unwinding &&
@@ -15474,7 +15478,8 @@ private:
       // array, a local whose address is taken) is an assignment to show.
       Type *ty = v->getType();
       bool isFloat = printedFloat(ty), isPointer = tracedPointer(ty);
-      if (w->getDebugLoc() && ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat || isPointer))
+      if (!opts.induction && w->getDebugLoc() &&
+          ((ty->isIntegerTy() && !ty->isIntegerTy(1)) || isFloat || isPointer))
         if (const NamedObject *var = namedObject(w->getPointerOperand())) {
           uint64_t size = 0;
           if (auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(w->getPointerOperand(), 0)))
@@ -15536,7 +15541,8 @@ private:
   // Records, for the counterexample, the source name of the object p starts.
   void nameObject(Term p, walker::ObjectName name) {
     if (const APInt *id = t.constant(mem.object(p)))
-      trace.nameObject(id->getZExtValue(), std::move(name));
+      if (!opts.induction)
+        trace.nameObject(id->getZExtValue(), std::move(name));
   }
 
   struct NamedObject {
