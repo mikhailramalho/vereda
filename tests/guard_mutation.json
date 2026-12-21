@@ -23,7 +23,7 @@
   {
     "name": "ignore-return-roots",
     "file": "src/analysis/writes.cpp",
-    "anchor": "writes.unknown = !returns(*call, roots);",
+    "anchor": "writes.unknown = !returns(*call, roots) && !resolveWithPointsTo(v);",
     "replacement": "continue;",
     "test": "tests/vereda/kinduction_header_return_union_false.c"
   },
@@ -51,7 +51,7 @@
   {
     "name": "call-refusal-07",
     "file": "src/walker/walker.cpp",
-    "anchor": "        throw Unsupported(\"k-induction with allocation in the loop or its calls: \" +\n                          f.getName().str() + \": \" + i.getName().str());",
+    "anchor": "          throw Unsupported(\"k-induction with allocation in the loop or its calls: \" +\n                            f.getName().str() + \": \" + i.getName().str());",
     "replacement": "        (void)0;",
     "test": "tests/vereda/kinduction_loop_alloca_unknown.c"
   },
@@ -489,7 +489,7 @@
     "file": "src/walker/walker.cpp",
     "anchor": "return a && body && a->isStaticAlloca() &&\n               analysis::framePrivateLocal(a);",
     "replacement": "return a && body && a->isStaticAlloca();",
-    "test": "tests/vereda/kinduction_callee_local_address_false.c",
+    "test": "tests/vereda/kinduction_callee_captured_varargs_unknown.c",
     "baseline": "UNKNOWN"
   },
   {

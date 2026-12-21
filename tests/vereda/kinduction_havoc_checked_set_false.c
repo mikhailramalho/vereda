@@ -1,5 +1,6 @@
 // RUN: --k-induction -m32 --max-k-step 6 --property unreach-call --witness -
 // RUN: --k-induction -m64 --max-k-step 6 --property unreach-call --witness -
+// EXPECT: Checking base bound k = 5 before resuming memory induction
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: in pointer set @a @b
 // EXPECT: entry_type: "violation_sequence"

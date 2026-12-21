@@ -86,17 +86,21 @@ class Configurations(unittest.TestCase):
             old = tempfile.tempdir
             tempfile.tempdir = root
             try:
-                live, dead = (Path(root, f"vereda-py-1-{n}") for n in "ab")
-                for d in (live, dead):
+                live, dead, young = (Path(root, f"vereda-py-1-{n}") for n in "abc")
+                for d in (live, dead, young):
                     d.mkdir()
                     (d / frontend.LOCK).touch()
+                for d in (live, dead):
+                    os.utime(d, (0, time.time() - 120))
                 # A process id can be missing (another namespace) while the
-                # run lives; only the lock tells.
+                # run lives; only the lock tells. A new run's lock file
+                # exists before its lock does.
                 with open(live / frontend.LOCK, "rb") as held:
                     fcntl.flock(held, fcntl.LOCK_EX)
                     frontend.remove_stale_temporaries()
                 self.assertTrue(live.exists())
                 self.assertFalse(dead.exists())
+                self.assertTrue(young.exists())
             finally:
                 tempfile.tempdir = old
 

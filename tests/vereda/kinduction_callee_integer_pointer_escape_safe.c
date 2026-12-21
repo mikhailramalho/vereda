@@ -1,9 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp -m32 --k-induction --max-k-step 8
 // RUN: --property-file %S/properties/unreach-call.prp -m64 --k-induction --max-k-step 8
-// A bounded inttoptr result must itself pass capture tracking.
-// EXPECT: k-induction with allocation in the loop or its calls
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// A captured bounded inttoptr result is modeled by the callee stack summary.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned char state = 3;

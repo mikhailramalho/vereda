@@ -1,6 +1,6 @@
 // RUN: --incremental-bmc --max-k-step 3 --no-summarize-array-loops
 // EXPECT: Resuming main
-// EXPECT: 5 symbols, peak memory
+// EXPECT: 5 symbols,.*peak memory
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);

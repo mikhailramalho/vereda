@@ -1,8 +1,9 @@
 // RUN: --property-file %S/properties/termination.prp --max-k-step 3 -m64
 // RUN: --property-file %S/properties/termination.prp --max-k-step 3 -m32
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
-// A volatile slot retains the existing unsupported summary fallback.
+// EXPECT: ^TRUE$
+// EXPECT-NOT: ^UNKNOWN$
+// PointsTo confines the indirect write to a; the volatile saved slot itself
+// remains unchanged, so the inner loop is unreachable after the write.
 extern unsigned __VERIFIER_nondet_uint(void);
 static int *volatile saved;
 int main(void) {

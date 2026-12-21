@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Check isolated guard mutations. Logs and the disposable copy live under the build directory.
 
-Positional names select a subset. --ci requires a false proof on every RUN
-of each negative test with a pinned baseline. Other rows are research gaps.
+Positional names select a subset. --ci requires SUCCESSFUL on every RUN
+of each test with a pinned baseline: a false proof for a negative test, or a
+lost refusal for an admission test. Other rows are exploratory.
 The default run exits nonzero for surviving mutations and invalid experiments.
 """
 import argparse
@@ -60,7 +61,7 @@ def main():
         entries = [e for e in entries if "baseline" in e]
         if not entries:
             parser.error("no CI mutations")
-        print(f"{len(names) - len(entries)} exploratory rows outside the false-proof gate")
+        print(f"{len(names) - len(entries)} exploratory rows outside the pinned guard checks")
     else:
         entries = [e for e in entries if not args.names or e["name"] in args.names]
     work = args.work.resolve()

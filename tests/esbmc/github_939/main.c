@@ -5636,6 +5636,5 @@ QM_det(GEN M)
 // Imported from ESBMC regression/esbmc/github_939
 // Needs: REQUIRES arch_x86
 // RUN: --function det2 --incremental-bmc
-// MODE: FUTURE
+// MODE: CORE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <numeric>
 #include <map>
+#include <mutex>
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
@@ -16,9 +17,89 @@ using Ref = Terms::Ref;
 
 static const APInt False(1, 0), True(1, 1);
 
+namespace {
+struct LayoutBackend {
+  Terms::LayoutValidator validate;
+  std::vector<Terms *> terms;
+};
+struct LayoutRegistry {
+  std::mutex mutex;
+  std::map<camada::SMTSolver *, LayoutBackend> backends;
+};
+LayoutRegistry &layoutRegistry() {
+  static LayoutRegistry registry;
+  return registry;
+}
+}
+
 Terms::Terms(camada::SMTSolver &s)
     : s(s), nodeCache(NodeCacheSize), bools{Ref(s.mkBool(false)), Ref(s.mkBool(true))},
-      entailPairCache(EntailPairCacheSize) {}
+      entailPairCache(EntailPairCacheSize) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    it->second.terms.push_back(this);
+}
+
+Terms::~Terms() {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    std::erase(it->second.terms, this);
+}
+
+void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (!validate)
+    registry.backends.erase(&s);
+  else
+    registry.backends[&s].validate = std::move(validate);
+}
+
+bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
+  LayoutBackend backend;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    auto it = registry.backends.find(&s);
+    if (it == registry.backends.end()) return false;
+    backend.validate = it->second.validate;
+    for (Terms *t : it->second.terms)
+      if (!t->pendingSeparations.empty() && !t->eagerSeparations)
+        backend.terms.push_back(t);
+  }
+  // A refinement invalidates this model. Recheck before visiting another
+  // term builder sharing the backend.
+  for (Terms *t : backend.terms)
+    if (backend.validate(*t)) return true;
+  return false;
+}
+
+bool Terms::deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd) {
+  if (isFalse(guard)) return true;
+  if (eagerSeparations) return false;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    if (!registry.backends.contains(&s)) return false;
+  }
+  pendingSeparations.push_back({guard, begin, end, otherBegin, otherEnd});
+  ++epoch;
+  return true;
+}
+
+Terms::Ref Terms::separationConstraint(const Separation &p) {
+  return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
+}
+
+void Terms::flushSeparations() {
+  if (eagerSeparations) return;
+  eagerSeparations = true;
+  if (!pendingSeparations.empty()) publishLayout();
+  for (const Separation &p : pendingSeparations)
+    addLayout(separationConstraint(p));
+}
 
 uint32_t Terms::hashKey(const Key &k) {
   auto mix = [](uint64_t x) -> uint64_t {
@@ -231,13 +312,16 @@ Terms::ConstraintMark Terms::markConstraints() {
   // the scope boundary, even if the suffix first observes its address.
   publishLayout();
   s.push();
-  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation};
+  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
+          pendingSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  pendingSeparations.resize(mark.separations);
+  eagerSeparations = mark.eagerSeparations;
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
     auto key = pinnedSelectOrder.back();
     pinnedSelectOrder.pop_back();
@@ -1151,7 +1235,6 @@ camada::SMTExprRef Terms::build(const Node &n) {
   case Op::Ite: return s.mkIte(a, b, c);
   case Op::UAddO: return s.mkBVUAddOverflow(a, b);
   case Op::SAddO: return s.mkBVSAddOverflow(a, b);
-  case Op::USubO: return s.mkBVUSubOverflow(a, b);
   case Op::SSubO: return s.mkBVSSubOverflow(a, b);
   case Op::UMulO: return s.mkBVUMulOverflow(a, b);
   case Op::SMulO: return s.mkBVSMulOverflow(a, b);
@@ -1967,6 +2050,29 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
   }
 }
 
+// A chain of exits may differ only outside the bits being read. Follow at
+// most one nonconstant arm per choice, without distributing the operation
+// over the DAG. Bound the work even when every new exit reads the chain.
+template <typename Project>
+Ref Terms::constantProjection(const Node &root, Project project) {
+  const Node *n = &root;
+  std::optional<APInt> bits;
+  for (unsigned depth = 0; depth < 512 && n && n->op == Op::Ite; ++depth) {
+    const APInt *b = constant(n->b), *c = constant(n->c);
+    if (!b && !c)
+      return {};
+    APInt value = project(b ? *b : *c);
+    if (!bits)
+      bits = std::move(value);
+    else if (*bits != value)
+      return {};
+    if (b && c)
+      return project(*c) == *bits ? bv(*bits) : Ref{};
+    n = node(b ? n->c : n->b);
+  }
+  return {};
+}
+
 Ref Terms::bvand(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -1979,15 +2085,21 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (a == b) return a;
     if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
       continue;
-    // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
-    // zext(e) are zero: a mask after a mask still folds (#708).
-    if (const APInt *c = ca ? ca : cb)
-      if (const Node *z = node(ca ? b : a); z && z->op == Op::ZExt)
-        return zext(bvand(z->a, bv(c->trunc(z->a.width()))), z->x);
-    // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
-    if (const APInt *mask = ca ? ca : cb; mask && mask->isMask()) {
-      unsigned k = mask->countr_one();
-      return zext(extract(ca ? b : a, k - 1, 0), a.width() - k);
+    if (const APInt *mask = ca ? ca : cb) {
+      const Ref &x = ca ? b : a;
+      const Node *n = node(x);
+      // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
+      // zext(e) are zero: a mask after a mask still folds (#708).
+      if (n && n->op == Op::ZExt)
+        return zext(bvand(n->a, bv(mask->trunc(n->a.width()))), n->x);
+      // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
+      if (mask->isMask()) {
+        unsigned k = mask->countr_one();
+        return zext(extract(x, k - 1, 0), a.width() - k);
+      }
+      if (n && n->op == Op::Ite)
+        if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
+          return v;
     }
     return makeComm(Op::BVAnd, a, b);
   }
@@ -2138,8 +2250,15 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
       switch (n->op) {
       case Op::Ite: {
         const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
-          return {};
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
+          Ref v = constantProjection(*n, [&](const APInt &a) {
+            return a.extractBits(h - l + 1, l);
+          });
+          if (!v || (found && found != v))
+            return {};
+          found = v;
+          break;
+        }
         uint64_t slice = (uint64_t(h) << 32) | l;
         if (!seen.insert({e.id(), slice}).second)
           break;
@@ -2198,11 +2317,14 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         // A field that is constant on both sides of a choice of structs, as
         // the pointer of { ptr, i64 } joined where only the i64 is not: the
         // pointer stays a choice of known objects, not one read from memory.
-        // Not through a side that is a choice too, which would walk a chain
-        // of joins again at every extract.
+        // For nested choices only try the bounded constant projection.
         const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
+          if (constant(n->b) || constant(n->c))
+            if (Ref v = extractConst(a, hi, lo))
+              return v;
           break;
+        }
         // A projected pointer choice must expose its symbolic offsets too,
         // so range queries and finite-domain loads still see those offsets.
         // As in advancePointer, only immediate small object/offset pairs.
@@ -2287,6 +2409,12 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   if (const APInt *ca = constant(a)) return bv(ca->sext(ca->getBitWidth() + n));
   if (Ref r = lift(a, [&](const Ref &x) { return sext(x, n); }))
     return r;
+  if (const Node *z = node(a)) {
+    if (z->op == Op::SExt)
+      return sext(z->a, z->x + n);
+    if (z->op == Op::ZExt && z->x >= 1)
+      return zext(z->a, z->x + n);
+  }
   return make({Op::SExt, a, {}, {}, n});
 }
 
@@ -2348,13 +2476,28 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       if (ba == bb)
         return boolean(oa == ob);
       const Node *na = node(a), *nb = node(b);
-      if (na && nb && na->op == Op::Sub && nb->op == Op::Sub && na->b == nb->b)
-        if (const APInt *c1 = constant(na->a), *c2 = constant(nb->a); c1 && c2)
-          return boolean(*c1 == *c2);
+      if (na && nb) {
+        if (na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x)
+          return eq(na->a, nb->a);
+        if (na->op == Op::SExt && nb->op == Op::SExt && na->x == nb->x)
+          return eq(na->a, nb->a);
+        if (na->op == Op::Sub && nb->op == Op::Sub && na->b == nb->b)
+          if (const APInt *c1 = constant(na->a), *c2 = constant(nb->a); c1 && c2)
+            return boolean(*c1 == *c2);
+      }
     }
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
     if (c) {
+      // Reject constants outside the image of the extension. For values
+      // in range keep the shared extended operand. Narrowing equality to
+      // the extracted bits can make the solver rebuild the same test.
+      if (const Node *nx = node(x)) {
+        const APInt &cv = *constant(*c);
+        if ((nx->op == Op::ZExt && cv.getActiveBits() > nx->a.width()) ||
+            (nx->op == Op::SExt && !cv.isSignedIntN(nx->a.width())))
+          return boolean(false);
+      }
       const Node *choice = node(x);
       const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
       const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
@@ -2440,6 +2583,20 @@ Ref Terms::ult(const Ref &a, const Ref &b) {
   // Nothing is below the least value or above the greatest, here and in
   // ule, slt and sle: x >= g with g a global still zero when loaded is true.
   if ((cb && cb->isZero()) || (ca && ca->isAllOnes())) return boolean(false);
+  const Node *na = node(a), *nb = node(b);
+  if (na && na->op == Op::ZExt) {
+    if (nb && nb->op == Op::ZExt && na->x == nb->x)
+      return ult(na->a, nb->a);
+    if (cb) {
+      unsigned w = na->a.width();
+      if (cb->getActiveBits() > w) return boolean(true);
+      return ult(na->a, bv(cb->trunc(w)));
+    }
+  } else if (ca && nb && nb->op == Op::ZExt) {
+    unsigned w = nb->a.width();
+    if (ca->getActiveBits() > w) return boolean(false);
+    return ult(bv(ca->trunc(w)), nb->a);
+  }
   if (int o = order(a, b, false, false); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Ult, a, b)) return r;
   return make({Op::Ult, a, b});
@@ -2450,6 +2607,20 @@ Ref Terms::ule(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(true);
   if ((ca && ca->isZero()) || (cb && cb->isAllOnes())) return boolean(true);
+  const Node *na = node(a), *nb = node(b);
+  if (na && na->op == Op::ZExt) {
+    if (nb && nb->op == Op::ZExt && na->x == nb->x)
+      return ule(na->a, nb->a);
+    if (cb) {
+      unsigned w = na->a.width();
+      if (cb->getActiveBits() > w) return boolean(true);
+      return ule(na->a, bv(cb->trunc(w)));
+    }
+  } else if (ca && nb && nb->op == Op::ZExt) {
+    unsigned w = nb->a.width();
+    if (ca->getActiveBits() > w) return boolean(false);
+    return ule(bv(ca->trunc(w)), nb->a);
+  }
   if (int o = order(a, b, true, false); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Ule, a, b)) return r;
   return make({Op::Ule, a, b});
@@ -2460,6 +2631,22 @@ Ref Terms::slt(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(false);
   if ((cb && cb->isMinSignedValue()) || (ca && ca->isMaxSignedValue())) return boolean(false);
+  const Node *na = node(a), *nb = node(b);
+  if (na && na->op == Op::SExt) {
+    if (nb && nb->op == Op::SExt && na->x == nb->x)
+      return slt(na->a, nb->a);
+    if (cb) {
+      unsigned w = na->a.width();
+      if (!cb->isSignedIntN(w)) return boolean(cb->isNonNegative());
+      return slt(na->a, bv(cb->trunc(w)));
+    }
+  } else if (ca && nb && nb->op == Op::SExt) {
+    unsigned w = nb->a.width();
+    if (!ca->isSignedIntN(w)) return boolean(ca->isNegative());
+    return slt(bv(ca->trunc(w)), nb->a);
+  } else if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x && na->x >= 1) {
+    return ult(na->a, nb->a);
+  }
   if (int o = order(a, b, false, true); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Slt, a, b)) return r;
   return make({Op::Slt, a, b});
@@ -2470,6 +2657,22 @@ Ref Terms::sle(const Ref &a, const Ref &b) {
     return r;
   if (a == b) return boolean(true);
   if ((ca && ca->isMinSignedValue()) || (cb && cb->isMaxSignedValue())) return boolean(true);
+  const Node *na = node(a), *nb = node(b);
+  if (na && na->op == Op::SExt) {
+    if (nb && nb->op == Op::SExt && na->x == nb->x)
+      return sle(na->a, nb->a);
+    if (cb) {
+      unsigned w = na->a.width();
+      if (!cb->isSignedIntN(w)) return boolean(cb->isNonNegative());
+      return sle(na->a, bv(cb->trunc(w)));
+    }
+  } else if (ca && nb && nb->op == Op::SExt) {
+    unsigned w = nb->a.width();
+    if (!ca->isSignedIntN(w)) return boolean(ca->isNegative());
+    return sle(bv(ca->trunc(w)), nb->a);
+  } else if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x && na->x >= 1) {
+    return ule(na->a, nb->a);
+  }
   if (int o = order(a, b, true, true); o >= 0) return boolean(o);
   if (Ref r = pushed(Op::Sle, a, b)) return r;
   return make({Op::Sle, a, b});
@@ -2864,36 +3067,107 @@ Ref Terms::choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms) {
   return r;
 }
 
+Ref Terms::addCarry(const Ref &a, const Ref &b) {
+  bool o;
+  FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  return makeComm(Op::UAddO, a, b);
+}
+
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  if (const APInt *c = ca ? ca : cb) {
+    if (c->isZero())
+      return boolean(false);
+    const Ref &x = ca ? b : a;
+    return ugt(x, bv(APInt::getMaxValue(x.width()) - *c));
+  }
+  const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x >= 1 && nb->x >= 1)
+    return boolean(false);
   return makeComm(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
-  if ((ca && ca->isZero()) || (cb && cb->isZero()))
+  if (const APInt *c = ca ? ca : cb) {
+    if (c->isZero())
+      return boolean(false);
+    const Ref &x = ca ? b : a;
+    unsigned w = x.width();
+    if (c->isStrictlyPositive())
+      return sgt(x, bv(APInt::getSignedMaxValue(w) - *c));
+    return slt(x, bv(APInt::getSignedMinValue(w) - *c));
+  }
+  const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt && na->x >= 1 && nb->x >= 1)
     return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
-  bool o;
-  FOLD2(((void)ca->usub_ov(*cb, o), boolean(o)))
-  return make({Op::USubO, a, b});
+  return ult(a, b);
 }
 Ref Terms::ssubo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->ssub_ov(*cb, o), boolean(o)))
+  if (a == b)
+    return boolean(false);
+  unsigned w = a.width();
+  if (cb) {
+    if (cb->isZero())
+      return boolean(false);
+    if (cb->isStrictlyPositive())
+      return slt(a, bv(APInt::getSignedMinValue(w) + *cb));
+    return sgt(a, bv(APInt::getSignedMaxValue(w) + *cb));
+  }
+  if (ca) {
+    if (ca->isNonNegative())
+      return slt(b, bv(*ca - APInt::getSignedMaxValue(w)));
+    return sgt(b, bv(*ca - APInt::getSignedMinValue(w)));
+  }
+  const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt && na->x >= 1 && nb->x >= 1)
+    return boolean(false);
   return make({Op::SSubO, a, b});
 }
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
+  if (const APInt *c = ca ? ca : cb) {
+    if (c->ule(1))
+      return boolean(false);
+    const Ref &x = ca ? b : a;
+    return ugt(x, bv(APInt::getMaxValue(x.width()).udiv(*c)));
+  }
+  const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
+      na->a.width() + nb->a.width() <= a.width())
+    return boolean(false);
   return makeComm(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
+  if (const APInt *c = ca ? ca : cb) {
+    if (c->isZero())
+      return boolean(false);
+    const Ref &x = ca ? b : a;
+    unsigned w = x.width();
+    APInt smin = APInt::getSignedMinValue(w);
+    // Check -1 before +1: at width 1, bit pattern 1 is -1 (INT_MIN).
+    if (c->isAllOnes())
+      return eq(x, bv(smin));
+    if (c->isOne())
+      return boolean(false);
+    APInt smax = APInt::getSignedMaxValue(w);
+    if (c->isStrictlyPositive())
+      return lor(slt(x, bv(smin.sdiv(*c))), sgt(x, bv(smax.sdiv(*c))));
+    return lor(slt(x, bv(smax.sdiv(*c))), sgt(x, bv(smin.sdiv(*c))));
+  }
+  const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt &&
+      na->a.width() + nb->a.width() <= a.width())
+    return boolean(false);
   return makeComm(Op::SMulO, a, b);
 }
 #undef FOLD2
@@ -3235,7 +3509,6 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   case Op::Ite: return ite(a, b, c);
   case Op::UAddO: return uaddo(a, b);
   case Op::SAddO: return saddo(a, b);
-  case Op::USubO: return usubo(a, b);
   case Op::SSubO: return ssubo(a, b);
   case Op::UMulO: return umulo(a, b);
   case Op::SMulO: return smulo(a, b);
@@ -3961,8 +4234,8 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
     return; // Disequality alone has no direction.
   }
   bool sign = n.op == Op::Slt || n.op == Op::Sle;
-  bool strict = n.op == Op::Ult || n.op == Op::Slt || n.op == Op::USubO;
-  if (!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::USubO)
+  bool strict = n.op == Op::Ult || n.op == Op::Slt;
+  if (!sign && n.op != Op::Ult && n.op != Op::Ule)
     return;
   // !(a < b) means b <= a; !(a <= b) means b < a.
   edge(sign ? relations.signedEdges : relations.unsignedEdges,
@@ -4023,8 +4296,8 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
     return -1;
   }
   bool sign = n->op == Op::Slt || n->op == Op::Sle;
-  bool strict = n->op == Op::Ult || n->op == Op::Slt || n->op == Op::USubO;
-  if (!sign && n->op != Op::Ult && n->op != Op::Ule && n->op != Op::USubO)
+  bool strict = n->op == Op::Ult || n->op == Op::Slt;
+  if (!sign && n->op != Op::Ult && n->op != Op::Ule)
     return -1;
   const auto &edges = sign ? relations.signedEdges : relations.unsignedEdges;
   if (reaches(edges, n->a, n->b, strict))
@@ -4106,8 +4379,6 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       restrict(sle(a, b), SLess | Equal);
       restrict(slt(b, a), SGreater);
       restrict(sle(b, a), SGreater | Equal);
-      restrict(usubo(a, b), ULess);
-      restrict(usubo(b, a), UGreater);
     }
     return possible ? possible : All;
   };
@@ -4198,25 +4469,14 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
     return -1;
   }
   case Op::UAddO:
-  case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
     if (n->op == Op::UAddO)
       if (int d = relation(UGreater); d >= 0)
         return d;
-    // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
-    // facts without resetting this decision's shared work budget.
-    if (n->op == Op::USubO && truth) {
-      if (int d = decided(ult(n->a, n->b), known, truth, depth + 1); d >= 0)
-        return d;
-      if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
-        return !d;
-    }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)
       return -1;
-    if (n->op == Op::USubO)
-      return x->lo >= y->hi ? 0 : -1;
     U hi = n->op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi;
     return hi <= umax(n->a.width()) ? 0 : -1;
   }
@@ -4548,7 +4808,6 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
   case Op::Sle:
   case Op::UAddO:
   case Op::SAddO:
-  case Op::USubO:
   case Op::SSubO:
   case Op::UMulO:
   case Op::SMulO:
@@ -4745,7 +5004,6 @@ uint32_t Terms::youngestDecision(const Ref &e) {
     case Op::Sle:
     case Op::UAddO:
     case Op::SAddO:
-    case Op::USubO:
     case Op::SSubO:
     case Op::UMulO:
     case Op::SMulO:
@@ -4875,6 +5133,10 @@ Ref Terms::store(const Ref &array, const Ref &index, const Ref &value) {
   // value they already hold, so that array stays constant.
   if (auto it = filled.find(array.id()); it != filled.end() && it->second.second == value)
     return array;
+  if (const Node *vn = node(value); vn && vn->op == Op::Select && vn->a == array && vn->b == index)
+    return array;
+  if (const Node *an = node(array); an && an->op == Op::Store && an->b == index)
+    return store(an->a, index, value);
   return make({Op::Store, array, index, value});
 }
 

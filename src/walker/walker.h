@@ -120,6 +120,13 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &cand
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &terms);
 
+// One private bug probe. Each floating input receives this value and each
+// integer input receives zero. All copies of Options report to the same trial.
+struct FloatProbe {
+  const llvm::APFloat &value;
+  bool used = false;
+};
+
 struct Options {
 
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable
@@ -199,8 +206,7 @@ struct Options {
   bool *checkedLassoIncomplete = nullptr;
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
-  // A private reachable bug probe: repeat one exact FP value, integers zero.
-  const llvm::APFloat *floatInput = nullptr;
+  FloatProbe *floatProbe = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
   analysis::WitnessRanges *witnessRanges = nullptr;

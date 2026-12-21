@@ -3,7 +3,8 @@
 // pointer-width offset. Memory is one byte array indexed by that pointer,
 // plus a provenance array giving, per byte, the object of a stored pointer.
 // Fresh ranges are disjoint, with a bump chain when order is unobserved
-// and every observable order admitted otherwise. Addresses matter for ptrtoint,
+// and every observable order admitted otherwise. Reused heap and stack
+// extents instead exclude live objects. Addresses matter for ptrtoint,
 // inttoptr, ordered pointer comparison and comparison with a pointer outside
 // the program. Layout constraints hold only on paths where the object
 // exists.
@@ -175,6 +176,7 @@ public:
     FreeOrderState freeOrder;
     bool orderInitialized = false;
     bool flexibleOrder = false;
+    bool reserveLastPage = true;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     llvm::DenseSet<uint64_t> sizeRows;
@@ -219,10 +221,12 @@ public:
   // whose new extent misses all live objects. In that mode a
   // heap allocation records its live start in the state, unless the
   // threaded walker supplies a reuse predicate bound by the SC schedule.
+  // freshStack keeps implicit argument storage in the ordinary placement
+  // chain while still retaining its state for stack overlap checks.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, State *freed = nullptr,
-                              encode::Term scheduledReuse = {});
+                              encode::Term scheduledReuse = {}, bool freshStack = false);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -234,10 +238,22 @@ public:
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
   bool reuseFreed = false;
+  // Arbitrary-state walks admitting captured callee locals also admit stack
+  // address reuse. Identities remain fresh even when physical extents overlap
+  // expired stack storage. allocate receives that path's lifetime state.
+  bool reuseStack = false;
+  // A replacement can be reached through a saved address only after an
+  // exposed local ends, or from a captured generation in an arbitrary header.
+  bool exposeReusedStack = false;
+  bool stackMayHaveExpired() const { return expiredStack; }
   // The next allocate() makes an object whose address the program can observe
   // (relative order, or adjacency to another object's one-past address): the
   // walker's static over-approximation. Reset by allocate().
   bool observing = false;
+  // Reserve the last page of the address space (for error pointers such as
+  // ERR_PTR / MAP_FAILED). Set to false by the walker when the module cannot
+  // observe the last page, keeping the gapped chain free of last-page bounds.
+  bool reserveLastPage = true;
   // Some object made so far is observed.
   bool anyObserved = false;
   // Observed objects take any disjoint order and may meet at one past; set
@@ -457,9 +473,13 @@ public:
                    unsigned sites, bool releases, llvm::ArrayRef<encode::Term> slots = {},
                    llvm::ArrayRef<HeaderRange> ranges = {},
                    llvm::ArrayRef<HeaderStore> stores = {},
-                   llvm::ArrayRef<encode::Term> callSources = {});
+                   llvm::ArrayRef<encode::Term> callSources = {}, unsigned stackSites = 0);
   encode::Term headerPointer();
+  // Forget summary contents before a bulk observation. Bytes and provenance
+  // may describe any generation; concrete object contents remain intact.
+  void havocHistory(State &st, llvm::ArrayRef<unsigned> partitions);
   bool hasHistory() const { return !history.empty(); }
+  size_t historyCount() const { return history.size(); }
   encode::Term historical(encode::Term p);
   encode::Term historicalLeak();
   // The constant globals p may point into, each with where it does: a write
@@ -542,14 +562,17 @@ public:
                   llvm::ArrayRef<encode::Term> stackRoots);
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
-  encode::Term untracked(const LeakGraph &graph);
+  // ExistsLeak is only for a positive query with fresh existential
+  // auxiliaries. Its model need not label every unreachable node as such.
+  enum class LeakQuery { ExactReachability, ExistsLeak };
+  encode::Term untracked(const LeakGraph &graph, LeakQuery query = LeakQuery::ExactReachability);
   // Ends the life of the object p points into, as free(p) does.
   void free(State &st, encode::Term p);
   // Where p points into a local whose life ended (setLive); locals gets
   // the locals it may point into.
   encode::Term expired(const State &st, encode::Term p, std::vector<uint64_t> &locals);
   // Starts or ends the life of the local p points into (llvm.lifetime).
-  void setLive(State &st, encode::Term p, bool live);
+  void setLive(State &st, encode::Term p, bool live, bool stackLifetime = true);
   // Where an access of n bytes at p does not fit in the object p points
   // into: never object 0 (null, or memory outside the program), an unchecked
   // one, the exposed objects a pointer read from memory with no known
@@ -770,6 +793,10 @@ private:
     bool possiblyFreed = false;
     // A reused range can extend beyond the original request.
     encode::Term reused;
+    // Stack lifetime snapshot at allocation. Deferred placements can be
+    // observed in either order; the newer allocation decides overlap.
+    encode::Term allocationDead;
+    unsigned allocationDeadThrough = 0;
     llvm::Type *rootType = nullptr;
     const llvm::DIType *rootDebugType = nullptr;
     // Its order and adjacency are observable (observing).
@@ -787,6 +814,8 @@ private:
   const llvm::DataLayout &dl;
   unsigned ptrBits;
   std::vector<Object> objects; // index = object id; 0 is null
+  bool expiredStack = false;
+  bool expiredExposedStack = false;
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes

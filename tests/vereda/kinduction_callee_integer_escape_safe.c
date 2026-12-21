@@ -1,10 +1,8 @@
 // RUN: --property-file %S/properties/unreach-call.prp -m32 --k-induction --max-k-step 8
 // RUN: --property-file %S/properties/unreach-call.prp -m64 --k-induction --max-k-step 8
-// Storing the address-bearing integer must still refuse the step.
-// EXPECT: k-induction with allocation in the loop or its calls
-// EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT-NOT: VERIFICATION SUCCESSFUL
-// EXPECT-NOT: Proved by k-induction
+// Captured integer addresses use fresh identities and reusable stack extents.
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 unsigned char state = 3;

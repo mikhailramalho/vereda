@@ -16,5 +16,5 @@ for bits in (32, 64):
         folded = "(assert false)" in result.stdout
         assert folded == (kind == "safe"), result.stdout + result.stderr
         if kind == "false":
-            assert "bvusubo" in result.stdout, result.stdout
+            assert "bvult" in result.stdout, result.stdout
             assert "bvssubo" in result.stdout, result.stdout

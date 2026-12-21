@@ -112,6 +112,7 @@ public:
     return {};
   }
   explicit Terms(camada::SMTSolver &s);
+  ~Terms();
   Terms(const Terms &) = delete; // its terms point into it
   camada::SMTSolver &solver() { return s; }
   // Adds a global constraint to the solver and advances constraintsEpoch()
@@ -132,6 +133,8 @@ public:
   struct ConstraintMark {
     size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
+    size_t separations;
+    bool eagerSeparations;
   };
   ConstraintMark markConstraints();
   void rollbackConstraints(ConstraintMark mark);
@@ -144,6 +147,19 @@ public:
       layoutBases.insert(base.id());
   }
   void addLayout(Ref constraint);
+  struct Separation {
+    Ref guard, begin, end, otherBegin, otherEnd;
+  };
+  // Backends accepting deferred separations validate every SAT model before
+  // publishing it. Other backends retain eager constraints.
+  using LayoutValidator = std::function<bool(Terms &)>;
+  static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
+  static bool refineSolverLayouts(camada::SMTSolver &);
+  bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
+  llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
+  bool separationsEager() const { return eagerSeparations; }
+  Ref separationConstraint(const Separation &);
+  void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
   void setChainOrder(Ref lit, std::function<void()> release,
@@ -224,6 +240,7 @@ public:
   }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
+  bool hasPreservedQueryState() const { return keepQueries; }
   // Swaps the solver's instance for a fresh one over the same terms and
   // reasserts global constraints. Without force, honors preserveQueryState().
   void renew(bool force = true) {
@@ -339,6 +356,10 @@ public:
   // whose disjunction holds: groups arms with the same value and uses the
   // first arm's value as the default else arm.
   Ref choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms);
+
+  // Unsigned carry when the sum itself is also constrained. Keep the
+  // adder shared with that sum even if one operand is a constant.
+  Ref addCarry(const Ref &a, const Ref &b);
 
   // Whether the operation overflows.
   Ref uaddo(const Ref &a, const Ref &b);
@@ -617,7 +638,7 @@ private:
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
-    Not, Ite, UAddO, SAddO, USubO, SSubO, UMulO, SMulO, Select, Store,
+    Not, Ite, UAddO, SAddO, SSubO, UMulO, SMulO, Select, Store,
   };
   struct Node {
     Op op;
@@ -666,6 +687,8 @@ private:
     return nodeById(e.id());
   }
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
+  template <typename Project>
+  Ref constantProjection(const Node &root, Project project);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
@@ -958,6 +981,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
+  std::vector<Separation> pendingSeparations;
+  bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;
 };
