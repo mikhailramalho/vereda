@@ -12,7 +12,7 @@ int main(void) {
   int value = __VERIFIER_nondet_int();
   __VERIFIER_assume(value == 1);
   for (unsigned i = 0; i < 1000; ++i) {
-    __VERIFIER_assume(3 * value != 0);
+    __VERIFIER_assume(3 / value != 0);
     value = -value;
   }
   return 0;

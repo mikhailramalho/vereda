@@ -116,8 +116,14 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 // (Linux's ERR_PTR, MAP_FAILED) as the first holds null: a compare with a
 // constant in either page can then tell nothing of where objects lie.
 Term Memory::belowLastPage(Term b, Term size) {
-  Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
-  return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
+  APInt topVal(ptrBits, APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1));
+  if (const APInt *cs = t.constant(size)) {
+    if (cs->ugt(topVal))
+      return t.boolean(false);
+    return t.ule(b, t.bv(topVal - *cs));
+  }
+  Term top = t.bv(topVal);
+  return t.land(t.ule(size, top), t.ule(b, t.sub(top, size)));
 }
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
