@@ -12301,7 +12301,8 @@ private:
             guard, t.lor(t.decide(sum, {}) == 0 ? t.boolean(false) : sum, // the ranges fit
                          t.land(into, t.saddo(mem.offset(p), t.add(a, b)))));
         if (!t.isFalse(violated))
-          assertion(c.getDebugLoc() || !site ? c : *site, violated,
+          assertion(c.getDebugLoc() || !site ? c : *site,
+                    t.land(guard, enc.assuming(t.given(violated, guard, true))),
                     "array bounds violated: pointer arithmetic overflow", "", nullptr,
                     checks::Property::ArrayBounds);
       }
@@ -12334,6 +12335,8 @@ private:
       Term p = enc.value(c.getArgOperand(0)), length = enc.value(c.getArgOperand(2));
       unsigned kind = cast<ConstantInt>(c.getArgOperand(3))->getZExtValue();
       Term touched = t.lnot(t.eq(length, t.bv(0, length.width())));
+      if (t.isFalse(touched))
+        return guard;
       // Path facts discharge repeated null tests. Memory::side consults the
       // same facts when selecting the live arm of a nullable pointer.
       Term null = cast<ConstantInt>(c.getArgOperand(1))->isOne()
@@ -12350,12 +12353,12 @@ private:
         holds = t.lnot(null);
       }
       if (!t.isFalse(freed)) {
-        assertion(at, t.land(guard, freed), "dereference failure: invalidated dynamic object",
+        assertion(at, t.land(guard, enc.assuming(t.given(freed, guard, true))), "dereference failure: invalidated dynamic object",
                   "", &freedCheck[kind], checks::Property::UseAfterFree);
         holds = t.land(holds, t.lnot(freed));
       }
       if (!t.isFalse(invalid)) {
-        assertion(at, t.land(guard, invalid), "dereference failure: invalid pointer", "",
+        assertion(at, t.land(guard, enc.assuming(t.given(invalid, guard, true))), "dereference failure: invalid pointer", "",
                   &invalidCheck[kind], checks::Property::InvalidPointer);
         holds = t.land(holds, t.lnot(invalid));
       }
@@ -14407,13 +14410,17 @@ private:
   // precondition would prune paths.
   void storeChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
                    const memory::State &st, bool checkWrites = true) {
+    if (t.isFalse(guard))
+      return;
     if (checkWrites)
       writes(inst, guard, p);
     if (!accessChecked())
       return;
+    // Keep the check slot even when path facts prove it safe. Folding before
+    // the emission test would renumber subsequent properties.
     Term null = t.land(guard, mem.equal(p, mem.null()));
     if (!t.isFalse(null))
-      assertion(inst, null, "dereference failure: NULL pointer", "", &nullCheck[0],
+      assertion(inst, t.land(guard, enc.assuming(t.given(null, guard, true))), "dereference failure: NULL pointer", "", &nullCheck[0],
                 checks::Property::NullDereference);
     readChecks(inst, guard, p, n, st);
   }
@@ -14421,15 +14428,15 @@ private:
   // storeChecks' checks of a read of n bytes at p, but for null and writes.
   void readChecks(const Instruction &inst, Term guard, Term p, uint64_t n,
                   const memory::State &st) {
-    if (!accessChecked())
+    if (t.isFalse(guard) || !accessChecked())
       return;
     Term freed = t.land(guard, mem.freed(st, p));
     if (!t.isFalse(freed))
-      assertion(inst, freed, "dereference failure: invalidated dynamic object", "",
+      assertion(inst, t.land(guard, enc.assuming(t.given(freed, guard, true))), "dereference failure: invalidated dynamic object", "",
                 &freedCheck[0], checks::Property::UseAfterFree);
     Term invalid = t.land(guard, mem.garbage(p));
     if (!t.isFalse(invalid))
-      assertion(inst, invalid, "dereference failure: invalid pointer", "", &invalidCheck[0],
+      assertion(inst, t.land(guard, enc.assuming(t.given(invalid, guard, true))), "dereference failure: invalid pointer", "", &invalidCheck[0],
                 checks::Property::InvalidPointer);
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
   }
@@ -15391,6 +15398,9 @@ private:
     if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
       return;
     Term n = enc.resize(len, mem.pointerBits(), false);
+    Term touched = t.lnot(t.eq(n, t.bv(0, n.width())));
+    if (t.isFalse(touched) || t.isFalse(guard))
+      return;
     Term fitsAll = t.boolean(true);
     for (const Term &p : ptrs) {
       Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
@@ -15398,10 +15408,10 @@ private:
                        t.lor(t.eq(obj, t.bv(0, obj.width())),
                              t.land(t.ule(off, size), t.ule(n, t.sub(size, off)))));
     }
-    Term violated = t.land(t.land(guard, t.lnot(t.eq(n, t.bv(0, n.width())))),
-                           t.lnot(fitsAll));
+    Term violated = t.land(t.land(guard, touched), t.lnot(fitsAll));
     if (!t.isFalse(violated))
-      assertion(c.getDebugLoc() || !site ? c : *site, violated, comment, "", nullptr, property);
+      assertion(c.getDebugLoc() || !site ? c : *site,
+                t.land(guard, enc.assuming(t.given(violated, guard, true))), comment, "", nullptr, property);
   }
 
   // memcpy, memmove and memset, as intrinsics or library calls.
