@@ -85,6 +85,7 @@ struct PointsTo::Graph {
     SmallSetVector<unsigned, 4> copies;
     SmallSetVector<unsigned, 4> objCopies;
     SmallVector<unsigned, 2> loads, stores;
+    SmallVector<uint64_t, 2> byteStores, zeroByteStores, byteLoads;
     SmallVector<std::pair<unsigned, Offsets>, 2> shifts;
     SmallVector<const CallBase *, 2> indirectCalls;
     SmallVector<std::pair<const CallBase *, unsigned>, 2> threadStarts;
@@ -101,7 +102,9 @@ struct PointsTo::Graph {
   DenseMap<const Value *, unsigned> values;
   DenseMap<const Value *, unsigned> cells;
   DenseMap<Target, unsigned> fields;
-  DenseMap<const Value *, SmallVector<unsigned, 4>> objectFields;
+  DenseMap<const Value *, SmallVector<std::pair<uint64_t, unsigned>, 4>> objectFields;
+  DenseMap<const Value *, SmallVector<std::pair<uint64_t, uint64_t>, 4>> unknownRanges;
+  DenseMap<const Value *, SmallVector<std::pair<uint64_t, uint64_t>, 4>> escapedRanges;
   DenseSet<const Value *> collapsed;
   SmallSetVector<const Function *, 16> functions;
   DenseMap<const Function *, unsigned> returns;
@@ -145,14 +148,41 @@ struct PointsTo::Graph {
     return it->second;
   }
 
+  static bool rangesOverlap(uint64_t aBegin, uint64_t aEnd, uint64_t bBegin, uint64_t bEnd) {
+    return aBegin < bEnd && bBegin < aEnd;
+  }
+
+  uint64_t fixedStoreSize(Type *ty) const {
+    if (!ty || !ty->isSized())
+      return 0;
+    TypeSize ts = dl.getTypeStoreSize(ty);
+    return ts.isScalable() ? 0 : ts.getFixedValue();
+  }
+
   unsigned field(Target at) {
     auto [it, fresh] = fields.try_emplace(at);
     if (fresh) {
       unsigned id = make();
       it->second = id;
-      objectFields[at.first].push_back(id);
+      objectFields[at.first].emplace_back(at.second, id);
       if (collapsed.contains(at.first))
         copy(cell(at.first), id);
+      if (auto ur = unknownRanges.find(at.first); ur != unknownRanges.end()) {
+        for (auto [b, e] : ur->second)
+          if (!ptrSize || at.second + ptrSize < at.second ||
+              rangesOverlap(at.second, at.second + ptrSize, b, e)) {
+            markUnknown(id);
+            break;
+          }
+      }
+      if (auto er = escapedRanges.find(at.first); er != escapedRanges.end()) {
+        for (auto [b, e] : er->second)
+          if (!ptrSize || at.second + ptrSize < at.second ||
+              rangesOverlap(at.second, at.second + ptrSize, b, e)) {
+            escapeNode(id);
+            break;
+          }
+      }
     }
     return it->second;
   }
@@ -210,6 +240,70 @@ struct PointsTo::Graph {
     pendingEscape.push_back(id);
   }
 
+  void markByteRangeUnknown(const Value *obj, uint64_t off, uint64_t sz) {
+    if (!obj || limit())
+      return;
+    if (!ptrSize || sz == 0 || off + sz < off) {
+      collapseObject(obj);
+      markUnknown(cell(obj));
+      return;
+    }
+    uint64_t end = off + sz;
+    markUnknown(cell(obj));
+    if (collapsed.contains(obj))
+      return;
+    auto &ranges = unknownRanges[obj];
+    bool covered = false;
+    for (auto [b, e] : ranges)
+      if (b <= off && end <= e) {
+        covered = true;
+        break;
+      }
+    if (!covered) {
+      if (ranges.size() >= 64) {
+        collapseObject(obj);
+        return;
+      }
+      ranges.emplace_back(off, end);
+    }
+    if (auto it = objectFields.find(obj); it != objectFields.end()) {
+      SmallVector<std::pair<uint64_t, unsigned>, 4> fs = it->second;
+      for (auto [fOff, fId] : fs)
+        if (fOff + ptrSize < fOff || rangesOverlap(fOff, fOff + ptrSize, off, end))
+          markUnknown(fId);
+    }
+  }
+
+  void escapeByteRange(const Value *obj, uint64_t off, uint64_t sz) {
+    if (!obj || limit())
+      return;
+    if (!ptrSize || sz == 0 || off + sz < off || collapsed.contains(obj)) {
+      escapeNode(cell(obj));
+      return;
+    }
+    uint64_t end = off + sz;
+    auto &ranges = escapedRanges[obj];
+    bool covered = false;
+    for (auto [b, e] : ranges)
+      if (b <= off && end <= e) {
+        covered = true;
+        break;
+      }
+    if (!covered) {
+      if (ranges.size() >= 64) {
+        escapeNode(cell(obj));
+        return;
+      }
+      ranges.emplace_back(off, end);
+    }
+    if (auto it = objectFields.find(obj); it != objectFields.end()) {
+      SmallVector<std::pair<uint64_t, unsigned>, 4> fs = it->second;
+      for (auto [fOff, fId] : fs)
+        if (fOff + ptrSize < fOff || rangesOverlap(fOff, fOff + ptrSize, off, end))
+          escapeNode(fId);
+    }
+  }
+
   void collapseObject(const Value *obj) {
     if (!obj || !collapsed.insert(obj).second || limit())
       return;
@@ -217,11 +311,13 @@ struct PointsTo::Graph {
     // Once offsets are merged, overlapping representations can be assembled
     // from different stores. Positive targets alone are no longer exhaustive.
     markUnknown(c);
+    if (escapedRanges.contains(obj))
+      escapeNode(c);
     auto it = objectFields.find(obj);
     if (it != objectFields.end()) {
-      SmallVector<unsigned, 4> fs = it->second;
-      for (unsigned f : fs)
-        copy(c, f);
+      SmallVector<std::pair<uint64_t, unsigned>, 4> fs = it->second;
+      for (auto [fOff, fId] : fs)
+        copy(c, fId);
     }
   }
 
@@ -316,9 +412,19 @@ struct PointsTo::Graph {
       return;
     }
     if (name == "memset" && call.arg_size() >= 2) {
-      invalidateBytes(value(call.getArgOperand(0)));
+      unsigned dst = value(call.getArgOperand(0));
+      uint64_t len = 0;
+      if (call.arg_size() >= 3)
+        if (auto *cl = dyn_cast<ConstantInt>(call.getArgOperand(2)))
+          if (cl->getBitWidth() <= 64)
+            len = cl->getZExtValue();
+      auto *cv = dyn_cast<ConstantInt>(call.getArgOperand(1));
+      if (cv && cv->isZero() && ptrSize && len > 0 && (len % ptrSize) == 0)
+        invalidateZeroBytes(dst, len);
+      else
+        invalidateBytes(dst, len);
       if (call.getType()->isPointerTy())
-        copy(value(call.getArgOperand(0)), value(&call));
+        copy(dst, value(&call));
       return;
     }
     if (auto *mc = dyn_cast<MemTransferInst>(&call)) {
@@ -328,8 +434,16 @@ struct PointsTo::Graph {
       return;
     }
     if (auto *ms = dyn_cast<MemSetInst>(&call)) {
-      // Even zero bytes can partially overwrite a pointer representation.
-      invalidateBytes(value(ms->getRawDest()));
+      unsigned dst = value(ms->getRawDest());
+      uint64_t len = 0;
+      if (auto *cl = dyn_cast<ConstantInt>(ms->getLength()))
+        if (cl->getBitWidth() <= 64)
+          len = cl->getZExtValue();
+      auto *cv = dyn_cast<ConstantInt>(ms->getValue());
+      if (cv && cv->isZero() && ptrSize && len > 0 && (len % ptrSize) == 0)
+        invalidateZeroBytes(dst, len);
+      else
+        invalidateBytes(dst, len);
       return;
     }
     if (isHeapAllocName(name) && call.getType()->isPointerTy()) {
@@ -415,8 +529,12 @@ struct PointsTo::Graph {
         if (ce->getOpcode() == Instruction::PtrToInt) {
           escapeNode(value(ce->getOperand(0)));
           if (owner) {
-            collapseObject(owner);
-            markUnknown(cell(owner));
+            if (off)
+              markByteRangeUnknown(owner, *off, fixedStoreSize(ty));
+            else {
+              collapseObject(owner);
+              markUnknown(cell(owner));
+            }
           }
           continue;
         }
@@ -435,8 +553,12 @@ struct PointsTo::Graph {
         continue;
       }
       if (owner && !cur->isNullValue() && cur->getNumOperands() == 0) {
-        collapseObject(owner);
-        markUnknown(cell(owner));
+        if (off)
+          markByteRangeUnknown(owner, *off, fixedStoreSize(ty));
+        else {
+          collapseObject(owner);
+          markUnknown(cell(owner));
+        }
       }
       for (unsigned i = 0; i < cur->getNumOperands(); ++i)
         if (auto *child = dyn_cast<Constant>(cur->getOperand(i)))
@@ -559,25 +681,54 @@ struct PointsTo::Graph {
     }
   }
 
-  // A byte write can overlap any field, including an unaligned pointer.
-  // Use an unknown store through a symbolic offset so current and future
-  // targets and field cells all receive the invalidation.
-  void invalidateBytes(unsigned ptr) {
-    unsigned unknown = make();
-    markUnknown(unknown);
-    markUnknownOffset(ptr);
-    wireStore(ptr, unknown);
+  // A byte write can overlap any pointer field within [off, off + size).
+  // When the offset or size is unknown, collapse the whole target object.
+  void invalidateBytes(unsigned ptr, uint64_t size = 0) {
+    nodes[ptr].byteStores.push_back(size);
+    if (size == 0 || nodes[ptr].unknown || nodes[ptr].unknownOffset) {
+      SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
+                                         nodes[ptr].objects.end());
+      for (const Value *obj : objs)
+        collapseObject(obj);
+      return;
+    }
+    SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
+    for (Target t : fs)
+      if (t.first)
+        markByteRangeUnknown(t.first, t.second, size);
   }
 
-  void readBytes(const Value *address) {
-    unsigned ptr = value(address), contents = make();
-    markUnknownOffset(ptr);
-    nodes[ptr].loads.push_back(contents);
-    for (const Value *obj : nodes[ptr].objects)
-      copy(cell(obj), contents);
-    // Pointer bytes can flow through arbitrary integer arithmetic, calls,
-    // or globals. Expose their referents to unknown pointers conservatively.
-    escapeNode(contents);
+  // Zero-filling an aligned range of whole pointer slots writes only null.
+  // Any unaligned or symbolic offset falls back to byte invalidation.
+  void invalidateZeroBytes(unsigned ptr, uint64_t size) {
+    nodes[ptr].zeroByteStores.push_back(size);
+    if (nodes[ptr].unknown || nodes[ptr].unknownOffset) {
+      SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
+                                         nodes[ptr].objects.end());
+      for (const Value *obj : objs)
+        collapseObject(obj);
+      return;
+    }
+    SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
+    for (Target t : fs)
+      if (t.first && (!ptrSize || (t.second % ptrSize) != 0))
+        markByteRangeUnknown(t.first, t.second, size);
+  }
+
+  void readBytes(const Value *address, uint64_t size = 0) {
+    unsigned ptr = value(address);
+    nodes[ptr].byteLoads.push_back(size);
+    if (size == 0 || nodes[ptr].unknown || nodes[ptr].unknownOffset) {
+      SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
+                                         nodes[ptr].objects.end());
+      for (const Value *obj : objs)
+        escapeNode(cell(obj));
+      return;
+    }
+    SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
+    for (Target t : fs)
+      if (t.first)
+        escapeByteRange(t.first, t.second, size);
   }
 
   void scanFunction(const Function *f) {
@@ -600,11 +751,11 @@ struct PointsTo::Graph {
         if (val->getType()->isPointerTy()) {
           wireStore(ptrNode, value(val));
         } else {
-          invalidateBytes(ptrNode);
+          invalidateBytes(ptrNode, fixedStoreSize(val->getType()));
         }
       } else if (auto *load = dyn_cast<LoadInst>(&inst)) {
         if (!load->getType()->isPointerTy())
-          readBytes(load->getPointerOperand());
+          readBytes(load->getPointerOperand(), fixedStoreSize(load->getType()));
       } else if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst)) {
         if (rmw->getType()->isPointerTy()) {
           unsigned ptrNode = value(rmw->getPointerOperand());
@@ -623,15 +774,17 @@ struct PointsTo::Graph {
           }
           wireStore(ptrNode, valNode);
         } else {
-          readBytes(rmw->getPointerOperand());
-          invalidateBytes(value(rmw->getPointerOperand()));
+          uint64_t sz = fixedStoreSize(rmw->getType());
+          readBytes(rmw->getPointerOperand(), sz);
+          invalidateBytes(value(rmw->getPointerOperand()), sz);
         }
       } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
         if (cx->getNewValOperand()->getType()->isPointerTy())
           wireStore(value(cx->getPointerOperand()), value(cx->getNewValOperand()));
         else {
-          readBytes(cx->getPointerOperand());
-          invalidateBytes(value(cx->getPointerOperand()));
+          uint64_t sz = fixedStoreSize(cx->getNewValOperand()->getType());
+          readBytes(cx->getPointerOperand(), sz);
+          invalidateBytes(value(cx->getPointerOperand()), sz);
         }
       } else if (auto *ret = dyn_cast<ReturnInst>(&inst)) {
         if (f->getReturnType()->isPointerTy())
@@ -703,14 +856,17 @@ struct PointsTo::Graph {
           markUnknownOffset(dst);
         for (auto &[dst, deltas] : n.shifts)
           markUnknownOffset(dst);
-        if (!n.loads.empty() || !n.stores.empty()) {
+        if (!n.loads.empty() || !n.stores.empty() || !n.byteStores.empty() ||
+            !n.zeroByteStores.empty() || !n.byteLoads.empty()) {
           SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
           for (const Value *obj : objs) {
-            if (!n.stores.empty())
+            if (!n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty())
               collapseObject(obj);
             unsigned c = cell(obj);
             for (unsigned dst : n.loads)
               copy(c, dst);
+            if (!n.byteLoads.empty())
+              escapeNode(c);
           }
         }
         progress = true;
@@ -730,14 +886,17 @@ struct PointsTo::Graph {
           handleOpaqueCall(*call);
         for (auto [call, argNode] : n.threadStarts)
           escapeNode(argNode);
-        if (!n.loads.empty() || !n.stores.empty()) {
+        if (!n.loads.empty() || !n.stores.empty() || !n.byteStores.empty() ||
+            !n.zeroByteStores.empty() || !n.byteLoads.empty()) {
           SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
           for (const Value *obj : objs) {
-            if (!n.stores.empty())
+            if (!n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty())
               collapseObject(obj);
             unsigned c = cell(obj);
             for (unsigned dst : n.loads)
               copy(c, dst);
+            if (!n.byteLoads.empty())
+              escapeNode(c);
           }
         }
         progress = true;
@@ -764,6 +923,21 @@ struct PointsTo::Graph {
           if (ptrSize && (t.second % ptrSize) != 0)
             collapseObject(t.first);
         }
+        for (uint64_t sz : n.byteStores) {
+          if (sz == 0)
+            collapseObject(t.first);
+          else
+            markByteRangeUnknown(t.first, t.second, sz);
+        }
+        if (!ptrSize || (t.second % ptrSize) != 0)
+          for (uint64_t sz : n.zeroByteStores)
+            markByteRangeUnknown(t.first, t.second, sz);
+        for (uint64_t sz : n.byteLoads) {
+          if (sz == 0)
+            escapeNode(cell(t.first));
+          else
+            escapeByteRange(t.first, t.second, sz);
+        }
         progress = true;
       }
       while (!pendingObjs.empty() && !exhausted) {
@@ -775,14 +949,22 @@ struct PointsTo::Graph {
           addObj(dst, obj);
         if (n.escaped)
           escapeObject(obj);
-        if (!n.loads.empty() || !n.stores.empty()) {
+        if (!n.loads.empty() || !n.stores.empty() || !n.byteStores.empty() ||
+            !n.zeroByteStores.empty() || !n.byteLoads.empty()) {
           unsigned c = cell(obj);
           bool unknownOff = n.unknownOffset || n.unknown;
           if (unknownOff) {
-            if (!n.stores.empty())
+            if (!n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty())
               collapseObject(obj);
             for (unsigned dst : n.loads)
               copy(c, dst);
+            if (!n.byteLoads.empty())
+              escapeNode(c);
+          } else {
+            if (any_of(n.byteStores, [](uint64_t sz) { return sz == 0; }))
+              collapseObject(obj);
+            if (any_of(n.byteLoads, [](uint64_t sz) { return sz == 0; }))
+              escapeNode(c);
           }
           for (unsigned src : n.stores)
             copy(src, c);
@@ -896,6 +1078,34 @@ std::optional<PointsTo::Target> PointsTo::singleton(const Value *pointer) const 
       !n.facts.front().first)
     return std::nullopt;
   return n.facts.front();
+}
+
+std::optional<SmallVector<const Function *, 4>>
+PointsTo::functionTargets(const Value *pointer) const {
+  if (!valid() || !pointer)
+    return std::nullopt;
+  if (isa<ConstantPointerNull>(pointer))
+    return SmallVector<const Function *, 4>{};
+  auto it = graph->values.find(pointer);
+  if (it == graph->values.end())
+    return std::nullopt;
+  const auto &n = graph->nodes[it->second];
+  if (n.unknown || n.unknownOffset || n.factsOverflow)
+    return std::nullopt;
+  for (Target fact : n.facts) {
+    if (fact.second != 0)
+      return std::nullopt;
+    if (fact.first && !isa<Function>(fact.first))
+      return std::nullopt;
+  }
+  SmallVector<const Function *, 4> result;
+  for (const Value *obj : n.objects) {
+    auto *fn = dyn_cast<Function>(obj);
+    if (!fn)
+      return std::nullopt;
+    result.push_back(fn);
+  }
+  return result;
 }
 
 bool PointsTo::escaped(const Value *object) const {

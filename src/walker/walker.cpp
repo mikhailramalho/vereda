@@ -11213,6 +11213,34 @@ private:
     }
   }
 
+  // When whole-program points-to gives a complete set of zero-offset function
+  // targets (plus null) for a historical pointer load, restrict the fresh value
+  // to those targets so lowered indirect calls drop unreachable arms.
+  Term historicalFunctionChoice(const LoadInst &load) {
+    const auto *pt = getPointsTo();
+    if (!pt)
+      return {};
+    auto fns = pt->functionTargets(&load);
+    if (!fns)
+      return {};
+    SmallVector<Term, 4> targets;
+    targets.reserve(fns->size());
+    for (const Function *fn : *fns) {
+      Term p = mem.globalIfAny(fn);
+      if (!p)
+        return {};
+      targets.push_back(p);
+    }
+    Term choice = mem.null();
+    if (targets.empty())
+      return choice;
+    unsigned bits = std::max<unsigned>(1, llvm::Log2_64_Ceil(targets.size() + 1));
+    Term pick = enc.fresh(IntegerType::get(load.getContext(), bits), "history.fn");
+    for (size_t i = 0; i < targets.size(); ++i)
+      choice = t.ite(t.eq(pick, t.bv(i + 1, bits)), targets[i], choice);
+    return choice;
+  }
+
   // Each observation can address a different generation of the same site.
   // Stores to the summary row therefore never constrain this value. In a
   // sequential step an atomic observation has the same abstraction as a load.
@@ -11223,8 +11251,15 @@ private:
       Term old = mem.historical(p);
       if (!t.isFalse(old)) {
         if (onHistory) onHistory(&inst);
-        Term any = ty->isPointerTy() ? mem.headerPointer()
-                                    : enc.fresh(ty, "history.read");
+        Term any;
+        if (ty->isPointerTy()) {
+          if (auto *load = dyn_cast<LoadInst>(&inst))
+            any = historicalFunctionChoice(*load);
+          if (!any)
+            any = mem.headerPointer();
+        } else {
+          any = enc.fresh(ty, "history.read");
+        }
         value = t.ite(old, any, value);
       }
     }
@@ -11287,6 +11322,16 @@ private:
       if (callee && callee->isDeclaration() && callee->getName() == "__vereda_object_size" &&
           c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
           c->getType()->isIntegerTy() && !c->hasOperandBundles() && !c->isByValArgument(0))
+        return true;
+      if (callee && isHistoricalStringSummaryCall(*c, *callee))
+        return true;
+      if (callee && callee->isDeclaration() &&
+          callee->getName().starts_with("__vereda_unknown_target") &&
+          !c->hasOperandBundles() &&
+          none_of(c->args(), [&](const Use &arg) {
+            return c->isByValArgument(c->getArgOperandNo(&arg)) ||
+                   (containsPointer(arg->getType()) && !arg->getType()->isPointerTy());
+          }))
         return true;
       // The linked formatter passes pointer tags through the variadic
       // save area. Its string loads, destination and count stores are
@@ -12468,6 +12513,11 @@ private:
     }
     using ir::StringOperation;
     auto operation = library ? ir::stringOperation(name) : StringOperation::None;
+    if (opts.induction && mem.hasHistory() && library &&
+        isHistoricalStringSummaryCall(c, *callee)) {
+      if (auto after = historicalStringCall(c, *callee, guard, st))
+        return *after;
+    }
     // memcmp reads all n bytes of both objects (C17 7.24.4.1), whether the
     // walker reads them whole below or the model's loop does.
     if (operation == StringOperation::Compare && c.arg_size() == 3 &&
@@ -13134,6 +13184,7 @@ private:
         written.push_back(mem.outside());
       }
       if ((other || libraryFormat) && opts.induction && mem.hasHistory() &&
+          !name.starts_with("__vereda_unknown_target") &&
           opaqueReachesHistory(c)) {
         // A bodyless call may follow links without an explicit LLVM
         // load. The overapproximating graph includes every possible
@@ -13203,8 +13254,13 @@ private:
         enc.bind(&c, result);
       return guard;
     }
-    if (!c.getType()->isVoidTy())
-      enc.bind(&c, enc.fresh(c.getType(), tag(), true));
+    if (!c.getType()->isVoidTy()) {
+      Term ret = (opts.induction && mem.hasHistory() && c.getType()->isPointerTy() &&
+                  name.starts_with("__vereda_unknown_target"))
+                     ? mem.headerPointer()
+                     : enc.fresh(c.getType(), tag(), true);
+      enc.bind(&c, ret);
+    }
     return guard;
   }
 
@@ -16302,6 +16358,115 @@ private:
   // by the constant object extent and lifetime; the remaining read check
   // is guarded by exactly the prefix for which the C loop reaches it.
   // A missing terminator reaches the same one-past-object read check.
+  bool isHistoricalStringSummaryCall(const CallBase &c, const Function &callee) const {
+    if (!ir::hasLibrarySemantics(callee) || c.hasOperandBundles())
+      return false;
+    for (unsigned i = 0; i < c.arg_size(); ++i)
+      if (c.isByValArgument(i))
+        return false;
+    StringRef lib = ir::libraryName(callee);
+    unsigned ptrBits = mem.pointerBits();
+    if ((lib == "strchr" || lib == "strrchr") && c.arg_size() == 2 &&
+        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isIntegerTy())
+      return true;
+    if (lib == "strstr" && c.arg_size() == 2 &&
+        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isPointerTy())
+      return true;
+    if (lib == "memchr" && c.arg_size() == 3 &&
+        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isIntegerTy() &&
+        c.getArgOperand(2)->getType()->isIntegerTy())
+      return true;
+    if (lib == "strlen" && c.arg_size() == 1 &&
+        c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy())
+      return true;
+    if (lib == "strnlen" && c.arg_size() == 2 &&
+        c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isIntegerTy())
+      return true;
+    if (lib == "strcmp" && c.arg_size() == 2 &&
+        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isPointerTy())
+      return true;
+    if ((lib == "strncmp" || lib == "memcmp" || lib == "bcmp") && c.arg_size() == 3 &&
+        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isPointerTy() &&
+        c.getArgOperand(2)->getType()->isIntegerTy())
+      return true;
+    return false;
+  }
+
+  // One-step sound summary for read-only library string search/length/compare
+  // calls when a pointer operand may be historical. Returns nullopt when no
+  // pointer operand can be historical.
+  std::optional<Term> historicalStringCall(CallBase &c, Function &callee,
+                                           Term guard, memory::State &st) {
+    Term old = t.boolean(false);
+    for (const Value *arg : c.args())
+      if (arg->getType()->isPointerTy() && mayBeHistorical(arg))
+        old = t.lor(old, mem.historical(enc.value(arg)));
+    old = enc.assuming(old);
+    if (t.isFalse(old))
+      return std::nullopt;
+    if (onHistory) onHistory(&c);
+    LLVMContext &ctx = c.getContext();
+    unsigned ptrBits = mem.pointerBits();
+    Type *ptrIntTy = IntegerType::get(ctx, ptrBits);
+    Type *i8 = Type::getInt8Ty(ctx);
+    StringRef lib = ir::libraryName(callee);
+    Term p0 = enc.value(c.getArgOperand(0));
+
+    if (accessChecked()) {
+      Term nonzero = t.boolean(true);
+      if (lib == "memchr" || lib == "strncmp" || lib == "memcmp" || lib == "bcmp") {
+        Term n = enc.value(c.getArgOperand(2));
+        nonzero = t.lnot(t.eq(n, t.bv(0, n.width())));
+      } else if (lib == "strnlen") {
+        Term n = enc.value(c.getArgOperand(1));
+        nonzero = t.lnot(t.eq(n, t.bv(0, n.width())));
+      }
+      Term checkGuard = t.land(guard, nonzero);
+      if (!t.isFalse(checkGuard)) {
+        accessChecks(c, checkGuard, p0, i8, st);
+        if (lib == "strstr" || lib == "strcmp" || lib == "strncmp" ||
+            lib == "memcmp" || lib == "bcmp")
+          accessChecks(c, checkGuard, enc.value(c.getArgOperand(1)), i8, st);
+      }
+    }
+
+    Term histResult;
+    if (lib == "strchr" || lib == "strrchr" || lib == "strstr" || lib == "memchr") {
+      Term found = t.eq(enc.fresh(Type::getInt1Ty(ctx), "history.search.found"), t.bv(1, 1));
+      Term delta = enc.fresh(ptrIntTy, "history.search.off");
+      Term off = mem.offset(p0);
+      Term end = t.add(off, delta);
+      Term inRange = t.land(t.uge(end, off), t.ult(end, mem.size(mem.object(p0))));
+      if (lib == "memchr") {
+        Term n = enc.resize(enc.value(c.getArgOperand(2)), ptrBits, false);
+        inRange = t.land(inRange, t.ult(delta, n));
+      }
+      histResult = t.ite(t.land(found, inRange), mem.advance(p0, delta), mem.null());
+    } else if (lib == "strlen") {
+      histResult = enc.fresh(c.getType(), "history.strlen");
+    } else if (lib == "strnlen") {
+      Term max = enc.resize(enc.value(c.getArgOperand(1)), ptrBits, false);
+      Term len = enc.fresh(c.getType(), "history.strnlen");
+      histResult = t.ite(t.ule(len, max), len, max);
+    } else {
+      Term cmp = enc.fresh(c.getType(), "history.strcmp");
+      if (lib == "strncmp" || lib == "memcmp" || lib == "bcmp") {
+        Term n = enc.value(c.getArgOperand(2));
+        cmp = t.ite(t.eq(n, t.bv(0, n.width())), t.bv(0, c.getType()->getIntegerBitWidth()), cmp);
+      }
+      histResult = cmp;
+    }
+
+    enc.bind(&c, histResult);
+    return guard;
+  }
+
   // Under properties that do not count that check, require a terminator
   // proof instead: an uncounted invalid read must not restrict later paths.
   bool strlenFunction(CallBase &c, Term guard, memory::State &st) {

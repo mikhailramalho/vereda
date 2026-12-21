@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -39,6 +40,10 @@ public:
   Result stored(const llvm::Value *object) const;
   // Complete exact byte targets; unknown offsets and truncated facts refuse.
   std::optional<Target> singleton(const llvm::Value *pointer) const;
+  // Complete set of zero-offset function targets (plus null), or nullopt if
+  // incomplete, non-function, or shifted.
+  std::optional<llvm::SmallVector<const llvm::Function *, 4>>
+  functionTargets(const llvm::Value *pointer) const;
   bool escaped(const llvm::Value *object) const;
   llvm::ArrayRef<Target> hints(const llvm::Value *pointer) const;
 
