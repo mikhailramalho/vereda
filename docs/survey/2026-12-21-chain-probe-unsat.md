@@ -19,6 +19,9 @@ When a bound can remain open, the chain query can avoid exact layout
 construction for this bound. Keep it in that case. An inconclusive
 probe also keeps the original fallback. Neither SAT probes nor ordinary
 assumption probes change.
+After merging #2353, a miss under chain order still returns UNKNOWN to
+the probe caller. This prevents the reuse of an UNSAT result from the
+restricted layout after switching to exact order.
 
 ## Measurements
 
