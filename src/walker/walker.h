@@ -21,13 +21,6 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
-bool needsMutexLedger(const llvm::Module &module);
-// Includes sequential barriers that can block without a ledger.
-bool usesSynchronization(const llvm::Module &module);
-// Replace mutex calls only after proving every reachable call completes and
-// its return value is fixed by a global NORMAL-mutex ownership invariant.
-bool eraseTotalSynchronization(llvm::Function &function);
-
 // Which failures count: every check, or only those of one SV-COMP
 // property. A failure that does not count ends its path, as the abort it is.
 enum class Property {

@@ -7,6 +7,13 @@
 #include <llvm/IR/Module.h>
 
 namespace vereda::ir {
+// An LLVM struct named for a C library type, as clang names a struct or union.
+inline bool namedSyncType(const llvm::Type *ty, llvm::StringRef name) {
+  auto *type = llvm::dyn_cast_if_present<llvm::StructType>(ty);
+  return type && type->hasName() && (type->getName() == ("union." + name).str() ||
+                                     type->getName() == ("struct." + name).str());
+}
+
 // Check the source typedef against the extent of the entire storage object.
 inline bool syncTypedef(const llvm::DIType *type, llvm::StringRef typedefName,
                         llvm::TypeSize bits, bool allowWrapper = false) {
@@ -53,8 +60,7 @@ inline bool globalMutex(const llvm::GlobalVariable &g,
   // A sole field at offset zero occupies the same opaque object. Never
   // admit adjacent fields, whose ordinary accesses need separate ranges.
   while (auto *wrapper = dyn_cast<StructType>(storage)) {
-    if (wrapper->hasName() && (wrapper->getName() == ("union." + typedefName).str() ||
-                               wrapper->getName() == ("struct." + typedefName).str())) return true;
+    if (namedSyncType(wrapper, typedefName)) return true;
     if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
       break;
     storage = wrapper->getElementType(0);

@@ -58,6 +58,7 @@ add_library(libvereda STATIC
   src/ir/low_bits.cpp
   src/ir/recurrent.cpp
   src/ir/source.cpp
+  src/ir/threads.cpp
   src/encode/encoder.cpp
   src/encode/terms.cpp
   src/concurrency/sc.cpp
