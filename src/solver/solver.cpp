@@ -279,7 +279,7 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 // Solve each incoming path with the same failed postcondition. A model of
 // any part violates the original claim; all parts must be UNSAT to prove it.
 static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
-                                       const camada::SMTExprRef &expr, bool split,
+                                       const camada::SMTExprRef &expr, size_t incrementalClaims,
                                        JointQuery &joint, size_t &winner) {
   auto &s = t.solver();
   auto ask = [&](const camada::SMTExprRef &assumption) {
@@ -293,7 +293,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
   };
   bool chained = t.hasDeferredFreeOrder();
   SmallVector<encode::Term, 16> paths;
-  if (split)
+  if (incrementalClaims)
     if (encode::Term failed = t.joinedFailure(claim, paths)) {
       for (const auto &path : paths) {
         auto r = ask(t.solverTerm(t.land(path, failed)));
@@ -315,7 +315,15 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       s.addConstraint(lemma);
       return camada::CheckResult::UNSAT;
     }
-  return ask(expr);
+  // Reuse the proof of the whole guarded claim at later incremental
+  // joins. An UNSAT answer with a retractable order would only prove a
+  // conditional lemma. Keep this one solver-local so pop and renewal drop
+  // it together with the premises, just as for the split paths above.
+  auto result = ask(expr);
+  if (incrementalClaims == 1 && !chained && result == camada::CheckResult::UNSAT &&
+      t.symbolicJoin(claim))
+    s.addConstraint(s.mkNot(expr));
+  return result;
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
@@ -455,6 +463,10 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         groups[it->second].indices.push_back(i);
     }
 
+    // Retaining an ordinary proof can slow down sibling claims in this
+    // phase. Count distinct program claims before runPhase moves groups
+    // or reduces them to a smaller set for rechecking.
+    const size_t incrementalClaims = incrementalBMC && !unwinding ? groups.size() : 0;
     auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
       for (const Group &g : rem) {
         size_t winner = SIZE_MAX;
@@ -465,7 +477,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
           outs().flush();
         }
         auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
-                                  incrementalBMC && !unwinding, joint, winner);
+                                  incrementalClaims, joint, winner);
         if (winner != SIZE_MAX) {
           markFailure(winner);
           return true;
@@ -849,10 +861,9 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       bool usedChain = t.hasDeferredFreeOrder();
       // Try the earliest claim before bit-blasting the whole phase. On a
       // retained walk solver a temporary assumption keeps useful clauses.
-      auto probeFirst = [&] {
+      auto probeFirst = [&]() -> camada::CheckResult {
         if (!usedChain)
-          return encode::checked(s, s.checkSatAssuming({groups.front().expr})) ==
-                 camada::CheckResult::SAT;
+          return encode::checked(s, s.checkSatAssuming({groups.front().expr}));
         // With a deferred order, assert both the order and the claim on a
         // fresh solver so preprocessing can simplify the layout under the
         // claim. Only SAT under this stronger order is conclusive. Discard
@@ -861,19 +872,31 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         s.addConstraint(t.solverTerm(t.chainOrder()));
         s.addConstraint(groups.front().expr);
         if (encode::checked(s, s.check()) == camada::CheckResult::SAT)
-          return true;
+          return camada::CheckResult::SAT;
         t.renew();
-        return false;
+        return camada::CheckResult::UNKNOWN;
       };
-      if (!all && !unwinding && groups.size() > 1 &&
-          t.hasPreservedQueryState() && probeFirst()) {
-        solverUsed = true;
-        size_t first = groups.front().indices.front();
-        if (mustRedo(first))
-          goto exact;
-        reportFirst(first, /*callViolated=*/true);
-        settle();
-        return v;
+      if (!all && !unwinding && groups.size() > 1 && t.hasPreservedQueryState()) {
+        camada::CheckResult probed = probeFirst();
+        if (probed == camada::CheckResult::SAT) {
+          solverUsed = true;
+          size_t first = groups.front().indices.front();
+          if (mustRedo(first))
+            goto exact;
+          reportFirst(first, /*callViolated=*/true);
+          settle();
+          return v;
+        }
+        if (probed == camada::CheckResult::UNSAT && !usedChain) {
+          solverUsed = true;
+          for (size_t idx : groups.front().indices)
+            v.status[idx] = Status::Holds;
+          llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
+          s.addConstraint(s.mkNot(groups.front().expr));
+          groups.erase(groups.begin());
+          if (groups.empty())
+            break;
+        }
       }
       if (usedChain)
         s.addConstraint(t.solverTerm(t.chainOrder()));

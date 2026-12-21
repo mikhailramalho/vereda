@@ -576,6 +576,8 @@ public:
   // For a failed test after a multi-way join, return its common condition
   // and the incoming paths. An empty result keeps the original query.
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
+  // A failed postcondition on a join that merges symbolic data values.
+  bool symbolicJoin(const Ref &claim) const;
   enum class Budget { Nodes, ComparisonLeaves };
   // Whether e has at most cap distinct nodes, leaves included. ComparisonLeaves
   // counts a bit-vector symbol's equality with a constant as one Boolean literal.
