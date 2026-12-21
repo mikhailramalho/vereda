@@ -10828,7 +10828,7 @@ private:
       arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
       arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
-      Term cond = enc.value(sw->getCondition());
+      Term cond = enc.assuming(enc.value(sw->getCondition()));
       if (const APInt *v = t.constant(cond)) {
         auto *ci = ConstantInt::get(sw->getContext(), *v);
         arrive(frame, bb, sw->findCaseValue(ci)->getCaseSuccessor(), guard, st);
@@ -10845,6 +10845,12 @@ private:
       MapVector<BasicBlock *, Term> taken; // in case order, for a stable formula
       for (const auto &c : sw->cases()) {
         Term eq = enc.assuming(t.eq(cond, enc.value(c.getCaseValue())));
+        if (t.isTrue(eq)) {
+          arrive(frame, bb, c.getCaseSuccessor(), guard, st);
+          return;
+        }
+        if (t.isFalse(eq))
+          continue;
         anyCase = t.lor(anyCase, eq);
         Term &to = taken[c.getCaseSuccessor()];
         to = to ? t.lor(to, eq) : eq;

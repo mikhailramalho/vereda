@@ -156,7 +156,6 @@ public:
   };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
-    encode::Term freshOwners;
     std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
     std::vector<LayoutRange> orderPending;
     std::vector<size_t> orderExposed;
@@ -767,8 +766,12 @@ private:
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
   encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
+  encode::Term observedBases();
+  encode::Term obsBaseOwner;
+  size_t obsBaseCount = 0;
+  size_t obsBaseStored = 0;
+  size_t obsExposedCount = 0;
   // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
-  encode::Term freshOwners;
   std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
   std::vector<LayoutRange> orderPending;
   std::vector<size_t> orderExposed;
@@ -827,6 +830,7 @@ private:
   };
   // Index-independent results, before expanding the current exposed set.
   llvm::DenseMap<const void *, CandidateSet> arrayCandidates[2]; // indexed by integers
+  llvm::DenseMap<const void *, CandidateSet> pointerCandidates[2]; // indexed by integers
   llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
   void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
   // Constant-index stores above an array's first unexplained write. The
