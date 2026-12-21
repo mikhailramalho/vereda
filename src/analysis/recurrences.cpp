@@ -493,6 +493,38 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
         out.push_back(unsignedLE(loop.getHeader(), counter->phi, counter->strictUnsignedLimit));
       proposedLimit = true;
     }
+    if (conditionalCount && unitLoop && initial && initial->getValue().isStrictlyPositive()) {
+      // Propose the two pieces of a thresholded unit counter. These are
+      // hypotheses checked at entry and preservation, including the crossing;
+      // a reversed/mismatched update must be rejected, never trusted.
+      bool threshold = false;
+      for (BasicBlock *bb : loop.blocks())
+        for (Instruction &inst : *bb)
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst))
+            for (unsigned side = 0; side < 2; ++side) {
+              auto *bound = dyn_cast<ConstantInt>(cmp->getOperand(1 - side));
+              if (cmp->getOperand(side) != counter->phi || !bound) continue;
+              auto pred = side ? ICmpInst::getSwappedPredicate(cmp->getPredicate())
+                               : cmp->getPredicate();
+              bool strict = pred == ICmpInst::ICMP_UGT || pred == ICmpInst::ICMP_SGT ||
+                            pred == ICmpInst::ICMP_ULE || pred == ICmpInst::ICMP_SLE;
+              bool cut = strict || pred == ICmpInst::ICMP_UGE || pred == ICmpInst::ICMP_SGE ||
+                         pred == ICmpInst::ICMP_ULT || pred == ICmpInst::ICMP_SLT;
+              threshold |= cut && bound->getValue() ==
+                  initial->getValue() - APInt(w, strict ? 1 : 0);
+            }
+      if (threshold && w > 1) {
+        APInt one(w, 1);
+        auto *before = ConstantInt::get(phi.getType(), initial->getValue() - one);
+        Candidate low{loop.getHeader(), {{&phi, one}}, {ConstantRange(initial->getValue())}};
+        low.ifSignedLE = std::pair<const Value *, const Value *>{counter->phi, before};
+        out.push_back(std::move(low));
+        Candidate high{loop.getHeader(), {{&phi, one}, {counter->phi, -one}},
+                       {ConstantRange(APInt(w, 0))}};
+        high.ifSignedLE = std::pair<const Value *, const Value *>{initial, counter->phi};
+        out.push_back(std::move(high));
+      }
+    }
     if (conditionalCount && counter->signedGuard) {
       // The conditional counter advances at most once per outer iteration.
       // Both distances are modular: entry and preservation must rule out

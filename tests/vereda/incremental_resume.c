@@ -3,6 +3,8 @@
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
+extern unsigned __VERIFIER_nondet_uint(void);
+extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
 int a[12], b[12];
 __attribute__((noinline)) int value(void) {
@@ -10,8 +12,11 @@ __attribute__((noinline)) int value(void) {
   return result;
 }
 int main(void) {
-  for (int i = 0; i < 4; ++i)
+  unsigned count = __VERIFIER_nondet_uint();
+  __VERIFIER_assume(count <= 4);
+  for (unsigned i = 0; i < count; ++i)
     a[i] = value() & 255;
+  __VERIFIER_assume(count == 4);
   for (int i = 0; i < 12; ++i) {
     b[i] = a[i % 4] + i;
     __VERIFIER_assert(b[i] >= i);

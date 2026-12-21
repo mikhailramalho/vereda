@@ -5,11 +5,12 @@
 // EXPECT-NOT: Inductive step unavailable
 // Each call to pair reaches both calls to the same wrapper. Only the last
 // invocation can fail in the unsafe twin, after the first base bound.
+extern unsigned __VERIFIER_nondet_uint(void);
 #include <stdlib.h>
 void reach_error(void) { exit(1); }
 
 static void check(unsigned n, unsigned tag) {
-  for (unsigned i = 0; i < n; ++i)
+  for (unsigned i = 0; i < n && __VERIFIER_nondet_uint(); ++i)
     if (i == 3 && tag == 4)
       reach_error();
 }

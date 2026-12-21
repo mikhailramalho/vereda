@@ -9,7 +9,7 @@ extern void __VERIFIER_error(void);
 void reach_error(void) { __VERIFIER_error(); }
 int main(void) {
   unsigned n = __VERIFIER_nondet_uint();
-  for (unsigned i = 0; i < n; ++i) {
+  for (unsigned i = 0; i < n && __VERIFIER_nondet_uint(); ++i) {
     unsigned x = 0;
     for (unsigned j = 0; j < 4; ++j)
       x = 3 * x + 1;

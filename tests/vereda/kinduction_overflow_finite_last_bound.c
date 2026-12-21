@@ -15,7 +15,7 @@ extern void __VERIFIER_assume(int);
 int main(void) {
   unsigned x = __VERIFIER_nondet_uint();
   __VERIFIER_assume(x == 0);
-  for (unsigned i = 0; i < 1000; ++i) {
+  for (unsigned i = 0; i < 1000 && __VERIFIER_nondet_uint(); ++i) {
     __VERIFIER_assume(INT_MAX + (x == 3) > 0);
     x = x == 0 ? 5 : x == 5 ? 0 : x == 2 ? 3 : 6;
   }
