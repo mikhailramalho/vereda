@@ -851,9 +851,14 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
-  // Virtual super-node used by non-exact pointers() to factor O(|readers| * |exposed|)
-  // edges into O(|readers| + |exposed|) edges. Distinct from DenseMap empty/tombstone keys.
+  // Virtual super-nodes used by non-exact pointers() to factor O(|readers| * |targets|)
+  // edges into O(|readers| + |targets|) edges. Distinct from DenseMap empty/tombstone keys.
   static constexpr uint64_t ExposedSuperNode = UINT64_MAX - 2;
+  static constexpr uint64_t HeaderSuperNodeMax = UINT64_MAX - 3;
+  static constexpr uint64_t HeaderSuperNodeMin = UINT64_MAX - 65536;
+  static bool isSuperNode(uint64_t id) {
+    return id == ExposedSuperNode || (id >= HeaderSuperNodeMin && id <= HeaderSuperNodeMax);
+  }
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
@@ -879,6 +884,9 @@ private:
     encode::Term array;
     llvm::SmallVector<ProvEdge, 2> edges;
     llvm::SmallVector<ProvCopy, 1> copies;
+    // Speculative may-edges to all non-field objects [0, allObjectsUpTo),
+    // ignored by exact leak queries and factored via HeaderSuperNode otherwise.
+    uint64_t allObjectsUpTo = 0;
   };
   llvm::DenseMap<const void *, ProvEntry> provBelow;
   ProvEntry &provenanceEdges(encode::Term array);
@@ -895,6 +903,13 @@ private:
     llvm::SmallVector<HavocProvTarget, 4> targets;
   };
   llvm::DenseMap<const void *, HavocProvEntry> havocProv;
+  // Compact headerTag(choice) terms (kept alive) -> object count limit, so
+  // collectCandidates discovers all private/unexposed objects [0, limit).
+  struct HeaderTagEntry {
+    encode::Term tag;
+    uint64_t limit;
+  };
+  llvm::DenseMap<const void *, HeaderTagEntry> headerTags;
   struct CandidateSet {
     llvm::SmallVector<uint64_t, 4> ids;
     bool fromMemory = false;

@@ -860,4 +860,47 @@ int main() {
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(privVal, t.bv(42, 8))))}) ==
            camada::CheckResult::UNSAT);
   }
+
+  // Rewriting a compact header tag via ite(c, tag, IntProvenance) must still
+  // discover unexposed objects, and distinct havocHeader counts must not widen
+  // an earlier header super-node to objects allocated after it (#2345).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term priv = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+    Term first = mem.allocate(t.bv(bits / 8, bits), 8, t.boolean(true), false);
+    Term cond = t.symbol("rewritten.cond", (*solver)->mkBoolSort());
+    Term intProv = t.bv(UINT32_MAX, 32);
+
+    // headerPointer tag merged with IntProvenance still retains priv.
+    Term hp = mem.headerPointer();
+    Term mergedTag = t.ite(cond, mem.object(hp), intProv);
+    auto hpReach = mem.loopCallObjects(st, {mem.ptr(mergedTag, t.bv(0, bits))});
+    assert(llvm::is_contained(hpReach, priv));
+
+    // havocHeader selector provenance merged with IntProvenance still retains priv.
+    mem.havocHeader(st, {first}, false, 0, false);
+    Term loaded = mem.load(st, first, ptr);
+    Term mergedLoaded = t.ite(cond, mem.object(loaded), intProv);
+    auto loadReach = mem.loopCallObjects(st, {mem.ptr(mergedLoaded, t.bv(0, bits))});
+    assert(llvm::is_contained(loadReach, priv));
+
+    // A later allocation + second havocHeader must not widen first's super-node.
+    Term later = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+    Term second = mem.allocate(t.bv(bits / 8, bits), 8, t.boolean(true), false);
+    mem.store(st, later, t.bv(99, 8), byte);
+    mem.havocHeader(st, {second}, false, 0, false);
+    auto firstReach = mem.loopCallObjects(st, {first});
+    assert(llvm::is_contained(firstReach, priv));
+    assert(!llvm::is_contained(firstReach, later));
+    auto secondReach = mem.loopCallObjects(st, {second});
+    assert(llvm::is_contained(secondReach, later));
+  }
 }

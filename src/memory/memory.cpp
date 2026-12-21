@@ -3496,6 +3496,11 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
         for (const ProvCopy &cp : it->second.copies)
           for (const ProvEdge &src : cp.sources)
             arrayWork.push_back(src.array);
+        if (it->second.allObjectsUpTo > 0) {
+          for (uint64_t id = 0; id < it->second.allObjectsUpTo; ++id)
+            if (!fieldOwners.count(id))
+              result.ids.push_back(id);
+        }
       }
       continue;
     }
@@ -3515,6 +3520,10 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
       continue;
     if (const APInt *id = t.constant(e)) {
       result.ids.push_back(id->getZExtValue());
+    } else if (auto it = headerTags.find(e.id()); it != headerTags.end()) {
+      for (uint64_t id = 0; id < it->second.limit; ++id)
+        if (!fieldOwners.count(id))
+          result.ids.push_back(id);
     } else if (auto it = pointerCandidates[integers].find(e.id());
                it != pointerCandidates[integers].end()) {
       result.ids.append(it->second.ids);
@@ -5043,7 +5052,7 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
     // Only the decoded alternatives name objects in the graph.
     if (provenanceTag(id))
       continue;
-    if (id == ExposedSuperNode) {
+    if (isSuperNode(id)) {
       if (auto found = edges.find(id); found != edges.end())
         for (const auto &[next, condition] : found->second)
           if (seen.insert(next).second)
@@ -5069,20 +5078,20 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
 }
 
 Term Memory::headerTag(Term choice) {
-  Term tag = t.bv(IntProvenance, ObjBits);
+  uint64_t count = objects.size();
+  // Register choice itself so collectCandidates still finds private objects
+  // even if Terms::ite rewrites an outer ite(c, tag, fallback).
+  headerTags.try_emplace(choice.id(), HeaderTagEntry{choice, count});
+  Term valid = t.ult(choice, t.bv(count, ObjBits));
+  for (const auto &[fieldId, owner] : fieldOwners)
+    if (fieldId < count)
+      valid = t.land(valid, t.lnot(t.eq(choice, t.bv(fieldId, ObjBits))));
+  Term fallback = t.bv(IntProvenance, ObjBits);
   if (trackGarbage) {
     Term garbage = t.bv(GarbageProvenance, ObjBits);
-    tag = t.ite(t.eq(choice, garbage), garbage, tag);
+    fallback = t.ite(t.eq(choice, garbage), garbage, fallback);
   }
-  // Keep the finite alternatives explicit. Even after select/lambda
-  // reduction candidates() must discover private, unexposed addresses.
-  for (uint64_t id = 0; id < objects.size(); ++id) {
-    if (fieldOwners.count(id))
-      continue; // Split fields are storage, never pointer identities.
-    Term obj = t.bv(id, ObjBits);
-    tag = t.ite(t.eq(choice, obj), obj, tag);
-  }
-  return tag;
+  return t.ite(valid, choice, fallback);
 }
 
 Term Memory::headerPointer() {
@@ -5286,17 +5295,32 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
   std::string name = "pre.memory#" + std::to_string(fresh++);
   auto tags = s.mkArraySort(pointerSort(), s.mkBVSort(ObjBits));
   Term selectors = t.symbol(name + ".tags", tags);
-  Term pick = t.symbol(name + ".pick", s.mkBVSort(ObjBits));
-  Term alternatives = headerTag(pick);
-  Term prov = t.lambda(tags, name + ".provenance", [this, selectors, pick, alternatives](Term j) {
-    return t.substitute(alternatives, pick, t.select(selectors, j));
+  uint64_t count = objects.size();
+  llvm::SmallVector<uint64_t, 4> excluded;
+  for (const auto &[fieldId, owner] : fieldOwners)
+    if (fieldId < count)
+      excluded.push_back(fieldId);
+  Term prov = t.lambda(tags, name + ".provenance",
+                       [this, selectors, count, excluded = std::move(excluded)](Term j) {
+    Term choice = t.select(selectors, j);
+    Term valid = t.ult(choice, t.bv(count, ObjBits));
+    for (uint64_t fieldId : excluded)
+      valid = t.land(valid, t.lnot(t.eq(choice, t.bv(fieldId, ObjBits))));
+    Term fallback = t.bv(IntProvenance, ObjBits);
+    if (trackGarbage) {
+      Term garbage = t.bv(GarbageProvenance, ObjBits);
+      fallback = t.ite(t.eq(choice, garbage), garbage, fallback);
+    }
+    return t.ite(valid, choice, fallback);
   });
+  // Register both prov and the selector array so collectCandidates resolves
+  // select(selectors, j) even after Terms::ite rewrites the outer tag ite.
+  auto &selBelow = provenanceEdges(selectors);
+  selBelow.array = selectors;
+  selBelow.allObjectsUpTo = count;
   auto &below = provenanceEdges(prov);
   below.array = prov;
-  for (uint64_t id = 0; id < objects.size(); ++id)
-    if (!fieldOwners.count(id))
-      below.edges.push_back({t.constArray(pointerSort(), t.bv(id, ObjBits)),
-                             std::nullopt, false, std::nullopt, true});
+  below.allObjectsUpTo = count;
   Term shared = t.symbol(name + ".data", s.mkArraySort(pointerSort(), s.mkBVSort(8)));
   if (!unknown)
     for (auto [p, bytes] : ranges)
@@ -5305,9 +5329,12 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
         writeByte(st, at, {t.select(shared, at), t.select(prov, at)});
       }
   Term init;
-  if (trackInit)
+  std::shared_ptr<llvm::DenseSet<uint64_t>> havocedInit;
+  if (trackInit) {
     init = t.symbol(name + ".init", s.mkArraySort(pointerSort(), s.mkBoolSort()));
-  for (uint64_t id = 0; id < objects.size(); ++id) {
+    havocedInit = std::make_shared<llvm::DenseSet<uint64_t>>();
+  }
+  for (uint64_t id = 0; id < count; ++id) {
     if ((!unknown && !targets.contains(id)) || objects[id].constant || fieldOwners.count(id))
       continue;
     // Full-address partitions use disjoint indices (object, offset).
@@ -5327,18 +5354,36 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       // the flags of objects outside the write set.
       st.objInit.eraseObject(id);
       st.initFlushed.set({id, 0}, true);
-      Term prev = st.init, which = t.bv(id, ObjBits);
-      st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
-                         name + ".init." + std::to_string(id), [this, init, prev, which](Term j) {
-        Term in = t.eq(object(j), which);
-        if (t.isFalse(in))
-          return t.select(prev, j);
-        Term value = t.select(init, j);
-        return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
-      }, prev, [this, which](const Term &j) {
-        return t.isFalse(t.eq(object(j), which));
-      });
+      havocedInit->insert(id);
     }
+  }
+  if (trackInit && !havocedInit->empty()) {
+    Term prev = st.init;
+    st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
+                       name + ".init.merged", [this, init, prev, havocedInit, count](Term j) {
+      Term obj = object(j);
+      if (const APInt *c = t.constant(obj))
+        return havocedInit->contains(c->getZExtValue()) ? t.select(init, j) : t.select(prev, j);
+      Term in;
+      if (havocedInit->size() > count / 2) {
+        in = t.ult(obj, t.bv(count, ObjBits));
+        for (uint64_t id = 0; id < count; ++id)
+          if (!havocedInit->contains(id))
+            in = t.land(in, t.lnot(t.eq(obj, t.bv(id, ObjBits))));
+      } else {
+        in = t.boolean(false);
+        for (uint64_t id : *havocedInit)
+          in = t.lor(in, t.eq(obj, t.bv(id, ObjBits)));
+      }
+      if (t.isFalse(in))
+        return t.select(prev, j);
+      Term value = t.select(init, j);
+      return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+    }, prev, [this, havocedInit](const Term &j) {
+      if (const APInt *c = t.constant(object(j)))
+        return !havocedInit->contains(c->getZExtValue());
+      return false;
+    });
   }
   return !unknown;
 }
@@ -5593,7 +5638,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
           addCond(reachIn, t.land(compCond, inIt->second));
         if (t.isFalse(reachIn))
           continue;
-        if (u != ExposedSuperNode) {
+        if (!isSuperNode(u)) {
           addTarget(u, reachIn);
           hold(u, reachIn);
         }
@@ -5928,6 +5973,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     llvm::DenseMap<uint64_t, Term> edges;
     Term readCond;
     Term lastProv, lastBase;
+    llvm::SmallVector<std::pair<uint64_t, Term>, 2> headers;
   };
   auto mergeEdge = [&](PointerBag &bag, uint64_t x, const Term &cond) {
     if (t.isFalse(cond))
@@ -5944,6 +5990,18 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     else if (!t.isTrue(bag.readCond) && !t.entailsFast(cond, bag.readCond))
       bag.readCond = t.joinGuards(bag.readCond, cond);
   };
+  auto mergeHeader = [&](PointerBag &bag, uint64_t upTo, const Term &cond) {
+    if (t.isFalse(cond) || upTo <= 1)
+      return;
+    for (auto &[existingUpTo, existingCond] : bag.headers) {
+      if (existingUpTo == upTo) {
+        if (!t.isTrue(existingCond) && !t.entailsFast(cond, existingCond))
+          existingCond = t.joinGuards(existingCond, cond);
+        return;
+      }
+    }
+    bag.headers.emplace_back(upTo, cond);
+  };
   auto mergeBag = [&](PointerBag &dst, const PointerBag &src, const Term &weight) {
     if (t.isFalse(weight))
       return;
@@ -5952,6 +6010,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       mergeEdge(dst, x, trivial ? c : t.land(weight, c));
     if (src.readCond)
       mergeRead(dst, trivial ? src.readCond : t.land(weight, src.readCond));
+    for (const auto &[upTo, cond] : src.headers)
+      mergeHeader(dst, upTo, trivial ? cond : t.land(weight, cond));
   };
   auto addProvToBag = [&](PointerBag &bag, const Term &prov, const Term &base) {
     // Adjacent bytes of a pointer often contribute the same guarded edges.
@@ -6188,6 +6248,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             deferredEdges.push_back({pe, path});
           }
         }
+        if (!exact && it->second.allObjectsUpTo > 0 && !t.isFalse(path))
+          mergeHeader(res.allObj, it->second.allObjectsUpTo, path);
         if (!t.isFalse(path))
           for (const ProvCopy &cp : it->second.copies)
             deferredCopies.push_back({&cp, path});
@@ -6220,7 +6282,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       Term always = t.boolean(true);
       for (const ProvEdge &src : dc.copy->sources)
         collectSource(src, srcUnion, always);
-      if (srcUnion.edges.empty() && !srcUnion.readCond)
+      if (srcUnion.edges.empty() && !srcUnion.readCond && srcUnion.headers.empty())
         continue;
       if (rootByOffset || dc.copy->dests.empty()) {
         mergeBag(res.allObj, srcUnion, dc.path);
@@ -6241,6 +6303,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     return *it->second;
   };
 
+  llvm::DenseSet<std::pair<uint64_t, uint64_t>> holdsHeader;
+  llvm::DenseMap<uint64_t, uint64_t> headerSuperIds;
   auto emitBag = [&](uint64_t o, const PointerBag &bag) {
     if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
       o = owner->second;
@@ -6255,6 +6319,28 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       } else if (!holdsRead.count(o)) {
         edge(o, ExposedSuperNode, bag.readCond);
         usedExposedSuper = true;
+      }
+    }
+    for (const auto &[upTo, cond] : bag.headers) {
+      if (upTo <= 1)
+        continue;
+      auto [it, inserted] = headerSuperIds.try_emplace(upTo, 0);
+      if (inserted) {
+        uint64_t next = HeaderSuperNodeMax - (headerSuperIds.size() - 1);
+        it->second = next >= HeaderSuperNodeMin ? next : 0;
+      }
+      uint64_t node = it->second;
+      if (!node) {
+        for (uint64_t id = 1; id < upTo && id < objects.size(); ++id)
+          if (!fieldOwners.count(id))
+            edge(o, id, cond);
+        continue;
+      }
+      if (t.isTrue(cond)) {
+        if (holdsHeader.insert({o, node}).second)
+          edge(o, node, t.boolean(true));
+      } else if (!holdsHeader.count({o, node})) {
+        edge(o, node, cond);
       }
     }
   };
@@ -6278,6 +6364,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   if (usedExposedSuper)
     for (uint64_t x : exposed)
       edge(ExposedSuperNode, x, t.boolean(true));
+  for (const auto &[upTo, node] : headerSuperIds) {
+    if (!node)
+      continue;
+    for (uint64_t id = 1; id < upTo && id < objects.size(); ++id)
+      if (!fieldOwners.count(id))
+        edge(node, id, t.boolean(true));
+  }
   return to;
 }
 
