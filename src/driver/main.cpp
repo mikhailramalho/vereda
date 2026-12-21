@@ -969,6 +969,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         }
         retained = std::make_unique<BMCState>(std::move(*created), fn,
                                             ubUninitCheck && property == Property::All);
+        retained->memory->useEndpointDisjointness();
         candidates.checks.clear();
         candidates.innerChecks.clear();
       }

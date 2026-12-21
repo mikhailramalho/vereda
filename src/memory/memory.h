@@ -148,8 +148,13 @@ public:
   // Induction can retract layout and table constraints, including rows
   // for prefix objects whose addresses were first used in the suffix.
   // An ordering range: base holds its start and past its end (place()).
-  struct LayoutRange { encode::Term base, past, active; };
-  struct DeferredRange { encode::Term base, past, active; bool observed; };
+  struct DeferredRange {
+    encode::Term base, past, active;
+    encode::Term origin, size;
+    uint64_t align;
+    bool observed;
+  };
+  using LayoutRange = DeferredRange;
   struct LayoutRun {
     struct Row { encode::Term active, base, past; };
     std::vector<Row> rows;
@@ -163,6 +168,7 @@ public:
     encode::Term chainOrder, chainEnd;
     size_t observedCount = 0;
     bool emitted = false;
+    bool endpointDisjointness = false;
   };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
@@ -240,6 +246,12 @@ public:
   // Defer free-order disjointness until a solver query is UNSAT under the
   // retractable chain order. Disabled by default for direct unit tests.
   bool deferFreeOrder = false;
+  // Arbitrary-header queries need order propagation through sorted runs.
+  // Select the equivalent endpoint encoding before placing any ranges.
+  void useEndpointDisjointness() {
+    assert(!orderInitialized);
+    freeOrder->endpointDisjointness = true;
+  }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().

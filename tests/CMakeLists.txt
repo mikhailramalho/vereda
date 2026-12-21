@@ -210,7 +210,10 @@ if(TARGET libvereda)
   add_test(NAME vereda/memory_addresses_boundaries_64 COMMAND vereda-memory-addresses 64)
   add_test(NAME vereda/memory_addresses_buffer_32 COMMAND vereda-memory-addresses 32 buffer)
   add_test(NAME vereda/memory_addresses_buffer_64 COMMAND vereda-memory-addresses 64 buffer)
-  set_tests_properties(vereda/memory_addresses vereda/memory_addresses_boundaries_32
+  add_test(NAME vereda/memory_addresses_separation_32 COMMAND vereda-memory-addresses 32 separation)
+  add_test(NAME vereda/memory_addresses_separation_64 COMMAND vereda-memory-addresses 64 separation)
+  set_tests_properties(vereda/memory_addresses_separation_32 vereda/memory_addresses_separation_64
+    vereda/memory_addresses vereda/memory_addresses_boundaries_32
     vereda/memory_addresses_boundaries_64 vereda/memory_addresses_buffer_32
     vereda/memory_addresses_buffer_64 PROPERTIES LABELS vereda TIMEOUT 60)
   add_executable(vereda-nonnull-continuation nonnull_continuation.cpp)
