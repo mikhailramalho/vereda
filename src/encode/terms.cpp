@@ -864,6 +864,44 @@ Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const 
   return paths.size() >= 4 ? n->b : Ref();
 }
 
+bool Terms::symbolicJoin(const Ref &claim) const {
+  const Node *n = node(claim);
+  if (!n || n->op != Op::And) return false;
+  const Node *join = node(n->a);
+  if (!join || join->op != Op::Or) return false;
+
+  // At successive joins the same symbolic exit values occur in larger
+  // choices. Follow the postcondition's data, skipping the selecting guards.
+  // Constant-only choices do not need symbolic arithmetic on their arms.
+  auto symbolic = [&](const Ref &e) {
+    const Node *part = node(e);
+    return !constant(e) && (!part || part->op != Op::Ite);
+  };
+  constexpr unsigned limit = 32;
+  llvm::SmallVector<Ref, limit> work{n->b};
+  auto enqueue = [&](Ref e) {
+    if (e && work.size() < limit) work.push_back(e);
+  };
+  for (unsigned i = 0; i < work.size(); ++i) {
+    const Node *x = node(work[i]);
+    if (!x) continue;
+    if (x->op == Op::Ite) {
+      if (work[i].isBV() && (symbolic(x->b) || symbolic(x->c)))
+        return true;
+    } else {
+      // Two changing sides can make the learned relation expensive to
+      // retain. Look for a fixed bound on the merged value instead.
+      if (work[i].isBool() && x->a.isBV() && x->b &&
+          !constant(x->a) && !constant(x->b))
+        continue;
+      enqueue(x->a);
+    }
+    enqueue(x->b);
+    enqueue(x->c);
+  }
+  return false;
+}
+
 bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
   llvm::SmallVector<Ref, 16> work{e};
   llvm::SmallPtrSet<const void *, 32> seen;

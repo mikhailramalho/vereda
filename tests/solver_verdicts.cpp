@@ -40,6 +40,11 @@ struct Faulty : camada::BitwuzlaSolver {
 struct Counting : camada::BitwuzlaSolver {
   static inline unsigned calls = 0;
   unsigned renewals = 0;
+  unsigned constraints = 0;
+  void addConstraintImpl(const camada::SMTExprRef &e) override {
+    ++constraints;
+    camada::BitwuzlaSolver::addConstraintImpl(e);
+  }
   bool unknown = false;
   camada::SMTExprRef firstAssumption;
   camada::CheckResult checkSatAssumingImpl(const std::vector<camada::SMTExprRef> &a) override {
@@ -323,6 +328,53 @@ int main() {
     assert(v.status[0] == Status::Fails);
     assert(v.status[1] == Status::Fails);
     assert(reported == 2);
+  }
+
+  // An ordinary joined claim is learned only as a whole and in the
+  // current solver scope. The postcondition alone may still fail.
+  for (bool pop : {false, true}) {
+    Counting s;
+    encode::Terms t(s);
+    auto p = t.symbol("p", s.mkBoolSort()), q = t.symbol("q", s.mkBoolSort());
+    auto x = t.symbol("x", s.mkBVSort(8)), y = t.symbol("y", s.mkBVSort(8));
+    auto guard = t.lor(p, q);
+    auto failed = t.eq(t.ite(p, x, y), t.bv(0, 8));
+    auto claim = t.land(guard, failed);
+    assert(t.symbolicJoin(claim));
+    assert(!t.symbolicJoin(t.land(p, failed)));
+    assert(!t.symbolicJoin(t.land(guard, t.eq(x, y))));
+    auto changing = t.ult(t.ite(p, x, y), t.ite(q, x, y));
+    assert(!t.symbolicJoin(t.land(guard, changing)));
+    auto concrete = t.ite(p, t.bv(1, 8), t.ite(q, t.bv(2, 8), t.bv(3, 8)));
+    assert(!t.symbolicJoin(t.land(guard, t.ult(concrete, t.bv(2, 8)))));
+    if (pop) s.push();
+    s.addConstraint(t.solverTerm(t.lnot(guard)));
+    unsigned before = s.constraints;
+    checks::Checks checks{{checks::Property::Assertion, {}, "", "", 0, claim}};
+    auto check = [&](bool incremental) {
+      return solver::decide(t, checks, false, incremental, [](const auto &, solver::Model &) {});
+    };
+    s.unknown = true;
+    assert(check(true).kind == Verdict::Unknown);
+    s.unknown = false;
+    assert(check(false).kind == Verdict::Safe);
+    checks[0].property = checks::Property::Unwinding;
+    assert(check(true).kind == Verdict::Safe);
+    checks[0].property = checks::Property::Assertion;
+    assert(s.constraints == before);
+    assert(check(true).kind == Verdict::Safe);
+    assert(s.constraints == before + 1);
+    assert(s.checkSatAssuming({t.solverTerm(failed)}) == camada::CheckResult::SAT);
+    if (pop)
+      s.pop();
+    else
+      t.renew();
+    before = s.constraints;
+    assert(check(true).kind == Verdict::Violated);
+    assert(s.constraints == before);
+    // A temporary chain can exclude the claim, but exact order can fail.
+    t.setChainOrder(t.lnot(guard), [&] { t.addConstraint(guard); });
+    assert(check(true).kind == Verdict::Violated);
   }
 
   // A failed postcondition applies to every incoming path. A satisfying

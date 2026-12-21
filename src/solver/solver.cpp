@@ -279,7 +279,7 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 // Solve each incoming path with the same failed postcondition. A model of
 // any part violates the original claim; all parts must be UNSAT to prove it.
 static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
-                                       const camada::SMTExprRef &expr, bool split,
+                                       const camada::SMTExprRef &expr, bool incrementalClaim,
                                        JointQuery &joint, size_t &winner) {
   auto &s = t.solver();
   auto ask = [&](const camada::SMTExprRef &assumption) {
@@ -293,7 +293,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
   };
   bool chained = t.hasDeferredFreeOrder();
   SmallVector<encode::Term, 16> paths;
-  if (split)
+  if (incrementalClaim)
     if (encode::Term failed = t.joinedFailure(claim, paths)) {
       for (const auto &path : paths) {
         auto r = ask(t.solverTerm(t.land(path, failed)));
@@ -315,7 +315,15 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       s.addConstraint(lemma);
       return camada::CheckResult::UNSAT;
     }
-  return ask(expr);
+  // Reuse the proof of the whole guarded claim at later incremental
+  // joins. An UNSAT answer with a retractable order would only prove a
+  // conditional lemma. Keep this one solver-local so pop and renewal drop
+  // it together with the premises, just as for the split paths above.
+  auto result = ask(expr);
+  if (incrementalClaim && !chained && result == camada::CheckResult::UNSAT &&
+      t.symbolicJoin(claim))
+    s.addConstraint(s.mkNot(expr));
+  return result;
 }
 
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
