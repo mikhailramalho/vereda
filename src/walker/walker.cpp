@@ -665,7 +665,8 @@ public:
     // surviving comparisons stay within one object.
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
     entryFunction = &f;
-    observationFacts(m);
+    const ObservationFacts &facts = observationFacts(m);
+    mem.reserveLastPage = facts.indirect || facts.lastPage;
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
@@ -4511,7 +4512,7 @@ private:
   // of which can be attributed, and a made-up address dereferenced without
   // a compare.
   struct ObservationFacts {
-    bool intToPtr, indirect;
+    bool intToPtr, indirect, lastPage;
   };
   std::optional<ObservationFacts> observation;
   bool prunedRelations = false;
@@ -4843,6 +4844,11 @@ private:
     ObservationFacts &facts = observation.emplace(ObservationFacts{});
     SmallVector<const Constant *, 16> work;
     DenseSet<const Constant *> seen;
+    auto lastPageInt = [&](const ConstantInt *c) {
+      const APInt &v = c->getValue();
+      return v.getBitWidth() == mem.pointerBits() && !v.isZero() &&
+             (-v).ule(memory::Memory::FirstPage);
+    };
     auto constants = [&](const Value *v) {
       if (auto *c = dyn_cast<Constant>(v); c && !isa<GlobalValue>(c) && seen.insert(c).second)
         work.push_back(c);
@@ -4850,8 +4856,12 @@ private:
         const Constant *c = work.pop_back_val();
         if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr) {
           SmallPtrSet<const Value *, 8> rebuilt;
-          facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) &&
-                            !rebuiltAddress(ce->getOperand(0), rebuilt);
+          bool dynamic = !rebuiltAddress(ce->getOperand(0), rebuilt);
+          if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0)))
+            facts.lastPage |= lastPageInt(ci);
+          else
+            facts.lastPage |= dynamic;
+          facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) && dynamic;
         }
         for (const Use &u : c->operands())
           if (auto *k = dyn_cast<Constant>(u.get()); k && !isa<GlobalValue>(k) && seen.insert(k).second)
@@ -4878,15 +4888,21 @@ private:
         if (isa<IntToPtrInst>(inst)) {
           SmallPtrSet<const Value *, 8> seen;
           if (!rebuiltAddress(inst.getOperand(0), seen))
-            facts.intToPtr = true;
+            facts.intToPtr = facts.lastPage = true;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
           if (!unobservedAddress(cast) && !tracked(cast->getPointerOperand()))
             facts.indirect = true;
-        } else if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-                   cmp && cmp->getOperand(0)->getType()->isPointerTy()) {
-          if (!cmp->isEquality() && comparesObjects(cmp) &&
-              (!tracked(cmp->getOperand(0)) || !tracked(cmp->getOperand(1))))
-            facts.indirect = true;
+        } else if (auto *cmp = dyn_cast<ICmpInst>(&inst)) {
+          if (cmp->getOperand(0)->getType()->isPointerTy()) {
+            if (!cmp->isEquality() && comparesObjects(cmp) &&
+                (!tracked(cmp->getOperand(0)) || !tracked(cmp->getOperand(1))))
+              facts.indirect = true;
+          } else {
+            for (unsigned i : {0u, 1u})
+              if (isa<PtrToIntOperator>(cmp->getOperand(i)))
+                if (auto *ci = dyn_cast<ConstantInt>(cmp->getOperand(i ^ 1)); ci && lastPageInt(ci))
+                  facts.lastPage = true;
+          }
         } else if (auto *call = dyn_cast<CallBase>(&inst)) {
           // An unknown external or a nondet call returns a pointer as a
           // made-up address. The value ir gives an uninitialised local is
@@ -4937,7 +4953,8 @@ private:
         }
       }
       for (const auto &[at, a] : access)
-        facts.intToPtr |= a.pointerLoad && a.intStore;
+        if (a.pointerLoad && a.intStore)
+          facts.intToPtr = facts.lastPage = true;
     }
     return facts;
   }

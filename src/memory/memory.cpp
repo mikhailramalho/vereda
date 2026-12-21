@@ -248,6 +248,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     };
     if (!orderInitialized) {
       orderInitialized = true;
+      if (!reserveLastPage) {
+        reserveLastPage = true;
+        Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
+        if (end != t.bv(FirstPage - 1, ptrBits))
+          t.addLayout(t.ule(end, top));
+        if (lowEnd != t.bv(0, ptrBits))
+          t.addLayout(t.ule(lowEnd, top));
+      }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
         if (&other != &o && other.laidOut)
@@ -287,7 +295,8 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   } else {
     room = ordinary();
   }
-  Term layout = t.land(t.lor(reused, room), belowLastPage(b, o.size));
+  Term bound = reserveLastPage ? belowLastPage(b, o.size) : t.lnot(t.uaddo(b, o.size));
+  Term layout = t.land(t.lor(reused, room), bound);
   if (o.align > 1)
     layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
   t.addLayout(t.implies(o.exists, layout));
@@ -558,7 +567,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
                   freshOwners, orderRuns, orderPending, orderExposed, orderInitialized,
-                  flexibleOrder, baseRows, allBaseRows, {}};
+                  flexibleOrder, reserveLastPage, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -576,6 +585,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
   orderExposed = std::move(mark.orderExposed);
   orderInitialized = mark.orderInitialized;
   flexibleOrder = mark.flexibleOrder;
+  reserveLastPage = mark.reserveLastPage;
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
