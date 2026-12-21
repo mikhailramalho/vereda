@@ -13,6 +13,59 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A symbolic worker store overwrites a word of main's block. The
+  // serial probe must preserve provenance, guards and the join edge.
+  // Its alignment and schedule restrictions must not survive a miss.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto clock = [&] {
+      return t.symbol("clock_" + std::to_string(ledger.events.size()), s.mkBVSort(64));
+    };
+    auto yes = t.boolean(true), zero = t.bv(0, 40);
+    auto original = t.bv(0x101, 40), changed = t.bv(0x201, 40);
+    for (unsigned i = 0; i < 256;) {
+      auto put = clock();
+      for (unsigned j = 0; j < 8; ++j, ++i)
+        ledger.events.push_back({Event::Write, 0, i, yes, put, t.bv(i, 64), original, 40, 0, true});
+    }
+    auto join = clock();
+    ledger.events.push_back({Event::Join, 0, 256, yes, join});
+    std::vector<encode::Term> reads;
+    for (unsigned i = 0; i < 256;) {
+      auto get = clock();
+      for (unsigned j = 0; j < 8; ++j, ++i) {
+        reads.push_back(t.symbol("read_" + std::to_string(i), s.mkBVSort(40)));
+        ledger.events.push_back({Event::Read, 0, 257 + i, yes, get, t.bv(i, 64),
+                                 reads.back(), 40, 0, true, zero});
+      }
+    }
+    auto worker = clock(), enabled = t.symbol("enabled", s.mkBoolSort());
+    auto aligned = t.symbol("aligned", s.mkBoolSort());
+    auto addr = t.ite(aligned, t.bv(0, 64), t.bv(1, 64));
+    for (unsigned j = 0; j < 8; ++j)
+      ledger.events.push_back({Event::Write, 1, j, enabled, worker,
+                               t.advancePointer(addr, t.bv(j, 32)), changed, 40, 0, true});
+    ledger.edges.push_back({ledger.events.size() - 1, 256, enabled});
+    auto overwritten = t.eq(reads[0], changed);
+    auto partial = t.land(t.lnot(aligned), t.eq(reads[1], changed));
+    assert(concurrency::serialEscape(t, ledger, {overwritten}));
+    assert(!concurrency::serialEscape(t, ledger, {t.land(t.lnot(enabled), overwritten)}));
+    assert(!concurrency::serialEscape(t, ledger, {partial}));
+    auto narrow = ledger;
+    narrow.events.resize(narrow.events.size() - 4);
+    narrow.edges.front().from = narrow.events.size() - 1;
+    assert(!concurrency::serialEscape(t, narrow, {overwritten}));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto check = [&](encode::Term condition) {
+      return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+    };
+    assert(check(partial) == camada::CheckResult::SAT);
+    assert(check(t.land(enabled, t.ult(worker, ledger.events.front().clock))) ==
+           camada::CheckResult::SAT);
+    assert(check(t.land(t.lnot(enabled), overwritten)) == camada::CheckResult::UNSAT);
+  }
   // A symbolic store competes with a whole block in a large byte ledger.
   // The RMW observes the old byte and supplies its replacement only when
   // enabled and later than the block. Compare provenance as well as data.

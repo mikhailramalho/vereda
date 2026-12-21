@@ -3529,7 +3529,6 @@ public:
     }
     resolveKeys();
     collapseMutexSections();
-    auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -3786,6 +3785,9 @@ public:
             t.land(t.land(wait.guard, same), t.land(t.ult(wait.start, destroy.clock), t.lnot(ended)))));
       }
     }
+    if (concurrency::serialEscape(t, events, pointerInvalid))
+      throw Unsupported("invalid shared pointer escape");
+    auto coverage = concurrency::sequentiallyConsistent(t, events);
     if (opts.deadlockCheck)
       checkDeadlock();
     if (opts.dataRaceCheck)

@@ -39,4 +39,7 @@ struct Events {
 // Scheduling coverage is independent of the cuts used to build the ledger.
 enum class ScheduleCoverage { Partial, Complete };
 ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &);
+// Try one order for a concrete violation of a pointer admission obligation.
+// A miss says nothing about other schedules. No temporary constraints remain.
+bool serialEscape(encode::Terms &, const Events &, const std::vector<Term> &invalid);
 } // namespace vereda::concurrency
