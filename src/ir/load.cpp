@@ -7761,9 +7761,17 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (auto *l = dyn_cast<LoadInst>(&i);
             l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
           l->setVolatile(true);
-        if (auto *s = dyn_cast<StoreInst>(&i);
-            s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
-          s->setVolatile(true);
+        if (auto *s = dyn_cast<StoreInst>(&i)) {
+          // Remember only ordinary pointer stores made volatile here.
+          // A source volatile store is itself an observation. Never
+          // accept a marker supplied by the input module.
+          s->setMetadata("vereda.sc.preserved-store", nullptr);
+          if (!isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand()))) {
+            if (s->isSimple() && s->getValueOperand()->getType()->isPointerTy())
+              s->setMetadata("vereda.sc.preserved-store", MDNode::get(ctx, {}));
+            s->setVolatile(true);
+          }
+        }
         bool atomic = isa<FenceInst>(i);
         if (auto *a = dyn_cast<AtomicRMWInst>(&i))
           atomic |= a->getOrdering() != AtomicOrdering::SequentiallyConsistent ||

@@ -7,8 +7,35 @@
 #include <unordered_set>
 
 namespace vereda::concurrency {
-ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
+// Extend the private copy of the ledger before concrete coalescing. The
+// extra bit and the data always have the same source, even for partial
+// overwrites. An RMW observes its predecessor's bit and writes its own.
+static void observeWrites(encode::Terms &t, std::vector<Event> &events,
+                          WriteObservation &audit) {
+  Term zero = t.bv(0, 1), one = t.bv(1, 1);
+  audit.observed = t.boolean(false);
+  for (size_t i = 0; i < events.size(); ++i) {
+    auto &e = events[i];
+    if (!e.memory) continue;
+    if (e.initialValue) e.initialValue = t.concat(zero, e.initialValue);
+    if (e.kind == Event::Write || e.kind == Event::RMW) {
+      Term mark = audit.markers.at(i);
+      e.value = t.concat(mark ? t.ite(mark, one, zero) : zero, e.value);
+    }
+    if (e.kind == Event::Read || e.kind == Event::RMW) {
+      Term bit = t.symbol("sc_observed_" + std::to_string(i), t.solver().mkBVSort(1));
+      Term &value = e.kind == Event::RMW ? e.readValue : e.value;
+      value = t.concat(bit, value);
+      audit.observed = t.lor(audit.observed, t.land(e.guard, t.eq(bit, one)));
+    }
+    ++e.width;
+  }
+}
+
+ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger,
+                                        WriteObservation *audit) {
   auto events = ledger.events;
+  if (audit) observeWrites(t, events, *audit);
   // Cut every concrete access at every access boundary. Between cuts the
   // same instructions touch every byte, so one latest source suffices for
   // the entire span. Symbolic addresses can introduce cuts anywhere.

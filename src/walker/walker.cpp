@@ -197,6 +197,10 @@ struct RecurrentState {
 };
 
 struct Frame {
+  // Direct private pointer loads with potentially no initialized bytes.
+  // Scope the dynamic SSA binding to its activation, including recursion.
+  struct PointerRead { Term value, indeterminate; };
+  DenseMap<const LoadInst *, PointerRead> pointerReads;
   DenseMap<const Loop *, RecurrentState> recurrent;
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
@@ -3372,7 +3376,13 @@ public:
     }
     resolveKeys();
     collapseMutexSections();
-    auto coverage = concurrency::sequentiallyConsistent(t, events);
+    // Keep ordinary SC assertion order unless a publication needs a
+    // read-from audit. Leak roots can observe bytes outside this ledger.
+    bool watchCopies = !(trackExitRoots && !threadHeap.empty()) &&
+        any_of(threadPointers, [](const auto &p) { return bool(p.indeterminate); });
+    concurrency::ScheduleCoverage coverage;
+    if (!watchCopies)
+      coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -3604,7 +3614,8 @@ public:
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
     std::vector<Term> pointerInvalid;
-    for (auto [guard, pointer, clock] : threadPointers) {
+    concurrency::WriteObservation audit;
+    for (auto [guard, pointer, clock, indeterminate, firstByte] : threadPointers) {
       Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
       // A callback stored in shared memory has a permanent code address.
       // Admit only the exact entry point. Dispatch still checks the target
@@ -3616,7 +3627,25 @@ public:
       for (const auto &local : sharedStack)
         allowed = t.lor(allowed, t.land(
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
-      pointerInvalid.push_back(t.land(guard, t.lnot(allowed)));
+      Term invalid = t.land(guard, t.lnot(allowed));
+      // Untouched private bytes may happen to decode to a private object
+      // or the middle of a function. Copying them can expose that value
+      // only if a read observes at least one of the bytes. Mark exactly
+      // those invalid copies. Initialized and partial pointers, pointer
+      // arithmetic, arguments and atomic writes keep the immediate check.
+      if (watchCopies && indeterminate && !t.isFalse(invalid)) {
+        if (audit.markers.empty()) audit.markers.resize(events.events.size());
+        Term mark = t.land(invalid, indeterminate);
+        for (size_t j = 0; j < mem.pointerBits() / 8; ++j)
+          audit.markers.at(firstByte + j) = mark;
+        invalid = t.land(invalid, t.lnot(indeterminate));
+      }
+      pointerInvalid.push_back(invalid);
+    }
+    if (watchCopies) {
+      coverage = concurrency::sequentiallyConsistent(t, events,
+          audit.markers.empty() ? nullptr : &audit);
+      if (audit.observed) pointerInvalid.push_back(audit.observed);
     }
     for (auto [index, address] : condDestructions) {
       const auto &destroy = events.events[index];
@@ -15357,7 +15386,10 @@ private:
                   l->getFunction()->getMetadata("vereda.linked.model") &&
                   is_contained<StringRef>({"memcpy", "memmove", "__vereda_thread_memcpy",
                                            "__vereda_thread_memmove"}, l->getFunction()->getName());
-      if (threads) threadLoads.emplace_back(l, p);
+      if (threads) {
+        threadLoads.emplace_back(l, p);
+        if (l->getType()->isPointerTy()) frame.pointerReads.erase(l);
+      }
       if (threads && !privateAddress(p)) {
         Type *ty = l->getType();
         Term bits = threadAccess(inst, p, ty, {}, false, guard, st);
@@ -15405,6 +15437,14 @@ private:
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
       value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
       enc.bind(l, value);
+      if (threads && l->isSimple() && l->getType()->isPointerTy() &&
+          !t.isTrue(threadReadAdmission.back().initialized)) {
+        Term indeterminate = guard;
+        for (Term bit : mem.initBytes(st, p, mem.pointerBits() / 8))
+          indeterminate = t.land(indeterminate, t.lnot(bit));
+        if (!t.isFalse(indeterminate))
+          frame.pointerReads[l] = {value, indeterminate};
+      }
       return true;
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
@@ -15446,8 +15486,19 @@ private:
         return true; // Opaque bytes are overwritten by pthread_mutex_init.
       }
       bool shared = threads && !privateAddress(p);
-      if (shared)
+      if (shared) {
         threadAccess(inst, p, v->getType(), enc.toBits(enc.value(v), v->getType()), true, guard, st);
+        if (auto *load = dyn_cast<LoadInst>(v);
+            load && v->getType()->isPointerTy() && !w->isAtomic() &&
+            (!w->isVolatile() || w->getMetadata("vereda.sc.preserved-store"))) {
+          auto it = frame.pointerReads.find(load);
+          if (it != frame.pointerReads.end() && it->second.value == enc.value(v)) {
+            auto &published = threadPointers.back();
+            published.indeterminate = it->second.indeterminate;
+            published.firstByte = threadMemoryEvents.front();
+          }
+        }
+      }
       if (accesses)
         accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true});
       else
@@ -16497,7 +16548,11 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
-  struct PublishedPointer { Term guard, pointer, clock; };
+  struct PublishedPointer {
+    Term guard, pointer, clock;
+    Term indeterminate = {};
+    size_t firstByte = 0;
+  };
   std::vector<PublishedPointer> threadPointers;
   DenseMap<const Value *, Term> copiedProvenance;
 

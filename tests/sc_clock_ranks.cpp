@@ -16,7 +16,7 @@ int main() {
   // A symbolic store competes with a whole block in a large byte ledger.
   // The RMW observes the old byte and supplies its replacement only when
   // enabled and later than the block. Compare provenance as well as data.
-  {
+  for (bool observe : {false, true}) {
     camada::BitwuzlaSolver s;
     encode::Terms t(s);
     Events ledger;
@@ -46,7 +46,17 @@ int main() {
     }
     auto prior = t.ite(t.ult(put, update), t.add(t.bv(256, 40), t.extract(addr, 39, 0)), zero);
     correct = t.land(correct, t.lor(t.lnot(enabled), t.eq(old, prior)));
-    concurrency::sequentiallyConsistent(t, ledger);
+    concurrency::WriteObservation audit;
+    audit.markers.resize(ledger.events.size());
+    audit.markers[5] = yes;
+    concurrency::sequentiallyConsistent(t, ledger, observe ? &audit : nullptr);
+    if (observe) {
+      // Either the ordinary read sees byte 5, or the enabled RMW sees it
+      // before replacing it. A disabled RMW observes and changes nothing.
+      auto seen = t.lor(t.ult(put, get), t.land(enabled,
+          t.land(t.eq(addr, t.bv(5, 64)), t.ult(put, update))));
+      correct = t.land(correct, t.eq(audit.observed, seen));
+    }
     auto check = [&](encode::Term condition) {
       return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
     };

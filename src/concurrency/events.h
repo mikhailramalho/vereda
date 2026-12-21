@@ -38,5 +38,12 @@ struct Events {
 };
 // Scheduling coverage is independent of the cuts used to build the ledger.
 enum class ScheduleCoverage { Partial, Complete };
-ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &);
+// Optional per-byte markers travel through the same read-from choices as
+// the data. A true observed term means some enabled read saw a marked byte.
+struct WriteObservation {
+  std::vector<Term> markers;
+  Term observed;
+};
+ScheduleCoverage sequentiallyConsistent(encode::Terms &, const Events &,
+                                        WriteObservation * = nullptr);
 } // namespace vereda::concurrency
