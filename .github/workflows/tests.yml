@@ -353,6 +353,7 @@ jobs:
                 mkdir -p base/build
                 tar -xf base-tool/vereda.tar -C base-tool
                 cp base-tool/tool/* head/build/clang-path.txt head/build/rustc-path.txt base/build/
+                [ -e base/build/vereda-bin ] || ln -s vereda base/build/vereda-bin
                 echo "tool=true" >> "$GITHUB_OUTPUT"
               fi
               break
@@ -376,6 +377,8 @@ jobs:
             -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
             -DCMAKE_LINKER_TYPE=LLD -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LLVM/bin/ld.lld
           ninja -C base/build
+          # A base from before the split names its binary vereda.
+          [ -e base/build/vereda-bin ] || ln -s vereda base/build/vereda-bin
           strip base/build/vereda-bin
 
       # Benchmark changed numbers and head-only tests/configurations, or run

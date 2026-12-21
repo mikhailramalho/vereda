@@ -110,6 +110,17 @@ def fixture(test):
     return test[0], [code(p) for p in test[1]]
 
 
+def frontend(root, flags):
+    """The script that runs a test's flags in source tree root: the SV-COMP
+    wrapper for a property file, else vereda; vereda.py in a tree from
+    before the split (a base older than it)."""
+    if not os.path.exists(os.path.join(root, "vereda")):
+        return os.path.join(root, "vereda.py")
+    if any(f.partition("=")[0] in ("--property-file", "-p") for f in flags):
+        return os.path.join(root, "vereda-wrapper.py")
+    return os.path.join(root, "vereda")
+
+
 @contextlib.contextmanager
 def started(root, binary, clang, test, tmp, memory_limit):
     """Starts vereda from root on test with binary, in directory tmp, and
@@ -118,7 +129,7 @@ def started(root, binary, clang, test, tmp, memory_limit):
     a run is timed right while the other one is waited for. Stops the run
     on exit."""
     flags, files, cwd = test
-    cmd = [sys.executable, os.path.join(root, "vereda-wrapper.py" if any(f.partition("=")[0] in ("--property-file", "-p") for f in flags) else "vereda"), "--bin", binary,
+    cmd = [sys.executable, frontend(root, flags), "--bin", binary,
            "--clang", clang] + flags + files
     os.mkdir(tmp)
     # The output goes to a file: a pipe left unread would stall one run

@@ -296,9 +296,12 @@ def main():
         print("needs an __ESBMC_ or __CPROVER_ builtin, which Vereda does not support; skipped")
         return SKIPPED
     files = [test] + [os.path.join(os.path.dirname(test), f) for f in desc["FILES"].split()]
-    frontend = (os.path.join(os.path.dirname(args.vereda), "vereda-wrapper.py")
-                if any(f.partition("=")[0] in ("--property-file", "-p")
-                       for f in desc["RUN"][index - 1].split()) else args.vereda)
+    # Property files go through the SV-COMP wrapper; a tree from before the
+    # wrapper (bench's base) takes them in its single front end.
+    wrapper = os.path.join(os.path.dirname(args.vereda), "vereda-wrapper.py")
+    frontend = (wrapper if os.path.exists(wrapper) and
+                any(f.partition("=")[0] in ("--property-file", "-p")
+                    for f in desc["RUN"][index - 1].split()) else args.vereda)
     cmd = [sys.executable, frontend, "--bin", args.bin, "--clang", args.clang]
     cmd += desc["RUN"][index - 1].replace("%S", os.path.dirname(test)).split() + files
     start = time.monotonic()
