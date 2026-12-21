@@ -329,6 +329,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     };
     if (!orderInitialized) {
       orderInitialized = true;
+      if (!reserveLastPage) {
+        reserveLastPage = true;
+        Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
+        if (end != t.bv(FirstPage - 1, ptrBits))
+          t.addLayout(t.ule(end, top));
+        if (lowEnd != t.bv(0, ptrBits))
+          t.addLayout(t.ule(lowEnd, top));
+      }
       if (deferFreeOrder && !freeOrder->emitted) {
         freeOrder->chainOrder = t.symbol("chainOrder#" + std::to_string(fresh++), s.mkBoolSort());
         freeOrder->chainEnd = end;
@@ -391,12 +399,16 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   } else {
     room = ordinary();
   }
-  // A reusable stack range can lack a predecessor. Express the bound
-  // directly on its base for a fixed extent.
+  // A reusable stack range can lack a predecessor, so the chain ends that a
+  // later reservation bounds do not cover it: keep it below the last page
+  // always, directly on its base for a fixed extent. Without the
+  // reservation any other object need only not wrap.
   Term fits;
   if (o.reused && o.kind == Kind::Stack && t.constant(o.size)) {
     Term top = t.bv(-uint64_t(FirstPage), ptrBits);
     fits = t.land(t.ule(o.size, top), t.ule(b, t.sub(top, o.size)));
+  } else if (!reserveLastPage) {
+    fits = t.lnot(t.uaddo(b, o.size));
   } else {
     fits = belowLastPage(b, o.size);
   }
@@ -711,7 +723,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
-                  *freeOrder, orderInitialized, flexibleOrder,
+                  *freeOrder, orderInitialized, flexibleOrder, reserveLastPage,
                   baseRows, allBaseRows, sizeRows, allSizeRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
@@ -727,6 +739,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
   freeOrder = std::make_shared<FreeOrderState>(std::move(mark.freeOrder));
   orderInitialized = mark.orderInitialized;
   flexibleOrder = mark.flexibleOrder;
+  reserveLastPage = mark.reserveLastPage;
   if (freeOrder->chainOrder && !freeOrder->emitted) {
     auto st = freeOrder;
     unsigned bits = ptrBits;
