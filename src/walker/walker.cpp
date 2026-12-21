@@ -4590,7 +4590,8 @@ private:
   // subtracted from or compared with an address in the same object. A
   // compare with a larger constant counts: it can tell an address the chain
   // could never give.
-  bool unobservedAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+  bool unobservedAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen,
+                         bool *usesLastPage = nullptr) {
     for (const Use &use : v->uses()) {
       const User *u = use.getUser();
       unsigned opcode = Operator::getOpcode(u);
@@ -4602,7 +4603,7 @@ private:
           continue;
         if (f && !f->isDeclaration() && call->isArgOperand(&use) &&
             call->getArgOperandNo(&use) < f->arg_size() &&
-            unobservedAddress(f->getArg(call->getArgOperandNo(&use)), seen))
+            unobservedAddress(f->getArg(call->getArgOperandNo(&use)), seen, usesLastPage))
           continue;
         return false;
       }
@@ -4620,13 +4621,13 @@ private:
             }))
           return false;
         for (const User *w : slot->users())
-          if (isa<LoadInst>(w) && !unobservedAddress(w, seen))
+          if (isa<LoadInst>(w) && !unobservedAddress(w, seen, usesLastPage))
             return false;
         continue;
       }
       if (isa<PHINode, CastInst, InsertValueInst, ExtractValueInst>(u) ||
           (isa<SelectInst>(u) && u->getOperand(0) != v)) {
-        if (!unobservedAddress(u, seen))
+        if (!unobservedAddress(u, seen, usesLastPage))
           return false;
         continue;
       }
@@ -4635,7 +4636,7 @@ private:
         if (f == entryFunction || f->hasAddressTaken())
           return false;
         for (const User *call : f->users())
-          if (!unobservedAddress(call, seen))
+          if (!unobservedAddress(call, seen, usesLastPage))
             return false;
         continue;
       }
@@ -4659,7 +4660,7 @@ private:
         // A compare with a function's address tells nothing; a difference
         // from one is followed, as it can be added back.
         if (codeAddress(x) || codeAddress(y)) {
-          if (opcode != Instruction::ICmp && !unobservedAddress(u, seen))
+          if (opcode != Instruction::ICmp && !unobservedAddress(u, seen, usesLastPage))
             return false;
           continue;
         }
@@ -4675,9 +4676,11 @@ private:
         if (!c || !(c->getValue().ult(memory::Memory::FirstPage) ||
                     (isa<PtrToIntOperator>(v) && pageConstant(c, pointerBits(u)))))
           return false;
+        if (usesLastPage && !isa<PtrToIntOperator>(v))
+          *usesLastPage = true;
         continue;
       }
-      if (!unobservedAddress(u, seen))
+      if (!unobservedAddress(u, seen, usesLastPage))
         return false;
     }
     return true;
@@ -4711,9 +4714,9 @@ private:
     return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
            isa<PtrToIntOperator>(sub->getOperand(0)) && isa<PtrToIntOperator>(sub->getOperand(1));
   }
-  bool unobservedAddress(const User *cast) {
+  bool unobservedAddress(const User *cast, bool *usesLastPage = nullptr) {
     SmallPtrSet<const Value *, 8> seen;
-    return integerDifference(cast) || unobservedAddress(cast, seen);
+    return integerDifference(cast) || unobservedAddress(cast, seen, usesLastPage);
   }
   // The pointer whose address integer v holds, up to constant offsets and
   // masks clearing low bits.
@@ -4862,6 +4865,11 @@ private:
           else
             facts.lastPage |= dynamic;
           facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) && dynamic;
+        } else if (auto *ce = dyn_cast<ConstantExpr>(c);
+                   ce && ce->getOpcode() == Instruction::PtrToInt) {
+          bool addrArith = false;
+          if (unobservedAddress(ce, &addrArith) && addrArith)
+            facts.lastPage = true;
         }
         for (const Use &u : c->operands())
           if (auto *k = dyn_cast<Constant>(u.get()); k && !isa<GlobalValue>(k) && seen.insert(k).second)
@@ -4890,8 +4898,13 @@ private:
           if (!rebuiltAddress(inst.getOperand(0), seen))
             facts.intToPtr = facts.lastPage = true;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
-          if (!unobservedAddress(cast) && !tracked(cast->getPointerOperand()))
-            facts.indirect = true;
+          bool addrArith = false;
+          if (!unobservedAddress(cast, &addrArith)) {
+            if (!tracked(cast->getPointerOperand()))
+              facts.indirect = true;
+          } else if (addrArith) {
+            facts.lastPage = true;
+          }
         } else if (auto *cmp = dyn_cast<ICmpInst>(&inst)) {
           if (cmp->getOperand(0)->getType()->isPointerTy()) {
             if (!cmp->isEquality() && comparesObjects(cmp) &&
