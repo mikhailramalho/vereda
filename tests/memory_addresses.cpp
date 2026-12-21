@@ -157,6 +157,8 @@ static void bufferedLayout(unsigned bits) {
 // rebuilding the separation formula in the test.
 static void separationBoundaries(unsigned bits) {
   for (bool deferred : {false, true})
+   for (bool conditional : {false, true})
+    for (bool endpoints : {false, true})
   for (unsigned alignment : {1u, 4u, 16u})
     for (unsigned size : {0u, 1u, 4u, 17u, 4096u})
       for (unsigned mode : {0u, 1u, 2u}) {
@@ -166,10 +168,12 @@ static void separationBoundaries(unsigned bits) {
         llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
         vereda::memory::Memory mem(t, dl);
         mem.deferFreeOrder = deferred;
+        if (endpoints) mem.useEndpointDisjointness();
         Term present = t.symbol("present", (*solver)->mkBoolSort());
         bool aObserved = mode != 2, bObserved = mode != 1;
         mem.observing = aObserved;
-        Term a = mem.address(mem.allocate(t.bv(size, bits), alignment, present));
+        Term a = mem.address(mem.allocate(t.bv(size, bits), alignment,
+            conditional ? present : t.boolean(true)));
         mem.observing = bObserved;
         Term b = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true)));
         if (deferred) t.releaseChainOrder();
@@ -187,7 +191,7 @@ static void separationBoundaries(unsigned bits) {
                    (sat ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
           };
           check(present, aligned && separate);
-          check(t.lnot(present), aligned);
+          check(t.lnot(present), aligned && (conditional || separate));
         }
       }
 }

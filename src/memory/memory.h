@@ -168,6 +168,7 @@ public:
     encode::Term chainOrder, chainEnd;
     size_t observedCount = 0;
     bool emitted = false;
+    bool endpointDisjointness = false;
   };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
@@ -245,6 +246,12 @@ public:
   // Defer free-order disjointness until a solver query is UNSAT under the
   // retractable chain order. Disabled by default for direct unit tests.
   bool deferFreeOrder = false;
+  // Arbitrary-header queries need order propagation through sorted runs.
+  // Select the equivalent endpoint encoding before placing any ranges.
+  void useEndpointDisjointness() {
+    assert(!orderInitialized);
+    freeOrder->endpointDisjointness = true;
+  }
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().

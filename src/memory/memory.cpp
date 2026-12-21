@@ -187,10 +187,14 @@ void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st
     // Both bases are multiples of their common power-of-two alignment.
     // In alignment units, overlap is one circular interval [-left,right].
     // Translating it by left makes disjointness a single unsigned test.
+    // Arbitrary-header queries retain endpoint order atoms for sorted-run
+    // propagation. Otherwise use a singleton inequality, or distance only
+    // at the original width, without a quotient extraction.
     const APInt *aSize = t.constant(r.size), *bSize = t.constant(old.size);
     uint64_t alignment = std::min(std::max<uint64_t>(r.align, 1),
                                   std::max<uint64_t>(old.align, 1));
-    if (aSize && bSize && aSize->getActiveBits() <= 64 && bSize->getActiveBits() <= 64 &&
+    if (!st.endpointDisjointness && aSize && bSize &&
+        aSize->getActiveBits() <= 64 && bSize->getActiveBits() <= 64 &&
         isPowerOf2_64(std::max<uint64_t>(r.align, 1)) &&
         isPowerOf2_64(std::max<uint64_t>(old.align, 1))) {
       using U = unsigned __int128;
@@ -205,9 +209,8 @@ void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st
         if (left + right < (U(1) << bits)) {
           if (!left && !right) {
             disjoint = t.lnot(t.eq(r.origin, old.origin));
-          } else {
-            Term delta = t.sub(t.extract(old.origin, ptrBits - 1, shift),
-                               t.extract(r.origin, ptrBits - 1, shift));
+          } else if (!shift) {
+            Term delta = t.sub(old.origin, r.origin);
             disjoint = t.ugt(t.add(delta, t.bv(uint64_t(left), bits)),
                              t.bv(uint64_t(left + right), bits));
           }
