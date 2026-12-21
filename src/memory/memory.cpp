@@ -5697,11 +5697,24 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     return it->second;
   };
   llvm::DenseMap<std::pair<const void *, unsigned>, std::unique_ptr<ArraySummary>> summaries;
+  ArraySummary emptySummary;
+  Term garbageProv = t.bv(GarbageProvenance, ObjBits);
   std::function<const ArraySummary &(const Term &, bool, bool, bool, std::optional<uint64_t>)>
       summarize = [&](const Term &rootArray, bool rootByOffset, bool allowConst, bool filterKnown,
                       std::optional<uint64_t> knownOwner) -> const ArraySummary & {
     std::pair<const void *, unsigned> sumKey{
         rootArray.id(), (rootByOffset ? 1u : 0u) | (filterKnown ? 2u : 0u)};
+    if (Term f = t.filledWith(rootArray)) {
+      if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv || f == garbageProv)
+        return emptySummary;
+      if (!allowConst && !rootByOffset)
+        throw Unsupported("memory whose provenance is not known");
+      if (auto it = summaries.find(sumKey); it != summaries.end())
+        return *it->second;
+      auto resultPtr = std::make_unique<ArraySummary>();
+      addProvToBag(resultPtr->allObj, f, t.boolean(true));
+      return *summaries.try_emplace(sumKey, std::move(resultPtr)).first->second;
+    }
     if (!knownOwner) {
       if (auto it = summaries.find(sumKey); it != summaries.end())
         return *it->second;
@@ -5768,13 +5781,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       work.push_back(rootKey);
 
     auto deliver = [&](const LocalKey &childKey, const Term &cond,
-                       const llvm::DenseSet<const void *> &w, bool resetWritten) {
+                       llvm::DenseSet<const void *> w, bool resetWritten) {
       if (!t.isFalse(cond)) {
         incoming[childKey].push_back(cond);
         if (resetWritten) {
           written[childKey].clear();
         } else {
-          auto [wIt, first] = written.try_emplace(childKey, w);
+          auto [wIt, first] = written.try_emplace(childKey, std::move(w));
           if (!first)
             for (const void *k : llvm::make_early_inc_range(wIt->second))
               if (!w.count(k))
@@ -5795,7 +5808,6 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     };
     llvm::SmallVector<DeferredEdge, 4> deferredEdges;
     llvm::SmallVector<DeferredCopy, 4> deferredCopies;
-    Term garbageProv = t.bv(GarbageProvenance, ObjBits);
 
     while (!work.empty()) {
       LocalKey u = work.back();
@@ -5857,25 +5869,25 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!isReplaced && w.size() < MaxOverwritten)
             w.insert(i.id());
         }
-        deliver(LocalKey{a.id(), u.second}, path, w, false);
+        deliver(LocalKey{a.id(), u.second}, path, std::move(w), false);
       } else if (t.choice(e, c, a, v)) {
         LocalKey ka{a.id(), u.second}, kv{v.id(), u.second};
         int pick = pickOf(c);
         if (pick >= 0) {
-          deliver(pick ? ka : kv, path, w, false);
+          deliver(pick ? ka : kv, path, std::move(w), false);
         } else if (t.isFalse(path)) {
-          deliver(ka, path, w, false);
-          deliver(kv, path, w, false);
+          deliver(ka, path, {}, false);
+          deliver(kv, path, {}, false);
         } else {
           deliver(ka, t.land(path, c), w, false);
-          deliver(kv, t.land(path, t.lnot(c)), w, false);
+          deliver(kv, t.land(path, t.lnot(c)), std::move(w), false);
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
         for (const ProvEdge &pe : it->second.edges) {
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, w, true);
+            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, {}, true);
           } else if (!t.isFalse(path)) {
             deferredEdges.push_back({pe, path});
           }
