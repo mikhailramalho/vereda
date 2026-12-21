@@ -46,6 +46,41 @@ int main() {
     return (*solver)->checkSatAssuming({(*solver)->mkNot(
                (*solver)->mkEqual(raw, t.solverTerm(folded)))}) == camada::CheckResult::UNSAT;
   };
+  // Rebuilding the same guard must preserve both its value and order.
+  // A different literal on the same spine must still see contradictions.
+  {
+    Term prefix = t.land(p, t.lnot(q));
+    Term guard = t.land(prefix, r);
+    assert(t.land(prefix, r) == guard);
+    assert(equivalent((*solver)->mkAnd(t.solverTerm(prefix), t.solverTerm(r)), guard));
+    assert(t.land(prefix, p) == prefix);
+    assert(t.isFalse(t.land(prefix, q)));
+    assert(t.isFalse(t.land(guard, t.lnot(r))));
+
+    // Visiting guard spends the only node. The prefix is already memoized,
+    // but r must wait until a later query with budget to spare.
+    Terms::Assumed memo;
+    auto truth = [&](Term x) { return x == prefix ? 1 : x == r ? 0 : -1; };
+    assert(t.isTrue(t.assuming(prefix, {}, 2, truth, &memo)));
+    assert(t.assuming(guard, {}, 1, truth, &memo) == r);
+    assert(t.isFalse(t.assuming(guard, {}, 4, truth, &memo)));
+    assert(t.assuming(guard, {}) == guard);
+  }
+  // Both operands use the same cached shape. Apply the path's bounds to
+  // each use and forget those bounds on the next path.
+  {
+    Term x = t.symbol("shape_input", (*solver)->mkBVSort(8));
+    Term shared = t.add(x, t.bv(1, 8));
+    Term pair = t.concat(shared, shared);
+    for (unsigned value : {3u, 7u}) {
+      auto known = [&](Term e) -> std::optional<Terms::Bounds> {
+        if (e == x) return Terms::Bounds{value, value, value, value};
+        return std::nullopt;
+      };
+      auto range = t.range(pair, known);
+      assert(range && range->lo == (value + 1) * 257 && range->hi == range->lo);
+    }
+  }
   // Absorption by either conjunct: a or (b and a) is a, in every order.
   for (Term a : {p, t.lnot(p)}) {
     for (Term b : {q, t.lnot(q)}) {

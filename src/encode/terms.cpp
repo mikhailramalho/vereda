@@ -2783,6 +2783,11 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
+    // Only land interns an ordered And, after checking this exact pair.
+    // Rebuilding it under path facts need not scan the guard spine again.
+    if (na && na->op == Op::And)
+      if (Ref existing = memoFind({Op::And, lhs.id(), rhs.id(), nullptr, 0, 0}))
+        return existing;
     // A join's guard: an arm c contradicts drops out, (x or y) and c being
     // y and c, so the guard is again the arm's spine the folds look up.
     if (na && na->op == Op::Or) {
@@ -3822,8 +3827,11 @@ Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
   std::optional<Range> r;
   if (auto b = bounds.find(e.id()); b != bounds.end())
     r = Range{0, b->second.second - 1, 1};
-  else if (node(e))
-    r = shapes(e, known, selected);
+  else if (node(e)) {
+    const auto &cache = known ? scratch : ranges;
+    auto it = cache.find(e.id());
+    r = it == cache.end() ? shapes(e, known, selected) : it->second;
+  }
   std::optional<Bounds> f = fact ? *fact : known ? known(e) : std::nullopt;
   if (!f)
     return r;
@@ -4793,7 +4801,12 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
   --budget;
   // Operands in order, so that what the budget reaches does not depend on
   // the compiler.
-  auto go = [&](const Ref &e) { return assumed(e, known, memo, budget, truth); };
+  auto go = [&](const Ref &e) {
+    // Below the cutoff the walk can still reuse a previously folded node.
+    if (budget) return assumed(e, known, memo, budget, truth);
+    auto it = memo.find(e.id());
+    return it == memo.end() ? e : it->second;
+  };
   auto go2 = [&](const Ref &e, const Ref &f) {
     Ref first = go(e);
     return std::make_pair(first, go(f));
