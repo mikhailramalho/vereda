@@ -226,7 +226,42 @@ static void checkBytes(unsigned bits) {
   assert(is_contained(stored.objects, module->getNamedGlobal("x")));
 }
 
+// Many overlapping copies cross several bitmap words and outgrow the hint
+// budget. A full object set must still reach loads, until the graph exhausts.
+static void checkObjectLimit(unsigned count) {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string ir = "@slot = global ptr null\n";
+  for (unsigned i = 0; i < count; ++i)
+    ir += "@g" + std::to_string(i) + " = global i8 0\n";
+  ir += "define void @main() {\n";
+  for (unsigned i = 0; i < count; ++i)
+    ir += "store ptr @g" + std::to_string(i) + ", ptr @slot\n";
+  ir += "%read = load ptr, ptr @slot\nret void\n}\n";
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout("e-p:64:64");
+  auto *entry = module->getFunction("main");
+  auto *read = entry->getValueSymbolTable()->lookup("read");
+  auto *slot = module->getNamedGlobal("slot");
+  PointsTo pt(*entry);
+  assert(!pt.singleton(read));
+  if (count > 512) {
+    assert(pt.hints(read).empty());
+    assert(!pt.valid());
+    assert(!pt.targets(read).complete && pt.targets(read).objects.empty());
+    assert(!pt.stored(slot).complete && pt.escaped(slot));
+    return;
+  }
+  auto result = pt.targets(read);
+  assert(pt.valid() && result.complete && result.objects.size() == count);
+  for (unsigned i = 0; i < count; ++i)
+    assert(is_contained(result.objects, module->getNamedGlobal("g" + std::to_string(i))));
+}
+
 int main() {
+  checkObjectLimit(512);
+  checkObjectLimit(513);
   check(32);
   check(64);
   checkPointsTo();
