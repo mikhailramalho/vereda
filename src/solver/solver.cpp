@@ -373,7 +373,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 
     bool usedChain = t.hasDeferredFreeOrder();
     if (runPhase(groups)) {
-      if (deferredPass)
+      if (deferredPass && unwinding)
         clearChainHolds();
       return v;
     }
@@ -659,7 +659,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
               return unknown(first->indices[0],
                              "solver answered unknown: " + s.reasonUnknownDetail());
           }
-          if (deferredPass)
+          if (deferredPass && unwinding)
             clearChainHolds();
           reportFirst(first->indices[0], /*callViolated=*/true);
           return v;
