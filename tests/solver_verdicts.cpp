@@ -150,6 +150,46 @@ int main() {
     assert(v.status[1] == (all || mode == Excluded ? Status::Fails : Status::NotChecked));
   }
 
+  // A chain probe may report its first SAT model. After UNSAT or UNKNOWN
+  // both temporary assertions must be gone. In particular a later failure
+  // in chain order must not hide an earlier failure in exact order.
+  enum ChainProbe { Hit, Later, Reverse, Retry };
+  for (auto mode : {Hit, Later, Reverse, Retry}) {
+    struct Trial : Counting {
+      bool inconclusive = false;
+      unsigned attempts = 0;
+      camada::CheckResult checkImpl() override {
+        if (++attempts == 1 && inconclusive)
+          return camada::CheckResult::UNKNOWN;
+        return camada::BitwuzlaSolver::checkImpl();
+      }
+    } s;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(32));
+    auto first = t.eq(x, t.bv(1, 32)), second = t.eq(x, t.bv(2, 32));
+    auto order = t.symbol("order", s.mkBoolSort());
+    t.preserveQueryState();
+    t.setChainOrder(order, [&] { t.addConstraint(t.lnot(order)); });
+    if (mode == Reverse)
+      t.addConstraint(t.implies(order, second));
+    if (mode == Later)
+      t.addConstraint(t.lnot(first));
+    s.inconclusive = mode == Retry;
+    checks::Checks checks{{checks::Property::Assertion, {}, "", "", 1, first},
+                          {checks::Property::Assertion, {}, "", "", 2, second}};
+    bool used = false;
+    auto v = solver::decideNonIncremental(t, checks, false, true,
+        [](const auto &, solver::Model &) {}, used);
+    assert(used && v.kind == Verdict::Violated && !v.deferred);
+    assert(v.check == &checks[mode == Later ? 1 : 0]);
+    assert(v.status[0] == (mode == Later ? Status::Holds : Status::Fails));
+    assert(v.status[1] == (mode == Later ? Status::Fails : Status::NotChecked));
+    if (mode == Hit)
+      assert(s.attempts == 1 && s.renewals == 1);
+    else
+      assert(s.attempts > 1 && s.renewals >= 2);
+  }
+
   // The assertion fails; the unwinding phase, on a renewed solver, answers
   // unknown. The failure stands and the unwinding assertion is not checked.
   {
