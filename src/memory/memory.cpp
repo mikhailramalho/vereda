@@ -117,20 +117,16 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 // constant in either page can then tell nothing of where objects lie.
 Term Memory::belowLastPage(Term b, Term size) {
   Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
-  return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
+  // Check the remaining space instead of constructing an addition and its
+  // overflow predicate. The size guard also prevents subtraction underflow;
+  // constant extents fold this to one comparison against a constant base limit.
+  return t.land(t.ule(size, top), t.ule(b, t.sub(top, size)));
 }
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
   if (!past)
     past = t.add(b, o.size);
-  if (reuseStack && t.hasLayoutValidator()) {
-    // This is one side of an exhaustive solver case split, never a layout
-    // axiom. The other side retains all address-reuse executions.
-    Term lower = orderedEnd ? orderedEnd : end;
-    t.orderPlacement(t.implies(o.exists, t.ugt(b, lower)));
-    orderedEnd = t.ite(o.exists, past, lower);
-  }
   if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
@@ -604,8 +600,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
                   freshOwners, orderRuns, orderPending, orderExposed, orderInitialized,
-                  flexibleOrder, baseRows, allBaseRows, {}, {}};
-  mark.orderedEnd = orderedEnd;
+                  flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -627,7 +622,6 @@ void Memory::rollbackLayout(LayoutMark mark) {
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
   allBaseRows = mark.allBaseRows;
-  orderedEnd = mark.orderedEnd;
   for (size_t i = 0; i < objects.size(); ++i)
     objects[i].laidOut = mark.laidOut[i];
   nullEq.clear();

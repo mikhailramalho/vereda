@@ -166,7 +166,6 @@ public:
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     std::vector<bool> laidOut;
-    encode::Term orderedEnd;
   };
   LayoutMark markLayout() const;
   void rollbackLayout(LayoutMark mark);
@@ -781,7 +780,6 @@ private:
   std::vector<Object> objects; // index = object id; 0 is null
   bool expiredStack = false;
   bool expiredExposedStack = false;
-  encode::Term orderedEnd;
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes

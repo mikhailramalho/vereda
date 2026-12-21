@@ -135,7 +135,6 @@ public:
     uint64_t generation;
     size_t separations;
     bool eagerSeparations;
-    size_t orderedPlacements;
   };
   ConstraintMark markConstraints();
   void rollbackConstraints(ConstraintMark mark);
@@ -156,9 +155,6 @@ public:
   using LayoutValidator = std::function<bool(Terms &)>;
   static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
   static bool refineSolverLayouts(camada::SMTSolver &);
-  static std::vector<camada::SMTExprRef> orderedLayouts(camada::SMTSolver &);
-  bool hasLayoutValidator() const;
-  void orderPlacement(Ref condition);
   bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
   llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
   bool separationsEager() const { return eagerSeparations; }
@@ -908,7 +904,6 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::vector<Ref> pendingLayout;
   std::vector<Separation> pendingSeparations;
   bool eagerSeparations = false;
-  std::vector<Ref> orderedPlacements;
   bool walkDone = false;
   bool keepQueries = false;
 };

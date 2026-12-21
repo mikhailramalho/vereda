@@ -89,32 +89,6 @@ bool Terms::deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref o
   return true;
 }
 
-bool Terms::hasLayoutValidator() const {
-  auto &registry = layoutRegistry();
-  std::lock_guard lock(registry.mutex);
-  return registry.backends.contains(&s);
-}
-
-void Terms::orderPlacement(Ref condition) {
-  if (!isTrue(condition)) orderedPlacements.push_back(condition);
-}
-
-std::vector<camada::SMTExprRef> Terms::orderedLayouts(camada::SMTSolver &s) {
-  std::vector<Terms *> builders;
-  {
-    auto &registry = layoutRegistry();
-    std::lock_guard lock(registry.mutex);
-    auto it = registry.backends.find(&s);
-    if (it == registry.backends.end()) return {};
-    builders = it->second.terms;
-  }
-  std::vector<camada::SMTExprRef> result;
-  for (Terms *t : builders)
-    for (Ref placement : t->orderedPlacements)
-      result.push_back(t->queryTerm(placement));
-  return result;
-}
-
 Terms::Ref Terms::separationConstraint(const Separation &p) {
   return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
 }
@@ -283,7 +257,7 @@ Terms::ConstraintMark Terms::markConstraints() {
   publishLayout();
   s.push();
   return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
-          pendingSeparations.size(), eagerSeparations, orderedPlacements.size()};
+          pendingSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
@@ -292,7 +266,6 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
   constraints.resize(mark.constraints);
   pendingSeparations.resize(mark.separations);
   eagerSeparations = mark.eagerSeparations;
-  orderedPlacements.resize(mark.orderedPlacements);
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
     auto key = pinnedSelectOrder.back();
     pinnedSelectOrder.pop_back();

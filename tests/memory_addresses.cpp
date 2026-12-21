@@ -169,6 +169,39 @@ int main(int argc, char **argv) {
   knownGlobal(32);
   knownGlobal(64);
 
+  // Both ordinary and observed placements stop before the reserved error page.
+  // Symbolic extents must preserve the exact boundary, reject wrapping ranges,
+  // and impose no capacity constraint on an allocation that does not exist.
+  for (unsigned bits : {32u, 64u})
+    for (bool observed : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      vereda::memory::Memory mem(t, dl);
+      Term size = t.symbol("extent", (*solver)->mkBVSort(bits));
+      Term exists = t.symbol("exists", (*solver)->mkBoolSort());
+      mem.observing = observed;
+      Term base = mem.address(mem.allocate(size, 1, exists));
+      Term top = t.bv(-int64_t(vereda::memory::Memory::FirstPage), bits);
+      auto possible = [&](Term live, Term n, Term b) {
+        return (*solver)->checkSatAssuming({t.queryTerm(live),
+            t.queryTerm(t.eq(size, n)), t.queryTerm(t.eq(base, b))});
+      };
+      for (Term n : {t.bv(0, bits), t.bv(1, bits), t.bv(17, bits),
+                     t.sub(top, t.bv(vereda::memory::Memory::FirstPage, bits))}) {
+        Term last = t.sub(top, n);
+        assert(possible(exists, n, last) == camada::CheckResult::SAT);
+        assert(possible(exists, n, t.add(last, t.bv(1, bits))) ==
+               camada::CheckResult::UNSAT);
+      }
+      for (Term n : {t.add(top, t.bv(1, bits)), t.bv(-1, bits)}) {
+        Term low = t.bv(vereda::memory::Memory::FirstPage, bits);
+        assert(possible(exists, n, low) == camada::CheckResult::UNSAT);
+        assert(possible(t.lnot(exists), n, low) == camada::CheckResult::SAT);
+      }
+    }
+
   // Observed objects may meet in every range, but bytes and empty starts stay distinct.
   for (unsigned bits : {32u, 64u})
     for (auto kind : {vereda::memory::Memory::Kind::Static,
