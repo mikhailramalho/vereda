@@ -5,6 +5,7 @@
 // EXPECT: Inductive step k = 3 inconclusive
 // The inner loop is bounded. Its state is written across outer iterations.
 extern void __VERIFIER_error(void);
+extern unsigned __VERIFIER_nondet_uint(void);
 static unsigned value;
 static void inner(unsigned outer) {
   for (unsigned j = 0; j < 2; ++j) {
@@ -13,7 +14,7 @@ static void inner(unsigned outer) {
 }
 static void run(void) {
   unsigned outer = 0;
-  while (outer < 300) {
+  while (outer < 300 && __VERIFIER_nondet_uint()) {
     inner(outer);
     ++outer;
   }

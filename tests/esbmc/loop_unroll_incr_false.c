@@ -19,4 +19,4 @@ int main() {
 // EXPECT: ^VERIFICATION UNKNOWN$
 // Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
 // MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Vereda: verdict FAILED

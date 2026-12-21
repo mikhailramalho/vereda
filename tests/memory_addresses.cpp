@@ -367,6 +367,9 @@ int main(int argc, char **argv) {
       Term end = t.add(b, t.bv(4, bits));
       Term adjacent = t.eq(end, a);
       Term x = t.symbol("rebuilt-address", (*solver)->mkBVSort(bits));
+      // Recover before learning which interval contains x as well: this
+      // exercises the complete selector and its starting-base priority.
+      Term unconstrained = mem.fromAddress(x);
       // Explicit inclusive containment also exercises the entailed-match shortcut.
       Term context = t.land(t.ule(t.sub(x, b), t.bv(4, bits)), t.eq(x, a));
       mem.setContext(context);
@@ -376,6 +379,7 @@ int main(int argc, char **argv) {
                                            t.queryTerm(bad)}) == camada::CheckResult::UNSAT);
       };
       reject(t.lnot(t.eq(generic, above)));
+      reject(t.lnot(t.eq(unconstrained, above)));
       reject(t.lnot(t.eq(direct, above)));
       mem.setContext({});
       // Without an adjacent base, recovery retains the one-past offset and
@@ -387,6 +391,31 @@ int main(int argc, char **argv) {
       assert((*solver)->checkSatAssuming({t.queryTerm(t.eq(x, end)), t.queryTerm(gap),
                                          t.queryTerm(t.lnot(bad))}) == camada::CheckResult::UNSAT);
     }
+
+  // An absent starting object must leave the one-past owner intact.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term active = t.symbol("starting-object-exists", (*solver)->mkBoolSort());
+    mem.observing = true;
+    Term first = mem.allocate(t.bv(4, bits), 1, t.boolean(true));
+    mem.observing = true;
+    Term second = mem.allocate(t.bv(4, bits), 1, active);
+    Term end = t.add(mem.address(first), t.bv(4, bits));
+    Term x = t.symbol("conditional-start-address", (*solver)->mkBVSort(bits));
+    Term recovered = mem.fromAddress(x);
+    Term setup = t.land(t.eq(x, end), t.eq(end, mem.address(second)));
+    for (bool present : {false, true}) {
+      Term condition = t.land(setup, present ? active : t.lnot(active));
+      assert((*solver)->checkSatAssuming({t.queryTerm(condition)}) == camada::CheckResult::SAT);
+      Term expected = present ? second : mem.ptr(mem.object(first), t.bv(4, bits));
+      assert((*solver)->checkSatAssuming({t.queryTerm(condition),
+          t.queryTerm(t.lnot(t.eq(recovered, expected)))}) == camada::CheckResult::UNSAT);
+    }
+  }
 
   // A query independent of addresses can omit the whole bounded chain.
   // Reading its first base makes even the last guarded placement observable.

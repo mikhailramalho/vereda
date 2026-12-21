@@ -3,7 +3,7 @@
     - invariant: &claim
         type: loop_invariant
         format: c_expression
-        location: {file_name: do_witness_safe.c, function: main, line: 14, column: 3}
+        location: {file_name: do_witness_safe.c, function: main, line: 15, column: 3}
         value: "x / 8u * 8u == x"
     - invariant:
         <<: *claim

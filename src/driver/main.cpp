@@ -338,6 +338,8 @@ static bool violationWitnesses() {
 // Set by a walk that left a check it could not make exactly
 // (walker::Options::incomplete): no violation then is UNKNOWN.
 static std::string incomplete;
+// Resource exhaustion in a step must not suppress later base counterexamples.
+static std::string inductionStorageStop;
 
 // TRUE under an SV-COMP property gets a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
@@ -758,6 +760,10 @@ static unsigned nextDoublingBound(unsigned bound) {
   return static_cast<unsigned>(std::min(next, last));
 }
 
+static cl::opt<unsigned> foldedTermBudget(
+    "folded-term-budget", cl::init(1024),
+    cl::desc("Logical term and retained-state allowance for folded loop extensions (0 disables extensions)"));
+
 static unsigned boundedUnrollLimit(unsigned bound) {
   constexpr unsigned MaxBoundedUnroll = 1024;
   if (!incrementalBMC)
@@ -989,6 +995,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       opts.unwind = k;
       if (!unwind && unwindSetName.empty())
         opts.maxBoundedUnroll = boundedUnrollLimit(k);
+      opts.foldedTermBudget = foldedTermBudget;
+      opts.inductionStorageStop = &inductionStorageStop;
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
@@ -1644,6 +1652,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      checkUninit,
                                      boundedUnrollLimit(bound),
                                      loopBounds};
+    walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.floatInput = floatInput;
     if (floatInput)
       walkOpts.summarise = false;
@@ -2032,7 +2041,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // Candidate failures do not affect the program verdict. These
   // claims share the walk's checkpoint/rollback machinery, including all
   // header visits and the final exit visit. Absence supplies no evidence.
-  if (!bug && baseHolds && !finishedLoops->empty()) {
+  // A complete base proof needs no inductive candidate evidence. Solving
+  // those auxiliary obligations can materialize large heap layouts even
+  // when every program check and unwinding obligation already folded.
+  if (!bug && hasOpenUnwind && baseHolds && !finishedLoops->empty()) {
     vereda::checks::Checks obligations;
     for (const auto &c : checks)
       if (c.baseCandidate != SIZE_MAX &&
@@ -2837,6 +2849,7 @@ static int run(int argc, char **argv) {
   std::vector<bool> latestBaseHolds;
   bool latestFiniteBase = false;
   bool firstWalk = true;
+  bool inductionStorageExhausted = false;
   bool baseHasAdvanced = false;
   unsigned nextExact = 8;
   // Solves bound k again under the exact order if a bound deferred.
@@ -2850,6 +2863,15 @@ static int run(int argc, char **argv) {
     return r;
   };
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
+    if (!inductionStorageStop.empty()) {
+      if (workers.step())
+        return finish(unknown(inductionStorageStop));
+      info() << "Abandoning induction after retained storage exhaustion; continuing base checks\n";
+      for (auto &step : retainedSteps)
+        step.reset();
+      inductionStorageExhausted = true;
+      inductionStorageStop.clear();
+    }
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
     // prefix; an incremental walk must never move backwards.
@@ -2927,7 +2949,7 @@ static int run(int argc, char **argv) {
       workers.publish(data);
       continue;
     }
-    if (sequentialInduction && kInductionParallel && !workers.step() && !dumpSMTOnly &&
+    if (sequentialInduction && !inductionStorageExhausted && kInductionParallel && !workers.step() && !dumpSMTOnly &&
         maxInductiveStep &&
         incomplete.empty() && (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep) &&
         hasSafetyStep()) {
@@ -3009,7 +3031,7 @@ static int run(int argc, char **argv) {
     }
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
-    unsigned depth = std::min(k, unsigned(maxInductiveStep));
+    unsigned depth = inductionStorageExhausted ? 0 : std::min(k, unsigned(maxInductiveStep));
     bool linearOnly = property == Property::NoOverflow && finiteBase &&
                       (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive

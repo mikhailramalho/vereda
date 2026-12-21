@@ -707,6 +707,14 @@ int main() {
   // Signed -1<=0 is true, whereas 0<=-1 is false.
   compare(true, false, {{"x", 1, 2, true, Claim::True}});
   compare(false, false, {{"x", 1, 2, false, Claim::False}});
-  for (auto guard : {Claim::HeaderPhi, Claim::Global, Claim::WrongWidth, Claim::ForeignArgument})
+  // Header guards use the same arrival as their arithmetic expression.
+  // The first range fails at entry; the second is inductive for the finite
+  // machine, but unsigned wrap refutes it in the counting machine.
+  for (bool callee : {false, true}) {
+    compare(false, callee, {{"x", 1, 2, true, Claim::HeaderPhi}});
+    compare(true, callee, {{"x", 0, 2, false, Claim::HeaderPhi}});
+    compare(false, callee, {{"x", 0, 2, true, Claim::HeaderPhi}});
+  }
+  for (auto guard : {Claim::Global, Claim::WrongWidth, Claim::ForeignArgument})
     compare(false, false, {{"x", 1, 2, false, guard, true}});
 }

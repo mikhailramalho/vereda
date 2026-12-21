@@ -743,10 +743,6 @@ void Memory::rollbackLayout(LayoutMark mark) {
   allBaseRows = mark.allBaseRows;
   sizeRows = std::move(mark.sizeRows);
   allSizeRows = mark.allSizeRows;
-  obsBaseOwner = {};
-  obsBaseCount = 0;
-  obsBaseStored = 0;
-  obsExposedCount = 0;
   for (size_t i = 0; i < objects.size(); ++i)
     objects[i].laidOut = mark.laidOut[i];
   nullEq.clear();
@@ -776,10 +772,6 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     history.pop_back();
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
-  obsBaseOwner = {};
-  obsBaseCount = 0;
-  obsBaseStored = 0;
-  obsExposedCount = 0;
   reserved = mark.reserved;
   endBounded = mark.endBounded;
   certainBytes = mark.certainBytes;
@@ -1225,29 +1217,6 @@ Term Memory::convertAddress(Term a) {
   return read.result;
 }
 
-Term Memory::observedBases() {
-  if (!obsBaseOwner) {
-    obsBaseOwner = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
-    obsBaseCount = 1;
-    obsBaseStored = 0;
-    obsExposedCount = 0;
-  }
-  for (; obsBaseCount < objects.size(); ++obsBaseCount) {
-    const Object &o = objects[obsBaseCount];
-    if (!o.exposed || !o.observed || t.isFalse(o.exists))
-      continue;
-    ++obsExposedCount;
-    if (o.possiblyFreed)
-      continue;
-    ensureLayout(obsBaseCount);
-    Term id = t.bv(obsBaseCount, ObjBits);
-    Term val = t.isTrue(o.exists) ? id : t.ite(o.exists, id, t.select(obsBaseOwner, o.base));
-    obsBaseOwner = t.store(obsBaseOwner, o.base, val);
-    ++obsBaseStored;
-  }
-  return obsBaseOwner;
-}
-
 Term Memory::fromAddress(Term root, unsigned &budget,
                          llvm::DenseMap<const void *, Term> &memo, bool splitTables) {
   struct Frame {
@@ -1376,6 +1345,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // separate from the offset, so object() remains a choice of constants.
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
     Term heaps = obj, observedBase = t.boolean(false);
+    // Expand the starting-base lookup at this address directly. A store
+    // array introduces unnecessary array reasoning for the same finite choice.
+    Term baseOwner = obj;
+    size_t observedCount = 0;
     bool matched = false;
     if (known)
       t.beginDecideBatch();
@@ -1385,6 +1358,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     for (unsigned id = 1; id < objects.size(); ++id) {
       if (!objects[id].exposed)
         continue;
+      if (objects[id].observed && !t.isFalse(objects[id].exists))
+        ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
       const APInt *size = t.constant(o.size);
@@ -1442,6 +1417,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         }
       }
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
+      if (anyObserved && !addressExists && o.observed && wins(id))
+        baseOwner = t.ite(t.land(exists, t.eq(a, o.base)), t.bv(id, ObjBits), baseOwner);
       Term inside = t.land(exists, within);
       Term matchedInside = t.land(exists, matchedWithin);
       // One past an observed object, where another observed object may
@@ -1479,18 +1456,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     }
     if (matched)
       continue;
-    if (anyObserved && !addressExists) {
+    if (anyObserved && !addressExists && observedCount >= 2) {
       // PNVI-ae-udi: if a winning observed object starts at a, it beats any
       // earlier or later observed object whose one-past address also equals a.
-      // Only needed when at least two exposed observed objects can collide.
-      Term basesMap = observedBases();
-      if (obsBaseStored >= 1 && obsExposedCount >= 2) {
-        Term cand = t.select(basesMap, a);
-        Term hasBase = t.lnot(t.eq(cand, t.bv(0, ObjBits)));
-        if (!t.isFalse(hasBase)) {
-          obj = t.ite(hasBase, cand, obj);
-          selectedBase = t.ite(hasBase, a, selectedBase);
-        }
+      Term hasBase = t.lnot(t.eq(baseOwner, t.bv(0, ObjBits)));
+      if (!t.isFalse(hasBase)) {
+        obj = t.ite(hasBase, baseOwner, obj);
+        selectedBase = t.ite(hasBase, a, selectedBase);
       }
     }
     // Subtraction distributes over the same choices. Select a base first,
@@ -2343,10 +2315,6 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
     if (live)
       continue;
     objects[id].possiblyFreed = true;
-    if (objects[id].observed) {
-      obsBaseOwner = {};
-      obsBaseCount = 0;
-    }
     Term old = t.select(st.freedStarts, base);
     st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
@@ -5138,10 +5106,6 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       if (objects[id].kind != Kind::Heap)
         continue;
       objects[id].possiblyFreed = true;
-      if (objects[id].observed) {
-        obsBaseOwner = {};
-        obsBaseCount = 0;
-      }
       st.deadThrough = std::max(st.deadThrough, id);
       auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);

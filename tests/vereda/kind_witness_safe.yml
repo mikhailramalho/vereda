@@ -2,7 +2,7 @@
   content:
     - invariant:
         type: loop_invariant
-        location: &loop {file_name: kind_witness_safe.c, function: main, line: 11, column: 3}
+        location: &loop {file_name: kind_witness_safe.c, function: main, line: 12, column: 3}
         format: c_expression
         value: "((unsigned long)x & 7U) == 0 && i <= 100"
     - invariant:
@@ -22,6 +22,6 @@
         value: "invalid"
     - invariant:
         type: loop_invariant
-        location: {file_name: kind_witness_safe.c, line: 11, column: 4}
+        location: {file_name: kind_witness_safe.c, line: 12, column: 4}
         format: c_expression
         value: "invalid"

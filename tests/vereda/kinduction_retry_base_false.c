@@ -9,8 +9,13 @@ extern unsigned __VERIFIER_nondet_uint(void);
 
 __attribute__((noinline)) unsigned sum(const unsigned *a, unsigned n) {
   unsigned s = 0;
-  for (unsigned j = 0; j < n; ++j)
-    s += a[j];
+  // Delays preserve the completed sum while keeping the suspended callee open.
+  for (unsigned j = 0; j < n;) {
+    if (__VERIFIER_nondet_uint()) {
+      s += a[j];
+      ++j;
+    }
+  }
   return s;
 }
 

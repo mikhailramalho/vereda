@@ -5,7 +5,9 @@
 // program effect, so the header keeps the cut before it.
 #include <string.h>
 extern void __VERIFIER_assert(int);
+extern char __VERIFIER_nondet_char(void);
 int main(void) {
-  char a[3] = "ab", b[3] = "ab";
+  char first = __VERIFIER_nondet_char();
+  char a[3] = {first, 'b', 0}, b[3] = {first, 'b', 0};
   __VERIFIER_assert(strcmp(a, b) == 0);
 }
