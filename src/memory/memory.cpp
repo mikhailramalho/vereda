@@ -321,6 +321,15 @@ void Memory::pinBase(uint64_t id) {
   }
 }
 
+void Memory::pinSize(uint64_t id) {
+  if (sizeRows.insert(id).second) {
+    Term sz = objects[id].size;
+    Term k = t.bv(id, ObjBits);
+    t.addConstraint(t.eq(t.select(sizes, k), sz));
+    t.pinSelect(sizes, k, sz);
+  }
+}
+
 // A load can join the ids and addresses of several objects under the
 // same guards. Check every pair before folding the offset to zero, even
 // when base(obj) needs a symbolic table lookup.
@@ -402,11 +411,21 @@ Term Memory::size(Term obj) {
   auto row = [this](Term o) {
     if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
       return objects[id->getZExtValue()].size;
-    if (!sizes) {
+    bool unknown = false;
+    auto ids = candidates(o, true, &unknown);
+    for (uint64_t id : ids)
+      if (id >= objects.size() && !provenanceTag(id))
+        unknown = true;
+    if (!sizes)
       sizes = t.symbol("sizes", s.mkArraySort(s.mkBVSort(ObjBits), s.mkBVSort(ptrBits)));
+    if (unknown && !allSizeRows) {
+      allSizeRows = true;
       for (unsigned id = 0; id < objects.size(); ++id)
-        t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), objects[id].size));
+        pinSize(id);
     }
+    for (uint64_t id : ids)
+      if (id < objects.size())
+        pinSize(id);
     return t.select(sizes, o);
   };
   // Through every choice down to constant IDs, as a pointer loaded from a
@@ -422,10 +441,7 @@ Term Memory::size(Term obj) {
       continue;
     Term c, x, y;
     if (t.constant(o)) {
-      Term size = row(o);
-      if (!t.constant(size))
-        return row(obj);
-      memo[o.id()] = size;
+      memo[o.id()] = row(o);
     } else if (!t.projectedChoice(o, c, x, y)) {
       return row(obj);
     } else if (!ready) {
@@ -514,8 +530,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (kind == Kind::Heap)
     firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
-  if (sizes)
-    t.addConstraint(t.eq(t.select(sizes, obj), size));
   // Allocators may round requests up. The requested size of the old
   // object does not bound what can be allocated at a vacant start.
   bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
@@ -537,7 +551,9 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
     objects.back().observed = std::exchange(observing, false);
-  anyObserved |= objects.back().observed;
+    anyObserved |= objects.back().observed;
+    if (allSizeRows)
+      pinSize(id);
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
@@ -547,6 +563,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   place(objects.back(), past, scheduledReuse ? nullptr : freed);
   if (allBaseRows)
     pinBase(id);
+  if (allSizeRows)
+    pinSize(id);
   if (reuse) {
     Term old = t.select(freed->heapLive, b);
     freed->heapLive = t.store(freed->heapLive, b,
@@ -558,7 +576,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
                   orderRuns, orderPending, orderExposed, orderInitialized,
-                  flexibleOrder, baseRows, allBaseRows, {}};
+                  flexibleOrder, baseRows, allBaseRows, sizeRows, allSizeRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -579,6 +597,8 @@ void Memory::rollbackLayout(LayoutMark mark) {
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
   allBaseRows = mark.allBaseRows;
+  sizeRows = std::move(mark.sizeRows);
+  allSizeRows = mark.allSizeRows;
   obsBaseOwner = {};
   obsBaseCount = 0;
   obsBaseStored = 0;
@@ -599,6 +619,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   for (size_t id = mark.objects; id < objects.size(); ++id) {
     baseToObj.erase(objects[id].base.id());
     baseRows.erase(id);
+    sizeRows.erase(id);
     owned.erase(id);
     unresolvedWrites.erase(id);
     shifts.erase(id);
@@ -1641,8 +1662,10 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     heap = scalar = false;
     return t.boolean(false);
   }
-  Term size = this->size(obj), len = t.bv(n, ptrBits);
-  Term fits = t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+  Term size = this->size(obj);
+  Term fits = n == 1 ? t.ult(offset(p), size)
+                     : t.land(t.ule(t.bv(n, ptrBits), size),
+                              t.ule(offset(p), t.sub(size, t.bv(n, ptrBits))));
   return t.land(real, t.lnot(fits));
 }
 
@@ -1663,8 +1686,9 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
         isa_and_nonnull<Function>(objects[o].constant))
       continue;
     const auto &obj = objects[o];
-    Term fits = t.land(t.ule(len, obj.size),
-                      t.ule(offset(p), t.sub(obj.size, len)));
+    Term fits = n == 1 ? t.ult(offset(p), obj.size)
+                       : t.land(t.ule(len, obj.size),
+                                t.ule(offset(p), t.sub(obj.size, len)));
     Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), obj.exists);
     known = t.lor(known, t.land(here, fits));
   }
@@ -2698,8 +2722,8 @@ void Memory::ownFields(State &st, Term p, uint64_t stride, const std::vector<Fie
     Term size = t.mul(count, t.bv(field.bytes, ptrBits));
     // These are storage partitions, never allocations or program pointers.
     objects.push_back({t.bv(0, ptrBits), size, t.boolean(false), 1, false, true});
-    if (sizes)
-      t.addConstraint(t.eq(t.select(sizes, t.bv(id, ObjBits)), size));
+    if (allSizeRows)
+      pinSize(id);
     Term at = ptr(t.bv(id, ObjBits), t.bv(0, ptrBits));
     fieldOwners[id] = root;
     own(st, at, field.pointer ? 8 : 8 * field.bytes);
@@ -4024,7 +4048,9 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // Its address is its bits (base), so ptr(obj, bits - base(obj)) below
       // is that pointer.
       Term garbageId = t.bv(GarbageProvenance, ObjBits),
-           wild = trackGarbage ? t.eq(obj, garbageId) : t.boolean(false), tame = wild;
+           wild = (trackGarbage && mayBe(obj, GarbageProvenance)) ? t.eq(obj, garbageId)
+                                                                  : t.boolean(false),
+           tame = wild;
       if (!t.isFalse(wild)) {
         Term own = t.boolean(false), at = object(p);
         for (uint64_t o : candidates(p))
@@ -4043,9 +4069,10 @@ Term Memory::load(State &st, Term p, Type *ty) {
       auto is = [&](int64_t v) {
         return mayBe(obj, v) ? t.eq(obj, t.bv(v, ObjBits)) : t.boolean(false);
       };
+      Term intProv = is(IntProvenance);
       Term env = is(EnvProvenance), a = bits;
       Term noObject = trackGarbage ? is(NoObjectProvenance) : t.boolean(false);
-      Term isInt = t.lor(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), noObject),
+      Term isInt = t.lor(t.lor(t.lor(intProv, env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = conv;
@@ -4061,19 +4088,18 @@ Term Memory::load(State &st, Term p, Type *ty) {
       // distinguishing a wild out-of-bounds pointer (obj != 0, bits == 0)
       // from null.
       if (!t.isTrue(isInt) && !t.constant(r) && !nullEq.count(r.id()))
-        nullEq[r.id()] = {r, t.lor(t.land(isInt, t.eq(a, t.bv(0, ptrBits))),
-                                   t.land(t.eq(obj, t.bv(0, ObjBits)),
-                                          t.eq(bits, t.bv(0, ptrBits))))};
+        nullEq[r.id()] = {r, t.land(t.eq(a, t.bv(0, ptrBits)),
+                                    t.lor(isInt, t.eq(obj, t.bv(0, ObjBits))))};
       if (Term o = object(r); trackGarbage && !t.constant(o))
         garbageOf.try_emplace(o.id(), o, wild);
       // A low address read from integer or environment bytes is invalid
       // only when it decodes to no object. A stored heap pointer already
       // carries its provenance.
       if (trackGarbage && !t.constant(r)) {
-        bool hasInt = mayBe(obj, IntProvenance);
+        bool hasInt = !t.isFalse(intProv);
         Term low = t.boolean(false);
-        if (hasInt || !t.isFalse(env) || mayBe(obj, GarbageProvenance))
-          low = t.land(t.lor(t.lor(t.eq(obj, t.bv(IntProvenance, ObjBits)), env), tame),
+        if (hasInt || !t.isFalse(env) || !t.isFalse(tame))
+          low = t.land(t.lor(t.lor(intProv, env), tame),
                        t.ult(t.sub(bits, t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
         // A stored address that named no object names one now if an object
         // allocated since covers it, as a fresh conversion would (#75).
@@ -4092,7 +4118,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         // noObjectOf keeps the stored provenance of programs with none of
         // them constant. Environment and runtime bytes stay open-world.
         if (conv && hasInt)
-          none = t.lor(none, t.land(t.land(t.eq(obj, t.bv(IntProvenance, ObjBits)),
+          none = t.lor(none, t.land(t.land(intProv,
                                            t.uge(bits, t.bv(FirstPage, ptrBits))),
                                     decoded));
         firstPageOf.try_emplace(r.id(), r, t.lor(low, none));
