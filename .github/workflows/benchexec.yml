@@ -104,15 +104,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build zlib1g-dev libxml2-dev libzstd-dev libgmp-dev libmpfr-dev gcc-multilib clang-23 lld-23 llvm-23-dev libpolly-23-dev
 
-      # The binary finds its models next to it, and vereda.py the binary.
+      # The binary finds its models next to it, and vereda the binary.
       # A tar keeps the files executable.
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
-          ninja -C build vereda models
+          ninja -C build vereda-bin models
           mkdir tool
-          cp vereda.py build/models-32.bc build/models-64.bc tool/
-          strip -o tool/vereda build/vereda
+          cp vereda vereda-wrapper.py build/models-32.bc build/models-64.bc tool/
+          strip -o tool/vereda-bin build/vereda-bin
           tar -cf vereda.tar tool
 
       - uses: actions/upload-artifact@v4
@@ -207,7 +207,7 @@ jobs:
           cp ../plan/*.set c/
           du -sh c
 
-      # clang 23 for vereda.py, gcc-multilib for -m32 headers.
+      # clang 23 for vereda, gcc-multilib for -m32 headers.
       - name: Install clang and BenchExec
         timeout-minutes: 20
         run: |
@@ -221,8 +221,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-23 gcc-multilib
           python3 -m pip install --user --break-system-packages "$BENCHEXEC"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cp contrib/benchexec/vereda.py "$(python3 -c 'import benchexec.tools as t, os; print(os.path.dirname(t.__file__))')"
-          tool/vereda.py --version
+          cp contrib/benchexec/vereda.?y "$(python3 -c 'import benchexec.tools as t, os; print(os.path.dirname(t.__file__))')"
+          tool/vereda --version
 
       # The release's static binary (with its debug information) and the
       # wrapper, which runs ./esbmc and needs only Python's standard library.
@@ -322,7 +322,7 @@ jobs:
       - name: Make the table
         run: |
           python3 -m pip install --user --break-system-packages "$BENCHEXEC"
-          cp contrib/benchexec/vereda.py "$(python3 -c 'import benchexec.tools as t, os; print(os.path.dirname(t.__file__))')"
+          cp contrib/benchexec/vereda.?y "$(python3 -c 'import benchexec.tools as t, os; print(os.path.dirname(t.__file__))')"
           {
             echo '<table>'
             [ -d old ] && echo '<union title="Vereda, earlier"><result filename="old/vereda.*.results.*.xml.bz2"/></union>'

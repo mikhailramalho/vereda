@@ -29,7 +29,7 @@ int main(void) {{
 """)
         witness = root / ("explicit.yml" if repeated else "witness.yml")
         options = ["--witness", str(witness)] if repeated else []
-        proc = subprocess.run([sys.executable, frontend, "--bin", binary, "--clang", clang,
+        proc = subprocess.run([sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                                "--property-file", str(prp), *options, str(source)],
                               cwd=root, text=True, capture_output=True, check=False)
         assert proc.returncode == 1 and "FALSE_DATARACE" in proc.stdout, proc

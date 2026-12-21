@@ -11,6 +11,9 @@ command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 
 
 def check(command, status, message):
+    if "--property-file" in command:
+        command = list(command)
+        command[1] = str(Path(command[1]).with_name("vereda-wrapper.py"))
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, check=False, timeout=30)
     assert result.returncode == status, result.stdout
@@ -80,6 +83,8 @@ with tempfile.TemporaryDirectory() as directory:
             (["--property", "unreach-call", "--ub-shift-check"], "reach-error, unwinding-assertions"),
             (["--property", "valid-free"], "unwinding-assertions, valid-free"),
             (["--property-file", str(overflow)], "unwinding-assertions, shift, signed-overflow"),
+            # The property only selects failures; check flags add checks.
+            (["--property", "no-overflow"], "unwinding-assertions"),
             (["--property", "termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],
@@ -99,7 +104,7 @@ with tempfile.TemporaryDirectory() as directory:
     check(command + [str(source), "--ub-pointer-check=false"], 1, "__assert_fail")
 
     # Run directly on IR whose sanitizer traps clang compiled in, without
-    # vereda.py's --sanitized, the binary lists them too; with it, both.
+    # vereda's --sanitized, the binary lists them too; with it, both.
     kept = tmp / "main.c.ll"
     source.write_text("int main(int argc, char **argv) { return (argc << argc) + argc; }\n")
     check(command + [str(source), "--ub-shift-check", "--ub-signed-overflow-check", "--keep-ir"],
@@ -128,7 +133,7 @@ with tempfile.TemporaryDirectory() as directory:
         check([binary, str(ir)], 1, "[INFO] Checks: " + defaults + ", " + families + "\n")
     # On IR the binary leaves out the traps of a kind whose flag is =false,
     # the later of its own flag and --overflow-check deciding, and checks
-    # every trap without a flag. vereda.py forwards the flags on IR input,
+    # every trap without a flag. vereda forwards the flags on IR input,
     # where it refuses to turn a check on, as it cannot compile it in.
     # Two paths: a shift out of range and an add that overflows.
     traps = tmp / "traps.c"
@@ -158,7 +163,7 @@ with tempfile.TemporaryDirectory() as directory:
             for comment in (shift, add):
                 assert (comment in output) == (comment in reported), output
     check(command + [str(kept_traps), "--ub-shift-check"], 6, "need C inputs")
-    # C input: vereda.py compiles in only the checks turned on, as before.
+    # C input: vereda compiles in only the checks turned on, as before.
     output = check(command + [str(traps), "--overflow-check", "--ub-shift-check=false",
                               "--multi-property"], 1,
                    "[INFO] Checks: " + defaults + ", signed-overflow, unsigned-overflow\n")

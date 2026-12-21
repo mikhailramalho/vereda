@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!DOCTYPE benchmark PUBLIC "+//IDN sosy-lab.org//DTD BenchExec benchmark 2.3//EN" "https://www.sosy-lab.org/benchexec/benchmark-2.3.dtd">
 <!-- SV-COMP categories with incremental BMC and k-induction, for
-     .github/workflows/benchexec.yml. The tool-info module (vereda.py here)
+     .github/workflows/benchexec.yml. The tool-info module (vereda here)
      adds -m32 or -m64 from the task's data model and the property file.
      The tasks are those of the set file contrib/benchexec/ci.py wrote for
      the shard, whose name is the benchmark's after "vereda.", into an

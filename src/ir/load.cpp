@@ -8054,7 +8054,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto transfers = memtrack ? keepMemoryTransfers(*module)
                            : SmallVector<std::pair<Function *, std::string>, 4>();
   auto observations = witnessLocals ? keepWitnessLocals(*module) : SmallVector<Function *, 4>();
-  // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
+  // lower-expect: clang's -O1 front end (vereda) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);

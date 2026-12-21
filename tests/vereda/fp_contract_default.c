@@ -1,4 +1,4 @@
-// Without a property file too, vereda.py turns contraction off, so a * b + c
+// Without a property file too, vereda turns contraction off, so a * b + c
 // rounds the product and the sum apart, as x86-64 without FMA runs it: the
 // product of a = b = 1 + 2^-27 loses its 2^-54 and cancels c = -(1 + 2^-26)
 // exactly. An explicit fma() still fuses and keeps the 2^-54.

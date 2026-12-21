@@ -1,7 +1,7 @@
 // Models of the rounding-mode functions of <fenv.h> (C17 7.6.3). The mode
 // is __vereda_rounding, which the walker reads for each floating-point
 // operation clang emits with dynamic rounding (under -frounding-math, which
-// vereda.py adds when a source calls fesetround); every other operation
+// vereda adds when a source calls fesetround); every other operation
 // rounds to nearest.
 #include <fenv.h>
 

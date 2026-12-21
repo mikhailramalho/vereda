@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="vereda-meta-test-") as directory:
 
     # Test nonzero exit and one-line diff reporting using a mock binary that
     # flips verdict when @meta_dead_fn is present in the IR.
-    mock_bin = tmp / "mock_vereda.py"
+    mock_bin = tmp / "mock_vereda"
     mock_bin.write_text(
         "#!/usr/bin/env python3\n"
         "import sys\n"

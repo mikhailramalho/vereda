@@ -6,7 +6,7 @@ stage is started.
 
 ```
 vereda/
-├── vereda.py            front-end driver: clang, lli replay
+├── vereda            front-end driver: clang, lli replay
 ├── models/              C library models, built to .bc; ir links what a program calls
 ├── src/
 │   ├── ir/              load bitcode, pass list, strip UB flags, reject mustprogress,
@@ -39,7 +39,7 @@ vereda/
 ## Data flow
 
 ```
-C ──vereda.py──> clang ──> .bc ──> ir ──> analysis ──> walker ──> solver ──> verdict
+C ──vereda──> clang ──> .bc ──> ir ──> analysis ──> walker ──> solver ──> verdict
                                             │            │ ▲                   │
                                             │     encode + memory + checks     ▼
                                             └──────────────────────────> witness
@@ -91,3 +91,13 @@ These interfaces are what later stages build on, so they are fixed first.
 - Concurrency later gets a `concurrency/` folder between `walker` and
   `encode`, holding the partial-order encoding and the lockset collapse from
   plan section 8.
+
+
+The repository root executable `vereda` compiles C and Rust and invokes
+`vereda-bin` (in the build directory, or beside the installed script).
+`vereda-wrapper.py -p property.prp --arch 64 task.c` supplies the SV-COMP
+property, entry point, witness and incremental bound schedule. Explicit
+Vereda flags can override the schedule. Property selection with
+`vereda --property no-overflow` enables signed overflow and shift
+instrumentation when no check flag is supplied. Public help shows frontend
+flags followed by the Vereda option category; hidden help exposes LLVM options.

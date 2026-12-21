@@ -8,7 +8,7 @@ suite = Path(frontend).resolve().parent / "tests" / "vereda"
 for bits in (32, 64):
     for kind in ("safe", "false"):
         result = subprocess.run(
-            [sys.executable, frontend, "--bin", binary, "--clang", clang,
+            [sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
              str(suite / f"transitive_order_{kind}.c"), f"-m{bits}",
              "--property-file", str(suite / "properties" / "unreach-call.prp"),
              "--dump-smt-only"], capture_output=True, text=True, timeout=45)

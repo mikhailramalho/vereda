@@ -95,7 +95,7 @@ def pack(args):
     # build tree, models and compiler selection files. Discover new helpers
     # from registration rather than maintaining a second list of targets.
     files = {build / "CTestTestfile.cmake", * (build / "tests").rglob("CTestTestfile.cmake")}
-    files.update(build / n for n in ("vereda", "models-32.bc", "models-64.bc",
+    files.update(build / n for n in ("vereda-bin", "models-32.bc", "models-64.bc",
                                     "clang-path.txt", "rustc-path.txt"))
     for test in tests:
         for arg in test["command"]:

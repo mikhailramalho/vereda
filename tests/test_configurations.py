@@ -2,7 +2,7 @@
 """Exercise independent RUN executions and new-fixture performance comparisons."""
 import contextlib
 import fcntl
-import importlib.util
+from importlib.machinery import SourceFileLoader
 import io
 import json
 import os
@@ -36,7 +36,7 @@ if "--error-tail" in sys.argv:
     print("x" * 8000)
     for i in range(20):
         print("diagnostic line", i)
-    print("vereda.py: cannot run llvm-link: missing file")
+    print("vereda: cannot run llvm-link: missing file")
     sys.exit(6)
 if "--oom-verdict" in sys.argv:
     print("VERIFICATION SUCCESSFUL")
@@ -61,7 +61,7 @@ class Configurations(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.log = self.root / "calls.jsonl"
         self.stats = self.root / "stats"
-        self.frontend = self.root / "vereda.py"
+        self.frontend = self.root / "vereda"
         self.frontend.write_text(FRONTEND)
         self.test = self.root / "tests" / "suite" / "sample.c"
         self.test.parent.mkdir(parents=True)
@@ -80,10 +80,8 @@ class Configurations(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def test_stale_temporaries_follow_the_lock(self):
-        spec = importlib.util.spec_from_file_location(
-            "frontend", Path(__file__).resolve().parent.parent / "vereda.py")
-        frontend = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(frontend)
+        path = str(Path(__file__).resolve().parent.parent / "vereda")
+        frontend = SourceFileLoader("frontend", path).load_module()
         with tempfile.TemporaryDirectory() as root:
             old = tempfile.tempdir
             tempfile.tempdir = root
@@ -270,7 +268,7 @@ class Configurations(unittest.TestCase):
     def benchmark(self, name):
         base = self.root / "base"
         base.mkdir(exist_ok=True)
-        (base / "vereda.py").write_text(FRONTEND)
+        (base / "vereda").write_text(FRONTEND)
         names = self.root / "list.txt"
         names.write_text(name + "\n")
         argv = ["bench.py", "--clang", "unused", "--base-root", str(base),
@@ -428,8 +426,8 @@ class Configurations(unittest.TestCase):
         # Exercise the real registration code with a tiny source-only project.
         (self.root / "CMakeLists.txt").write_text(
             "cmake_minimum_required(VERSION 3.20)\nproject(RunnerTests NONE)\n"
-            "enable_testing()\nadd_executable(vereda IMPORTED)\n"
-            'set_target_properties(vereda PROPERTIES IMPORTED_LOCATION "/unused/vereda")\n'
+            "enable_testing()\nadd_executable(vereda-bin IMPORTED)\n"
+            'set_target_properties(vereda-bin PROPERTIES IMPORTED_LOCATION "/unused/vereda")\n'
             "add_subdirectory(tests)\n")
         cmake = Path(__file__).with_name("CMakeLists.txt").read_text()
         # Mirror #249: no table source, libvereda or C++ compiler in this fixture.
@@ -533,7 +531,7 @@ class WorkflowBaseline(unittest.TestCase):
         binary = self.root / "vereda"
         binary.write_text(self.env["CACHED_COMMIT"])
         with tarfile.open(self.root / "artifact.tar", "w") as archive:
-            archive.add(binary, arcname="tool/vereda")
+            archive.add(binary, arcname="tool/vereda-bin")
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/tests.yml"
         lines = workflow.read_text().splitlines()
         start = lines.index("      - name: Get the base's numbers from main")
@@ -546,7 +544,7 @@ class WorkflowBaseline(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         output = (self.root / "output").read_text()
         if "tool=true" in output:
-            self.assertEqual((self.base / "build/vereda").read_text(), self.env["CACHED_COMMIT"])
+            self.assertEqual((self.base / "build/vereda-bin").read_text(), self.env["CACHED_COMMIT"])
             changed = self.git("diff", "--no-renames", "--name-only", self.env["CACHED_COMMIT"], "HEAD")
             self.assertTrue(all(p.startswith("docs/") or p.endswith(".md")
                                 for p in changed.splitlines()), changed)
@@ -574,7 +572,7 @@ class WorkflowBaseline(unittest.TestCase):
         self.assertEqual(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", merge), "")
         self.assertEqual(self.select(), "")
         self.assertFalse((self.root / "base-stats").exists())
-        self.assertFalse((self.base / "build/vereda").exists())
+        self.assertFalse((self.base / "build/vereda-bin").exists())
 
     def test_docs_merge_reuses_identical_code(self):
         self.merge("README.md")
@@ -607,12 +605,12 @@ class WorkflowBaseline(unittest.TestCase):
     def test_run_without_stats_walks_back_without_reusing_old_binary(self):
         self.env["NO_STATS_COMMIT"] = self.commit("new-test.c", "int new_test;\n")
         self.assertEqual(self.select(), "found=true\n")
-        self.assertFalse((self.base / "build/vereda").exists())
+        self.assertFalse((self.base / "build/vereda-bin").exists())
 
     def test_missing_binary_keeps_matching_stats_and_builds_base(self):
         self.env["MISSING_ARTIFACT"] = "vereda"
         self.assertEqual(self.select(), "found=true\n")
-        self.assertFalse((self.base / "build/vereda").exists())
+        self.assertFalse((self.base / "build/vereda-bin").exists())
 
 
 if __name__ == "__main__":

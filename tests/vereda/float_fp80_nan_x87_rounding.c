@@ -1,4 +1,4 @@
-// Under fesetround, vereda.py compiles with -frounding-math, so long double
+// Under fesetround, vereda compiles with -frounding-math, so long double
 // operations are LLVM's constrained intrinsics; their NaNs are x87's too
 // (#605), whatever the rounding. Each value is what gcc -O0 gives on x86-64.
 // RUN: --multi-property

@@ -10,7 +10,7 @@ import yaml
 
 frontend, binary, clang, width = sys.argv[1:]
 prop = pathlib.Path(__file__).parent / "vereda/properties/unreach-call.prp"
-command = [sys.executable, frontend, "--bin", binary, "--clang", clang, width,
+command = [sys.executable, str(pathlib.Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang, width,
            "--property-file", str(prop), "--max-k-step", "4"]
 
 

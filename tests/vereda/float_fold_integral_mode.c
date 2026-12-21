@@ -1,4 +1,4 @@
-// rint and nearbyint round in the mode fesetround last set (vereda.py builds
+// rint and nearbyint round in the mode fesetround last set (vereda builds
 // a source that calls it with -frounding-math), also on constants the walk
 // folds, while floor, ceil, trunc and round ignore the mode. Results as a
 // native run built with -frounding-math gives them (#590). Each mode is a
