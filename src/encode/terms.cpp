@@ -2597,7 +2597,8 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
     // arms collapse to their shared parent guard:
     // ((x or (p and c)) or (p and not c)) folds to (x or p), cascading up the
     // chain back to the guard before the cascade without rebuilding shared nodes.
-    auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, const Ref &other,
+    // other is a copy: the mirrored call passes lhs, which a fold reassigns.
+    auto foldOrChain = [&](const Node *orNode, const Ref &orTerm, Ref other,
                            const Node *otherNode, bool otherAnd, bool &changed) -> Ref {
       Ref x = orNode->a, y = orNode->b;
       if ((symmetricChains && x == other) || y == other)
