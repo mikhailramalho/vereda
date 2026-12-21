@@ -15,6 +15,7 @@
 #include "checks/checks.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
+#include "ir/threads.h"
 #include "solver/solver.h"
 #include "util/log.h"
 #include "walker/ranking.h"
@@ -1575,7 +1576,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   };
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
-                         vereda::walker::needsMutexLedger(*fn.getParent()));
+                         vereda::ir::needsMutexLedger(*fn.getParent()));
   if (finiteBase)
     *finiteBase = false;
   if (checkedCandidate)
@@ -2304,10 +2305,10 @@ static int run(int argc, char **argv) {
   // proof copy. This preserves the sequential simplifications available
   // before mutex modeling, without assuming that a lock can always return.
   if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
-      !vereda::ir::needsThreadModel(**module) && vereda::walker::needsMutexLedger(**module)) {
+      !vereda::ir::needsThreadModel(**module) && vereda::ir::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
-        f && vereda::walker::eraseTotalSynchronization(*f))
+        f && vereda::ir::eraseTotalSynchronization(*f))
       *module = std::move(proof);
   }
   // A disposable child runs the ordinary sequential proof machinery on the
@@ -2409,10 +2410,10 @@ static int run(int argc, char **argv) {
   Function *rankingEntry = fn;
   bool totalSynchronization = true;
   if (!threaded && property == Property::Termination &&
-      vereda::walker::usesSynchronization(**module)) {
+      vereda::ir::usesSynchronization(**module)) {
     rankingModule = CloneModule(**module);
     rankingEntry = rankingModule->getFunction(entry);
-    totalSynchronization = vereda::walker::eraseTotalSynchronization(*rankingEntry);
+    totalSynchronization = vereda::ir::eraseTotalSynchronization(*rankingEntry);
   }
   if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
