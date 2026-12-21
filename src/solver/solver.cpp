@@ -856,7 +856,10 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
           encode::checked(s, s.checkSatAssuming({groups.front().expr})) ==
               camada::CheckResult::SAT) {
         solverUsed = true;
-        reportFirst(groups.front().indices.front(), /*callViolated=*/true);
+        size_t first = groups.front().indices.front();
+        if (mustRedo(first))
+          goto exact;
+        reportFirst(first, /*callViolated=*/true);
         settle();
         return v;
       }
