@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise independent RUN executions and new-fixture performance comparisons."""
 import contextlib
+import fcntl
+import importlib.util
 import io
 import json
 import os
@@ -76,6 +78,29 @@ class Configurations(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_stale_temporaries_follow_the_lock(self):
+        spec = importlib.util.spec_from_file_location(
+            "frontend", Path(__file__).resolve().parent.parent / "vereda.py")
+        frontend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(frontend)
+        with tempfile.TemporaryDirectory() as root:
+            old = tempfile.tempdir
+            tempfile.tempdir = root
+            try:
+                live, dead = (Path(root, f"vereda-py-1-{n}") for n in "ab")
+                for d in (live, dead):
+                    d.mkdir()
+                    (d / frontend.LOCK).touch()
+                # A process id can be missing (another namespace) while the
+                # run lives; only the lock tells.
+                with open(live / frontend.LOCK, "rb") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    frontend.remove_stale_temporaries()
+                self.assertTrue(live.exists())
+                self.assertFalse(dead.exists())
+            finally:
+                tempfile.tempdir = old
 
     def test_parse_defaults_and_ir_runs(self):
         self.test.write_text("int main(void) {}\n")
