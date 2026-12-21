@@ -4,6 +4,7 @@ verifier binary on it. Only front-end flags are defined here; every other
 argument is forwarded to the binary unchanged, so each flag lives in one
 place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
 import argparse
+import fcntl
 import glob
 import hashlib
 import json
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE_EXTS = (".c", ".i", ".rs")
@@ -130,19 +132,29 @@ def stop(signum, _frame):
     raise Stopped(signum)
 
 
+LOCK = ".lock"
+
+
 def remove_stale_temporaries():
-    """Remove the temporary directories of runs that a SIGKILL stopped."""
+    """Remove the temporary directories of runs that a SIGKILL stopped.
+
+    A live run holds a lock on its directory's lock file; the kernel drops it
+    when the run dies. A process id would not do: a run in another process
+    id namespace (a sandbox) sees other runs' ids as missing.
+    """
     for path in glob.glob(os.path.join(tempfile.gettempdir(), "vereda-py-*-*")):
-        match = re.fullmatch(r"vereda-py-(\d+)-\w+", os.path.basename(path))
         try:
-            if not match or os.stat(path).st_uid != os.getuid():
+            if os.stat(path).st_uid != os.getuid():
                 continue
-            pid = int(match.group(1))
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            shutil.rmtree(path, ignore_errors=True)
+            if os.path.exists(os.path.join(path, LOCK)):
+                with open(os.path.join(path, LOCK), "rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif time.time() - os.stat(path).st_mtime < 86400:
+                # Just made, or left by a vereda.py older than the lock.
+                continue
         except OSError:
-            continue
+            continue  # held by a live run, or gone
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def fail(message):
@@ -1160,6 +1172,8 @@ def main():
         check_clang(args.clang, version.stdout)
     remove_stale_temporaries()
     with tempfile.TemporaryDirectory(prefix=f"vereda-py-{os.getpid()}-") as tmp:
+        lock = open(os.path.join(tmp, LOCK), "wb")  # pylint: disable=consider-using-with
+        fcntl.flock(lock, fcntl.LOCK_EX)
         if multi_property and any(i.endswith((".c", ".i")) for i in inputs):
             assert_dir = os.path.join(tmp, "_vereda_assert")
             os.makedirs(assert_dir)
