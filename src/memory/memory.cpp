@@ -926,12 +926,14 @@ Term Memory::equal(Term p, Term q) {
   // One past an observed object may be the base of another observed object
   // (C17 6.5.9p6): compare addresses there, keeping both provenances.
   // Every other object keeps a gap, so no other boundary is shared.
+  // A provenance tag (an integer's, garbage, ...) names no object.
+  auto observed = [&](uint64_t id) { return id < objects.size() && objects[id].observed; };
   auto observedAt = [&](Term x) {
     if (!anyObserved)
       return false;
     if (const APInt *id = t.constant(object(x)))
-      return id->ult(objects.size()) && objects[id->getZExtValue()].observed;
-    return any_of(candidates(x), [&](uint64_t id) { return objects[id].observed; });
+      return observed(id->getZExtValue());
+    return any_of(candidates(x), observed);
   };
   if (observedAt(p) && observedAt(q) && object(p) != object(q)) {
     auto boundary = [&](Term x, Term y) {
