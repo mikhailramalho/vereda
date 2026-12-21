@@ -250,6 +250,18 @@ void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &s
     reserveRange(t, ptrBits, st, r);
 }
 
+// Below the sorted-run threshold, reserveRange compares each observed
+// range to every hidden range and each other observed range once. Apply
+// the pointer-width budget to those comparisons. Reaching the sorted-run
+// threshold still warrants a chain regardless of the hidden population.
+static bool preferChain(const Memory::FreeOrderState &st, unsigned bits) {
+  uint64_t observed = st.observedCount;
+  if (observed >= bits)
+    return true;
+  uint64_t hidden = st.deferred.size() - observed;
+  return observed && observed * hidden + observed * (observed - 1) / 2 >= bits;
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -347,7 +359,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         t.setChainOrder(
             freeOrder->chainOrder,
             [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
-            [bits, st] { return st->observedCount >= bits; });
+            [bits, st] { return preferChain(*st, bits); });
       }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
@@ -748,7 +760,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
     t.setChainOrder(
         freeOrder->chainOrder,
         [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
-        [bits, st] { return st->observedCount >= bits; });
+        [bits, st] { return preferChain(*st, bits); });
   } else {
     t.setChainOrder({}, {});
   }
@@ -2228,7 +2240,7 @@ Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
   return untracked(graph);
 }
 
-Term Memory::untracked(const LeakGraph &graph) {
+Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
   const auto &from = graph.from;
   auto predicate = [&](const LeakGraph::Entry &run) {
     if (!run.predicate)
@@ -2247,6 +2259,12 @@ Term Memory::untracked(const LeakGraph &graph) {
   //   rooted(x) or some reach(y) and live(y) and y points to x => reach(x),
   //   reach(x) => rooted(x) or some reach(y) and ... and rank(y) < rank(x),
   // hold exactly for the objects a chain from a root reaches.
+  // A positive leak query only needs a closed set containing the roots
+  // and missing a live reportable node. Every such set includes all
+  // reachable nodes. Conversely the reachable set itself witnesses any
+  // leak, even a lost cycle. Only exact membership needs the reverse
+  // implication with a strictly lower predecessor rank.
+  const bool exact = query == LeakQuery::ExactReachability;
   llvm::DenseMap<uint64_t, Term> reach;
   auto rootedAt = [&](uint64_t x) {
     return predicate(graph.rooted.lookup(x));
@@ -2265,17 +2283,20 @@ Term Memory::untracked(const LeakGraph &graph) {
     for (uint64_t x : nodes) {
       std::string n = std::to_string(fresh++);
       reach[x] = t.symbol("reach#" + n, s.mkBoolSort());
-      rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
+      if (exact)
+        rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
     }
     for (uint64_t x : nodes) {
       Term some = rootedAt(x), lower = some;
       for (const auto &[y, cond] : from.lookup(x)) {
         Term step = t.land(reach[y], t.land(live(y), predicate(cond)));
         some = t.lor(some, step);
-        lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
+        if (exact)
+          lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
       }
       constrain(t.implies(some, reach[x]));
-      constrain(t.implies(reach[x], lower));
+      if (exact)
+        constrain(t.implies(reach[x], lower));
     }
   }
   Term any = t.boolean(false);

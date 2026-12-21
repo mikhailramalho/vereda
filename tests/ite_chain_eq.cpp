@@ -234,6 +234,64 @@ int main() {
     assert(t.extract(outerPtr, 39, 24) == obj);
   }
 
+  // Check both arm orientations and masks spanning machine words. A single
+  // different bit or symbolic leaf must survive, even at the end of a chain.
+  auto sameBits = [&](Term folded, const camada::SMTExprRef &raw) {
+    auto same = (*solver)->mkEqual(t.solverTerm(folded), raw);
+    assert((*solver)->checkSatAssuming({(*solver)->mkNot(same)}) ==
+           camada::CheckResult::UNSAT);
+  };
+  for (unsigned w : {8u, 32u, 64u, 65u, 96u, 129u}) {
+    using llvm::APInt;
+    APInt bits = APInt::getSignMask(w) | APInt(w, 1);
+    Term mask = t.bv(bits);
+    unsigned lo = w - 3;
+    auto check = [&](Term value, bool fixed) {
+      auto raw = t.solverTerm(value);
+      Term field = t.extract(value, w - 1, lo);
+      assert(bool(t.constant(field)) == fixed);
+      sameBits(field, (*solver)->mkBVExtract(w - 1, lo, raw));
+      for (Term masked : {t.bvand(value, mask), t.bvand(mask, value)}) {
+        assert(bool(t.constant(masked)) == fixed);
+        sameBits(masked, (*solver)->mkBVAnd(raw, t.solverTerm(mask)));
+      }
+    };
+    Term symbol = t.symbol("leaf" + std::to_string(w), (*solver)->mkBVSort(w));
+    auto exits = [&](Term tail) {
+      for (unsigned i = 1; i <= 12; ++i) {
+        Term v = t.bv(bits | APInt(w, 2 * i));
+        tail = i % 2 ? t.ite(g(i), v, tail) : t.ite(g(i), tail, v);
+      }
+      return tail;
+    };
+    Term fixed = exits(mask);
+    check(fixed, true);
+    check(exits(t.bv(1, w)), false);
+    check(exits(symbol), false);
+    check(t.ite(g(20), fixed, exits(symbol)), false);
+    Term changed = t.ite(g(22), t.bv(1, w), fixed);
+    check(t.ite(g(23), changed, mask), false);
+    assert(t.bvand(fixed, t.bv(1, w)) == t.bv(1, w));
+
+    // A concat inside another choice exercises the extractConst predictor.
+    Term packed = t.ite(g(21), t.concat(fixed, one), t.concat(mask, zero));
+    assert(t.extract(packed, w + 31, lo + 32) == t.bv(4, 3));
+  }
+
+  // A longer chain falls back to the original operation at the work limit.
+  Term odds = one;
+  for (unsigned i = 1; i <= 513; ++i) {
+    odds = t.ite(g(i), t.bv(8 * i + 1, 32), odds);
+    if (i >= 512) {
+      Term low = t.extract(odds, 0, 0), mask = t.bv(5, 32);
+      Term masked = t.bvand(odds, mask);
+      assert(bool(t.constant(low)) == (i == 512));
+      assert(bool(t.constant(masked)) == (i == 512));
+      sameBits(low, (*solver)->mkBVExtract(0, 0, t.solverTerm(odds)));
+      sameBits(masked, (*solver)->mkBVAnd(t.solverTerm(odds), t.solverTerm(mask)));
+    }
+  }
+
   // Deep sub, extract, ite, lor, and eq-concat chains must not overflow the stack.
   {
     constexpr unsigned Depth = 200000;

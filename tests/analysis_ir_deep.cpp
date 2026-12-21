@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "analysis/termination.h"
 #include "analysis/writes.h"
+#include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/load.h"
 #include <llvm/Analysis/LoopInfo.h>
@@ -197,6 +198,28 @@ cont:
                                    false, "", off);
     llvm::sys::fs::remove(path);
     assert(static_cast<bool>(loaded));
+  }
+
+  // 4. Long literal spans in inline assembly must leave operand boundaries,
+  //    escaped dollars and unmatched operand text intact.
+  {
+    llvm::LLVMContext ctx;
+    llvm::Module mod("asm_text", ctx);
+    llvm::IRBuilder<> b(ctx);
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(b.getVoidTy(), false),
+                                      llvm::Function::ExternalLinkage, "target", mod);
+    b.SetInsertPoint(llvm::BasicBlock::Create(ctx, "entry", fn));
+    auto *ty = llvm::FunctionType::get(b.getVoidTy(), {b.getInt32Ty(), fn->getType()}, false);
+    auto expand = [&](llvm::StringRef text) {
+      auto *assembly = llvm::InlineAsm::get(ty, text, "i,i", true);
+      return vereda::ir::asmText(*b.CreateCall(assembly, {b.getInt32(42), fn}));
+    };
+    std::string span(65536, ' ');
+    assert(expand(span) == span);
+    assert(expand(span + "call ${1:P} ; mov $$0, $0" + span) ==
+           span + "call target ; mov $$0, 42" + span);
+    assert(expand("$0$1 $$$0 ${0:c} $2 ${oops} $") == "42target $$42 42 $2 ${oops} $");
+    b.CreateRetVoid();
   }
 
   return 0;
