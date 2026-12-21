@@ -8,7 +8,9 @@ uses head's fixture with both binaries, including its extra source files.
 
 A test regresses when head's wall time is above RATIO times base's and at
 least MIN_SECONDS more, or above FAST_RATIO times and at least
-FAST_MIN_SECONDS more (a short test that gets much slower), when its peak
+FAST_MIN_SECONDS more (a short test that gets much slower), or above
+LONG_RATIO times when base's wall time is at least LONG_SECONDS (a long
+test, whose side-by-side runs vary little, that gets a bit slower), when its peak
 memory is above RATIO times base's and at least MIN_MB more, when the
 verdicts differ, when head times out or is killed for lack of memory and
 base was not, or when head ends without a
@@ -59,6 +61,8 @@ RATIO = 1.5
 MIN_SECONDS = 2.0
 FAST_RATIO = 4
 FAST_MIN_SECONDS = 0.5
+LONG_RATIO = 1.15
+LONG_SECONDS = 10
 MIN_MB = 200
 SLOWDOWN = 10
 MIN_LIMIT = 120
@@ -203,7 +207,7 @@ def measure(args, base_test, head_test, b=None):
 
 def slower(x, y):
     """Whether wall time y is slower than x by the margins above."""
-    return any(y > ratio * x and y - x >= seconds
+    return (x >= LONG_SECONDS and y > LONG_RATIO * x) or any(y > ratio * x and y - x >= seconds
                for ratio, seconds in ((RATIO, MIN_SECONDS), (FAST_RATIO, FAST_MIN_SECONDS)))
 
 

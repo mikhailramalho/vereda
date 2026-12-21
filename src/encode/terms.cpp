@@ -3257,6 +3257,42 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
   return known(e);
 }
 
+Ref Terms::copyScalar(Ref e, Terms &destination,
+                      llvm::DenseMap<const void *, Ref> &copies) const {
+  auto known = [&](Ref x) -> Ref {
+    if (auto it = copies.find(x.id()); it != copies.end())
+      return it->second;
+    if (isTrue(x) || isFalse(x))
+      return destination.boolean(isTrue(x));
+    if (const APInt *value = constant(x))
+      return destination.bv(*value);
+    return {};
+  };
+  llvm::SmallVector<Ref, 32> pending{e};
+  while (!pending.empty()) {
+    Ref x = pending.back();
+    if (known(x)) {
+      pending.pop_back();
+      continue;
+    }
+    const Node *n = node(x);
+    if ((!x.isBool() && !x.isBV()) || !n || n->op == Op::Select || n->op == Op::Store)
+      return {};
+    Ref kids[3] = {n->a, n->b, n->c}, now[3];
+    bool ready = true;
+    for (unsigned j = 0; j < 3; ++j)
+      if (kids[j] && !(now[j] = known(kids[j]))) {
+        pending.push_back(kids[j]);
+        ready = false;
+      }
+    if (!ready)
+      continue;
+    pending.pop_back();
+    copies.try_emplace(x.id(), destination.rebuild(*n, now[0], now[1], now[2]));
+  }
+  return known(e);
+}
+
 Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   switch (n.op) {
   case Op::Add: return add(a, b);
