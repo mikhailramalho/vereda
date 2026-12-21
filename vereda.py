@@ -146,11 +146,15 @@ def remove_stale_temporaries():
         try:
             if os.stat(path).st_uid != os.getuid():
                 continue
+            # A run creates its lock file before it locks it: a directory
+            # made in the last minute may belong to a run between the two.
+            if time.time() - os.stat(path).st_mtime < 60:
+                continue
             if os.path.exists(os.path.join(path, LOCK)):
                 with open(os.path.join(path, LOCK), "rb") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             elif time.time() - os.stat(path).st_mtime < 86400:
-                # Just made, or left by a vereda.py older than the lock.
+                # Left by a vereda.py older than the lock.
                 continue
         except OSError:
             continue  # held by a live run, or gone
