@@ -667,7 +667,15 @@ public:
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
     entryFunction = &f;
     const ObservationFacts &facts = observationFacts(m);
-    mem.reserveLastPage = facts.indirect || facts.lastPage;
+    auto used = [&](StringRef name) {
+      const Function *fn = m.getFunction(name);
+      return fn && !fn->use_empty();
+    };
+    // Heap objects can go in either the low or the ordinary chain. Keep
+    // the upper bounds on both chains from the first global onward. Dropping
+    // them makes the solver search more placements across the two ranges.
+    const bool usesHeap = used("malloc") || used("calloc");
+    mem.reserveLastPage = usesHeap || facts.indirect || facts.lastPage;
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
@@ -729,11 +737,7 @@ public:
       if (g.isDeclaration() && !g.isConstant() && !g.getName().starts_with("__vereda_"))
         externs.push_back(&g);
     auto clearAddressDeferral = llvm::scope_exit([&] { mem.deferAddress = {}; });
-    auto used = [&](StringRef name) {
-      const Function *fn = m.getFunction(name);
-      return fn && !fn->use_empty();
-    };
-    if (threads && (used("malloc") || used("calloc")))
+    if (threads && usesHeap)
       mem.deferAddress = [&](Term address) {
         Term pointer = t.symbol("sc_address_" + std::to_string(threadAddresses.size()), mem.pointerSort());
         threadAddresses.push_back({address, pointer, trace.clock ? trace.clock : t.bv(0, 64)});
@@ -4941,6 +4945,9 @@ private:
           const Function *callee = ir::calledFunction(*call);
           StringRef name = callee ? callee->getName() : "";
           facts.indirect |= call->isInlineAsm();
+          // A fresh code address excludes every data object. Preserve the
+          // bounds used to solve that whole-layout disjointness query.
+          facts.lastPage |= callee && callee->getIntrinsicID() == Intrinsic::returnaddress;
           facts.intToPtr |= call->getType()->isPointerTy() && callee &&
                             (unknownExternal(*callee) ||
                              (name.starts_with("__VERIFIER_nondet") &&
