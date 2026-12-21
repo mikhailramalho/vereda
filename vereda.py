@@ -996,6 +996,15 @@ def main():
     flags = ["-m32"] * args.m32 + ["-m64"] * args.m64 + ["-ffp-contract=off"]
     if args.std is not None:
         flags.append("-std=" + args.std)
+    # --property given without a property file or any check flag still needs
+    # the checks that file would add: without them no-overflow has nothing
+    # to find. Explicit check flags choose the checks themselves.
+    direct = {rest[i + 1] if a == "--property" else a.partition("=")[2]
+              for i, a in enumerate(rest)
+              if (a == "--property" and i + 1 < len(rest)) or a.startswith("--property=")}
+    for name, required in PROPERTIES.values():
+        if name in direct and not checks:
+            sanitize.update(required)
     if args.property_file:
         entry, prop, required = read_property(args.property_file)
         sanitize.update(required)
