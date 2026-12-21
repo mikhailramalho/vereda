@@ -3458,7 +3458,7 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
             break;
           chain.emplace_back(cur, valId->getZExtValue());
           cur = nextA;
-          if (memo.count(cur.id()))
+          if (memo.count(cur.id()) || seen.contains(cur.id()))
             break;
         }
         if (chain.size() > 1) {
@@ -3475,6 +3475,16 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
             result.fromMemory |= running.fromMemory;
             continue;
           }
+          // A missing summary (or a full cache) leaves the whole prefix
+          // to this traversal. Collect its constant IDs directly and resume
+          // at the first unprocessed array. Advancing only one store here
+          // would rescan every suffix of a long uncached chain.
+          for (const auto &[array, id] : chain) {
+            seen.insert(array.id());
+            result.ids.push_back(id);
+          }
+          arrayWork.push_back(cur);
+          continue;
         }
         arrayWork.push_back(x);
         work.push_back(y);
