@@ -624,8 +624,22 @@ public:
     preparePrefixPolynomials(m);
   }
 
-  // Forward addresses, rather than scalar data constraints. Inspect only
-  // reachable prefix blocks and direct callees; a spawn ends a prefix path.
+  // A byte-wise copy can read a pointer slot through an integer lvalue.
+  // Limit this to fragments. Substituting ordinary scalar or whole-word
+  // loads into the SC constraints can make admission harder. The IR type
+  // selects candidates only; the memory state must still prove agreement.
+  static bool pointerFragment(const LoadInst &load) {
+    Type *ty = load.getType();
+    if (!ty->isIntegerTy()) return false;
+    const auto &dl = load.getModule()->getDataLayout();
+    if (dl.getTypeStoreSize(ty) >= dl.getPointerSize()) return false;
+    const Value *root = getUnderlyingObject(load.getPointerOperand());
+    if (auto *g = dyn_cast<GlobalVariable>(root)) return g->getValueType()->isPointerTy();
+    if (auto *a = dyn_cast<AllocaInst>(root)) return a->getAllocatedType()->isPointerTy();
+    return false;
+  }
+
+  // Inspect only reachable prefix blocks and direct callees. A spawn ends a prefix path.
   // Continuing callers of a spawning callee is conservative for this
   // optimization's demand test and does not change program exploration.
   static bool prefixPointerLoads(Function &entry) {
@@ -636,7 +650,8 @@ public:
       if (!seen.insert(bb).second) continue;
       bool spawned = false;
       for (Instruction &i : *bb) {
-        if (auto *load = dyn_cast<LoadInst>(&i); load && load->getType()->isPointerTy())
+        if (auto *load = dyn_cast<LoadInst>(&i);
+            load && (load->getType()->isPointerTy() || pointerFragment(*load)))
           return true;
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *callee = ir::calledFunction(*call)) {
@@ -2040,8 +2055,12 @@ public:
     // Before the first spawn, only marked objects have matching shadow and
     // ledger bytes. Unrecorded writes invalidate their marks in memory::State.
     // Keep all events for foreign reads and lifetime checks.
-    bool prefix = forwardPrefix && !prefixMemoryInvalid && workers.empty() && trace.thread == 0 &&
-        (write || (ty->isPointerTy() && mem.scForwarding(st, p)));
+    bool prefix = forwardPrefix && !prefixMemoryInvalid && workers.empty() && trace.thread == 0;
+    if (prefix && !write) {
+      auto *load = dyn_cast<LoadInst>(&i);
+      prefix = (ty->isPointerTy() || (load && pointerFragment(*load))) && mem.scForwarding(st, p);
+    }
+    bool fragment = prefix && !write && !ty->isPointerTy();
     memory::State temporary = st;
     if (write) mem.store(temporary, p, value, ty);
     auto bytes = (write || prefix) ? mem.eventBytes(temporary, p, n)
@@ -2055,8 +2074,14 @@ public:
     }
     threadMemoryEvents.clear();
     for (uint64_t b = 0; b < n; ++b) {
-      Term v = (write || prefix) ? t.concat(bytes[b].prov, bytes[b].data)
-                                : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
+      // Keep the ledger's byte symbols for fragments. Equating them here
+      // lets admission use the known data and provenance without expanding
+      // each byte inside the read-from choices. The load uses the shadow.
+      Term v = write || (prefix && !fragment)
+          ? t.concat(bytes[b].prov, bytes[b].data)
+          : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
+      if (fragment)
+        threadRequire(guard, t.eq(v, t.concat(bytes[b].prov, bytes[b].data)));
       size_t index = events.events.size();
       concurrency::Event e{write ? concurrency::Event::Write : concurrency::Event::Read,
                            trace.thread, index, guard, trace.clock,
