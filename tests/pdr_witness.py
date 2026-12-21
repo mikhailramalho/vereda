@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="pdr-witness-") as directory:
         assert result.returncode == 0, result.stdout
         return result.stdout
 
-    source = str(suite / "pdr_correlated_safe.c")
+    source = str(suite / "pdr_even_safe.c")
     prop = str(suite / "properties/unreach-call.prp")
     output = run([source, "--k-induction", "--max-k-step", "128",
                   "--property-file", prop, "--witness", "frame.yml"])
@@ -44,11 +44,15 @@ with tempfile.TemporaryDirectory(prefix="pdr-witness-") as directory:
     unnamed.write_text('''
 target datalayout = "e-p:64:64"
 declare i1 @__VERIFIER_nondet_bool()
+declare i32 @__VERIFIER_nondet_uint()
 declare void @reach_error()
 define i32 @main() {
-entry: br label %loop
+entry:
+  %input = call i32 @__VERIFIER_nondet_uint()
+  %init = mul i32 %input, 2
+  br label %loop
 loop:
-  %x = phi i32 [0, %entry], [%next, %back]
+  %x = phi i32 [%init, %entry], [%next, %back]
   %again = call i1 @__VERIFIER_nondet_bool()
   br i1 %again, label %body, label %done
 body:
@@ -64,7 +68,7 @@ error:
 done: ret i32 0
 }
 ''')
-    output = run([str(unnamed), "--k-induction", "--max-k-step", "16",
+    output = run([str(unnamed), "--k-induction", "--max-k-step", "128",
                   "--property", "unreach-call", "--witness", "unnamed.yml"])
     assert "Proved by PDR" in output, output
     assert not (temp / "unnamed.yml").exists()

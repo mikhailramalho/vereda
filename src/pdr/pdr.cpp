@@ -1,5 +1,7 @@
 // Stage pdr: resumable blocking, generalization and clause propagation.
 #include "pdr/pdr.h"
+#include <algorithm>
+#include <limits>
 
 namespace vereda::pdr {
 using solver::BitCube;
@@ -11,10 +13,20 @@ Result Engine::advance(uint64_t work) {
     stopped = true;
     return Result::Inconclusive;
   };
+  credit += std::min(work, std::numeric_limits<uint64_t>::max() - credit);
+  auto pay = [&](uint64_t cost = 1) {
+    if (credit < cost)
+      return false;
+    credit -= cost;
+    spent += cost;
+    return true;
+  };
   BitCube model;
-  while (work--) {
+  for (;;) {
     switch (phase) {
     case Phase::Bad: {
+      if (!pay())
+        return Result::Progress;
       auto answer = q.bad(frames.back(), model);
       if (answer == QueryAnswer::Unknown)
         return stop();
@@ -31,12 +43,17 @@ Result Engine::advance(uint64_t work) {
       break;
     }
     case Phase::Initial:
-      if (!pending.back().level ||
-          q.initial(pending.back().cube) != QueryAnswer::Unsat)
+      if (!pending.back().level)
+        return stop();
+      if (!pay())
+        return Result::Progress;
+      if (q.initial(pending.back().cube) != QueryAnswer::Unsat)
         return stop();
       phase = Phase::Predecessor;
       break;
     case Phase::Predecessor: {
+      if (!pay())
+        return Result::Progress;
       auto &o = pending.back();
       auto answer =
           q.predecessor(frames[o.level - 1], o.level == 1, o.cube, model);
@@ -59,6 +76,8 @@ Result Engine::advance(uint64_t work) {
         pending.pop_back();
         phase = pending.empty() ? Phase::Bad : Phase::Initial;
       } else {
+        if (!pay())
+          return Result::Progress;
         smaller = generalized;
         smaller.erase(smaller.begin() + drop - 1);
         if (q.initial(smaller) == QueryAnswer::Unsat)
@@ -68,6 +87,8 @@ Result Engine::advance(uint64_t work) {
       }
       break;
     case Phase::DropPredecessor: {
+      if (!pay())
+        return Result::Progress;
       auto level = pending.back().level;
       if (q.predecessor(frames[level - 1], level == 1, smaller, model) ==
           QueryAnswer::Unsat)
@@ -78,9 +99,14 @@ Result Engine::advance(uint64_t work) {
     }
     case Phase::Propagate:
       if (propagationIndex < propagation.size()) {
-        auto &cube = propagation[propagationIndex++];
-        if (frames[propagationLevel + 1].contains(cube))
+        auto &cube = propagation[propagationIndex];
+        if (frames[propagationLevel + 1].contains(cube)) {
+          ++propagationIndex;
           break;
+        }
+        if (!pay())
+          return Result::Progress;
+        ++propagationIndex;
         auto answer =
             q.predecessor(frames[propagationLevel], false, cube, model);
         if (answer == QueryAnswer::Unknown)
@@ -99,7 +125,9 @@ Result Engine::advance(uint64_t work) {
       }
       break;
     case Phase::Certify:
-      // Four additional queries, independent of all search answers.
+      // Reserve all four rechecks; no certification query is free.
+      if (!pay(4))
+        return Result::Progress;
       if (!q.certify(frames[propagationLevel]))
         return stop();
       frames.back() = frames[propagationLevel];

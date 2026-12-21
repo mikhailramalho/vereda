@@ -23,11 +23,14 @@ public:
   QueryAnswer predecessor(const ClauseFrame &frame, bool fromInitial,
                           const BitCube &cube, BitCube &model);
   bool certify(const ClauseFrame &frame);
+  size_t stateBits() const { return before.size(); }
+  uint64_t queryCount() const { return queries; }
 
 private:
   encode::Term cube(const BitCube &c, bool post);
   encode::Term frame(const ClauseFrame &f, bool post);
   QueryAnswer query(encode::Term condition, BitCube *model = nullptr);
+  uint64_t queries = 0;
   encode::Terms &t;
   std::vector<encode::Term> before, after;
   encode::Term init, next, error, prefixError;

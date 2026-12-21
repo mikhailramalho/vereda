@@ -33,6 +33,7 @@ struct Verdict {
   const checks::Check *check = nullptr; // the first violated check, or the unknown one
   std::string detail;                   // reason, for Unknown
   std::vector<Status> status;           // per check, by index
+  uint64_t queries = 0;                // actual solver calls; folded checks cost zero
 };
 
 // Incremental mode: asks one solver about individual or disjoined checks,

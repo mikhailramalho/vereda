@@ -39,6 +39,7 @@ encode::Term PDRQueries::frame(const ClauseFrame &f, bool post) {
   return result;
 }
 QueryAnswer PDRQueries::query(encode::Term condition, BitCube *model) {
+  ++queries;
   auto &s = t.solver();
   auto result =
       encode::checked(s, s.checkSatAssuming({t.solverTerm(condition)}));

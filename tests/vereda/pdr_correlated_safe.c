@@ -1,7 +1,9 @@
 // RUN: --k-induction --max-k-step 128 --property-file %S/properties/unreach-call.prp
-// EXPECT: Proved by PDR with rechecked inductive frame
-// EXPECT: ^Properties: 1 checked, 1 passed, 0 failed, 0 not checked$
-// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: PDR query credits:
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 128$
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
+// The program is safe (also checked natively), but this bound does not earn
+// enough base-query credit to complete the relational PDR proof.
 // EXPECT-NOT: VERIFICATION FAILED
 extern unsigned __VERIFIER_nondet_uint();
 extern void reach_error(void);

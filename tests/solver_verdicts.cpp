@@ -69,9 +69,12 @@ struct Query {
 
 Verdict decide(Query &q, bool all) {
   bool used;
-  return solver::decideNonIncremental(
+  auto before = Faulty::checksMade;
+  auto verdict = solver::decideNonIncremental(
       q.t, q.checks, all, /*skipUnwindModel=*/false,
       [](const checks::Check &, solver::Model &) {}, used);
+  assert(verdict.queries == Faulty::checksMade - before);
+  return verdict;
 }
 } // namespace
 
@@ -183,6 +186,8 @@ int main() {
     assert(v.status[0] == (excludeFirst ? Status::Holds : Status::Fails));
     assert(v.status[1] == (excludeFirst ? Status::Fails : Status::NotChecked));
     assert(reports == 1 && Counting::calls == (excludeFirst ? 2 : 1));
+    // The intercepted, interrupted request also costs one query.
+    assert(v.queries == Counting::calls + 1);
   }
 
   // Inspect the query itself so this regression is independent of how
@@ -210,6 +215,7 @@ int main() {
     assert(v.status[0] == (constrained ? Status::Holds : Status::Fails));
     assert(v.status[1] == (constrained ? Status::Holds : Status::NotChecked));
     assert(Counting::calls == (constrained ? 3 : 1));
+    assert(v.queries == Counting::calls);
   }
 
   // Under --incremental-bmc, an unwinding check that folds to true fails
@@ -225,6 +231,7 @@ int main() {
     auto report = [&](const checks::Check &, solver::Model &) { ++reported; };
     Verdict v = solver::decide(t, checks, false, true, report);
     assert(Counting::calls == 0);
+    assert(v.queries == Counting::calls);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
     assert(v.status[0] == Status::Fails);
@@ -234,6 +241,7 @@ int main() {
     reported = 0;
     v = solver::decide(t, checks, false, false, report);
     assert(Counting::calls == 1);
+    assert(v.queries == Counting::calls);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
     assert(v.status[0] == Status::Fails);
@@ -244,6 +252,7 @@ int main() {
     checks.push_back({checks::Property::Unwinding, {}, "", "", 1, t.boolean(true)});
     v = solver::decide(t, checks, true, true, report);
     assert(Counting::calls == 0);
+    assert(v.queries == Counting::calls);
     assert(v.kind == Verdict::Violated);
     assert(v.check == &checks[0]);
     assert(v.status[0] == Status::Fails);

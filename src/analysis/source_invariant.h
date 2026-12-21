@@ -38,7 +38,8 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
 // Translate an entire checked bit-clause frame, or decline if any literal
 // lacks an exact source spelling. Literals use header-phi order, low bit first.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceBitFrame(
-    const llvm::BasicBlock &header, const std::vector<std::vector<int>> &clauses,
+    const llvm::BasicBlock &header, size_t stateBits,
+    const std::vector<std::vector<int>> &clauses,
     const WitnessDeclarations &declarations, const ir::WitnessBits &bits);
 
 HeaderRanges witnessInputs(llvm::Loop &loop, const llvm::DominatorTree &dt);

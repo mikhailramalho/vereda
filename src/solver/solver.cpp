@@ -114,15 +114,18 @@ static camada::SMTExprRef disjunction(camada::SMTSolver &s, ArrayRef<camada::SMT
 // any part violates the original claim; all parts must be UNSAT to prove it.
 static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &claim,
                                        const camada::SMTExprRef &expr, bool split,
-                                       JointQuery &joint, size_t &winner) {
+                                       JointQuery &joint, size_t &winner, uint64_t &queries) {
   auto &s = t.solver();
   auto ask = [&](const camada::SMTExprRef &assumption) {
+    ++queries;
     auto r = s.checkSatAssuming({assumption});
     // An offer interrupts this exact assumption, possibly just one path
     // of a split claim. A child that dies before delivering its index
     // leaves no answer. Resume sequential solving at the interrupted path.
-    if (r == camada::CheckResult::UNKNOWN && joint.interrupted() && !joint.accept(winner))
+    if (r == camada::CheckResult::UNKNOWN && joint.interrupted() && !joint.accept(winner)) {
+      ++queries;
       r = s.checkSatAssuming({assumption});
+    }
     return encode::checked(s, r);
   };
   SmallVector<encode::Term, 16> paths;
@@ -224,7 +227,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       for (const Group &g : rem) {
         size_t winner = SIZE_MAX;
         auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
-                                  incrementalBMC && !unwinding, joint, winner);
+                                  incrementalBMC && !unwinding, joint, winner, v.queries);
         if (winner != SIZE_MAX) {
           markFailure(winner);
           return true;
@@ -308,6 +311,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       exprs.reserve(groups.size());
       for (const Group &g : groups)
         exprs.push_back(g.expr);
+      ++v.queries;
       switch (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)}))) {
       case camada::CheckResult::UNSAT:
         for (const Group &g : groups)
@@ -512,6 +516,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       s.addConstraint(disjunction(s, exprs(groups)));
       solverUsed = true;
 
+      ++v.queries;
       switch (encode::checked(s, s.check())) {
       case camada::CheckResult::UNSAT:
         for (size_t idx : pending)
@@ -535,6 +540,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
             ArrayRef<Group> slice = phase.slice(lo, mid - lo);
             s.push();
             s.addConstraint(disjunction(s, exprs(slice)));
+            ++v.queries;
             camada::CheckResult earlierResult = encode::checked(s, s.check());
             if (earlierResult == camada::CheckResult::SAT) {
               const Group *earlier = firstViolated(slice);
@@ -569,6 +575,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
           }
           if (needModel) {
             s.addConstraint(first->expr);
+            ++v.queries;
             if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
               return unknown(first->indices[0],
                              "solver answered unknown: " + s.reasonUnknownDetail());

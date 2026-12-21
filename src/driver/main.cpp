@@ -482,6 +482,7 @@ static std::string checkFamilies(const Module &m) {
 }
 
 struct BMCState {
+  uint64_t pdrCredit = 0;
   bool allSchedules = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
@@ -1900,6 +1901,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
+  state->pdrCredit += verdict.queries;
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))
@@ -3270,9 +3272,12 @@ static int run(int argc, char **argv) {
       return finish(successful(invariants));
     }
     if (scalarPDR) {
-      // Diagonal scheduling: shallow BMC bugs get early base opportunities,
-      // while the proof search receives increasing finite query budgets.
-      auto result = scalarPDR->advance(2 * uint64_t(k) * k);
+      // Actual base queries pay for PDR, including across repeated step
+      // attempts at one base bound. Constant checks earn no credit.
+      uint64_t credit = retained ? std::exchange(retained->pdrCredit, 0) : 0;
+      auto result = scalarPDR->advance(credit);
+      info() << "PDR query credits: +" << credit << ", spent "
+             << scalarPDR->workSpent() << ", carried " << scalarPDR->workAvailable() << "\n";
       if (result == vereda::pdr::Result::Proved) {
         info() << "Proved by PDR with rechecked inductive frame at base bound " << k << "\n";
         if (incomplete.empty())
@@ -3287,7 +3292,8 @@ static int run(int argc, char **argv) {
           std::vector<std::vector<int>> clauses(frame.begin(), frame.end());
           if (loops.getTopLevelLoops().size() == 1)
             if (auto source = vereda::analysis::sourceBitFrame(
-                    *(*loops.begin())->getHeader(), clauses, witnessDeclarations(), witnessBits))
+                    *(*loops.begin())->getHeader(), pdrQueries->stateBits(), clauses,
+                    witnessDeclarations(), witnessBits))
               invariants.push_back({source->first, source->second});
         }
         return finish(successful(invariants, !invariants.empty()));

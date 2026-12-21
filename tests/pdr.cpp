@@ -29,7 +29,12 @@ int main() {
     auto result = pdr::Result::Progress;
     for (unsigned step = 0; step < 8192 && result == pdr::Result::Progress;
          ++step)
-      result = engine.advance(1);
+      {
+        result = engine.advance(1);
+        assert(engine.workSpent() <= step + 1);
+        assert(queries.queryCount() <= engine.workSpent());
+        assert(engine.workSpent() + engine.workAvailable() == step + 1);
+      }
     assert(result == (safe ? pdr::Result::Proved : pdr::Result::Inconclusive));
     if (safe)
       assert(queries.certify(engine.invariant()));
@@ -53,10 +58,24 @@ int main() {
        ++step)
     result = engine.advance(1);
   assert(result == pdr::Result::Proved);
+  // The final certificate must wait until all four rechecks are paid.
+  solver::PDRQueries trivial(t, {x}, {x}, t.boolean(true), t.boolean(true),
+                             t.boolean(false));
+  pdr::Engine paid(trivial);
+  assert(paid.advance(1) == pdr::Result::Progress);
+  assert(trivial.queryCount() == 1);
+  assert(paid.advance(3) == pdr::Result::Progress);
+  assert(paid.workAvailable() == 3 && trivial.queryCount() == 1);
+  assert(paid.advance(0) == pdr::Result::Progress);
+  assert(trivial.queryCount() == 1);
+  assert(paid.advance(1) == pdr::Result::Proved);
+  assert(paid.workSpent() == 5 && trivial.queryCount() == 5);
   // An unreachable loop cannot hide an error in the acyclic prefix.
   solver::PDRQueries prefix(t, {x}, {x}, t.boolean(false), t.boolean(false),
                             t.boolean(false), t.boolean(true));
   assert(!prefix.certify({}));
   pdr::Engine unreachableLoop(prefix);
   assert(unreachableLoop.advance(64) == pdr::Result::Inconclusive);
+  assert(unreachableLoop.workSpent() <= 64);
+  assert(unreachableLoop.workAvailable() != 0);
 }

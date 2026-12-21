@@ -259,6 +259,18 @@ exit:
       auto module = parseAssemblyString(text, diagnostic, context);
       assert(module);
       auto *head = &*std::next(module->getFunction("f")->begin());
+      // A separate header with one state phi checks export's layout contract.
+      auto shapeText = text;
+      shapeText.insert(shapeText.find("head:\n") + 6,
+                       "  %state = phi i" + std::to_string(width) +
+                           " [0, %entry], [%state, %body]\n");
+      auto shape = parseAssemblyString(shapeText, diagnostic, context);
+      assert(shape);
+      auto *shapeHead = &*std::next(shape->getFunction("f")->begin());
+      vereda::ir::WitnessBits frameBits;
+      assert(sourceBitFrame(*shapeHead, width, {}, {}, frameBits));
+      assert(!sourceBitFrame(*shapeHead, width - 1, {}, {}, frameBits));
+      assert(!sourceBitFrame(*shapeHead, width + 1, {}, {}, frameBits));
       auto *i = module->getGlobalVariable("i", true);
       auto *j = module->getGlobalVariable("j", true);
       Candidate c{head, {{i, APInt(width, 1)}},

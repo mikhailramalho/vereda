@@ -1041,7 +1041,8 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceBitFrame(
-    const BasicBlock &header, const std::vector<std::vector<int>> &clauses,
+    const BasicBlock &header, size_t stateBits,
+    const std::vector<std::vector<int>> &clauses,
     const WitnessDeclarations &declarations, const ir::WitnessBits &bits) {
   DominatorTree dt(*const_cast<Function *>(header.getParent()));
   LoopInfo loops(dt);
@@ -1056,6 +1057,10 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceBitFrame(
     for (unsigned bit = 0; bit < phi.getType()->getIntegerBitWidth(); ++bit)
       state.emplace_back(&phi, bit);
   }
+  // The checked PDR state must match this header before interpreting bit IDs.
+  if (state.size() != stateBits)
+    return std::nullopt;
+  assert(state.size() == stateBits && "PDR state bits must match header phis");
   auto loc = ir::location(loop->getStartLoc(), header.getParent()->getName());
   // Comparisons yield 0/1. Bitwise connectives keep witness marker reads in
   // one scalar DAG instead of introducing short-circuit control flow.
