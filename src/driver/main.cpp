@@ -1558,7 +1558,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
-               bool betweenRetries = false, const APFloat *floatInput = nullptr) {
+               bool betweenRetries = false, vereda::walker::FloatProbe *floatProbe = nullptr) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
     if (stop.empty())
@@ -1604,7 +1604,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
       }
     } catch (const vereda::Unsupported &e) {
-      if (floatInput)
+      if (floatProbe)
         return BoundTooSmall;
       return walkUnknown(Twine("unsupported: ") + e.what());
     }
@@ -1653,8 +1653,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      boundedUnrollLimit(bound),
                                      loopBounds};
     walkOpts.foldedTermBudget = foldedTermBudget;
-    walkOpts.floatInput = floatInput;
-    if (floatInput)
+    walkOpts.floatProbe = floatProbe;
+    if (floatProbe)
       walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;
@@ -1696,7 +1696,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     historicalObjects = memory.historyCount();
     if (e) {
       walked();
-      if (floatInput) {
+      if (floatProbe) {
         consumeError(std::move(e));
         return BoundTooSmall;
       }
@@ -1775,13 +1775,13 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // Candidate evaluation is never a proof of safety. Only an error check the
   // fixed inputs leave open goes on to the ordinary solver and witness path;
   // uninitialised pointers or unfolded memory can keep it symbolic.
-  if (floatInput && !llvm::any_of(checks, [&](const auto &c) {
+  if (floatProbe && !llvm::any_of(checks, [&](const auto &c) {
         return !c.isUnwinding() && !terms.isFalse(c.violated);
       }))
     return BoundTooSmall;
-  if (floatInput) {
+  if (floatProbe) {
     SmallString<32> text;
-    floatInput->toString(text);
+    floatProbe->value.toString(text);
     info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
@@ -2001,7 +2001,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     }
     verdict = decideBase();
   }
-  if (floatInput && (verdict.kind != vereda::solver::Verdict::Violated ||
+  if (floatProbe && (verdict.kind != vereda::solver::Verdict::Violated ||
                      verdict.check->isUnwinding()))
     return BoundTooSmall;
   // A forked counterexample prints its own solving time in onViolated.
@@ -2732,16 +2732,22 @@ static int run(int argc, char **argv) {
                 }
               }
     for (const auto &input : floatInputs) {
+      vereda::walker::FloatProbe probe{input};
       unsigned ignored = 0;
       int result;
       try {
         result = bmc(*fn, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
-                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &input);
+                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
       } catch (const vereda::Unsupported &) {
         continue;
       }
       if (result == 1)
         return result;
+      // Only the floating value varies between fresh walks. If the walk
+      // never read it, no other candidate can change the path. The ordinary
+      // symbolic search still runs with unrestricted integer inputs.
+      if (result == BoundTooSmall && !probe.used)
+        break;
     }
   }
   if (!incrementalBMC)
