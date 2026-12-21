@@ -530,6 +530,19 @@ int main(int argc, char **argv) {
     Term rec = mem.fromAddress(a);
     Term adj = t.land(t.eq(t.add(mem.address(last), t.bv(4, 32)), mem.address(first)),
                       t.eq(a, mem.address(first)));
+    // This is an existential SAT check. Supply a concrete witness instead of
+    // asking the solver to discover an arbitrary order of 34 free addresses.
+    // The last pending object ends at the first committed object's base;
+    // every other range is disjoint. A wrong one-past owner axiom must still
+    // reject this layout, so the extra constraints strengthen the SAT check.
+    Term layout = t.boolean(true);
+    for (unsigned i = 0; i < objs.size(); ++i) {
+      unsigned address = i + 1 == objs.size() ? 8188 : 8192 + 16 * i;
+      layout = t.land(layout, t.eq(mem.address(objs[i]), t.bv(address, 32)));
+    }
+    // Construct generic recovery before asserting the witness, so it cannot
+    // bypass the original lookup path using the extra layout facts.
+    t.addConstraint(layout);
     // Adjacent layout with last+4 == first must stay SAT (freshOwners broke this).
     assert((*solver)->checkSatAssuming({t.solverTerm(adj)}) == camada::CheckResult::SAT);
   }

@@ -168,7 +168,12 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     // below. Observed objects never advance that chain.
     // Reused ranges are checked above with the existing lifetime rules.
     if (o.observed) {
-      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), belowLastPage(b, o.size));
+      // Keep the endpoint form for observed ranges: in freely ordered layout
+      // queries it can be much cheaper than the equivalent folded base bound.
+      // Hidden ranges retain the constant-folded capacity check below.
+      Term endpointFits = t.land(t.lnot(t.uaddo(b, o.size)),
+                                 belowLastPage(past, t.bv(0, ptrBits)));
+      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), endpointFits);
       if (o.kind != Kind::Heap)
         layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
       if (o.align > 1)
