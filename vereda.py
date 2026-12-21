@@ -998,12 +998,14 @@ def main():
         flags.append("-std=" + args.std)
     # --property given without a property file or any check flag still needs
     # the checks that file would add: without them no-overflow has nothing
-    # to find. Explicit check flags choose the checks themselves.
+    # to find. Explicit check flags choose the checks themselves; IR and Rust
+    # inputs carry their own.
     direct = {rest[i + 1] if a == "--property" else a.partition("=")[2]
               for i, a in enumerate(rest)
               if (a == "--property" and i + 1 < len(rest)) or a.startswith("--property=")}
     for name, required in PROPERTIES.values():
-        if name in direct and not checks:
+        if name in direct and not checks and all(
+                a.endswith((".c", ".i")) for a in rest if a.endswith(SOURCE_EXTS + IR_EXTS)):
             sanitize.update(required)
     if args.property_file:
         entry, prop, required = read_property(args.property_file)
