@@ -4,6 +4,7 @@
 #include "ir/callee.h"
 #include "util/assert.h"
 
+#include "analysis/andersen.h"
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
@@ -653,6 +654,7 @@ public:
   }
 
   void entry(Function &f) {
+    entryFn = &f;
     if (opts.induction) {
       inductionLoop = nullptr;
       inductionInnerLoops.clear();
@@ -4538,6 +4540,14 @@ private:
     return it->second;
   }
 
+  // Address bytes can outlive a call without capturing pointer provenance.
+  bool capturedStackLocal(const AllocaInst &a) {
+    auto [it, first] = stackCaptures.try_emplace(&a, true);
+    if (first)
+      it->second = !analysis::framePrivateLocal(&a);
+    return it->second;
+  }
+
   // Where the program can observe an object's address beyond its provenance:
   // its relative order or its adjacency to another object. Only such objects
   // need a free place (Memory::Object::observed); every other one keeps the
@@ -5730,7 +5740,7 @@ private:
       // An arbitrary header pointer can name even an unexposed array
       // at any byte offset. Keep the source storage intact for those
       // indirect reads and writes throughout the inductive step.
-      if (opts.induction)
+      if (opts.induction || mem.exposeReusedStack)
         return;
       if (const FieldLayout *fields = fieldLayout(v, dl))
         mem.ownFields(st, p, fields->stride, fields->fields);
@@ -6842,16 +6852,23 @@ private:
       // address nor its provenance leaves the call (only unobserved
       // private links, ignored arguments, bounded local integer casts),
       // no later header state can name it, so that state needs no object for
-      // it. Dynamic allocas,
-      // those of the loop's own function and captured ones remain refused.
+      // it. Captured call locals instead need a dead summary for earlier
+      // calls and physical address reuse between concrete activations. A
+      // symbolic size is supported when the instruction executes at most
+      // once per call. Loop-owned allocations remain refused.
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
                analysis::framePrivateLocal(a);
       };
-      if (inside && isa<AllocaInst>(i) && !privateLocal(&i))
-        throw Unsupported("k-induction with allocation in the loop or its calls: " +
-                          f.getName().str() + ": " + i.getName().str());
+      if (inside && isa<AllocaInst>(i) && !privateLocal(&i)) {
+        auto &a = cast<AllocaInst>(i);
+        if (!body || local || threads || mutexOnly)
+          throw Unsupported("k-induction with allocation in the loop or its calls: " +
+                            f.getName().str() + ": " + i.getName().str());
+        mem.reuseStack = true;
+        mem.exposeReusedStack |= capturedStackLocal(a);
+      }
       auto *c = dyn_cast<CallBase>(&i);
       if (!c)
         continue;
@@ -6867,7 +6884,8 @@ private:
       if (inside) {
         if (isa<LifetimeIntrinsic>(c)) {
           const Value *v = c->getArgOperand(0);
-          if (privateLocal(v))
+          if (privateLocal(v) || (body && isa<AllocaInst>(v) &&
+                                  (cast<AllocaInst>(v)->isStaticAlloca() || !local)))
             continue;
           // In the loop's own frame the allocation survives the backedge.
           // Admit only private storage whose markers leave both lifetime
@@ -6888,7 +6906,7 @@ private:
       }
       // Memory effects, including external calls and allocations, belong
       // to headerWrites. This walk only bounds the call/loop structure and
-      // excludes stack generations and implicit state we cannot project.
+      // excludes frame structures and implicit state we cannot project.
       if (callee->isDeclaration()) {
         bool privateVaList = (callee->getIntrinsicID() == Intrinsic::vastart ||
                               callee->getIntrinsicID() == Intrinsic::vaend ||
@@ -9567,12 +9585,84 @@ private:
     }
   }
 
+  const analysis::PointsTo *getPointsTo() {
+    if (!entryFn)
+      return nullptr;
+    if (!pointsTo)
+      pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
+    return pointsTo.get();
+  }
+
+  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
+    const size_t count = mem.historyCount();
+    if (historySites.size() > count)
+      historySites.resize(count);
+    SmallVector<unsigned, 4> partitions;
+    if (!count)
+      return partitions;
+    analysis::PointsTo::Result targets;
+    const auto *pt = getPointsTo();
+    // The rows are appended in the same order as historySites at each cut.
+    // A missing association is unknown, never an empty points-to set.
+    if (historySites.size() == count && pt && pt->valid() && v &&
+        v->getType()->isPointerTy())
+      targets = pt->targets(v);
+    for (size_t i = 0; i < count; ++i)
+      if (!targets.complete || llvm::is_contained(targets.objects, historySites[i]))
+        partitions.push_back(i);
+    return partitions;
+  }
+
+  bool mayBeHistorical(const Value *v) {
+    return !historyPartitions(v).empty();
+  }
+
+  bool opaqueReachesHistory(const CallBase &c) {
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
+    if (historySites.size() != mem.historyCount())
+      return true;
+    if (historySites.empty())
+      return false;
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid())
+      return true;
+    for (const Value *site : historySites)
+      if (pt->escaped(site))
+        return true;
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const Value *, 16> work;
+    for (const Value *arg : c.args()) {
+      if (!arg->getType()->isPointerTy())
+        continue;
+      auto r = pt->targets(arg);
+      if (!r.complete)
+        return true;
+      for (const Value *obj : r.objects)
+        if (seen.insert(obj).second)
+          work.push_back(obj);
+    }
+    while (!work.empty()) {
+      const Value *obj = work.pop_back_val();
+      if (llvm::is_contained(historySites, obj))
+        return true;
+      auto st = pt->stored(obj);
+      if (!st.complete)
+        return true;
+      for (const Value *next : st.objects)
+        if (seen.insert(next).second)
+          work.push_back(next);
+    }
+    return false;
+  }
+
   // The IR effect inventory is independent of the cut. Bind addresses
   // and check their contents anew on every entry, including after failure.
   const analysis::HeaderWrites &headerEffects(FunctionInfo &fi, Loop *l) {
     auto &cached = fi.headerEffects[l];
     if (!cached)
-      cached = std::make_unique<analysis::HeaderWrites>(analysis::headerWrites(*l));
+      cached = std::make_unique<analysis::HeaderWrites>(
+          analysis::headerWritesWithPointsTo(*l, getPointsTo()));
     return *cached;
   }
 
@@ -9630,7 +9720,7 @@ private:
     };
     SmallVector<memory::Memory::HeaderRange, 4> ranges;
     bool fixed = !writes.external && !writes.releases && writes.sites.empty() &&
-                 !opts.uninitCheck;
+                 writes.stackSites.empty() && !opts.uninitCheck;
     for (auto [base, offset, bytes] : writes.ranges) {
       auto p = binding(base);
       if (!p) {
@@ -9683,7 +9773,7 @@ private:
     SmallVector<Term, 8> closure;
     SmallVector<Term, 4> sources;
     if (writes.external && !writes.unknown && !writes.addsEdges &&
-        writes.sites.empty() && !mem.hasHistory()) {
+        writes.sites.empty() && writes.stackSites.empty() && !mem.hasHistory()) {
       SmallVector<Term, 8> args{mem.outside()};
       for (auto *g : externs)
         args.push_back(mem.global(g));
@@ -9752,8 +9842,15 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
+    if (historySites.size() > mem.historyCount())
+      historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
-                                   writes.releases, slots, ranges, stores, sources);
+                                   writes.releases, slots, ranges, stores, sources,
+                                   writes.stackSites.size());
+    for (const CallBase *site : writes.sites)
+      historySites.push_back(site);
+    for (const AllocaInst *site : writes.stackSites)
+      historySites.push_back(site);
     bool fixedArguments = sources.empty() && stores.empty();
     if ((precise || fixedArguments) && !closure.empty() && !opts.uninitCheck)
       mem.havocLoopCall(st, closure);
@@ -10965,8 +11062,9 @@ private:
             continue;
           }
           if (!isa<Constant>(op) || isa<ConstantExpr>(op))
-            if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
-              opaque = t.lor(opaque, mem.historical(p));
+            if (mayBeHistorical(op))
+              if (Term p = isa<ConstantExpr>(op) ? enc.value(op) : enc.bound(op))
+                opaque = t.lor(opaque, mem.historical(p));
         }
         Term missed = t.land(guard, opaque);
         if (!t.isFalse(missed)) {
@@ -10983,6 +11081,9 @@ private:
                          << " inconclusive\n";
             util::info() << "Historical observation is not modeled for the "
                             "selected property\n";
+            auto loc = ir::location(inst);
+            util::info() << "Historical observation: " << inst.getOpcodeName()
+                         << " in " << loc.function << " line " << loc.line << "\n";
             throw HistoricalObservationRefused{};
           };
           // Non-reachability properties need per-generation size, lifetime
@@ -10993,6 +11094,14 @@ private:
           // Reachability retains the existing feasibility test and all its
           // covered observations. Once a first hypothesis needs an uncovered
           // identity, continuing the walk cannot make the step usable.
+          if (tr && opts.induction == 1 && assumingIteration &&
+              !tr->missingHistory && std::getenv("VEREDA_TRACE_QUERIES")) {
+            auto loc = ir::location(inst);
+            util::info() << "Historical coverage query: " << inst.getOpcodeName()
+                         << " in " << loc.function << " line " << loc.line << "\n";
+            inst.print(util::info());
+            util::info() << "\n";
+          }
           if (tr && opts.induction == 1 && assumingIteration &&
               !tr->missingHistory && !unreachable(missed)) {
             tr->missingHistory = true;
@@ -11028,6 +11137,21 @@ private:
       else {
         if (!memoryAccess(frame, inst, guard, st)) {
           enc.encode(inst);
+          // A historical site names several generations, including dangling
+          // ones. Equality of their tags and offsets is not object equality.
+          // Independent choices include every concrete comparison outcome;
+          // do not constrain a later comparison using this observation.
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+              cmp && cmp->isEquality() && cmp->getOperand(0)->getType()->isPointerTy() &&
+              !isa<ConstantPointerNull>(cmp->getOperand(0)) &&
+              !isa<ConstantPointerNull>(cmp->getOperand(1)) &&
+              opts.induction && mem.hasHistory() && coversHistory(inst)) {
+            Term old = t.lor(mem.historical(enc.value(cmp->getOperand(0))),
+                             mem.historical(enc.value(cmp->getOperand(1))));
+            if (!t.isFalse(old) && (mayBeHistorical(cmp->getOperand(0)) ||
+                                     mayBeHistorical(cmp->getOperand(1))))
+              enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
+          }
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -11047,25 +11171,41 @@ private:
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
-    // Ordered comparisons use addresses. A historical tag is never
-    // null. Other equality tests can distinguish generations.
+    // Ordered comparisons use addresses. Equality involving history is
+    // abstracted independently after encoding, since tags merge generations.
     if (auto *cmp = dyn_cast<ICmpInst>(&inst); cmp && cmp->getOperand(0)->getType()->isPointerTy())
-      return !cmp->isEquality() || isa<ConstantPointerNull>(cmp->getOperand(0)) ||
-             isa<ConstantPointerNull>(cmp->getOperand(1));
+      return true;
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
     if (auto *l = dyn_cast<LoadInst>(&inst))
-      return l->isSimple() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+      return !l->isAtomic() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
     // Concrete destinations keep both address and provenance. Stores
     // to a summary row cannot constrain a later historical read.
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Type *ty = w->getValueOperand()->getType();
-      return w->isSimple() && (ty->isIntegerTy() || ty->isPointerTy());
+      return !w->isAtomic() && (ty->isIntegerTy() || ty->isPointerTy());
     }
     // An ordinary call binds the exact arguments. Check the first
     // observation in its body. By-value copies read memory at entry.
     if (auto *c = dyn_cast<CallBase>(&inst)) {
       auto *callee = c->getCalledFunction();
+      if (callee && callee->isDeclaration() && c->arg_size() == 1 &&
+          c->getArgOperand(0)->getType()->isPointerTy() &&
+          !c->hasOperandBundles() && !c->isByValArgument(0) &&
+          (ir::libraryName(*callee) == "free" || callee->getName() == "__vereda_check_free"))
+        return true;
+      if (callee && c->arg_size() >= 3 && !c->hasOperandBundles() &&
+          none_of(c->args(), [&](const Use &arg) {
+            return c->isByValArgument(c->getArgOperandNo(&arg));
+          })) {
+        StringRef name = callee->getName();
+        // Bulk reads refresh the summary rows before copying bytes and
+        // provenance. A bulk write cannot constrain later historical reads.
+        if (name.starts_with("llvm.memcpy") || name.starts_with("llvm.memmove") ||
+            name.starts_with("llvm.memset") || name == "memcpy" ||
+            name == "memmove" || name == "memset")
+          return true;
+      }
       if (callee && callee->isDeclaration() && callee->getName() == "__vereda_object_size" &&
           c->arg_size() == 1 && c->getArgOperand(0)->getType()->isPointerTy() &&
           c->getType()->isIntegerTy() && !c->hasOperandBundles() && !c->isByValArgument(0))
@@ -12125,7 +12265,10 @@ private:
         bool shared = a && sharedSites.contains(a);
         if (shared && name.starts_with("llvm.lifetime.end"))
           endStack(enc.value(a), guard);
-        if (!shared && (!accessChecked() || !a || !mortal(*a)))
+        bool reusableStack = opts.induction && mem.reuseStack;
+        bool captured = a && !threads && !mutexOnly && capturedStackLocal(*a);
+        if (!shared && (!a || (!reusableStack && !captured &&
+                               (!accessChecked() || !mortal(*a)))))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -12694,7 +12837,8 @@ private:
                              c.getType()->getIntegerBitWidth(), false);
       // Two pointers with the same historical tag can refer to allocations
       // of different sizes. As for a load, forget each observation.
-      if (opts.induction && mem.hasHistory() && coversHistory(c)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(c) &&
+          mayBeHistorical(c.getArgOperand(0))) {
         Term old = mem.historical(p);
         if (!t.isFalse(old))
           room = t.ite(old, enc.fresh(c.getType(), "history.room"), room);
@@ -12908,7 +13052,8 @@ private:
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
       }
-      if ((other || libraryFormat) && opts.induction && mem.hasHistory()) {
+      if ((other || libraryFormat) && opts.induction && mem.hasHistory() &&
+          opaqueReachesHistory(c)) {
         // A bodyless call may follow links without an explicit LLVM
         // load. The overapproximating graph includes every possible
         // retained target, independent of the current arrival guard.
@@ -14340,7 +14485,8 @@ private:
         if (MaybeAlign a = arg.getParamAlign())
           align = std::max(align, a->value());
         mem.observing = observed(&arg);
-        Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg));
+        Term copy = mem.allocate(t.bv(size, mem.pointerBits()), align, guard, exposed(&arg),
+                                  memory::Memory::Kind::Stack, &st, {}, true);
         mem.setRootType(copy, byValTy);
         mem.copy(st, copy, val, size);
         if (accessChecked() && provenanceCaptured(&arg))
@@ -14538,7 +14684,8 @@ private:
         named = onStack;
     }
     mem.observing = observedUnattributed();
-    Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard);
+    Term stackArea = mem.allocate(t.bv(onStack, bits), areaAlign, guard, true,
+                                  memory::Memory::Kind::Stack, &st, {}, true);
     va.stack = mem.advance(stackArea, t.bv(named, bits));
     for (unsigned i = callee.arg_size(); i < c.arg_size(); ++i) {
       Value *arg = c.getArgOperand(i);
@@ -15139,8 +15286,16 @@ private:
   // A new object of size bytes for local a, which exists where guard holds,
   // bound to a.
   void newLocal(Frame &frame, AllocaInst &a, Term size, Term guard, memory::State &st) {
+    bool captured = !threads && !mutexOnly && capturedStackLocal(a);
+    // Exact prefixes need reuse too: otherwise a finite native counterexample
+    // comparing two calls' saved addresses can become a complete-unwinding TRUE.
+    // Before any tracked stack lifetime ends, ordinary placement suffices.
+    bool dynamicCallLocal = !a.isStaticAlloca() && stack.size() > 1;
+    mem.reuseStack |= !threads && !mutexOnly &&
+                      (dynamicCallLocal || mem.stackMayHaveExpired());
     mem.observing = observed(&a);
-    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a));
+    Term p = mem.allocate(size, a.getAlign().value(), guard, exposed(&a),
+                          memory::Memory::Kind::Stack, &st);
     if (threads || mutexOnly) collectSyncFields(a.getAllocatedType(), p);
     if (threads && sharedSites.contains(&a)) {
       sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
@@ -15164,7 +15319,10 @@ private:
     enc.bind(&a, p);
     if (trackExitRoots)
       frame.leakLocals.push_back({p, t.boolean(true)});
-    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) || (accessChecked() && mortal(a)))
+    // Address-only escapes need no provenance lifetime checks in the base,
+    // but their extents must become reusable when a step call returns too.
+    if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
+        mem.reuseStack || captured || (accessChecked() && mortal(a)))
       frame.locals.push_back(p);
   }
 
@@ -15332,7 +15490,8 @@ private:
       // The tag's bytes cannot stand for the bytes of every generation.
       // Forget them on each observation, including after stores. A link
       // may point to any concrete object or historical site, recursively.
-      if (opts.induction && mem.hasHistory() && coversHistory(inst)) {
+      if (opts.induction && mem.hasHistory() && coversHistory(inst) &&
+          mayBeHistorical(l->getPointerOperand())) {
         Term old = mem.historical(p);
         if (!t.isFalse(old)) {
           if (onHistory) onHistory(l);
@@ -15739,6 +15898,9 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
+      if (copy && opts.induction && mem.hasHistory() && coversHistory(c) &&
+          !t.isFalse(mem.historical(v)))
+        mem.havocHistory(st, historyPartitions(c.getArgOperand(1)));
       if (meteringGrowth) {
         observeGrowth(guard, false, false);
         observeGrowth(mem.object(dst));
@@ -16216,8 +16378,21 @@ private:
       enc.learn(valid, enc.facts);
       guard = t.land(guard, valid);
     }
-    if (release)
+    if (release) {
+      if (opts.induction && mem.hasHistory() && mayBeHistorical(c.getArgOperand(0))) {
+        Term old = mem.historical(p);
+        if (!t.isFalse(old)) {
+          // Do not mark a summary tag dead: another generation from the same
+          // site may remain live. Release only concrete objects.
+          Term saved = mem.getContext();
+          mem.setContext(t.land(saved, t.lnot(old)));
+          mem.free(st, p);
+          mem.setContext(saved);
+          return guard;
+        }
+      }
       mem.free(st, p);
+    }
     return guard;
   }
 
@@ -16279,6 +16454,9 @@ private:
   Trace &trace;
   TargetLibraryInfoImpl tlii;
   bool incremental;
+  const Function *entryFn = nullptr;
+  std::unique_ptr<analysis::PointsTo> pointsTo;
+  SmallVector<const Value *, 4> historySites;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared logical growth allowance; each loop also has a storage allowance.
   unsigned foldBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
@@ -16453,6 +16631,7 @@ private:
   FunctionInfo *proofInfo = nullptr;
   DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
+  DenseMap<const AllocaInst *, bool> stackCaptures;
   DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
   DenseMap<const Instruction *, bool> renewing; // renews, per lifetime.start
   DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <numeric>
 #include <map>
+#include <mutex>
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
@@ -16,9 +17,89 @@ using Ref = Terms::Ref;
 
 static const APInt False(1, 0), True(1, 1);
 
+namespace {
+struct LayoutBackend {
+  Terms::LayoutValidator validate;
+  std::vector<Terms *> terms;
+};
+struct LayoutRegistry {
+  std::mutex mutex;
+  std::map<camada::SMTSolver *, LayoutBackend> backends;
+};
+LayoutRegistry &layoutRegistry() {
+  static LayoutRegistry registry;
+  return registry;
+}
+}
+
 Terms::Terms(camada::SMTSolver &s)
     : s(s), nodeCache(NodeCacheSize), bools{Ref(s.mkBool(false)), Ref(s.mkBool(true))},
-      entailPairCache(EntailPairCacheSize) {}
+      entailPairCache(EntailPairCacheSize) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    it->second.terms.push_back(this);
+}
+
+Terms::~Terms() {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+    std::erase(it->second.terms, this);
+}
+
+void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  if (!validate)
+    registry.backends.erase(&s);
+  else
+    registry.backends[&s].validate = std::move(validate);
+}
+
+bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
+  LayoutBackend backend;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    auto it = registry.backends.find(&s);
+    if (it == registry.backends.end()) return false;
+    backend.validate = it->second.validate;
+    for (Terms *t : it->second.terms)
+      if (!t->pendingSeparations.empty() && !t->eagerSeparations)
+        backend.terms.push_back(t);
+  }
+  // A refinement invalidates this model. Recheck before visiting another
+  // term builder sharing the backend.
+  for (Terms *t : backend.terms)
+    if (backend.validate(*t)) return true;
+  return false;
+}
+
+bool Terms::deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd) {
+  if (isFalse(guard)) return true;
+  if (eagerSeparations) return false;
+  {
+    auto &registry = layoutRegistry();
+    std::lock_guard lock(registry.mutex);
+    if (!registry.backends.contains(&s)) return false;
+  }
+  pendingSeparations.push_back({guard, begin, end, otherBegin, otherEnd});
+  ++epoch;
+  return true;
+}
+
+Terms::Ref Terms::separationConstraint(const Separation &p) {
+  return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
+}
+
+void Terms::flushSeparations() {
+  if (eagerSeparations) return;
+  eagerSeparations = true;
+  if (!pendingSeparations.empty()) publishLayout();
+  for (const Separation &p : pendingSeparations)
+    addLayout(separationConstraint(p));
+}
 
 uint32_t Terms::hashKey(const Key &k) {
   auto mix = [](uint64_t x) -> uint64_t {
@@ -231,13 +312,16 @@ Terms::ConstraintMark Terms::markConstraints() {
   // the scope boundary, even if the suffix first observes its address.
   publishLayout();
   s.push();
-  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation};
+  return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
+          pendingSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  pendingSeparations.resize(mark.separations);
+  eagerSeparations = mark.eagerSeparations;
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
     auto key = pinnedSelectOrder.back();
     pinnedSelectOrder.pop_back();

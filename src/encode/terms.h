@@ -112,6 +112,7 @@ public:
     return {};
   }
   explicit Terms(camada::SMTSolver &s);
+  ~Terms();
   Terms(const Terms &) = delete; // its terms point into it
   camada::SMTSolver &solver() { return s; }
   // Adds a global constraint to the solver and advances constraintsEpoch()
@@ -132,6 +133,8 @@ public:
   struct ConstraintMark {
     size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
+    size_t separations;
+    bool eagerSeparations;
   };
   ConstraintMark markConstraints();
   void rollbackConstraints(ConstraintMark mark);
@@ -144,6 +147,19 @@ public:
       layoutBases.insert(base.id());
   }
   void addLayout(Ref constraint);
+  struct Separation {
+    Ref guard, begin, end, otherBegin, otherEnd;
+  };
+  // Backends accepting deferred separations validate every SAT model before
+  // publishing it. Other backends retain eager constraints.
+  using LayoutValidator = std::function<bool(Terms &)>;
+  static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
+  static bool refineSolverLayouts(camada::SMTSolver &);
+  bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
+  llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
+  bool separationsEager() const { return eagerSeparations; }
+  Ref separationConstraint(const Separation &);
+  void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
   void setChainOrder(Ref lit, std::function<void()> release,
@@ -958,6 +974,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
+  std::vector<Separation> pendingSeparations;
+  bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;
 };

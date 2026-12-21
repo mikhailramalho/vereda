@@ -854,7 +854,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, Retry, Exact };
+enum class BaseYield { Fold, History, ResumeMemory, Retry, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -1033,6 +1033,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
+      stepInfo() << "Walking inductive step k = " << k << "\n";
+      outs().flush();
       vereda::util::Stopwatch walkTime;
       // An inner loop may fold past the current depth. When it reaches
       // the next base bound, let the reachable walk catch up. Give the
@@ -1050,7 +1052,15 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       // advance it again. Only a terminal base verdict cancels the step.
       SmallPtrSet<const Instruction *, 16> historical;
       auto onHistory = [&](const Instruction *load) {
-        if (historical.insert(load).second && advanceBase(BaseYield::History))
+        if (!historical.insert(load).second)
+          return;
+        if (std::getenv("VEREDA_TRACE_QUERIES")) {
+          auto loc = vereda::ir::location(*load);
+          stepInfo() << "Historical load site: " << historical.size() << " in "
+                     << loc.function << " line " << loc.line << "\n";
+          outs().flush();
+        }
+        if (advanceBase(BaseYield::History))
           throw BaseFinished{};
       };
       Error e = yieldAt ? state.walk->advance(k, onFold, onHistory) : state.walk->advance(k);
@@ -1063,12 +1073,15 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       }
       stepInfo() << "Inductive step walk time: " << walkTime.elapsed() << " ("
              << state.checks.size() << " checks, " << state.encoder->symbolCount()
-             << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+             << " symbols, " << state.memory->objectCount() << " objects, "
+             << state.memory->historyCount() << " historical objects, peak memory "
+             << vereda::util::peakMemory() << ")\n";
       if (state.transition.missingHistory && !dumpSMTOnly && !dumpSMTToo) {
         stepInfo() << "Inductive step k = " << k << " inconclusive (historical allocation)\n";
         return false;
       }
       if (dumpSMTOnly || dumpSMTToo) {
+        state.terms.flushSeparations();
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
@@ -1602,18 +1615,24 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   // to discard it (#452). Across incremental-BMC bounds, renewing is opt-in.
   bool renewBeforeSolve = !incrementalSolver && (!incrementalBMC || freshSolver);
   progress((state->resumable() ? "Resuming " : "Walking ") + entry);
+  if (std::getenv("VEREDA_TRACE_QUERIES")) {
+    info() << "Base walk bound = " << bound << "\n";
+    outs().flush();
+  }
   vereda::util::Stopwatch walkTime;
   auto &terms = state->terms;
   auto &checks = state->checks;
   auto &trace = state->trace;
   unsigned symbols = 0;
+  size_t objects = 0, historicalObjects = 0;
   // Peak memory after the walk covers the walker and the terms it built;
   // the growth during solving is the solver's search. Printed also for a
   // walk that fails, so its time shows in the log.
   auto walked = [&] {
     info() << "Walk time: " << walkTime.elapsed() << " (" << checks.size()
            << (checks.size() == 1 ? " check, " : " checks, ") << symbols
-           << " symbols, peak memory " << vereda::util::peakMemory() << ")\n";
+           << " symbols, " << objects << " objects, " << historicalObjects
+           << " historical objects, peak memory " << vereda::util::peakMemory() << ")\n";
   };
   {
     auto &enc = *state->encoder;
@@ -1673,6 +1692,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     Error e = state->walk ? state->walk->advance(bound)
                           : vereda::walker::walk(fn, walkOpts, enc, memory, checks, trace);
     symbols = enc.symbolCount();
+    objects = memory.objectCount();
+    historicalObjects = memory.historyCount();
     if (e) {
       walked();
       if (floatInput) {
@@ -1706,6 +1727,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
+    terms.flushSeparations();
     // The checks are assumptions in decide(); here their disjunction is
     // asserted, in a scope of its own, so the script stands alone.
     vereda::encode::Term anyViolated = terms.boolean(false);
@@ -3066,8 +3088,11 @@ static int run(int argc, char **argv) {
                 return false;
               next = walked + kStep;
             }
+            if (reason == BaseYield::ResumeMemory)
+              next = walked + kStep;
             baseHasAdvanced = true;
             const char *phase = reason == BaseYield::Exact ? " before exact inductive solving" :
+                                reason == BaseYield::ResumeMemory ? " before resuming memory induction" :
                                 reason == BaseYield::History ? " during historical read" :
                                 reason == BaseYield::Fold ? " during inductive walk" :
                                                           " between inductive retries";
@@ -3086,6 +3111,19 @@ static int run(int argc, char **argv) {
           // producer choices, but keep each step's rejection history.
           // Leave resumable walks and diagnostic queries alone.
           bool resume = retainedSteps[j] && retainedSteps[j]->resumable();
+          // Summary objects and pointer-set candidates both require
+          // solving over arbitrary memory in the step. When the reachable
+          // prefix has no open safety check, try one more bound before
+          // resuming that work. An open bound still needs the full step.
+          if (resume && !dumpSMTOnly && !dumpSMTToo && walked == depth &&
+              retained && retained->resumable() &&
+              (retainedSteps[j]->memory->historyCount() ||
+               llvm::any_of(stepCandidates[j].list, [](const auto &c) { return c.pointer; })) &&
+              llvm::all_of(retained->checks, [&](const auto &c) {
+                return c.isUnwinding() || c.baseCandidate != SIZE_MAX ||
+                       retained->terms.isFalse(c.violated);
+              }) && advanceBase(BaseYield::ResumeMemory))
+            return *baseResult;
           auto *hints = dumpSMTOnly || dumpSMTToo || linearOnly || resume ? nullptr : &refinements;
           unsigned yieldAt = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
                                  ? nextDoublingBound(walked) : 0;
