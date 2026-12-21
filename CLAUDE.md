@@ -100,10 +100,15 @@ solve time, peak memory and verdict there; `tests.yml` uploads them. `tests/benc
 --clang <clang> --stats <base-dir> <head-dir> <base-bin> <head-bin>` picks the tests
 whose numbers changed between two such runs and measures them again with both binaries
 side by side (`--list <file>` measures a fixed list instead); it fails on a time, memory
-or verdict regression. `tests.yml`'s `bench` job, which starts once `regression` has
-passed on a pull request, takes the base's numbers from the Tests run on main (running
-the base's suite itself when main has none), the head's from `regression`, and comments
-only the tests that got better or worse.
+or verdict regression (time: 1.5x and 2 s more, 4x and 0.5 s more, or 1.15x when
+base takes 10 s or more). `tests.yml`'s `bench` job, which starts once `regression`
+has passed on a pull request, takes the base's numbers from the Tests run on main
+(running the base's suite itself when main has none), the head's from `regression`, and
+comments only the tests that got better or worse. Small steps that each pass add up on main, so
+the `Drift` workflow (`drift.yml`), after each Tests run on main, compares its numbers
+with the main run a week earlier by the same margins (`tests/drift.py <ref-stats>
+<cur-stats> [--ref-root <tree>]`, same verdict and fixture only) and keeps one open
+`perf-drift` issue listing the tests that drifted.
 
 ## Architecture
 

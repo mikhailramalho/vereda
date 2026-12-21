@@ -33,6 +33,10 @@ struct Verdict {
   const checks::Check *check = nullptr; // the first violated check, or the unknown one
   std::string detail;                   // reason, for Unknown
   std::vector<Status> status;           // per check, by index
+  // Some checks were UNSAT only under the chain order (Terms::chainOrder)
+  // and went back to NotChecked: an open cut may advance the bound, but no
+  // claim of safety up to this bound may rest on the verdict.
+  bool deferred = false;
 };
 
 // Incremental mode: asks one solver about individual or disjoined checks,

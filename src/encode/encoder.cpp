@@ -13,6 +13,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/IntrinsicsX86.h>
 #include <llvm/Support/raw_ostream.h>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -1989,14 +1990,16 @@ bool Encoder::intrinsic(CallBase &c) {
     Term a = value(c.getArgOperand(0));
     if (w == 1)
       a = fromBool(a, 1);
-    Term r = t.bv(w, w);
+    unsigned countWidth = std::bit_width(w);
+    Term r = t.bv(w, countWidth);
     bool leading = f->getIntrinsicID() == Intrinsic::ctlz;
     // Later nonzero bits override earlier ones: highest for ctlz, lowest for cttz.
     for (unsigned i = 0; i < w; ++i) {
       unsigned bit = leading ? i : w - 1 - i;
       r = t.ite(t.eq(t.extract(a, bit, bit), t.bv(1, 1)),
-                t.bv(leading ? w - 1 - bit : bit, w), r);
+                t.bv(leading ? w - 1 - bit : bit, countWidth), r);
     }
+    r = resize(r, w, false);
     if (w == 1)
       r = toBool(r);
     // An unchecked poison-producing zero is unconstrained, like other poison.

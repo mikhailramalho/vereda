@@ -152,14 +152,106 @@ static void bufferedLayout(unsigned bits) {
   suffix(false);
 }
 
+// Probe concrete layouts on both sides of every interval boundary. This uses
+// allocation and lazy placement, including conditional existence, rather than
+// rebuilding the separation formula in the test.
+static void separationBoundaries(unsigned bits) {
+  for (bool deferred : {false, true})
+   for (bool conditional : {false, true})
+    for (bool endpoints : {false, true})
+  for (unsigned alignment : {1u, 4u, 16u})
+    for (unsigned size : {0u, 1u, 4u, 17u, 4096u})
+      for (unsigned mode : {0u, 1u, 2u}) {
+        auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+        assert(solver);
+        Terms t(**solver);
+        llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+        vereda::memory::Memory mem(t, dl);
+        mem.deferFreeOrder = deferred;
+        if (endpoints) mem.useEndpointDisjointness();
+        Term present = t.symbol("present", (*solver)->mkBoolSort());
+        bool aObserved = mode != 2, bObserved = mode != 1;
+        mem.observing = aObserved;
+        Term a = mem.address(mem.allocate(t.bv(size, bits), alignment,
+            conditional ? present : t.boolean(true)));
+        mem.observing = bObserved;
+        Term b = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true)));
+        if (deferred) t.releaseChainOrder();
+        for (int64_t delta : {-4112, -4096, -32, -16, -8, -4, 0, 4, 8, 16, 32, 4096, 4112}) {
+          const int64_t base = 65536;
+          bool aligned = (base + delta) % 4 == 0;
+          int64_t aFirst = base - !aObserved;
+          int64_t aLast = base + (aObserved ? (size ? size - 1 : 0) : size);
+          int64_t bFirst = base + delta - !bObserved;
+          int64_t bLast = base + delta + (bObserved ? 3 : 4);
+          bool separate = aLast < bFirst || bLast < aFirst;
+          Term positions = t.land(t.eq(a, t.bv(base, bits)), t.eq(b, t.bv(base + delta, bits)));
+          auto check = [&](Term guard, bool sat) {
+            assert((*solver)->checkSatAssuming({t.solverTerm(guard), t.solverTerm(positions)}) ==
+                   (sat ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+          };
+          check(present, aligned && separate);
+          check(t.lnot(present), aligned && (conditional || separate));
+        }
+      }
+}
+
+// Any aggregation of the hidden chain must reject overlap with every live
+// member while preserving internal gaps and absent rows. Lazy placement is
+// deliberately reversed relative to allocation order.
+static void hiddenChainBoundaries(unsigned bits) {
+  for (bool observedFirst : {false, true})
+   for (bool conditional : {false, true}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.deferFreeOrder = true;
+    Term present = t.symbol("hidden_present", (*solver)->mkBoolSort());
+    Term observed;
+    auto observe = [&] {
+      mem.observing = true;
+      observed = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true)));
+    };
+    if (observedFirst) observe();
+    std::vector<Term> hidden;
+    for (unsigned i = 0; i < 20; ++i)
+      hidden.push_back(mem.allocate(t.bv(8, bits), 4, conditional ? present : t.boolean(true)));
+    Term positions = t.boolean(true);
+    for (unsigned i = 0; i < hidden.size(); ++i) {
+      Term base = mem.address(hidden[conditional ? i : hidden.size() - 1 - i]);
+      positions = t.land(positions, t.eq(base, t.bv(65536 + 64 * i, bits)));
+    }
+    if (!observedFirst) observe();
+    t.releaseChainOrder();
+    for (unsigned i = 0; i < hidden.size(); ++i)
+      for (unsigned delta : {0u, 4u, 8u, 12u, 16u, 32u}) {
+        Term at = t.land(positions, t.eq(observed, t.bv(65536 + 64 * i + delta, bits)));
+        for (bool live : {false, true}) {
+          Term guard = live ? present : t.lnot(present);
+          bool sat = (conditional && !live) || delta > 8;
+          assert((*solver)->checkSatAssuming({t.solverTerm(guard), t.solverTerm(at)}) ==
+                 (sat ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+        }
+      }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 || argc == 3) {
     std::string_view width(argv[1]);
     assert(width == "32" || width == "64");
     unsigned bits = width == "32" ? 32 : 64;
     if (argc == 3) {
-      assert(std::string_view(argv[2]) == "buffer");
-      bufferedLayout(bits);
+      if (std::string_view(argv[2]) == "separation") {
+        separationBoundaries(bits);
+        hiddenChainBoundaries(bits);
+      }
+      else {
+        assert(std::string_view(argv[2]) == "buffer");
+        bufferedLayout(bits);
+      }
     } else {
       addressBoundaries(bits);
     }

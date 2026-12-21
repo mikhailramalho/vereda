@@ -162,6 +162,36 @@ public:
   void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
+  void setChainOrder(Ref lit, std::function<void()> release,
+                     std::function<bool()> shouldDefer = {}) {
+    chainOrderLit = lit;
+    chainOrderRelease = std::move(release);
+    chainOrderNeeded = std::move(shouldDefer);
+  }
+  Ref chainOrder() const { return chainOrderLit; }
+  bool hasDeferredFreeOrder() {
+    if (layoutDelayed || !chainOrderLit || !chainOrderRelease)
+      return false;
+    if (chainOrderNeeded && !chainOrderNeeded()) {
+      releaseChainOrder();
+      return false;
+    }
+    return true;
+  }
+  void releaseChainOrder() {
+    if (chainOrderRelease) {
+      auto fn = std::move(chainOrderRelease);
+      chainOrderRelease = nullptr;
+      chainOrderNeeded = nullptr;
+      fn();
+    }
+  }
+  std::vector<camada::SMTExprRef> withChainOrder(std::initializer_list<camada::SMTExprRef> xs) {
+    std::vector<camada::SMTExprRef> out(xs);
+    if (hasDeferredFreeOrder())
+      out.push_back(solverTerm(chainOrderLit));
+    return out;
+  }
   camada::SMTExprRef queryTerm(Ref root) {
     observeLayout(root);
     return solverTerm(root);
@@ -334,6 +364,12 @@ public:
             const Ref &below, Def inside);
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
+  // Copy a scalar DAG using only the supplied leaf map (also within this solver).
+  // Constants and recorded scalar operations are rebuilt exactly; an unknown
+  // leaf, array, or deferred expression refuses the copy. Memo entries belong
+  // to destination and can be reused across related formulas.
+  Ref copyScalar(Ref e, Terms &destination,
+                 llvm::DenseMap<const void *, Ref> &copies) const;
 
   // Whether guard entails lit by its and/or structure alone: lit is a
   // conjunct of guard, or implied by both sides of a disjunction.
@@ -907,6 +943,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
   bool layoutDelayed = false;
+  Ref chainOrderLit;
+  std::function<void()> chainOrderRelease;
+  std::function<bool()> chainOrderNeeded;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;

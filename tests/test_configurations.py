@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import bench
+import drift
 import run
 
 
@@ -217,6 +218,25 @@ class Configurations(unittest.TestCase):
         self.assertEqual(set(bench.candidates(base, self.stats)),
                          {"suite/new", "suite/unchanged@run2", "suite/slower",
                           "suite/short_slower"})
+
+    def test_long_tests_and_drift(self):
+        def result(wall, verdict="SUCCESSFUL"):
+            return (wall, 0.1, 0.1, 30, verdict)
+        self.assertTrue(bench.slower(12, 12 * 1.2))
+        self.assertFalse(bench.slower(12, 12 * 1.1))
+        self.assertFalse(bench.slower(9, 9 * 1.3))
+        self.test.write_text("// RUN: --unwind 1\n")
+        ref = {"suite/sample": result(12), "suite/gone": result(12)}
+        cur = {"suite/sample": result(12 * 1.2), "suite/gone": result(20)}
+        self.assertEqual(len(drift.drifted(ref, cur, self.root, self.root)), 1)
+        self.assertEqual(drift.drifted(ref, {"suite/sample": result(12 * 1.1)},
+                                       self.root, self.root), [])
+        self.assertEqual(drift.drifted(ref, {"suite/sample": result(20, "FAILED")},
+                                       self.root, self.root), [])
+        other = self.root / "ref"
+        (other / "tests" / "suite").mkdir(parents=True)
+        (other / "tests" / "suite" / "sample.c").write_text("// RUN: --unwind 2\n")
+        self.assertEqual(drift.drifted(ref, cur, other, self.root), [])
 
     def benchmark(self, name):
         base = self.root / "base"
