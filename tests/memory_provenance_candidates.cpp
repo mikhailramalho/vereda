@@ -24,7 +24,7 @@ int main() {
       };
       Term root = allocate(), a = allocate(shape != 3 && shape != 4), b = allocate(shape != 3 && shape != 4);
       Term unrelated = allocate(), privateUnrelated = allocate(false);
-      Term filled = allocate(); // only shape 1's other arm fills with it
+      Term filled = allocate();
       if (shape == 3) {
         mem.own(st, a);
         mem.own(st, b);
@@ -42,11 +42,12 @@ int main() {
       if (shape == 1)
         array = t.ite(t.symbol("choice", (*solver)->mkBoolSort()), array,
                       t.constArray(indexSort, mem.object(filled)));
-      // A long explained tail retains private IDs without an exposed-only
-      // fallback. An unexplained tail still includes exposed objects.
+      // On a cold miss the long prefix must contribute its own ID and
+      // still reach both private IDs in shape 4. Only the unexplained
+      // base in shape 5 needs the exposed-object fallback.
       if (shape >= 4)
-        for (unsigned i = 2; i < 300; ++i)
-          array = t.store(array, t.bv(i, bits), mem.object(a));
+        for (unsigned i = 2; i < (shape == 4 ? 65536u : 300u); ++i)
+          array = t.store(array, t.bv(i, bits), mem.object(filled));
       Term provenance = t.select(array, index);
       uint64_t rootId = t.constant(mem.object(root))->getZExtValue();
       uint64_t unrelatedId = t.constant(mem.object(unrelated))->getZExtValue();
@@ -66,7 +67,7 @@ int main() {
         Term changed = t.lnot(t.eq(mem.load(st, target, byte), t.bv(old, 8)));
         assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
       }
-      if (shape == 1) {
+      if (shape == 1 || shape == 4) {
         Term changed = t.lnot(t.eq(mem.load(st, filled, byte), t.bv(31, 8)));
         assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
       }
