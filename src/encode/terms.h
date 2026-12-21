@@ -319,6 +319,10 @@ public:
   // first arm's value as the default else arm.
   Ref choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms);
 
+  // Unsigned carry when the sum itself is also constrained. Keep the
+  // adder shared with that sum even if one operand is a constant.
+  Ref addCarry(const Ref &a, const Ref &b);
+
   // Whether the operation overflows.
   Ref uaddo(const Ref &a, const Ref &b);
   Ref saddo(const Ref &a, const Ref &b);
@@ -596,7 +600,7 @@ private:
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
-    Not, Ite, UAddO, SAddO, USubO, SSubO, UMulO, SMulO, Select, Store,
+    Not, Ite, UAddO, SAddO, SSubO, UMulO, SMulO, Select, Store,
   };
   struct Node {
     Op op;

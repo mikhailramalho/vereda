@@ -1,5 +1,5 @@
 // A limited early attempt cannot stand in for the final full query at the
-// same capped step depth. The product is safe by induction, not folding.
+// same capped step depth. The variable divisor keeps the step nonlinear.
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 3 --max-inductive-step 1
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 3 --max-inductive-step 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

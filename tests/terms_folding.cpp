@@ -33,6 +33,7 @@ int main() {
     auto sx = t.solverTerm(x), sy = t.solverTerm(y);
 
     // usubo(x, y) == ult(x, y)
+    assert(t.usubo(x, y) == t.ult(x, y));
     equiv("usubo_xy", w, -1, t.usubo(x, y), s.mkBVUSubOverflow(sx, sy));
     // ssubo(x, x) == false
     assert(t.isFalse(t.ssubo(x, x)));
@@ -43,6 +44,7 @@ int main() {
       APInt ap(w, cv);
       Term c = t.bv(ap);
       auto sc = t.solverTerm(c);
+      equiv("addCarry", w, cv, t.addCarry(x, c), s.mkBVUAddOverflow(sx, sc));
       equiv("ov_L46", w, (int64_t)cv, t.uaddo(x, c), s.mkBVUAddOverflow(sx, sc));
       equiv("ov_L47", w, (int64_t)cv, t.uaddo(c, x), s.mkBVUAddOverflow(sc, sx));
       equiv("ext_L48", 8, cv, t.saddo(x, c), s.mkBVSAddOverflow(sx, sc));

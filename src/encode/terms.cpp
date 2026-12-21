@@ -1094,7 +1094,6 @@ camada::SMTExprRef Terms::build(const Node &n) {
   case Op::Ite: return s.mkIte(a, b, c);
   case Op::UAddO: return s.mkBVUAddOverflow(a, b);
   case Op::SAddO: return s.mkBVSAddOverflow(a, b);
-  case Op::USubO: return s.mkBVUSubOverflow(a, b);
   case Op::SSubO: return s.mkBVSSubOverflow(a, b);
   case Op::UMulO: return s.mkBVUMulOverflow(a, b);
   case Op::SMulO: return s.mkBVSMulOverflow(a, b);
@@ -2893,6 +2892,12 @@ Ref Terms::choose(llvm::ArrayRef<std::pair<Ref, Ref>> arms) {
   return r;
 }
 
+Ref Terms::addCarry(const Ref &a, const Ref &b) {
+  bool o;
+  FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  return makeComm(Op::UAddO, a, b);
+}
+
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
@@ -3325,7 +3330,6 @@ Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {
   case Op::Ite: return ite(a, b, c);
   case Op::UAddO: return uaddo(a, b);
   case Op::SAddO: return saddo(a, b);
-  case Op::USubO: return usubo(a, b);
   case Op::SSubO: return ssubo(a, b);
   case Op::UMulO: return umulo(a, b);
   case Op::SMulO: return smulo(a, b);
@@ -4051,8 +4055,8 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
     return; // Disequality alone has no direction.
   }
   bool sign = n.op == Op::Slt || n.op == Op::Sle;
-  bool strict = n.op == Op::Ult || n.op == Op::Slt || n.op == Op::USubO;
-  if (!sign && n.op != Op::Ult && n.op != Op::Ule && n.op != Op::USubO)
+  bool strict = n.op == Op::Ult || n.op == Op::Slt;
+  if (!sign && n.op != Op::Ult && n.op != Op::Ule)
     return;
   // !(a < b) means b <= a; !(a <= b) means b < a.
   edge(sign ? relations.signedEdges : relations.unsignedEdges,
@@ -4113,8 +4117,8 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
     return -1;
   }
   bool sign = n->op == Op::Slt || n->op == Op::Sle;
-  bool strict = n->op == Op::Ult || n->op == Op::Slt || n->op == Op::USubO;
-  if (!sign && n->op != Op::Ult && n->op != Op::Ule && n->op != Op::USubO)
+  bool strict = n->op == Op::Ult || n->op == Op::Slt;
+  if (!sign && n->op != Op::Ult && n->op != Op::Ule)
     return -1;
   const auto &edges = sign ? relations.signedEdges : relations.unsignedEdges;
   if (reaches(edges, n->a, n->b, strict))
@@ -4196,8 +4200,6 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
       restrict(sle(a, b), SLess | Equal);
       restrict(slt(b, a), SGreater);
       restrict(sle(b, a), SGreater | Equal);
-      restrict(usubo(a, b), ULess);
-      restrict(usubo(b, a), UGreater);
     }
     return possible ? possible : All;
   };
@@ -4288,25 +4290,14 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
     return -1;
   }
   case Op::UAddO:
-  case Op::USubO:
   case Op::UMulO: { // no overflow when the result's extremes fit
     if (n->op == Op::UAddO)
       if (int d = relation(UGreater); d >= 0)
         return d;
-    // Unsigned borrow is exactly a < b. Reuse the current path's Boolean
-    // facts without resetting this decision's shared work budget.
-    if (n->op == Op::USubO && truth) {
-      if (int d = decided(ult(n->a, n->b), known, truth, depth + 1); d >= 0)
-        return d;
-      if (int d = decided(ule(n->b, n->a), known, truth, depth + 1); d >= 0)
-        return !d;
-    }
     using U = unsigned __int128;
     std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
     if (!x || !y)
       return -1;
-    if (n->op == Op::USubO)
-      return x->lo >= y->hi ? 0 : -1;
     U hi = n->op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi;
     return hi <= umax(n->a.width()) ? 0 : -1;
   }
@@ -4638,7 +4629,6 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
   case Op::Sle:
   case Op::UAddO:
   case Op::SAddO:
-  case Op::USubO:
   case Op::SSubO:
   case Op::UMulO:
   case Op::SMulO:
@@ -4835,7 +4825,6 @@ uint32_t Terms::youngestDecision(const Ref &e) {
     case Op::Sle:
     case Op::UAddO:
     case Op::SAddO:
-    case Op::USubO:
     case Op::SSubO:
     case Op::UMulO:
     case Op::SMulO:
