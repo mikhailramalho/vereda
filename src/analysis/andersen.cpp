@@ -395,7 +395,10 @@ struct PointsTo::Graph {
   void handleOpaqueCall(const CallBase &call) {
     if (call.getType()->isPointerTy())
       markUnknown(value(&call));
-    if (!call.onlyReadsMemory()) {
+    // A pointer-returning readonly/readnone call (e.g. llvm.ptrmask, strchr)
+    // can return an alias of a pointer argument that the caller later stores
+    // through; escape its pointer arguments too.
+    if (!call.onlyReadsMemory() || call.getType()->isPointerTy()) {
       for (const Value *arg : call.args())
         if (arg->getType()->isPointerTy())
           escapeNode(value(arg));

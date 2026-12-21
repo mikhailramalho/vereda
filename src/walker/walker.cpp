@@ -16358,8 +16358,8 @@ private:
   // by the constant object extent and lifetime; the remaining read check
   // is guarded by exactly the prefix for which the C loop reaches it.
   // A missing terminator reaches the same one-past-object read check.
-  bool isHistoricalStringSummaryCall(const CallBase &c, const Function &callee) const {
-    if (!ir::hasLibrarySemantics(callee) || c.hasOperandBundles())
+  bool isHistoricalStringSummaryCall(const CallBase &c, const Function &callee) {
+    if (accessChecked() || !ir::hasLibrarySemantics(callee) || c.hasOperandBundles())
       return false;
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.isByValArgument(i))
@@ -16417,24 +16417,6 @@ private:
     Type *i8 = Type::getInt8Ty(ctx);
     StringRef lib = ir::libraryName(callee);
     Term p0 = enc.value(c.getArgOperand(0));
-
-    if (accessChecked()) {
-      Term nonzero = t.boolean(true);
-      if (lib == "memchr" || lib == "strncmp" || lib == "memcmp" || lib == "bcmp") {
-        Term n = enc.value(c.getArgOperand(2));
-        nonzero = t.lnot(t.eq(n, t.bv(0, n.width())));
-      } else if (lib == "strnlen") {
-        Term n = enc.value(c.getArgOperand(1));
-        nonzero = t.lnot(t.eq(n, t.bv(0, n.width())));
-      }
-      Term checkGuard = t.land(guard, nonzero);
-      if (!t.isFalse(checkGuard)) {
-        accessChecks(c, checkGuard, p0, i8, st);
-        if (lib == "strstr" || lib == "strcmp" || lib == "strncmp" ||
-            lib == "memcmp" || lib == "bcmp")
-          accessChecks(c, checkGuard, enc.value(c.getArgOperand(1)), i8, st);
-      }
-    }
 
     Term histResult;
     if (lib == "strchr" || lib == "strrchr" || lib == "strstr" || lib == "memchr") {
