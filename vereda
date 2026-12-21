@@ -973,15 +973,6 @@ def main():
     flags = ["-m32"] * args.m32 + ["-m64"] * args.m64 + ["-ffp-contract=off"]
     if args.std is not None:
         flags.append("-std=" + args.std)
-    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selection.add_argument("--property")
-    selected, _ = selection.parse_known_args(rest)
-    # Without a check flag, a property still gets the clang checks it needs;
-    # IR and Rust inputs carry their own.
-    inputs = [a for a in rest if a.endswith(SOURCE_EXTS + IR_EXTS)]
-    if not checks and inputs and all(a.endswith((".c", ".i")) for a in inputs):
-        if selected.property == "no-overflow":
-            sanitize.update(("signed-integer-overflow", "shift"))
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial

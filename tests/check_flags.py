@@ -83,8 +83,8 @@ with tempfile.TemporaryDirectory() as directory:
             (["--property", "unreach-call", "--ub-shift-check"], "reach-error, unwinding-assertions"),
             (["--property", "valid-free"], "unwinding-assertions, valid-free"),
             (["--property-file", str(overflow)], "unwinding-assertions, shift, signed-overflow"),
-            (["--property", "no-overflow"], "unwinding-assertions, shift, signed-overflow"),
-            (["--property", "no-overflow", "--ub-shift-check=false"], "unwinding-assertions"),
+            # The property only selects failures; check flags add checks.
+            (["--property", "no-overflow"], "unwinding-assertions"),
             (["--property", "termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],
