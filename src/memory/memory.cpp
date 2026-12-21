@@ -5567,8 +5567,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // for it. An object's own arrays may choose the shared ones on one side
   // of a join, which the first walk has seen already (when walked under true).
   // Propagate branch conditions and overwritten-key sets topologically across
-  // the unified choice + provBelow DAG so each (array, source, dest, byOffset)
-  // state is visited at most once even when memcpy/joins create diamond graphs
+  // the unified choice + provBelow DAG so each array/source/destination state
+  // (including its indexing and snapshot mode) is visited once through diamonds
   // of provBelow edges (#2245).
   constexpr uint64_t NoObj = UINT64_MAX;
   struct WalkKey {
@@ -5576,6 +5576,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     uint64_t source;
     uint64_t dest;
     bool byOffset;
+    bool copySource = false;
     bool operator==(const WalkKey &) const = default;
   };
   struct WalkKeyInfo {
@@ -5588,7 +5589,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     static unsigned getHashValue(const WalkKey &k) {
       uint64_t h = reinterpret_cast<uintptr_t>(k.array);
       h ^= (k.source * 0x9e3779b97f4a7c15ULL) ^ (k.dest * 0xbf58476d1ce4e5b9ULL) ^
-           (k.byOffset ? 0x94d049bb133111ebULL : 0ULL);
+           (k.byOffset ? 0x94d049bb133111ebULL : 0ULL) ^
+           (k.copySource ? 0x517cc1b727220a95ULL : 0ULL);
       h ^= h >> 30;
       h *= 0xbf58476d1ce4e5b9ULL;
       h ^= h >> 27;
@@ -5604,9 +5606,12 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       it->second = static_cast<int8_t>(side(c));
     return it->second;
   };
+  // Use the same edge policy when counting parents and delivering paths.
+  // Otherwise a disabled edge can strand a node in the topological walk.
+  auto skipSpeculative = [&](const ProvEdge &pe) { return exact && pe.speculative; };
   auto runWalk = [&](llvm::ArrayRef<std::pair<Term, WalkKey>> roots) {
     auto skip = [&](const WalkKey &k) {
-      return k.dest != NoObj && k.source == k.dest && shared.count(k.array);
+      return !k.copySource && k.dest != NoObj && k.source == k.dest && shared.count(k.array);
     };
     llvm::DenseMap<WalkKey, unsigned, WalkKeyInfo> parents;
     llvm::DenseMap<WalkKey, Term, WalkKeyInfo> terms;
@@ -5620,25 +5625,25 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto forEachChild = [&](const WalkKey &u, const Term &e, auto &&fn) {
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
-        fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
+        fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset, u.copySource});
       } else if (t.choice(e, c, a, v)) {
         int pick = pickOf(c);
         if (pick >= 0) {
           const Term &live = pick ? a : v;
-          fn(live, WalkKey{live.id(), u.source, u.dest, u.byOffset});
+          fn(live, WalkKey{live.id(), u.source, u.dest, u.byOffset, u.copySource});
         } else {
-          fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset});
-          fn(v, WalkKey{v.id(), u.source, u.dest, u.byOffset});
+          fn(a, WalkKey{a.id(), u.source, u.dest, u.byOffset, u.copySource});
+          fn(v, WalkKey{v.id(), u.source, u.dest, u.byOffset, u.copySource});
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
         for (const ProvEdge &pe : it->second.second) {
-          if (exact && pe.speculative)
+          if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            fn(pe.array, WalkKey{pe.array.id(), u.source, u.dest, u.byOffset});
+            fn(pe.array, WalkKey{pe.array.id(), u.source, u.dest, u.byOffset, u.copySource});
           } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
             uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
-            fn(pe.array, WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset});
+            fn(pe.array, WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset, true});
           }
         }
       }
@@ -5708,7 +5713,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         w = std::move(wIt->second);
         written.erase(wIt);
       }
-      if (u.dest == NoObj && t.isTrue(path))
+      if (!u.copySource && u.dest == NoObj && t.isTrue(path))
         shared.insert(e.id());
       if (Term f = t.filledWith(e)) {
         if (t.isFalse(path))
@@ -5723,15 +5728,21 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       }
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
-        // A byte known at a constant key is newer than every store to
-        // it in the arrays: those stores no longer hold a pointer (#764).
+        // Current known bytes replace stores only in the root arrays (#764).
+        // A copy source is a historical snapshot, even for a self-copy;
+        // stores to either object after the copy cannot filter it (#2300).
         bool isReplaced = w.count(i.id());
         if (!t.isFalse(path)) {
           std::optional<Key> k = u.byOffset ? std::nullopt : key(i);
           if (const APInt *off = u.byOffset ? t.constant(i) : nullptr)
             k = Key{u.dest, off->getZExtValue()};
+          // Copy edges retain the old destination array for bytes outside the
+          // range. Resolve constant root keys in current memory so an old
+          // pointer inside the overwritten range cannot keep an allocation alive.
+          if (!u.copySource && k && !st.known.find(*k))
+            v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-              !isReplaced && !(k && st.known.find(*k))) {
+              !isReplaced && !(!u.copySource && k && st.known.find(*k))) {
             if (u.byOffset) {
               add(u.dest, v, Term(), path);
             } else if (u.source != NoObj && u.dest != NoObj) {
@@ -5745,10 +5756,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!isReplaced && w.size() < MaxOverwritten)
             w.insert(i.id());
         }
-        deliver(WalkKey{a.id(), u.source, u.dest, u.byOffset}, path, w, false);
+        deliver(WalkKey{a.id(), u.source, u.dest, u.byOffset, u.copySource}, path, w, false);
       } else if (t.choice(e, c, a, v)) {
-        WalkKey ka{a.id(), u.source, u.dest, u.byOffset};
-        WalkKey kv{v.id(), u.source, u.dest, u.byOffset};
+        WalkKey ka{a.id(), u.source, u.dest, u.byOffset, u.copySource};
+        WalkKey kv{v.id(), u.source, u.dest, u.byOffset, u.copySource};
         int pick = pickOf(c);
         if (pick >= 0) {
           deliver(pick ? ka : kv, path, w, false);
@@ -5764,13 +5775,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           // The header alphabet is a may-set for call effects. A
           // guessed edge does not show that any byte keeps a heap
           // allocation alive. Drop it from the leak proof entirely.
-          if (exact && pe.speculative)
+          if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(WalkKey{pe.array.id(), u.source, u.dest, u.byOffset}, path, w, true);
+            deliver(WalkKey{pe.array.id(), u.source, u.dest, u.byOffset, u.copySource}, path, w, true);
           } else if (u.source == NoObj || !pe.toObject || *pe.toObject == u.source) {
             uint64_t nextDest = u.dest != NoObj ? u.dest : (pe.toObject ? *pe.toObject : NoObj);
-            deliver(WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset}, path, w, true);
+            deliver(WalkKey{pe.array.id(), *pe.fromObject, nextDest, pe.byOffset, true}, path, w, true);
           }
         }
       } else if (!t.isFalse(path)) {
