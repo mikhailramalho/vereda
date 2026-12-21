@@ -5591,9 +5591,8 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
       havocObject(st, x, prov);
       continue;
     }
-    if (!owned.count(x) && !shifts.lookup(x) && !fieldStorage.count(x) && !trackInit) {
-      flushObject(st, x);
-      st.known.eraseObject(x);
+    if (!owned.count(x) && !shifts.lookup(x) && !fieldStorage.count(x) && !trackInit &&
+        st.known.objectSize(x) == 0) {
       const State::Cell *existing = st.separate.find({x, 0});
       State::Cell oldCell = existing ? *existing : State::Cell{st.data, st.prov};
       std::string id = std::to_string(fresh++);
