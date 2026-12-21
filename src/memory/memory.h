@@ -797,11 +797,6 @@ private:
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
   encode::Term firstHigh, emptyHigh; // first high ordinary base and whether absent
-  encode::Term observedBases();
-  encode::Term obsBaseOwner;
-  size_t obsBaseCount = 0;
-  size_t obsBaseStored = 0;
-  size_t obsExposedCount = 0;
   // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
   // Shared with Terms so deferred free-order release survives Memory reset before solving.
   std::shared_ptr<FreeOrderState> freeOrder = std::make_shared<FreeOrderState>();

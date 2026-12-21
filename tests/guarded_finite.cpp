@@ -146,9 +146,10 @@ exit:
   };
   assert(!walk.advance(1));
   if (budget) {
-    // Four backedges require five header visits. A nested loop can use
-    // the remaining budget before the outer loop reaches its final test.
-    bool complete = !hard && !nested && budget > rounds;
+    // The first symbolic check needs exact-count eligibility. Once it is
+    // available, constant inner rounds do not spend iteration units. The
+    // explicit bound and ineligible exact-count cases still retain their cuts.
+    bool complete = !hard && budget > rounds;
     verify(complete, !complete);
     if (!hard && !complete) {
       assert(!walk.advance(rounds + 1));

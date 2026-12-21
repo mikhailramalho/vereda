@@ -3,6 +3,7 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // The inner loop is bounded. Its state is written across outer iterations.
+extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_error(void);
 static unsigned value;
 int main(void) {
@@ -12,7 +13,7 @@ int main(void) {
     ++value;
   }
     if (value % 2 != 0) __VERIFIER_error();
-    ++outer;
+    if (__VERIFIER_nondet_uint()) ++outer;
   }
   if (outer != 300) __VERIFIER_error();
 }

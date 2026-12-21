@@ -78,6 +78,62 @@ void Terms::memoInsert(uint32_t idx, uint32_t h) {
   ++memoCount;
 }
 
+bool Terms::isLiteral(const Ref &value) const {
+  if (!value)
+    return false;
+  if (constant(value))
+    return true;
+  if (value.deferred())
+    return false;
+  auto kind = value.ref()->getKind();
+  return kind == camada::SMTExprKind::BoolConst || kind == camada::SMTExprKind::BVConst ||
+         kind == camada::SMTExprKind::FPConst || kind == camada::SMTExprKind::IntConst ||
+         kind == camada::SMTExprKind::RealConst || kind == camada::SMTExprKind::RMConst;
+}
+
+size_t Terms::chargeGrowth(const Ref &value, llvm::DenseSet<uint64_t> &seen,
+                           size_t limit, bool countUse, bool symbolsCharged) const {
+  if (!limit)
+    return 0;
+  llvm::SmallVector<Ref, 16> work{value};
+  size_t cost = 0;
+  while (!work.empty()) {
+    Ref next = work.pop_back_val();
+    if (!next || isLiteral(next))
+      continue;
+    // Use walk-local ordinals. Memo nodes, native solver wrappers and local
+    // deferred slices all stay alive in their arenas for this entire walk.
+    auto entry = nodes.find(next.id());
+    auto symbol = symbols.find(next.id());
+    std::optional<uint64_t> identity;
+    if (entry != nodes.end())
+      identity = uint64_t(entry->second.idx) << 2;
+    else if (symbol != symbols.end())
+      identity = (uint64_t(symbol->second.order) << 2) | 1;
+    else {
+      auto [it, inserted] = growthOrdinals.try_emplace(next.id(), growthOrdinals.size());
+      identity = (it->second << 2) | 2;
+    }
+    if (!seen.insert(*identity).second) {
+      // A retained scalar observation still costs one reference when its
+      // dependencies were already charged by an earlier instruction.
+      if (!cost && countUse)
+        ++cost;
+      continue;
+    }
+    if (symbolsCharged && symbol != symbols.end())
+      continue;
+    if (++cost >= limit)
+      return cost;
+    if (const Node *n = node(next)) {
+      work.push_back(n->a);
+      work.push_back(n->b);
+      work.push_back(n->c);
+    }
+  }
+  return cost;
+}
+
 const APInt *Terms::constant(const Ref &e) const {
   if (const Term::Constant *c = e.entry())
     return &c->value;
@@ -288,6 +344,7 @@ void Terms::releaseWalkTables() {
   decltype(sranges)().swap(sranges);
   decltype(zeroBits)().swap(zeroBits);
   decltype(freeOf)().swap(freeOf);
+  freeOfEntries = 0;
   decltype(polynomialVariables)().swap(polynomialVariables);
   walkDone = true;
 }
@@ -3249,7 +3306,7 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
       continue;
     stack.pop_back();
     if (now[0] == kids[0] && now[1] == kids[1] && now[2] == kids[2])
-      same.insert(x.id());
+      freeOfEntries += same.insert(x.id()).second;
     else
       done.try_emplace(x.id(), rebuild(n, now[0], now[1], now[2]));
   }

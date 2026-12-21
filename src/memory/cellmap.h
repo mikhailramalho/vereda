@@ -27,6 +27,8 @@ public:
   using Key = std::pair<uint64_t, uint64_t>;
 
   size_t size() const { return root ? nodeSize(root.get()) : 0; }
+  // Nodes still retained by any map or snapshot, counted once despite sharing.
+  static uint64_t liveNodeCount() { return liveNodes; }
   bool same(const Trie &o) const { return root == o.root; }
   // The lowest object id, without visiting its bytes.
   std::optional<uint64_t> firstObject() const {
@@ -65,6 +67,11 @@ public:
   template <class F> void forObject(uint64_t o, F &&f) const {
     range(root.get(), pack({o, 0}), pack({o, ~uint64_t(0)}), f);
   }
+  // f(key, cell) for an inclusive byte range, skipping unrelated subtrees.
+  template <class F> void forRange(uint64_t o, uint64_t lo, uint64_t hi, F &&f) const {
+    if (lo <= hi)
+      range(root.get(), pack({o, lo}), pack({o, hi}), f);
+  }
   // f(key, a's cell or null, b's cell or null) once for each key whose cells
   // differ, skipping subtrees a and b share.
   template <class F> static void diff(const Trie &a, const Trie &b, F &&f) {
@@ -78,6 +85,7 @@ public:
   }
 
 private:
+  inline static uint64_t liveNodes = 0;
   using U = unsigned __int128;
   static constexpr uint8_t LeafBit = 255;
 
@@ -88,7 +96,10 @@ private:
     mutable uint32_t refs = 1;
     uint8_t bitPos; // LeafBit for a leaf; 0..127 for a branch's distinguishing bit
     uint64_t prefixHi, prefixLo;
-    Node(uint8_t b, U p) : bitPos(b), prefixHi(uint64_t(p >> 64)), prefixLo(uint64_t(p)) {}
+    Node(uint8_t b, U p) : bitPos(b), prefixHi(uint64_t(p >> 64)), prefixLo(uint64_t(p)) {
+      ++liveNodes;
+    }
+    ~Node() { --liveNodes; }
     bool isBranch() const { return bitPos != LeafBit; }
     U prefix() const { return (U(prefixHi) << 64) | prefixLo; }
     U bit() const { return U(1) << bitPos; }

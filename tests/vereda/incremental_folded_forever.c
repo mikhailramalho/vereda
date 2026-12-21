@@ -1,6 +1,6 @@
-// A loop whose exit test folds to staying in, forever, is still cut: it
-// unrolls past the bound only up to the largest bound, and incremental BMC
-// raises the bound to --max-k-step and gives up as it did before (#1325).
+// A loop whose exit test folds to staying in forever keeps a reachable
+// unwinding obligation. BMC raises the bound to --max-k-step and gives
+// up (#1325).
 // --multi-property skips the invariant-load proof, which would show the
 // error call unreachable (g is never written) and answer at once (#1981).
 // RUN: --property-file %S/properties/unreach-call.prp --max-k-step 20 --multi-property -m32

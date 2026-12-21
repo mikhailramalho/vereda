@@ -1,6 +1,7 @@
 """Exercise the YAML/clang boundary and report each claim independently."""
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,13 @@ command = [sys.executable, frontend, "--bin", binary, "--clang", clang, width,
 
 
 def check(program, claims, *messages, status=0, induction=True, column=3, absent=()):
+    # Keep an unresolved exit so imported candidates and induction are
+    # exercised with the default folding budget.
+    program = program.replace("int main(void) {",
+        "extern unsigned __VERIFIER_nondet_uint(void); int main(void) {")
+    program = re.sub(r"\b([ij]) < (100|101|12|LIMIT)\b",
+                     r"(\1 < \2 && __VERIFIER_nondet_uint())", program)
+    program = program.replace("MORE(i) &&", "MORE(i) && __VERIFIER_nondet_uint() &&")
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         (root / "main.c").write_text(program)

@@ -312,8 +312,8 @@
   {
     "name": "candidate-condition-invariant",
     "file": "src/walker/walker.cpp",
-    "anchor": "        if (!v || !v->getType()->isIntegerTy(w) || !l->isLoopInvariant(v))",
-    "replacement": "        if (!v || !v->getType()->isIntegerTy(w))",
+    "anchor": "        if (!l->isLoopInvariant(v)) return false;",
+    "replacement": "        if (false) return false;",
     "test": "tests/vereda/kinduction_sequential_drop_false.c"
   },
   {
