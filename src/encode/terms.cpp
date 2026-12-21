@@ -2008,6 +2008,9 @@ Ref Terms::shl(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
     FOLD2(bv(ca->shl(*cb)))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return shl(x, y); }))
+      return r;
+    if (ca && ca->isZero()) return a;
     if (cb && cb->isZero()) return a;
     if (!cb) return make({Op::Shl, a, b});
     unsigned w = a.width();
@@ -2025,10 +2028,13 @@ Ref Terms::lshr(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
     FOLD2(bv(ca->lshr(*cb)))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return lshr(x, y); }))
+      return r;
+    if (ca && ca->isZero()) return a;
     if (cb && cb->isZero()) return a;
     if (!cb) return make({Op::LShr, a, b});
     unsigned w = a.width();
-    if (cb->uge(w)) return bv(0, w);
+    if (cb->uge(w) || cb->uge(unsignedBits(a))) return bv(0, w);
     const Node *n = node(a);
     // Adding a byte displacement below an aligned element cannot carry
     // into the element index, including when the address wraps modulo 2^w.
@@ -2056,6 +2062,9 @@ Ref Terms::lshr(const Ref &a0, const Ref &b0) {
       if (scale && scale->isPowerOf2() && scale->logBase2() == shift)
         return zext(extract(base, w - shift - 1, 0), shift);
     }
+    if (n && n->op == Op::Shl)
+      if (const APInt *s1 = constant(n->b); s1 && s1->ult(w) && s1->getZExtValue() == shift)
+        return zext(extract(n->a, w - shift - 1, 0), shift);
     const APInt *c1 = n && n->op == Op::LShr ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::LShr, a, b});
     b = bv(*c1 + *cb);
@@ -2069,6 +2078,9 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
     FOLD2(bv(ca->ashr(*cb)))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return ashr(x, y); }))
+      return r;
+    if (ca && (ca->isZero() || ca->isAllOnes())) return a;
     if (cb && cb->isZero()) return a;
     if (!cb) return make({Op::AShr, a, b});
     unsigned w = a.width();
@@ -2118,10 +2130,19 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (cb && cb->isAllOnes()) return a;
     if (ca && ca->isAllOnes()) return b;
     if (a == b) return a;
+    if (const Node *na = node(a); na && na->op == Op::BVNot && na->a == b)
+      return bv(0, a.width());
+    if (const Node *nb = node(b); nb && nb->op == Op::BVNot && nb->a == a)
+      return bv(0, a.width());
     if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
       continue;
     if (const APInt *mask = ca ? ca : cb) {
       const Ref &x = ca ? b : a;
+      unsigned z = zeros(x);
+      if (mask->getActiveBits() <= z)
+        return bv(0, a.width());
+      if ((~*mask).getActiveBits() <= z)
+        return x;
       const Node *n = node(x);
       // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
       // zext(e) are zero: a mask after a mask still folds (#708).
@@ -2150,6 +2171,10 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
     if (a == b) return a;
+    if (const Node *na = node(a); na && na->op == Op::BVNot && na->a == b)
+      return bv(APInt::getAllOnes(a.width()));
+    if (const Node *nb = node(b); nb && nb->op == Op::BVNot && nb->a == a)
+      return bv(APInt::getAllOnes(a.width()));
     if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
       return makeComm(Op::BVOr, a, b);
   }
@@ -2158,6 +2183,8 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
     FOLD2(bv(*ca ^ *cb))
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return bvxor(x, y); }))
+      return r;
     if (cb && cb->isZero()) return a;
     if (ca && ca->isZero()) return b;
     if (cb)
@@ -2173,6 +2200,10 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
         continue;
       }
     if (a == b) return bv(0, a.width());
+    if (const Node *na = node(a); na && na->op == Op::BVNot && na->a == b)
+      return bv(APInt::getAllOnes(a.width()));
+    if (const Node *nb = node(b); nb && nb->op == Op::BVNot && nb->a == a)
+      return bv(APInt::getAllOnes(a.width()));
     if (regroup(Op::BVXor, a, b, [](const APInt &x, const APInt &y) { return x ^ y; }))
       continue;
     if (cb && cb->isAllOnes()) return bvnot(a);
@@ -2182,6 +2213,8 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
 }
 Ref Terms::bvnot(const Ref &a) {
   if (const APInt *ca = constant(a)) return bv(~*ca);
+  if (Ref r = lift(a, [this](const Ref &x) { return bvnot(x); }))
+    return r;
   if (const Node *n = node(a); n && n->op == Op::BVNot) return n->a;
   return make({Op::BVNot, a});
 }
@@ -2321,10 +2354,53 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
         return {};
       }
       case Op::ZExt:
+        if (h < n->a.width()) {
+          e = n->a;
+          continue;
+        }
+        if (l >= n->a.width()) {
+          Ref v = bv(0, h - l + 1);
+          if (!found)
+            found = v;
+          else if (found != v)
+            return {};
+          break;
+        }
+        return {};
       case Op::SExt:
         if (h < n->a.width()) {
           e = n->a;
           continue;
+        }
+        return {};
+      case Op::LShr:
+        if (const APInt *c = constant(n->b); c && c->ult(e.width())) {
+          unsigned s = c->getZExtValue();
+          if (l >= e.width() - s) {
+            Ref v = bv(0, h - l + 1);
+            if (!found)
+              found = v;
+            else if (found != v)
+              return {};
+            break;
+          }
+          if (h < e.width() - s) {
+            h += s;
+            l += s;
+            e = n->a;
+            continue;
+          }
+        }
+        return {};
+      case Op::Shl:
+        if (const APInt *c = constant(n->b); c && c->ult(e.width())) {
+          unsigned s = c->getZExtValue();
+          if (l >= s) {
+            h -= s;
+            l -= s;
+            e = n->a;
+            continue;
+          }
         }
         return {};
       default:
@@ -2415,10 +2491,43 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         break;
       }
       case Op::ZExt:
+        if (hi < n->a.width()) {
+          a = n->a;
+          continue;
+        }
+        if (lo >= n->a.width())
+          return bv(0, hi - lo + 1);
+        break;
       case Op::SExt:
         if (hi < n->a.width()) {
           a = n->a;
           continue;
+        }
+        if (lo >= n->a.width())
+          return sext(extract(n->a, n->a.width() - 1, n->a.width() - 1), hi - lo);
+        break;
+      case Op::LShr:
+        if (const APInt *c = constant(n->b); c && c->ult(a.width())) {
+          unsigned s = c->getZExtValue();
+          if (lo >= a.width() - s)
+            return bv(0, hi - lo + 1);
+          if (hi < a.width() - s) {
+            hi += s;
+            lo += s;
+            a = n->a;
+            continue;
+          }
+        }
+        break;
+      case Op::Shl:
+        if (const APInt *c = constant(n->b); c && c->ult(a.width())) {
+          unsigned s = c->getZExtValue();
+          if (lo >= s) {
+            hi -= s;
+            lo -= s;
+            a = n->a;
+            continue;
+          }
         }
         break;
       default:
@@ -2594,6 +2703,11 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
   if (a.isBool()) {
     if (ca) return ca->isOne() ? b : lnot(b);
     if (cb) return cb->isOne() ? a : lnot(a);
+    const Node *na = node(a), *nb = node(b);
+    if (negates(a, b, nb))
+      return boolean(false);
+    if (na && nb && na->op == Op::Not && nb->op == Op::Not)
+      return eq(na->a, nb->a);
   } else if ((ca || cb) && eqConcatDepth < MaxFoldDepth) {
     // A constant against a concat compares part by part, so a pointer to a
     // known object is never equal to null or to another object's pointer.
@@ -2833,6 +2947,8 @@ Ref Terms::land(const Ref &a, const Ref &b) {
     // false, which prunes the edge while it is walked.
     if (int k = settles(lhs, rhs))
       return k > 0 ? lhs : boolean(false);
+    if (int k = settles(rhs, lhs))
+      return k > 0 ? rhs : boolean(false);
     if (excludesChoice(lhs, rhs) || excludesChoice(rhs, lhs))
       return boolean(false);
     return make({Op::And, lhs, rhs});
@@ -3014,6 +3130,7 @@ Ref Terms::lxor(const Ref &a, const Ref &b) {
   if (ca) return ca->isOne() ? lnot(b) : b;
   if (cb) return cb->isOne() ? lnot(a) : a;
   if (a == b) return boolean(false);
+  if (negates(a, b, node(b))) return boolean(true);
   return makeComm(Op::Xor, a, b);
 }
 
