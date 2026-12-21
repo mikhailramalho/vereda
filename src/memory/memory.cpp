@@ -183,7 +183,39 @@ void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st
     st.exposed.clear();
   }
   auto separate = [&](const LayoutRange &old) {
-    Term disjoint = t.lor(t.ult(r.past, old.base), t.ult(old.past, r.base));
+    Term disjoint;
+    // Both bases are multiples of their common power-of-two alignment.
+    // In alignment units, overlap is one circular interval [-left,right].
+    // Translating it by left makes disjointness a single unsigned test.
+    const APInt *aSize = t.constant(r.size), *bSize = t.constant(old.size);
+    uint64_t alignment = std::min(std::max<uint64_t>(r.align, 1),
+                                  std::max<uint64_t>(old.align, 1));
+    if (aSize && bSize && aSize->getActiveBits() <= 64 && bSize->getActiveBits() <= 64 &&
+        isPowerOf2_64(std::max<uint64_t>(r.align, 1)) &&
+        isPowerOf2_64(std::max<uint64_t>(old.align, 1))) {
+      using U = unsigned __int128;
+      unsigned shift = Log2_64(alignment);
+      if (shift < ptrBits) {
+        U a = aSize->getZExtValue(), b = bSize->getZExtValue();
+        U aEnd = r.observed ? (a ? a - 1 : 0) : a;
+        U bEnd = old.observed ? (b ? b - 1 : 0) : b;
+        U left = (bEnd + !r.observed) / alignment;
+        U right = (aEnd + !old.observed) / alignment;
+        unsigned bits = ptrBits - shift;
+        if (left + right < (U(1) << bits)) {
+          if (!left && !right) {
+            disjoint = t.lnot(t.eq(r.origin, old.origin));
+          } else {
+            Term delta = t.sub(t.extract(old.origin, ptrBits - 1, shift),
+                               t.extract(r.origin, ptrBits - 1, shift));
+            disjoint = t.ugt(t.add(delta, t.bv(uint64_t(left), bits)),
+                             t.bv(uint64_t(left + right), bits));
+          }
+        }
+      }
+    }
+    if (!disjoint)
+      disjoint = t.lor(t.ult(r.past, old.base), t.ult(old.past, r.base));
     t.addLayout(t.implies(t.land(r.active, old.active), disjoint));
   };
   if (r.observed) {
@@ -191,7 +223,7 @@ void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st
   } else {
     for (size_t i : st.exposed) separate(st.pending[i]);
   }
-  LayoutRange next{r.base, r.past, r.active};
+  LayoutRange next = r;
   if (r.observed) st.exposed.push_back(st.pending.size());
   for (const auto &run : st.runs)
     if (run) gap(next, *run);
@@ -250,7 +282,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
       t.addLayout(t.implies(o.exists, layout));
     }
-    // A range runs from its start to its end, inclusive of neither: two
+    // A range includes both its start and its end: two
     // ranges are disjoint when one's end is below the other's start. An
     // observed object spans its own bytes (an empty one keeps one), so two of
     // them may meet at one past; a hidden one adds a byte on each side, which
@@ -263,7 +295,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       Term last = range.observed
           ? t.add(range.base, t.ite(t.eq(range.size, zero), zero, t.sub(range.size, one)))
           : limit;
-      return DeferredRange{start, last, active, range.observed};
+      return DeferredRange{start, last, active, range.base, range.size, range.align, range.observed};
     };
     auto reserve = [&](const Object &range, Term limit) {
       auto r = makeRange(range, limit);
