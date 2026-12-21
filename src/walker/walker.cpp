@@ -3372,13 +3372,7 @@ public:
     }
     resolveKeys();
     collapseMutexSections();
-    // Moving SC constraints after heap reuse can change SAT search even
-    // on small concrete ledgers. Only defer linking for a possible probe.
-    auto probeJoin = threadPointers.empty() ? std::nullopt
-                                           : concurrency::serialEscapeJoin(t, events);
-    concurrency::ScheduleCoverage coverage;
-    if (!probeJoin)
-      coverage = concurrency::sequentiallyConsistent(t, events);
+    auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
@@ -3634,11 +3628,6 @@ public:
         synchronizationInvalid.push_back(t.land(destroy.guard,
             t.land(t.land(wait.guard, same), t.land(t.ult(wait.start, destroy.clock), t.lnot(ended)))));
       }
-    }
-    if (probeJoin) {
-      if (concurrency::serialEscape(t, events, *probeJoin, pointerInvalid))
-        throw Unsupported("invalid shared pointer escape");
-      coverage = concurrency::sequentiallyConsistent(t, events);
     }
     if (opts.deadlockCheck)
       checkDeadlock();

@@ -1,18 +1,13 @@
 // Stage concurrency: SC read-from via source clocks or per-thread memory snapshots.
 #include "concurrency/events.h"
 #include "util/unsupported.h"
-#include <llvm/ADT/ScopeExit.h>
 #include <algorithm>
 #include <bit>
-#include <limits>
-#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace vereda::concurrency {
-static constexpr size_t MaxPairs = 65536;
-
-static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
+ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
   auto events = ledger.events;
   // Cut every concrete access at every access boundary. Between cuts the
   // same instructions touch every byte, so one latest source suffices for
@@ -96,25 +91,15 @@ static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
   // Zero denotes initialization and UINT64_MAX denotes the final state.
   if (clockBits >= 64)
     throw Unsupported("SC clock too wide for slot and rank");
-  // For the serial probe fix the same gaps to one valid assignment.
-  // A worker follows main's prefix and all earlier workers. Main's
-  // suffix follows every worker. No other clock constraints change.
-  size_t index = 0, base = 0, prefix = 0;
+  size_t index = 0, base = 0;
   for (const auto &chain : clocks) {
     size_t foreign = count - chain.steps, ordinal = 0;
-    bool main = &chain == &clocks.front();
-    size_t before = main ? 0 : prefix;
     unsigned bits = std::bit_width(foreign);
     Term previous, rank;
     for (auto [time, slot] : chain.clocks) {
       if (!slot) {
-        if (serialJoin && time == serialJoin) {
-          prefix = ordinal;
-          before = foreign;
-        }
-        Term gap = bits && !serialJoin
-            ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
-            : t.bv(before, bits ? bits : rankBits);
+        Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
+                        : t.bv(0, rankBits);
         if (previous)
           t.addConstraint(t.ule(previous, gap));
         previous = gap;
@@ -124,7 +109,6 @@ static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
       Term clock = slotBits ? t.concat(rank, t.bv(base + slot, slotBits)) : rank;
       t.addConstraint(t.eq(time, t.zext(clock, 64 - clockBits)));
     }
-    if (serialJoin && !main) prefix += chain.steps;
     base += chain.longest;
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
@@ -242,7 +226,6 @@ static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
     const auto &e = events[i];
     if (e.kind != Event::Read && e.kind != Event::Write && e.kind != Event::RMW && e.kind != Event::AtomicGate)
       continue;
-    if (serialJoin && e.memory) continue; // linked in serialEscape
     auto &cell = cellFor(e);
     if (cell.accesses.empty())
       cell.shared = e.memory && !concrete;
@@ -277,6 +260,7 @@ static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
   if (!concrete && memory.contains(nullptr)) {
     const auto &cell = memory.at(nullptr);
     const auto &first = events[cell.accesses.front()];
+    constexpr size_t MaxPairs = 65536;
     size_t reads = 0;
     for (size_t i : cell.accesses)
       reads += events[i].kind != Event::Write;
@@ -479,125 +463,7 @@ static void encodeSC(encode::Terms &t, const Events &ledger, Term serialJoin) {
                 t.land(t.eq(source, t.bv(0, clockBits)), matches(init->value))));
     require(r.guard, t.land(choices, t.ult(source, clock(r.clock))));
   }
-}
-
-ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
-  encodeSC(t, ledger, {});
-  // Rank compression preserves every order. No round or context cap.
+  // Rank compression above preserves every order. No round or context cap.
   return ScheduleCoverage::Complete;
-}
-
-std::optional<size_t> serialEscapeJoin(encode::Terms &t, const Events &ledger) {
-  const auto &events = ledger.events;
-  if (!t.solver().supports(camada::SolverFeature::Timeouts))
-    return std::nullopt;
-  size_t join = events.size(), reads = 0, writes = 0;
-  size_t loads = 0, stores = 0;
-  bool symbolic = false;
-  for (size_t i = 0; i < events.size(); ++i) {
-    const auto &e = events[i];
-    if (e.thread == 0 && e.kind == Event::Join && join == events.size())
-      join = i;
-    if (!e.memory) continue;
-    if (e.kind != Event::Write && e.kind != Event::Read && e.kind != Event::RMW)
-      return std::nullopt;
-    if (!i || !events[i - 1].memory || events[i - 1].clock != e.clock) {
-      loads += e.kind != Event::Write;
-      stores += e.kind != Event::Read;
-    }
-    reads += e.kind != Event::Write;
-    writes += e.kind != Event::Read;
-    symbolic |= !t.constant(e.object);
-  }
-  // Only speculate on large symbolic byte classes when whole transfers
-  // fit the pair budget used by the regular encoding.
-  if (!symbolic || !reads || writes <= MaxPairs / reads || join == events.size() ||
-      !loads || stores > MaxPairs / loads)
-    return std::nullopt;
-  return join;
-}
-
-bool serialEscape(encode::Terms &t, const Events &ledger, size_t join,
-                  const std::vector<Term> &invalid) {
-  const auto &events = ledger.events;
-  Term bad = t.boolean(false);
-  for (Term violation : invalid)
-    bad = t.lor(bad, violation);
-  if (t.isFalse(bad)) return false;
-
-  // Run main up to the first join, each worker in turn, then the rest
-  // of main. Keep every clock, synchronization event and ordering edge.
-  while (join && events[join - 1].clock == events[join].clock)
-    --join;
-  std::vector<size_t> order(events.size());
-  std::iota(order.begin(), order.end(), 0);
-  auto rank = [&](size_t i) {
-    return !events[i].thread && i >= join ? std::numeric_limits<unsigned>::max() : events[i].thread;
-  };
-  std::stable_sort(order.begin(), order.end(),
-                   [&](size_t a, size_t b) { return rank(a) < rank(b); });
-
-  auto mark = t.markConstraints();
-  auto restore = llvm::scope_exit([&] { t.rollbackConstraints(mark); });
-  encodeSC(t, ledger, events[join].clock);
-
-  // Restrict the probe to aligned, whole-cell transfers. Partial overlaps
-  // are excluded by constraints, even for symbolic addresses. Every read
-  // observes the last enabled matching write or its initial value.
-  std::vector<Event> prior;
-  for (size_t i = 0, end; i < order.size(); i = end) {
-    end = i + 1;
-    auto e = events[order[i]];
-    if (i && rank(order[i - 1]) != rank(order[i]))
-      t.addConstraint(t.ult(events[order[i - 1]].clock, e.clock));
-    if (!e.memory) continue;
-    while (end < order.size() && events[order[end]].clock == e.clock &&
-           events[order[end]].memory)
-      ++end;
-    size_t bytes = end - i;
-    if (!std::has_single_bit(bytes) || e.object.width() <= 32 ||
-        !e.width || e.value.width() != e.width)
-      return false;
-    unsigned low = std::countr_zero(bytes);
-    if (low)
-      t.addConstraint(t.lor(t.lnot(e.guard),
-          t.eq(t.extract(e.object, low - 1, 0), t.bv(0, low))));
-    for (size_t j = i + 1; j < end; ++j) {
-      const auto &b = events[order[j]];
-      if (b.kind != e.kind || b.guard != e.guard || b.width != e.width ||
-          bool(b.readValue) != bool(e.readValue) || b.value.width() != b.width ||
-          bool(b.initialValue) != bool(e.initialValue) ||
-          t.advancePointer(e.object, t.bv(j - i, e.object.width() - 32)) != b.object)
-        return false;
-      e.value = t.concat(b.value, e.value);
-      if (e.initialValue) e.initialValue = t.concat(b.initialValue, e.initialValue);
-      if (e.readValue) e.readValue = t.concat(b.readValue, e.readValue);
-    }
-    if (e.kind != Event::Write) {
-      if (!e.initialValue) return false;
-      Term value = e.initialValue;
-      for (const auto &w : prior) {
-        if (w.clock == e.clock) continue;
-        if (w.width != e.width || w.object.width() != e.object.width()) return false;
-        if (w.value.width() != e.value.width()) {
-          unsigned cut = std::countr_zero(std::max(w.value.width(), e.value.width()) / e.width);
-          unsigned high = e.object.width() - 1;
-          Term same = t.eq(t.extract(w.object, high, cut), t.extract(e.object, high, cut));
-          t.addConstraint(t.lnot(t.land(t.land(w.guard, e.guard), same)));
-        } else {
-          value = t.ite(t.land(w.guard, t.eq(w.object, e.object)), w.value, value);
-        }
-      }
-      Term observed = e.kind == Event::RMW ? e.readValue : e.value;
-      t.addConstraint(t.lor(t.lnot(e.guard), t.eq(observed, value)));
-    }
-    if (e.kind != Event::Read) prior.push_back(e);
-  }
-  // Bound the cost of a miss. Only a confirmed SAT model can reject
-  // admission here. Always retry the complete encoding on timeout.
-  if (!t.solver().setTimeout(15000)) return false;
-  auto reset = llvm::scope_exit([&] { t.solver().setTimeout(0); });
-  auto result = t.solver().checkSatAssuming({t.queryTerm(bad)});
-  return encode::checked(t.solver(), result) == camada::CheckResult::SAT;
 }
 } // namespace vereda::concurrency
