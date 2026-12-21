@@ -675,6 +675,28 @@ int main() {
     }
   }
 
+  // Six collisions among four bases can prompt an ordered retry.
+  // Reversed bases are still valid. An impossible separation under
+  // the original assumptions must stay impossible after every retry.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    Term bases[4];
+    for (unsigned i = 0; i < 4; ++i) {
+      bases[i] = t.symbol("stack.base." + std::to_string(i), (*solver)->mkBVSort(bits));
+      for (unsigned j = 0; j < i; ++j)
+        assert(t.deferSeparation(t.boolean(true), bases[i], bases[i], bases[j], bases[j]));
+    }
+    // Before refinement every base can be zero. Once separated, the
+    // non-strict comparison requires the reverse of the suggested order.
+    Term reverse = t.uge(bases[0], bases[1]);
+    Term equal = t.eq(bases[2], bases[3]);
+    assert((*solver)->checkSatAssuming({t.queryTerm(reverse)}) == camada::CheckResult::SAT);
+    assert((*solver)->checkSatAssuming({t.queryTerm(equal)}) == camada::CheckResult::UNSAT);
+    assert((*solver)->check() == camada::CheckResult::SAT);
+  }
+
   // Every SAT query, including a later one with different assumptions, needs
   // a valid layout. Prefix separations refined inside a suffix must survive
   // rollback as pending obligations; suffix-only ones must disappear.
