@@ -83,8 +83,8 @@ endif()
 target_compile_options(libvereda PUBLIC $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>)
 target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
 
-add_executable(vereda src/driver/main.cpp)
-target_link_libraries(vereda PRIVATE libvereda)
+add_executable(vereda-bin src/driver/main.cpp)
+target_link_libraries(vereda-bin PRIVATE libvereda)
 # Recheck HEAD on each build, rewriting the header only when it changes.
 add_custom_target(vereda-version
   COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
@@ -92,8 +92,8 @@ add_custom_target(vereda-version
           -P "${CMAKE_SOURCE_DIR}/cmake/Version.cmake"
   BYPRODUCTS "${CMAKE_BINARY_DIR}/generated/vereda-version.h"
   VERBATIM)
-add_dependencies(vereda vereda-version)
-target_include_directories(vereda PRIVATE "${CMAKE_BINARY_DIR}/generated")
+add_dependencies(vereda-bin vereda-version)
+target_include_directories(vereda-bin PRIVATE "${CMAKE_BINARY_DIR}/generated")
 # ld.bfd's default script gathers the static constructors (.text.startup)
 # in one place; lld leaves each with its object, so the 1,789 of Z3, cvc5
 # and LLVM run from 921 separate 64 KiB windows of .text, and the kernel
@@ -102,7 +102,7 @@ target_include_directories(vereda PRIVATE "${CMAKE_BINARY_DIR}/generated")
 # -z keep-text-section-prefix lld gathers them too. CMake before 3.29 does
 # not say which linker it uses, and the link stays as it was.
 if(CMAKE_CXX_COMPILER_LINKER_ID STREQUAL "LLD")
-  target_link_options(vereda PRIVATE LINKER:-z,keep-text-section-prefix)
+  target_link_options(vereda-bin PRIVATE LINKER:-z,keep-text-section-prefix)
 endif()
 
 # mimalloc in place of glibc's malloc and operator new, for all of the
@@ -131,9 +131,9 @@ if(MIMALLOC_SOURCE_DIR)
     MI_DEFAULT_ARENA_RESERVE=65536 MI_DEFAULT_ARENA_MAX_OBJECT_SIZE=32768)
   # Its malloc_usable_size alias differs from glibc's by a const and noexcept.
   target_compile_options(mimalloc-obj PRIVATE $<$<CXX_COMPILER_ID:Clang>:-Wno-attribute-alias>)
-  target_sources(vereda PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
-  target_include_directories(vereda PRIVATE "${MIMALLOC_SOURCE_DIR}/include")
-  target_compile_definitions(vereda PRIVATE VEREDA_MIMALLOC)
+  target_sources(vereda-bin PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
+  target_include_directories(vereda-bin PRIVATE "${MIMALLOC_SOURCE_DIR}/include")
+  target_compile_definitions(vereda-bin PRIVATE VEREDA_MIMALLOC)
 endif()
 
 # The C library models (models/*.c) as one bitcode file per pointer width,
@@ -144,7 +144,7 @@ endif()
 # the encoder computes, not a call to a library left without a body. No -g: without
 # debug records a model's assignments stay out of counterexamples, as
 # ESBMC's __ESBMC_HIDE label keeps its library's out (tests/vereda/
-# lib_hidden.c). -ffp-contract=off, as in vereda.py, keeps each a * b + c
+# lib_hidden.c). -ffp-contract=off, as in vereda, keeps each a * b + c
 # two rounded operations, as fdlibm's error analysis assumes, not one fused
 # llvm.fmuladd. models/prelude.h, included first, keeps the models from
 # taking over the attributes glibc's prototypes give the real functions.
@@ -176,3 +176,10 @@ add_custom_target(models ALL DEPENDS ${model_libs})
 
 enable_testing()
 add_subdirectory(tests)
+
+
+install(TARGETS vereda-bin RUNTIME DESTINATION bin)
+install(PROGRAMS vereda vereda-wrapper.py DESTINATION bin)
+install(FILES "${CMAKE_BINARY_DIR}/models-32.bc" "${CMAKE_BINARY_DIR}/models-64.bc"
+              "${CMAKE_BINARY_DIR}/rustc-path.txt" "${CMAKE_BINARY_DIR}/clang-path.txt"
+        DESTINATION bin)

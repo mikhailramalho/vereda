@@ -60,166 +60,168 @@ using vereda::util::progress;
 using vereda::util::info;
 using vereda::util::results;
 
+static cl::OptionCategory veredaOptions("Vereda options");
+
 static cl::opt<std::string> inputFile(cl::Positional, cl::desc("<file.bc|file.ll>"),
-                                      cl::Required);
+                                      cl::Required, cl::cat(veredaOptions));
 static cl::opt<bool> noBanner("no-banner", cl::Hidden,
-                             cl::desc("Banner already printed by the front end"));
-static cl::opt<bool> dumpIROnly("dump-ir-only", cl::desc("Print the IR after the pass list and exit"));
-static cl::opt<bool> dumpIRToo("dump-ir-too", cl::desc("Print the IR after the pass list, then verify"));
+                             cl::desc("Banner already printed by the front end"), cl::cat(veredaOptions));
+static cl::opt<bool> dumpIROnly("dump-ir-only", cl::desc("Print the IR after the pass list and exit"), cl::cat(veredaOptions));
+static cl::opt<bool> dumpIRToo("dump-ir-too", cl::desc("Print the IR after the pass list, then verify"), cl::cat(veredaOptions));
 static cl::opt<bool> dumpSMTOnly("dump-smt-only",
                                  cl::desc("Print the formula as SMT-LIB after the walk and exit; "
-                                          "it is satisfiable exactly when some check fails"));
+                                          "it is satisfiable exactly when some check fails"), cl::cat(veredaOptions));
 static cl::opt<bool> dumpSMTToo("dump-smt-too",
-                                cl::desc("Print the formula as SMT-LIB after the walk, then solve"));
+                                cl::desc("Print the formula as SMT-LIB after the walk, then solve"), cl::cat(veredaOptions));
 static cl::opt<std::string> dumpDir("dump-dir",
                                     cl::desc("Write the --dump-* output to files in this directory "
-                                             "(ir.ll, formula.smt2) instead of printing it"));
-static cl::opt<std::string> entry("entry", cl::desc("Entry function"), cl::init("main"));
-static cl::alias functionAlias("function", cl::desc("Alias for --entry"), cl::aliasopt(entry));
+                                             "(ir.ll, formula.smt2) instead of printing it"), cl::cat(veredaOptions));
+static cl::opt<std::string> entry("entry", cl::desc("Entry function"), cl::init("main"), cl::cat(veredaOptions));
+static cl::alias functionAlias("function", cl::desc("Alias for --entry"), cl::aliasopt(entry), cl::cat(veredaOptions));
 static cl::opt<unsigned> unwind("unwind",
                                 cl::desc("Loop iterations and recursion depth (default: "
                                          "unroll until the next iteration is unreachable)"),
-                                cl::init(0));
+                                cl::init(0), cl::cat(veredaOptions));
 static cl::opt<std::string> unwindSetName(
     "unwindsetname", cl::value_desc("name:idx:nr,..."),
     cl::desc("Unwind loop idx (from 0 in each function, as the unwinding assertions number "
              "them) of function name nr times instead of --unwind; name may be clang's USR "
-             "(c:@F@name#)"));
+             "(c:@F@name#)"), cl::cat(veredaOptions));
 // --unwindsetname's bounds by function and loop number.
 static std::map<std::pair<std::string, unsigned>, unsigned> loopBounds;
 static cl::opt<bool> noUnwindingAssertions(
     "no-unwinding-assertions",
     cl::desc("Assume loops and recursion end within the bound instead of checking it "
              "(unsound: a violation past the bound is missed). Incremental BMC still uses "
-             "the unwinding assertions to pick the bound, as ESBMC does"));
+             "the unwinding assertions to pick the bound, as ESBMC does"), cl::cat(veredaOptions));
 static cl::opt<bool> noSummarizeArrayLoops(
     "no-summarize-array-loops",
     cl::desc("Unroll the counting loops that only write a[i], check or count, instead of "
-             "replacing them by their effect"));
+             "replacing them by their effect"), cl::cat(veredaOptions));
 static cl::opt<bool> forceMallocSuccess("force-malloc-success",
-                                        cl::desc("malloc never returns null"));
+                                        cl::desc("malloc never returns null"), cl::cat(veredaOptions));
 static cl::opt<bool> ubPointerCheck(
     "ub-pointer-check",
     cl::desc("Check null dereferences and nonnull arguments, accesses to freed memory, "
              "writes into string literals and const objects, and frees "
              "(default on; =false disables)"),
-    cl::init(true));
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> ubPointerRelationCheck(
     "ub-pointer-relation-check",
     cl::desc("Check that <, <=, > and >= compare pointers into one object, under the pointer "
              "check (default on; =false disables)"),
-    cl::init(true));
-static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"));
+    cl::init(true), cl::cat(veredaOptions));
+static cl::opt<bool> noAssertions("no-assertions", cl::desc("Do not check user assertions"), cl::cat(veredaOptions));
 static cl::opt<std::string> errorLabel("error-label", cl::value_desc("label"),
-                                       cl::desc("Check that the C label <label> is never reached"));
+                                       cl::desc("Check that the C label <label> is never reached"), cl::cat(veredaOptions));
 static cl::opt<bool> ubDivByZeroCheck(
     "ub-div-by-zero-check",
     cl::desc("Check integer division and remainder by zero (default on; =false disables)"),
-    cl::init(true));
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> ubCountZeroCheck(
-    "ub-count-zero-check", cl::desc("Check undefined zero arguments to count-leading/trailing-zeros"));
+    "ub-count-zero-check", cl::desc("Check undefined zero arguments to count-leading/trailing-zeros"), cl::cat(veredaOptions));
 static cl::opt<bool> ubFloatCastOverflowCheck(
     "ub-float-cast-overflow-check",
-    cl::desc("Check out-of-range floating-point to integer conversions"));
+    cl::desc("Check out-of-range floating-point to integer conversions"), cl::cat(veredaOptions));
 static cl::opt<bool> ubAlignmentCheck(
-    "ub-alignment-check", cl::desc("Check alignment of typed memory accesses"));
+    "ub-alignment-check", cl::desc("Check alignment of typed memory accesses"), cl::cat(veredaOptions));
 static cl::opt<bool> ubUninitCheck(
-    "ub-uninit-check", cl::desc("Check reads of uninitialised local values and memory"));
+    "ub-uninit-check", cl::desc("Check reads of uninitialised local values and memory"), cl::cat(veredaOptions));
 static cl::opt<bool> ubSignedOverflowCheck(
     "ub-signed-overflow-check",
     cl::desc("Check the signed overflow traps compiled into the IR (default on; =false leaves "
-             "them out; vereda.py compiles them in for C)"),
-    cl::init(true));
+             "them out; vereda compiles them in for C)"),
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> unsignedOverflowCheck(
     "unsigned-overflow-check",
     cl::desc("Check the unsigned overflow traps compiled into the IR (default on; =false leaves "
-             "them out; vereda.py compiles them in for C)"),
-    cl::init(true));
+             "them out; vereda compiles them in for C)"),
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> ubShiftCheck(
     "ub-shift-check",
     cl::desc("Check the shift traps compiled into the IR (default on; =false leaves them out; "
-             "vereda.py compiles them in for C)"),
-    cl::init(true));
+             "vereda compiles them in for C)"),
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> overflowCheck(
     "overflow-check",
     cl::desc("Both overflow flags; of it and either one's own flag, the later decides"),
-    cl::init(true));
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> memoryLeakCheck(
-    "memory-leak-check", cl::desc("Check for unfreed heap objects at program end"));
+    "memory-leak-check", cl::desc("Check for unfreed heap objects at program end"), cl::cat(veredaOptions));
 static cl::opt<bool> noReachableMemoryLeak(
     "no-reachable-memory-leak",
-    cl::desc("With --memory-leak-check, check only unreachable heap objects"));
+    cl::desc("With --memory-leak-check, check only unreachable heap objects"), cl::cat(veredaOptions));
 static cl::opt<bool> ubDataRaceCheck(
-    "ub-data-race-check", cl::desc("Check for data races under sequential consistency"));
+    "ub-data-race-check", cl::desc("Check for data races under sequential consistency"), cl::cat(veredaOptions));
 static cl::opt<bool> deadlockCheck(
-    "deadlock-check", cl::desc("Check for global deadlock under sequential consistency"));
+    "deadlock-check", cl::desc("Check for global deadlock under sequential consistency"), cl::cat(veredaOptions));
 static cl::opt<bool> vlaSizeCheck(
     "vla-size-check",
     cl::desc("Check non-positive VLA bounds and stack allocations above PTRDIFF_MAX "
              "(default on; =false disables)"),
-    cl::init(true));
+    cl::init(true), cl::cat(veredaOptions));
 static cl::opt<bool> unlimitedScanfCheck(
     "unlimited-scanf-check",
     cl::desc("Check that a scanf string of no width fits its object (default on; =false disables)"),
-    cl::init(true));
+    cl::init(true), cl::cat(veredaOptions));
 static vereda::driver::Parallel workers;
 static cl::opt<bool> kInductionParallel("k-induction-parallel",
-    cl::desc("Run k-induction with concurrent base and inductive steps"));
+    cl::desc("Run k-induction with concurrent base and inductive steps"), cl::cat(veredaOptions));
 static cl::opt<bool> simplePath("simple-path",
-    cl::desc("Restrict unreach-call k-induction to distinct audited loop states"));
-static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden);
-static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"));
+    cl::desc("Restrict unreach-call k-induction to distinct audited loop states"), cl::cat(veredaOptions));
+static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden, cl::cat(veredaOptions));
+static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"), cl::cat(veredaOptions));
 static cl::opt<bool> incrementalBMC(
     "incremental-bmc",
     cl::desc("Check bounds 1, 2, ... until the verdict does not depend on the bound (the "
-             "default without --unwind)"));
+             "default without --unwind)"), cl::cat(veredaOptions));
 static cl::opt<bool> noIncrementalBMC(
     "no-incremental-bmc",
-    cl::desc("Check one bound: unroll until the next iteration is unreachable, or to --unwind"));
+    cl::desc("Check one bound: unroll until the next iteration is unreachable, or to --unwind"), cl::cat(veredaOptions));
 static cl::opt<unsigned> maxKStep("max-k-step",
                                   cl::desc("Largest bound for incremental BMC (default 384)"),
-                                  cl::init(384));
+                                  cl::init(384), cl::cat(veredaOptions));
 static cl::opt<bool> unlimitedKSteps("unlimited-k-steps",
                                      cl::desc("No largest bound for incremental BMC: raise it "
                                               "until a verdict or the time limit; "
-                                              "--dump-smt-only still stops at --max-k-step"));
+                                              "--dump-smt-only still stops at --max-k-step"), cl::cat(veredaOptions));
 static cl::opt<unsigned> maxInductiveStep(
     "max-inductive-step",
     cl::desc("Under --k-induction, cap the inductive step depth at this; "
              "retry when loops finish or candidates change (default: every bound)"),
-    cl::init(std::numeric_limits<unsigned>::max()));
+    cl::init(std::numeric_limits<unsigned>::max()), cl::cat(veredaOptions));
 static cl::opt<unsigned> kStep("k-step", cl::desc("Raise the bound of incremental BMC by this"),
-                               cl::init(1));
+                               cl::init(1), cl::cat(veredaOptions));
 static cl::opt<bool> multiProperty("multi-property",
                                    cl::desc("Check every property instead of stopping at the "
-                                            "first violation"));
+                                            "first violation"), cl::cat(veredaOptions));
 static cl::opt<bool> incrementalSolver(
     "incremental-solver",
     cl::desc("Keep one incremental solver across checks and bounds (with "
-             "bv-cnf-scope=permanent on Bitwuzla) instead of a fresh one per solving phase"));
+             "bv-cnf-scope=permanent on Bitwuzla) instead of a fresh one per solving phase"), cl::cat(veredaOptions));
 static cl::opt<bool> freshSolver(
     "fresh-solver",
     cl::desc("Force a fresh Bitwuzla instance before solving, including resumed "
-             "incremental-BMC bounds"));
+             "incremental-BMC bounds"), cl::cat(veredaOptions));
 static cl::opt<bool> showLibraryStates(
-    "show-library-states", cl::desc("Show Rust standard-library states in counterexamples"));
+    "show-library-states", cl::desc("Show Rust standard-library states in counterexamples"), cl::cat(veredaOptions));
 static cl::opt<bool> fp2bv("fp2bv",
                            cl::desc("Encode floating point in bit-vectors, as camada does, instead "
-                                    "of the solver's floating-point theory"));
+                                    "of the solver's floating-point theory"), cl::cat(veredaOptions));
 static cl::opt<std::string> witnessFile(
     "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
                         "as an SV-COMP violation witness (YAML, format 2.0), and under "
                         "any SV-COMP --property a TRUE answer as a correctness witness; - is "
                         "standard output"),
-    cl::value_desc("file"));
+    cl::value_desc("file"), cl::cat(veredaOptions));
 static cl::list<std::string> sanitized(
     "sanitized", cl::Hidden, cl::CommaSeparated,
-    cl::desc("The clang sanitizer checks vereda.py compiled in, as -fsanitize= names them, "
-             "for the [INFO] Checks line, which also lists those whose traps the IR holds"));
+    cl::desc("The clang sanitizer checks vereda compiled in, as -fsanitize= names them, "
+             "for the [INFO] Checks line, which also lists those whose traps the IR holds"), cl::cat(veredaOptions));
 
 using vereda::walker::Property;
 static cl::opt<Property> property(
-    "property", cl::desc("Count only the failures of one SV-COMP property, and print its verdict"),
+    "property", cl::desc("Count only the failures of one Vereda property, and print its verdict"),
     cl::values(clEnumValN(Property::All, "all", "every check (default)"),
                clEnumValN(Property::UnreachCall, "unreach-call",
                           "a call to reach_error, whose body is not walked"),
@@ -236,13 +238,13 @@ static cl::opt<Property> property(
                clEnumValN(Property::Termination, "termination",
                           "every run ends: TRUE when loops and recursion are proved finite, "
                           "or when the bound unwinds every loop; never FALSE")),
-    cl::init(Property::All));
+    cl::init(Property::All), cl::cat(veredaOptions));
 static cl::opt<camada::SolverKind> solverKind(
     "solver", cl::desc("SMT solver"),
     cl::values(clEnumValN(camada::SolverKind::Bitwuzla, "bitwuzla", "Bitwuzla (default)"),
                clEnumValN(camada::SolverKind::Z3, "z3", "Z3"),
                clEnumValN(camada::SolverKind::CVC5, "cvc5", "cvc5")),
-    cl::init(camada::SolverKind::Bitwuzla));
+    cl::init(camada::SolverKind::Bitwuzla), cl::cat(veredaOptions));
 
 static void printVersion(raw_ostream &os) {
   os << "Vereda " VEREDA_VERSION " (LLVM " LLVM_VERSION_STRING ", camada " VEREDA_CAMADA_VERSION
@@ -424,7 +426,7 @@ static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = n
 // The checks this run counts, each named after the flag that controls it,
 // for an [INFO] line that gives the verdict its scope. A property counts
 // only its own checks and the unwinding assertions (walker::counts). The
-// sanitizers are those vereda.py compiled in (--sanitized) and those whose
+// sanitizers are those vereda compiled in (--sanitized) and those whose
 // traps the IR holds.
 static std::string checkFamilies(const Module &m) {
   bool all = property == Property::All;
@@ -762,7 +764,7 @@ static unsigned nextDoublingBound(unsigned bound) {
 
 static cl::opt<unsigned> foldedTermBudget(
     "folded-term-budget", cl::init(1024),
-    cl::desc("Logical term and retained-state allowance for folded loop extensions (0 disables extensions)"));
+    cl::desc("Logical term and retained-state allowance for folded loop extensions (0 disables extensions)"), cl::cat(veredaOptions));
 
 static unsigned boundedUnrollLimit(unsigned bound) {
   constexpr unsigned MaxBoundedUnroll = 1024;
@@ -2157,6 +2159,13 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
 
 static int run(int argc, char **argv) {
   cl::SetVersionPrinter(printVersion);
+  bool hiddenHelp = false;
+  for (int i = 1; i < argc; ++i)
+    if (StringRef(argv[i]) == "--help-hidden" || StringRef(argv[i]) == "--help-list-hidden" ||
+        StringRef(argv[i]) == "-help-hidden" || StringRef(argv[i]) == "-help-list-hidden")
+      hiddenHelp = true;
+  if (!hiddenHelp)
+    cl::HideUnrelatedOptions(veredaOptions);
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;

@@ -1,6 +1,6 @@
 // A .i file's linemarkers make clang take the file and line they name as the
 // location of what follows, so the call to reach_error below sat in foo.c at
-// line 300 and got no witness. vereda.py compiles a copy with the linemarkers
+// line 300 and got no witness. vereda compiles a copy with the linemarkers
 // blanked, so the witness names this file and its own lines.
 // RUN: --witness -
 // EXPECT: file_name: "[^"]*witness_linemarkers\.i"\n\s*line: 22\n\s*column: 5\n\s*function: "main"

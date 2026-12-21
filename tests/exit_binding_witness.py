@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
             for width in (32, 64):
                 witness = root / "witness.yml"
                 run = subprocess.run([
-                    sys.executable, frontend, "--bin", binary, "--clang", clang,
+                    sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                     f"-m{width}", str(source), "--k-induction", "--max-k-step",
                     "320" if failing and family == "inner_exit" else "4",
                     "--no-summarize-array-loops", "--property-file",

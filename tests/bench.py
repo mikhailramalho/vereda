@@ -74,7 +74,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIMEOUT = "TIMEOUT"
 # A run killed by a signal it did not send itself (on Linux the kernel's OOM
 # killer), or one that printed an allocation failure under --memory-limit,
-# is out of memory, as a timeout is out of time. vereda.py exits with the
+# is out of memory, as a timeout is out of time. vereda exits with the
 # binary's status, -9 as a byte.
 KILLED = "KILLED"
 KILLED_STATUS = (-signal.SIGKILL, 256 - signal.SIGKILL)
@@ -112,18 +112,18 @@ def fixture(test):
 
 @contextlib.contextmanager
 def started(root, binary, clang, test, tmp, memory_limit):
-    """Starts vereda.py from root on test with binary, in directory tmp, and
+    """Starts vereda from root on test with binary, in directory tmp, and
     yields (process, output file, start time, waiter thread, end times);
     the waiter puts the end time in the list as the process ends, so that
     a run is timed right while the other one is waited for. Stops the run
     on exit."""
     flags, files, cwd = test
-    cmd = [sys.executable, os.path.join(root, "vereda.py"), "--bin", binary,
+    cmd = [sys.executable, os.path.join(root, "vereda-wrapper.py" if any(f.partition("=")[0] in ("--property-file", "-p") for f in flags) else "vereda"), "--bin", binary,
            "--clang", clang] + flags + files
     os.mkdir(tmp)
     # The output goes to a file: a pipe left unread would stall one run
     # while the other is waited for. A session of its own, so that a
-    # timeout stops the binary too and not only vereda.py. The suite's limit
+    # timeout stops the binary too and not only vereda. The suite's limit
     # on address space, so that two runs side by side cannot take all of the
     # runner's memory, which gets the whole job killed.
     def limit_memory():
@@ -344,7 +344,7 @@ def main():  # pylint: disable=too-many-locals
                         help="clang for the base binary, when it needs another LLVM's "
                         "(default: --clang)")
     parser.add_argument("--base-root", default=ROOT,
-                        help="source tree whose vereda.py and tests the base binary runs "
+                        help="source tree whose vereda and tests the base binary runs "
                         "(default: this one); a test missing there is skipped")
     parser.add_argument("--list", help="tests, one suite/name per line; # starts a comment")
     parser.add_argument("--stats", nargs=2, metavar=("BASE", "HEAD"),
@@ -364,7 +364,7 @@ def main():  # pylint: disable=too-many-locals
     args = parser.parse_args()
     if not args.list and not args.stats:
         parser.error("give --list or --stats")
-    # vereda.py runs in a temporary directory.
+    # vereda runs in a temporary directory.
     args.base_root, args.base, args.head, args.clang, args.base_clang = map(
         os.path.abspath, (args.base_root, args.base, args.head, args.clang,
                           args.base_clang or args.clang))

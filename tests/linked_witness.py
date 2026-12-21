@@ -58,7 +58,7 @@ void reach_error(void) { exit(1); }
             sources = [fixture / name for name in ("main.c", "worker.c", "other.c")]
             witness = root / "witness.yml"
             result = subprocess.run([
-                sys.executable, frontend, "--bin", binary, "--clang", clang,
+                sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                 f"-m{width}", *map(str, sources), "--k-induction", "--max-k-step", "4",
                 "--property-file", str(fixtures / "properties/unreach-call.prp"),
                 "--witness", str(witness)],
@@ -86,7 +86,7 @@ void reach_error(void) { exit(1); }
             same_name = nested / "worker.c"
             same_name.write_text(sources[2].read_text())
             duplicate = subprocess.run([
-                sys.executable, frontend, "--bin", binary, "--clang", clang,
+                sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                 f"-m{width}", str(sources[0]), str(sources[1]), str(same_name),
                 "--k-induction", "--max-k-step", "4",
                 "--property-file", str(fixtures / "properties/unreach-call.prp"),

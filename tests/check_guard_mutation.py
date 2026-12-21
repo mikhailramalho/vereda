@@ -77,7 +77,7 @@ def main():
     for directory in ("src", "models", "cmake", "tests"):
         shutil.copytree(root / directory, tree / directory,
                         ignore=shutil.ignore_patterns("__pycache__"))
-    for file in ("CMakeLists.txt", "vereda.py"):
+    for file in ("CMakeLists.txt", "vereda", "vereda-wrapper.py"):
         shutil.copy2(root / file, tree)
     build = tree / "build"
     temporary = work / "tmp"
@@ -97,7 +97,7 @@ def main():
         outputs, codes = [], []
         for index, _ in enumerate(parse(path)["RUN"], 1):
             command = [sys.executable, str(tree / "tests/run.py"), "--strict-verdict",
-                       "--vereda", str(tree / "vereda.py"), "--bin", str(build / "vereda"),
+                       "--vereda", str(tree / "vereda"), "--bin", str(build / "vereda-bin"),
                        "--clang", args.clang, "--timeout", str(args.timeout),
                        "--run-index", str(index), str(path)]
             part = f"{entry['name']}-{phase}-run{index}.log"
@@ -118,7 +118,7 @@ def main():
                  "-DRUSTC_EXECUTABLE=" + args.rustc,
                  "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O0 -g0 -DNDEBUG",
                  "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
-    compile_tree = ["cmake", "--build", str(build), "--target", "vereda", "models",
+    compile_tree = ["cmake", "--build", str(build), "--target", "vereda-bin", "models",
                     "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")]
     if args.mimalloc is not None:
         configure.append("-DMIMALLOC_SOURCE_DIR=" + args.mimalloc)

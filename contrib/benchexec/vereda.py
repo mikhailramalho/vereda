@@ -1,12 +1,12 @@
-"""BenchExec tool-info module for Vereda: copy it to benchexec/tools/vereda.py
-and use `<benchmark tool="vereda">`. The tool directory holds vereda.py and
+"""BenchExec tool-info module for Vereda: copy it into the benchexec.tools package
+and use `<benchmark tool="vereda">`. The tool directory holds vereda-wrapper.py, vereda and
 the binary with its models; pass `--clang` in the benchmark's options when
 clang is not on PATH."""
 from benchexec import result
 import benchexec.tools.template
 from benchexec.tools.sv_benchmarks_util import get_data_model_from_task, ILP32, LP64
 
-# The SV-COMP verdict vereda.py prints on a line of its own under
+# The SV-COMP verdict vereda prints on a line of its own under
 # --property-file.
 VERDICTS = {
     "FALSE_DATARACE": (result.RESULT_FALSE_DATARACE if hasattr(result, "RESULT_FALSE_DATARACE")
@@ -38,7 +38,21 @@ class Tool(benchexec.tools.template.BaseTool2):
     https://github.com/mikhailramalho/vereda"""
 
     def executable(self, tool_locator):
-        return tool_locator.find_executable("vereda.py")
+        return tool_locator.find_executable("vereda-wrapper.py")
+
+    def program_files(self, executable):
+        import os
+        root = os.path.dirname(executable)
+        files = [executable, os.path.join(root, "vereda")]
+        binary_dir = root
+        if not os.path.isfile(os.path.join(root, "vereda-bin")):
+            binary_dir = os.path.join(root, "build")
+        for name in ("vereda-bin", "models-32.bc", "models-64.bc",
+                     "rustc-path.txt", "clang-path.txt"):
+            path = os.path.join(binary_dir, name)
+            if os.path.isfile(path):
+                files.append(path)
+        return files
 
     def name(self):
         return "Vereda"
@@ -62,7 +76,7 @@ class Tool(benchexec.tools.template.BaseTool2):
         for line in reversed(run.output):
             if line.strip() in VERDICTS:
                 return VERDICTS[line.strip()]
-        if any(line.startswith("vereda.py: unsupported property") for line in run.output):
+        if any(line.startswith("vereda-wrapper.py: unsupported property") for line in run.output):
             return result.RESULT_ERROR + " (unsupported property)"
         return result.RESULT_ERROR
 
@@ -83,7 +97,7 @@ class Tool(benchexec.tools.template.BaseTool2):
             if line.startswith("VERIFICATION UNKNOWN:"):
                 return line.split(":", 1)[1].strip()
         for line in reversed(output):
-            if line.startswith(("vereda.py: ", "vereda: ")):
+            if line.startswith(("vereda-wrapper.py: ", "vereda: ")):
                 return line.strip()
         for line in output:
             if ": error: " in line:

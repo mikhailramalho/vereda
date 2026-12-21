@@ -111,10 +111,10 @@ jobs:
           if-no-files-found: error
       # Preserve the existing bench binary artifact contract.
       - name: Pack the binary
-        if: ${{ always() && hashFiles('build/vereda') != '' }}
+        if: ${{ always() && hashFiles('build/vereda-bin') != '' }}
         run: |
           mkdir tool
-          strip -o tool/vereda build/vereda
+          strip -o tool/vereda-bin build/vereda-bin
           cp build/models-32.bc build/models-64.bc tool/
           tar -cf vereda.tar tool
       - uses: actions/upload-artifact@v4
@@ -278,7 +278,7 @@ jobs:
           # History to walk back past docs-only commits to numbers on main.
           fetch-depth: 50
 
-      # clang and llvm-link for vereda.py, and gcc-multilib for -m32: the binaries
+      # clang and llvm-link for vereda, and gcc-multilib for -m32: the binaries
       # are the packed ones of the regression job and of main's Tests run.
       # Building base, when main has none, installs the rest. The step has
       # hung for hours (twice on 2026-11-24); fail it instead.
@@ -306,7 +306,7 @@ jobs:
         run: bash head/contrib/ci/quiet-runner.sh
 
       # Head's binary is regression's, beside the clang and rustc paths
-      # vereda.py reads, which configure would write.
+      # vereda reads, which configure would write.
       - name: Head
         run: |
           tar -xf vereda.tar
@@ -376,7 +376,7 @@ jobs:
             -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
             -DCMAKE_LINKER_TYPE=LLD -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=$LLVM/bin/ld.lld
           ninja -C base/build
-          strip base/build/vereda
+          strip base/build/vereda-bin
 
       # Benchmark changed numbers and head-only tests/configurations, or run
       # the base's suite first when main had no numbers.
@@ -418,7 +418,7 @@ jobs:
         run: >
           head/tests/bench.py --clang $LLVM/bin/clang --base-root base
           --stats base-stats head-stats --changes changes.md
-          base/build/vereda head/build/vereda
+          base/build/vereda-bin head/build/vereda-bin
 
       # One comment per pull request, edited on each later run and posted
       # even when the benchmark found a regression. When nothing changed,

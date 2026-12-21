@@ -20,10 +20,10 @@ jobs:
       - name: Build verifier and C models
         run: |
           cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
-          cmake --build build --target vereda models --parallel "$(nproc)"
+          cmake --build build --target vereda-bin models --parallel "$(nproc)"
       - name: Compare CORE verdicts under all four transforms
         run: |
-          python3 tests/metamorphic.py --bin build/vereda --clang /usr/lib/llvm-23/bin/clang \
+          python3 tests/metamorphic.py --bin build/vereda-bin --clang /usr/lib/llvm-23/bin/clang \
             --suite vereda --suite esbmc --suite esbmc-unix -j "$(nproc)" \
             --verdict-baseline tests/metamorphic-verdicts.txt --json metamorphic.json -v
       - name: Publish comparisons even on new divergences

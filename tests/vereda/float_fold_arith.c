@@ -1,6 +1,6 @@
 // A loop on floats computed from constants alone needs no --unwind: each
 // guard folds, as an integer loop's does (loop_const.c). fma() on constants
-// rounds once, a * b + c rounds twice (vereda.py turns contraction off), and
+// rounds once, a * b + c rounds twice (vereda turns contraction off), and
 // square roots fold correctly rounded.
 // RUN: --no-incremental-bmc
 // EXPECT: ^\[PROGRESS\] Unwinding loop 0 iteration 30

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Front-end vereda.py: compiles C or Rust to LLVM bitcode and runs the
+"""Front-end vereda: compiles C or Rust to LLVM bitcode and runs the
 verifier binary on it. Only front-end flags are defined here; every other
 argument is forwarded to the binary unchanged, so each flag lives in one
 place. Inputs are recognised by extension (.c .i .rs .ll .bc)."""
@@ -80,28 +80,10 @@ OVERFLOW = ("--ub-signed-overflow-check", "--unsigned-overflow-check")
 # five of the binary's. Unsigned overflow is defined.
 UB_CHECKS = ("--ub-signed-overflow-check", "--ub-shift-check", "--ub-float-cast-overflow-check",
              "--ub-count-zero-check", "--ub-alignment-check", "--ub-uninit-check", "--ub-data-race-check")
-# SV-COMP property formula -> (the binary's --property, sanitizers). Signed
-# overflow and shifts: SV-COMP's no-overflow counts a left shift of an int
-# into or past its sign bit (byte_add, soft_float, display-bit), and on the
-# non-Juliet NoOverflows tasks clang's whole shift check, negative operands
-# and amounts included, adds no wrong FALSE (#664).
-PROPERTIES = {
-    "G ! data-race": ("no-data-race", []),
-    "G ! call(reach_error())": ("unreach-call", []),
-    "G ! overflow": ("no-overflow", ["signed-integer-overflow", "shift"]),
-    "F end": ("termination", []),
-    # valid-memsafety's three checks: the binary answers FALSE_FREE,
-    # FALSE_DEREF or FALSE_MEMTRACK, and TRUE for no violation. memtrack
-    # misses a lost object that only other lost objects point to (#32).
-    frozenset({"G valid-free", "G valid-deref", "G valid-memtrack"}): ("valid-memsafety", []),
-    "G valid-memcleanup": ("valid-memcleanup", []),
-}
-CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
-
 # glibc's <assert.h> declares __assert_fail noreturn, so clang puts unreachable
 # after the call; when the condition folds to false the code after it is dead.
 # Under --multi-property the path must go on past the assertion failure, so
-# vereda.py writes this header ahead of the system one. It includes glibc's
+# vereda writes this header ahead of the system one. It includes glibc's
 # header (keeping static_assert, __ASSERT_FUNCTION, NDEBUG handling), then
 # redefines assert to call __assert_fail through a declaration that has no
 # noreturn attribute.
@@ -150,21 +132,6 @@ def fail(message):
     sys.exit(ERROR_EXIT)
 
 
-def read_property(path):
-    """(entry function, the binary's --property, sanitizers) for an SV-COMP
-    property file. Exits on a property the binary cannot check."""
-    with open(path, encoding="utf-8") as f:
-        checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
-    if not checks or not all(checks) or len({c.group(1) for c in checks}) != 1:
-        fail(f"vereda.py: unsupported property file {path}")
-    formulas = frozenset(" ".join(c.group(2).split()) for c in checks)
-    formula = next(iter(formulas)) if len(formulas) == 1 else formulas
-    if formula not in PROPERTIES:
-        fail(f"vereda.py: unsupported property in {path}; "
-             "supported: unreach-call, no-overflow, termination, valid-memsafety, valid-memcleanup, no-data-race")
-    return (checks[0].group(1),) + PROPERTIES[formula]
-
-
 def boolean(arg):
     """The value of a --flag or --flag=<bool> argument, as LLVM's
     cl::opt<bool> parses it."""
@@ -173,16 +140,16 @@ def boolean(arg):
         return True
     if value in ("false", "FALSE", "False", "0"):
         return False
-    return fail(f"vereda.py: {name} takes true or false, not '{value}'")
+    return fail(f"vereda: {name} takes true or false, not '{value}'")
 
 
 def find_binary():
-    for candidate in (os.path.join(HERE, "vereda"),
-                      os.path.join(HERE, "build", "vereda"),
-                      shutil.which("vereda")):
+    for candidate in (os.path.join(HERE, "vereda-bin"),
+                      os.path.join(HERE, "build", "vereda-bin"),
+                      shutil.which("vereda-bin")):
         if candidate and os.access(candidate, os.X_OK):
             return candidate
-    fail("vereda.py: verifier binary not found; pass --bin")
+    fail("vereda: verifier binary not found; pass --bin")
 
 
 def find_rustc(binary):
@@ -209,12 +176,12 @@ def check_clang(clang, banner):
     try:
         version = subprocess.run([clang, "--version"], capture_output=True, text=True, check=False)
     except OSError as error:
-        fail(f"vereda.py: cannot run clang {clang}: {error}; pass --clang <path> or set CLANG")
+        fail(f"vereda: cannot run clang {clang}: {error}; pass --clang <path> or set CLANG")
     actual = re.search(r"\bclang version (\d+)\.", version.stdout)
     if version.returncode or not actual or not expected or actual[1] != expected[1]:
         required = expected[1] if expected else "the verifier's LLVM version"
         found = actual[1] if actual else "unknown"
-        fail(f"vereda.py: incompatible clang {clang} (version {found}); needs clang {required} "
+        fail(f"vereda: incompatible clang {clang} (version {found}); needs clang {required} "
              "matching the verifier; pass --clang <path> or set CLANG")
 
 
@@ -238,7 +205,7 @@ def physical_lines(source, tmp):
 
 
 def dropped(origin, reason):
-    print(f"vereda.py: Dropped witness {origin}: {reason}", file=sys.stderr)
+    print(f"vereda: Dropped witness {origin}: {reason}", file=sys.stderr)
 
 
 def loop_invariants(path, source):
@@ -246,14 +213,14 @@ def loop_invariants(path, source):
     try:
         import yaml
     except ImportError:
-        fail("vereda.py: --invariant-witness requires PyYAML")
+        fail("vereda: --invariant-witness requires PyYAML")
     try:
         with open(path, "rb") as stream:
             entries = yaml.safe_load(stream)
     except yaml.YAMLError as error:
-        fail(f"vereda.py: invalid YAML in {path}: {error}")
+        fail(f"vereda: invalid YAML in {path}: {error}")
     if not isinstance(entries, list):
-        fail(f"vereda.py: expected a YAML witness sequence in {path}")
+        fail(f"vereda: expected a YAML witness sequence in {path}")
     for n, entry in enumerate(entries, 1):
         if not isinstance(entry, dict) or entry.get("entry_type") != "invariant_set":
             continue
@@ -647,7 +614,7 @@ def rust_std_bitcode(args, run):
                 raise OSError(f"no usable bitcode in the rlibs of {libdir}")
             os.replace(merged, cache)  # atomic: runs in parallel build the same file
     except (OSError, subprocess.CalledProcessError) as error:
-        print(f"vereda.py: warning: no Rust standard library bodies ({error}); "
+        print(f"vereda: warning: no Rust standard library bodies ({error}); "
               "calls into the precompiled library stay bodyless", file=sys.stderr)
         return None
     return cache
@@ -892,7 +859,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
                        + [ir + ".bc", std, "-o", ir]) == 0:
                     irs.append(ir)
                     continue
-                print("vereda.py: warning: cannot link the Rust standard library bodies; "
+                print("vereda: warning: cannot link the Rust standard library bodies; "
                       "calls into the precompiled library stay bodyless", file=sys.stderr)
             cmd = rustc + ["--emit=" + ("llvm-ir" if args.keep_ir else "llvm-bc"), "-o", ir]
         else:
@@ -911,7 +878,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
             try:
                 write_race_sites(cmd[:-2], source, args.race_sites)
             except (ValueError, OSError, RecursionError) as exc:
-                print(f"vereda.py: race witness uses line locations: {exc}", file=sys.stderr)
+                print(f"vereda: race witness uses line locations: {exc}", file=sys.stderr)
         if args.witness_names and source.endswith((".c", ".i")):
             evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
             if evidence:
@@ -932,7 +899,7 @@ def compile_and_link(args, flags, inputs, tmp, run):
 
 
 def main():
-    # No abbreviations: --property, the binary's, is not --property-file.
+    # Forward unknown binary options without abbreviating frontend flags.
     parser = argparse.ArgumentParser(add_help=False, description=__doc__, allow_abbrev=False)
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--bin", help="verifier binary (default: next to this script or build/)")
@@ -949,8 +916,6 @@ def main():
     parser.add_argument("-D", action="append", default=[], help="macro definition for clang")
     parser.add_argument("--keep-ir", action="store_true",
                         help="write the IR handed to the binary next to the input as <input>.ll")
-    parser.add_argument("--property-file",
-                        help="SV-COMP property file: unreach-call, no-overflow, no-data-race or termination")
     # Parsed below, since argparse takes no --flag=false; listed for -h.
     for flag, check in SANITIZERS.items():
         parser.add_argument(flag, action="store_true",
@@ -996,32 +961,15 @@ def main():
     flags = ["-m32"] * args.m32 + ["-m64"] * args.m64 + ["-ffp-contract=off"]
     if args.std is not None:
         flags.append("-std=" + args.std)
-    if args.property_file:
-        entry, prop, required = read_property(args.property_file)
-        sanitize.update(required)
-        rest += ["--entry", entry, "--property", prop]
-        # Incremental BMC is the binary's default unless a flag in off is
-        # given. Under it, as ESBMC's SV-COMP runs (esbmc-wrapper.py): no
-        # largest bound, so the time limit ends the run, and a step of 2. A
-        # step of 8 answered more of the tasks that stopped at bound 50 but
-        # skipped the small bounds where others fail
-        # (docs/survey/2026-11-24-k-step-2.md).
-        names = {a.partition("=")[0] for a in rest}
-        off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
-        incremental = "--incremental-bmc" in names or not off & names
-        if incremental and not {"--max-k-step", "--unlimited-k-steps"} & names:
-            rest += ["--unlimited-k-steps"] + ([] if "--k-step" in names else ["--k-step", "2"])
-        # SV-COMP wants a violation witness with a FALSE answer and a
-        # correctness witness with a TRUE one. The binary writes a correctness
-        # witness for every property, empty but for unreach-call's invariants,
-        # and violation witnesses for reach_error and data races.
-        if "--witness" not in names:
-            if (args.invariant_witness and os.path.exists("witness.yml") and
-                    os.path.samefile(args.invariant_witness, "witness.yml")):
-                print("vereda.py: skipping default witness output to preserve the input",
-                      file=sys.stderr)
-            else:
-                rest += ["--witness", "witness.yml"]
+    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selection.add_argument("--property")
+    selected, _ = selection.parse_known_args(rest)
+    # Without a check flag, a property still gets the clang checks it needs;
+    # IR and Rust inputs carry their own.
+    inputs = [a for a in rest if a.endswith(SOURCE_EXTS + IR_EXTS)]
+    if not checks and inputs and all(a.endswith((".c", ".i")) for a in inputs):
+        if selected.property == "no-overflow":
+            sanitize.update(("signed-integer-overflow", "shift"))
     if sanitize:
         flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
         # Since clang 22, a trap's location is line 0 of an artificial
@@ -1038,12 +986,16 @@ def main():
         sys.stdout.flush()
         return subprocess.call([binary, "--help"])
 
+    for help_flag in ("--help-hidden", "--help-list-hidden"):
+        if help_flag in rest:
+            return subprocess.call([binary, help_flag])
+
     inputs = [a for a in rest if a.endswith(SOURCE_EXTS + IR_EXTS)]
     forwarded = [a for a in rest if a not in inputs]
     if not inputs and "--version" in forwarded:
         return subprocess.call([binary, "--version"])
     if not inputs:
-        fail("vereda.py: no input file (.c .i .rs .ll .bc)")
+        fail("vereda: no input file (.c .i .rs .ll .bc)")
     # A C source that sets the rounding mode is compiled with -frounding-math,
     # so that clang keeps its floating-point operations as constrained
     # intrinsics, which round as fesetround last set (models/fenv.c), instead
@@ -1053,22 +1005,22 @@ def main():
         flags.append("-frounding-math")
     if any(i.endswith(".rs") for i in inputs):
         if args.std is not None:
-            fail("vereda.py: --std selects a C language standard and does not apply to Rust")
+            fail("vereda: --std selects a C language standard and does not apply to Rust")
         if args.m32:
-            fail("vereda.py: Rust source currently supports the host 64-bit target only")
-        if checks or args.property_file or args.I or args.D:
-            fail("vereda.py: Rust source does not support C sanitizer, property-file, -I or -D flags")
+            fail("vereda: Rust source currently supports the host 64-bit target only")
+        if checks or args.I or args.D:
+            fail("vereda: Rust source does not support C sanitizer, -I or -D flags")
         args.rustc = args.rustc or find_rustc(binary)
         version = subprocess.run([args.rustc, "-vV"], capture_output=True, text=True,
                                  check=False)
         if version.returncode or not re.search(r"^LLVM version: 23\.", version.stdout, re.M):
-            fail("vereda.py: Rust input needs a rustc built on LLVM 23; "
+            fail("vereda: Rust input needs a rustc built on LLVM 23; "
                  "pass --rustc or reconfigure CMake")
         args.rustc_version = version.stdout
     if args.std is not None and not any(i.endswith((".c", ".i")) for i in inputs):
-        fail("vereda.py: --std needs C inputs, not .ll or .bc")
+        fail("vereda: --std needs C inputs, not .ll or .bc")
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
-        fail("vereda.py: clang compiles the overflow checks in, so they need C inputs, "
+        fail("vereda: clang compiles the overflow checks in, so they need C inputs, "
              "not .ll or .bc")
     # The traps are already compiled into IR: the binary leaves out the
     # kinds turned off.
@@ -1179,18 +1131,18 @@ def main():
             return ERROR_EXIT
         if args.invariant_witness:
             if len(inputs) != 1 or not inputs[0].endswith((".c", ".i")):
-                fail("vereda.py: --invariant-witness requires one C input")
+                fail("vereda: --invariant-witness requires one C input")
             if not any(boolean(flag) for flag in forwarded if flag.partition("=")[0] in
                        ("--k-induction", "--k-induction-parallel")):
-                print("vereda.py: warning: --invariant-witness ignored without --k-induction",
+                print("vereda: warning: --invariant-witness ignored without --k-induction",
                       file=sys.stderr)
             else:
                 try:
                     markers = list(compile_markers(args, flags, inputs[0], tmp, run))
                 except ValueError as error:
-                    fail(f"vereda.py: cannot read loop locations: {error}")
+                    fail(f"vereda: cannot read loop locations: {error}")
                 if not markers:
-                    print("vereda.py: no witness markers compiled", file=sys.stderr)
+                    print("vereda: no witness markers compiled", file=sys.stderr)
                 forwarded.extend(markers)
         if args.keep_ir:
             shutil.copy(ir, inputs[0] + ".ll")
@@ -1214,4 +1166,4 @@ if __name__ == "__main__":
     except OSError as e:
         # A clang, llvm-link or binary that cannot be run, or an input that
         # cannot be read: an error, not the traceback's exit code 1 (FAILED).
-        fail(f"vereda.py: {e}")
+        fail(f"vereda: {e}")

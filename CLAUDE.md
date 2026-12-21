@@ -30,22 +30,22 @@ configured with an older LLVM fails to configure; reconfigure it with `cmake --f
 Rust uses `RUSTC_EXECUTABLE` when given, else the rustc on PATH if it is built on LLVM 23, else (with
 `DOWNLOAD_DEPENDENCIES`) the pinned compiler and standard library installed under
 the dependency directory. CMake saves the selected path beside the binary;
-`vereda.py file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at
+`vereda file.rs` uses it, or `--rustc`/`RUSTC` to override it. Rust compiles at
 opt-level 0 with debug info, overflow checks and panic=abort. Ordinary Rust main
 is called directly, bypassing runtime startup. The front end links the standard
 library bodies a program calls from the sysroot rlibs' embedded bitcode (cached as
-`rust-std-<hash>.bc` beside the binary; all crates but `RUST_STD_SKIP` in `vereda.py`). Source verification currently
-supports the 64-bit host only; C sanitizer/property-file flags are rejected.
+`rust-std-<hash>.bc` beside the binary; all crates but `RUST_STD_SKIP` in `vereda`). Source verification currently
+supports the 64-bit host only; C sanitizer flags are rejected.
 
 Run the verifier through the front end, which compiles C with clang (and llvm-link for
 several files) and forwards every flag it does not know to the binary:
 
 ```sh
-./vereda.py --clang build/deps/llvm/LLVM-23.1.6-Linux-X64/bin/clang file.c --unwind 5
-./vereda.py -h                      # front-end flags, then the binary's
+./vereda --clang build/deps/llvm/LLVM-23.1.6-Linux-X64/bin/clang file.c --unwind 5
+./vereda -h                      # front-end flags, then the binary's
 ```
 
-The binary (`build/vereda`) takes only `.bc`/`.ll`; its flags are `cl::opt`s in
+The binary (`build/vereda-bin`) takes only `.bc`/`.ll`; its flags are `cl::opt`s in
 `src/driver/main.cpp`. Useful for debugging: `--dump-ir-only`, `--dump-smt-only`,
 `--dump-dir <dir>`, `--keep-ir` (front end). Exit codes: 0 SUCCESSFUL, 1 FAILED, 2 UNKNOWN,
 6 error (as ESBMC). Without `--unwind` the binary checks bounds 1, 2, ... (incremental
@@ -59,7 +59,7 @@ A test is a `.c`, `.i`, `.rs` or `.ll` file directly under `tests/<suite>/`, or
 drives `tests/run.py`:
 
 ```c
-// RUN: --unwind 5                 flags for vereda.py
+// RUN: --unwind 5                 flags for vereda
 // EXPECT: ^VERIFICATION FAILED$   regex, re.MULTILINE, must match
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // MODE: KNOWNBUG                  CORE (default), THOROUGH, KNOWNBUG, FUTURE
@@ -114,7 +114,7 @@ with the main run a week earlier by the same margins (`tests/drift.py <ref-stats
 
 One directory per stage under `src/`, all built into one static library `libvereda`;
 `src/driver/main.cpp` links it and runs the stages. Data flows
-`vereda.py → clang → ir → walker → solver → verdict/witness`, with the walker as the hub:
+`vereda → clang → ir → walker → solver → verdict/witness`, with the walker as the hub:
 in one pass over the rolled IR it unrolls loops on the fly, walks calls in their own
 frame, and drives `encode` (instruction → camada terms), `memory` (object/offset
 pointers, byte arrays, known-byte map) and `checks` per instruction.
@@ -156,3 +156,13 @@ are created when that stage starts.
 - Always record follow-up ideas, deferred work, and remaining gaps as GitHub issues
   (`gh issue create`), and link those issue numbers in the survey entry or doc that
   identifies them (`Follow-up issues: #...`) so nothing stays tracked only in prose.
+
+
+The repository root executable `vereda` compiles C and Rust and invokes
+`vereda-bin` (in the build directory, or beside the installed script).
+`vereda-wrapper.py -p property.prp --arch 64 task.c` supplies the SV-COMP
+property, entry point, witness and incremental bound schedule. Explicit
+Vereda flags can override the schedule. Property selection with
+`vereda --property no-overflow` enables signed overflow and shift
+instrumentation when no check flag is supplied. Public help shows frontend
+flags followed by the Vereda option category; hidden help exposes LLVM options.

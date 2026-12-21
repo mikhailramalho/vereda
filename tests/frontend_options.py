@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as directory:
                                   ("no-overflow", "FALSE_OVERFLOW", False)):
         run = tmp / prp
         run.mkdir()
-        result = subprocess.run(command + ["--property-file", str(properties / f"{prp}.prp"),
+        result = subprocess.run([sys.executable, str(Path(frontend).with_name("vereda-wrapper.py"))] + command[2:] + ["--property-file", str(properties / f"{prp}.prp"),
                                            str(bug)], cwd=run, capture_output=True,
                                 text=True, check=False, timeout=30)
         assert verdict in result.stdout.split(), result.stdout + result.stderr

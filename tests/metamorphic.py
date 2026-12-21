@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Metamorphic test runner for Vereda's regression suite.
 
-Compiles each CORE C test (.c and .i) with the same clang flags vereda.py uses,
+Compiles each CORE C test (.c and .i) with the same clang flags vereda uses,
 runs the verifier binary on the untransformed IR and on semantics-preserving
 variants, and reports any test whose verdict or expectations differ from the
 untransformed run.
@@ -39,7 +39,9 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import run as regress  # noqa: E402
-import vereda  # noqa: E402
+from importlib.machinery import SourceFileLoader
+vereda = SourceFileLoader("vereda", os.path.join(REPO_ROOT, "vereda")).load_module()
+wrapper = SourceFileLoader("vereda_wrapper", os.path.join(REPO_ROOT, "vereda-wrapper.py")).load_module()
 
 TRANSFORMS = ("dead-used", "reorder", "split", "rename")
 DEFAULT_TIMEOUT = 300.0
@@ -160,7 +162,7 @@ def discover_tests(suites, paths):
 
 
 def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
-    """Mirror vereda.py's argument parsing for one RUN line.
+    """Mirror vereda's argument parsing for one RUN line.
 
     Returns a dict with:
       args: parsed front-end namespace (I, D, m32, m64, std, property_file, invariant_witness, clang, bin)
@@ -210,7 +212,7 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
         flags.append("-std=" + args.std)
     entry_name = "main"
     if args.property_file:
-        entry_name, prop, required = vereda.read_property(args.property_file)
+        entry_name, prop, required = wrapper.read_property(args.property_file)
         sanitize.update(required)
         rest += ["--entry", entry_name, "--property", prop]
         names = {a.partition("=")[0] for a in rest}
@@ -331,7 +333,7 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
 
 
 def compile_sources_to_ll(cfg, sources, workdir, timeout):
-    """Compile C/i sources to a single textual .ll file, mirroring vereda.py.
+    """Compile C/i sources to a single textual .ll file, mirroring vereda.
 
     Returns (ir_path, extra_env, extra_forwarded) or (None, None, None) on failure.
     """
