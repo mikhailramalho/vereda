@@ -813,7 +813,10 @@ private:
   camada::SMTSolver &s;
   const llvm::DataLayout &dl;
   unsigned ptrBits;
-  std::vector<Object> objects; // index = object id; 0 is null
+  std::vector<Object> objects;
+  // Sorted object IDs that are exposed (always starts with 0), maintained
+  // incrementally so Memory::candidates can merge in O(|res| + |exposed|).
+  std::vector<uint64_t> exposedObjects; // index = object id; 0 is null
   bool expiredStack = false;
   bool expiredExposedStack = false;
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
