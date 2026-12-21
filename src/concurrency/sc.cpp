@@ -113,6 +113,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
+  // Event definitions above keep their public 64-bit clocks exact, including
+  // uses outside SC with initialization/final-state sentinels. Only compare
+  // clocks at the width proved sufficient by those definitions.
+  auto clock = [&](Term time) { return t.extract(time, clockBits - 1, 0); };
   // For events of different threads, slot ranges decide whether equal
   // ranks satisfy strict clock order. A symbolic source still needs every bit.
   auto precedes = [&](const Event &a, const Event &b) {
@@ -182,8 +186,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (e.kind == Event::AtomicEnd)
       open[e.thread] = t.land(open[e.thread], t.lnot(e.guard));
   }
+  std::unordered_map<const void *, std::unordered_set<const void *>> checkedClocks;
   for (const auto &e : events) {
     if (regions.empty()) break;
+    // Coalesced bytes retain their instruction's clock and guard.
+    bool fresh = checkedClocks[e.clock.id()].insert(e.guard.id()).second;
+    if (e.kind == Event::Local && !fresh) continue;
     std::vector<Term> ended(clocks.size(), t.boolean(false));
     for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
       const auto &region = **it;
@@ -327,8 +335,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         for (auto [other, index] : past(j))
           overwritten[other] = std::max(overwritten[other], index);
     }
-    Term source = t.zext(t.symbol("sc_source_" + std::to_string(i),
-                                  t.solver().mkBVSort(clockBits)), 64 - clockBits);
+    Term source = t.symbol("sc_source_" + std::to_string(i),
+                           t.solver().mkBVSort(clockBits));
     Term choices = t.boolean(false);
     Term laterLocal = t.boolean(false);
     Term endedAfter = t.boolean(false);
@@ -370,23 +378,23 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         require(t.land(r.guard, t.land(enabled,
                     t.land(inside[j], t.lnot(endedAfter)))), matches(w.value));
       }
-      choices = t.lor(choices, t.land(enabled, t.land(t.eq(source, w.clock),
+      choices = t.lor(choices, t.land(enabled, t.land(t.eq(source, clock(w.clock)),
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
       require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
-              t.ule(w.clock, source));
+              t.ule(clock(w.clock), source));
     }
     if (r.initialValue)
       choices = t.lor(choices, t.land(t.lnot(laterLocal),
-          t.land(t.eq(source, t.bv(0, 64)), matches(r.initialValue))));
+          t.land(t.eq(source, t.bv(0, clockBits)), matches(r.initialValue))));
     if (!r.memory)
       if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
         for (const Events::Initial *init : it->second)
           if (init->width == r.width)
             choices = t.lor(choices, t.land(t.lnot(laterLocal),
-                t.land(t.eq(source, t.bv(0, 64)), matches(init->value))));
-    require(r.guard, t.land(choices, t.ult(source, r.clock)));
+                t.land(t.eq(source, t.bv(0, clockBits)), matches(init->value))));
+    require(r.guard, t.land(choices, t.ult(source, clock(r.clock))));
   }
   // Rank compression above preserves every order. No round or context cap.
   return ScheduleCoverage::Complete;

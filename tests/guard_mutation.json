@@ -220,8 +220,8 @@
   {
     "name": "havoc-init-flags",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_init_flags_false.c"
   },
   {
@@ -396,22 +396,22 @@
   {
     "name": "havoc-copy-init",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_copy_init_false.c"
   },
   {
     "name": "havoc-copied-init",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_copied_init_false.c"
   },
   {
     "name": "arbitrary-edges-not-roots",
     "file": "src/memory/memory.cpp",
-    "anchor": "return exact && pe.speculative;",
-    "replacement": "return false;",
+    "anchor": "Drop it from the leak proof entirely.\n      if (exact && pe.speculative)",
+    "replacement": "Drop it from the leak proof entirely.\n      if (false)",
     "test": "tests/vereda/kinduction_memory_leak_false.c"
   },
   {
