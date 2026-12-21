@@ -5581,10 +5581,11 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     return it->second;
   };
   llvm::DenseMap<std::pair<const void *, unsigned>, std::unique_ptr<ArraySummary>> summaries;
-  std::function<const ArraySummary &(const Term &, bool, bool, std::optional<uint64_t>)> summarize =
-      [&](const Term &rootArray, bool rootByOffset, bool allowConst,
-          std::optional<uint64_t> knownOwner) -> const ArraySummary & {
-    std::pair<const void *, unsigned> sumKey{rootArray.id(), rootByOffset ? 1u : 0u};
+  std::function<const ArraySummary &(const Term &, bool, bool, bool, std::optional<uint64_t>)>
+      summarize = [&](const Term &rootArray, bool rootByOffset, bool allowConst, bool filterKnown,
+                      std::optional<uint64_t> knownOwner) -> const ArraySummary & {
+    std::pair<const void *, unsigned> sumKey{
+        rootArray.id(), (rootByOffset ? 1u : 0u) | (filterKnown ? 2u : 0u)};
     if (!knownOwner) {
       if (auto it = summaries.find(sumKey); it != summaries.end())
         return *it->second;
@@ -5627,7 +5628,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject)
-            fn(pe.array, LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u});
+            fn(pe.array, LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u});
         }
       }
     };
@@ -5720,7 +5721,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               k = Key{*knownOwner, off->getZExtValue()};
           }
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-              !isReplaced && !(k && st.known.find(*k))) {
+              !isReplaced && !(filterKnown && k && st.known.find(*k))) {
             if (u.second) {
               addProvToBag(res.allObj, v, path);
             } else {
@@ -5753,7 +5754,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u}, path, w, true);
+            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, w, true);
           } else if (!t.isFalse(path)) {
             deferredEdges.push_back({pe, path});
           }
@@ -5769,7 +5770,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto collectSource = [&](const ProvEdge &src, PointerBag &dst, const Term &weight) {
       if (skipSpeculative(src))
         return;
-      const ArraySummary &ss = summarize(src.array, src.byOffset, true, std::nullopt);
+      // Copy sources are historical snapshots; never filter them against
+      // current-state known bytes, which may have overwritten the source
+      // after the copy (#2284, #2300).
+      const ArraySummary &ss = summarize(src.array, src.byOffset, true, false, std::nullopt);
       mergeBag(dst, ss.allObj, weight);
       if (!src.byOffset && src.fromObject) {
         if (auto it = ss.byObj.find(*src.fromObject); it != ss.byObj.end())
@@ -5803,7 +5807,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
     // Keep knownOwner-specialized summary alive until pointers() returns.
     auto [it, inserted] =
-        summaries.try_emplace({rootArray.id(), 2u + static_cast<unsigned>(*knownOwner)},
+        summaries.try_emplace({rootArray.id(), 4u + static_cast<unsigned>(*knownOwner)},
                               std::move(resultPtr));
     return *it->second;
   };
@@ -5825,7 +5829,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
   };
 
-  const ArraySummary &sharedSum = summarize(st.prov, false, false, std::nullopt);
+  const ArraySummary &sharedSum = summarize(st.prov, false, false, true, std::nullopt);
   for (const auto &[o, bag] : sharedSum.byObj)
     emitBag(o, bag);
 
@@ -5833,8 +5837,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (shifts.count(k.first))
       return;
     bool byOff = owned.count(k.first) != 0;
-    const ArraySummary &sepSum =
-        summarize(c.prov, byOff, true, byOff ? std::optional<uint64_t>(k.first) : std::nullopt);
+    const ArraySummary &sepSum = summarize(
+        c.prov, byOff, true, true, byOff ? std::optional<uint64_t>(k.first) : std::nullopt);
     emitBag(k.first, sepSum.allObj);
     if (!byOff) {
       if (auto it = sepSum.byObj.find(k.first); it != sepSum.byObj.end())
