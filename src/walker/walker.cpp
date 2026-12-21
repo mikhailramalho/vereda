@@ -4779,14 +4779,18 @@ private:
   }
   // Whether integer v only rebuilds addresses read from pointers, up to
   // constant offsets and low bits set or cleared (tagged pointers): an
-  // inttoptr of it names no address the program made up.
-  static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+  // inttoptr of it names no address the program made up. Nonzero offsets
+  // can wrap into the first page, so they still require last-page reservation.
+  static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen,
+                             bool &offset) {
     if (!seen.insert(v).second || isa<PtrToIntOperator>(v))
       return true;
     if (auto *phi = dyn_cast<PHINode>(v))
-      return all_of(phi->incoming_values(), [&](const Value *in) { return rebuiltAddress(in, seen); });
+      return all_of(phi->incoming_values(),
+                    [&](const Value *in) { return rebuiltAddress(in, seen, offset); });
     if (auto *sel = dyn_cast<SelectInst>(v))
-      return rebuiltAddress(sel->getTrueValue(), seen) && rebuiltAddress(sel->getFalseValue(), seen);
+      return rebuiltAddress(sel->getTrueValue(), seen, offset) &&
+             rebuiltAddress(sel->getFalseValue(), seen, offset);
     unsigned opcode = Operator::getOpcode(v);
     if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And &&
         opcode != Instruction::Or && opcode != Instruction::Xor)
@@ -4800,7 +4804,9 @@ private:
     if (opcode != Instruction::Add && opcode != Instruction::Sub &&
         low.uge(memory::Memory::FirstPage))
       return false;
-    return rebuiltAddress(op->getOperand(swap ? 1 : 0), seen);
+    if ((opcode == Instruction::Add || opcode == Instruction::Sub) && !c->isZero())
+      offset = true;
+    return rebuiltAddress(op->getOperand(swap ? 1 : 0), seen, offset);
   }
   // A constant no object's address or one-past address can equal or lie
   // beyond: one in the first page, or, at the width of a pointer, in the
@@ -4881,7 +4887,9 @@ private:
         const Constant *c = work.pop_back_val();
         if (auto *ce = dyn_cast<ConstantExpr>(c); ce && ce->getOpcode() == Instruction::IntToPtr) {
           SmallPtrSet<const Value *, 8> rebuilt;
-          bool dynamic = !rebuiltAddress(ce->getOperand(0), rebuilt);
+          bool offset = false;
+          bool dynamic = !rebuiltAddress(ce->getOperand(0), rebuilt, offset);
+          facts.lastPage |= offset;
           if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0)))
             facts.lastPage |= lastPageInt(ci);
           else
@@ -4917,8 +4925,10 @@ private:
           constants(u.get());
         if (isa<IntToPtrInst>(inst)) {
           SmallPtrSet<const Value *, 8> seen;
-          if (!rebuiltAddress(inst.getOperand(0), seen))
+          bool offset = false;
+          if (!rebuiltAddress(inst.getOperand(0), seen, offset))
             facts.intToPtr = facts.lastPage = true;
+          facts.lastPage |= offset;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
           bool addrArith = false;
           if (!unobservedAddress(cast, &addrArith)) {
