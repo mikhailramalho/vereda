@@ -348,6 +348,12 @@ public:
             const Ref &below, Def inside);
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
+  // Copy a scalar DAG using only the supplied leaf map (also within this solver).
+  // Constants and recorded scalar operations are rebuilt exactly; an unknown
+  // leaf, array, or deferred expression refuses the copy. Memo entries belong
+  // to destination and can be reused across related formulas.
+  Ref copyScalar(Ref e, Terms &destination,
+                 llvm::DenseMap<const void *, Ref> &copies) const;
 
   // Whether guard entails lit by its and/or structure alone: lit is a
   // conjunct of guard, or implied by both sides of a disjunction.

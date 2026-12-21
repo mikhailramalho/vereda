@@ -171,6 +171,8 @@ public:
     bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
+    llvm::DenseSet<uint64_t> sizeRows;
+    bool allSizeRows;
     std::vector<bool> laidOut;
   };
   LayoutMark markLayout() const;
@@ -608,6 +610,7 @@ private:
   encode::Term bytePtr(encode::Term p, uint64_t i);
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
+  void pinSize(uint64_t id);
   encode::Term base(encode::Term obj);
   bool matchingBases(encode::Term obj, encode::Term bits);
   encode::Term isNull(encode::Term p);
@@ -776,6 +779,8 @@ private:
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
   bool allBaseRows = false;        // an opaque ID can also name future objects
+  llvm::DenseSet<uint64_t> sizeRows; // size rows published for symbolic size()
+  bool allSizeRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
@@ -807,6 +812,9 @@ private:
   };
   llvm::DenseMap<uint64_t, StructStorage> fieldStorage;
   llvm::DenseMap<uint64_t, uint64_t> fieldOwners;
+  // Virtual super-node used by non-exact pointers() to factor O(|readers| * |exposed|)
+  // edges into O(|readers| + |exposed|) edges. Distinct from DenseMap empty/tombstone keys.
+  static constexpr uint64_t ExposedSuperNode = UINT64_MAX - 2;
   // Provenance array source for a lambda provenance array: when fromObject is
   // set, only bytes belonging to *fromObject are read from array (indexed by
   // offset if byOffset, else by whole pointer); otherwise array is the same
@@ -819,9 +827,20 @@ private:
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
   };
+  // Factored many-to-many copy provenance: every destination in dests (or the
+  // enclosing separate object when dests is empty) may receive pointers from
+  // any source in sources. Stored factored instead of as sources x dests edges.
+  struct ProvCopy {
+    llvm::SmallVector<ProvEdge, 2> sources;
+    llvm::SmallVector<uint64_t, 4> dests;
+  };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
-  using ProvEntry = std::pair<encode::Term, llvm::SmallVector<ProvEdge, 2>>;
+  struct ProvEntry {
+    encode::Term array;
+    llvm::SmallVector<ProvEdge, 2> edges;
+    llvm::SmallVector<ProvCopy, 1> copies;
+  };
   llvm::DenseMap<const void *, ProvEntry> provBelow;
   ProvEntry &provenanceEdges(encode::Term array);
   // Provenance choices built by havocCall (kept alive) -> each target object
