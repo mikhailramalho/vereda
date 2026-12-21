@@ -847,6 +847,34 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
       bool usedChain = t.hasDeferredFreeOrder();
+      // Try the earliest claim before bit-blasting the whole phase. On a
+      // retained walk solver a temporary assumption keeps useful clauses.
+      auto probeFirst = [&] {
+        if (!usedChain)
+          return encode::checked(s, s.checkSatAssuming({groups.front().expr})) ==
+                 camada::CheckResult::SAT;
+        // With a deferred order, assert both the order and the claim on a
+        // fresh solver so preprocessing can simplify the layout under the
+        // claim. Only SAT under this stronger order is conclusive. Discard
+        // both assertions on a miss before the complete ordered search.
+        t.renew();
+        s.addConstraint(t.solverTerm(t.chainOrder()));
+        s.addConstraint(groups.front().expr);
+        if (encode::checked(s, s.check()) == camada::CheckResult::SAT)
+          return true;
+        t.renew();
+        return false;
+      };
+      if (!all && !unwinding && groups.size() > 1 &&
+          t.hasPreservedQueryState() && probeFirst()) {
+        solverUsed = true;
+        size_t first = groups.front().indices.front();
+        if (mustRedo(first))
+          goto exact;
+        reportFirst(first, /*callViolated=*/true);
+        settle();
+        return v;
+      }
       if (usedChain)
         s.addConstraint(t.solverTerm(t.chainOrder()));
       s.addConstraint(disjunction(s, exprs(groups)));
