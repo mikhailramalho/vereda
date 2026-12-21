@@ -2,7 +2,7 @@
 """Runs one regression test. The test is a C or IR file whose comment header
 describes it:
 
-    // RUN: <flags for vereda.py>            optional, default none; %S is the
+    // RUN: <flags for vereda>            optional, default none; %S is the
                                              directory of the test
                                              repeat for independent executions
     // EXPECT: <regex>                       must match the output (re.MULTILINE)
@@ -230,7 +230,7 @@ def execute(cmd, timeout, memory_limit, cwd=None, strict=False):
         path = os.path.join(tmp, "vereda-regress-output")
         # The output goes to a file, which OUTPUT_LIMIT bounds. A session of
         # its own, so that a timeout stops the binary too and not only
-        # vereda.py; TMPDIR, so that what a killed vereda.py leaves goes
+        # vereda; TMPDIR, so that what a killed vereda leaves goes
         # with tmp. run.py starts no threads, so preexec_fn is safe.
         # pylint: disable=subprocess-popen-preexec-fn
         with open(path, "w+", encoding="utf-8", errors="replace") as out, \
@@ -261,7 +261,7 @@ def execute(cmd, timeout, memory_limit, cwd=None, strict=False):
 def main():
     """Runs the test and returns 0 when it behaves as its MODE says."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vereda", required=True, help="path to vereda.py")
+    parser.add_argument("--vereda", required=True, help="path to vereda")
     parser.add_argument("--bin", required=True, help="path to the vereda binary")
     parser.add_argument("--clang", required=True, help="path to clang")
     parser.add_argument("--timeout", type=float, help="seconds before the run is stopped")
@@ -296,7 +296,13 @@ def main():
         print("needs an __ESBMC_ or __CPROVER_ builtin, which Vereda does not support; skipped")
         return SKIPPED
     files = [test] + [os.path.join(os.path.dirname(test), f) for f in desc["FILES"].split()]
-    cmd = [sys.executable, args.vereda, "--bin", args.bin, "--clang", args.clang]
+    # Property files go through the SV-COMP wrapper; a tree from before the
+    # wrapper (bench's base) takes them in its single front end.
+    wrapper = os.path.join(os.path.dirname(args.vereda), "vereda-wrapper.py")
+    frontend = (wrapper if os.path.exists(wrapper) and
+                any(f.partition("=")[0] in ("--property-file", "-p")
+                    for f in desc["RUN"][index - 1].split()) else args.vereda)
+    cmd = [sys.executable, frontend, "--bin", args.bin, "--clang", args.clang]
     cmd += desc["RUN"][index - 1].replace("%S", os.path.dirname(test)).split() + files
     start = time.monotonic()
     out = execute(cmd, args.timeout, args.memory_limit,

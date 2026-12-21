@@ -312,6 +312,15 @@ int main() {
     reach.store(rs, staticNext, reach.null(), ptr);
     sameReach(lost(), rt.boolean(true));
 
+    // Two arms publish the same pointer at different symbolic offsets.
+    // Each run of identical bytes needs its own path guard.
+    auto empty = reach.initial(), left = empty, right = empty;
+    Term rh = rt.symbol("reach-other-choice", (*reachSolver)->mkBoolSort());
+    reach.store(left, reach.advance(staticSlot, unknownOffset), heap, ptr);
+    reach.store(right, reach.advance(staticNext, unknownOffset), heap, ptr);
+    rs = reach.ite(rg, left, reach.ite(rh, right, empty));
+    sameReach(lost(), rt.lnot(rt.lor(rg, rh)));
+
     // A projected choice publishes only its possible private objects' rows,
     // leaving an unrelated materialized private address unpublished.
     auto choiceSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);

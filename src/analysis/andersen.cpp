@@ -7,6 +7,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SparseBitVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -80,7 +81,11 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
 // collapse an object so its field cells also read from its summary cell.
 struct PointsTo::Graph {
   struct Node {
-    SmallSetVector<const Value *, 4> objects;
+    // Keep discovery order for queries and memcpy cursors. Graph-local
+    // object numbers let copy edges test membership a word at a time
+    // without allocating a dense bitmap for each small points-to set.
+    SmallVector<const Value *, 4> objects;
+    SparseBitVector<> members;
     SmallSetVector<Target, 4> facts;
     SmallSetVector<unsigned, 4> copies;
     SmallSetVector<unsigned, 4> objCopies;
@@ -98,6 +103,7 @@ struct PointsTo::Graph {
   unsigned ptrBits;
   uint64_t ptrSize;
   std::deque<Node> nodes;
+  DenseMap<const Value *, unsigned> objectIds;
   DenseMap<const Value *, unsigned> values;
   DenseMap<const Value *, unsigned> cells;
   DenseMap<Target, unsigned> fields;
@@ -108,7 +114,11 @@ struct PointsTo::Graph {
   SmallSetVector<const Value *, 16> escapedObjects;
   SmallVector<std::pair<unsigned, unsigned>, 8> memCopies;
   SmallVector<const Value *, 32> pendingExprs;
-  SmallVector<std::pair<unsigned, const Value *>, 32> pendingObjs;
+  struct PendingObject {
+    unsigned node, index;
+    const Value *object;
+  };
+  SmallVector<PendingObject, 32> pendingObjs;
   SmallVector<std::pair<unsigned, Target>, 32> pendingFacts;
   SmallVector<unsigned, 16> pendingUnknown;
   SmallVector<unsigned, 16> pendingUnknownOffset;
@@ -165,18 +175,30 @@ struct PointsTo::Graph {
   }
 
   void addObj(unsigned id, const Value *obj) {
-    if (!obj || !nodes[id].objects.insert(obj))
+    if (obj)
+      addObj(id, obj, objectIds.try_emplace(obj, objectIds.size()).first->second);
+  }
+
+  void addObj(unsigned id, const Value *obj, unsigned index) {
+    if (!nodes[id].members.test_and_set(index))
       return;
+    nodes[id].objects.push_back(obj);
     if (limit() || nodes[id].objects.size() > 512) {
       exhausted = true;
       return;
     }
-    pendingObjs.emplace_back(id, obj);
+    pendingObjs.push_back({id, index, obj});
   }
 
   void addFact(unsigned id, Target point) {
     if (point.first)
       addObj(id, point.first);
+    addKnownFact(id, point);
+  }
+
+  // The object is already present if the fact names one. Object sets keep
+  // growing even after the field-sensitive hint budget runs out.
+  void addKnownFact(unsigned id, Target point) {
     if (nodes[id].factsOverflow || !nodes[id].facts.insert(point))
       return;
     if (limit())
@@ -245,11 +267,19 @@ struct PointsTo::Graph {
     escapeNode(c);
   }
 
+  void copyObjects(unsigned src, unsigned dst) {
+    const auto &from = nodes[src], &to = nodes[dst];
+    if (from.objects.empty()) return;
+    if (to.objects.size() >= from.objects.size() && to.members.contains(from.members))
+      return;
+    for (const Value *obj : from.objects)
+      addObj(dst, obj);
+  }
+
   void copyObj(unsigned src, unsigned dst) {
     if (src == dst || !nodes[src].objCopies.insert(dst) || limit())
       return;
-    for (const Value *obj : nodes[src].objects)
-      addObj(dst, obj);
+    copyObjects(src, dst);
     if (nodes[src].unknown)
       markUnknown(dst);
   }
@@ -257,10 +287,11 @@ struct PointsTo::Graph {
   void copy(unsigned src, unsigned dst) {
     if (src == dst || !nodes[src].copies.insert(dst) || limit())
       return;
-    for (const Value *obj : nodes[src].objects)
-      addObj(dst, obj);
-    for (Target t : nodes[src].facts)
-      addFact(dst, t);
+    copyObjects(src, dst);
+    // Equal object sets can still differ in their offsets and unknown flags.
+    if (!nodes[dst].factsOverflow)
+      for (Target t : nodes[src].facts)
+        addKnownFact(dst, t);
     if (nodes[src].unknown)
       markUnknown(dst);
     if (nodes[src].unknownOffset)
@@ -767,12 +798,12 @@ struct PointsTo::Graph {
         progress = true;
       }
       while (!pendingObjs.empty() && !exhausted) {
-        auto [id, obj] = pendingObjs.pop_back_val();
+        auto [id, index, obj] = pendingObjs.pop_back_val();
         Node &n = nodes[id];
         for (unsigned dst : n.copies)
-          addObj(dst, obj);
+          addObj(dst, obj, index);
         for (unsigned dst : n.objCopies)
-          addObj(dst, obj);
+          addObj(dst, obj, index);
         if (n.escaped)
           escapeObject(obj);
         if (!n.loads.empty() || !n.stores.empty()) {
@@ -872,7 +903,7 @@ PointsTo::Result PointsTo::targets(const Value *pointer) const {
   if (it == graph->values.end())
     return {{}, false};
   const auto &n = graph->nodes[it->second];
-  return {n.objects.getArrayRef(), !n.unknown};
+  return {n.objects, !n.unknown};
 }
 
 PointsTo::Result PointsTo::stored(const Value *object) const {
@@ -882,7 +913,7 @@ PointsTo::Result PointsTo::stored(const Value *object) const {
   if (it == graph->cells.end())
     return {{}, !graph->escapedObjects.contains(object)};
   const auto &n = graph->nodes[it->second];
-  return {n.objects.getArrayRef(), !n.unknown};
+  return {n.objects, !n.unknown};
 }
 
 std::optional<PointsTo::Target> PointsTo::singleton(const Value *pointer) const {

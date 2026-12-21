@@ -6,7 +6,7 @@ the program.
 
 ## What it does
 
-`vereda.py` compiles C with clang or Rust with rustc to LLVM bitcode, then the `vereda` binary
+`vereda` compiles C with clang or Rust with rustc to LLVM bitcode, then the `vereda-bin` binary
 walks the IR from the entry function. As it walks, it unrolls loops and
 recursion and encodes each instruction as SMT terms through
 [camada](https://github.com/mikhailramalho/camada). The solver then either
@@ -94,8 +94,8 @@ configure.
 ## Run
 
 ```sh
-./vereda.py file.c --unwind 5
-./vereda.py file.rs --unwind 5
+./vereda file.c --unwind 5
+./vereda file.rs --unwind 5
 ```
 
 The C compiler defaults to `CLANG`, then the LLVM compiler recorded by CMake,
@@ -106,7 +106,7 @@ The version banner comes before compilation and includes the executable's
 build commit immediately after the camada version. Rebuilding refreshes the
 short commit hash; builds without Git metadata report `commit unknown`.
 
-`vereda.py` takes C (`.c`, `.i`), Rust (`.rs`) or IR (`.ll`, `.bc`) inputs and its own
+`vereda` takes C (`.c`, `.i`), Rust (`.rs`) or IR (`.ll`, `.bc`) inputs and its own
 flags (`--clang`, `--rustc`, `--bin`, `-m32`/`-m64`, `-I`, `-D`, `--keep-ir`,
 `--property-file`, `-v`, and the checks it compiles in with clang's
 sanitizers: `--ub-signed-overflow-check`, `--unsigned-overflow-check`,
@@ -119,13 +119,13 @@ alignment, uninitialised reads and data races. It stands for those seven flags i
 place, so `--ub-checks --ub-shift-check=false` leaves shifts out, an earlier
 `--ub-shift-check=false` is overridden, and `--ub-checks=false` turns all seven
 off. Like the sanitizer flags, it needs C input to turn a check on; on IR input
-vereda.py forwards the four sanitizer flags to the binary, which leaves out the
+vereda forwards the four sanitizer flags to the binary, which leaves out the
 traps of a kind turned off. Unsigned
 arithmetic wraps by definition (C11 6.2.5p9), so its check has no `ub-`
 prefix. Unlike ESBMC's `--overflow-check`, which checks signed overflow,
 shifts and floating-point to integer conversions, Vereda's checks signed and
 unsigned overflow only; `tests/import_esbmc.py` translates ESBMC's flags.
-`vereda.py -h` lists both sets.
+`vereda -h` lists both sets.
 
 Rust source is compiled with edition 2024, debug info, no optimisation,
 checked integer arithmetic and `panic=abort`. Ordinary `fn main()` and
@@ -137,7 +137,7 @@ still be built on LLVM 23. Rust source currently targets the 64-bit host;
 Cargo projects and external Rust crates are not built by this driver.
 
 A Rust program's IR only declares the standard library functions rustc did
-not instantiate in it (`Vec`'s growth path, for one). `vereda.py` links their
+not instantiate in it (`Vec`'s growth path, for one). `vereda` links their
 bodies in from the bitcode the sysroot's rlibs carry: every crate but `std`,
 `compiler_builtins`, `panic_unwind`, `test` and `proc_macro`, merged once per
 compiler into `rust-std-<hash>.bc` beside the binary. This needs `llvm-ar`,
@@ -161,7 +161,7 @@ The main verifier flags:
 | `--multi-property` | Check every property instead of stopping at the first violation |
 | `--witness FILE` | Write a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
-| `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
+| `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda-wrapper.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
 | `--force-malloc-success` | `malloc` never returns null |
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |
@@ -263,3 +263,13 @@ other flag become FUTURE.
 ## License
 
 Apache License 2.0; see `LICENSE`.
+
+
+The repository root executable `vereda` compiles C and Rust and invokes
+`vereda-bin` (in the build directory, or beside the installed script).
+`vereda-wrapper.py -p property.prp --arch 64 task.c` supplies the SV-COMP
+property, entry point, witness and incremental bound schedule. Explicit
+Vereda flags can override the schedule. Property selection with
+`vereda --property no-overflow` enables signed overflow and shift
+instrumentation when no check flag is supplied. Public help shows frontend
+flags followed by the Vereda option category; hidden help exposes LLVM options.

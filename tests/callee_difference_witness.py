@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
                              ("witness_callee_difference_safe", 3)):
             witness = root / "witness.yml"
             result = subprocess.run([
-                sys.executable, frontend, "--bin", binary, "--clang", clang,
+                sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                 f"-m{width}", str(fixtures / (name + ".c")), "--property-file", str(fixtures / "properties/unreach-call.prp"),
                 "--k-induction", "--max-k-step", "3", "--witness", str(witness)],
                 cwd=root, capture_output=True, text=True, timeout=30,

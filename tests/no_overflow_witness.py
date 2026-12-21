@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as directory:
                  if property_flags is None else property_flags)
         bound = [] if "--unwind" in extra else ["--max-k-step", "1"]
         result = subprocess.run(
-            [sys.executable, frontend, "--bin", binary, "--clang", clang,
+            [sys.executable, (str(Path(frontend).with_name("vereda-wrapper.py")) if "--property-file" in flags else frontend), "--bin", binary, "--clang", clang,
              f"-m{width}", *bound, *flags, *extra,
              str(root / (name + ".c"))], cwd=cwd, capture_output=True,
             text=True, timeout=30)

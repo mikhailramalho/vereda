@@ -1460,7 +1460,57 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
   return r;
 }
 
+bool Terms::cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs) {
+  if (x.a == y.a || x.a == y.b) {
+    lhs = x.b;
+    rhs = x.a == y.a ? y.b : y.a;
+    return true;
+  }
+  if (x.b == y.a || x.b == y.b) {
+    lhs = x.a;
+    rhs = x.b == y.a ? y.b : y.a;
+    return true;
+  }
+  return false;
+}
+
+// An increment applied to both operands leaves their difference unchanged
+// modulo 2^width. Walk the two choices together and discard a guard only if
+// both arms reduce to the same ordered pair. Never build terms speculatively.
+bool Terms::cancelConditional(Ref &lhs, Ref &rhs) const {
+  using Pair = std::pair<Ref, Ref>;
+  using Key = std::pair<const void *, const void *>;
+  // A conditional increment shares its previous value between the two arms.
+  // Cache those joins locally and bound the entire walk, including addends.
+  llvm::SmallDenseMap<Key, Pair, 8> seen;
+  unsigned budget = 128;
+  auto reduce = [&](auto &self, Pair p) -> Pair {
+    if (!budget) return p;
+    --budget;
+    const Node *x = node(p.first), *y = node(p.second);
+    if (!x || !y || x->op != y->op) return p;
+    if (x->op == Op::Add && cancelAddend(*x, *y, p.first, p.second))
+      return self(self, p);
+    if (x->op != Op::Ite) return p;
+    bool swap = x->a != y->a;
+    if (swap && !negates(x->a, y->a, node(y->a))) return p;
+    Key key{p.first.id(), p.second.id()};
+    if (auto it = seen.find(key); it != seen.end())
+      return it->second;
+    Pair t = self(self, {x->b, swap ? y->c : y->b});
+    Pair f = self(self, {x->c, swap ? y->b : y->c});
+    if (t == f) p = t;
+    seen.try_emplace(key, p);
+    return p;
+  };
+  Pair result = reduce(reduce, {lhs, rhs});
+  if (result.first == lhs && result.second == rhs) return false;
+  std::tie(lhs, rhs) = result;
+  return true;
+}
+
 Ref Terms::sub(const Ref &a, const Ref &b) {
+  bool triedChoices = false;
   Ref lhs = a, rhs = b;
   for (;;) {
     const APInt *ca = constant(lhs), *cb = constant(rhs);
@@ -1520,27 +1570,12 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
         rhs = x->b;
         continue;
       }
-      if (x && y && x->op == Op::Add && y->op == Op::Add) {
-        if (x->a == y->a) {
-          lhs = x->b;
-          rhs = y->b;
+      if (x && y && x->op == Op::Add && y->op == Op::Add && cancelAddend(*x, *y, lhs, rhs))
+        continue;
+      if (!triedChoices && x && y && x->op == Op::Ite && y->op == Op::Ite) {
+        triedChoices = true;
+        if (cancelConditional(lhs, rhs))
           continue;
-        }
-        if (x->a == y->b) {
-          lhs = x->b;
-          rhs = y->a;
-          continue;
-        }
-        if (x->b == y->a) {
-          lhs = x->a;
-          rhs = y->b;
-          continue;
-        }
-        if (x->b == y->b) {
-          lhs = x->a;
-          rhs = y->a;
-          continue;
-        }
       }
     }
     unsigned budget = 32;
@@ -2783,6 +2818,11 @@ Ref Terms::land(const Ref &a, const Ref &b) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
+    // Only land interns an ordered And, after checking this exact pair.
+    // Rebuilding it under path facts need not scan the guard spine again.
+    if (na && na->op == Op::And)
+      if (Ref existing = memoFind({Op::And, lhs.id(), rhs.id(), nullptr, 0, 0}))
+        return existing;
     // A join's guard: an arm c contradicts drops out, (x or y) and c being
     // y and c, so the guard is again the arm's spine the folds look up.
     if (na && na->op == Op::Or) {
@@ -3822,8 +3862,11 @@ Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
   std::optional<Range> r;
   if (auto b = bounds.find(e.id()); b != bounds.end())
     r = Range{0, b->second.second - 1, 1};
-  else if (node(e))
-    r = shapes(e, known, selected);
+  else if (node(e)) {
+    const auto &cache = known ? scratch : ranges;
+    auto it = cache.find(e.id());
+    r = it == cache.end() ? shapes(e, known, selected) : it->second;
+  }
   std::optional<Bounds> f = fact ? *fact : known ? known(e) : std::nullopt;
   if (!f)
     return r;
@@ -4793,7 +4836,12 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
   --budget;
   // Operands in order, so that what the budget reaches does not depend on
   // the compiler.
-  auto go = [&](const Ref &e) { return assumed(e, known, memo, budget, truth); };
+  auto go = [&](const Ref &e) {
+    // Below the cutoff the walk can still reuse a previously folded node.
+    if (budget) return assumed(e, known, memo, budget, truth);
+    auto it = memo.find(e.id());
+    return it == memo.end() ? e : it->second;
+  };
   auto go2 = [&](const Ref &e, const Ref &f) {
     Ref first = go(e);
     return std::make_pair(first, go(f));

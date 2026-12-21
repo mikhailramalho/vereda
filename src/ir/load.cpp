@@ -1,5 +1,6 @@
 #include "ir/load.h"
 #include "ir/low_bits.h"
+#include "ir/mutex.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -7792,11 +7793,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
           auto *type = dyn_cast_or_null<StructType>(pointee(call->getArgOperand(0)));
           StringRef expected = name.starts_with("pthread_mutex_") ? "pthread_mutex_t" : "pthread_cond_t";
-          auto libraryType = [&](StructType *candidate) {
-            return candidate && candidate->hasName() &&
-                (candidate->getName() == ("union." + expected).str() ||
-                 candidate->getName() == ("struct." + expected).str());
-          };
+          auto libraryType = [&](StructType *candidate) { return namedSyncType(candidate, expected); };
           // Opaque pointers to malloc storage need not retain a typed GEP.
           // Recover the ABI type from the module instead of guessing a host
           // size. Reject ambiguous layouts rather than choosing one.
@@ -8054,7 +8051,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto transfers = memtrack ? keepMemoryTransfers(*module)
                            : SmallVector<std::pair<Function *, std::string>, 4>();
   auto observations = witnessLocals ? keepWitnessLocals(*module) : SmallVector<Function *, 4>();
-  // lower-expect: clang's -O1 front end (vereda.py) emits __builtin_expect
+  // lower-expect: clang's -O1 front end (vereda) emits __builtin_expect
   // as llvm.expect, which the walker does not know.
   if (Error e = runPipeline(*module, "function(lower-expect,mem2reg)"))
     return std::move(e);

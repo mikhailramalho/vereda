@@ -1208,7 +1208,7 @@ def main():
     copied_tests = import_suites(args)
     if args.mark:
         runner = [sys.executable, os.path.join(here, "run.py"),
-                  "--vereda", os.path.join(os.path.dirname(here), "vereda.py"),
+                  "--vereda", os.path.join(os.path.dirname(here), "vereda"),
                   "--bin", os.path.abspath(args.bin), "--clang", os.path.abspath(args.clang),
                   "--timeout", args.timeout, "--memory-limit", args.memory_limit]
         print(f"{mark(copied_tests, runner)} of {len(copied_tests)} tests changed mode")

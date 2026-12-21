@@ -1,4 +1,4 @@
-// With an SV-COMP property file and incremental BMC (the default), vereda.py
+// With an SV-COMP property file and incremental BMC (the default), vereda
 // raises the bound without limit, as ESBMC's SV-COMP runs do: this bug needs
 // 400 iterations, past --max-k-step's default of 384 (#84). Under
 // --no-incremental-bmc it adds no k-step flag, which would be an error.
