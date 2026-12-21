@@ -2250,7 +2250,11 @@ void Memory::flushInitObject(State &st, uint64_t o) {
       st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                          "init#" + std::to_string(fresh++),
                          [this, objId, val, prev](const Term &j) {
-                           return t.ite(t.eq(object(j), objId), val, t.select(prev, j));
+                           Term in = t.eq(object(j), objId);
+                           return t.isTrue(in) ? val : t.isFalse(in) ? t.select(prev, j)
+                                                                   : t.ite(in, val, t.select(prev, j));
+                         }, prev, [this, objId](const Term &j) {
+                           return t.isFalse(t.eq(object(j), objId));
                          });
     }
     st.objInit.eraseObject(o);
@@ -2327,7 +2331,11 @@ void Memory::initRange(State &st, Term p, Term len, Term val) {
                      "init#" + std::to_string(fresh++),
                      [this, obj, off, len, val, prev](const Term &j) {
                        Term in = t.land(t.eq(object(j), obj), t.ult(t.sub(offset(j), off), len));
-                       return t.ite(in, val, t.select(prev, j));
+                       return t.isTrue(in) ? val : t.isFalse(in) ? t.select(prev, j)
+                                                             : t.ite(in, val, t.select(prev, j));
+                     }, prev, [this, obj, off, len](const Term &j) {
+                       return t.isFalse(t.land(t.eq(object(j), obj),
+                                               t.ult(t.sub(offset(j), off), len)));
                      });
 }
 
@@ -2350,7 +2358,13 @@ void Memory::copyInitRange(State &st, Term dst, Term src, Term len) {
                      [this, dObj, dOff, src, len, prev](const Term &j) {
                        Term d = t.sub(offset(j), dOff);
                        Term in = t.land(t.eq(object(j), dObj), t.ult(d, len));
-                       return t.ite(in, t.select(prev, advance(src, d)), t.select(prev, j));
+                       if (t.isFalse(in))
+                         return t.select(prev, j);
+                       Term value = t.select(prev, advance(src, d));
+                       return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+                     }, prev, [this, dObj, dOff, len](const Term &j) {
+                       return t.isFalse(t.land(t.eq(object(j), dObj),
+                                               t.ult(t.sub(offset(j), dOff), len)));
                      });
 }
 
@@ -2891,7 +2905,7 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   };
   // The element at index j of the arrays: whether the loop wrote it, and
   // what, unless j is in another object.
-  auto at = [=, this](const Term &j) -> std::pair<Term, Term> {
+  auto at = [=, this](const Term &j, bool needValue = true) -> std::pair<Term, Term> {
     Term in = byOffset ? t.boolean(true) : t.eq(object(j), objectId);
     if (t.isFalse(in))
       return {in, {}};
@@ -2904,8 +2918,13 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
       n = t.udiv(d, t.bv(stride, ptrBits));
       b = t.urem(d, t.bv(stride, ptrBits));
     }
+    in = t.land(in, t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))));
+    if (t.isFalse(in))
+      return {in, {}};
     auto [stored, v] = iteration(n);
-    in = t.land(in, t.land(t.land(t.ult(n, count), t.ult(b, t.bv(bits / 8, ptrBits))), stored));
+    in = t.land(in, stored);
+    if (t.isFalse(in) || !needValue)
+      return {in, {}};
     if (ty->isIntegerTy(1))
       v = t.ite(v, t.bv(1, 8), t.bv(0, 8));
     else if (v.width() < bits)
@@ -2922,6 +2941,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   State::Cell after{t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), "summary#" + n,
                              [=, this](const Term &j) {
                                auto [in, v] = at(j);
+                               if (t.isTrue(in))
+                                 return v;
                                Term old = t.select(below.data, j);
                                return t.isFalse(in) ? old : t.ite(in, v, old);
                              },
@@ -2933,8 +2954,11 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
   if (!shift && t.filledWith(below.prov) != intProv) {
     after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)), "summary_provenance#" + n,
                           [=, this](const Term &j) {
+                            Term in = at(j, false).first;
+                            if (t.isTrue(in))
+                              return intProv;
                             Term old = t.select(below.prov, j);
-                            return old == intProv ? old : t.ite(at(j).first, intProv, old);
+                            return t.isFalse(in) || old == intProv ? old : t.ite(in, intProv, old);
                           },
                           below.prov, misses);
     provenanceEdges(after.prov) = {after.prov, {{below.prov, std::nullopt, byOffset}}, {}}; // the pointers it may hold
@@ -5018,7 +5042,13 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       Term prev = st.init, which = t.bv(id, ObjBits);
       st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                          name + ".init." + std::to_string(id), [this, init, prev, which](Term j) {
-        return t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j));
+        Term in = t.eq(object(j), which);
+        if (t.isFalse(in))
+          return t.select(prev, j);
+        Term value = t.select(init, j);
+        return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+      }, prev, [this, which](const Term &j) {
+        return t.isFalse(t.eq(object(j), which));
       });
     }
   }
@@ -6434,14 +6464,15 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
     auto def = [=, this](bool prov) {
       return [=, this](const Term &j) {
         auto [in, d] = inRange(j);
-        Term old = t.select(prov ? below.prov : below.data, j);
         if (t.isFalse(in))
-          return old;
+          return t.select(prov ? below.prov : below.data, j);
         State::Cell c = value(d, prov);
         if (!prov)
           for (unsigned b = 1; b < (1u << shift); ++b)
             c.data = t.concat(value(t.add(d, t.bv(b, ptrBits)), false).data, c.data);
-        return t.ite(in, prov ? c.prov : c.data, old);
+        Term written = prov ? c.prov : c.data;
+        return t.isTrue(in) ? written
+                            : t.ite(in, written, t.select(prov ? below.prov : below.data, j));
       };
     };
     // Aligned integer havoc needs only to preserve elements outside the
