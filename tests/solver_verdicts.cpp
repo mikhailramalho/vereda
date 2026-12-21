@@ -361,7 +361,13 @@ int main() {
     checks[0].property = checks::Property::Unwinding;
     assert(check(true).kind == Verdict::Safe);
     checks[0].property = checks::Property::Assertion;
+    // A distinct sibling prevents ordinary learning for the whole phase.
+    auto sibling = t.land(guard, t.lnot(failed));
+    assert(t.symbolicJoin(sibling));
+    checks.push_back({checks::Property::Assertion, {}, "", "", 1, sibling});
+    assert(check(true).kind == Verdict::Safe);
     assert(s.constraints == before);
+    checks.pop_back();
     assert(check(true).kind == Verdict::Safe);
     assert(s.constraints == before + 1);
     assert(s.checkSatAssuming({t.solverTerm(failed)}) == camada::CheckResult::SAT);
