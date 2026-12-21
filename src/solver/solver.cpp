@@ -861,10 +861,9 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       bool usedChain = t.hasDeferredFreeOrder();
       // Try the earliest claim before bit-blasting the whole phase. On a
       // retained walk solver a temporary assumption keeps useful clauses.
-      auto probeFirst = [&] {
+      auto probeFirst = [&]() -> camada::CheckResult {
         if (!usedChain)
-          return encode::checked(s, s.checkSatAssuming({groups.front().expr})) ==
-                 camada::CheckResult::SAT;
+          return encode::checked(s, s.checkSatAssuming({groups.front().expr}));
         // With a deferred order, assert both the order and the claim on a
         // fresh solver so preprocessing can simplify the layout under the
         // claim. Only SAT under this stronger order is conclusive. Discard
@@ -873,19 +872,31 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         s.addConstraint(t.solverTerm(t.chainOrder()));
         s.addConstraint(groups.front().expr);
         if (encode::checked(s, s.check()) == camada::CheckResult::SAT)
-          return true;
+          return camada::CheckResult::SAT;
         t.renew();
-        return false;
+        return camada::CheckResult::UNKNOWN;
       };
-      if (!all && !unwinding && groups.size() > 1 &&
-          t.hasPreservedQueryState() && probeFirst()) {
-        solverUsed = true;
-        size_t first = groups.front().indices.front();
-        if (mustRedo(first))
-          goto exact;
-        reportFirst(first, /*callViolated=*/true);
-        settle();
-        return v;
+      if (!all && !unwinding && groups.size() > 1 && t.hasPreservedQueryState()) {
+        camada::CheckResult probed = probeFirst();
+        if (probed == camada::CheckResult::SAT) {
+          solverUsed = true;
+          size_t first = groups.front().indices.front();
+          if (mustRedo(first))
+            goto exact;
+          reportFirst(first, /*callViolated=*/true);
+          settle();
+          return v;
+        }
+        if (probed == camada::CheckResult::UNSAT && !usedChain) {
+          solverUsed = true;
+          for (size_t idx : groups.front().indices)
+            v.status[idx] = Status::Holds;
+          llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
+          s.addConstraint(s.mkNot(groups.front().expr));
+          groups.erase(groups.begin());
+          if (groups.empty())
+            break;
+        }
       }
       if (usedChain)
         s.addConstraint(t.solverTerm(t.chainOrder()));
