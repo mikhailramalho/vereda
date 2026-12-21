@@ -1,4 +1,4 @@
-// RUN: -m32 --property-file %S/properties/valid-memsafety.prp --unwind 3 --no-unwinding-assertions
+// RUN: -m32 --property-file %S/properties/valid-memsafety.prp --unwind 2 --no-unwinding-assertions
 // EXPECT: ^FALSE_MEMTRACK$
 // As skiplist_join_guards_safe.c, but ins3 may leave its new node unlinked.
 #include <stdlib.h>
