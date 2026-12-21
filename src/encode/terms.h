@@ -247,7 +247,7 @@ public:
   size_t retainedCount() const {
     return entries.size() + constants.size() + nativeBits.size() + deferred.size() +
            symbols.size() + floating.size() + made.size() + growthOrdinals.size() +
-           implied.size() + arith.size() +
+           arith.size() +
            strides.size() + filled.size() + constArrays.size() + lambdas.size() +
            preservedArrays.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
