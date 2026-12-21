@@ -42,7 +42,7 @@ int main() {
     assert(t.joinGuards(no, chain) == t.lor(tail, parent));
     for (auto [a, b] : std::vector<std::pair<Term, Term>>{
              {chain, no}, {no, chain}, {t.lor(t.lnot(branch), tail), branch},
-             {t.lor(parent, tail), t.land(parent, branch)}}) {
+             {t.lor(parent, tail), t.land(parent, branch)}, {chain, parent}}) {
       for (auto [left, right] : {std::make_pair(a, b), std::make_pair(b, a)}) {
         auto original = (*solver)->mkOr(t.solverTerm(left), t.solverTerm(right));
         auto same = (*solver)->mkEqual(original, t.solverTerm(t.joinGuards(left, right)));
