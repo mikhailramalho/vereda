@@ -2463,6 +2463,16 @@ static int run(int argc, char **argv) {
     }
   };
 
+  // A set certificate need not contain a short repeated state. Give the
+  // checked copy its first reachable headers before waiting for an exact
+  // recurrence hint from the ordinary walk. Keep an open search resumable.
+  if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty() &&
+      fn->hasFnAttribute("vereda.recurrent.checked")) {
+    unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
+    if (bound && addFalse(std::min(bound, 2u)))
+      return finish(1);
+  }
+
   if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
     // Always give the original search its full opportunity. Cutting
     // calls may remove a necessary initializer, and a fixed heap object

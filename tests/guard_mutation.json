@@ -220,8 +220,8 @@
   {
     "name": "havoc-init-flags",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_init_flags_false.c"
   },
   {
@@ -396,15 +396,15 @@
   {
     "name": "havoc-copy-init",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_copy_init_false.c"
   },
   {
     "name": "havoc-copied-init",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.ite(t.eq(object(j), which), t.select(init, j), t.select(prev, j))",
-    "replacement": "t.ite(t.eq(object(j), which), t.boolean(true), t.select(prev, j))",
+    "anchor": "Term value = t.select(init, j);",
+    "replacement": "Term value = t.boolean(true);",
     "test": "tests/vereda/kinduction_guard_copied_init_false.c"
   },
   {

@@ -163,6 +163,8 @@ public:
     bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
+    llvm::DenseSet<uint64_t> sizeRows;
+    bool allSizeRows;
     std::vector<bool> laidOut;
   };
   LayoutMark markLayout() const;
@@ -597,6 +599,7 @@ private:
   encode::Term bytePtr(encode::Term p, uint64_t i);
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
+  void pinSize(uint64_t id);
   encode::Term base(encode::Term obj);
   bool matchingBases(encode::Term obj, encode::Term bits);
   encode::Term isNull(encode::Term p);
@@ -762,6 +765,8 @@ private:
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
   bool allBaseRows = false;        // an opaque ID can also name future objects
+  llvm::DenseSet<uint64_t> sizeRows; // size rows published for symbolic size()
+  bool allSizeRows = false;        // an opaque ID can also name future objects
   encode::Term bases;    // object id -> base address, created lazily on symbolic base()
   encode::Term sizes;    // object id -> size in bytes, created lazily on symbolic size()
   encode::Term end, lowEnd; // one past the last object in each range
