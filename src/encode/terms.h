@@ -686,6 +686,8 @@ private:
     return nodeById(e.id());
   }
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
+  template <typename Project>
+  Ref constantProjection(const Node &root, Project project);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant

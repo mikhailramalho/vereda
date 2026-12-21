@@ -2050,6 +2050,29 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
   }
 }
 
+// A chain of exits may differ only outside the bits being read. Follow at
+// most one nonconstant arm per choice, without distributing the operation
+// over the DAG. Bound the work even when every new exit reads the chain.
+template <typename Project>
+Ref Terms::constantProjection(const Node &root, Project project) {
+  const Node *n = &root;
+  std::optional<APInt> bits;
+  for (unsigned depth = 0; depth < 512 && n && n->op == Op::Ite; ++depth) {
+    const APInt *b = constant(n->b), *c = constant(n->c);
+    if (!b && !c)
+      return {};
+    APInt value = project(b ? *b : *c);
+    if (!bits)
+      bits = std::move(value);
+    else if (*bits != value)
+      return {};
+    if (b && c)
+      return project(*c) == *bits ? bv(*bits) : Ref{};
+    n = node(b ? n->c : n->b);
+  }
+  return {};
+}
+
 Ref Terms::bvand(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2062,15 +2085,21 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     if (a == b) return a;
     if (regroup(Op::BVAnd, a, b, [](const APInt &x, const APInt &y) { return x & y; }))
       continue;
-    // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
-    // zext(e) are zero: a mask after a mask still folds (#708).
-    if (const APInt *c = ca ? ca : cb)
-      if (const Node *z = node(ca ? b : a); z && z->op == Op::ZExt)
-        return zext(bvand(z->a, bv(c->trunc(z->a.width()))), z->x);
-    // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
-    if (const APInt *mask = ca ? ca : cb; mask && mask->isMask()) {
-      unsigned k = mask->countr_one();
-      return zext(extract(ca ? b : a, k - 1, 0), a.width() - k);
+    if (const APInt *mask = ca ? ca : cb) {
+      const Ref &x = ca ? b : a;
+      const Node *n = node(x);
+      // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
+      // zext(e) are zero: a mask after a mask still folds (#708).
+      if (n && n->op == Op::ZExt)
+        return zext(bvand(n->a, bv(mask->trunc(n->a.width()))), n->x);
+      // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
+      if (mask->isMask()) {
+        unsigned k = mask->countr_one();
+        return zext(extract(x, k - 1, 0), a.width() - k);
+      }
+      if (n && n->op == Op::Ite)
+        if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
+          return v;
     }
     return makeComm(Op::BVAnd, a, b);
   }
@@ -2221,8 +2250,15 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
       switch (n->op) {
       case Op::Ite: {
         const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
-          return {};
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
+          Ref v = constantProjection(*n, [&](const APInt &a) {
+            return a.extractBits(h - l + 1, l);
+          });
+          if (!v || (found && found != v))
+            return {};
+          found = v;
+          break;
+        }
         uint64_t slice = (uint64_t(h) << 32) | l;
         if (!seen.insert({e.id(), slice}).second)
           break;
@@ -2281,11 +2317,14 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         // A field that is constant on both sides of a choice of structs, as
         // the pointer of { ptr, i64 } joined where only the i64 is not: the
         // pointer stays a choice of known objects, not one read from memory.
-        // Not through a side that is a choice too, which would walk a chain
-        // of joins again at every extract.
+        // For nested choices only try the bounded constant projection.
         const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
+          if (constant(n->b) || constant(n->c))
+            if (Ref v = extractConst(a, hi, lo))
+              return v;
           break;
+        }
         // A projected pointer choice must expose its symbolic offsets too,
         // so range queries and finite-domain loads still see those offsets.
         // As in advancePointer, only immediate small object/offset pairs.
