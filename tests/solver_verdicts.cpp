@@ -153,8 +153,10 @@ int main() {
   // A chain probe may report its first SAT model. After UNSAT or UNKNOWN
   // both temporary assertions must be gone. In particular a later failure
   // in chain order must not hide an earlier failure in exact order.
-  enum ChainProbe { Hit, Later, Reverse, Retry };
-  for (auto mode : {Hit, Later, Reverse, Retry}) {
+  // A safe phase needs just the probe and the exact query. An open bound
+  // can instead defer the proof without materializing the exact layout.
+  enum ChainProbe { Hit, Later, Reverse, Retry, Safe, Fixed, Open, ReverseOpen };
+  for (auto mode : {Hit, Later, Reverse, Retry, Safe, Fixed, Open, ReverseOpen}) {
     struct Trial : Counting {
       bool inconclusive = false;
       unsigned attempts = 0;
@@ -170,20 +172,40 @@ int main() {
     auto order = t.symbol("order", s.mkBoolSort());
     t.preserveQueryState();
     t.setChainOrder(order, [&] { t.addConstraint(t.lnot(order)); });
-    if (mode == Reverse)
+    if (mode == Reverse || mode == ReverseOpen)
       t.addConstraint(t.implies(order, second));
+    if (mode == Safe || mode == Fixed || mode == Open)
+      t.addConstraint(t.eq(x, t.bv(3, 32)));
     if (mode == Later)
       t.addConstraint(t.lnot(first));
     s.inconclusive = mode == Retry;
     checks::Checks checks{{checks::Property::Assertion, {}, "", "", 1, first},
                           {checks::Property::Assertion, {}, "", "", 2, second}};
+    if (mode == Open || mode == ReverseOpen) {
+      checks.push_back({checks::Property::Unwinding, {}, "", "", 3, t.boolean(true)});
+      checks.back().boundCut = true;
+    }
     bool used = false;
-    auto v = solver::decideNonIncremental(t, checks, false, true,
+    auto v = solver::decideNonIncremental(t, checks, false, mode != Fixed,
         [](const auto &, solver::Model &) {}, used);
+    if (mode == Safe || mode == Fixed) {
+      assert(used && v.kind == Verdict::Safe && !v.deferred);
+      assert(v.status[0] == Status::Holds && v.status[1] == Status::Holds);
+      assert(s.attempts == 2 && !t.hasDeferredFreeOrder());
+      continue;
+    }
+    if (mode == Open) {
+      assert(used && v.kind == Verdict::Violated && v.deferred && v.check == &checks[2]);
+      assert(v.status[0] == Status::NotChecked && v.status[1] == Status::NotChecked);
+      assert(s.attempts == 2 && t.hasDeferredFreeOrder());
+      continue;
+    }
     assert(used && v.kind == Verdict::Violated && !v.deferred);
     assert(v.check == &checks[mode == Later ? 1 : 0]);
     assert(v.status[0] == (mode == Later ? Status::Holds : Status::Fails));
     assert(v.status[1] == (mode == Later ? Status::Fails : Status::NotChecked));
+    if (mode == Retry)
+      assert(t.hasDeferredFreeOrder());
     if (mode == Hit)
       assert(s.attempts == 1 && s.renewals == 1);
     else

@@ -856,13 +856,26 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         // With a deferred order, assert both the order and the claim on a
         // fresh solver so preprocessing can simplify the layout under the
         // claim. Only SAT under this stronger order is conclusive. Discard
-        // both assertions on a miss before the complete ordered search.
+        // both assertions on a miss before checking every group again.
         t.renew();
         s.addConstraint(t.solverTerm(t.chainOrder()));
         s.addConstraint(groups.front().expr);
-        if (encode::checked(s, s.check()) == camada::CheckResult::SAT)
+        auto result = encode::checked(s, s.check());
+        if (result == camada::CheckResult::SAT)
           return true;
         t.renew();
+        // After UNSAT a later chain failure would need an exact check of
+        // the first group (mustRedo), and proving the phase requires exact
+        // order too. Go straight to that order unless a bound cut can still
+        // defer the proof. Never carry the probe's UNSAT into exact order.
+        auto pendingCut = [&](const checks::Check &c) {
+          return c.boundCut && c.baseCandidate == SIZE_MAX && !t.isFalse(c.violated);
+        };
+        if (result == camada::CheckResult::UNSAT &&
+            (!deferredPass || llvm::none_of(checks, pendingCut))) {
+          t.releaseChainOrder();
+          usedChain = false;
+        }
         return false;
       };
       if (!all && !unwinding && groups.size() > 1 &&
