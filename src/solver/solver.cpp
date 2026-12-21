@@ -125,6 +125,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       r = s.checkSatAssuming(t.withChainOrder({assumption}));
     return encode::checked(s, r);
   };
+  bool chained = t.hasDeferredFreeOrder();
   SmallVector<encode::Term, 16> paths;
   if (split)
     if (encode::Term failed = t.joinedFailure(claim, paths)) {
@@ -140,7 +141,12 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
       // adding constraints at the next bound preserves that implication,
       // popping this scope removes the lemma, and renewal only replays
       // Terms' recorded constraints. This solver-local lemma is not replayed.
-      s.addConstraint(s.mkNot(expr));
+      // Under the chain order the answers only entail chainOrder => !expr,
+      // which releasing the chain order makes vacuous.
+      auto lemma = s.mkNot(expr);
+      if (chained)
+        lemma = s.mkOr(s.mkNot(t.solverTerm(t.chainOrder())), lemma);
+      s.addConstraint(lemma);
       return camada::CheckResult::UNSAT;
     }
   return ask(expr);
@@ -171,6 +177,31 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       if (v.status[idx] == Status::Holds)
         v.status[idx] = Status::NotChecked;
     chainHolds.clear();
+  };
+  // Before any early return, a Holds seen only under the chain order is
+  // rechecked under the exact order when a program failure was found (to
+  // list the checks that passed), else dropped and reported as deferred.
+  auto settle = [&] {
+    std::vector<size_t> held;
+    for (size_t idx : chainHolds)
+      if (v.status[idx] == Status::Holds)
+        held.push_back(idx);
+    clearChainHolds();
+    if (held.empty())
+      return;
+    if (v.kind == Verdict::Violated && !v.check->isUnwinding()) {
+      SmallVector<camada::SMTExprRef, 16> exprs;
+      for (size_t idx : held)
+        exprs.push_back(t.solverTerm(checks[idx].violated));
+      t.releaseChainOrder();
+      if (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)})) ==
+          camada::CheckResult::UNSAT) {
+        for (size_t idx : held)
+          v.status[idx] = Status::Holds;
+        return;
+      }
+    }
+    v.deferred = true;
   };
 
   for (int pass = 0; pass < 2; ++pass) {
@@ -224,9 +255,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       // and a call would switch Bitwuzla to its incremental mode.
       if (unwinding && incrementalBMC && t.isTrue(check.violated)) {
         if (!all) {
-          if (deferredPass)
-            clearChainHolds();
           reportFirst(i);
+          settle();
           return v;
         }
         v.status[i] = Status::Fails;
@@ -274,7 +304,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         case camada::CheckResult::UNSAT:
           for (size_t idx : g.indices) {
             v.status[idx] = Status::Holds;
-            if (deferredPass)
+            if (t.hasDeferredFreeOrder())
               chainHolds.push_back(idx);
           }
           break;
@@ -335,8 +365,11 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         switch (encode::checked(s, s.checkSatAssuming(t.withChainOrder({disjunction(s, exprs)})))) {
         case camada::CheckResult::UNSAT:
           for (const Group &g : pendingGroups)
-            for (size_t idx : g.indices)
+            for (size_t idx : g.indices) {
               v.status[idx] = Status::Holds;
+              if (t.hasDeferredFreeOrder())
+                chainHolds.push_back(idx);
+            }
           pendingGroups.clear();
           break;
         case camada::CheckResult::SAT: {
@@ -373,11 +406,11 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
 
     bool usedChain = t.hasDeferredFreeOrder();
     if (runPhase(groups)) {
-      if (deferredPass && unwinding)
-        clearChainHolds();
+      settle();
       return v;
     }
     if (!deferredPass && usedChain && t.hasDeferredFreeOrder()) {
+      chainHolds.clear();
       std::vector<Group> recheck;
       for (Group &g : groups) {
         if (v.status[g.indices.front()] == Status::Holds) {
@@ -479,6 +512,33 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         v.status[idx] = Status::NotChecked;
     chainHolds.clear();
   };
+  // As in decide(): recheck chain-only Holds under the exact order after a
+  // program failure, otherwise drop them and report the verdict deferred.
+  auto settle = [&] {
+    std::vector<size_t> held;
+    for (size_t idx : chainHolds)
+      if (v.status[idx] == Status::Holds)
+        held.push_back(idx);
+    clearChainHolds();
+    if (held.empty())
+      return;
+    if (v.kind == Verdict::Violated && !v.check->isUnwinding()) {
+      // This solver asserts chainOrder; a fresh one replays only Terms'.
+      t.renew();
+      t.releaseChainOrder();
+      camada::SMTSolver &s = t.solver();
+      SmallVector<camada::SMTExprRef, 16> exprs;
+      for (size_t idx : held)
+        exprs.push_back(t.solverTerm(checks[idx].violated));
+      s.addConstraint(disjunction(s, exprs));
+      if (encode::checked(s, s.check()) == camada::CheckResult::UNSAT) {
+        for (size_t idx : held)
+          v.status[idx] = Status::Holds;
+        return;
+      }
+    }
+    v.deferred = true;
+  };
 
   for (int pass = 0; pass < 2; ++pass) {
     bool deferredPass = pass == 0 && deferAcrossPhases;
@@ -524,9 +584,8 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       }
       if (unwinding && skipUnwindModel && t.isTrue(checks[i].violated)) {
         if (!all) {
-          if (deferredPass)
-            clearChainHolds();
           reportFirst(i, /*callViolated=*/false);
+          settle();
           return v;
         }
         v.status[i] = Status::Fails;
@@ -542,13 +601,12 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
     // A violation already found stands; an unknown answer only leaves the
     // remaining checks unchecked, as in decide().
     auto unknown = [&](size_t idx, std::string detail) {
-      if (deferredPass)
-        clearChainHolds();
       if (!v.check) {
         v.kind = Verdict::Unknown;
         v.check = &checks[idx];
         v.detail = std::move(detail);
       }
+      settle();
       return v;
     };
 
@@ -596,7 +654,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         }
         for (size_t idx : pending) {
           v.status[idx] = Status::Holds;
-          if (deferredPass)
+          if (usedChain)
             chainHolds.push_back(idx);
         }
         pending.clear();
@@ -640,7 +698,7 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
                 for (const Group &g : slice)
                   for (size_t idx : g.indices) {
                     v.status[idx] = Status::Holds;
-                    if (deferredPass)
+                    if (usedChain)
                       chainHolds.push_back(idx);
                   }
                 s.pop();
@@ -659,9 +717,8 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
               return unknown(first->indices[0],
                              "solver answered unknown: " + s.reasonUnknownDetail());
           }
-          if (deferredPass && unwinding)
-            clearChainHolds();
           reportFirst(first->indices[0], /*callViolated=*/true);
+          settle();
           return v;
         }
         std::vector<size_t> failed, next;

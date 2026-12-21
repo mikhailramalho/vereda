@@ -291,18 +291,19 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       }
     }
     reserve(o, past);
-    if (deferFreeOrder && !freeOrder->emitted) {
-      Term active = t.land(o.exists, t.lnot(reused));
-      if (!t.isFalse(active)) {
-        Term above = t.ugt(b, freeOrder->chainEnd);
+    // The chain starts each range (as reserve() widens it) above the end of
+    // the previous one, so every chain layout is a free-order layout: a
+    // hidden object keeps its byte after an empty observed one too.
+    if (deferFreeOrder && !freeOrder->emitted)
+      if (auto r = makeRange(o, past)) {
+        Term above = t.ugt(r->base, freeOrder->chainEnd);
         if (o.kind == Kind::Heap)
           above = t.land(above, t.uge(b, t.bv(FirstPage, ptrBits)));
         if (lowEnd != t.bv(0, ptrBits))
-          above = t.land(above, t.ugt(b, lowEnd));
-        t.addLayout(t.implies(t.land(freeOrder->chainOrder, active), above));
-        freeOrder->chainEnd = t.ite(active, past, freeOrder->chainEnd);
+          above = t.land(above, t.ugt(r->base, lowEnd));
+        t.addLayout(t.implies(t.land(freeOrder->chainOrder, r->active), above));
+        freeOrder->chainEnd = t.ite(r->active, r->past, freeOrder->chainEnd);
       }
-    }
     if (o.observed)
       return;
   }
