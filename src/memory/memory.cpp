@@ -56,6 +56,7 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   if (dl.isBigEndian())
     throw Unsupported("big-endian targets");
   objects.push_back({t.bv(0, ptrBits), t.bv(0, ptrBits), t.boolean(true), 0, false, true});
+  exposedObjects.push_back(0);
   end = t.bv(FirstPage - 1, ptrBits);
   lowEnd = firstHigh = t.bv(0, ptrBits);
   emptyHigh = t.boolean(true);
@@ -703,6 +704,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     // address is first constructed. Terms can still withhold the chain if
     // the finished query and its model reads are independent of every base.
     objects.push_back({b, size, exists, align, exposed, false, kind});
+    if (exposed)
+      exposedObjects.push_back(id);
     objects.back().observed = std::exchange(observing, false);
     anyObserved |= objects.back().observed;
     if (!t.isFalse(reused)) objects.back().reused = reused;
@@ -715,6 +718,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     return ptr(obj, t.bv(0, ptrBits));
   }
   objects.push_back({b, size, exists, align, exposed, true, kind});
+  if (exposed)
+    exposedObjects.push_back(id);
   objects.back().observed = std::exchange(observing, false);
   anyObserved |= objects.back().observed;
   if (!t.isFalse(reused)) objects.back().reused = reused;
@@ -798,6 +803,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   while (!history.empty() && history.back() >= mark.objects)
     history.pop_back();
   objects.resize(mark.objects);
+  while (!exposedObjects.empty() && exposedObjects.back() >= mark.objects)
+    exposedObjects.pop_back();
   codeAddresses.resize(mark.codeAddresses);
   reserved = mark.reserved;
   endBounded = mark.endBounded;
@@ -3381,6 +3388,35 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
       if (Term value = t.filledWith(e)) {
         work.push_back(value);
       } else if (t.stored(e, x, c, y)) {
+        // Walk a chain of constant-value stores down to a cached base and
+        // memoize each intermediate store node bottom-up to avoid O(M^2)
+        // re-traversal across successive array versions.
+        llvm::SmallVector<std::pair<Term, uint64_t>, 8> chain;
+        Term cur = e, nextA, nextI, nextV;
+        while (t.stored(cur, nextA, nextI, nextV)) {
+          const APInt *valId = t.constant(nextV);
+          if (!valId || (!integers && fromInteger.count(nextV.id())))
+            break;
+          chain.emplace_back(cur, valId->getZExtValue());
+          cur = nextA;
+          if (memo.count(cur.id()))
+            break;
+        }
+        if (chain.size() > 1) {
+          if (auto baseIt = memo.find(cur.id()); baseIt != memo.end() && memo.size() < (1u << 16)) {
+            CandidateSet running = baseIt->second;
+            for (size_t i = chain.size(); i-- > 0;) {
+              uint64_t id = chain[i].second;
+              auto pos = llvm::lower_bound(running.ids, id);
+              if (pos == running.ids.end() || *pos != id)
+                running.ids.insert(pos, id);
+              memo.try_emplace(chain[i].first.id(), running);
+            }
+            result.ids.append(running.ids);
+            result.fromMemory |= running.fromMemory;
+            continue;
+          }
+        }
         arrayWork.push_back(x);
         work.push_back(y);
       } else if (t.choice(e, c, x, y)) {
@@ -3485,12 +3521,11 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   }
   if (!res.fromMemory)
     return {res.ids.begin(), res.ids.end()};
-  std::vector<uint64_t> out(res.ids.begin(), res.ids.end());
-  for (uint64_t id = 0; id < objects.size(); ++id)
-    if (id == 0 || objects[id].exposed)
-      out.push_back(id);
-  llvm::sort(out);
-  out.erase(std::unique(out.begin(), out.end()), out.end());
+  std::vector<uint64_t> out;
+  out.reserve(res.ids.size() + exposedObjects.size());
+  std::set_union(res.ids.begin(), res.ids.end(),
+                 exposedObjects.begin(), exposedObjects.end(),
+                 std::back_inserter(out));
   return out;
 }
 
@@ -5550,15 +5585,26 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
     provenanceEdges(array) = {array, std::move(edges), {}};
     return array;
   };
-  Term prov = independentProvenance ? Term{} : provenance();
-  auto choice = [&] { return independentProvenance ? provenance() : prov; };
+  Term prov = provenance();
   for (const auto &[x, in] : havocTargets) {
     if (t.isTrue(in)) {
-      havocObject(st, x, choice());
+      havocObject(st, x, prov);
+      continue;
+    }
+    if (!owned.count(x) && !shifts.lookup(x) && !fieldStorage.count(x) && !trackInit) {
+      flushObject(st, x);
+      st.known.eraseObject(x);
+      const State::Cell *existing = st.separate.find({x, 0});
+      State::Cell oldCell = existing ? *existing : State::Cell{st.data, st.prov};
+      std::string id = std::to_string(fresh++);
+      Term freshData = t.symbol("havoc#" + id, s.mkArraySort(pointerSort(), s.mkBVSort(8)));
+      Term freshProv = prov.isBV() ? t.constArray(pointerSort(), prov) : prov;
+      st.separate.set({x, 0}, {t.ite(in, freshData, oldCell.data),
+                               t.ite(in, freshProv, oldCell.prov)});
       continue;
     }
     State a = st;
-    havocObject(a, x, choice());
+    havocObject(a, x, prov);
     st = ite(in, a, st);
   }
 }
