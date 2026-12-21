@@ -25,6 +25,44 @@ int main() {
     }
   };
 
+  // The same modular increment on each side of a difference cancels,
+  // including across opposite guard orientations and commuted addends.
+  {
+    auto sort = s.mkBVSort(4);
+    Term a = t.symbol("initial_a", sort), b = t.symbol("initial_b", sort);
+    Term d = t.symbol("increment", sort), one = t.bv(1, 4);
+    Term g = t.symbol("update", s.mkBoolSort()), h = t.symbol("other", s.mkBoolSort());
+    Term initial = t.sub(a, b);
+    auto check = [&](Term lhs, Term rhs, bool preserves) {
+      Term folded = t.sub(lhs, rhs);
+      auto raw = s.mkBVSub(t.solverTerm(lhs), t.solverTerm(rhs));
+      auto differs = [&](Term value) {
+        return s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(value), raw))});
+      };
+      assert(differs(folded) == camada::CheckResult::UNSAT);
+      if (preserves)
+        assert(folded == initial);
+      else
+        assert(differs(initial) == camada::CheckResult::SAT);
+    };
+    Term left = t.ite(g, t.add(d, a), t.add(a, one));
+    Term right = t.add(b, d), inc = t.add(b, one);
+    check(left, t.ite(t.lnot(g), inc, right), true);
+    check(left, t.ite(g, right, b), false);
+    check(left, t.ite(h, right, inc), false);
+    check(left, t.ite(g, inc, right), false);
+
+    // Each arm shares the previous pair. Revisiting it down both edges
+    // would exhaust the fold budget before reaching the initial values.
+    Term x = a, y = b;
+    for (unsigned i = 0; i < 24; ++i) {
+      Term guard = t.symbol("step_" + std::to_string(i), s.mkBoolSort());
+      x = t.ite(guard, t.add(x, one), x);
+      y = t.ite(guard, t.add(y, one), y);
+    }
+    assert(t.sub(x, y) == initial);
+  }
+
   // 1. Overflow predicates: constant operands across widths 1, 2, 4, 8.
   for (unsigned w : {1u, 2u, 4u, 8u}) {
     auto sort = s.mkBVSort(w);

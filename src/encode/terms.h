@@ -694,6 +694,8 @@ private:
   // in the same order (extract's lift applies only to an ite with constant
   // arms, which the Ite case here covers). A rule added to one goes into both.
   Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
+  static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
+  bool cancelConditional(Ref &lhs, Ref &rhs) const;
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Commutative make: reuses an already-interned (op, b, a) node before

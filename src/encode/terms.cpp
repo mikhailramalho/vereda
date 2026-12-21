@@ -1460,7 +1460,57 @@ Ref Terms::linear(llvm::SmallVector<std::pair<Ref, APInt>, 2> work,
   return r;
 }
 
+bool Terms::cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs) {
+  if (x.a == y.a || x.a == y.b) {
+    lhs = x.b;
+    rhs = x.a == y.a ? y.b : y.a;
+    return true;
+  }
+  if (x.b == y.a || x.b == y.b) {
+    lhs = x.a;
+    rhs = x.b == y.a ? y.b : y.a;
+    return true;
+  }
+  return false;
+}
+
+// An increment applied to both operands leaves their difference unchanged
+// modulo 2^width. Walk the two choices together and discard a guard only if
+// both arms reduce to the same ordered pair. Never build terms speculatively.
+bool Terms::cancelConditional(Ref &lhs, Ref &rhs) const {
+  using Pair = std::pair<Ref, Ref>;
+  using Key = std::pair<const void *, const void *>;
+  // A conditional increment shares its previous value between the two arms.
+  // Cache those joins locally and bound the entire walk, including addends.
+  llvm::SmallDenseMap<Key, Pair, 8> seen;
+  unsigned budget = 128;
+  auto reduce = [&](auto &self, Pair p) -> Pair {
+    if (!budget) return p;
+    --budget;
+    const Node *x = node(p.first), *y = node(p.second);
+    if (!x || !y || x->op != y->op) return p;
+    if (x->op == Op::Add && cancelAddend(*x, *y, p.first, p.second))
+      return self(self, p);
+    if (x->op != Op::Ite) return p;
+    bool swap = x->a != y->a;
+    if (swap && !negates(x->a, y->a, node(y->a))) return p;
+    Key key{p.first.id(), p.second.id()};
+    if (auto it = seen.find(key); it != seen.end())
+      return it->second;
+    Pair t = self(self, {x->b, swap ? y->c : y->b});
+    Pair f = self(self, {x->c, swap ? y->b : y->c});
+    if (t == f) p = t;
+    seen.try_emplace(key, p);
+    return p;
+  };
+  Pair result = reduce(reduce, {lhs, rhs});
+  if (result.first == lhs && result.second == rhs) return false;
+  std::tie(lhs, rhs) = result;
+  return true;
+}
+
 Ref Terms::sub(const Ref &a, const Ref &b) {
+  bool triedChoices = false;
   Ref lhs = a, rhs = b;
   for (;;) {
     const APInt *ca = constant(lhs), *cb = constant(rhs);
@@ -1520,27 +1570,12 @@ Ref Terms::sub(const Ref &a, const Ref &b) {
         rhs = x->b;
         continue;
       }
-      if (x && y && x->op == Op::Add && y->op == Op::Add) {
-        if (x->a == y->a) {
-          lhs = x->b;
-          rhs = y->b;
+      if (x && y && x->op == Op::Add && y->op == Op::Add && cancelAddend(*x, *y, lhs, rhs))
+        continue;
+      if (!triedChoices && x && y && x->op == Op::Ite && y->op == Op::Ite) {
+        triedChoices = true;
+        if (cancelConditional(lhs, rhs))
           continue;
-        }
-        if (x->a == y->b) {
-          lhs = x->b;
-          rhs = y->a;
-          continue;
-        }
-        if (x->b == y->a) {
-          lhs = x->a;
-          rhs = y->b;
-          continue;
-        }
-        if (x->b == y->b) {
-          lhs = x->a;
-          rhs = y->a;
-          continue;
-        }
       }
     }
     unsigned budget = 32;
