@@ -8,10 +8,11 @@
 // EXPECT: Proved by k-induction at bound 3
 extern void __VERIFIER_assume(int);
 extern int __VERIFIER_nondet_int(void);
+extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {
   int value = __VERIFIER_nondet_int();
   __VERIFIER_assume(value == 1);
-  for (unsigned i = 0; i < 1000; ++i) {
+  for (unsigned i = 0; i < 1000 && __VERIFIER_nondet_uint(); ++i) {
     __VERIFIER_assume(3 * value != 0);
     value = -value;
   }

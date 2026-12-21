@@ -5,4 +5,5 @@
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT-NOT: VERIFICATION FAILED
 // Reuse the parity program, requiring induction rather than a base summary.
+#define REQUIRE_PREFIX_INDUCTION
 #include "kinduction_sequential_array_summary_safe.c"

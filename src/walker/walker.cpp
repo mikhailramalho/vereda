@@ -391,6 +391,7 @@ struct Frame {
     uint64_t cutsAtEntry;
     size_t symbolsAtEntry;
     bool symbolicExit = false, symbolicControl = false;
+    bool extending = false, growthSeeded = false;
     Term cycleGuard;
     SmallVector<Term, 2> cyclePhis;
     std::optional<memory::State> cycleMemory;
@@ -401,6 +402,8 @@ struct Frame {
     uint64_t instructions = 0, instructionsAtHeader = 0, maxIterationInstructions = 0;
   };
   DenseMap<const Loop *, Unrolling> unrolled;
+  bool metered = false, inheritedExtension = false;
+  std::optional<std::pair<size_t, Loop *>> callerMeter;
   // Pending test frontier and whether it owns the checkpoint; survives calls.
   DenseMap<const Loop *, std::pair<BasicBlock *, bool>> cutAfterTests;
 };
@@ -588,6 +591,8 @@ struct PendingCall {
   CallState context;
   SmallVector<Term, 4> locals;
   SmallVector<Term, 4> leakLocals;
+  bool extension = false;
+  std::optional<std::pair<size_t, Loop *>> meter;
 };
 
 // A pointer the counterexample names (witness/counterexample.cpp).
@@ -678,6 +683,12 @@ public:
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
+      // Preserve the established memory model, but do not use its private
+      // globals to justify a longer folded extension when a numeric oracle
+      // can name a public symbol without an explicit address use.
+      if (observation->intToPtr && isa<GlobalVariable>(g) && !g->isDeclaration() &&
+          !g->hasLocalLinkage() && !exposed(g))
+        opaquePublicAddress = true;
       return g->isDeclaration() || exposed(g);
     }, [this](const GlobalValue *g) { return observed(g); });
     trace.pointerBits = mem.pointerBits();
@@ -4154,6 +4165,8 @@ private:
         callStack.push_back({std::move(frame), std::move(pc.context), curStop});
         curStop = nullptr;
         frame = Frame();
+        frame.inheritedExtension = pc.extension;
+        frame.callerMeter = pc.meter;
         frame.traceInvocation = trace.nextInvocation();
         frame.locals = std::move(pc.locals);
         for (Term p : pc.leakLocals)
@@ -7571,10 +7584,17 @@ private:
   }
 
   static bool sameCycleMemory(const memory::State &a, const memory::State &b) {
-    return a.data == b.data && a.prov == b.prov && a.known.same(b.known) &&
-           a.separate.same(b.separate) && a.init == b.init &&
-           a.knownInit.same(b.knownInit) && a.objInit.same(b.objInit) &&
-           a.initFlushed.same(b.initFlushed) && a.dead == b.dead &&
+    // Repeated writes can rebuild trie paths without changing any byte.
+    // Compare only changed subtrees, not the identity of their root nodes.
+    auto same = []<class C>(const memory::Trie<C> &left, const memory::Trie<C> &right) {
+      bool equal = true;
+      memory::Trie<C>::diff(left, right, [&](auto, const C *, const C *) { equal = false; });
+      return equal;
+    };
+    return a.data == b.data && a.prov == b.prov && same(a.known, b.known) &&
+           same(a.separate, b.separate) && a.init == b.init &&
+           same(a.knownInit, b.knownInit) && same(a.objInit, b.objInit) &&
+           same(a.initFlushed, b.initFlushed) && a.dead == b.dead &&
            a.deadThrough == b.deadThrough && a.freedStarts == b.freedStarts &&
            a.heapLive == b.heapLive;
   }
@@ -7954,7 +7974,7 @@ private:
     uint64_t knownBackedges = 0;
     bool setup = threads && opts.nextBound && workers.empty();
     bool allowExact = (incremental || setup) && !opts.induction && !closed && !pragma &&
-                      set == opts.loopBounds.end() && foldBudget;
+                      set == opts.loopBounds.end() && (foldBudget || prefixBudget);
     if (!unwind || allowExact)
       if (auto *n = dyn_cast<SCEVConstant>(
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
@@ -8018,22 +8038,18 @@ private:
         frame.unrolled[l].instructions = ownInstructions;
         frame.unrolled[l].storageAtEntry = retainedSize();
         frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
-        // Existing header state is the baseline, not new extension terms.
-        t.chargeGrowth(entryGuard, growthTerms, foldBudget, false, true);
-        for (const Arrival &arrival : it->second)
-          for (Term value : arrival.phiValues)
-            t.chargeGrowth(value, growthTerms, foldBudget, false, true);
       } else if (i == start) {
         // A resumed header starts a new observation span rather than
         // crediting work from before suspension to this resumed span.
         frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
-      } else {
+      } else if (frame.unrolled[l].extending || opts.inductionStorageStop) {
         auto &progress = frame.unrolled[l];
         progress.maxIterationInstructions = std::max(progress.maxIterationInstructions,
             progress.instructions - progress.instructionsAtHeader);
         progress.instructionsAtHeader = progress.instructions;
       }
-      if (cycleState && it->second.size() == 1) {
+      if (cycleState && i >= unwind && (!prefixBudget || i >= opts.maxBoundedUnroll) &&
+          it->second.size() == 1) {
         auto &progress = frame.unrolled[l];
         const Arrival &arrival = it->second.front();
         if (progress.cycleGuard && progress.cycleSymbols == t.symbolCount()) {
@@ -8075,13 +8091,20 @@ private:
       }
       if (i > 0) {
         Term reached = anyGuard(it->second);
-        const uint64_t retained = retainedSize();
-        const uint64_t storageLimit = storageAllowance(frame.unrolled[l].maxIterationInstructions);
-        if (!storageWindow) storageWindow = retained;
-        storageWindowInstructions = std::max(storageWindowInstructions,
-                                             frame.unrolled[l].maxIterationInstructions);
-        const bool windowAvailable = retained <= *storageWindow ||
-            retained - *storageWindow < storageAllowance(storageWindowInstructions);
+        frame.unrolled[l].extending = false;
+        bool storageAvailable = false;
+        if (unwind && i >= unwind && foldBudget) {
+          const uint64_t retained = retainedSize();
+          const auto &progress = frame.unrolled[l];
+          const uint64_t storageLimit = storageAllowance(progress.maxIterationInstructions);
+          if (!storageWindow) storageWindow = retained;
+          storageWindowInstructions = std::max(storageWindowInstructions,
+                                               progress.maxIterationInstructions);
+          const bool windowAvailable = retained <= *storageWindow ||
+              retained - *storageWindow < storageAllowance(storageWindowInstructions);
+          storageAvailable = windowAvailable &&
+              (retained <= progress.storageAtEntry || retained - progress.storageAtEntry < storageLimit);
+        }
         if (opts.induction)
           checkInductionStorage(frame, l);
         if (observableAwait && i >= awaitReads && i >= unwind) {
@@ -8112,12 +8135,21 @@ private:
         // new nonconstant expressions and symbols, rather than iterations:
         // constant computation can finish without enlarging the formula.
         // Explicit per-loop bounds remain hard caps.
-        const auto &progress = frame.unrolled.find(l)->second;
-        const bool storageAvailable = windowAvailable &&
-            (retained <= progress.storageAtEntry ||
-             retained - progress.storageAtEntry < storageLimit);
+        auto &progress = frame.unrolled.find(l)->second;
+        bool prefixFold = incremental && !closed && set == opts.loopBounds.end() &&
+                          prefixBudget && i < opts.maxBoundedUnroll &&
+                          reached == progress.entered && !deferredNondetSummary &&
+                          (!threads || !progress.symbolicControl) &&
+                          openClaims == progress.claimsBefore;
+        if (opts.induction)
+          prefixFold &= inner && i <= maxBackedges;
+        bool prefixExact = allowExact && prefixBudget && pathCuts == cutsAtEntry &&
+            (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
+            i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
+            knownBackedges - i < prefixBudget;
+        const bool prefix = prefixFold || prefixExact;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
-                      foldBudget && storageAvailable &&
+                      foldBudget && !opaquePublicAddress && storageAvailable &&
                       !deferredNondetSummary && !progress.cycles &&
                       (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty()) &&
                       !progress.symbolicExit && !progress.symbolicControl &&
@@ -8149,10 +8181,17 @@ private:
         bool exact = allowExact && pathCuts == cutsAtEntry &&
                      (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
                      i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
-                     foldBudget && storageAvailable;
+                     foldBudget && !opaquePublicAddress && storageAvailable;
+        folded |= prefixFold;
+        exact |= prefixExact;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
             onFold(i);
+          // Main's prefix remains available even after growth is exhausted,
+          // but its terms must consume the later allowance: discarding them
+          // would grant a second growing prefix after main would stop.
+          if (prefix)
+            --prefixBudget;
           // Include scalar observations since the last extension and logical
           // state carried at this back edge, rather than byte-array lowering.
           // New dependencies are traversed once across nested extensions.
@@ -8166,6 +8205,16 @@ private:
               if (cost < foldBudget)
                 cost += t.chargeGrowth(value, growthTerms, foldBudget - cost, false, true);
           foldBudget -= std::min(size_t(foldBudget), cost);
+          progress.extending = true;
+          frame.metered = true;
+          if (!progress.growthSeeded) {
+            // Existing state is the baseline when observation first starts.
+            progress.growthSeeded = true;
+            t.chargeGrowth(reached, growthTerms, foldBudget, false, true);
+            for (const Arrival &arrival : it->second)
+              for (Term value : arrival.phiValues)
+                t.chargeGrowth(value, growthTerms, foldBudget, false, true);
+          }
         }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
@@ -10419,27 +10468,40 @@ private:
   }
 
   void observeGrowth(Term value, bool countUse = true, bool foldValue = true) {
-    if (incremental && pendingGrowth < foldBudget)
+    if (meteringGrowth && incremental && pendingGrowth < foldBudget)
       pendingGrowth += t.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
                                       foldBudget - pendingGrowth, countUse, true);
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
     mem.setContext(guard);
-    for (Instruction &inst : make_range(from, from->getParent()->end())) {
-      // Child loops own their work. A loop-free callee credits only its
-      // nearest enclosing caller loop, never every enclosing activation.
-      Loop *owner = info(*inst.getFunction()).li.getLoopFor(inst.getParent());
+    Loop *counterLoop = nullptr;
+    size_t counterDepth = callStack.size();
+    bool extension = frame.inheritedExtension;
+    if (frame.metered || extension || opts.inductionStorageStop) {
+      Loop *owner = info(*from->getFunction()).li.getLoopFor(from->getParent());
+      for (Loop *l = owner; l; l = l->getParentLoop()) {
+        auto progress = frame.unrolled.find(l);
+        if (progress != frame.unrolled.end()) extension |= progress->second.extending;
+      }
       if (owner) {
-        ++frame.unrolled[owner].instructions;
-      } else {
-        for (auto &caller : reverse(callStack)) {
-          auto *call = caller.state.call;
-          if (Loop *l = info(*call->getFunction()).li.getLoopFor(call->getParent())) {
-            ++caller.frame.unrolled[l].instructions;
-            break;
-          }
-        }
+        auto progress = frame.unrolled.find(owner);
+        if ((progress != frame.unrolled.end() && progress->second.extending) ||
+            opts.inductionStorageStop)
+          counterLoop = owner;
+      } else if (frame.callerMeter) {
+        counterDepth = frame.callerMeter->first;
+        counterLoop = frame.callerMeter->second;
+      }
+    }
+    SaveAndRestore observeScope(meteringGrowth, extension);
+    auto meter = counterLoop ? std::make_optional(std::make_pair(counterDepth, counterLoop))
+                             : std::nullopt;
+    SaveAndRestore ownerScope(instructionMeter, meter);
+    for (Instruction &inst : make_range(from, from->getParent()->end())) {
+      if (counterLoop) {
+        Frame &owner = counterDepth == callStack.size() ? frame : callStack[counterDepth].frame;
+        ++owner.unrolled[counterLoop].instructions;
       }
       if (mutexOnly && !isa<PHINode>(inst)) {
         // The SC encoder fixes these clocks to program order for one thread.
@@ -13883,7 +13945,7 @@ private:
     if (t.isFalse(guard))
       return leave(Frame(), context, st);
     pendingCall = PendingCall{&callee, guard, std::move(st), std::move(context), std::move(locals),
-                              std::move(leakLocals)};
+                              std::move(leakLocals), meteringGrowth, instructionMeter};
     return {};
   }
 
@@ -14860,20 +14922,24 @@ private:
     }
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Value *v = w->getValueOperand();
-      if (v->getType()->isPointerTy()) {
-        observeGrowth(mem.object(enc.value(v)));
-        observeGrowth(mem.offset(enc.value(v)));
-      } else {
-        observeGrowth(enc.value(v));
+      if (meteringGrowth) {
+        if (v->getType()->isPointerTy()) {
+          observeGrowth(mem.object(enc.value(v)));
+          observeGrowth(mem.offset(enc.value(v)));
+        } else {
+          observeGrowth(enc.value(v));
+        }
+        observeGrowth(guard, false, false);
       }
-      observeGrowth(guard, false, false);
       if (mutexOnly)
         if (auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(w->getPointerOperand()));
             g && is_contained<StringRef>({"stdout", "stderr"}, g->getName()))
           standardStreamsIntact = false;
       Term p = enc.value(w->getPointerOperand());
-      observeGrowth(mem.object(p));
-      observeGrowth(mem.offset(p));
+      if (meteringGrowth) {
+        observeGrowth(mem.object(p));
+        observeGrowth(mem.offset(p));
+      }
       sequentialMutexAccess(p, mem.layout().getTypeStoreSize(v->getType()).getFixedValue(), guard);
       // The synthetic nondeterministic leaf stores are already represented
       // by the allocation's initial bytes, including opaque record fields.
@@ -14952,9 +15018,11 @@ private:
       if (!ty->isIntegerTy() && !ty->isPointerTy())
         throw Unsupported("instruction " + encode::describe(&inst));
       Term p = enc.value(cx->getPointerOperand());
-      observeGrowth(guard, false, false);
-      observeGrowth(mem.object(p));
-      observeGrowth(mem.offset(p));
+      if (meteringGrowth) {
+        observeGrowth(guard, false, false);
+        observeGrowth(mem.object(p));
+        observeGrowth(mem.offset(p));
+      }
       if ((threads || mutexOnly) && mutexStorage(cx->getPointerOperand(), p))
         throw Unsupported("raw mutex atomic access");
       accessChecks(inst, guard, p, ty, st);
@@ -15161,9 +15229,11 @@ private:
                 : !ty->isIntegerTy() && !(ty->isPointerTy() && op == AtomicRMWInst::Xchg))
       throw Unsupported("instruction " + encode::describe(&rmw));
     Term p = enc.value(rmw.getPointerOperand());
-    observeGrowth(guard, false, false);
-    observeGrowth(mem.object(p));
-    observeGrowth(mem.offset(p));
+    if (meteringGrowth) {
+      observeGrowth(guard, false, false);
+      observeGrowth(mem.object(p));
+      observeGrowth(mem.offset(p));
+    }
     bool shared = threads && !privateAddress(p);
     Term old = shared ? threadAtomicRead(rmw, p, ty, guard, st)
                       : enc.fromBits(mem.load(st, p, ty), ty);
@@ -15242,16 +15312,18 @@ private:
     if (copy || name.starts_with("llvm.memset") || name == "memset") {
       Term dst = enc.value(c.getArgOperand(0)), v = enc.value(c.getArgOperand(1));
       Term len = enc.value(c.getArgOperand(2));
-      observeGrowth(guard, false, false);
-      observeGrowth(mem.object(dst));
-      observeGrowth(mem.offset(dst));
-      if (copy) {
-        observeGrowth(mem.object(v));
-        observeGrowth(mem.offset(v));
-      } else {
-        observeGrowth(v);
+      if (meteringGrowth) {
+        observeGrowth(guard, false, false);
+        observeGrowth(mem.object(dst));
+        observeGrowth(mem.offset(dst));
+        if (copy) {
+          observeGrowth(mem.object(v));
+          observeGrowth(mem.offset(v));
+        } else {
+          observeGrowth(v);
+        }
+        observeGrowth(len);
       }
-      observeGrowth(len);
       if (copy)
         lengthCheck(c, guard, len, {dst, v},
                     "dereference failure: memcpy length exceeds object bounds",
@@ -15270,7 +15342,7 @@ private:
       }
       if (t.isFalse(guard))
         return true;
-      if (copy && pendingGrowth < foldBudget) {
+      if (meteringGrowth && copy && pendingGrowth < foldBudget) {
         const APInt *object = t.constant(mem.object(v));
         const APInt *offset = t.constant(mem.offset(v));
         if (n && object && offset && object->getActiveBits() <= 64 &&
@@ -15783,6 +15855,10 @@ private:
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared logical growth allowance; each loop also has a storage allowance.
   unsigned foldBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
+  // Preserve main's bounded prefix before spending the general growth allowance.
+  unsigned prefixBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
+  bool meteringGrowth = false, opaquePublicAddress = false;
+  std::optional<std::pair<size_t, Loop *>> instructionMeter;
   llvm::DenseSet<uint64_t> growthTerms;
   size_t chargedSymbols = t.symbolCount();
   size_t pendingGrowth = 0;

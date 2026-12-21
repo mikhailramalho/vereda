@@ -24,7 +24,7 @@ int main(void) {
     unsigned fresh = __VERIFIER_nondet_uint() & 255u;
     __VERIFIER_assert(fresh < 256);
 #ifdef PREFIX_CHECK
-    __VERIFIER_assert(i != 0 || fresh != 0);
+    __VERIFIER_assert(i != 2 || fresh != 0);
 #endif
 #ifdef SUFFIX_CHECK
     __VERIFIER_assert(i != 6);

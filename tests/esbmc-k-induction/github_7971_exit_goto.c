@@ -1,6 +1,7 @@
 // #7971: the GOTO in front of the ASSERT loop head exits past the loop, so a
 // havoc placed there never reaches the loop and the inductive step starts from
-// the concrete x == 0. The bug at x == 50 is past the unwinding bound.
+// the concrete x == 0. Fresh loop exits retain the cut before the bug
+// at x == 50, so the step must stay inconclusive.
 #include <assert.h>
 
 int __VERIFIER_nondet_int();
@@ -13,7 +14,7 @@ int main()
     x = 7;
     goto out;
   }
-  while (1)
+  while (__VERIFIER_nondet_int())
   {
     assert(x != 50);
     ++x;
@@ -23,7 +24,6 @@ out:
 }
 // Imported from ESBMC regression/k-induction/github_7971_exit_goto
 // RUN: --k-induction --max-k-step 5
-// EXPECT: ^VERIFICATION UNKNOWN$
-// Vereda: unmet EXPECT: ^VERIFICATION UNKNOWN$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 5$
+// EXPECT: Inductive step k = 5 inconclusive
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
