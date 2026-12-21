@@ -2746,14 +2746,26 @@ Ref Terms::eq(const Ref &a, const Ref &b) {
       return boolean(false);
     if (na && nb && na->op == Op::Not && nb->op == Op::Not)
       return eq(na->a, nb->a);
-  } else if ((ca || cb) && eqConcatDepth < MaxFoldDepth) {
-    // A constant against a concat compares part by part, so a pointer to a
-    // known object is never equal to null or to another object's pointer.
-    const Ref &c = ca ? a : b, &x = ca ? b : a;
-    if (const Node *n = node(x); n && n->op == Op::Concat) {
-      FoldGuard guardDepth(eqConcatDepth);
-      unsigned w = n->b.width();
-      return land(eq(extract(c, c.width() - 1, w), n->a), eq(extract(c, w - 1, 0), n->b));
+  } else if (eqConcatDepth < MaxFoldDepth) {
+    if (ca || cb) {
+      // A constant against a concat compares part by part, so a pointer to a
+      // known object is never equal to null or to another object's pointer.
+      const Ref &c = ca ? a : b, &x = ca ? b : a;
+      if (const Node *n = node(x); n && n->op == Op::Concat) {
+        FoldGuard guardDepth(eqConcatDepth);
+        unsigned w = n->b.width();
+        return land(eq(extract(c, c.width() - 1, w), n->a), eq(extract(c, w - 1, 0), n->b));
+      }
+    } else {
+      const Node *na = node(a), *nb = node(b);
+      if (na && nb && na->op == Op::Concat && nb->op == Op::Concat &&
+          na->b.width() == nb->b.width() &&
+          (na->a == nb->a || na->b == nb->b ||
+           (constant(na->a) && constant(nb->a)) ||
+           (constant(na->b) && constant(nb->b)))) {
+        FoldGuard guardDepth(eqConcatDepth);
+        return land(eq(na->a, nb->a), eq(na->b, nb->b));
+      }
     }
   }
   if (!a.isBool())
@@ -3402,6 +3414,64 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
   const Node *last = node(arr);
   if (last && last->op == Op::Store && last->b == index)
     return last->c;
+  struct Location { Ref prefix, base; APInt offset; };
+  auto location = [this](Ref at) {
+    Ref prefix;
+    // Compare offsets only under an identical concatenated prefix.
+    if (const Node *n = node(at); n && n->op == Op::Concat) {
+      prefix = n->a;
+      at = n->b;
+    }
+    APInt offset(at.width(), 0);
+    for (unsigned budget = 8; budget; --budget) {
+      const Node *n = node(at);
+      if (!n) break;
+      if (n->op == Op::Add && constant(n->b)) {
+        offset += *constant(n->b);
+        at = n->a;
+      } else if (n->op == Op::Add && constant(n->a)) {
+        offset += *constant(n->a);
+        at = n->b;
+      } else if (n->op == Op::Sub && constant(n->b)) {
+        offset -= *constant(n->b);
+        at = n->a;
+      } else break;
+    }
+    if (const APInt *c = constant(at)) {
+      offset += *c;
+      at = {};
+    }
+    return Location{prefix, at, std::move(offset)};
+  };
+  // Peel provably-disjoint outer stores on symbolic BV indices (e.g.,
+  // multi-byte writes at p+0..p+7 or stores into a different constant object).
+  if (last && last->op == Op::Store && index.isBV() && !constant(index)) {
+    Location wanted = location(index);
+    const APInt *wantedPrefix = wanted.prefix ? constant(wanted.prefix) : nullptr;
+    for (unsigned budget = 16; budget; --budget) {
+      const Node *n = node(arr);
+      if (!n || n->op != Op::Store)
+        break;
+      if (n->b == index)
+        return n->c;
+      Location at = location(n->b);
+      if (at.prefix == wanted.prefix && at.base == wanted.base &&
+          at.offset.getBitWidth() == wanted.offset.getBitWidth()) {
+        if (at.offset == wanted.offset)
+          return n->c;
+        arr = n->a;
+        continue;
+      }
+      if (wantedPrefix && at.prefix && at.prefix.width() == wanted.prefix.width()) {
+        if (const APInt *atPrefix = constant(at.prefix); atPrefix && *atPrefix != *wantedPrefix) {
+          arr = n->a;
+          continue;
+        }
+      }
+      break;
+    }
+    last = node(arr);
+  }
   // Each arm just stored at the read index: select the values, without
   // asking the solver to construct either complete array model.
   if (last && last->op == Op::Ite) {
@@ -3412,35 +3482,6 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return ite(guard, a, b);
     }
     if (yes && no && yes->op == Op::Store && no->op == Op::Store && index.isBV()) {
-      struct Location { Ref prefix, base; APInt offset; };
-      auto location = [this](Ref at) {
-        Ref prefix;
-        // Compare offsets only under an identical concatenated prefix.
-        if (const Node *n = node(at); n && n->op == Op::Concat) {
-          prefix = n->a;
-          at = n->b;
-        }
-        APInt offset(at.width(), 0);
-        for (unsigned budget = 8; budget; --budget) {
-          const Node *n = node(at);
-          if (!n) break;
-          if (n->op == Op::Add && constant(n->b)) {
-            offset += *constant(n->b);
-            at = n->a;
-          } else if (n->op == Op::Add && constant(n->a)) {
-            offset += *constant(n->a);
-            at = n->b;
-          } else if (n->op == Op::Sub && constant(n->b)) {
-            offset -= *constant(n->b);
-            at = n->a;
-          } else break;
-        }
-        if (const APInt *c = constant(at)) {
-          offset += *c;
-          at = {};
-        }
-        return Location{prefix, at, std::move(offset)};
-      };
       Location wanted = location(index);
       auto readStore = [&](Ref array) -> Ref {
         for (unsigned budget = 8; budget; --budget) {
@@ -5340,6 +5381,12 @@ Ref Terms::store(const Ref &array, const Ref &index, const Ref &value) {
     return array;
   if (const Node *an = node(array); an && an->op == Op::Store && an->b == index)
     return store(an->a, index, value);
+  if (const APInt *ci = constant(index)) {
+    Ref arr = array;
+    unsigned steps = 16;
+    if (Ref cur = read(arr, *ci, steps); cur == value)
+      return array;
+  }
   return make({Op::Store, array, index, value});
 }
 
