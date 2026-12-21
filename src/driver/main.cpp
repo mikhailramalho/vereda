@@ -848,7 +848,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, Retry, Exact };
+enum class BaseYield { Fold, History, ResumeHistory, Retry, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -3066,8 +3066,11 @@ static int run(int argc, char **argv) {
                 return false;
               next = walked + kStep;
             }
+            if (reason == BaseYield::ResumeHistory)
+              next = walked + kStep;
             baseHasAdvanced = true;
             const char *phase = reason == BaseYield::Exact ? " before exact inductive solving" :
+                                reason == BaseYield::ResumeHistory ? " before resuming historical induction" :
                                 reason == BaseYield::History ? " during historical read" :
                                 reason == BaseYield::Fold ? " during inductive walk" :
                                                           " between inductive retries";
@@ -3086,6 +3089,17 @@ static int run(int argc, char **argv) {
           // producer choices, but keep each step's rejection history.
           // Leave resumable walks and diagnostic queries alone.
           bool resume = retainedSteps[j] && retainedSteps[j]->resumable();
+          // A deeper step over summary objects can revisit an expensive
+          // arbitrary-state counterexample. If every safety check in the
+          // reachable prefix folded away, extend that prefix by one bound
+          // first. An open bound still needs the complete step.
+          if (resume && !dumpSMTOnly && !dumpSMTToo && walked == depth &&
+              retainedSteps[j]->memory->historyCount() && retained && retained->resumable() &&
+              llvm::all_of(retained->checks, [&](const auto &c) {
+                return c.isUnwinding() || c.baseCandidate != SIZE_MAX ||
+                       retained->terms.isFalse(c.violated);
+              }) && advanceBase(BaseYield::ResumeHistory))
+            return *baseResult;
           auto *hints = dumpSMTOnly || dumpSMTToo || linearOnly || resume ? nullptr : &refinements;
           unsigned yieldAt = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
                                  ? nextDoublingBound(walked) : 0;

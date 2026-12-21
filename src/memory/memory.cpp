@@ -117,10 +117,7 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 // constant in either page can then tell nothing of where objects lie.
 Term Memory::belowLastPage(Term b, Term size) {
   Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
-  // Check the remaining space instead of constructing an addition and its
-  // overflow predicate. The size guard also prevents subtraction underflow;
-  // constant extents fold this to one comparison against a constant base limit.
-  return t.land(t.ule(size, top), t.ule(b, t.sub(top, size)));
+  return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
 }
 void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
                           const DeferredRange &r) {
@@ -297,12 +294,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     // below. Observed objects never advance that chain.
     // Reused ranges are checked above with the existing lifetime rules.
     if (o.observed) {
-      // Keep the endpoint form for observed ranges: in freely ordered layout
-      // queries it can be much cheaper than the equivalent folded base bound.
-      // Hidden ranges retain the constant-folded capacity check below.
-      Term endpointFits = t.land(t.lnot(t.uaddo(b, o.size)),
-                                 belowLastPage(past, t.bv(0, ptrBits)));
-      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), endpointFits);
+      Term layout = t.land(t.ugt(b, t.bv(0, ptrBits)), belowLastPage(b, o.size));
       if (o.kind != Kind::Heap)
         layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
       if (o.align > 1)
@@ -399,7 +391,16 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   } else {
     room = ordinary();
   }
-  Term layout = t.land(t.lor(reused, room), belowLastPage(b, o.size));
+  // A reusable stack range can lack a predecessor. Express the bound
+  // directly on its base for a fixed extent.
+  Term fits;
+  if (o.reused && o.kind == Kind::Stack && t.constant(o.size)) {
+    Term top = t.bv(-uint64_t(FirstPage), ptrBits);
+    fits = t.land(t.ule(o.size, top), t.ule(b, t.sub(top, o.size)));
+  } else {
+    fits = belowLastPage(b, o.size);
+  }
+  Term layout = t.land(t.lor(reused, room), fits);
   if (reuseStack && o.kind == Kind::Stack)
     layout = t.land(layout, t.ugt(b, t.bv(FirstPage, ptrBits)));
   if (o.align > 1)

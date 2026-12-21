@@ -294,6 +294,29 @@ int main(int argc, char **argv) {
       }
     }
 
+  // Fixed reusable stack ranges have the same inclusive endpoint limit.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.reuseStack = true;
+    auto st = mem.initial();
+    Term exists = t.symbol("stack.live", (*solver)->mkBoolSort());
+    Term size = t.bv(17, bits);
+    Term base = mem.address(mem.allocate(size, 1, exists, false,
+                                         vereda::memory::Memory::Kind::Stack, &st));
+    Term last = t.sub(t.bv(-int64_t(vereda::memory::Memory::FirstPage), bits), size);
+    auto possible = [&](Term active, Term start) {
+      return (*solver)->checkSatAssuming({t.queryTerm(active), t.queryTerm(t.eq(base, start))});
+    };
+    assert(possible(exists, last) == camada::CheckResult::SAT);
+    assert(possible(exists, t.add(last, t.bv(1, bits))) == camada::CheckResult::UNSAT);
+    assert(possible(exists, t.bv(-1, bits)) == camada::CheckResult::UNSAT);
+    assert(possible(t.lnot(exists), t.bv(-1, bits)) == camada::CheckResult::SAT);
+  }
+
   // Observed objects may meet in every range, but bytes and empty starts stay distinct.
   for (unsigned bits : {32u, 64u})
     for (auto kind : {vereda::memory::Memory::Kind::Static,
