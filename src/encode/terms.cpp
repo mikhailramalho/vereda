@@ -3037,7 +3037,11 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       if (lambdas.count(cur.id())) {
         // A havoc definition itself contains a select of cur. Its presence
         // does not mean the preservation equation has been asserted.
-        addDefinition(eq(make({Op::Select, cur, index}), reduce(cur, index)));
+        // Built as is: eq() may rewrite the select under the definition's
+        // own guard (pushed) into the definition, which leaves it free.
+        Ref read = make({Op::Select, cur, index}), def = reduce(cur, index);
+        if (read != def)
+          addDefinition(makeComm(Op::Eq, read, def));
       } else if (auto u = under.find(cur.id()); u != under.end()) {
         llvm::SmallVector<Ref, 2> kids = u->second;
         for (const Ref &k : kids)
