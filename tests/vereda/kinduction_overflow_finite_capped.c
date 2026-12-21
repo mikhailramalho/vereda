@@ -1,5 +1,5 @@
 // A limited early attempt cannot stand in for the final full query at the
-// same capped step depth. The product is safe by induction, not folding.
+// same capped step depth. The variable divisor keeps the step nonlinear.
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 3 --max-inductive-step 1
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction --max-k-step 3 --max-inductive-step 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
@@ -13,7 +13,7 @@ int main(void) {
   int value = __VERIFIER_nondet_int();
   __VERIFIER_assume(value == 1);
   for (unsigned i = 0; i < 1000 && __VERIFIER_nondet_uint(); ++i) {
-    __VERIFIER_assume(3 * value != 0);
+    __VERIFIER_assume(3 / value != 0);
     value = -value;
   }
   return 0;
