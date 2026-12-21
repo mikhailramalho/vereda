@@ -176,6 +176,7 @@ public:
     FreeOrderState freeOrder;
     bool orderInitialized = false;
     bool flexibleOrder = false;
+    bool reserveLastPage = true;
     llvm::DenseSet<uint64_t> baseRows;
     bool allBaseRows;
     llvm::DenseSet<uint64_t> sizeRows;
@@ -249,6 +250,10 @@ public:
   // (relative order, or adjacency to another object's one-past address): the
   // walker's static over-approximation. Reset by allocate().
   bool observing = false;
+  // Reserve the last page of the address space (for error pointers such as
+  // ERR_PTR / MAP_FAILED). Set to false by the walker when the module cannot
+  // observe the last page, keeping the gapped chain free of last-page bounds.
+  bool reserveLastPage = true;
   // Some object made so far is observed.
   bool anyObserved = false;
   // Observed objects take any disjoint order and may meet at one past; set
