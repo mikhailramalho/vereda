@@ -178,37 +178,49 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         v.status[idx] = Status::NotChecked;
     chainHolds.clear();
   };
-  // Before any early return, a Holds seen only under the chain order is
-  // rechecked under the exact order when a program failure was found (to
-  // list the checks that passed), else dropped and reported as deferred.
-  auto settle = [&] {
-    std::vector<size_t> held;
-    for (size_t idx : chainHolds)
-      if (v.status[idx] == Status::Holds)
-        held.push_back(idx);
-    clearChainHolds();
+  // A failure of anything but a bound cut stands only if the checks before
+  // it that held under the chain order alone also hold in the exact order:
+  // one exact query rechecks them, and another gives the failure's model
+  // back. Otherwise redo every phase in the exact order, which reports the
+  // failure sequential exact solving reports.
+  bool redo = false;
+  auto mustRedo = [&](size_t idx) {
+    if (checks[idx].boundCut)
+      return false;
+    SmallVector<camada::SMTExprRef, 16> held;
+    for (size_t j : chainHolds)
+      if (v.status[j] == Status::Holds)
+        held.push_back(t.solverTerm(checks[j].violated));
+    chainHolds.clear();
     if (held.empty())
-      return;
-    if (v.kind == Verdict::Violated && !v.check->isUnwinding()) {
-      SmallVector<camada::SMTExprRef, 16> exprs;
-      for (size_t idx : held)
-        exprs.push_back(t.solverTerm(checks[idx].violated));
-      t.releaseChainOrder();
-      if (encode::checked(s, s.checkSatAssuming({disjunction(s, exprs)})) ==
-          camada::CheckResult::UNSAT) {
-        for (size_t idx : held)
-          v.status[idx] = Status::Holds;
-        return;
-      }
-    }
-    v.deferred = true;
+      return false;
+    t.releaseChainOrder();
+    redo = encode::checked(s, s.checkSatAssuming({disjunction(s, held)})) !=
+               camada::CheckResult::UNSAT ||
+           encode::checked(s, s.checkSatAssuming({t.solverTerm(checks[idx].violated)})) !=
+               camada::CheckResult::SAT;
+    return redo;
+  };
+  // Before any other early return, a Holds seen only under the chain order
+  // goes back to NotChecked and the verdict is reported as deferred.
+  auto settle = [&] {
+    v.deferred = llvm::any_of(chainHolds, [&](size_t j) {
+      return v.status[j] == Status::Holds;
+    });
+    clearChainHolds();
   };
 
   for (int pass = 0; pass < 2; ++pass) {
     bool deferredPass = pass == 0 && deferAcrossPhases;
     if (pass == 1) {
-      if (!deferAcrossPhases || !t.hasDeferredFreeOrder())
+      if (!redo && (!deferAcrossPhases || !t.hasDeferredFreeOrder()))
         break;
+      if (std::exchange(redo, false)) {
+        v.status.assign(checks.size(), Status::NotChecked);
+        v.kind = Verdict::Safe;
+        v.check = nullptr;
+        chainHolds.clear();
+      }
       clearChainHolds();
       t.releaseChainOrder();
     }
@@ -255,6 +267,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       // and a call would switch Bitwuzla to its incremental mode.
       if (unwinding && incrementalBMC && t.isTrue(check.violated)) {
         if (!all) {
+          if (mustRedo(i))
+            break;
           reportFirst(i);
           settle();
           return v;
@@ -287,7 +301,8 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         switch (result) {
         case camada::CheckResult::SAT: {
           if (!all) {
-            reportFirst(g.indices[0]);
+            if (!mustRedo(g.indices[0]))
+              reportFirst(g.indices[0]);
             return true;
           }
           Model model(s, t);
@@ -332,10 +347,14 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
             guards.push_back(checks[g.indices.front()].violated);
           if (t.oppositeBranches(guards) && joint.start()) {
             try {
+              // The parent may pass a check that holds only under the chain
+              // order while this search runs; a model in the exact order
+              // reports a failure sequential exact solving could report.
+              t.releaseChainOrder();
               SmallVector<camada::SMTExprRef, 16> exprs;
               for (const Group &g : pendingGroups)
                 exprs.push_back(g.expr);
-              if (s.checkSatAssuming(t.withChainOrder({disjunction(s, exprs)})) ==
+              if (s.checkSatAssuming({disjunction(s, exprs)}) ==
                   camada::CheckResult::SAT) {
                 for (const Group &g : pendingGroups) {
                   if (auto value = s.getBool(g.expr); value && value.value()) {
@@ -405,7 +424,9 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     };
 
     bool usedChain = t.hasDeferredFreeOrder();
-    if (runPhase(groups)) {
+    if (redo || runPhase(groups)) {
+      if (redo)
+        break;
       settle();
       return v;
     }
@@ -426,7 +447,7 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
       }
     }
   }
-    if (!deferredPass || chainHolds.empty())
+    if (!redo && (!deferredPass || chainHolds.empty()))
       break;
   }
   return v;
@@ -512,39 +533,50 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         v.status[idx] = Status::NotChecked;
     chainHolds.clear();
   };
-  // As in decide(): recheck chain-only Holds under the exact order after a
-  // program failure, otherwise drop them and report the verdict deferred.
-  auto settle = [&] {
-    std::vector<size_t> held;
-    for (size_t idx : chainHolds)
-      if (v.status[idx] == Status::Holds)
-        held.push_back(idx);
-    clearChainHolds();
+  // As in decide(): a failure other than a bound cut after a Holds seen
+  // only under the chain order stands only after an exact recheck of those,
+  // else every phase is redone in the exact order; any other early return
+  // drops such Holds and reports the verdict deferred.
+  bool redo = false;
+  auto mustRedo = [&](size_t idx) {
+    if (checks[idx].boundCut)
+      return false;
+    SmallVector<camada::SMTExprRef, 16> held;
+    for (size_t j : chainHolds)
+      if (v.status[j] == Status::Holds)
+        held.push_back(t.solverTerm(checks[j].violated));
+    chainHolds.clear();
     if (held.empty())
-      return;
-    if (v.kind == Verdict::Violated && !v.check->isUnwinding()) {
-      // This solver asserts chainOrder; a fresh one replays only Terms'.
+      return false;
+    // This solver asserts chainOrder; a fresh one replays only Terms'.
+    auto exact = [&](camada::SMTExprRef query) {
       t.renew();
       t.releaseChainOrder();
-      camada::SMTSolver &s = t.solver();
-      SmallVector<camada::SMTExprRef, 16> exprs;
-      for (size_t idx : held)
-        exprs.push_back(t.solverTerm(checks[idx].violated));
-      s.addConstraint(disjunction(s, exprs));
-      if (encode::checked(s, s.check()) == camada::CheckResult::UNSAT) {
-        for (size_t idx : held)
-          v.status[idx] = Status::Holds;
-        return;
-      }
-    }
-    v.deferred = true;
+      t.solver().addConstraint(query);
+      return encode::checked(t.solver(), t.solver().check());
+    };
+    redo = exact(disjunction(t.solver(), held)) != camada::CheckResult::UNSAT ||
+           exact(t.solverTerm(checks[idx].violated)) != camada::CheckResult::SAT;
+    return redo;
+  };
+  auto settle = [&] {
+    v.deferred = llvm::any_of(chainHolds, [&](size_t j) {
+      return v.status[j] == Status::Holds;
+    });
+    clearChainHolds();
   };
 
   for (int pass = 0; pass < 2; ++pass) {
     bool deferredPass = pass == 0 && deferAcrossPhases;
     if (pass == 1) {
-      if (!deferAcrossPhases || !t.hasDeferredFreeOrder())
+      if (!redo && (!deferAcrossPhases || !t.hasDeferredFreeOrder()))
         break;
+      if (std::exchange(redo, false)) {
+        v.status.assign(checks.size(), Status::NotChecked);
+        v.kind = Verdict::Safe;
+        v.check = nullptr;
+        chainHolds.clear();
+      }
       clearChainHolds();
       t.releaseChainOrder();
     }
@@ -584,6 +616,8 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       }
       if (unwinding && skipUnwindModel && t.isTrue(checks[i].violated)) {
         if (!all) {
+          if (mustRedo(i))
+            goto exact;
           reportFirst(i, /*callViolated=*/false);
           settle();
           return v;
@@ -717,6 +751,8 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
               return unknown(first->indices[0],
                              "solver answered unknown: " + s.reasonUnknownDetail());
           }
+          if (mustRedo(first->indices[0]))
+            goto exact;
           reportFirst(first->indices[0], /*callViolated=*/true);
           settle();
           return v;
@@ -746,7 +782,8 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
       }
     }
   }
-    if (!deferredPass || chainHolds.empty())
+  exact:
+    if (!redo && (!deferredPass || chainHolds.empty()))
       break;
   }
   return v;

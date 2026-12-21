@@ -61,83 +61,105 @@ rejects.
 
 ## Soundness fixes
 
-An adversarial review of the first version found that only its SAT answers
-under the chain order were final, while several UNSAT answers under it were
-trusted. Probes compared main (`d2f9b7e95`), the first version (`1e24538ae`)
-and the fixed one; tests `vereda/chain_order_*` keep them.
+Two adversarial reviews found that only SAT answers under the chain order were
+final, while several UNSAT answers under it were trusted. The rule now is that
+under the chain order only a SAT answer stands; every result that would rest
+on an UNSAT seen with `chainOrder` assumed is first decided in the exact order.
+Probes compared main (`d2f9b7e95`), the first version (`1e24538ae`), the first
+round of fixes (`2dcddb7a4`) and the final one; tests `vereda/chain_order_*`
+keep them.
 
 1. Wrong TRUE in k-induction. When the program checks were UNSAT under the
    chain order and a bound cut was SAT, `decide` returned the cut, `bmc`
    turned it into `BoundTooSmall`, and the k-induction loop took that as a
    base case holding up to `k`. `onepast_loop.c` (`a + 2 != b` before an
    endless loop) and `kloop_lt.c` (`&a < &b` in the first iteration) gave
-   SUCCESSFUL with `--k-induction` (`-m32` and `-m64`); main gave FAILED. Now
-   `decide` and `decideNonIncremental` report such a verdict as
-   `Verdict::deferred`, `bmc` records the largest deferred bound
-   (`deferredBound`), and before "Proved by k-induction" the driver decides
-   bound `k` again in a fresh state under the exact order (`exactBaseAt`).
-   The parallel base worker (`--k-induction-parallel`) and a walk with an
-   incomplete part always decide exactly.
+   SUCCESSFUL with `--k-induction`; main gave FAILED. Now `decide` and
+   `decideNonIncremental` report such a verdict as `Verdict::deferred`, `bmc`
+   records the largest deferred bound (`deferredBound`), and before "Proved by
+   k-induction" the driver decides bound `k` again in a fresh state under the
+   exact order (`exactBaseAt`). The parallel base worker
+   (`--k-induction-parallel`) and a walk with an incomplete part always decide
+   exactly.
 2. Lost FAILED. With the cut open at every bound, the chain order was never
-   released and the run ended with UNKNOWN at bound 384 (`loop_lt.c`,
-   `heap_lt.c`, `kloop_lt.c`, `onepast_loop.c`, `join6_lt.c`). Before that
-   UNKNOWN the driver now decides the last bound exactly, which finds those
-   failures. `join5_lt.c`, whose loop is walked one bound at a time, still
-   does not reach bound 384 within 120 s (main fails it at bound 1, as the
-   first version did not): a failure that only free order allows, behind a
-   loop that never closes, is found only at the last bound or when the
-   inductive step holds. Deciding bound 1 exactly instead (as main does)
-   brings back the 120 s timeout on `cxusb` below.
+   released and the run ended with UNKNOWN at bound 384, or never ended under
+   `--unlimited-k-steps` (which `--property-file` implies). While a deferred
+   bound is open, the driver now also decides exactly at bounds 8, 64, 512,
+   and so on, and at the last bound. Bound 1 is left out on purpose: deciding
+   it exactly is what keeps main at `k = 1` on `s2io` and `cxusb`.
 3. Split-path lemma. `checkJoined` asserted `!claim` after every incoming path
    was UNSAT, also when those answers held only under the chain order; after
-   the release the recheck was UNSAT by construction, also at later bounds
-   with `--incremental-solver` or `--k-induction`. `split_loop0.c` (a claim
+   the release the recheck was UNSAT by construction. `split_loop0.c` (a claim
    joined from five `goto`s in the first loop iteration) gave SUCCESSFUL with
-   `--incremental-solver`, `--k-induction` and both. The lemma is now
-   `chainOrder => !claim` when the chain order was assumed.
-4. Results listing. When a program check failed, the checks before it that
-   were UNSAT only under the chain order were listed as passed, also outside
-   the deferred pass (`--no-incremental-bmc --unwind 1`). They are now rechecked
-   in one exact query after the release and listed only when it is UNSAT, so
-   `esbmc/deref_unmodelled_free_interior` still lists its passed checks.
-5. Chain order a subset of free order, as described above (by reading; a
-   hidden object's address cannot be compared, so no probe shows it).
+   `--incremental-solver`. The lemma is now `chainOrder => !claim` when the
+   chain order was assumed.
+4. Wrong failure. A failure found after checks that held only under the chain
+   order is not the one exact solving reports when one of those checks can
+   fail in the exact order: `memkind_lt.c` (a null dereference if `!(&a <
+   &b)`, then a leak) gave `FALSE_MEMTRACK` where main gives `FALSE_DEREF`, and
+   so did `cxusb` kernel-locking-mutex below, which is labelled
+   `false(valid-deref)`. The first round rechecked those checks after
+   reporting the failure, which only fixed the list of passed checks. Now,
+   before a failure other than a bound cut is reported, one exact query
+   rechecks the checks that passed only under the chain order, and a second
+   one gives the failure's model back; if the first is not UNSAT, every phase
+   is decided again in the exact order and only that result is printed (one
+   counterexample, also with `--k-induction-parallel`). The optional joint
+   counterexample search (#1415) searches in the exact order, since the parent
+   may pass a check under the chain order meanwhile; under the chain order
+   `dbl_lt_p2.c` reported its second assertion where the first one also fails.
+5. Chain order a subset of free order: a zero-size observed object no longer
+   lets the next object start at its base plus one (by reading).
 6. `--dump-smt` and `--dump-smt-only` asserted `chainOrder` in the dumped
    formula; they now release the chain order first and dump the exact one.
+7. Few observed objects (from a later revision of this change). With fewer
+   observed objects than pointer bits, the first query releases the chain
+   order (`Terms::hasDeferredFreeOrder`), so small programs are solved as on
+   main. This brings back main's times on small programs and keeps the gain
+   on the drivers, which observe hundreds of objects. The tests therefore
+   observe 32 more globals and run with `-m32`, so that they still take the
+   chain path (the two chain-order guard mutations below fail without it).
 
-Probe verdicts, main / first version / fixed:
+Probe verdicts. The 211 probes of the second review and the 83 of the first
+(`--k-induction`, `--k-induction-parallel`, `--unlimited-k-steps`,
+`--property-file`, `--multi-property`, `--incremental-solver`, `--unwind`,
+`-m32`) all give main's verdict and main's property kind; with two objects
+they now run in the exact order from the start. The probes below observe 72
+globals and so take the chain path (120 s per run, 300 s in the last column):
 
-| Probe | Flags | Main | First version | Fixed |
-|---|---|---|---|---|
-| `onepast_loop.c` | (default) | FAILED | UNKNOWN (384) | FAILED |
-| `onepast_loop.c` | `--k-induction` | FAILED | SUCCESSFUL | FAILED |
-| `kloop_lt.c` | `-m32`, `-m64` | FAILED | UNKNOWN (384) | FAILED |
-| `kloop_lt.c` | `-m32`/`-m64 --k-induction` | FAILED | SUCCESSFUL | FAILED |
-| `loop_lt.c`, `heap_lt.c` | `-m32`/`-m64`, with and without `--k-induction` | FAILED | UNKNOWN (384) | FAILED |
-| `join6_lt.c` | (default), `--k-induction` | FAILED | UNKNOWN (384) | FAILED |
-| `join4_lt.c` | `--k-induction` | FAILED | SUCCESSFUL | FAILED |
-| `split_loop0.c` | `--incremental-solver`, `--k-induction`, both | FAILED | SUCCESSFUL | FAILED |
-| `join5_lt.c` | (default), `--k-induction` | FAILED | timeout (120 s) | timeout (120 s) |
-| `mem_gt.c`, `memjoin_gt.c` | valid-memsafety | FALSE_DEREF | FALSE_MEMTRACK | FALSE_MEMTRACK |
+| Probe | Flags | Main | `2dcddb7a4` | Final, 120 s | Final, 300 s |
+|---|---|---|---|---|---|
+| `after_lt_p2.c` | (default), `--k-induction`, `--unlimited-k-steps` | FAILED, 95–109 s | timeout | timeout | FAILED, 156 s (main 96 s) |
+| `after_lt_p2.c` | `--k-induction --k-induction-parallel` | FAILED, 95 s | FAILED, 84 s | FAILED, 96 s | |
+| `pf_after_lt_p2.c` | unreach-call, with and without `--k-induction` | `FALSE_REACH`, 107–111 s | timeout | timeout | |
+| `memkind_lt_p2.c` | valid-memsafety, four flag sets | `FALSE_DEREF`, 114–119 s (one timeout) | `FALSE_MEMTRACK` | timeout | `FALSE_DEREF`, 287 s (main 94 s) |
+| `dbl_lt_p2.c` | four flag sets | timeout | `FAILED` (second assertion) | timeout | timeout (main too) |
+| `twoasrt_lt_p2.c` | four flag sets | timeout | `FAILED` (second assertion) | timeout | |
 
-The other 59 probe runs agree with main, among them every `--multi-property`,
-`--no-incremental-bmc --unwind 2` and `--unwind 2 --no-unwinding-assertions`
-run and the termination probes. Both memtrack verdicts are real: when the second `malloc` fails, the program
-returns without freeing the first block, and the chain order only changes
-which violation the solver meets first.
+No run gives SUCCESSFUL or another property kind than main; where main answers,
+it takes over 90 s, and the final version is slower because it first tries the
+chain order up to bound 8.
 
-Driver tasks after the fixes (`--k-induction -m64`, 8 GB address space, run
-two at a time on 16 cores):
+Driver tasks (`--k-induction -m64`, 8 GB address space, three runs at a time on
+16 cores):
 
-| Task | Main (`d2f9b7e95`) | First version | Fixed |
+| Task | Main (`d2f9b7e95`) | `2dcddb7a4` | Final |
 |---|---|---|---|
-| `s2io` clk1 (150 s, unreach-call) | stuck at `k = 1` | reached `k = 1,105` | reached `k = 1,155` |
-| `locktorture` (120 s, unreach-call) | timeout | `FALSE`, 0.8–1.3 s | `FALSE`, 0.9–1.7 s |
-| `cxusb` kernel-locking-mutex (120 s, valid-memsafety) | timeout | `FALSE`, 31 s, 347 MB | `FALSE`, 52 s, 2,787 MB |
+| `s2io` clk1 (150 s, unreach-call) | stuck at `k = 1` | reached `k = 1,235` | reached `k = 1,233` |
+| `locktorture` (120 s, unreach-call) | timeout | `FALSE`, 1.68 s, 127 MB | `FALSE`, 1.77 s, 127 MB |
+| `cxusb` kernel-locking-mutex (120 s, valid-memsafety) | timeout | `FALSE_MEMTRACK` (wrong kind), 59 s, 2,785 MB | timeout at `k = 3` |
 
-The `cxusb` cost is fix 4: the check before the failing one passed only
-under the chain order, and listing it as passed takes one exact query after
-the release, about 20 s and 2.4 GB here.
+On `cxusb` the chain order finds the leak at `k = 3`; the exact recheck shows
+that a check before it can fail too, and deciding `k = 3` again in the exact
+order does not finish within 120 s, as on main.
+
+Small benchmarks, three runs each:
+
+| Test | Main | `2dcddb7a4` | Final |
+|---|---|---|---|
+| `thread_handle_guarded_array` (unreach-call) | 5.8–6.2 s | 11.1–11.8 s | 5.9–6.2 s |
+| `chain_order_loop` (`-m64 --k-induction`, before padding) | 0.18–0.19 s | 1.48–1.52 s | 0.18 s |
+| `chain_order_heap` (`--k-induction`, before padding) | 0.19 s | 1.56–1.59 s | 0.18–0.19 s |
 
 ## Measurements
 
@@ -166,7 +188,7 @@ limit (`vmwgfx` ran with `--unwind 1 --no-unwinding-assertions -m32` under
   soundness fixes, two more CI mutants drop the exact base before a
   k-induction proof (`chain_order_kloop.c`) and the chain-order guard on the
   split-path lemma (`chain_order_split_lemma.c`); all 22 are caught.
-- After the soundness fixes the full `-L vereda` suite passes (9,082 tests,
+- After the soundness fixes the full `-L vereda` suite passes (9,084 tests,
   without `sc_native` and `return_address@run2`).
 - Full `-L vereda` suite passes (only native-binary `vereda/sc_native` hit a
   10 s pthread barrier timeout under `taskset`).

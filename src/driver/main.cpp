@@ -539,9 +539,11 @@ struct BMCState {
     if (arrival == reachedHeaders.end())
       return false;
     auto guard = terms.solverTerm(arrival->second);
+    // Before the scope: asking may release the chain order, whose
+    // constraints must outlive the pop.
+    bool usedChain = terms.hasDeferredFreeOrder();
     solver->push();
     terms.constrainDivisions();
-    bool usedChain = terms.hasDeferredFreeOrder();
     auto reached = vereda::encode::checked(
         *solver, solver->checkSatAssuming(terms.withChainOrder({guard})));
     solver->pop();
@@ -2803,6 +2805,7 @@ static int run(int argc, char **argv) {
   bool latestFiniteBase = false;
   bool firstWalk = true;
   bool baseHasAdvanced = false;
+  unsigned nextExact = 8;
   // Solves bound k again under the exact order if a bound deferred.
   auto exactBaseAt = [&](unsigned bound) {
     if (!deferredBound)
@@ -2865,6 +2868,17 @@ static int run(int argc, char **argv) {
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
       latestFiniteBase = finiteBase;
+    }
+    // A run without a last bound (--unlimited-k-steps) must still meet a
+    // failure only the exact order allows. Decide exactly at bounds 8, 64,
+    // 512, ...: each walk is at least eight times as deep as the last, so
+    // they cost a bounded share of the run. Bound 1 is left out: deciding it
+    // exactly is the cost the chain order avoids on large layouts.
+    if (deferredBound && walked >= nextExact) {
+      while (nextExact <= walked)
+        nextExact *= 8;
+      if (int r = exactBaseAt(walked); r != BoundTooSmall)
+        return r;
     }
     if (workers.base()) {
       std::vector<char> data(width);

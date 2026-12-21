@@ -161,6 +161,7 @@ public:
     std::vector<size_t> exposed;
     std::vector<DeferredRange> deferred;
     encode::Term chainOrder, chainEnd;
+    size_t observedCount = 0;
     bool emitted = false;
   };
   struct LayoutMark {

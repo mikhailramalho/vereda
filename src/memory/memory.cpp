@@ -268,10 +268,13 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     auto reserve = [&](const Object &range, Term limit) {
       auto r = makeRange(range, limit);
       if (!r) return;
-      if (deferFreeOrder && !freeOrder->emitted)
+      if (deferFreeOrder && !freeOrder->emitted) {
         freeOrder->deferred.push_back(*r);
-      else
+        if (r->observed)
+          ++freeOrder->observedCount;
+      } else {
         reserveRange(t, ptrBits, *freeOrder, *r);
+      }
     };
     if (!orderInitialized) {
       orderInitialized = true;
@@ -280,9 +283,10 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         freeOrder->chainEnd = end;
         auto st = freeOrder;
         unsigned bits = ptrBits;
-        t.setChainOrder(freeOrder->chainOrder, [&t = this->t, bits, st] {
-          emitFreeOrder(t, bits, *st);
-        });
+        t.setChainOrder(
+            freeOrder->chainOrder,
+            [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+            [bits, st] { return st->observedCount >= bits; });
       }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
@@ -625,9 +629,10 @@ void Memory::rollbackLayout(LayoutMark mark) {
   if (freeOrder->chainOrder && !freeOrder->emitted) {
     auto st = freeOrder;
     unsigned bits = ptrBits;
-    t.setChainOrder(freeOrder->chainOrder, [&t = this->t, bits, st] {
-      emitFreeOrder(t, bits, *st);
-    });
+    t.setChainOrder(
+        freeOrder->chainOrder,
+        [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+        [bits, st] { return st->observedCount >= bits; });
   } else {
     t.setChainOrder({}, {});
   }
