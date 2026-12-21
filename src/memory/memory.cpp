@@ -248,6 +248,18 @@ void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &s
     reserveRange(t, ptrBits, st, r);
 }
 
+// Below the sorted-run threshold, reserveRange compares each observed
+// range to every hidden range and each other observed range once. Apply
+// the pointer-width budget to those comparisons. Reaching the sorted-run
+// threshold still warrants a chain regardless of the hidden population.
+static bool preferChain(const Memory::FreeOrderState &st, unsigned bits) {
+  uint64_t observed = st.observedCount;
+  if (observed >= bits)
+    return true;
+  uint64_t hidden = st.deferred.size() - observed;
+  return observed && observed * hidden + observed * (observed - 1) / 2 >= bits;
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -337,7 +349,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         t.setChainOrder(
             freeOrder->chainOrder,
             [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
-            [bits, st] { return st->observedCount >= bits; });
+            [bits, st] { return preferChain(*st, bits); });
       }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
@@ -733,7 +745,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
     t.setChainOrder(
         freeOrder->chainOrder,
         [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
-        [bits, st] { return st->observedCount >= bits; });
+        [bits, st] { return preferChain(*st, bits); });
   } else {
     t.setChainOrder({}, {});
   }
