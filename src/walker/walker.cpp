@@ -10,6 +10,7 @@
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
+#include "solver/solver.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
@@ -4012,6 +4013,7 @@ public:
       recursionNumber = std::move(saved.recursionNumber);
       recursionsIn = std::move(saved.recursionsIn);
       summarised = std::move(saved.summarised);
+      recurrentSetsTried = std::move(saved.recurrentSetsTried);
     }
     // An immediate checkpoint saves neither the bindings nor the shadows:
     // nothing ran after it, so the live ones are still the prefix's.
@@ -4078,6 +4080,7 @@ private:
     cp.recursionNumber = recursionNumber;
     cp.recursionsIn = recursionsIn;
     cp.summarised = summarised;
+    cp.recurrentSetsTried = recurrentSetsTried;
     cp.bindingsMark = enc.markCheckpoint();
     cp.shadows = shadows;
     cp.stack = stack;
@@ -6446,17 +6449,13 @@ private:
         return;
       after.push_back(value);
     }
-    // Fresh temporary symbols make substitution simultaneous even when two
-    // phis exchange values. They never enter a global constraint.
+    // Rebuild once with all roots mapped simultaneously. In particular, two
+    // phis may exchange values without either replacement being substituted.
     auto replace = [&](Term formula, ArrayRef<Term> values) {
-      SmallVector<Term> temps;
-      for (unsigned j = 0; j < before.size(); ++j) {
-        temps.push_back(enc.fresh(variables[j]->getType(), "recurrent.rename"));
-        formula = t.substitute(formula, before[j], temps.back());
-      }
+      DenseMap<const void *, Term> mapped;
       for (unsigned j = 0; j < before.size(); ++j)
-        formula = t.substitute(formula, temps[j], values[j]);
-      return formula;
+        mapped[before[j].id()] = values[j];
+      return t.copyScalar(formula, t, mapped);
     };
     SmallVector<Term> candidates{path};
     for (unsigned a = 0; a < before.size(); ++a)
@@ -6494,9 +6493,15 @@ private:
     // including comparisons canonicalized from n >= 8 into n > 7.
     size_t guarded = candidates.size();
     for (Term predicate : predicates) {
-      if (replace(predicate, after) != predicate)
-        predicate = replace(predicate, after);
-      if (t.isTrue(predicate) || t.isFalse(predicate) || replace(predicate, after) != predicate)
+      Term next = replace(predicate, after);
+      if (!next)
+        return;
+      if (next != predicate)
+        predicate = next;
+      next = replace(predicate, after);
+      if (!next)
+        return;
+      if (t.isTrue(predicate) || t.isFalse(predicate) || next != predicate)
         continue;
       for (size_t k = 0; k < guarded && candidates.size() + 2 <= 128; ++k) {
         candidates.push_back(t.land(candidates[k], predicate));
@@ -6527,17 +6532,89 @@ private:
           }
       }
     }
-    for (Term candidate : candidates) {
-      Term bad = t.land(candidate, t.lnot(replace(candidate, after)));
-      // These fresh roots are disjoint from all reachable-walk constraints.
-      // A later SAT reachability claim also proves those constraints consistent.
-      auto answer = encode::checked(s, s.checkSatAssuming({t.solverTerm(bad)}));
+    // Closure contains only fresh scalar roots. Keep it independent of the
+    // walk's prefix constraints, search state, and array encoding.
+    auto created = solver::create(s.getSolverKind(), true);
+    if (!created) {
+      consumeError(created.takeError());
+      return;
+    }
+    auto &closureSolver = **created;
+    encode::Terms closure(closureSolver);
+    DenseMap<const void *, Term> copies;
+    for (unsigned j = 0; j < before.size(); ++j) {
+      Term x = before[j];
+      auto sort = x.isBool() ? closureSolver.mkBoolSort() : closureSolver.mkBVSort(x.width());
+      copies[x.id()] = closure.symbol("recurrent.root." + std::to_string(j), sort);
+    }
+    DenseSet<const void *> triedCandidates;
+    DenseMap<const void *, Term> violations;
+    auto violation = [&](Term candidate) -> Term {
+      if (auto it = violations.find(candidate.id()); it != violations.end())
+        return it->second;
+      Term next = replace(candidate, after);
+      if (!next)
+        return {};
+      return violations[candidate.id()] = t.land(candidate, t.lnot(next));
+    };
+    for (unsigned i = 0; i < candidates.size(); ++i) {
+      Term candidate = candidates[i];
+      if (!triedCandidates.insert(candidate.id()).second)
+        continue;
+      Term sourceBad = violation(candidate);
+      if (!sourceBad)
+        continue;
+      Term bad = t.copyScalar(sourceBad, closure, copies);
+      if (!bad)
+        continue;
+      auto answer = encode::checked(closureSolver,
+          closureSolver.checkSatAssuming({closure.solverTerm(bad)}));
+      if (answer == camada::CheckResult::SAT) {
+        // Read each root once, then fold the remaining violations at this
+        // concrete point. Querying the backend for every compound formula
+        // repeats its preprocessing. A true G(s) && !G(F(s)) is a witness
+        // against that template, so no closed template can be discarded.
+        solver::Model model(closureSolver, closure);
+        DenseMap<const void *, Term> point;
+        for (Term root : before)
+          if (const APInt *value = model.value(copies.lookup(root.id())))
+            point[root.id()] = root.isBool() ? closure.boolean(!value->isZero())
+                                            : closure.bv(*value);
+        for (unsigned j = i + 1; j < candidates.size(); ++j) {
+          Term other = candidates[j];
+          if (triedCandidates.contains(other.id()))
+            continue;
+          Term refutation = violation(other);
+          if (!refutation)
+            continue;
+          Term value = t.copyScalar(refutation, closure, point);
+          if (value && closure.isTrue(value))
+            triedCandidates.insert(other.id());
+        }
+        continue;
+      }
       if (answer != camada::CheckResult::UNSAT)
+        continue;
+      // Empty templates are vacuously closed. Discard them here too, so they
+      // never ask the prefix solver to establish their unreachability.
+      Term nonempty = t.copyScalar(candidate, closure, copies);
+      if (!nonempty || encode::checked(closureSolver,
+              closureSolver.checkSatAssuming({closure.solverTerm(nonempty)})) !=
+              camada::CheckResult::SAT)
+        continue;
+      Term instance = replace(candidate, actual);
+      if (!instance)
+        return;
+      Term reachable = t.land(reached, instance);
+      // A closed candidate can be empty or miss this reachable prefix. Only
+      // stop after finding a reachable one; later candidates may intersect it.
+      if (encode::checked(s, s.checkSatAssuming({t.solverTerm(reachable)})) !=
+          camada::CheckResult::SAT)
         continue;
       static const char setClaim = 0;
       claim(checks::Property::NonTermination, loopLocation(loop),
-            "reachable closed recurrent set", "", 0,
-            t.land(reached, replace(candidate, actual)), {loop, &setClaim});
+            "reachable closed recurrent set", "", 0, reachable, {loop, &setClaim});
+      return;
     }
   }
 
@@ -15855,6 +15932,7 @@ private:
     DenseMap<const CallBase *, unsigned> recursionNumber;
     DenseMap<const Function *, unsigned> recursionsIn;
     SmallPtrSet<const Loop *, 8> summarised;
+    DenseSet<const Loop *> recurrentSetsTried;
     std::optional<encode::Encoder::CheckpointMark> bindingsMark;
     DenseMap<const Value *, Shadow> shadows;
     uint64_t epoch = 0;
