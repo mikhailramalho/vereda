@@ -13,6 +13,48 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A symbolic store competes with a whole block in a large byte ledger.
+  // The RMW observes the old byte and supplies its replacement only when
+  // enabled and later than the block. Compare provenance as well as data.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    auto put = clock(0), update = clock(1), get = clock(2);
+    auto enabled = t.symbol("enabled", s.mkBoolSort());
+    auto yes = t.boolean(true), zero = t.bv(0, 40);
+    auto addr = t.ite(t.symbol("select", s.mkBoolSort()), t.bv(5, 64), t.bv(6, 64));
+    auto old = t.symbol("old", s.mkBVSort(40)), replacement = t.bv(0x201, 40);
+    for (unsigned i = 0; i < 256; ++i)
+      ledger.events.push_back({Event::Write, 0, i, yes, put, t.bv(i, 64), t.bv(256 + i, 40),
+                               40, 0, true});
+    ledger.events.push_back({Event::RMW, 1, 256, enabled, update, addr, replacement, 40, 0,
+                             true, zero, old});
+    auto correct = t.boolean(true);
+    for (unsigned i = 0; i < 256; ++i) {
+      auto value = t.symbol("read" + std::to_string(i), s.mkBVSort(40));
+      auto at = t.bv(i, 64);
+      ledger.events.push_back({Event::Read, 2, 257 + i, yes, get, at, value, 40, 0, true, zero});
+      auto expected = t.ite(t.ult(put, get), t.bv(256 + i, 40), zero);
+      auto last = t.land(enabled, t.land(t.ult(update, get),
+          t.lor(t.ult(get, put), t.ult(put, update))));
+      expected = t.ite(t.land(last, t.eq(at, addr)), replacement, expected);
+      correct = t.land(correct, t.eq(value, expected));
+    }
+    auto prior = t.ite(t.ult(put, update), t.add(t.bv(256, 40), t.extract(addr, 39, 0)), zero);
+    correct = t.land(correct, t.lor(t.lnot(enabled), t.eq(old, prior)));
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto check = [&](encode::Term condition) {
+      return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+    };
+    assert(check(t.land(enabled, t.land(t.ult(put, update), t.ult(update, get)))) ==
+           camada::CheckResult::SAT);
+    assert(check(t.land(t.lnot(enabled), t.ult(get, put))) == camada::CheckResult::SAT);
+    assert(check(t.lnot(correct)) == camada::CheckResult::UNSAT);
+  }
   // A completed join orders the first worker before a later spawn. A
   // skipped join must leave the second worker free to read initialization.
   // An intervening store can overwrite the first only when it runs and

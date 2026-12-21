@@ -1,4 +1,4 @@
-// Stage concurrency: eager SC read-from and from-read via a source clock.
+// Stage concurrency: SC read-from via source clocks or per-thread memory snapshots.
 #include "concurrency/events.h"
 #include "util/unsupported.h"
 #include <algorithm>
@@ -246,6 +246,45 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     cells[i] = &cell;
     cell.accesses.push_back(i);
   }
+  // A large symbolic byte class can require a comparison and a value
+  // match for every read/write pair. Instead, keep each writer's memory
+  // after every instruction. A byte carries its last write clock along
+  // with the complete value, including pointer provenance. Clock zero
+  // denotes no enabled write by this thread at that address.
+  struct Snapshot {
+    size_t index;
+    Term state;
+  };
+  std::vector<std::vector<Snapshot>> histories;
+  Term empty;
+  if (!concrete && memory.contains(nullptr)) {
+    const auto &cell = memory.at(nullptr);
+    const auto &first = events[cell.accesses.front()];
+    constexpr size_t MaxPairs = 65536;
+    size_t reads = 0;
+    for (size_t i : cell.accesses)
+      reads += events[i].kind != Event::Write;
+    if (reads && !cell.common && cell.stores > MaxPairs / reads &&
+        std::all_of(cell.accesses.begin(), cell.accesses.end(), [&](size_t i) {
+          return events[i].width == first.width && events[i].object.width() == first.object.width();
+        })) {
+      histories.resize(clocks.size());
+      empty = t.constArray(t.solver().mkBVSort(first.object.width()),
+                           t.bv(0, clockBits + first.width));
+      for (size_t i : cell.accesses) {
+        const auto &w = events[i];
+        if (w.kind != Event::Write && w.kind != Event::RMW) continue;
+        auto &h = histories[w.thread];
+        Term before = h.empty() ? empty : h.back().state;
+        Term entry = t.concat(clock(w.clock), w.value);
+        Term after = t.ite(w.guard, t.store(before, w.object, entry), before);
+        if (!h.empty() && events[h.back().index].clock == w.clock)
+          h.back().state = after;
+        else
+          h.push_back({i, after});
+      }
+    }
+  }
   llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 4>> atomicEnds;
   if (!regions.empty())
     for (size_t i = 0; i < events.size(); ++i)
@@ -291,6 +330,34 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (r.kind == Event::Write)
       continue;
+    if (r.memory && empty) {
+      // The strictly increasing clocks within one thread make its visible
+      // writes a prefix. Take the newest byte across the visible prefixes.
+      // A read-modify-write must observe the state before its whole clock.
+      Term latest = t.bv(0, clockBits);
+      Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
+      for (const auto &h : histories) {
+        if (h.empty()) continue;
+        Term available = empty;
+        if (events[h.front().index].thread == r.thread) {
+          for (const auto &[j, state] : h) {
+            if (j >= i || events[j].clock == r.clock) break;
+            available = state;
+          }
+        } else {
+          for (const auto &[j, state] : h)
+            available = t.ite(precedes(events[j], r), state, available);
+        }
+        if (available == empty) continue;
+        Term candidate = t.select(available, r.object);
+        Term stamp = t.extract(candidate, candidate.width() - 1, r.width);
+        Term newer = t.ult(latest, stamp);
+        ok = t.ite(newer, matches(t.extract(candidate, r.width - 1, 0)), ok);
+        latest = t.ite(newer, stamp, latest);
+      }
+      require(r.guard, ok);
+      continue;
+    }
     // When every store agrees, only the existence of a preceding store
     // matters. A read with no such store must still match initialization.
     // In particular an uninitialized cell cannot supply an arbitrary value.
