@@ -96,6 +96,13 @@ inline std::string asmText(const llvm::CallBase &call) {
   std::string text;
   llvm::StringRef rest = ia->getAsmString();
   while (!rest.empty()) {
+    // The operand pattern is anchored at a dollar sign. Copy the literal
+    // span in one step and leave escapes and operands to the parser below.
+    size_t dollar = rest.find('$');
+    text += rest.take_front(dollar);
+    if (dollar == llvm::StringRef::npos)
+      break;
+    rest = rest.drop_front(dollar);
     static const llvm::Regex operand("^\\$(\\{([0-9]+)(:[a-zA-Z]+)?\\}|([0-9]+))");
     llvm::SmallVector<llvm::StringRef, 5> match;
     unsigned n;
