@@ -403,6 +403,12 @@ static int finish(int code) {
 // What bmc() returns under --incremental-bmc when a loop or recursion needs
 // a larger bound.
 static const int BoundTooSmall = -1;
+// The largest bound whose BoundTooSmall rested on checks found UNSAT only
+// under the chain order (solver::Verdict::deferred), or 0. Such a bound is
+// not a base case: before the run ends without a failure, an exact base
+// (exactBase) must cover it.
+static unsigned deferredBound = 0;
+static bool exactBase = false;
 
 // Whether the sanitizer traps of a kind are checked: own, or both when
 // that came later; true unless the deciding flag is =false.
@@ -507,6 +513,7 @@ struct BMCState {
                                                         trackInit)),
         encoder(std::make_unique<vereda::encode::Encoder>(terms, *memory, fp2bv)) {
     terms.delayLayout();
+    memory->deferFreeOrder = true;
   }
 
   void observeOutputs() {
@@ -532,10 +539,21 @@ struct BMCState {
     if (arrival == reachedHeaders.end())
       return false;
     auto guard = terms.solverTerm(arrival->second);
+    // Before the scope: asking may release the chain order, whose
+    // constraints must outlive the pop.
+    bool usedChain = terms.hasDeferredFreeOrder();
     solver->push();
     terms.constrainDivisions();
-    auto reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+    auto reached = vereda::encode::checked(
+        *solver, solver->checkSatAssuming(terms.withChainOrder({guard})));
     solver->pop();
+    if (reached == camada::CheckResult::UNSAT && usedChain && terms.hasDeferredFreeOrder()) {
+      terms.releaseChainOrder();
+      solver->push();
+      terms.constrainDivisions();
+      reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+      solver->pop();
+    }
     return reached == camada::CheckResult::SAT;
   }
 
@@ -1047,6 +1065,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
           bad = state.terms.lor(bad, check.violated);
         // Build the query first, so the exact equations cover every abstracted term.
         auto query = state.terms.solverTerm(bad);
+        // Dump the exact formula, not one restricted to the chain order.
+        state.terms.releaseChainOrder();
         state.solver->push();
         state.terms.constrainDivisions();
         state.terms.constrainFloatingPoint();
@@ -1682,6 +1702,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
     for (const vereda::checks::Check &c : checks)
       if (c.baseCandidate == SIZE_MAX)
         anyViolated = terms.lor(anyViolated, c.violated);
+    // Dump the exact formula, not one restricted to the chain order.
+    terms.releaseChainOrder();
     solver.push();
     terms.constrainFloatingPoint();
     solver.addConstraint(terms.solverTerm(anyViolated));
@@ -1791,9 +1813,18 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       terms.renew();
       solverUsed = false;
     }
-    bool requested = !terms.isFalse(candidate) &&
-        vereda::encode::checked(solver, solver.checkSatAssuming(
-            {terms.solverTerm(candidate)})) != camada::CheckResult::UNSAT;
+    bool requested = false;
+    if (!terms.isFalse(candidate)) {
+      bool usedChain = terms.hasDeferredFreeOrder();
+      auto res = vereda::encode::checked(
+          solver, solver.checkSatAssuming(terms.withChainOrder({terms.solverTerm(candidate)})));
+      if (res == camada::CheckResult::UNSAT && usedChain && terms.hasDeferredFreeOrder()) {
+        terms.releaseChainOrder();
+        res = vereda::encode::checked(solver,
+            solver.checkSatAssuming({terms.solverTerm(candidate)}));
+      }
+      requested = res != camada::CheckResult::UNSAT;
+    }
     state->checkedLassoRequested = requested;
     if (checkedCandidate)
       *checkedCandidate = requested;
@@ -1927,6 +1958,17 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
+  // A deferred verdict may only advance the bound. Where it would end the
+  // run or prove a base case, decide again under the exact order.
+  if (verdict.deferred && verdict.kind == vereda::solver::Verdict::Violated &&
+      (exactBase || kInductionParallel || !incomplete.empty())) {
+    terms.releaseChainOrder();
+    if (solverUsed) {
+      terms.renew();
+      solverUsed = false;
+    }
+    verdict = decideBase();
+  }
   if (floatInput && (verdict.kind != vereda::solver::Verdict::Violated ||
                      verdict.check->isUnwinding()))
     return BoundTooSmall;
@@ -2030,6 +2072,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                          : verdict.check->unwindsAt;
     if (checkedCandidate)
       requestChecked();
+    if (verdict.deferred)
+      deferredBound = std::max(deferredBound, bound);
+    else if (bound >= deferredBound)
+      deferredBound = 0;
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
       if (state->resumable())
@@ -2354,8 +2400,16 @@ static int run(int argc, char **argv) {
             for (auto term : watch)
               rank.terms.observeLayout(term);
             rank.terms.observeLayout(bad);
+            bool usedChain = rank.terms.hasDeferredFreeOrder();
             auto answer = vereda::encode::checked(*rank.solver,
-                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+                rank.solver->checkSatAssuming(
+                    rank.terms.withChainOrder({rank.terms.solverTerm(bad)})));
+            if (answer == camada::CheckResult::UNSAT && usedChain &&
+                rank.terms.hasDeferredFreeOrder()) {
+              rank.terms.releaseChainOrder();
+              answer = vereda::encode::checked(*rank.solver,
+                  rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+            }
             if (answer == camada::CheckResult::SAT) {
               vereda::solver::Model model(*rank.solver, rank.terms);
               for (vereda::encode::Term term : watch) {
@@ -2761,6 +2815,17 @@ static int run(int argc, char **argv) {
   bool latestFiniteBase = false;
   bool firstWalk = true;
   bool baseHasAdvanced = false;
+  unsigned nextExact = 8;
+  // Solves bound k again under the exact order if a bound deferred.
+  auto exactBaseAt = [&](unsigned bound) {
+    if (!deferredBound)
+      return BoundTooSmall;
+    exactBase = true;
+    unsigned ignored = 0;
+    int r = bmc(*fn, bound, nullptr, &ignored);
+    exactBase = false;
+    return r;
+  };
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     // The base and step bounds can differ after a cooperative retry. Keep
     // the intervening induction opportunities and reuse the larger exact
@@ -2813,6 +2878,17 @@ static int run(int argc, char **argv) {
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
       latestFiniteBase = finiteBase;
+    }
+    // A run without a last bound (--unlimited-k-steps) must still meet a
+    // failure only the exact order allows. Decide exactly at bounds 8, 64,
+    // 512, ...: each walk is at least eight times as deep as the last, so
+    // they cost a bounded share of the run. Bound 1 is left out: deciding it
+    // exactly is the cost the chain order avoids on large layouts.
+    if (deferredBound && walked >= nextExact) {
+      while (nextExact <= walked)
+        nextExact *= 8;
+      if (int r = exactBaseAt(walked); r != BoundTooSmall)
+        return r;
     }
     if (workers.base()) {
       std::vector<char> data(width);
@@ -3301,6 +3377,8 @@ static int run(int argc, char **argv) {
       }
     } while (retry);
     if (stepsHold) {
+      if (int r = exactBaseAt(k); r != BoundTooSmall)
+        return r;
       workers.claim();
       info() << "Proved by k-induction at bound " << k << " (base case and inductive step)\n";
       std::vector<vereda::witness::LoopInvariant> invariants;
@@ -3439,6 +3517,9 @@ static int run(int argc, char **argv) {
            << ") with loops still open\n";
     return finish(0);
   }
+  // A failure only the exact order allows stays hidden while bounds defer.
+  if (int r = exactBaseAt(walked); r != BoundTooSmall)
+    return r;
   return finish(unknown("no verdict up to bound " + std::to_string(maxKStep)));
 }
 

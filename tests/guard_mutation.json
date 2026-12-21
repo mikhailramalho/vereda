@@ -621,5 +621,21 @@
     "anchor": "state.slots.push_back(p);",
     "replacement": "(void)0;",
     "test": "tests/vereda/termination_lasso_slot_call_safe.c"
+  },
+  {
+    "name": "chain-order-proof-base",
+    "file": "src/driver/main.cpp",
+    "anchor": "if (int r = exactBaseAt(k); r != BoundTooSmall)",
+    "replacement": "if (int r = BoundTooSmall; r != BoundTooSmall)",
+    "test": "tests/vereda/chain_order_kloop.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "chain-order-split-lemma",
+    "file": "src/solver/solver.cpp",
+    "anchor": "      if (chained)\n        lemma = s.mkOr(",
+    "replacement": "      if (false)\n        lemma = s.mkOr(",
+    "test": "tests/vereda/chain_order_split_lemma.c",
+    "baseline": "FAILED"
   }
 ]

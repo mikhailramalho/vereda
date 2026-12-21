@@ -119,6 +119,100 @@ Term Memory::belowLastPage(Term b, Term size) {
   Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
   return t.land(t.lnot(t.uaddo(b, size)), t.ule(t.add(b, size), top));
 }
+void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
+                          const DeferredRange &r) {
+  auto &s = t.solver();
+  auto commit = [&](const LayoutRange &range) {
+    auto run = std::make_shared<LayoutRun>();
+    run->rows.push_back({range.active, t.ite(range.active, range.base, t.bv(0, ptrBits)),
+                                     t.ite(range.active, range.past, t.bv(0, ptrBits))});
+    run->count = t.ite(range.active, t.bv(1, 1), t.bv(0, 1));
+    size_t level = 0;
+    while (level < st.runs.size() && st.runs[level]) {
+      const auto &old = *st.runs[level];
+      auto merged = std::make_shared<LayoutRun>();
+      merged->rows = old.rows;
+      merged->rows.insert(merged->rows.end(), run->rows.rbegin(), run->rows.rend());
+      auto &rows = merged->rows;
+      // Two increasing runs, one reversed, form a bitonic sequence.
+      for (size_t stride = rows.size() / 2; stride; stride /= 2)
+        for (size_t i = 0; i < rows.size(); ++i) {
+          size_t j = i ^ stride;
+          if (i >= j) continue;
+          auto a = rows[i], b = rows[j];
+          Term swap = t.lor(t.land(t.lnot(a.active), b.active),
+              t.land(t.land(a.active, b.active), t.ugt(a.base, b.base)));
+          rows[i] = {t.ite(swap, b.active, a.active), t.ite(swap, b.base, a.base),
+                     t.ite(swap, b.past, a.past)};
+          rows[j] = {t.ite(swap, a.active, b.active), t.ite(swap, a.base, b.base),
+                     t.ite(swap, a.past, b.past)};
+        }
+      for (size_t i = 1; i < rows.size(); ++i)
+        t.addLayout(t.implies(rows[i].active, t.ult(rows[i - 1].past, rows[i].base)));
+      merged->count = t.add(t.zext(old.count, 1), t.zext(run->count, 1));
+      run = std::move(merged);
+      st.runs[level++].reset();
+    }
+    unsigned bits = run->count.width();
+    run->bases = run->pasts = t.constArray(s.mkBVSort(bits), t.bv(0, ptrBits));
+    for (size_t i = 0; i < run->rows.size(); ++i) {
+      run->bases = t.store(run->bases, t.bv(i, bits), run->rows[i].base);
+      run->pasts = t.store(run->pasts, t.bv(i, bits), run->rows[i].past);
+    }
+    if (level == st.runs.size()) st.runs.emplace_back();
+    st.runs[level] = std::move(run);
+  };
+  auto gap = [&](const LayoutRange &range, const LayoutRun &run) {
+    unsigned bits = run.count.width();
+    Term rank = t.bv(0, bits);
+    // Count the live bases <= the new base. Inactive rows form a suffix.
+    for (size_t stride = run.rows.size(); stride; stride /= 2) {
+      Term probe = t.add(rank, t.bv(stride - 1, bits));
+      Term before = t.land(t.ult(probe, run.count),
+                           t.ule(t.select(run.bases, probe), range.base));
+      rank = t.ite(before, t.add(rank, t.bv(stride, bits)), rank);
+    }
+    Term lower = t.lor(t.eq(rank, t.bv(0, bits)),
+        t.ult(t.select(run.pasts, t.sub(rank, t.bv(1, bits))), range.base));
+    Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
+    t.addLayout(t.implies(range.active, t.land(lower, upper)));
+  };
+  if (r.observed && st.exposed.size() == ptrBits) {
+    for (const auto &old : st.pending) commit(old);
+    st.pending.clear();
+    st.exposed.clear();
+  }
+  auto separate = [&](const LayoutRange &old) {
+    Term disjoint = t.lor(t.ult(r.past, old.base), t.ult(old.past, r.base));
+    t.addLayout(t.implies(t.land(r.active, old.active), disjoint));
+  };
+  if (r.observed) {
+    for (const auto &old : st.pending) separate(old);
+  } else {
+    for (size_t i : st.exposed) separate(st.pending[i]);
+  }
+  LayoutRange next{r.base, r.past, r.active};
+  if (r.observed) st.exposed.push_back(st.pending.size());
+  for (const auto &run : st.runs)
+    if (run) gap(next, *run);
+  st.pending.push_back(next);
+}
+
+void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &st) {
+  if (st.emitted)
+    return;
+  st.emitted = true;
+  if (st.chainOrder) {
+    t.addLayout(t.lnot(st.chainOrder));
+    if (t.chainOrder() == st.chainOrder)
+      t.setChainOrder({}, {});
+  }
+  auto pending = std::move(st.deferred);
+  st.deferred.clear();
+  for (const auto &r : pending)
+    reserveRange(t, ptrBits, st, r);
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -156,98 +250,44 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
         layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
       t.addLayout(t.implies(o.exists, layout));
     }
-    // Buffer W observed ranges (W is pointer width). Local pair work is
-    // O(NW); immutable sorted runs separate buffers in O(N log^2 N) work.
-    auto commit = [&](const LayoutRange &range) {
-      auto run = std::make_shared<LayoutRun>();
-      run->rows.push_back({range.active, t.ite(range.active, range.base, t.bv(0, ptrBits)),
-                                       t.ite(range.active, range.past, t.bv(0, ptrBits))});
-      run->count = t.ite(range.active, t.bv(1, 1), t.bv(0, 1));
-      size_t level = 0;
-      while (level < orderRuns.size() && orderRuns[level]) {
-        const auto &old = *orderRuns[level];
-        auto merged = std::make_shared<LayoutRun>();
-        merged->rows = old.rows;
-        merged->rows.insert(merged->rows.end(), run->rows.rbegin(), run->rows.rend());
-        auto &rows = merged->rows;
-        // Two increasing runs, one reversed, form a bitonic sequence.
-        for (size_t stride = rows.size() / 2; stride; stride /= 2)
-          for (size_t i = 0; i < rows.size(); ++i) {
-            size_t j = i ^ stride;
-            if (i >= j) continue;
-            auto a = rows[i], b = rows[j];
-            Term swap = t.lor(t.land(t.lnot(a.active), b.active),
-                t.land(t.land(a.active, b.active), t.ugt(a.base, b.base)));
-            rows[i] = {t.ite(swap, b.active, a.active), t.ite(swap, b.base, a.base),
-                       t.ite(swap, b.past, a.past)};
-            rows[j] = {t.ite(swap, a.active, b.active), t.ite(swap, a.base, b.base),
-                       t.ite(swap, a.past, b.past)};
-          }
-        for (size_t i = 1; i < rows.size(); ++i)
-          t.addLayout(t.implies(rows[i].active, t.ult(rows[i - 1].past, rows[i].base)));
-        merged->count = t.add(t.zext(old.count, 1), t.zext(run->count, 1));
-        run = std::move(merged);
-        orderRuns[level++].reset();
-      }
-      unsigned bits = run->count.width();
-      run->bases = run->pasts = t.constArray(s.mkBVSort(bits), t.bv(0, ptrBits));
-      for (size_t i = 0; i < run->rows.size(); ++i) {
-        run->bases = t.store(run->bases, t.bv(i, bits), run->rows[i].base);
-        run->pasts = t.store(run->pasts, t.bv(i, bits), run->rows[i].past);
-      }
-      if (level == orderRuns.size()) orderRuns.emplace_back();
-      orderRuns[level] = std::move(run);
-    };
-    auto gap = [&](const LayoutRange &range, const LayoutRun &run) {
-      unsigned bits = run.count.width();
-      Term rank = t.bv(0, bits);
-      // Count the live bases <= the new base. Inactive rows form a suffix.
-      for (size_t stride = run.rows.size(); stride; stride /= 2) {
-        Term probe = t.add(rank, t.bv(stride - 1, bits));
-        Term before = t.land(t.ult(probe, run.count),
-                             t.ule(t.select(run.bases, probe), range.base));
-        rank = t.ite(before, t.add(rank, t.bv(stride, bits)), rank);
-      }
-      Term lower = t.lor(t.eq(rank, t.bv(0, bits)),
-          t.ult(t.select(run.pasts, t.sub(rank, t.bv(1, bits))), range.base));
-      Term upper = t.lor(t.eq(rank, run.count), t.ult(range.past, t.select(run.bases, rank)));
-      t.addLayout(t.implies(range.active, t.land(lower, upper)));
-    };
     // A range runs from its start to its end, inclusive of neither: two
     // ranges are disjoint when one's end is below the other's start. An
     // observed object spans its own bytes (an empty one keeps one), so two of
     // them may meet at one past; a hidden one adds a byte on each side, which
     // keeps its one-past address and its base off every other object.
-    auto reserve = [&](const Object &range, Term limit) {
+    auto makeRange = [&](const Object &range, Term limit) -> std::optional<DeferredRange> {
       Term active = t.land(range.exists, t.lnot(range.reused ? range.reused : t.boolean(false)));
-      if (t.isFalse(active)) return;
+      if (t.isFalse(active)) return std::nullopt;
       Term one = t.bv(1, ptrBits), zero = t.bv(0, ptrBits);
       Term start = range.observed ? range.base : t.sub(range.base, one);
-      Term end = range.observed
+      Term last = range.observed
           ? t.add(range.base, t.ite(t.eq(range.size, zero), zero, t.sub(range.size, one)))
           : limit;
-      if (range.observed && orderExposed.size() == ptrBits) {
-        for (const auto &old : orderPending) commit(old);
-        orderPending.clear();
-        orderExposed.clear();
-      }
-      auto separate = [&](const LayoutRange &old) {
-        Term disjoint = t.lor(t.ult(end, old.base), t.ult(old.past, start));
-        t.addLayout(t.implies(t.land(active, old.active), disjoint));
-      };
-      if (range.observed) {
-        for (const auto &old : orderPending) separate(old);
+      return DeferredRange{start, last, active, range.observed};
+    };
+    auto reserve = [&](const Object &range, Term limit) {
+      auto r = makeRange(range, limit);
+      if (!r) return;
+      if (deferFreeOrder && !freeOrder->emitted) {
+        freeOrder->deferred.push_back(*r);
+        if (r->observed)
+          ++freeOrder->observedCount;
       } else {
-        for (size_t i : orderExposed) separate(orderPending[i]);
+        reserveRange(t, ptrBits, *freeOrder, *r);
       }
-      LayoutRange next{start, end, active};
-      if (range.observed) orderExposed.push_back(orderPending.size());
-      for (const auto &run : orderRuns)
-        if (run) gap(next, *run);
-      orderPending.push_back(next);
     };
     if (!orderInitialized) {
       orderInitialized = true;
+      if (deferFreeOrder && !freeOrder->emitted) {
+        freeOrder->chainOrder = t.symbol("chainOrder#" + std::to_string(fresh++), s.mkBoolSort());
+        freeOrder->chainEnd = end;
+        auto st = freeOrder;
+        unsigned bits = ptrBits;
+        t.setChainOrder(
+            freeOrder->chainOrder,
+            [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+            [bits, st] { return st->observedCount >= bits; });
+      }
       for (size_t id = 1; id < objects.size(); ++id) {
         const Object &other = objects[id];
         if (&other != &o && other.laidOut)
@@ -255,6 +295,19 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       }
     }
     reserve(o, past);
+    // The chain starts each range (as reserve() widens it) above the end of
+    // the previous one, so every chain layout is a free-order layout: a
+    // hidden object keeps its byte after an empty observed one too.
+    if (deferFreeOrder && !freeOrder->emitted)
+      if (auto r = makeRange(o, past)) {
+        Term above = t.ugt(r->base, freeOrder->chainEnd);
+        if (o.kind == Kind::Heap)
+          above = t.land(above, t.uge(b, t.bv(FirstPage, ptrBits)));
+        if (lowEnd != t.bv(0, ptrBits))
+          above = t.land(above, t.ugt(r->base, lowEnd));
+        t.addLayout(t.implies(t.land(freeOrder->chainOrder, r->active), above));
+        freeOrder->chainEnd = t.ite(r->active, r->past, freeOrder->chainEnd);
+      }
     if (o.observed)
       return;
   }
@@ -575,8 +628,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
-                  orderRuns, orderPending, orderExposed, orderInitialized,
-                  flexibleOrder, baseRows, allBaseRows, sizeRows, allSizeRows, {}};
+                  *freeOrder, orderInitialized, flexibleOrder,
+                  baseRows, allBaseRows, sizeRows, allSizeRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
   return mark;
@@ -588,11 +641,19 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
-  orderRuns = std::move(mark.orderRuns);
-  orderPending = std::move(mark.orderPending);
-  orderExposed = std::move(mark.orderExposed);
+  freeOrder = std::make_shared<FreeOrderState>(std::move(mark.freeOrder));
   orderInitialized = mark.orderInitialized;
   flexibleOrder = mark.flexibleOrder;
+  if (freeOrder->chainOrder && !freeOrder->emitted) {
+    auto st = freeOrder;
+    unsigned bits = ptrBits;
+    t.setChainOrder(
+        freeOrder->chainOrder,
+        [&t = this->t, bits, st] { emitFreeOrder(t, bits, *st); },
+        [bits, st] { return st->observedCount >= bits; });
+  } else {
+    t.setChainOrder({}, {});
+  }
   bases = mark.bases;
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);

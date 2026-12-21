@@ -149,16 +149,24 @@ public:
   // for prefix objects whose addresses were first used in the suffix.
   // An ordering range: base holds its start and past its end (place()).
   struct LayoutRange { encode::Term base, past, active; };
+  struct DeferredRange { encode::Term base, past, active; bool observed; };
   struct LayoutRun {
     struct Row { encode::Term active, base, past; };
     std::vector<Row> rows;
     encode::Term count, bases, pasts;
   };
+  struct FreeOrderState {
+    std::vector<std::shared_ptr<const LayoutRun>> runs;
+    std::vector<LayoutRange> pending;
+    std::vector<size_t> exposed;
+    std::vector<DeferredRange> deferred;
+    encode::Term chainOrder, chainEnd;
+    size_t observedCount = 0;
+    bool emitted = false;
+  };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
-    std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
-    std::vector<LayoutRange> orderPending;
-    std::vector<size_t> orderExposed;
+    FreeOrderState freeOrder;
     bool orderInitialized = false;
     bool flexibleOrder = false;
     llvm::DenseSet<uint64_t> baseRows;
@@ -229,6 +237,9 @@ public:
   // Observed objects take any disjoint order and may meet at one past; set
   // at the first one placed. Other objects retain the gapped allocation chain.
   bool flexibleOrder = false;
+  // Defer free-order disjointness until a solver query is UNSAT under the
+  // retractable chain order. Disabled by default for direct unit tests.
+  bool deferFreeOrder = false;
   // Allocates every global of m, and every function whose address is taken,
   // exposed as the predicate says; the globals' initialisers go in with
   // initialise().
@@ -755,6 +766,9 @@ private:
 
   encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
+  static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
+                           const DeferredRange &r);
+  static void emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &st);
 
   encode::Terms &t;
   camada::SMTSolver &s;
@@ -777,9 +791,8 @@ private:
   size_t obsBaseStored = 0;
   size_t obsExposedCount = 0;
   // Immutable sorted runs index committed ranges; the buffer keeps local pairs.
-  std::vector<std::shared_ptr<const LayoutRun>> orderRuns;
-  std::vector<LayoutRange> orderPending;
-  std::vector<size_t> orderExposed;
+  // Shared with Terms so deferred free-order release survives Memory reset before solving.
+  std::shared_ptr<FreeOrderState> freeOrder = std::make_shared<FreeOrderState>();
   bool orderInitialized = false;
   uint64_t reserved = FirstPage; // upper bound on the space needed for a packed layout
   uint64_t certainBytes = 0; // room the objects allocate checks take
