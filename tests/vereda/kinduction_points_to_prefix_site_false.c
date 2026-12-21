@@ -1,6 +1,6 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4
-// EXPECT: Checking base bound k = 3 before resuming historical induction
+// EXPECT: Checking base bound k = 3 before resuming memory induction
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: Proved by k-induction
 #include <stdlib.h>
