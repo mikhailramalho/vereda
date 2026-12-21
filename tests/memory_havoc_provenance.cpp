@@ -564,4 +564,52 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // Opaque/symbolic provenance stored in many objects reaches all exposed
+  // objects through ExposedSuperNode in both havocCall and loopCallObjects,
+  // while leaving unexposed objects untouched (#2286).
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term unexposed = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+    mem.store(st, unexposed, t.bv(42, 8), byte);
+    std::vector<Term> exposedObjs, holders;
+    for (unsigned i = 0; i < 64; ++i) {
+      Term ex = mem.allocate(t.bv(8, bits), 8, t.boolean(true), true);
+      mem.store(st, ex, t.bv(77, 8), byte);
+      exposedObjs.push_back(ex);
+      Term h = mem.allocate(t.bv(bits / 8, bits), 8, t.boolean(true), false);
+      Term symObj = t.symbol("sym.prov." + std::to_string(i), (*solver)->mkBVSort(32));
+      Term symPtr = mem.ptr(symObj, t.bv(0, bits));
+      mem.store(st, h, symPtr, ptr);
+      holders.push_back(h);
+    }
+    // loopCallObjects must expand ExposedSuperNode into every exposed object.
+    auto loopObjs = mem.loopCallObjects(st, {holders[0]});
+    assert(loopObjs.size() >= exposedObjs.size());
+    for (Term ex : exposedObjs) {
+      bool found = false;
+      for (Term o : loopObjs)
+        if (o == ex)
+          found = true;
+      assert(found);
+    }
+    for (Term o : loopObjs)
+      assert(o != unexposed);
+
+    // havocCall must reach exposed objects via ExposedSuperNode and preserve unexposed.
+    mem.havocCall(st, {holders[0]}, {}, true);
+    Term exVal = mem.load(st, exposedObjs.back(), byte);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(exVal, t.bv(77, 8))))}) ==
+           camada::CheckResult::SAT);
+    Term privVal = mem.load(st, unexposed, byte);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(privVal, t.bv(42, 8))))}) ==
+           camada::CheckResult::UNSAT);
+  }
 }

@@ -4777,6 +4777,13 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
     // Only the decoded alternatives name objects in the graph.
     if (provenanceTag(id))
       continue;
+    if (id == ExposedSuperNode) {
+      if (auto found = edges.find(id); found != edges.end())
+        for (const auto &[next, condition] : found->second)
+          if (seen.insert(next).second)
+            pending.push_back(next);
+      continue;
+    }
     if (id >= objects.size())
       throw Unsupported("a loop asm write into an unknown object");
     // Field storage shares its containing object's pointer edges. Include
@@ -5305,8 +5312,10 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
           addCond(reachIn, t.land(compCond, inIt->second));
         if (t.isFalse(reachIn))
           continue;
-        addTarget(u, reachIn);
-        hold(u, reachIn);
+        if (u != ExposedSuperNode) {
+          addTarget(u, reachIn);
+          hold(u, reachIn);
+        }
         auto it = to.find(u);
         if (it == to.end())
           continue;
@@ -5541,6 +5550,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (objects[id].exposed)
       exposed.push_back(id);
   llvm::DenseSet<uint64_t> holdsRead;
+  bool usedExposedSuper = false;
   // The objects a byte of provenance prov may point to, for each object in,
   // with each provenance looked up once.
   llvm::DenseMap<const void *, std::pair<std::vector<uint64_t>, bool>> targets;
@@ -5600,12 +5610,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           edge(o, x, t.land(base, into(prov, x, integers)));
       else if (read && !exposed.empty()) {
         if (t.isTrue(base)) {
-          if (holdsRead.insert(o).second)
-            for (uint64_t x : exposed)
-              edge(o, x, t.boolean(true));
+          if (holdsRead.insert(o).second) {
+            edge(o, ExposedSuperNode, t.boolean(true));
+            usedExposedSuper = true;
+          }
         } else if (!holdsRead.count(o)) {
-          for (uint64_t x : exposed)
-            edge(o, x, base);
+          edge(o, ExposedSuperNode, base);
+          usedExposedSuper = true;
         }
       }
     }
@@ -5929,12 +5940,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       edge(o, x, cond);
     if (bag.readCond && !exposed.empty()) {
       if (t.isTrue(bag.readCond)) {
-        if (holdsRead.insert(o).second)
-          for (uint64_t x : exposed)
-            edge(o, x, t.boolean(true));
+        if (holdsRead.insert(o).second) {
+          edge(o, ExposedSuperNode, t.boolean(true));
+          usedExposedSuper = true;
+        }
       } else if (!holdsRead.count(o)) {
-        for (uint64_t x : exposed)
-          edge(o, x, bag.readCond);
+        edge(o, ExposedSuperNode, bag.readCond);
+        usedExposedSuper = true;
       }
     }
   };
@@ -5955,6 +5967,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         emitBag(k.first, it->second);
     }
   });
+  if (usedExposedSuper)
+    for (uint64_t x : exposed)
+      edge(ExposedSuperNode, x, t.boolean(true));
   return to;
 }
 
