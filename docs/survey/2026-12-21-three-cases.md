@@ -3,6 +3,8 @@
 Two slowdowns reproduce over this 46-commit interval. The framebuffer case
 spends more time in the final solver. The floppy case spends more time in a
 solver call **inside the walk**. The array case is level in back-to-back runs.
+The [main recheck](#recheck-against-main-at-030a2adbe) shows a faster
+internal floppy query with most of the gain lost in final solving.
 
 ## Four pairs in the original case order
 
@@ -126,6 +128,62 @@ resulting query, even though the time appears under Walk. None of these
 prefix measurements predicts the exact change in end-to-end time, since
 the final solve also varies and was faster at the later endpoint.
 
+## Recheck against main at 030a2adbe
+
+I fetched main at 030a2adbee1f3b86d05dd2aa760373cebe5479b7, six commits
+after 56529b48c. I rebuilt that tip separately and reran both original
+binaries in the same session. For each case I ran cbb9ed60d, 56529b48c,
+030a2adbe in order, then reversed the order. I repeated this cycle twice
+for each shorter case and once for floppy. The [30 new runs](2026-12-21-three-cases/recheck.csv)
+were serial on CPU 35. Diagnostic builds ran on CPUs 30–32 during the
+floppy runs. Compare across revisions within this table, since
+absolute times differ from the earlier session.
+
+| Case | Revision | Walk s | Final solve s | Total s [min–max] | Peak MB | User instructions (billions) |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| 27_exStbFb | cbb9ed60d | 0.659 | 1.197 | 1.894 [1.841–1.904] | 203 | 7.985 |
+| | 56529b48c | 0.572 | 2.240 | 2.841 [2.814–2.933] | 336 | 11.176 |
+| | 030a2adbe | 0.558 | 2.294 | 2.889 [2.875–2.899] | 374 | 11.861 |
+| array_4 | cbb9ed60d | 0.345 | 4.176 | 4.586 [4.572–4.607] | 74 | 19.271 |
+| | 56529b48c | 0.315 | 4.173 | 4.559 [4.540–4.567] | 75 | 19.161 |
+| | 030a2adbe | 0.314 | 4.181 | 4.560 [4.553–4.576] | 74 | 19.164 |
+| 32_floppy | cbb9ed60d | 25.429 | 82.815 | 108.394 [108.018–108.769] | 1855 | 437.146 |
+| | 56529b48c | 60.996 | 70.828 | 131.974 [130.093–133.854] | 1406.5 | 590.472 |
+| | 030a2adbe | 12.061 | 116.574 | 128.786 [123.911–133.660] | 1308 | 462.389 |
+
+**Framebuffer.** Main recovered none of the original 0.947 s median
+slowdown in this session. It remained 0.995 s above the original build.
+The 0.048 s difference from 56529b48c falls inside the timing spread,
+but peak memory rose another 38 MB and the instruction count rose 6%.
+The [direct observed-base choice](2026-12-21-tdx-slowdown.md) in #2315
+addresses an array lookup during pointer recovery. It leaves the cost
+of separating observed ranges in place. Full dumps still have 591, 591
+and 593 assertions.
+
+**Array.** Totals on the two later revisions differ by half a millisecond.
+Both complete the proof in 513 bounds, as before. All 513 main SMT files match the
+corresponding files from both earlier revisions byte for byte.
+
+**Floppy.** Main recovered 3.188 s of the 23.580 s increase between
+the original builds (13.5%). The individual savings over 56529b48c
+were 6.182 s and 0.194 s. With just two runs the size of the gain is
+uncertain. The shift between phases was much larger and consistent in
+both orders. Main cut median walk time by 48.935 s but spent 45.746 s
+more in the final solve. Total user instructions fell 21.7% from
+56529b48c and remained 5.8% above cbb9ed60d. The two C files still
+fail on the same properties at the same source lines.
+
+The adjacent revision probe isolates the cheaper walk at #2301, which
+changed [stack layout and validation](2026-12-21-colliding-stack-ranges.md).
+At its parent 1d7f8a209, the line 2984 range query cost 62.343 s and
+the command through that query retired 301.982 billion user instructions.
+At 030a2adbe it cost 10.659 s with 39.075 billion instructions. Both
+probes used the same one-byte bound and returned the same non-UNSAT
+result. Each probe ran once, tip first. This comparison isolates the
+change in the internal query cost. It does not isolate the cause of
+the slower final solve. To repeat, build both revisions and run the
+`--range` probe as described below.
+
 ## Reproduction
 
 I used LLVM and Clang 23.1.6, camada 0.27 with Bitwuzla 0.11.1,
@@ -183,3 +241,12 @@ taskset -c 35 perf stat -e instructions:u -- ../vereda.py \
 
 These controls stop after the first solver-backed range query and never
 return a verification verdict. No verifier behavior changes in this PR.
+
+To rerun the three-way comparison using the same build function and the
+first two builds above, run [controls.py](2026-12-21-three-cases/controls.py).
+
+```sh
+build_revision tip 030a2adbee1f3b86d05dd2aa760373cebe5479b7
+taskset -c 35 python3 -B "$P/controls.py" --recheck "$D/before" "$D/after" "$D/tip" \
+    "$SV" "$LLVM/bin/clang" "$D/recheck" > "$D/recheck.csv"
+```
