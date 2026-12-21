@@ -5769,6 +5769,11 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             if (const APInt *off = t.constant(i))
               k = Key{*knownOwner, off->getZExtValue()};
           }
+          // Copy edges retain the old destination array for bytes outside the
+          // range. Resolve constant root keys in current memory so an old
+          // pointer inside the overwritten range cannot keep an allocation alive.
+          if (filterKnown && k && !st.known.find(*k))
+            v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
               !isReplaced && !(filterKnown && k && st.known.find(*k))) {
             if (u.second) {
