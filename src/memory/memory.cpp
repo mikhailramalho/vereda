@@ -1143,8 +1143,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // known base); splitting purely symbolic branches would duplicate the
     // exposed-object scan for every leaf.
     {
-      unsigned probe = budget;
-      llvm::DenseSet<const void *> seen;
       Term c, left, right;
       // A chain with a direct-base (or null) arm at each step needs only
       // linear work. Keep splitting it after the speculative budget runs out;
@@ -1153,9 +1151,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         const APInt *v = t.constant(arm);
         return (v && v->isZero()) || bool(directBase(arm));
       };
-      bool speculative = budget && hasFoldableAddress(a, probe, seen);
       if (t.sumChoice(a, c, left, right) &&
-          (speculative || direct(left) || direct(right))) {
+          (direct(left) || direct(right) || [&] {
+            if (!budget)
+              return false;
+            unsigned probe = budget;
+            llvm::DenseSet<const void *> seen;
+            return hasFoldableAddress(a, probe, seen);
+          }())) {
         if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
@@ -1178,6 +1181,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
     Term heaps = obj, observedBase = t.boolean(false);
     bool matched = false;
+    if (known)
+      t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
@@ -1205,7 +1210,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         // The fresh-owner layout constraint is global: keep it free of path facts.
         freshWithin = within;
         if (known && !t.isTrue(within) && !t.isFalse(within)) {
-          int d = t.decide(within, known);
+          int d = t.decideReuse(within, known);
           if (d >= 0)
             within = t.boolean(d);
         }
@@ -1222,7 +1227,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         within = t.ule(x, o.size);
         freshWithin = within;
         if (known) {
-          int d = t.decide(within, known);
+          int d = t.decideReuse(within, known);
           if (d >= 0)
             within = t.boolean(d);
         }
