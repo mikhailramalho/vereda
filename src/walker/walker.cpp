@@ -3644,6 +3644,7 @@ public:
             (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
           include(mem.global(&g), t.boolean(true));
       for (auto [owner, pointer, global] : tlsCopies) {
+        if (t.isFalse(t.eq(object, mem.object(pointer)))) continue;
         Term live = t.boolean(true);
         if (owner) {
           const auto &worker = workers[owner - 1];
@@ -3660,7 +3661,8 @@ public:
           admitted = t.lor(admitted, t.eq(object, mem.object(pointer)));
       }
       for (const auto &heap : threadHeap)
-        include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
+        if (!t.isFalse(t.eq(object, mem.object(heap.pointer))))
+          include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
       for (const auto &local : sharedStack)
         if (!t.isFalse(t.eq(object, mem.object(local.pointer))))
           include(local.pointer, stackLive(local, access.clock));
