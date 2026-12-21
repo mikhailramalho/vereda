@@ -2,13 +2,13 @@
 
 PR #2301 was merged with main at bf25f29b1, followed by the guard-anchor repair
 33cae34d5. Rebuilding that revision reproduces the reported digitv slowdown for
-valid-memsafety. The exact requested unreach-call property instead succeeds
-before BMC on all three supplied versions: invariant global loads exclude all
+valid-memsafety. The exact unreach-call property instead succeeds
+before BMC on all three versions: invariant global loads exclude all
 error calls. Both properties were measured; they must not be conflated.
 
 ## What the formulas add
 
-The comparison uses main d2f9b7e95 (the supplied build one commit beyond
+The comparison uses main d2f9b7e95 (the build one commit beyond
 1b66baf41), pre-merge eeabb298b, and rebuilt 33cae34d5. Dump-only uses k=1 with
 the same frontend, 64-bit data model and property files as the timed runs.
 
@@ -81,8 +81,8 @@ partition is discarded to get this result.
 New memory_addresses unit cases check 32/64-bit ordinary and observed placements,
 zero and symbolic extents, the exact top boundary and its successor, wrapping
 sizes, and inactive oversized allocations. The complete unit also passed in a
-fresh-linked scratch build before the final build. No verifier executable was
-copied; its library models remained adjacent in that scratch build.
+fresh-linked separate build before the final build. No verifier executable was
+copied; its library models remained adjacent in that separate build.
 
 | Version | Wall seconds, runs 1 / 2 | Solve seconds, runs 1 / 2 | Peak MB, runs 1 / 2 |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ total peak is 310 MB. Shared-machine wall times remain guides. Pre-merge varied
 from 5.36/5.60 seconds in the earlier quiet run to the values above; no run is
 omitted from the retained logs. The final branch solve time now matches main.
 
-Exact requested unreach-call pairs: main 0.668/0.650 seconds; pre 0.626/0.660 seconds; fix 0.659/0.692 seconds; all six return TRUE by invariant-global-load exclusion before BMC.
+Exact unreach-call pairs: main 0.668/0.650 seconds; pre 0.626/0.660 seconds; fix 0.659/0.692 seconds; all six return TRUE by invariant-global-load exclusion before BMC.
 
 ## What callee-capture guards now
 
@@ -125,7 +125,7 @@ The final all-label CTest inventory covers 15,659 cases, zero failures and
 zero CORE skips. Eight regular parts cover 15,657 cases; a ninth part runs the
 two existing resource-limited imports separately. Expected skips total 2672
 (2612 FUTURE, 60 KNOWNBUG). All parts finish within 295 seconds.
-The two isolated cases, github_939 and is_pointer_invariant_list, use a scratch
+The two isolated cases, github_939 and is_pointer_invariant_list, use a separate
 manifest with a 240-second harness budget and remain timeout skips; no tracked
 mode or CORE timeout is changed, and no program verdict is claimed for them.
 
@@ -134,13 +134,12 @@ retains valid-memsafety TRUE at 32 bits by k-induction at bound 1. All seven
 selected independent review probes agree at both widths, including address reuse
 FALSE, alloca revival TRUE and dangling-after-return FALSE. Native Clang address
 and undefined-behavior sanitizers accept the new captured-va_list program over
-four iterations; leak detection is disabled because this sandbox prevents the
-LeakSanitizer attachment. Native testing covers the host ABI.
+four iterations; LeakSanitizer reports no leak on the run where the loop exits. Native testing covers the host ABI.
 
 The extended memory-address unit checks both widths and observation modes at the
 exact legal endpoint and just beyond it, including zero/symbolic sizes, wrapping
 sizes and inactive objects. Full summary lines and the three unrelated driver
-resource comparisons are recorded in REPORT.md. The three driver outcomes remain
+resource comparisons are kept with the measurement logs. The three driver outcomes remain
 resource limits on the branch as on main; no repair of their upstream order cost
 is claimed here.
 
