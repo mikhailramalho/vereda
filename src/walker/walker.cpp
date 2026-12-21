@@ -11161,6 +11161,24 @@ private:
     }
   }
 
+  // Each observation can address a different generation of the same site.
+  // Stores to the summary row therefore never constrain this value. In a
+  // sequential step an atomic observation has the same abstraction as a load.
+  Term historicalRead(Instruction &inst, const Value *address, Term p,
+                      Type *ty, Term value) {
+    if (opts.induction && mem.hasHistory() && coversHistory(inst) &&
+        mayBeHistorical(address)) {
+      Term old = mem.historical(p);
+      if (!t.isFalse(old)) {
+        if (onHistory) onHistory(&inst);
+        Term any = ty->isPointerTy() ? mem.headerPointer()
+                                    : enc.fresh(ty, "history.read");
+        value = t.ite(old, any, value);
+      }
+    }
+    return value;
+  }
+
   bool coversHistory(Instruction &inst) {
     // These carry the tag and update at most the offset. Historical
     // offsets are relative to the tag's base, so the address remains
@@ -11178,17 +11196,25 @@ private:
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
     if (auto *l = dyn_cast<LoadInst>(&inst))
-      return !l->isAtomic() && (l->getType()->isIntegerTy() || l->getType()->isPointerTy());
+      return l->getType()->isIntegerTy() || (!l->isAtomic() && l->getType()->isPointerTy());
+    if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst))
+      return rmw->getType()->isIntegerTy();
+    if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst))
+      return cx->getCompareOperand()->getType()->isIntegerTy();
     // Concrete destinations keep both address and provenance. Stores
     // to a summary row cannot constrain a later historical read.
     if (auto *w = dyn_cast<StoreInst>(&inst)) {
       Type *ty = w->getValueOperand()->getType();
-      return !w->isAtomic() && (ty->isIntegerTy() || ty->isPointerTy());
+      return ty->isIntegerTy() || (!w->isAtomic() && ty->isPointerTy());
     }
     // An ordinary call binds the exact arguments. Check the first
     // observation in its body. By-value copies read memory at entry.
     if (auto *c = dyn_cast<CallBase>(&inst)) {
       auto *callee = c->getCalledFunction();
+      // The encoder lowers a remaining objectsize to LLVM's unknown-size
+      // constant. It observes neither an address identity nor an extent.
+      if (callee && callee->getIntrinsicID() == Intrinsic::objectsize)
+        return true;
       if (callee && callee->isDeclaration() && c->arg_size() == 1 &&
           c->getArgOperand(0)->getType()->isPointerTy() &&
           !c->hasOperandBundles() && !c->isByValArgument(0) &&
@@ -15487,19 +15513,7 @@ private:
           !is_contained(rankReads, std::make_pair(p, l->getType())))
         rankReads.emplace_back(p, l->getType());
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
-      // The tag's bytes cannot stand for the bytes of every generation.
-      // Forget them on each observation, including after stores. A link
-      // may point to any concrete object or historical site, recursively.
-      if (opts.induction && mem.hasHistory() && coversHistory(inst) &&
-          mayBeHistorical(l->getPointerOperand())) {
-        Term old = mem.historical(p);
-        if (!t.isFalse(old)) {
-          if (onHistory) onHistory(l);
-          Term any = l->getType()->isPointerTy() ? mem.headerPointer()
-                                                 : enc.fresh(l->getType(), "history.read");
-          value = t.ite(old, any, value);
-        }
-      }
+      value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
       enc.bind(l, value);
       return true;
     }
@@ -15612,6 +15626,7 @@ private:
       checkInitRead(p, cx->getPointerOperand(), ty);
       bool shared = threads && !privateAddress(p);
       Term old = shared ? threadAtomicRead(*cx, p, ty, guard, st) : enc.fromBits(mem.load(st, p, ty), ty);
+      old = historicalRead(inst, cx->getPointerOperand(), p, ty, old);
       Term expected = enc.value(cx->getCompareOperand());
       // Pointers compare as icmp eq compares them; i1 compares as BV1.
       bool isBool = ty->isIntegerTy(1);
@@ -15820,6 +15835,7 @@ private:
     bool shared = threads && !privateAddress(p);
     Term old = shared ? threadAtomicRead(rmw, p, ty, guard, st)
                       : enc.fromBits(mem.load(st, p, ty), ty);
+    old = historicalRead(rmw, rmw.getPointerOperand(), p, ty, old);
     Term v = enc.value(rmw.getValOperand());
     if (isBool) {
       old = t.ite(old, t.bv(1, 1), t.bv(0, 1));
