@@ -557,7 +557,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 
 Memory::LayoutMark Memory::markLayout() const {
   LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
-                  freshOwners, orderRuns, orderPending, orderExposed, orderInitialized,
+                  orderRuns, orderPending, orderExposed, orderInitialized,
                   flexibleOrder, baseRows, allBaseRows, {}};
   for (const Object &o : objects)
     mark.laidOut.push_back(o.laidOut);
@@ -570,7 +570,6 @@ void Memory::rollbackLayout(LayoutMark mark) {
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
   emptyHigh = mark.emptyHigh;
-  freshOwners = mark.freshOwners;
   orderRuns = std::move(mark.orderRuns);
   orderPending = std::move(mark.orderPending);
   orderExposed = std::move(mark.orderExposed);
@@ -580,6 +579,10 @@ void Memory::rollbackLayout(LayoutMark mark) {
   sizes = mark.sizes;
   baseRows = std::move(mark.baseRows);
   allBaseRows = mark.allBaseRows;
+  obsBaseOwner = {};
+  obsBaseCount = 0;
+  obsBaseStored = 0;
+  obsExposedCount = 0;
   for (size_t i = 0; i < objects.size(); ++i)
     objects[i].laidOut = mark.laidOut[i];
   nullEq.clear();
@@ -608,6 +611,10 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
     history.pop_back();
   objects.resize(mark.objects);
   codeAddresses.resize(mark.codeAddresses);
+  obsBaseOwner = {};
+  obsBaseCount = 0;
+  obsBaseStored = 0;
+  obsExposedCount = 0;
   reserved = mark.reserved;
   endBounded = mark.endBounded;
   certainBytes = mark.certainBytes;
@@ -1052,6 +1059,29 @@ Term Memory::convertAddress(Term a) {
   return read.result;
 }
 
+Term Memory::observedBases() {
+  if (!obsBaseOwner) {
+    obsBaseOwner = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
+    obsBaseCount = 1;
+    obsBaseStored = 0;
+    obsExposedCount = 0;
+  }
+  for (; obsBaseCount < objects.size(); ++obsBaseCount) {
+    const Object &o = objects[obsBaseCount];
+    if (!o.exposed || !o.observed || t.isFalse(o.exists))
+      continue;
+    ++obsExposedCount;
+    if (o.possiblyFreed)
+      continue;
+    ensureLayout(obsBaseCount);
+    Term id = t.bv(obsBaseCount, ObjBits);
+    Term val = t.isTrue(o.exists) ? id : t.ite(o.exists, id, t.select(obsBaseOwner, o.base));
+    obsBaseOwner = t.store(obsBaseOwner, o.base, val);
+    ++obsBaseStored;
+  }
+  return obsBaseOwner;
+}
+
 Term Memory::fromAddress(Term root, unsigned &budget,
                          llvm::DenseMap<const void *, Term> &memo, bool splitTables) {
   struct Frame {
@@ -1143,8 +1173,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // known base); splitting purely symbolic branches would duplicate the
     // exposed-object scan for every leaf.
     {
-      unsigned probe = budget;
-      llvm::DenseSet<const void *> seen;
       Term c, left, right;
       // A chain with a direct-base (or null) arm at each step needs only
       // linear work. Keep splitting it after the speculative budget runs out;
@@ -1153,9 +1181,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         const APInt *v = t.constant(arm);
         return (v && v->isZero()) || bool(directBase(arm));
       };
-      bool speculative = budget && hasFoldableAddress(a, probe, seen);
       if (t.sumChoice(a, c, left, right) &&
-          (speculative || direct(left) || direct(right))) {
+          (direct(left) || direct(right) || [&] {
+            if (!budget)
+              return false;
+            unsigned probe = budget;
+            llvm::DenseSet<const void *> seen;
+            return hasFoldableAddress(a, probe, seen);
+          }())) {
         if (int pick = addressSide(c); pick >= 0) {
           Term chosen = pick ? left : right;
           work.push_back({a, {}, chosen, {}, true, true});
@@ -1178,6 +1211,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
     Term heaps = obj, observedBase = t.boolean(false);
     bool matched = false;
+    if (known)
+      t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
@@ -1190,7 +1225,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       bool smallAligned = size && o.align > 1 && llvm::isPowerOf2_64(o.align) &&
                           size->ult(o.align) && llvm::Log2_64(o.align) < ptrBits;
       bool freshEndpoints = !reuseFreed || o.kind != Kind::Heap;
-      Term x, within, matchedWithin, freshWithin;
+      Term x, within, matchedWithin;
       if (!mayCancelBase && a != o.base && (smallAligned || freshEndpoints)) {
         // Avoid allocating throwaway (a - o.base) and ule(a - o.base, o.size)
         // terms when a cannot cancel o.base and the containment test will be
@@ -1202,10 +1237,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         } else {
           within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
         }
-        // The fresh-owner layout constraint is global: keep it free of path facts.
-        freshWithin = within;
         if (known && !t.isTrue(within) && !t.isFalse(within)) {
-          int d = t.decide(within, known);
+          int d = t.decideReuse(within, known);
           if (d >= 0)
             within = t.boolean(d);
         }
@@ -1220,9 +1253,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         // no other object holds a.
         x = t.sub(a, o.base);
         within = t.ule(x, o.size);
-        freshWithin = within;
         if (known) {
-          int d = t.decide(within, known);
+          int d = t.decideReuse(within, known);
           if (d >= 0)
             within = t.boolean(d);
         }
@@ -1232,10 +1264,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         // exists. Compare their shared endpoints instead of subtracting at
         // every address/object pair. Reused heaps have a disjunctive layout;
         // leave their modular containment test intact.
-        if (freshEndpoints && !t.isTrue(within) && !t.isFalse(within)) {
+        if (freshEndpoints && !t.isTrue(within) && !t.isFalse(within))
           within = t.land(t.ule(o.base, a), t.ule(a, t.add(o.base, o.size)));
-          freshWithin = within;
-        }
         // An object smaller than its alignment stays in one block, including one past.
         // Compare that block and its low bits instead of range-testing a full subtraction.
         if (smallAligned && !t.isTrue(matchedWithin) && !t.isFalse(matchedWithin)) {
@@ -1243,20 +1273,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
           within = t.land(t.eq(t.extract(a, ptrBits - 1, low), t.extract(o.base, ptrBits - 1, low)),
                           t.ule(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
           matchedWithin = within;
-          freshWithin = within;
         }
-      }
-      // Fresh intervals give each observed address one immutable owner.
-      // A shared function also relates distinct numeric lookups, without
-      // materializing pairs. Historical visibility and reuse stay separate.
-      Term freshInside = t.land(o.exists, freshWithin);
-      if (o.reused) freshInside = t.land(freshInside, t.lnot(o.reused));
-      if (!orderRuns.empty() && !t.isFalse(freshInside)) {
-        if (!freshOwners)
-          freshOwners = t.symbol("freshAddressOwner#" + std::to_string(fresh++),
-              s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
-        t.addLayout(t.implies(freshInside,
-            t.eq(t.select(freshOwners, a), t.bv(id, ObjBits))));
       }
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
       Term inside = t.land(exists, within);
@@ -1266,18 +1283,28 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       // object wins whatever the IDs or the order deferred layout placed
       // them in; a possibly freed start does not, as the later object may
       // be the live one.
-      Term onePast = t.boolean(false);
-      if (o.observed)
-        onePast = t.land(t.eq(a, t.add(o.base, o.size)), t.lnot(t.eq(o.size, t.bv(0, ptrBits))));
-      matchedInside = t.land(matchedInside, t.lnot(onePast));
       if (wins(id) && (t.isTrue(matchedInside) || addressEntails(matchedInside))) {
-        memo[a.id()] = ptr(t.bv(id, ObjBits), x ? x : t.sub(a, o.base));
-        matched = true;
-        break;
+        Term ok = matchedInside;
+        if (o.observed) {
+          Term onePast = t.land(t.eq(a, t.add(o.base, o.size)),
+                                t.lnot(t.eq(o.size, t.bv(0, ptrBits))));
+          ok = t.land(matchedInside, t.lnot(onePast));
+        }
+        if (t.isTrue(ok) || addressEntails(ok)) {
+          memo[a.id()] = ptr(t.bv(id, ObjBits), x ? x : t.sub(a, o.base));
+          matched = true;
+          break;
+        }
       }
-      Term choose = t.land(inside, t.lnot(t.land(onePast, observedBase)));
-      if (o.observed && wins(id))
-        observedBase = t.lor(observedBase, t.land(inside, t.eq(a, o.base)));
+      Term choose = inside;
+      if (addressExists && anyObserved) {
+        Term onePast = o.observed
+            ? t.land(t.eq(a, t.add(o.base, o.size)), t.lnot(t.eq(o.size, t.bv(0, ptrBits))))
+            : t.boolean(false);
+        choose = t.land(inside, t.lnot(t.land(onePast, observedBase)));
+        if (o.observed && wins(id))
+          observedBase = t.lor(observedBase, t.land(inside, t.eq(a, o.base)));
+      }
       // Memtrack reachability: one past a heap block still refers to it.
       if (recordingAddress && o.kind == Kind::Heap)
         heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
@@ -1286,6 +1313,20 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     }
     if (matched)
       continue;
+    if (anyObserved && !addressExists) {
+      // PNVI-ae-udi: if a winning observed object starts at a, it beats any
+      // earlier or later observed object whose one-past address also equals a.
+      // Only needed when at least two exposed observed objects can collide.
+      Term basesMap = observedBases();
+      if (obsBaseStored >= 1 && obsExposedCount >= 2) {
+        Term cand = t.select(basesMap, a);
+        Term hasBase = t.lnot(t.eq(cand, t.bv(0, ObjBits)));
+        if (!t.isFalse(hasBase)) {
+          obj = t.ite(hasBase, cand, obj);
+          selectedBase = t.ite(hasBase, a, selectedBase);
+        }
+      }
+    }
     // Subtraction distributes over the same choices. Select a base first,
     // then subtract once, rather than selecting one subtraction per object.
     Term r = ptr(obj, t.sub(a, selectedBase));
@@ -2126,6 +2167,10 @@ void Memory::setLive(State &st, Term p, bool live) {
     if (live)
       continue;
     objects[id].possiblyFreed = true;
+    if (objects[id].observed) {
+      obsBaseOwner = {};
+      obsBaseCount = 0;
+    }
     Term old = t.select(st.freedStarts, base);
     st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
@@ -4869,6 +4914,10 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       if (objects[id].kind != Kind::Heap)
         continue;
       objects[id].possiblyFreed = true;
+      if (objects[id].observed) {
+        obsBaseOwner = {};
+        obsBaseCount = 0;
+      }
       st.deadThrough = std::max(st.deadThrough, id);
       auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
@@ -5594,22 +5643,22 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   llvm::DenseMap<std::pair<const void *, unsigned>, std::unique_ptr<ArraySummary>> summaries;
   ArraySummary emptySummary;
   Term garbageProv = t.bv(GarbageProvenance, ObjBits);
-  std::function<const ArraySummary &(const Term &, bool, bool, std::optional<uint64_t>)> summarize =
-      [&](const Term &rootArray, bool rootByOffset, bool allowConst,
-          std::optional<uint64_t> knownOwner) -> const ArraySummary & {
+  std::function<const ArraySummary &(const Term &, bool, bool, bool, std::optional<uint64_t>)>
+      summarize = [&](const Term &rootArray, bool rootByOffset, bool allowConst, bool filterKnown,
+                      std::optional<uint64_t> knownOwner) -> const ArraySummary & {
+    std::pair<const void *, unsigned> sumKey{
+        rootArray.id(), (rootByOffset ? 1u : 0u) | (filterKnown ? 2u : 0u)};
     if (Term f = t.filledWith(rootArray)) {
       if (f == intProv || f == envProv || f == noObjProv || f == runtimeProv || f == garbageProv)
         return emptySummary;
       if (!allowConst && !rootByOffset)
         throw Unsupported("memory whose provenance is not known");
-      std::pair<const void *, unsigned> sumKey{rootArray.id(), rootByOffset ? 1u : 0u};
       if (auto it = summaries.find(sumKey); it != summaries.end())
         return *it->second;
       auto resultPtr = std::make_unique<ArraySummary>();
       addProvToBag(resultPtr->allObj, f, t.boolean(true));
       return *summaries.try_emplace(sumKey, std::move(resultPtr)).first->second;
     }
-    std::pair<const void *, unsigned> sumKey{rootArray.id(), rootByOffset ? 1u : 0u};
     if (!knownOwner) {
       if (auto it = summaries.find(sumKey); it != summaries.end())
         return *it->second;
@@ -5652,7 +5701,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject)
-            fn(pe.array, LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u});
+            fn(pe.array, LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u});
         }
       }
     };
@@ -5743,8 +5792,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             if (const APInt *off = t.constant(i))
               k = Key{*knownOwner, off->getZExtValue()};
           }
+          // Copy edges retain the old destination array for bytes outside the
+          // range. Resolve constant root keys in current memory so an old
+          // pointer inside the overwritten range cannot keep an allocation alive.
+          if (filterKnown && k && !st.known.find(*k))
+            v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-              !isReplaced && !(k && st.known.find(*k))) {
+              !isReplaced && !(filterKnown && k && st.known.find(*k))) {
             if (u.second) {
               addProvToBag(res.allObj, v, path);
             } else {
@@ -5777,7 +5831,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(LocalKey{pe.array.id(), pe.byOffset ? 1u : 0u}, path, {}, true);
+            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, {}, true);
           } else if (!t.isFalse(path)) {
             deferredEdges.push_back({pe, path});
           }
@@ -5793,7 +5847,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto collectSource = [&](const ProvEdge &src, PointerBag &dst, const Term &weight) {
       if (skipSpeculative(src))
         return;
-      const ArraySummary &ss = summarize(src.array, src.byOffset, true, std::nullopt);
+      // Copy sources are historical snapshots; never filter them against
+      // current-state known bytes, which may have overwritten the source
+      // after the copy (#2284, #2300).
+      const ArraySummary &ss = summarize(src.array, src.byOffset, true, false, std::nullopt);
       mergeBag(dst, ss.allObj, weight);
       if (!src.byOffset && src.fromObject) {
         if (auto it = ss.byObj.find(*src.fromObject); it != ss.byObj.end())
@@ -5827,7 +5884,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
     // Keep knownOwner-specialized summary alive until pointers() returns.
     auto [it, inserted] =
-        summaries.try_emplace({rootArray.id(), 2u + static_cast<unsigned>(*knownOwner)},
+        summaries.try_emplace({rootArray.id(), 4u + static_cast<unsigned>(*knownOwner)},
                               std::move(resultPtr));
     return *it->second;
   };
@@ -5850,7 +5907,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
   };
 
-  const ArraySummary &sharedSum = summarize(st.prov, false, false, std::nullopt);
+  const ArraySummary &sharedSum = summarize(st.prov, false, false, true, std::nullopt);
   for (const auto &[o, bag] : sharedSum.byObj)
     emitBag(o, bag);
 
@@ -5858,8 +5915,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (shifts.count(k.first))
       return;
     bool byOff = owned.count(k.first) != 0;
-    const ArraySummary &sepSum =
-        summarize(c.prov, byOff, true, byOff ? std::optional<uint64_t>(k.first) : std::nullopt);
+    const ArraySummary &sepSum = summarize(
+        c.prov, byOff, true, true, byOff ? std::optional<uint64_t>(k.first) : std::nullopt);
     emitBag(k.first, sepSum.allObj);
     if (!byOff) {
       if (auto it = sepSum.byObj.find(k.first); it != sepSum.byObj.end())
