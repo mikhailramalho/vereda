@@ -5812,6 +5812,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   struct PointerBag {
     llvm::DenseMap<uint64_t, Term> edges;
     Term readCond;
+    Term lastProv, lastBase;
   };
   auto mergeEdge = [&](PointerBag &bag, uint64_t x, const Term &cond) {
     if (t.isFalse(cond))
@@ -5838,8 +5839,12 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       mergeRead(dst, trivial ? src.readCond : t.land(weight, src.readCond));
   };
   auto addProvToBag = [&](PointerBag &bag, const Term &prov, const Term &base) {
-    if (t.isFalse(base))
+    // Adjacent bytes of a pointer often contribute the same guarded edges.
+    // Each bag belongs to one summary in this walk and only gains edges.
+    if (t.isFalse(base) || (prov == bag.lastProv && base == bag.lastBase))
       return;
+    bag.lastProv = prov;
+    bag.lastBase = base;
     if (auto hIt = havocProv.find(prov.id()); hIt != havocProv.end()) {
       for (const HavocProvTarget &target : hIt->second.targets)
         mergeEdge(bag, target.object, t.land(base, exact ? target.exact : target.where));
