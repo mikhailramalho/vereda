@@ -33,6 +33,12 @@ int main() {
   assert(t.given(choice, cond, true) == choice);
   t.bound(x, 5);
   assert(t.given(choice, cond, true) == t.bv(1, 32));
+  // Boolean terms also fold under contextual range bounds.
+  Term z = t.symbol("bool_z", word);
+  assert(t.given(t.ult(z, t.bv(10, 32)), t.ult(z, t.bv(5, 32)), true) ==
+         t.boolean(true));
+  assert(t.given(t.ult(z, t.bv(5, 32)), t.ule(t.bv(5, 32), z), true) ==
+         t.boolean(false));
   t.releaseWalkTables();
   return 0;
 }
