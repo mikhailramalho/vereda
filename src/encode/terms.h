@@ -592,10 +592,9 @@ private:
   void memoInsert(uint32_t idx, uint32_t h);
 
   const Node *nodeSlow(const void *id) const;
-  const Node *node(const Ref &e) const {
-    if (!e || e.entry())
+  const Node *nodeById(const void *id) const {
+    if (!id || (reinterpret_cast<uintptr_t>(id) & 1))
       return nullptr;
-    const void *id = e.id();
     if (!nodeCache.empty()) {
       uintptr_t h = reinterpret_cast<uintptr_t>(id);
       const NodeCacheEntry &ce = nodeCache[((h >> 4) ^ (h >> 16)) & (NodeCacheSize - 1)];
@@ -603,6 +602,11 @@ private:
         return ce.node;
     }
     return nodeSlow(id);
+  }
+  const Node *node(const Ref &e) const {
+    if (!e || e.entry())
+      return nullptr;
+    return nodeById(e.id());
   }
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   // Constant result of extract(e, hi, lo), or null without building terms.
