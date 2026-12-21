@@ -507,6 +507,7 @@ struct BMCState {
                                                         trackInit)),
         encoder(std::make_unique<vereda::encode::Encoder>(terms, *memory, fp2bv)) {
     terms.delayLayout();
+    memory->deferFreeOrder = true;
   }
 
   void observeOutputs() {
@@ -534,8 +535,17 @@ struct BMCState {
     auto guard = terms.solverTerm(arrival->second);
     solver->push();
     terms.constrainDivisions();
-    auto reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+    bool usedChain = terms.hasDeferredFreeOrder();
+    auto reached = vereda::encode::checked(
+        *solver, solver->checkSatAssuming(terms.withChainOrder({guard})));
     solver->pop();
+    if (reached == camada::CheckResult::UNSAT && usedChain && terms.hasDeferredFreeOrder()) {
+      terms.releaseChainOrder();
+      solver->push();
+      terms.constrainDivisions();
+      reached = vereda::encode::checked(*solver, solver->checkSatAssuming({guard}));
+      solver->pop();
+    }
     return reached == camada::CheckResult::SAT;
   }
 
@@ -1050,6 +1060,8 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
         state.solver->push();
         state.terms.constrainDivisions();
         state.terms.constrainFloatingPoint();
+        if (state.terms.hasDeferredFreeOrder())
+          state.solver->addConstraint(state.terms.solverTerm(state.terms.chainOrder()));
         state.solver->addConstraint(query);
         std::string formula;
         state.solver->dump(formula);
@@ -1684,6 +1696,8 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         anyViolated = terms.lor(anyViolated, c.violated);
     solver.push();
     terms.constrainFloatingPoint();
+    if (terms.hasDeferredFreeOrder())
+      solver.addConstraint(terms.solverTerm(terms.chainOrder()));
     solver.addConstraint(terms.solverTerm(anyViolated));
     std::string formula;
     solver.dump(formula);
@@ -1791,9 +1805,18 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
       terms.renew();
       solverUsed = false;
     }
-    bool requested = !terms.isFalse(candidate) &&
-        vereda::encode::checked(solver, solver.checkSatAssuming(
-            {terms.solverTerm(candidate)})) != camada::CheckResult::UNSAT;
+    bool requested = false;
+    if (!terms.isFalse(candidate)) {
+      bool usedChain = terms.hasDeferredFreeOrder();
+      auto res = vereda::encode::checked(
+          solver, solver.checkSatAssuming(terms.withChainOrder({terms.solverTerm(candidate)})));
+      if (res == camada::CheckResult::UNSAT && usedChain && terms.hasDeferredFreeOrder()) {
+        terms.releaseChainOrder();
+        res = vereda::encode::checked(solver,
+            solver.checkSatAssuming({terms.solverTerm(candidate)}));
+      }
+      requested = res != camada::CheckResult::UNSAT;
+    }
     state->checkedLassoRequested = requested;
     if (checkedCandidate)
       *checkedCandidate = requested;
@@ -2354,8 +2377,16 @@ static int run(int argc, char **argv) {
             for (auto term : watch)
               rank.terms.observeLayout(term);
             rank.terms.observeLayout(bad);
+            bool usedChain = rank.terms.hasDeferredFreeOrder();
             auto answer = vereda::encode::checked(*rank.solver,
-                rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+                rank.solver->checkSatAssuming(
+                    rank.terms.withChainOrder({rank.terms.solverTerm(bad)})));
+            if (answer == camada::CheckResult::UNSAT && usedChain &&
+                rank.terms.hasDeferredFreeOrder()) {
+              rank.terms.releaseChainOrder();
+              answer = vereda::encode::checked(*rank.solver,
+                  rank.solver->checkSatAssuming({rank.terms.solverTerm(bad)}));
+            }
             if (answer == camada::CheckResult::SAT) {
               vereda::solver::Model model(*rank.solver, rank.terms);
               for (vereda::encode::Term term : watch) {

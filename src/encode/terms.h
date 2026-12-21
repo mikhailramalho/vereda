@@ -146,6 +146,27 @@ public:
   void addLayout(Ref constraint);
   void publishLayout();
   void observeLayout(Ref root);
+  void setChainOrder(Ref lit, std::function<void()> release) {
+    chainOrderLit = lit;
+    chainOrderRelease = std::move(release);
+  }
+  Ref chainOrder() const { return chainOrderLit; }
+  bool hasDeferredFreeOrder() const {
+    return !layoutDelayed && bool(chainOrderLit) && bool(chainOrderRelease);
+  }
+  void releaseChainOrder() {
+    if (chainOrderRelease) {
+      auto fn = std::move(chainOrderRelease);
+      chainOrderRelease = nullptr;
+      fn();
+    }
+  }
+  std::vector<camada::SMTExprRef> withChainOrder(std::initializer_list<camada::SMTExprRef> xs) {
+    std::vector<camada::SMTExprRef> out(xs);
+    if (hasDeferredFreeOrder())
+      out.push_back(solverTerm(chainOrderLit));
+    return out;
+  }
   camada::SMTExprRef queryTerm(Ref root) {
     observeLayout(root);
     return solverTerm(root);
@@ -891,6 +912,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   uint64_t boundsVersion = 0;
   uint64_t epoch = 0;
   bool layoutDelayed = false;
+  Ref chainOrderLit;
+  std::function<void()> chainOrderRelease;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
