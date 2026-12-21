@@ -3055,8 +3055,18 @@ public:
         Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
         if (t.isFalse(alias)) continue;
         Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
-        Term overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, y.width())),
-                             t.ult(t.sub(y, x), t.bv(a.bytes, x.width())));
+        unsigned w = x.width();
+        Term overlap;
+        if (a.bytes == 1 && b.bytes == 1) {
+          overlap = t.eq(x, y);
+        } else if (a.bytes > 0 && b.bytes > 0 && a.bytes <= UINT64_MAX - b.bytes &&
+                   (w >= 64 || a.bytes + b.bytes - 1 < (uint64_t(1) << w))) {
+          overlap = t.ult(t.add(t.sub(x, y), t.bv(a.bytes - 1, w)),
+                          t.bv(a.bytes + b.bytes - 1, w));
+        } else {
+          overlap = t.lor(t.ult(t.sub(x, y), t.bv(b.bytes, w)),
+                          t.ult(t.sub(y, x), t.bv(a.bytes, w)));
+        }
         if (t.isFalse(overlap)) continue;
         Term conflict = t.land(t.land(a.guard, b.guard), t.land(alias, overlap));
         // A failed compare-exchange only reads.
@@ -3632,8 +3642,11 @@ public:
         Term matches = t.land(exists, t.eq(object, mem.object(pointer)));
         if (t.isFalse(matches)) return;
         Term size = mem.size(mem.object(pointer));
-        Term off = mem.offset(access.pointer), n = t.bv(access.bytes, mem.pointerBits());
-        Term fits = t.land(t.ule(n, size), t.ule(off, t.sub(size, n)));
+        Term off = mem.offset(access.pointer);
+        Term fits = access.bytes == 1
+                        ? t.ult(off, size)
+                        : t.land(t.ule(t.bv(access.bytes, mem.pointerBits()), size),
+                                 t.ule(off, t.sub(size, t.bv(access.bytes, mem.pointerBits()))));
         if (access.invalid) admitted = t.lor(admitted, matches);
         Term dead = released(pointer, access.clock);
         fits = t.land(fits, t.lnot(dead));
