@@ -3307,7 +3307,7 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
         arr = n->a;
         continue;
       }
-      if (wantedPrefix && at.prefix) {
+      if (wantedPrefix && at.prefix && at.prefix.width() == wanted.prefix.width()) {
         if (const APInt *atPrefix = constant(at.prefix); atPrefix && *atPrefix != *wantedPrefix) {
           arr = n->a;
           continue;
