@@ -116,6 +116,40 @@ int main() {
     assert(s.checkSatAssuming({t.solverTerm(eight)}) == camada::CheckResult::UNSAT);
   }
 
+  // A retained walk query lets the first claim use an assumption. A
+  // negative or inconclusive probe still leaves the full ordered phase.
+  // Renewing the solver or asking for all checks keeps grouped solving.
+  enum Probe { Satisfiable, Excluded, Inconclusive, Renewed, AllChecks };
+  for (auto mode : {Satisfiable, Excluded, Inconclusive, Renewed, AllChecks}) {
+    Counting s;
+    encode::Terms t(s);
+    auto x = t.symbol("x", s.mkBVSort(32));
+    auto first = t.eq(x, t.bv(1, 32)), second = t.eq(x, t.bv(2, 32));
+    t.preserveQueryState();
+    assert(s.checkSatAssuming({t.solverTerm(second)}) == camada::CheckResult::SAT);
+    if (mode == Excluded)
+      t.addConstraint(t.lnot(first));
+    s.unknown = mode == Inconclusive;
+    if (mode == Renewed)
+      t.renew();
+    bool all = mode == AllChecks, probe = !all && mode != Renewed;
+    Counting::calls = 0;
+    s.firstAssumption = {};
+    checks::Checks checks{{checks::Property::Assertion, {}, "", "", 1, first},
+                          {checks::Property::Assertion, {}, "", "", 2, second}};
+    bool used = false;
+    auto v = solver::decideNonIncremental(t, checks, all, false,
+        [](const auto &, solver::Model &) {}, used);
+    assert(used && v.kind == Verdict::Violated);
+    assert(Counting::calls == (probe ? 1 : 0));
+    if (probe)
+      assert(s.firstAssumption && *s.firstAssumption == *t.solverTerm(first));
+    if (!all)
+      assert(v.check == &checks[mode == Excluded ? 1 : 0]);
+    assert(v.status[0] == (mode == Excluded ? Status::Holds : Status::Fails));
+    assert(v.status[1] == (all || mode == Excluded ? Status::Fails : Status::NotChecked));
+  }
+
   // The assertion fails; the unwinding phase, on a renewed solver, answers
   // unknown. The failure stands and the unwinding assertion is not checked.
   {

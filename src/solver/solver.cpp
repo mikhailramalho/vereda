@@ -847,6 +847,19 @@ Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, boo
         return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
       };
       bool usedChain = t.hasDeferredFreeOrder();
+      // A retained walk query has already put the solver in incremental
+      // mode. Try the earliest claim under an assumption before bit-blasting
+      // the rest of the disjunction. Only a validated SAT model ends the
+      // search. On any other answer keep the complete phase and its order.
+      if (!all && !unwinding && !usedChain && groups.size() > 1 &&
+          t.hasPreservedQueryState() &&
+          encode::checked(s, s.checkSatAssuming({groups.front().expr})) ==
+              camada::CheckResult::SAT) {
+        solverUsed = true;
+        reportFirst(groups.front().indices.front(), /*callViolated=*/true);
+        settle();
+        return v;
+      }
       if (usedChain)
         s.addConstraint(t.solverTerm(t.chainOrder()));
       s.addConstraint(disjunction(s, exprs(groups)));

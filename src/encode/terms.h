@@ -240,6 +240,7 @@ public:
   }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
+  bool hasPreservedQueryState() const { return keepQueries; }
   // Swaps the solver's instance for a fresh one over the same terms and
   // reasserts global constraints. Without force, honors preserveQueryState().
   void renew(bool force = true) {
