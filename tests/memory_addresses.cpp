@@ -508,4 +508,61 @@ int main(int argc, char **argv) {
     vereda::memory::State st = mem.initial();
     mem.load(st, chain, llvm::Type::getInt8Ty(ctx));
   }
+
+  // One-past adjacency across committed sorted runs stays satisfiable, and
+  // fromAddress recovers the starting observed object over one-past of a later
+  // observed object (PNVI-ae-udi), invalidating the base map after free.
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:32:32");
+    vereda::memory::Memory mem(t, dl);
+    auto st = mem.initial();
+    std::vector<Term> objs;
+    for (unsigned i = 0; i < 34; ++i) {
+      mem.observing = true;
+      objs.push_back(mem.allocate(t.bv(4, 32), 4, t.boolean(true), true,
+                                  vereda::memory::Memory::Kind::Heap, &st));
+    }
+    Term first = objs.front(), last = objs.back();
+    Term a = t.symbol("boundary_addr", (*solver)->mkBVSort(32));
+    Term rec = mem.fromAddress(a);
+    Term adj = t.land(t.eq(t.add(mem.address(last), t.bv(4, 32)), mem.address(first)),
+                      t.eq(a, mem.address(first)));
+    // Adjacent layout with last+4 == first must stay SAT (freshOwners broke this).
+    assert((*solver)->checkSatAssuming({t.solverTerm(adj)}) == camada::CheckResult::SAT);
+  }
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:32:32");
+    vereda::memory::Memory mem(t, dl);
+    mem.reuseFreed = true;
+    auto st = mem.initial();
+    mem.observing = true;
+    Term first = mem.allocate(t.bv(4, 32), 4, t.boolean(true), true,
+                              vereda::memory::Memory::Kind::Heap, &st);
+    mem.observing = true;
+    Term second = mem.allocate(t.bv(4, 32), 4, t.boolean(true), true,
+                               vereda::memory::Memory::Kind::Heap, &st);
+    Term a = t.symbol("pnvi_addr", (*solver)->mkBVSort(32));
+    Term rec = mem.fromAddress(a);
+    Term adj = t.land(t.eq(t.add(mem.address(second), t.bv(4, 32)), mem.address(first)),
+                      t.eq(a, mem.address(first)));
+    // At the shared boundary address, first (the starting object) must win.
+    assert((*solver)->checkSatAssuming({t.solverTerm(adj),
+                                        t.solverTerm(t.lnot(t.eq(rec, first)))}) ==
+           camada::CheckResult::UNSAT);
+    // After freeing first, the observed-base map drops it.
+    mem.free(st, first);
+    Term b = t.symbol("after_free_addr", (*solver)->mkBVSort(32));
+    Term recAfter = mem.fromAddress(b);
+    Term adjAfter = t.land(t.eq(t.add(mem.address(second), t.bv(4, 32)), mem.address(first)),
+                           t.eq(b, mem.address(first)));
+    assert((*solver)->checkSatAssuming({t.solverTerm(adjAfter),
+                                        t.solverTerm(t.eq(recAfter, mem.advance(second, t.bv(4, 32))))}) ==
+           camada::CheckResult::SAT);
+  }
 }
