@@ -44,7 +44,7 @@ WitnessModuleInfo extractModuleInfo(const llvm::Module &m);
 // For a data race, emit a YAML 2.4 violation sequence with two target
 // waypoints in one final segment. For reachability, emit the path to
 // the first violation of checks[violated] the model shows, as
-// a violation witness, YAML format 2.0 (sv-witnesses), for unreach-call
+// a violation witness for unreach-call (YAML 2.0) or valid-memcleanup (2.3)
 // from entry: a function_return waypoint for each value a
 // __VERIFIER_nondet_ function returned that a constant can state and a
 // branching waypoint for each if, while and for condition but one right
@@ -57,7 +57,8 @@ WitnessModuleInfo extractModuleInfo(const llvm::Module &m);
 llvm::Error violationWitness(
     solver::Model &model, const walker::Trace &trace, const checks::Checks &checks,
     unsigned violated, const WitnessModuleInfo &info, llvm::StringRef entry,
-    llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit);
+    llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit,
+    Specification specification = Specification::UnreachCall);
 
 struct LoopInvariant {
   ir::SourceLoc location;

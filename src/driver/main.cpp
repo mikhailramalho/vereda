@@ -210,8 +210,8 @@ static cl::opt<bool> fp2bv("fp2bv",
                            cl::desc("Encode floating point in bit-vectors, as camada does, instead "
                                     "of the solver's floating-point theory"), cl::cat(veredaOptions));
 static cl::opt<std::string> witnessFile(
-    "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
-                        "as an SV-COMP violation witness (YAML, format 2.0), and under "
+    "witness", cl::desc("Write an SV-COMP violation witness for reach_error (YAML 2.0), "
+                        "cleanup (2.3) or data race (2.4), and under "
                         "any SV-COMP --property a TRUE answer as a correctness witness; - is "
                         "standard output"),
     cl::value_desc("file"), cl::cat(veredaOptions));
@@ -335,7 +335,7 @@ static std::optional<vereda::witness::Specification> specification() {
 // Under the default property we can emit either kind of violation.
 static bool violationWitnesses() {
   return property == Property::All || property == Property::UnreachCall ||
-         property == Property::NoDataRace;
+         property == Property::NoDataRace || property == Property::ValidMemCleanup;
 }
 
 // Set by a walk that left a check it could not make exactly
@@ -2033,7 +2033,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
               errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
             else
               write(os);
-          });
+          }, specification().value_or(vereda::witness::Specification::UnreachCall));
       if (err)
         errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
     }

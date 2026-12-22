@@ -11835,6 +11835,9 @@ private:
   void terminator(Frame &frame, Instruction &term, Term guard, const memory::State &st) {
     BasicBlock *bb = term.getParent();
     if (auto *br = dyn_cast<UncondBrInst>(&term)) {
+      if (opts.witness && cleansLeaks() && stack.size() == 1 && !opts.induction)
+        if (auto *ret = dyn_cast<ReturnInst>(br->getSuccessor()->getTerminator()))
+          trace.returnEdges[internLoc(*ret)].push_back({guard, ir::location(term)});
       arrive(frame, bb, br->getSuccessor(), guard, st);
     } else if (auto *br = dyn_cast<CondBrInst>(&term)) {
       if (br->getSuccessor(0) == br->getSuccessor(1)) {

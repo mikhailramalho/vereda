@@ -295,6 +295,7 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
                    const WitnessModuleInfo &info, StringRef entry,
                    Specification specification = Specification::UnreachCall) {
   bool race = specification == Specification::NoDataRace && entryType == "violation_sequence";
+  bool cleanup = specification == Specification::ValidMemCleanup && entryType == "violation_sequence";
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -302,7 +303,7 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
   writeQuoted(w, entryType);
   w << "\n"
     << "  metadata:\n"
-    << "    format_version: \"" << (race ? "2.4" : "2.0")
+    << "    format_version: \"" << (race ? "2.4" : cleanup ? "2.3" : "2.0")
     << "\"\n"
     << "    uuid: ";
   writeQuoted(w, uuid());
@@ -413,7 +414,11 @@ static ir::SourceLoc raceSite(const ir::SourceLoc &access) {
 Error violationWitness(solver::Model &model, const walker::Trace &trace,
                        const checks::Checks &checks, unsigned violated,
                        const WitnessModuleInfo &info, StringRef entry,
-                       function_ref<void(function_ref<void(raw_ostream &)>)> emit) {
+                       function_ref<void(function_ref<void(raw_ostream &)>)> emit,
+                       Specification specification) {
+  bool cleanup = specification == Specification::ValidMemCleanup;
+  if (cleanup && checks[violated].property != checks::Property::MemoryLeak)
+    return createStringError("the violation is not a cleanup failure");
   auto files = inputFiles(info);
   if (checks[violated].property == checks::Property::DataRace) {
     auto peer = trace.racePeers.find(violated);
@@ -650,15 +655,43 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     return createStringError("cannot write a violation witness across an unreplayed "
                              "scalar loop summary at " +
                              unreplayedScalar->display());
-  // The witness states unreach-call, which only a call to reach_error
-  // violates.
-  if (!target || trace.text(*target) != "reach_error")
+  if (!target)
+    return createStringError("cannot locate the violated check in the trace");
+  if (!cleanup && trace.text(*target) != "reach_error")
     return createStringError("the violation (" + checks[violated].comment +
                              ") is not a call to reach_error");
-  const ir::SourceLoc &targetLoc = trace.loc(*target);
+  ir::SourceLoc targetLoc = trace.loc(*target);
   if (!files.count(targetLoc.file))
-    return createStringError("the call to reach_error is in " + targetLoc.file +
-                             ", not in an input file");
+    return createStringError(std::string(cleanup ? "the cleanup target" : "the call to reach_error") +
+                             " is in " + targetLoc.file + ", not in an input file");
+  if (!targetLoc.line)
+    return createStringError("missing target source line");
+  if (cleanup) {
+    // The target is the terminating statement. A closing brace names
+    // only implicit fallthrough, not a jump there from an explicit return.
+    auto token = [&](const ir::SourceLoc &loc) -> StringRef {
+      auto file = files.find(loc.file);
+      if (file == files.end() || !loc.line || !loc.col || loc.line > file->second.starts.size())
+        return {};
+      StringRef line = file->second.line(loc.line);
+      return loc.col <= line.size() ? line.drop_front(loc.col - 1) : StringRef();
+    };
+    if (token(targetLoc).starts_with("}")) {
+      auto edges = trace.returnEdges.find(target->loc);
+      if (edges != trace.returnEdges.end())
+        for (const auto &edge : edges->second) {
+          if (!token(edge.from).starts_with("return"))
+            continue;
+          const APInt *taken = model.value(edge.guard);
+          if (!taken)
+            return createStringError("cannot recover the terminating return");
+          if (taken->isOne()) {
+            targetLoc = edge.from;
+            break;
+          }
+        }
+    }
+  }
   // A branching waypoint right before the target says little the target
   // does not: mostly it is the if around the call to reach_error. With it,
   // CPAchecker 4.3's refinement fails on some tasks it confirms without it
@@ -668,7 +701,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   waypoint(os, "target", targetLoc.file, targetLoc.line, targetLoc.col, targetLoc.function, "");
 
   emit([&](raw_ostream &w) {
-    header(w, "violation_sequence", files, info, entry);
+    header(w, "violation_sequence", files, info, entry, specification);
     w << "  content:\n" << content;
   });
   return Error::success();

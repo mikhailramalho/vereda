@@ -159,7 +159,7 @@ The main verifier flags:
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
-| `--witness FILE` | Write a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
+| `--witness FILE` | Write a cleanup violation at the terminating statement (YAML 2.3), a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
 | `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda-wrapper.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
 | `--force-malloc-success` | `malloc` never returns null |
