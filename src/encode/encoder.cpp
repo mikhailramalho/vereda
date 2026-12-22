@@ -1,4 +1,5 @@
 #include "encode/encoder.h"
+#include <bit>
 
 #include <llvm/ADT/APSInt.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -1105,10 +1106,14 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
   if (!ieee(ty))
     throw Unsupported("type " + describe(ty));
   mask &= fcAllFlags;
+  // Native FP has one NaN. Normalize its two mask bits before taking
+  // a complement so that selecting either still accepts every NaN.
+  if (useNative(ty) && (mask & fcNan))
+    mask |= fcNan;
+  if (std::popcount(mask) > std::popcount(unsigned(fcAllFlags) ^ mask))
+    return t.lnot(fpClass(x, ty, fcAllFlags ^ mask));
   if (!mask)
     return t.boolean(false);
-  if (mask == fcAllFlags)
-    return t.boolean(true);
   const fltSemantics &sem = *ieee(ty);
   Term r = t.boolean(false);
   // Keep each representation's sign tests lazy. A two-sign mask only
@@ -1178,6 +1183,11 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
       low = t.eq(getExp(), t.bv(0, w - 1 - sig));
     return low;
   };
+  // fp80ToIEEE79 has already accounted for the explicit integer bit.
+  if (mask == (fcInf | fcNan))
+    return getTop();
+  if (mask == (fcSubnormal | fcZero))
+    return getLow();
   auto getNoMant = [&]() -> const Term & {
     if (!noMant)
       noMant = t.eq(t.extract(b, sig - 1, 0), t.bv(0, sig));
@@ -1488,13 +1498,25 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
   }
   case Instruction::SIToFP:
   case Instruction::UIToFP: {
-    if (src->isIntegerTy(1))
-      a = opcode == Instruction::SIToFP ? t.ite(a, t.bv(-1, 1), t.bv(0, 1)) : fromBool(a, 1);
-    std::optional<RoundingMode> known = knownRounding(mode);
-    if (const APInt *c = t.constant(a); c && ieee(dst) && known) {
-      APFloat r(*ieee(dst));
-      r.convertFromAPInt(*c, opcode == Instruction::SIToFP, *known);
-      return floatValue(r, dst);
+    const auto *sem = ieee(dst);
+    bool signedInput = opcode == Instruction::SIToFP;
+    if (src->isIntegerTy(1)) {
+      if (!sem)
+        throw Unsupported("type " + describe(dst));
+      return t.ite(a, floatValue(APFloat::getOne(*sem, signedInput), dst),
+                   floatValue(APFloat::getZero(*sem), dst));
+    }
+    if (auto known = knownRounding(mode); sem && known) {
+      auto convert = [&](const APInt &c) {
+        APFloat r(*sem);
+        r.convertFromAPInt(c, signedInput, *known);
+        return floatValue(r, dst);
+      };
+      if (const APInt *c = t.constant(a))
+        return convert(*c);
+      Term guard, yes, no;
+      if (t.choice(a, guard, yes, no) && t.constant(yes) && t.constant(no))
+        return t.ite(guard, convert(*t.constant(yes)), convert(*t.constant(no)));
     }
     camada::SMTExprRef x = t.solverTerm(a);
     auto rounding = roundingFor(mode, dst);
@@ -1653,6 +1675,26 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     case Instruction::FDiv: {
       auto rounding = roundingFor(mode, ty);
       bool divide = opcode == Instruction::FDiv;
+      // The constant fold above may have mutated x for a dynamic mode.
+      // Use identities only when the other operand is symbolic.
+      if (useNative(ty) && (!x || !y)) {
+        const auto &factor = y ? y : x;
+        if (factor && (!divide || y)) {
+          auto operand = y ? a : b;
+          if (factor->isExactlyValue(1.0) || factor->isExactlyValue(-1.0)) {
+            // A native arithmetic NaN must not inherit the payload of
+            // an input bitcast or the sign rule of an LLVM fneg.
+            Term nan = folded(APFloat::getNaN(*ieee(ty)), ty);
+            auto unit = factor->isNegative() ? s.mkFPNeg(operand) : operand;
+            return t.fromSolver(s.mkIte(s.mkFPIsNaN(operand), t.solverTerm(nan), unit));
+          }
+          APFloat inv(*ieee(ty));
+          if (divide && factor->getExactInverse(&inv)) {
+            b = fp(floatValue(inv, ty), ty);
+            divide = false;
+          }
+        }
+      }
       // Zero and unit factors need no significand multiplication. Keep
       // the exact operation for signed zero, infinities and NaNs without
       // introducing a function application and its classification axioms.
