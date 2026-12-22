@@ -1,4 +1,4 @@
-// Stage ir: the complete memory footprint for exact recurrent-state proofs.
+// Stage ir: eligibility checks for recurrence and termination proofs.
 #pragma once
 #include "util/assert.h"
 #include <cstdint>
@@ -60,18 +60,84 @@ inline bool recurrentBooleanLoad(const llvm::Instruction &inst) {
   return true;
 }
 
-// For every dividend, exclude division by zero and signed MIN / -1.
-// Exact division can produce poison even with a safe divisor.
-inline bool recurrentDivision(const llvm::Instruction &inst) {
-  auto *d = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
-  if (!d || d->isZero())
+// The two register-only proofs require scalar integer SSA. The recurrent
+// memory audits have their own rules for operands and comparisons.
+inline bool integerSSAOperands(const llvm::Instruction &inst) {
+  if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
     return false;
-  if (inst.getOpcode() == llvm::Instruction::URem)
+  for (const llvm::Value *v : inst.operands())
+    if (!llvm::isa<llvm::Instruction, llvm::Argument, llvm::ConstantInt,
+                   llvm::BasicBlock, llvm::Function>(v))
+      return false;
+  return !llvm::isa<llvm::ICmpInst>(inst) || inst.getOperand(0)->getType()->isIntegerTy();
+}
+
+// Shared opcode subset. Callers audit poison promises separately and
+// decide which calls, comparisons, divisions and memory accesses to admit.
+inline bool totalIntegerOpcode(const llvm::Instruction &inst) {
+  using llvm::Instruction;
+  switch (inst.getOpcode()) {
+  case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
+  case Instruction::Mul: case Instruction::And: case Instruction::Or:
+  case Instruction::Xor: case Instruction::Select: case Instruction::Trunc:
+  case Instruction::ZExt: case Instruction::SExt:
+  case Instruction::CondBr: case Instruction::UncondBr: case Instruction::Ret:
     return true;
-  if (inst.getOpcode() == llvm::Instruction::SRem)
-    return !d->isMinusOne();
-  return !inst.isExact() &&
-         (inst.getOpcode() == llvm::Instruction::UDiv || !d->isMinusOne());
+  case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
+    auto *count = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
+    return count && count->getValue().ult(inst.getType()->getIntegerBitWidth());
+  }
+  default:
+    return false;
+  }
+}
+
+// A signed divisor must also exclude MIN / -1 for arbitrary dividends.
+inline bool totalDivisor(const llvm::Instruction &inst) {
+  auto *d = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
+  return d && !d->isZero() &&
+         (inst.getOpcode() == llvm::Instruction::UDiv ||
+          inst.getOpcode() == llvm::Instruction::URem || !d->isMinusOne());
+}
+
+inline bool recurrentOpcode(const llvm::Instruction &inst) {
+  using llvm::Instruction;
+  switch (inst.getOpcode()) {
+  case Instruction::Switch:
+    return true;
+  case Instruction::UDiv: case Instruction::SDiv:
+    // Exact division can produce poison even with a safe divisor.
+    return !inst.isExact() && totalDivisor(inst);
+  case Instruction::URem: case Instruction::SRem:
+    return totalDivisor(inst);
+  default:
+    return totalIntegerOpcode(inst);
+  }
+}
+
+// The recurrent audits check call operands and the declared return type.
+// The proof copy and ranking impose additional ABI requirements.
+inline bool nondetSignature(const llvm::CallBase &call, const llvm::Function &callee) {
+  return callee.getName().starts_with("__VERIFIER_nondet_") && call.arg_empty() &&
+         call.getType() == callee.getReturnType();
+}
+
+inline bool assumeSignature(const llvm::CallBase &call, const llvm::Function &callee) {
+  return callee.getName() == "__VERIFIER_assume" && call.arg_size() == 1 &&
+         call.getType()->isVoidTy() && call.getArgOperand(0)->getType()->isIntegerTy(32) &&
+         !callee.isVarArg() && callee.arg_size() == 1 && callee.getReturnType()->isVoidTy() &&
+         callee.getFunctionType()->getParamType(0)->isIntegerTy(32);
+}
+
+inline bool recurrentBuiltin(const llvm::CallInst &call, const llvm::Function &callee) {
+  return (call.getType()->isIntegerTy() && nondetSignature(call, callee)) ||
+         assumeSignature(call, callee);
+}
+
+inline bool plainCDeclaration(const llvm::CallBase &call, const llvm::Function &callee) {
+  return llvm::isa<llvm::CallInst>(call) && callee.isDeclaration() &&
+         !call.hasOperandBundles() && call.getCallingConv() == llvm::CallingConv::C &&
+         callee.getCallingConv() == llvm::CallingConv::C;
 }
 
 inline bool recurrentIntegerObject(llvm::Type *ty) {

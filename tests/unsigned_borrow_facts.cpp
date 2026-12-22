@@ -283,6 +283,28 @@ int main() {
     enc.learn(t.lnot(premise), enc.facts);
     assert(!t.isTrue(query(4)));
   }
+  // A false equality contributes no edges. Flipping it to true adds
+  // edges even if a graph already exists. Dropping a contributing
+  // premise on a sibling path must then discard those edges.
+  {
+    enc.facts = {};
+    Term eq = t.eq(x, y), comparison = t.ult(x, z);
+    auto record = [&](Term term, bool value) {
+      Encoder::Fact fact;
+      fact.equal = t.boolean(value);
+      enc.facts.set(Encoder::key(term), fact);
+    };
+    record(t.ult(y, z), true);
+    record(eq, false);
+    auto parent = enc.facts;
+    assert(enc.assuming(comparison) == comparison);
+    record(eq, true);
+    assert(t.isTrue(enc.assuming(comparison)));
+    record(t.symbol("unrelated", (*solver)->mkBoolSort()), true);
+    assert(t.isTrue(enc.assuming(comparison)));
+    enc.facts = parent;
+    assert(enc.assuming(comparison) == comparison);
+  }
   // Recursive decisions share one work budget, including the borrow bridge.
   auto sort = (*solver)->mkBVSort(32);
   Term chain = t.boolean(true);

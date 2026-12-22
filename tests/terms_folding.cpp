@@ -25,6 +25,45 @@ int main() {
     }
   };
 
+  // Reordered reductions preserve every bit, including carries discarded
+  // at the original width. Compare small examples to native solver terms.
+  for (unsigned w : {4u, 32u, 64u, 129u}) {
+    auto sort = s.mkBVSort(w);
+    auto variable = [&](const char *name) {
+      return t.symbol(std::string(name) + std::to_string(w), sort);
+    };
+    Term a = variable("red_a"), b = variable("red_b"), c = variable("red_c");
+    Term one = t.bv(1, w), three = t.bv(3, w);
+    Term left = t.add(t.add(a, b), c);
+    // Use different groupings even if the term builder commutes operands.
+    Term right = t.add(b, t.add(c, a));
+    auto check = [&](Term x, Term y, bool equal) {
+      Term folded = t.eq(x, y);
+      assert(t.isTrue(folded) == equal);
+      if (w == 4)
+        equiv("reduction", w, equal, folded, s.mkEqual(t.solverTerm(x), t.solverTerm(y)));
+    };
+    check(t.extract(t.sdiv(left, three), 2, 0), t.extract(t.sdiv(right, three), 2, 0), true);
+    check(t.udiv(left, three), t.udiv(right, three), true);
+    check(t.extract(left, 3, 1), t.extract(right, 2, 0), false);
+    check(t.udiv(left, three), t.udiv(right, t.bv(5, w)), false);
+    check(t.add(t.add(a, t.bv(APInt::getAllOnes(w))), t.add(b, one)), t.add(b, a), true);
+    check(t.bvxor(a, t.bvxor(b, t.bvxor(a, c))), t.bvxor(b, c), true);
+    check(t.bvxor(a, t.bvxor(b, c)), t.bvxor(b, c), false);
+  }
+  {
+    auto sort = s.mkBVSort(32);
+    Term a = t.symbol("duplicate_a", sort), b = t.symbol("duplicate_b", sort);
+    Term left = a, right = b;
+    for (int i = 0; i < 64; ++i) {
+      Term x = t.symbol("summand" + std::to_string(i), sort);
+      left = t.add(left, x);
+      right = t.add(right, x);
+    }
+    // Same set of leaves but different multiplicities.
+    assert(!t.isTrue(t.eq(t.add(t.add(left, b), a), t.add(t.add(right, a), b))));
+  }
+
   // The same modular increment on each side of a difference cancels,
   // including across opposite guard orientations and commuted addends.
   {

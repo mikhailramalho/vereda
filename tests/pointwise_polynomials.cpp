@@ -76,4 +76,22 @@ int main() {
   for (uint64_t n : {0ull, 1ull, 2ull, 3ull, ~0ull})
     assert(t.substitute(limited, x, t.bv(n, 64)) ==
            t.substitute(repeated, x, t.bv(n, 64)));
+
+  // The first user can have the same entry index as the new symbol's
+  // birth. Its older operand and a compound replacement remain valid.
+  Term index = t.symbol("iteration", s.mkBVSort(64));
+  Term first = t.mul(repeated, index);
+  assert(t.substitute(first, index, t.bv(1, 64)) == repeated);
+  assert(t.substitute(first, repeated, t.bv(1, 64)) == index);
+
+  // Replay can add new reads after observing the first snapshot.
+  auto sort = s.mkArraySort(s.mkBVSort(64), s.mkBVSort(64));
+  Term a = t.symbol("reads.a", sort), b = t.symbol("reads.b", sort);
+  Term call = t.select(a, index);
+  t.select(b, x);
+  auto initial = t.readIndices(a);
+  t.substitute(call, index, x);
+  assert(initial == std::vector<Term>{index});
+  assert(t.readIndices(a) == std::vector<Term>({index, x}));
+  assert(t.readIndices(b) == std::vector<Term>{x});
 }

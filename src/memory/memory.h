@@ -674,6 +674,10 @@ private:
   // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
+  // Build membership from sorted ids. For a complete selector we may
+  // instead exclude a shorter complement, including integer arms.
+  encode::Term matchesObjects(encode::Term p, llvm::ArrayRef<uint64_t> kept,
+                              llvm::ArrayRef<uint64_t> complete = {});
   // havoc, with prov the provenance of the bytes of a whole object written;
   // a constant object is left as it is unless constants.
   void havocWith(State &st, encode::Term p, std::optional<uint64_t> n,
@@ -702,10 +706,15 @@ private:
   void flushObject(State &st, uint64_t object);
   // Evict objects in allocation order only until the known-byte cache fits.
   void trimKnown(State &st);
+  struct ReadDispatch {
+    encode::Term selector;
+    uint64_t object;
+    State::Cell arrays;
+  };
   // Data-only reads may leave prov null; state updates and copies need both.
   // projected skips field routing for a private column or the source backing.
   State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true,
-                       bool projected = false);
+                       bool projected = false, ReadDispatch *dispatch = nullptr);
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
   State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
@@ -717,7 +726,7 @@ private:
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
   State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
-                         bool projected = false);
+                         bool projected = false, ReadDispatch *dispatch = nullptr);
   // Give a known object not targeted by unresolved writes its own arrays.
   // Otherwise return the shared arrays. Existing partitions are retained,
   // including the offset-indexed arrays registered by own().
@@ -742,11 +751,13 @@ private:
   // byte-by-byte stores: true when done.
   bool copyArray(State &st, encode::Term dst, encode::Term src, uint64_t n,
                  bool backing = false);
+  const char *copyRange(State &st, encode::Term dst, encode::Term src,
+                        llvm::ArrayRef<uint64_t> sources, encode::Term len, uint64_t n = 0);
+  void flushSources(State &st, llvm::ArrayRef<uint64_t> sources);
   // A partial-range lambda over the arrays below for n >= MinSeparate bytes
-  // at p in constant object o: returns true when handled.
+  // at p in constant object o. An empty valueAt requests fresh contents.
   bool applyRange(State &st, uint64_t o, encode::Term p, uint64_t n, const char *name,
-                  const std::function<encode::Term(const encode::Term &j,
-                                                   const encode::Term &d)> &valueAt,
+                  std::function<encode::Term(const encode::Term &, const encode::Term &)> valueAt,
                   encode::Term prov = {});
   bool fillRange(State &st, encode::Term p, encode::Term byte, uint64_t n);
   bool fillElementRange(State &st, encode::Term p, encode::Term elem, uint64_t stride,
@@ -754,15 +765,24 @@ private:
   bool havocRange(State &st, uint64_t o, encode::Term p, uint64_t n, encode::Term prov);
   void fill(State &st, uint64_t object, encode::Term byte);
   void setBytes(State &st, encode::Term p, encode::Term byte, uint64_t n);
+  void writeKnownBytes(State &st, Key start, uint64_t n,
+                       llvm::function_ref<State::Cell(uint64_t)> byte);
   // set for initialisers: no limit, as they were written byte by byte before.
   void fillOrSet(State &st, encode::Term p, encode::Term byte, uint64_t n) {
     if (!fillObject(st, p, byte, n) && !fillRange(st, p, byte, n))
       setBytes(st, p, byte, n);
   }
   void writeByte(State &st, encode::Term at, const State::Cell &c, bool projected = false);
+  void writeSpan(State &st, encode::Term p, uint64_t n,
+                 llvm::function_ref<State::Cell(uint64_t)> byte);
+  void writeSymbolic(State &st, encode::Term p, uint64_t n,
+                     llvm::function_ref<State::Cell(uint64_t)> byte, bool projected);
   encode::Term fieldRemainder(encode::Term off, uint64_t stride);
   struct StructStorage;
   const StructStorage *nonPowerFields(encode::Term p);
+  void visitFields(const StructStorage &storage, encode::Term at,
+                   llvm::function_ref<void()> begin,
+                   llvm::function_ref<void(encode::Term, encode::Term)> visit);
   // The n bytes from p, and writing bytes there: with len, only those below
   // it, the others keeping their value.
   std::vector<State::Cell> readBytes(State &st, encode::Term p, uint64_t n);
@@ -819,6 +839,7 @@ private:
   std::vector<uint64_t> exposedObjects; // index = object id; 0 is null
   bool expiredStack = false;
   bool expiredExposedStack = false;
+  std::vector<uint64_t> reusedObjects; // in allocation order, including deferred layouts
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
@@ -871,6 +892,7 @@ private:
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
   };
+  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources);
   // Factored many-to-many copy provenance: every destination in dests (or the
   // enclosing separate object when dests is empty) may receive pointers from
   // any source in sources. Stored factored instead of as sources x dests edges.
@@ -928,14 +950,15 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst
   // points into no known object, fields, or elements without aligned bounds.
-  // With elements, complete integer elements can be assembled from value's bytes.
+  // Only havoc and runtime initialization accept aligned element ranges.
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
-                         llvm::ArrayRef<ProvEdge> from, bool elements = false);
+                         llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   // Object selectors of fromProgramAddress results.
@@ -983,12 +1006,15 @@ private:
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);
+  void storeInitBytes(State &st, encode::Term p, uint64_t n,
+                      llvm::function_ref<encode::Term(uint64_t)> byte);
   void writeInitBytes(State &st, encode::Term p, uint64_t n, encode::Term val);
   void writeInitRange(State &st, encode::Term p, uint64_t n, encode::Term val);
   void copyInitBytes(State &st, encode::Term dst, encode::Term src, uint64_t n);
   // The lambdas writeInitRange and copyInitBytes build past MaxBytes, for
   // len bytes, a pointer-width term.
-  void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
+  void initRange(State &st, encode::Term p, encode::Term len, encode::Term val,
+                 encode::Term src = {});
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
   encode::Term deadAt(const State &st, uint64_t id);

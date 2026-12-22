@@ -10,6 +10,7 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <functional>
 #include <numeric>
 
 using namespace llvm;
@@ -212,7 +213,27 @@ Fact widen(const Fact &old, const Fact &now, const Thresholds &marks) {
 struct State {
   SmallVector<V, 4> keys;
   DenseMap<V, Fact> scalar;
-  DenseMap<std::tuple<V, V, unsigned>, Fact> pairs;
+  // Canonicalize only the key. Negating a wrapped difference can lose
+  // stride information, so keep the fact in its original direction.
+  using Key = std::tuple<V, V, unsigned>;
+  struct Row {
+    Fact fact;
+    bool reversed;
+    bool operator==(const Row &) const = default;
+  };
+  DenseMap<Key, Row> pairs;
+
+  static Key key(V x, V y, bool plus) {
+    if (std::less<V>{}(y, x))
+      std::swap(x, y);
+    return {x, y, plus};
+  }
+
+  void store(V x, V y, bool plus, Fact f) {
+    Key k = key(x, y, plus);
+    pairs.insert_or_assign(k, Row{std::move(f), x != std::get<0>(k)});
+  }
+
   bool operator==(const State &) const = default;
 
   Fact get(V x) const {
@@ -225,17 +246,20 @@ struct State {
 
   bool related(V x, V y, bool plus) const {
     return (x == y && !plus && !isa<UndefValue>(x)) ||
-           pairs.contains({x, y, plus}) || pairs.contains({y, x, plus});
+           pairs.contains(key(x, y, plus));
   }
 
   Fact pair(V x, V y, bool plus) const {
     if (x == y && !plus && !isa<UndefValue>(x))
       return Fact(ConstantRange(APInt(bits(x), 0)));
     Fact independent = get(x).combine(get(y), plus);
-    if (auto it = pairs.find({x, y, plus}); it != pairs.end())
-      return it->second.meet(independent);
-    if (auto it = pairs.find({y, x, plus}); it != pairs.end())
-      return (plus ? it->second : it->second.negate()).meet(independent);
+    Key k = key(x, y, plus);
+    if (auto it = pairs.find(k); it != pairs.end()) {
+      const auto &[fact, reversed] = it->second;
+      if (!plus && reversed != (x != std::get<0>(k)))
+        return fact.negate().meet(independent);
+      return fact.meet(independent);
+    }
     return independent;
   }
 
@@ -243,15 +267,20 @@ struct State {
     Fact independent = get(x).combine(get(y), plus);
     f = f.meet(independent);
     if (f != independent)
-      pairs.insert_or_assign({x, y, plus}, f);
+      store(x, y, plus, std::move(f));
   }
 
   void forget(V x) {
+    if (!scalar.erase(x))
+      return;
+    // Both endpoints of every row are live dimensions. Include x itself
+    // until the row is gone, so a self relation is removed too.
+    if (!pairs.empty())
+      for (V v : keys) {
+        pairs.erase(key(x, v, false));
+        pairs.erase(key(x, v, true));
+      }
     llvm::erase(keys, x);
-    if (scalar.erase(x))
-      pairs.remove_if([&](const auto &p) {
-        return std::get<0>(p.first) == x || std::get<1>(p.first) == x;
-      });
   }
 
   void bind(V x, Fact f, function_ref<Fact(V, bool)> projection) {
@@ -314,13 +343,15 @@ struct State {
           next.put(x, y, false, Fact(ConstantRange(APInt(bits(x), 0))));
       targets.push_back(x);
     }
-    for (const auto &[key, fact] : pairs) {
+    for (const auto &[key, row] : pairs) {
       auto [a, b, plus] = key;
+      if (row.reversed)
+        std::swap(a, b);
       auto left = rename.find(a), right = rename.find(b);
       if (left != rename.end() && right != rename.end())
         for (V x : left->second)
           for (V y : right->second)
-            next.put(x, y, plus, fact);
+            next.put(x, y, plus, row.fact);
     }
     return next;
   }
@@ -435,8 +466,7 @@ struct State {
           ConstantRange::getNonEmpty(lo, zero + ICmpInst::isTrueWhenEqual(p));
     }
     Fact d = pair(a, b, false).meet(Fact(diff));
-    pairs.erase({b, a, false});
-    pairs.insert_or_assign({a, b, false}, d);
+    store(a, b, false, std::move(d));
     return true;
   }
 };

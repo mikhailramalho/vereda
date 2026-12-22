@@ -11,6 +11,70 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // A single symbolic object selector serves every byte, even across
+  // element boundaries. Check both the destination and the untouched arm.
+  for (unsigned bits : {32u, 64u})
+    for (auto [left, right] : {std::pair{8u, 8u}, {32u, 32u}, {16u, 64u}, {8u, 0u}}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      auto *word = llvm::Type::getInt64Ty(ctx);
+      Term a = mem.allocate(t.bv(32, bits), 8, t.boolean(true));
+      Term b = mem.allocate(t.bv(32, bits), 8, t.boolean(true));
+      mem.own(st, a, left);
+      if (right)
+        mem.own(st, b, right);
+      Term which = t.symbol("which", (*solver)->mkBoolSort());
+      Term id = t.ite(which, mem.object(a), mem.object(b));
+      Term off = t.symbol("byteOffset", (*solver)->mkBVSort(bits));
+      t.addConstraint(t.eq(off, t.bv(3, bits)));
+      Term at = mem.ptr(id, off);
+      Term x = t.symbol("payload", (*solver)->mkBVSort(64));
+      auto equal = [&](Term actual, Term expected) {
+        assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(actual, expected)))}) ==
+               camada::CheckResult::UNSAT);
+      };
+      if (!right) {
+        // With a shared fallback, a word store must build the same array
+        // terms as its byte stores. Keep b shared by starting before set.
+        auto span = st, bytes = st;
+        mem.store(span, at, x, word);
+        for (unsigned i = 0; i < 8; ++i)
+          mem.store(bytes, mem.advance(at, t.bv(i, bits)), t.extract(x, 8 * i + 7, 8 * i),
+                    llvm::Type::getInt8Ty(ctx));
+        uint64_t first = t.constant(mem.object(a))->getZExtValue();
+        uint64_t second = t.constant(mem.object(b))->getZExtValue();
+        assert(!span.separate.find({second, 0}));
+        assert(span.data == bytes.data && span.prov == bytes.prov);
+        assert(span.separate.find({first, 0})->data == bytes.separate.find({first, 0})->data);
+      }
+      mem.set(st, a, t.bv(0, 8), 32);
+      mem.set(st, b, t.bv(0, 8), 32);
+      mem.store(st, at, x, word);
+      Term loaded = mem.load(st, at, word);
+      if (left == 8 && right == 8)
+        assert(loaded == x);
+      equal(loaded, x);
+      Term zero = t.bv(0, 64);
+      equal(mem.load(st, mem.advance(a, t.bv(3, bits)), word), t.ite(which, x, zero));
+      equal(mem.load(st, mem.advance(b, t.bv(3, bits)), word), t.ite(which, zero, x));
+      mem.copy(st, mem.advance(at, t.bv(1, bits)), at, 8);
+      equal(mem.load(st, mem.advance(at, t.bv(1, bits)), word), x);
+      mem.set(st, at, t.bv(0x55, 8), 8);
+      equal(mem.load(st, at, word), t.bv(0x5555555555555555ULL, 64));
+      if (left == 8) {
+        auto *ptr = llvm::PointerType::get(ctx, 0);
+        Term target = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+        mem.store(st, at, target, ptr);
+        equal(mem.load(st, at, ptr), target);
+      }
+      assert((*solver)->checkSatAssuming({}) == camada::CheckResult::SAT);
+    }
+
   // Loading through a join of known slots must retain the pointer values,
   // including different objects and offsets, before joining address bytes.
   for (unsigned bits : {32u, 64u})

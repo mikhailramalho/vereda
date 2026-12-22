@@ -859,7 +859,8 @@ enum class BaseYield { Fold, History, ResumeMemory, Retry, Exact };
 // step is walked again at the same bound without it, until none fails.
 // During this invocation replacements and hypothesis refinements select each
 // inner header at most once. Other retries drop a candidate from a finite family.
-static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BMCState> &retained,
+static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &cache,
+                                    unsigned k, std::unique_ptr<BMCState> &retained,
                                     bool &unavailable, vereda::walker::Candidates &candidates,
                                     const vereda::walker::InductionCalls::Path &path,
                                     const BasicBlock *header, size_t loop, size_t invocation,
@@ -989,6 +990,7 @@ static Expected<bool> inductiveStep(Function &fn, unsigned k, std::unique_ptr<BM
       if (state.resumable())
         stepInfo() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
+      opts.moduleCache = &cache;
       opts.unwind = k;
       if (!unwind && unwindSetName.empty())
         opts.maxBoundedUnroll = boundedUnrollLimit(k);
@@ -1548,7 +1550,8 @@ static void reportProperties(vereda::checks::Checks &checks,
 // before solving, whenever no further walk or bound can run, to keep peak
 // memory down.
 // retained keeps a resumable prefix and its solver alive between bounds.
-static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseModule = nullptr,
+static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
+               std::unique_ptr<Module> *releaseModule = nullptr,
                unsigned *unwindsAt = nullptr, std::unique_ptr<BMCState> *retained = nullptr,
                std::vector<const BasicBlock *> *finishedLoops = nullptr,
                const vereda::walker::Candidates *candidates = nullptr,
@@ -1649,6 +1652,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
                                      checkUninit,
                                      boundedUnrollLimit(bound),
                                      loopBounds};
+    walkOpts.moduleCache = &cache;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.floatProbe = floatProbe;
     if (floatProbe)
@@ -1705,7 +1709,7 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
         // Discard it completely before querying the independent prefix walk.
         state.reset();
         incomplete.clear();
-        return bmc(fn, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
+        return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
                    candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
                    std::move(refusal), betweenRetries);
       }
@@ -1895,8 +1899,10 @@ static int bmc(Function &fn, unsigned bound, std::unique_ptr<Module> *releaseMod
   if (!state->resumable()) {
     trace.releaseInternTables();
     if (releaseModule && (!incrementalBMC || !hasOpenUnwind) &&
-        !(threadProof && !incomplete.empty()))
+        !(threadProof && !incomplete.empty())) {
+      cache.clear();
       releaseModule->reset();
+    }
   }
 
   progress("Solving with " + solver.getSolverNameAndVersion());
@@ -2616,6 +2622,9 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": --incremental-bmc conflicts with --no-incremental-bmc\n";
     return ErrorExit;
   }
+  // All base and step walks below use the prepared module. The independent
+  // clones used for ranking and checked lassos have their own lifetimes.
+  vereda::walker::ModuleCache moduleCache;
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
@@ -2740,7 +2749,7 @@ static int run(int argc, char **argv) {
       unsigned ignored = 0;
       int result;
       try {
-        result = bmc(*fn, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
+        result = bmc(*fn, moduleCache, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
                      nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
       } catch (const vereda::Unsupported &) {
         continue;
@@ -2755,7 +2764,8 @@ static int run(int argc, char **argv) {
     }
   }
   if (!incrementalBMC)
-    return bmc(*fn, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr, addFalse);
+    return bmc(*fn, moduleCache, unwind, &*module, nullptr, nullptr, nullptr, nullptr, nullptr,
+               addFalse);
   // --dump-smt-only solves nothing, so no verdict ends an unlimited run on a
   // loop that never finishes: it dumps a formula per bound until stopped.
   if (dumpSMTOnly && unlimitedKSteps)
@@ -2868,7 +2878,7 @@ static int run(int argc, char **argv) {
       return BoundTooSmall;
     exactBase = true;
     unsigned ignored = 0;
-    int r = bmc(*fn, bound, nullptr, &ignored);
+    int r = bmc(*fn, moduleCache, bound, nullptr, &ignored);
     exactBase = false;
     return r;
   };
@@ -2922,7 +2932,7 @@ static int run(int argc, char **argv) {
       baseHolds = latestBaseHolds;
       finiteBase = latestFiniteBase;
     } else {
-      if (int r = bmc(*fn, k, &*module, &unwindsAt, &retained,
+      if (int r = bmc(*fn, moduleCache, k, &*module, &unwindsAt, &retained,
                       sequentialInduction ? &finishedLoops : nullptr,
                       sequentialInduction ? &candidates : nullptr,
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
@@ -3109,7 +3119,7 @@ static int run(int argc, char **argv) {
             progress("Checking base bound k = " + std::to_string(next) + phase);
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
-            int r = bmc(*fn, next, nullptr, &unwindsAt, &retained, &latestFinished,
+            int r = bmc(*fn, moduleCache, next, nullptr, &unwindsAt, &retained, &latestFinished,
                         &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
                         /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact);
             walked = next;
@@ -3142,7 +3152,7 @@ static int run(int argc, char **argv) {
             bool hasPacked = any_of(stepCandidates[j].list, [](const auto &c) {
               return c.zeroExtendTerms && c.allowed.size() > 1;
             });
-            return inductiveStep(*fn, depth, retainedSteps[j], stepUnavailable,
+            return inductiveStep(*fn, moduleCache, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
                                  (!baseHasAdvanced && hasPacked) ||
@@ -3498,7 +3508,7 @@ static int run(int argc, char **argv) {
             size_t invocation = 0;
             do {
               fresh.reset();
-              auto result = inductiveStep(*fn, depth, fresh, unavailable, replay, path,
+              auto result = inductiveStep(*fn, moduleCache, depth, fresh, unavailable, replay, path,
                                           stepHeaders[j], j, ++invocation, nullptr, false, false,
                                           nullptr, /*witnessReplay=*/true);
               holds = result && *result;

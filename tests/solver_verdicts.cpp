@@ -581,22 +581,38 @@ int main() {
   // A loop cut must not hide unsupported coverage, regardless of insertion
   // order or solver mode. A real counterexample still takes precedence.
   for (bool incremental : {false, true})
-    for (bool bug : {false, true}) {
-      camada::SMTSolverRef s{new Counting()};
-      encode::Terms t{*s};
-      checks::Checks checks;
-      checks.push_back({checks::Property::Unwinding, {}, "loop cut", "", 0, t.boolean(true)});
-      checks.back().boundCut = true;
-      checks.push_back({checks::Property::Unwinding, {}, "unsupported coverage", "", 0,
-                        t.boolean(true)});
-      checks.push_back({checks::Property::Assertion, {}, "assertion", "", 1, t.boolean(bug)});
-      auto report = [](const checks::Check &, solver::Model &) {};
-      bool used = false;
-      Verdict v = incremental ? solver::decide(t, checks, false, true, report)
-                              : solver::decideNonIncremental(t, checks, false, true, report, used);
-      assert(v.kind == Verdict::Violated);
-      assert(v.check == &checks[bug ? 2 : 1]);
-      assert(v.status[0] == Status::NotChecked);
-    }
-
+    for (bool all : {false, true})
+      for (bool bug : {false, true}) {
+        Counting s;
+        encode::Terms t(s);
+        checks::Checks checks;
+        checks.push_back({checks::Property::Unwinding, {}, "loop cut", "", 0, t.boolean(true)});
+        checks.back().boundCut = true;
+        checks.push_back({checks::Property::Unwinding, {}, "unsupported coverage", "", 0,
+                          t.boolean(true)});
+        checks.push_back({checks::Property::Assertion, {}, "assertion", "", 1, t.boolean(bug)});
+        std::vector<size_t> reports;
+        auto report = [&](const checks::Check &c, solver::Model &) {
+          reports.push_back(&c - checks.data());
+        };
+        bool used = false;
+        Verdict v = incremental ? solver::decide(t, checks, all, true, report)
+                                : solver::decideNonIncremental(t, checks, all, true, report, used);
+        assert(v.kind == Verdict::Violated);
+        assert(v.check == &checks[bug ? 2 : 1]);
+        assert(v.status[0] == (all ? Status::Fails : Status::NotChecked));
+        assert(v.status[1] == (all || !bug ? Status::Fails : Status::NotChecked));
+        assert(v.status[2] == (bug ? Status::Fails : Status::Holds));
+        // Asserted queries skip the callback for constant unwinding failures.
+        if (!incremental)
+          assert(used == bug);
+        std::vector<size_t> expected;
+        if (bug)
+          expected.push_back(2);
+        if (incremental && (all || !bug))
+          expected.push_back(1);
+        if (incremental && all)
+          expected.push_back(0);
+        assert(reports == expected);
+      }
 }

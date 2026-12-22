@@ -11,6 +11,76 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // A symbolic byte range preserves both its outside bytes and subsequent
+  // stores. Independent writes may choose different values at the same index.
+  for (unsigned bits : {32u, 64u})
+    for (bool own : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      auto *byte = llvm::Type::getInt8Ty(ctx);
+      Term a = mem.allocate(t.bv(64, bits), 8, t.boolean(true));
+      Term b = mem.allocate(t.bv(64, bits), 8, t.boolean(true));
+      if (own) {
+        mem.own(st, a, 8);
+        mem.own(st, b, 8);
+      }
+      Term choose = t.symbol("which", (*solver)->mkBoolSort());
+      Term len = t.symbol("len", (*solver)->mkBVSort(bits));
+      Term at = t.symbol("offset", (*solver)->mkBVSort(bits));
+      Term p = t.ite(choose, a, b);
+      assert(t.isTrue(mem.readable(st, p, 64)));
+      assert(t.isFalse(mem.readable(st, p, 65)));
+      mem.set(st, a, t.bv(11, 8), 64);
+      mem.set(st, b, t.bv(22, 8), 64);
+      auto check = [&](Term cond, camada::CheckResult expected) {
+        assert((*solver)->checkSatAssuming({t.solverTerm(cond)}) == expected);
+      };
+      mem.havoc(st, p, len, std::nullopt);
+      Term first = mem.load(st, a, byte);
+      mem.store(st, a, t.bv(33, 8), byte);
+      Term read = mem.load(st, mem.advance(a, at), byte);
+      Term outside = t.land(t.ult(at, t.bv(64, bits)), t.lor(t.lnot(choose), t.uge(at, len)));
+      Term expected = t.ite(t.eq(at, t.bv(0, bits)), t.bv(33, 8), t.bv(11, 8));
+      check(t.land(outside, t.lnot(t.eq(read, expected))), camada::CheckResult::UNSAT);
+      mem.havoc(st, p, len, std::nullopt);
+      Term second = mem.load(st, a, byte);
+      check(t.land(t.eq(len, t.bv(1, bits)),
+                   t.land(t.eq(first, t.bv(44, 8)), t.eq(second, t.bv(55, 8)))),
+            camada::CheckResult::SAT);
+    }
+
+  // A root captured under one exit guard must be reconsidered under the
+  // opposite guard. A duplicate root cannot hide a lost object on that exit.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term local = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term heap = mem.allocate(t.bv(8, bits), 8, t.boolean(true), true, Memory::Kind::Heap);
+    mem.setRootType(local, ptr);
+    mem.store(st, local, heap, ptr);
+    Term live = t.symbol("live", (*solver)->mkBoolSort());
+    Term maybe = t.ite(live, local, mem.null());
+    Memory::LeakGraph graph;
+    assert(mem.trackLeaks(graph, live, st, {}, {maybe, maybe}));
+    assert(mem.trackLeaks(graph, t.lnot(live), st, {}, {maybe, maybe}));
+    Term leak = mem.untracked(graph);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.land(live, leak))}) ==
+           camada::CheckResult::UNSAT);
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.land(t.lnot(live), leak))}) ==
+           camada::CheckResult::SAT);
+  }
+
   // Equal offsets in two objects are independent even if header havoc
   // shares an array. Check both full-pointer and projected partitions.
   for (unsigned bits : {32u, 64u})
