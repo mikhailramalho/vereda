@@ -2339,13 +2339,14 @@ static int run(int argc, char **argv) {
         f && vereda::ir::eraseTotalSynchronization(*f))
       *module = std::move(proof);
   }
+  const bool threadedInput = vereda::ir::needsThreadModel(**module);
   // A disposable child runs the ordinary sequential proof machinery on the
   // interference abstraction. Its counterexamples never escape to the user.
   if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
       (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
-      vereda::ir::needsThreadModel(**module)) {
+      threadedInput) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
     if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
@@ -2394,6 +2395,13 @@ static int run(int argc, char **argv) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }
+  // The thread proof above can also build a sequential copy. Only the
+  // original sequential entry is free of observations by other threads.
+  if (sequentialInduction && !threadedInput && property == Property::NoOverflow &&
+      !memoryLeakCheck && !multiProperty && callbackRefusal.empty() &&
+      !noUnwindingAssertions && invariantMarkers.empty() && loopBounds.empty())
+    if (auto *f = (*module)->getFunction(entry))
+      vereda::ir::pruneOverflowSuffix(*f);
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";
