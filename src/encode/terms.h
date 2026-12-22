@@ -10,9 +10,8 @@
 // never folds a term here: decide answers for that path alone.
 //
 // The terms it hands out are its own type, Term, which camada does not take:
-// constants and stored native floats stay local until the solver needs them,
-// and solverTerm then materializes them. Most constants fold
-// away without ever getting one.
+// constants, stored native floats and Boolean joins stay local until
+// solverTerm materializes them. Many fold away before the solver sees them.
 #pragma once
 #include "util/unsupported.h"
 #include <camada/camada.h>
@@ -39,18 +38,21 @@
 
 namespace vereda::encode {
 
-// One pointer, tagged 0 for a solver handle, 1 for a constant and 2 for
-// a deferred slice of a native float. Entries stay put after materialization
-// so equality and maps keyed by id() keep the same identity.
+// One pointer, tagged 0 for a solver handle, 1 for a constant, 2 for a
+// deferred slice of a native float and 3 for a deferred Boolean join.
+// Entries stay put after materialization so equality and maps keyed by
+// id() keep the same identity.
 class Term {
 public:
   Term() = default;
   explicit operator bool() const { return bits; }
   const void *id() const { return reinterpret_cast<const void *>(bits); }
   bool operator==(const Term &o) const { return bits == o.bits; }
-  bool isBool() const { return bits && !(bits & 3) && ref()->isBoolSort(); }
-  bool isBV() const { return (bits & 3) || (bits && ref()->isBVSort()); }
+  bool isBool() const { return join() || (bits && !(bits & 3) && ref()->isBoolSort()); }
+  bool isBV() const { return (bits & 3) ? !join() : bits && ref()->isBVSort(); }
   unsigned width() const {
+    if (join())
+      return 1;
     if (auto *d = deferred())
       return d->width;
     return entry() ? entry()->value.getBitWidth() : ref()->getWidth();
@@ -58,6 +60,14 @@ public:
 
 private:
   friend class Terms;
+  static bool constantId(const void *id) {
+    return (reinterpret_cast<uintptr_t>(id) & 3) == 1;
+  }
+  struct Join;
+  explicit Term(const Join *j) : bits(reinterpret_cast<uintptr_t>(j) | 3) {}
+  const Join *join() const {
+    return (bits & 3) == 3 ? reinterpret_cast<const Join *>(bits - 3) : nullptr;
+  }
   // All slices share the same conversion, including the choice of NaN bits.
   struct NativeBits {
     camada::SMTExprRef fp, bits;
@@ -69,7 +79,7 @@ private:
   };
   explicit Term(const Deferred *d) : bits(reinterpret_cast<uintptr_t>(d) | 2) {}
   const Deferred *deferred() const {
-    return bits & 2 ? reinterpret_cast<const Deferred *>(bits - 2) : nullptr;
+    return (bits & 3) == 2 ? reinterpret_cast<const Deferred *>(bits - 2) : nullptr;
   }
   struct Constant {
     llvm::APInt value;
@@ -84,9 +94,9 @@ private:
   explicit Term(const camada::SMTExprRef &r) : bits(std::bit_cast<uintptr_t>(r)) {}
   // The constant's entry, or null for a solver term.
   const Constant *entry() const {
-    return bits & 1 ? reinterpret_cast<const Constant *>(bits - 1) : nullptr;
+    return constantId(id()) ? reinterpret_cast<const Constant *>(bits - 1) : nullptr;
   }
-  // Null for either kind of local entry.
+  // Null for a local entry.
   camada::SMTExprRef ref() const {
     return bits & 3 ? camada::SMTExprRef() : std::bit_cast<camada::SMTExprRef>(bits);
   }
@@ -94,6 +104,14 @@ private:
   static_assert(alignof(camada::SMTExpr) >= 4 && alignof(Deferred) >= 4 &&
                 alignof(Constant) >= 4);
   uintptr_t bits = 0;
+};
+
+// A guard may reach witness replay after releaseWalkTables, so keep
+// its operands independently of the folding graph.
+struct Term::Join {
+  Term lhs, rhs;
+  bool conjunction;
+  mutable camada::SMTExprRef term;
 };
 
 class Terms {
@@ -255,7 +273,7 @@ public:
     keepQueries = false;
   }
   // Releases the hash-consing, folding and range caches once the walk is
-  // done; only constant entries and solverTerm() remain valid afterwards.
+  // done. Local entries and solverTerm() remain valid afterwards.
   void releaseWalkTables();
   uint64_t constraintsEpoch() const { return epoch; }
 
@@ -684,7 +702,7 @@ private:
 
   const Node *nodeSlow(const void *id) const;
   const Node *nodeById(const void *id) const {
-    if (!id || (reinterpret_cast<uintptr_t>(id) & 1))
+    if (!id || Term::constantId(id))
       return nullptr;
     if (!nodeCache.empty()) {
       uintptr_t h = reinterpret_cast<uintptr_t>(id);
@@ -840,6 +858,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   mutable llvm::DenseMap<const void *, uint64_t> growthOrdinals;
   std::deque<Term::NativeBits> nativeBits;
   std::deque<Term::Deferred> deferred;
+  static_assert(alignof(Term::Join) >= 4);
+  std::deque<Term::Join> joins;
+  camada::SMTExprRef materialize(const Term::Join *root);
   llvm::DenseMap<const void *, Ref> floating;
   // The constants' entries, which stay where they are, and each by value.
   std::deque<Term::Constant> constants;

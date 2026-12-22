@@ -164,7 +164,7 @@ bool Terms::isLiteral(const Ref &value) const {
     return false;
   if (constant(value))
     return true;
-  if (value.deferred())
+  if (value.deferred() || value.join())
     return false;
   auto kind = value.ref()->getKind();
   return kind == camada::SMTExprKind::BoolConst || kind == camada::SMTExprKind::BVConst ||
@@ -254,7 +254,30 @@ Ref Terms::floatingBits(Ref fp) {
   return it->second;
 }
 
+// Long guard chains must not recurse on the C++ stack.
+camada::SMTExprRef Terms::materialize(const Term::Join *root) {
+  llvm::SmallVector<const Term::Join *, 32> pending{root};
+  while (!pending.empty()) {
+    auto *j = pending.back();
+    if (auto *a = j->lhs.join(); a && !a->term) {
+      pending.push_back(a);
+      continue;
+    }
+    if (auto *b = j->rhs.join(); b && !b->term) {
+      pending.push_back(b);
+      continue;
+    }
+    auto a = solverTerm(j->lhs);
+    auto b = solverTerm(j->rhs);
+    j->term = j->conjunction ? s.mkAnd(a, b) : s.mkOr(a, b);
+    pending.pop_back();
+  }
+  return root->term;
+}
+
 camada::SMTExprRef Terms::solverTerm(const Ref &e) {
+  if (auto *j = e.join())
+    return j->term ? j->term : materialize(j);
   if (auto *d = e.deferred()) {
     if (!d->term) {
       auto &bits = d->source->bits;
@@ -1072,6 +1095,8 @@ Ref Terms::make(Node n) {
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
         d->source, n.x - n.y + 1, d->low + n.y, {}}));
+  else if (n.op == Op::And || n.op == Op::Or)
+    r = Ref(&joins.emplace_back(Term::Join{n.a, n.b, n.op == Op::And, {}}));
   else
     r = Ref(build(n));
   // Constant stores cache a parent entry; this metadata is not part of the key.
@@ -4003,7 +4028,7 @@ bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
   if (!e || e.entry())
     return true;
   auto inner = [this](const void *p) -> const Node * {
-    if (!p || (reinterpret_cast<uintptr_t>(p) & 1))
+    if (!p || Term::constantId(p))
       return nullptr;
     auto it = nodes.find(p);
     if (it == nodes.end())
@@ -4069,7 +4094,7 @@ bool Terms::arithmetic(const Ref &e) {
   // array is a leaf: what was stored there is the solver's business only
   // when the read needs it.
   auto inner = [this](const void *p) -> const Node * {
-    if (!p || (reinterpret_cast<uintptr_t>(p) & 1))
+    if (!p || Term::constantId(p))
       return nullptr;
     auto it = nodes.find(p);
     if (it == nodes.end())
