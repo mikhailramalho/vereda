@@ -17,6 +17,7 @@
 #include "ir/source.h"
 #include "util/log.h"
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <functional>
@@ -2943,7 +2944,8 @@ public:
 
     // Accesses are appended in event order. Every marker and byte of
     // one operation has the same preceding distinct clock.
-    struct AccessInfo { Term object, startClock; };
+    struct AccessInfo { Term object, offset, startClock; };
+    uint64_t widest = 1;
     std::vector<AccessInfo> info;
     info.reserve(accesses.size());
     size_t next = 0;
@@ -2958,15 +2960,36 @@ public:
           start = log[next - 1].clock;
         ++next;
       }
-      info.push_back({mem.object(access.pointer), start});
+      info.push_back({mem.object(access.pointer), mem.offset(access.pointer), start});
+      widest = std::max(widest, access.bytes);
     }
 
-    // The ledger collects each thread in a contiguous run. Index completed
-    // runs only. A symbolic object can alias any preceding object. For a
-    // constant object merge its own bucket with all symbolic accesses in
-    // collection order so the first reported pair stays the same.
-    DenseMap<uint64_t, SmallVector<size_t, 4>> objects;
-    SmallVector<size_t, 4> symbolic, merged;
+    // An access fits in at most two adjacent cells if the cell size is
+    // the next power of two at least as large as the widest access. Align
+    // the endpoints modulo the pointer width so wrapping is adjacent too.
+    // Object and offset are independent: even a symbolic object can have
+    // a fixed offset. Keep unknowns in each index as unconditional matches.
+    unsigned shift = std::bit_width(widest - 1);
+    uint64_t mask = shift >= 64 ? 0 : (UINT64_MAX << shift);
+    mask &= UINT64_MAX >> (64 - mem.pointerBits());
+    auto cells = [&](size_t i) -> std::optional<std::pair<uint64_t, uint64_t>> {
+      const auto *offset = t.constant(info[i].offset);
+      if (!offset || !accesses[i].bytes)
+        return std::nullopt;
+      uint64_t x = offset->getZExtValue();
+      return std::pair{x & mask, (x + accesses[i].bytes - 1) & mask};
+    };
+    using Bucket = SmallVector<size_t, 4>;
+    using Index = DenseMap<uint64_t, Bucket>;
+    Index objects, offsets;
+    Bucket unknownObject, unknownOffset;
+    auto lookup = [](const Index &index, uint64_t key) -> ArrayRef<size_t> {
+      auto it = index.find(key);
+      return it == index.end() ? ArrayRef<size_t>() : ArrayRef<size_t>(it->second);
+    };
+
+    // Only index completed thread runs. Pick the smaller candidate list,
+    // merging in ledger order to retain the first race and property IDs.
     size_t first = 0;
     for (size_t i = 0; i < accesses.size(); ++i) {
       const auto &a = accesses[i];
@@ -2976,29 +2999,52 @@ public:
           if (const auto *id = t.constant(info[first].object))
             objects[id->getZExtValue()].push_back(first);
           else
-            symbolic.push_back(first);
+            unknownObject.push_back(first);
+          if (auto span = cells(first)) {
+            offsets[span->first].push_back(first);
+            if (span->first != span->second)
+              offsets[span->second].push_back(first);
+          } else {
+            unknownOffset.push_back(first);
+          }
         }
 
       if (!first)
         continue;
-      const auto *id = t.constant(info[i].object);
-      ArrayRef<size_t> candidates;
-      if (id) {
-        auto it = objects.find(id->getZExtValue());
-        if (it == objects.end())
-          candidates = symbolic;
-        else if (symbolic.empty())
-          candidates = it->second;
-        else {
-          merged.clear();
-          const auto &same = it->second;
-          std::merge(same.begin(), same.end(), symbolic.begin(), symbolic.end(),
-                     std::back_inserter(merged));
-          candidates = merged;
+      ArrayRef<size_t> left, right, unknown;
+      size_t count = first;
+      if (const auto *id = t.constant(info[i].object)) {
+        left = lookup(objects, id->getZExtValue());
+        unknown = unknownObject;
+        count = left.size() + unknown.size();
+      }
+      if (auto span = cells(i); span && count > unknownOffset.size()) {
+        auto lo = lookup(offsets, span->first);
+        ArrayRef<size_t> hi;
+        if (span->first != span->second)
+          hi = lookup(offsets, span->second);
+        size_t total = lo.size() + hi.size() + unknownOffset.size();
+        if (total < count) {
+          left = lo;
+          right = hi;
+          unknown = unknownOffset;
+          count = total;
         }
       }
-      for (size_t k = 0, end = id ? candidates.size() : first; k < end; ++k) {
-        size_t j = id ? candidates[k] : k;
+      // A pair spanning both cells occurs in both ordered lists.
+      auto front = [first](ArrayRef<size_t> list) { return list.empty() ? first : list.front(); };
+      for (size_t k = 0; k < count;) {
+        size_t j = k;
+        if (count == first) {
+          ++k;
+        } else {
+          j = std::min({front(left), front(right), front(unknown)});
+          for (auto *list : {&left, &right, &unknown})
+            if (front(*list) == j) {
+              *list = list->drop_front();
+              ++k;
+            }
+        }
         const auto &b = accesses[j];
         unsigned earlier = log[b.event].thread;
         if (later == earlier || (!a.write && !b.write)) continue;
@@ -3014,7 +3060,7 @@ public:
           continue;
         Term alias = t.eq(info[i].object, info[j].object);
         if (t.isFalse(alias)) continue;
-        Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
+        Term x = info[i].offset, y = info[j].offset;
         unsigned w = x.width();
         Term overlap;
         if (a.bytes == 1 && b.bytes == 1) {
