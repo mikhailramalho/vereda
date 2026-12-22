@@ -325,6 +325,8 @@ public:
   Ref bvor(const Ref &a, const Ref &b);
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
+  // Count leading or trailing zero bits, returning the width for zero.
+  Ref countZeros(const Ref &a, bool leading);
   Ref concat(const Ref &hi, const Ref &lo);
   // Advance an object/offset pair, preserving a small two-arm pair choice.
   // The low part has delta.width() bits; the high part is unchanged.
@@ -692,6 +694,15 @@ private:
       return nullptr;
     return nodeById(e.id());
   }
+  // A one-input operation invertible at its original bit width.
+  struct Bijection {
+    Ref input;
+    Op op;
+    const llvm::APInt *k;
+    bool constantLeft;
+    llvm::APInt map(const llvm::APInt &v, bool inverse) const;
+  };
+  std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   template <typename Project>
   Ref constantProjection(const Node &root, Project project);
@@ -757,6 +768,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   camada::SMTExprRef build(const Node &n);
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
+  // Combine disjoint bit fields or split a mask at a zero extension.
+  Ref joinBits(Op op, const Ref &a, const Ref &b);
   // For a op c2 (or c2 op a) with a = x op c1 (or c1 op x), for an
   // associative and commutative op: a becomes x and b becomes c1 op c2, by
   // combine; false, changing nothing, for any other shape (#708).

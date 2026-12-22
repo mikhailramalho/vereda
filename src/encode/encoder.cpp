@@ -1695,7 +1695,12 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
   case Instruction::Xor: return isBool ? t.lxor(a, b) : t.bvxor(a, b);
   default: break;
   }
-  if (isBool) { // arithmetic on i1: compute in BV1
+  if (isBool) {
+    // Addition and subtraction coincide modulo two.
+    if (opcode == Instruction::Add || opcode == Instruction::Sub)
+      return t.lxor(a, b);
+    if (opcode == Instruction::Mul)
+      return t.land(a, b);
     a = fromBool(a, 1);
     b = fromBool(b, 1);
   }
@@ -1763,10 +1768,15 @@ void Encoder::encode(Instruction &inst) {
     }
     bool isBool = cmp->getOperand(0)->getType()->isIntegerTy(1);
     if (isBool && !cmp->isEquality()) {
-      a = fromBool(a, 1);
-      b = fromBool(b, 1);
-    }
-    switch (cmp->getPredicate()) {
+      // Signed i1 orders true (-1) before false. Normalize to unsigned
+      // less-than or less-than-or-equal by exchanging the operands.
+      auto pred = cmp->getPredicate();
+      bool greater = pred == CmpInst::ICMP_UGT || pred == CmpInst::ICMP_UGE ||
+                     pred == CmpInst::ICMP_SGT || pred == CmpInst::ICMP_SGE;
+      if (greater != cmp->isSigned())
+        std::swap(a, b);
+      r = cmp->isStrictPredicate() ? t.land(t.lnot(a), b) : t.lor(t.lnot(a), b);
+    } else switch (cmp->getPredicate()) {
     case CmpInst::ICMP_EQ:  r = t.eq(a, b); break;
     case CmpInst::ICMP_NE:  r = t.lnot(t.eq(a, b)); break;
     case CmpInst::ICMP_UGT: r = t.ugt(a, b); break;
@@ -1993,21 +2003,19 @@ bool Encoder::intrinsic(CallBase &c) {
     Term a = value(c.getArgOperand(0));
     if (w == 1)
       a = fromBool(a, 1);
-    unsigned countWidth = std::bit_width(w);
-    Term r = t.bv(w, countWidth);
-    bool leading = f->getIntrinsicID() == Intrinsic::ctlz;
-    // Later nonzero bits override earlier ones: highest for ctlz, lowest for cttz.
-    for (unsigned i = 0; i < w; ++i) {
-      unsigned bit = leading ? i : w - 1 - i;
-      r = t.ite(t.eq(t.extract(a, bit, bit), t.bv(1, 1)),
-                t.bv(leading ? w - 1 - bit : bit, countWidth), r);
-    }
-    r = resize(r, w, false);
+    Term r = t.countZeros(a, f->getIntrinsicID() == Intrinsic::ctlz);
     if (w == 1)
       r = toBool(r);
-    // An unchecked poison-producing zero is unconstrained, like other poison.
-    if (cast<ConstantInt>(c.getArgOperand(1))->isOne())
-      r = t.ite(t.eq(a, t.bv(0, w)), fresh(c.getType(), "count_zero"), r);
+    // An unchecked poison-producing zero remains unconstrained. Avoid
+    // allocating a choice when a nonzero input rules it out.
+    if (cast<ConstantInt>(c.getArgOperand(1))->isOne()) {
+      auto range = t.range(a);
+      if (!range || !range->lo) {
+        Term zero = t.eq(a, t.bv(0, w));
+        if (!t.isFalse(zero))
+          r = t.ite(zero, fresh(c.getType(), "count_zero"), r);
+      }
+    }
     bind(&c, r);
     return true;
   }
