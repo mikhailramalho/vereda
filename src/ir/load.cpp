@@ -5550,6 +5550,62 @@ static void dropUninitialisedRecords(Module &m) {
                 rec.eraseFromParent();
 }
 
+// A cleanup block can merge both a destination tag and a return pointer.
+// A pointer used only on outgoing PHI edges is dead on every other edge.
+// Exclude such inputs before the walker builds a pointer choice, otherwise
+// even an unused uninitialised arm can feed address recovery and bounds
+// checks. Keep the producers, the control flow and all debug uses intact.
+static void pruneUnusedPointerInputs(Function &f) {
+  for (BasicBlock &bb : f) {
+    auto *sw = dyn_cast<SwitchInst>(bb.getTerminator());
+    auto *br = dyn_cast<CondBrInst>(bb.getTerminator());
+    if (!sw && !br)
+      continue;
+    auto *tag = dyn_cast<PHINode>(sw ? sw->getCondition() : br->getCondition());
+    if (!tag || tag->getParent() != &bb ||
+        none_of(bb.phis(), [](PHINode &p) { return p.getType()->isPointerTy(); }))
+      continue;
+
+    // Match PHIs by predecessor, independent of incoming operand order.
+    // A nonconstant tag (including poison or undef) proves no destination.
+    DenseMap<ConstantInt *, BasicBlock *> cases;
+    if (sw)
+      for (auto c : sw->cases())
+        cases[c.getCaseValue()] = c.getCaseSuccessor();
+    DenseMap<BasicBlock *, BasicBlock *> destinations;
+    for (unsigned i = 0; i < tag->getNumIncomingValues(); ++i)
+      if (auto *k = dyn_cast<ConstantInt>(tag->getIncomingValue(i))) {
+        auto *dest = sw ? cases.lookup(k) : br->getSuccessor(k->isZero());
+        destinations[tag->getIncomingBlock(i)] = dest ? dest : sw->getDefaultDest();
+      }
+    if (destinations.empty())
+      continue;
+
+    for (PHINode &phi : bb.phis()) {
+      if (!phi.getType()->isPointerTy() || phi.use_empty() || phi.isUsedByMetadata())
+        continue;
+      SmallPtrSet<BasicBlock *, 4> used;
+      for (Use &use : phi.uses()) {
+        auto *next = dyn_cast<PHINode>(use.getUser());
+        // A use from another predecessor may read this value later,
+        // including after a trip around a loop.
+        if (!next || next->getIncomingBlock(use) != &bb) {
+          used.clear();
+          break;
+        }
+        used.insert(next->getParent());
+      }
+      if (used.empty())
+        continue;
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+        auto *dest = destinations.lookup(phi.getIncomingBlock(i));
+        if (dest && !used.contains(dest))
+          phi.setIncomingValue(i, Constant::getNullValue(phi.getType()));
+      }
+    }
+  }
+}
+
 // Optimisation can prove a scalar fully initialised after its initial choice
 // was inserted. Only discard our own surviving, unobserved choices: a source
 // definition of the same reserved name may still have effects. Pointer choices
@@ -8333,8 +8389,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
   dropWitnessState(witnessAnchors);
-  for (Function &f : *module)
+  for (Function &f : *module) {
+    pruneUnusedPointerInputs(f);
     inferDisjoint(f);
+  }
   if (endOverflows)
     for (Function &f : *module)
       if (f.hasFnAttribute("vereda.recurrent.registers"))
