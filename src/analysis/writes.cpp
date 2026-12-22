@@ -65,7 +65,8 @@ static ConstantRange indexRange(const Value *v, const Instruction *use,
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
-std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0,
+std::optional<LocalInteger> localInteger(const Value *v, std::optional<DominatorTree> &dt,
+                                         unsigned depth,
                                          const Value *formal = nullptr,
                                          const AllocaInst *actual = nullptr) {
   auto *i = dyn_cast<Instruction>(v);
@@ -95,10 +96,10 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0,
   if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
       i->getOpcode() != Instruction::Or)
     return std::nullopt;
-  auto base = localInteger(i->getOperand(0), depth + 1, formal, actual);
+  auto base = localInteger(i->getOperand(0), dt, depth + 1, formal, actual);
   const Value *delta = i->getOperand(1);
   if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
-    base = localInteger(i->getOperand(1), depth + 1, formal, actual);
+    base = localInteger(i->getOperand(1), dt, depth + 1, formal, actual);
     delta = i->getOperand(0);
   }
   if (!base)
@@ -111,8 +112,9 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0,
   uint64_t high = known.getMaxValue().getZExtValue();
   uint64_t available = i->getOpcode() == Instruction::Sub ? base->low : base->size - base->high;
   if (high > available && i->getOpcode() != Instruction::Or) {
-    DominatorTree dt(*const_cast<Function *>(i->getFunction()));
-    auto range = indexRange(delta, i, dt);
+    if (!dt)
+      dt.emplace(*const_cast<Function *>(i->getFunction()));
+    auto range = indexRange(delta, i, *dt);
     if (range.isEmptySet())
       return std::nullopt;
     low = std::max(low, range.getUnsignedMin().getZExtValue());
@@ -141,6 +143,13 @@ std::optional<LocalInteger> localInteger(const Value *v, unsigned depth = 0,
     base->high -= low;
   }
   return base;
+}
+
+std::optional<LocalInteger> localInteger(const Value *v, const Value *formal = nullptr,
+                                         const AllocaInst *actual = nullptr) {
+  // Recursive operands are SSA values in the same function.
+  std::optional<DominatorTree> dt;
+  return localInteger(v, dt, 0, formal, actual);
 }
 
 } // namespace
@@ -234,7 +243,7 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
     SmallVector<const Value *, 8> work{base};
     SmallPtrSet<const Value *, 32> seen;
     auto local = [&](const Value *v) {
-      auto b = localInteger(v, 0, base, a);
+      auto b = localInteger(v, base, a);
       return b && b->object == a;
     };
     while (!work.empty()) {
