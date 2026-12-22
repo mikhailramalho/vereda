@@ -284,7 +284,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // synchronization identities always use their own exact namespace.
   struct Cell {
     std::vector<size_t> writes;
-    size_t first = SIZE_MAX, last = 0, reads = 0;
+    size_t first = SIZE_MAX, last = 0, reads = 0, symbolicReads = 0;
     bool shared = false;
     Term written, value, common;
     bool uniform = true;
@@ -318,7 +318,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         cell.common = {};
       cell.writes.push_back(i);
     }
-    if (e.kind != Event::Write) ++cell.reads;
+    if (e.kind != Event::Write) {
+      ++cell.reads;
+      if (e.memory && !concrete && !t.constant(e.object)) ++cell.symbolicReads;
+    }
     cells[i] = &cell;
     cell.last = i;
   }
@@ -331,20 +334,36 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     size_t index;
     Term state;
   };
-  // Static regions can split the symbolic class; take the largest part.
+  // A pair of concrete addresses folds immediately. Estimate the remaining
+  // address comparisons against one store per byte and, per read, one
+  // prefix choice per writing instruction and one select per writer.
+  // Charge local prefixes too as a conservative upper bound. Prefer the
+  // region with the largest saving in symbolic operations.
   std::vector<std::vector<Snapshot>> histories;
   Term empty;
   const Cell *history = nullptr;
-  size_t pairs = 0;
+  size_t saving = 0;
   for (size_t i = 0; !concrete && i < events.size(); ++i) {
     if (!cells[i] || !events[i].memory || cells[i]->first != i) continue;
     const auto &cell = *cells[i];
-    constexpr size_t MaxPairs = 65536;
-    size_t reads = cell.reads, writes = cell.writes.size();
-    if (reads && !cell.common && cell.uniform && writes > MaxPairs / reads &&
-        writes * reads > pairs) {
+    if (!cell.reads || cell.common || !cell.uniform) continue;
+    llvm::SmallDenseMap<unsigned, Term, 4> lastClock;
+    size_t snapshots = 0, symbolicWrites = 0;
+    for (size_t j : cell.writes) {
+      const auto &w = events[j];
+      if (!t.constant(w.object)) ++symbolicWrites;
+      auto &last = lastClock[w.thread];
+      if (last != w.clock) {
+        ++snapshots;
+        last = w.clock;
+      }
+    }
+    size_t pairs = cell.symbolicReads * cell.writes.size() +
+                   (cell.reads - cell.symbolicReads) * symbolicWrites;
+    size_t cost = cell.writes.size() + cell.reads * (snapshots + lastClock.size());
+    if (pairs > cost && pairs - cost > saving) {
       history = &cell;
-      pairs = writes * reads;
+      saving = pairs - cost;
     }
   }
   if (history) {
