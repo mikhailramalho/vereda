@@ -88,6 +88,17 @@ Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) 
   return results.lookup(value.id());
 }
 
+// Both the live step and a saved base visit test the same modular sum.
+// The latter validates widths before using the recorded terms.
+Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) {
+  if (c.modulus)
+    sum = t.urem(sum, t.bv(*c.modulus));
+  Term in = t.boolean(false);
+  for (const ConstantRange &r : c.allowed)
+    in = t.lor(in, candidateInRange(t, sum, r));
+  return in;
+}
+
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
   explicit FunctionInfo(Function &f)
@@ -6904,6 +6915,35 @@ private:
     return mem.load(st, ptr, cell.getType());
   }
 
+  // Snapshot only values specific to this arrival. An immutable operand
+  // can be encoded while checking a candidate, but recording a base visit
+  // must not introduce bindings or symbols for it.
+  Term arrivalValue(const analysis::Candidate &c, const Arrival &a, const Value *v,
+                    bool encodeImmutable) {
+    if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
+      unsigned p = 0;
+      for (const PHINode &other : c.header->phis()) {
+        if (&other == phi)
+          break;
+        ++p;
+      }
+      return a.phiValues[p];
+    }
+    if (auto *cell = c.cell(v)) {
+      memory::State st = a.mem;
+      return readCell(st, *cell);
+    }
+    if (auto *g = dyn_cast<GlobalVariable>(v)) {
+      memory::State st = a.mem;
+      return mem.load(st, mem.global(g), g->getValueType());
+    }
+    if (auto *slot = dyn_cast<AllocaInst>(v)) {
+      memory::State st = a.mem;
+      return mem.load(st, enc.value(slot), slot->getAllocatedType());
+    }
+    return encodeImmutable ? enc.value(v) : Term{};
+  }
+
   // Whether c holds at an arrival on its header, read under the arrival's
   // own facts. The encoder's are those of the block walked last, in the
   // step the code after the loop or the end of a resumed walk: another
@@ -6919,29 +6959,7 @@ private:
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
-    auto input = [&](const Value *v) {
-      Term x;
-      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
-        unsigned p = 0;
-        for (const PHINode &other : c.header->phis()) {
-          if (&other == phi)
-            break;
-          ++p;
-        }
-        x = a.phiValues[p];
-      } else if (auto *cell = c.cell(v)) {
-        memory::State st = a.mem;
-        x = readCell(st, *cell);
-      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
-        memory::State st = a.mem;
-        x = mem.load(st, mem.global(g), g->getValueType());
-      } else if (auto *slot = dyn_cast<AllocaInst>(v)) {
-        memory::State st = a.mem;
-        x = mem.load(st, enc.value(slot), slot->getAllocatedType());
-      } else
-        x = enc.value(v);
-      return x;
-    };
+    auto input = [&](const Value *v) { return arrivalValue(c, a, v, true); };
     if (c.pointer) {
       auto old = mem.getContext();
       mem.setContext(a.guard);
@@ -7076,10 +7094,7 @@ private:
       }
       if (!constantSum.isZero() || !sum)
         sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
-      if (c.modulus)
-        sum = t.urem(sum, t.bv(*c.modulus));
-      for (const ConstantRange &r : c.allowed)
-        in = t.lor(in, candidateInRange(t, sum, r));
+      in = candidateAllowed(t, c, sum);
     }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
@@ -7145,25 +7160,7 @@ private:
           if (c.header != l->getHeader() || !evaluable(c, l, fi))
             continue;
           for (const auto &[value, coefficient] : c.terms) {
-            Term x;
-            if (auto *phi = dyn_cast<PHINode>(value); phi && phi->getParent() == c.header) {
-              unsigned p = 0;
-              for (const PHINode &other : c.header->phis()) {
-                if (&other == phi)
-                  break;
-                ++p;
-              }
-              x = a.phiValues[p];
-            } else if (auto *cell = c.cell(value)) {
-              memory::State st = a.mem;
-              x = readCell(st, *cell);
-            } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
-              memory::State st = a.mem;
-              x = mem.load(st, mem.global(g), g->getValueType());
-            } else if (auto *slot = dyn_cast<AllocaInst>(value)) {
-              memory::State st = a.mem;
-              x = mem.load(st, enc.value(slot), slot->getAllocatedType());
-            }
+            Term x = arrivalValue(c, a, value, false);
             if (x) {
               visit.values.try_emplace(value, x);
               if (captureConstants)
@@ -12557,21 +12554,28 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    // Only counted checks reach this point in their handlers. In
+    // multi-property mode a failure leaves later properties reachable.
+    auto countedCheck = [&](Term holds, checks::Property property, const char *comment) {
+      if (t.isTrue(holds))
+        return guard;
+      assertion(c, t.land(guard, t.lnot(holds)),
+                property == checks::Property::FloatCastOverflow
+                    ? ir::checkComment(c, comment) : comment,
+                "", nullptr, property);
+      if (opts.multiProperty)
+        return guard;
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    };
     if (name == "__vereda_check_alignment") {
       uint64_t align = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       // As below: an uncounted check must not prune the paths violating it.
       if (align <= 1 || !counts(false))
         return guard;
       Term holds = mem.aligned(enc.value(c.getArgOperand(0)), align);
-      if (t.isTrue(holds))
-        return guard;
-      assertion(c, t.land(guard, t.lnot(holds)),
-                "dereference failure: Incorrect alignment when accessing data object", "",
-                nullptr, checks::Property::Alignment);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      return countedCheck(holds, checks::Property::Alignment,
+                          "dereference failure: Incorrect alignment when accessing data object");
     }
     if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull") {
       if (!accessChecked())
@@ -12597,22 +12601,13 @@ private:
       if (!counts(false))
         return guard;
       Term holds = enc.isTrue(c.getArgOperand(0));
-      if (t.isTrue(holds))
-        return guard;
-      bool isDiv = name == "__vereda_check_divisor";
-      bool isCount = name == "__vereda_check_count_zero";
-      assertion(c, t.land(guard, t.lnot(holds)),
-                isDiv     ? "division by zero"
-                : isCount ? "__builtin_clz/ctz of zero is undefined"
-                          : ir::checkComment(c, "floating-point conversion out of range on typecast"),
-                "", nullptr,
-                isDiv     ? checks::Property::DivisionByZero
-                : isCount ? checks::Property::CountZero
-                          : checks::Property::FloatCastOverflow);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      if (name == "__vereda_check_divisor")
+        return countedCheck(holds, checks::Property::DivisionByZero, "division by zero");
+      if (name == "__vereda_check_count_zero")
+        return countedCheck(holds, checks::Property::CountZero,
+                            "__builtin_clz/ctz of zero is undefined");
+      return countedCheck(holds, checks::Property::FloatCastOverflow,
+                          "floating-point conversion out of range on typecast");
     }
     // A relational comparison of two pointers (ir's checkPointerRelations),
     // which must point into one object, its end included as the object
@@ -12624,16 +12619,9 @@ private:
       Term p = enc.value(c.getArgOperand(0)), q = enc.value(c.getArgOperand(1));
       Term holds = t.land(t.eq(mem.object(p), mem.object(q)),
                           t.eq(mem.equal(p, mem.null()), mem.equal(q, mem.null())));
-      if (t.isTrue(holds))
-        return guard;
-      assertion(c, t.land(guard, t.lnot(holds)),
-                "Relational comparison between pointers is only valid for pointers to the "
-                "same object",
-                "", nullptr, checks::Property::SameObject);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      return countedCheck(holds, checks::Property::SameObject,
+                          "Relational comparison between pointers is only valid for pointers "
+                          "to the same object");
     }
     // An element count whose byte extent cannot fit any addressable object,
     // an index whose scaled offset cannot (2), or a constant subscript
@@ -16812,18 +16800,11 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
       x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
     sum = t.add(sum, t.mul(t.bv(coefficient), x));
   }
-  if (c.modulus) {
-    if (c.modulus->getBitWidth() != width || c.modulus->isZero())
-      return std::nullopt;
-    sum = t.urem(sum, t.bv(*c.modulus));
-  }
-  auto in = t.boolean(false);
-  for (const auto &range : c.allowed) {
-    if (range.getBitWidth() != width)
-      return std::nullopt;
-    in = t.lor(in, candidateInRange(t, sum, range));
-  }
-  return t.land(visit.guard, t.lnot(in));
+  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
+    return std::nullopt;
+  if (any_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() != width; }))
+    return std::nullopt;
+  return t.land(visit.guard, t.lnot(candidateAllowed(t, c, sum)));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
