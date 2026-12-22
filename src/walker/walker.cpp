@@ -2703,9 +2703,35 @@ public:
     }
   }
 
+  // Keep ledger order when combining exact matches with symbolic entries.
+  // A symbolic query still visits every entry.
+  struct ObjectBuckets {
+    DenseMap<const void *, SmallVector<size_t, 2>> concrete;
+    SmallVector<size_t, 2> unknown;
+    size_t count = 0;
+
+    void append(encode::Terms &terms, Term object) {
+      (terms.constant(object) ? concrete[object.id()] : unknown).push_back(count++);
+    }
+
+    void visit(encode::Terms &terms, Term object, function_ref<void(size_t)> include) const {
+      if (concrete.empty() || !terms.constant(object)) {
+        for (size_t i = 0; i < count; ++i) include(i);
+        return;
+      }
+      auto next = unknown.begin();
+      if (auto it = concrete.find(object.id()); it != concrete.end())
+        for (size_t i : it->second) {
+          while (next != unknown.end() && *next < i) include(*next++);
+          include(i);
+        }
+      while (next != unknown.end()) include(*next++);
+    }
+  };
+
   // At process termination all enabled writes and frees are final. In
   // particular the last worker may finish after main called pthread_exit.
-  void threadLeaks() {
+  void threadLeaks(const ObjectBuckets &frees) {
     using Event = concurrency::Event;
     auto finished = [&](unsigned except) {
       Term done = except ? mainExited : t.boolean(true);
@@ -2729,10 +2755,14 @@ public:
       entry.predicate = entry.predicate ? t.lor(entry.predicate, condition) : condition;
     };
     auto id = [&](Term p) { return t.constant(mem.object(p))->getZExtValue(); };
+    ObjectBuckets heaps;
     for (const auto &heap : threadHeap) {
+      heaps.append(t, mem.object(heap.pointer));
       Term live = heap.guard;
-      for (const auto &f : threadFrees)
+      frees.visit(t, mem.object(heap.pointer), [&](size_t i) {
+        const auto &f = threadFrees[i];
         live = t.land(live, t.lnot(t.land(f.guard, t.eq(heap.pointer, f.pointer))));
+      });
       add(graph.live[id(heap.pointer)], live);
       if (mem.isLibraryHeld(id(heap.pointer)))
         add(graph.rooted[id(heap.pointer)], live);
@@ -2740,8 +2770,10 @@ public:
         add(graph.lost[id(heap.pointer)], live);
     }
     auto root = [&](Term guard, Term p) {
-      for (const auto &heap : threadHeap)
-        add(graph.rooted[id(heap.pointer)], t.land(guard, t.eq(mem.object(heap.pointer), mem.object(p))));
+      heaps.visit(t, mem.object(p), [&](size_t i) {
+        Term target = threadHeap[i].pointer;
+        add(graph.rooted[id(target)], t.land(guard, t.eq(mem.object(target), mem.object(p))));
+      });
     };
     for (auto [guard, p] : threadExitRoots)
       root(guard, p);
@@ -2828,25 +2860,31 @@ public:
       end = begin + 1;
       while (end < bytes.size() && writes[end]->clock == writes[begin]->clock)
         ++end;
+      Term value = bytes[begin].value;
+      Term prov = t.extract(value, value.width() - 1, 8);
+      // A concrete non-heap provenance (including integer bytes) cannot
+      // contribute an edge or a partial heap pointer.
+      if (t.constant(prov) && heaps.unknown.empty() && !heaps.concrete.contains(prov.id()))
+        continue;
       Term any = bytes[begin].guard, all = any;
       for (size_t i = begin + 1; i < end; ++i) {
         any = t.lor(any, bytes[i].guard);
         all = t.land(all, bytes[i].guard);
       }
-      Term value = bytes[begin].value;
-      Term prov = t.extract(value, value.width() - 1, 8);
-      for (const auto &target : threadHeap) {
-        Term points = t.eq(prov, mem.object(target.pointer));
-        if (t.isFalse(points)) continue;
+      heaps.visit(t, prov, [&](size_t j) {
+        Term target = threadHeap[j].pointer;
+        Term points = t.eq(prov, mem.object(target));
+        if (t.isFalse(points)) return;
         partial = t.lor(partial, t.land(points, t.land(any, t.lnot(all))));
-        for (const auto &source : threadHeap) {
-          if (&target == &source) continue;
-          Term in = t.eq(mem.object(bytes[begin].address), mem.object(source.pointer));
-          Term edge = t.land(all, t.land(points, in));
+        Term owner = mem.object(bytes[begin].address);
+        heaps.visit(t, owner, [&](size_t k) {
+          if (j == k) return;
+          Term source = threadHeap[k].pointer;
+          Term edge = t.land(all, t.land(points, t.eq(owner, mem.object(source))));
           if (!t.isFalse(edge))
-            add(graph.from[id(target.pointer)][id(source.pointer)], edge);
-        }
-      }
+            add(graph.from[id(target)][id(source)], edge);
+        });
+      });
     }
     // Decode the final bytes of globals and suspended shared stack slots.
     // A foreign write may have replaced the pointer in the owner's frame.
@@ -2905,7 +2943,7 @@ public:
           t.land(t.land(ended, t.lnot(complete)), lost), {threadMain, &threadHeap});
   }
 
-  void resolveThreadMemory() {
+  void resolveThreadMemory(const ObjectBuckets &frees) {
     mem.deferAddress = {};
     auto known = std::move(mem.known);
     auto decide = std::move(mem.decideCondition);
@@ -2953,7 +2991,7 @@ public:
         event.initialValue = t.concat(byte.prov, byte.data);
       }
     if (tracksLeaks() && !threadHeap.empty())
-      threadLeaks();
+      threadLeaks(frees);
   }
 
   // A prefix can stop anywhere. Only a genuine wait in the final state
@@ -2988,6 +3026,7 @@ public:
       for (unsigned i = 0; i < workers.size(); ++i) {
         if (thread == i + 1) continue;
         Term selected = t.eq(join.handle, t.bv(i + 1, join.handle.width()));
+        if (t.isFalse(selected)) continue;
         Term live = t.land(workers[i].guard, t.lnot(events.events[workers[i].end].guard));
         pending = t.lor(pending, t.land(selected, live));
       }
@@ -3339,7 +3378,10 @@ public:
       enc.restoreBindings(mark);
       for (auto [global, original] : exposedTLS) mem.bindGlobal(global, original);
     }
-    resolveThreadMemory();
+    ObjectBuckets frees;
+    for (const auto &f : threadFrees)
+      frees.append(t, mem.object(f.pointer));
+    resolveThreadMemory(frees);
     SmallPtrSet<const Value *, 32> seen;
     bool changed;
     do {
@@ -3522,6 +3564,14 @@ public:
         const auto &create = events.events[worker.create];
         const auto &event = events.events[join.event];
         Term selected = t.eq(join.handle, t.bv(index + 1, join.handle.width()));
+        // Keep even false result claims so subsequent property IDs are stable.
+        if (t.isFalse(selected)) {
+          if (!join.detach)
+            claim(checks::Property::Unwinding, ir::location(*join.call),
+                  "observed thread result must be defined", "", 0,
+                  t.boolean(false), {join.call, &worker});
+          continue;
+        }
         Term exists = t.land(worker.guard, t.ult(create.clock, event.clock));
         if (!join.detach && event.thread == index + 1)
           exists = t.boolean(false);
@@ -3530,9 +3580,10 @@ public:
         for (const auto &other : lifecycle) {
           if (other.event == join.event) continue;
           const auto &prior = events.events[other.event];
+          Term same = t.eq(other.handle, t.bv(index + 1, other.handle.width()));
+          if (t.isFalse(same)) continue;
           exists = t.land(exists, t.lnot(t.land(prior.guard,
-              t.land(t.eq(other.handle, t.bv(index + 1, other.handle.width())),
-                     t.ult(prior.clock, event.clock)))));
+              t.land(same, t.ult(prior.clock, event.clock)))));
         }
         valid = t.lor(valid, t.land(selected, exists));
         // Detach neither waits for the end event nor observes its result.
@@ -3655,18 +3706,6 @@ public:
     }
     // Worker construction order says nothing about allocation order. Resolve
     // the predicates recorded at each instruction against the complete ledger.
-    // A free with a concrete object can only release that object. Merge
-    // the symbolic fallback in event order. Offset and validity checks
-    // still apply to every possible match.
-    DenseMap<const void *, SmallVector<size_t, 2>> freesByObject;
-    SmallVector<size_t, 4> symbolicFrees;
-    for (size_t i = 0; i < threadFrees.size(); ++i) {
-      Term obj = mem.object(threadFrees[i].pointer);
-      if (t.constant(obj))
-        freesByObject[obj.id()].push_back(i);
-      else
-        symbolicFrees.push_back(i);
-    }
     auto released = [&](Term p, Term clock, bool validOnly = false) {
       Term dead = t.boolean(false);
       auto consider = [&](size_t i) {
@@ -3677,22 +3716,7 @@ public:
         if (validOnly) match = t.land(match, t.lnot(f.invalid));
         dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
       };
-      if (threadFrees.empty()) return dead;
-      Term obj = mem.object(p);
-      if (!t.constant(obj) || freesByObject.empty()) {
-        for (size_t i = 0; i < threadFrees.size(); ++i)
-          consider(i);
-      } else {
-        auto next = symbolicFrees.begin();
-        if (auto it = freesByObject.find(obj.id()); it != freesByObject.end())
-          for (size_t i : it->second) {
-            while (next != symbolicFrees.end() && *next < i)
-              consider(*next++);
-            consider(i);
-          }
-        while (next != symbolicFrees.end())
-          consider(*next++);
-      }
+      frees.visit(t, mem.object(p), consider);
       return dead;
     };
     // The earliest occupant reserves a fresh start. Reuse can extend
