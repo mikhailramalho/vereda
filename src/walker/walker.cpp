@@ -12976,30 +12976,38 @@ private:
           unresolvedFormat = true;
           return;
         }
+        // Constant bytes extend the text in a loop; only a choice between
+        // bytes forks, and past MaxFormatSplits forks the format stays
+        // unresolved (the opaque call's havoc) rather than growing the
+        // stack and the format list with every choice.
+        static constexpr unsigned MaxFormatSplits = 64;
+        unsigned splits = 0;
         std::function<void(size_t, Term, std::string)> decode =
             [&](size_t i, Term path, std::string text) {
-              if (t.isFalse(path))
+              for (; !t.isFalse(path) && !unresolvedFormat; ++i) {
+                if (i == bytes->bytes.size()) {
+                  unresolvedFormat = true;
+                  return;
+                }
+                Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
+                if (const APInt *v = t.constant(byte)) {
+                  if (v->isZero()) {
+                    formats.emplace_back(path, std::move(text));
+                    return;
+                  }
+                  text += char(v->getZExtValue());
+                  continue;
+                }
+                Term condition, yes, no;
+                if (t.choice(byte, condition, yes, no) && ++splits <= MaxFormatSplits) {
+                  decode(i, t.land(path, condition), text);
+                  decode(i, t.land(path, t.lnot(condition)), std::move(text));
+                } else {
+                  // An arbitrary byte has no finite format grammar to summarize.
+                  // Retain the opaque call's destination havoc, as for main.
+                  unresolvedFormat = true;
+                }
                 return;
-              if (i == bytes->bytes.size()) {
-                unresolvedFormat = true;
-                return;
-              }
-              Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
-              if (const APInt *v = t.constant(byte)) {
-                if (v->isZero())
-                  formats.emplace_back(path, std::move(text));
-                else
-                  decode(i + 1, path, text + char(v->getZExtValue()));
-                return;
-              }
-              Term condition, yes, no;
-              if (t.choice(byte, condition, yes, no)) {
-                decode(i, t.land(path, condition), text);
-                decode(i, t.land(path, t.lnot(condition)), std::move(text));
-              } else {
-                // An arbitrary byte has no finite format grammar to summarize.
-                // Retain the opaque call's destination havoc, as for main.
-                unresolvedFormat = true;
               }
             };
         decode(0, when, "");
