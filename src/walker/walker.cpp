@@ -12711,16 +12711,22 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      if (opts.floatProbe && c.getType()->isFloatingPointTy()) {
+      if (opts.inputProbe && !opts.inputProbe->value) {
+        auto &inputs = opts.inputProbe->inputs;
+        if (inputs.empty() || inputs.front().first != &c)
+          throw Unsupported("input replay left its proposed path");
+        v = enc.value(inputs.front().second);
+        inputs = inputs.drop_front();
+      } else if (opts.inputProbe && c.getType()->isFloatingPointTy()) {
         // Count every substitution, including uninitialised stand-ins and
         // inputs that change a branch before the next call is reached.
-        opts.floatProbe->used = true;
-        auto value = opts.floatProbe->value;
+        opts.inputProbe->used = true;
+        auto value = *opts.inputProbe->value;
         bool losesInfo;
         value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
                       &losesInfo);
         v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
-      } else if (opts.floatProbe && c.getType()->isIntegerTy()) {
+      } else if (opts.inputProbe && c.getType()->isIntegerTy()) {
         // The encoder represents i1 as Bool, including fixed probe inputs.
         v = enc.value(llvm::ConstantInt::get(c.getType(), 0));
       } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
