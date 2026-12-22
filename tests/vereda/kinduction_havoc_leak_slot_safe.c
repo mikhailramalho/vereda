@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 12 --no-summarize-array-loops --property=valid-memcleanup
-// RUN: -m64 --k-induction --max-k-step 12 --no-summarize-array-loops --property=valid-memcleanup
+// RUN: -m32 --k-induction --max-k-step 12 --no-summarize-array-loops --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 12 --no-summarize-array-loops --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: Inductive step unavailable
 // A pointer slot can be overwritten before the exit leak check.

@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 static unsigned descend(unsigned n) {
   if (n != 0)
     return descend(n - 1);

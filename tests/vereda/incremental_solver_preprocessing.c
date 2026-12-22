@@ -3,7 +3,7 @@
 // its first query, at bound 7, gets Bitwuzla's full preprocessing. Asking it
 // about the constant checks first took 40 s at bound 7
 // (reducercommutativity/sum05-2 in SV-COMP; #380, #388).
-// RUN: -m32 --incremental-bmc --incremental-solver --property unreach-call
+// RUN: -m32 --incremental-bmc --incremental-solver --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: \[PROGRESS\] Resuming main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);

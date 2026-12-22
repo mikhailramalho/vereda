@@ -1,5 +1,5 @@
-// RUN: -m64 --property termination --max-k-step 2
-// RUN: -m32 --property termination --max-k-step 2
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m32 --max-k-step 2 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION (FAILED|UNKNOWN)
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // One branch leaves every local as it is, so no candidate may be accepted

@@ -39,7 +39,7 @@ int main() {
     llvm::LoopInfo li(dt);
     llvm::TargetLibraryInfoImpl library(llvm::Triple("x86_64-unknown-linux-gnu"));
     vereda::analysis::Loops loops(function, dt, li, library,
-                                  {true, true, true, true}, false);
+                                  {true, true, "reach_error", true}, false);
     assert(!li.empty());
     auto *summary = loops.summary(*li.begin());
     assert(bool(summary) == !distinct);

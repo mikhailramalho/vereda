@@ -8,6 +8,8 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 variants = {
     "__assert_fail": ["ptr", "ptr", "i32", "ptr"],
     "__assert_rtn": ["ptr", "ptr", "i32", "ptr"],
@@ -43,7 +45,7 @@ with tempfile.TemporaryDirectory() as directory:
             out = check(flags, 1, name)
             assert ("division by zero" in out) == divides, out
         check(["--no-assertions"], 0, "VERIFICATION SUCCESSFUL")
-        check(["--property", "no-overflow"], 0, "VERIFICATION SUCCESSFUL")
+        check(profile_flags("no-overflow"), 0, "VERIFICATION SUCCESSFUL")
         ir = check(["--dump-ir-only"], 0, "captures(none)")
         decl = next(line for line in ir.splitlines() if line.startswith("declare") and
                     "@" + name + "(" in line)

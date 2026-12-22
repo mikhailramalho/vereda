@@ -1,4 +1,4 @@
-// RUN: --unwind 1 --property unreach-call --witness -
+// RUN: --unwind 1 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Summarised 1 array loop
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: unwinding assertion

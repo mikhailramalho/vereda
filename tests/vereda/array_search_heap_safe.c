@@ -1,6 +1,6 @@
 // From #1264
 // RUN: --unwind 2
-// RUN: --unwind 2 --property valid-memsafety
+// RUN: --unwind 2 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
 extern int __VERIFIER_nondet_int(void);

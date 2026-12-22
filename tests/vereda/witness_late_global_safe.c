@@ -1,6 +1,6 @@
 // A global defined after the loop is not a visible source name there.
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 4 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Loop invariant candidate @later

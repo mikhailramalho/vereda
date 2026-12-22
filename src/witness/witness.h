@@ -20,7 +20,6 @@ class Module;
 
 namespace vereda::witness {
 
-enum class Specification { UnreachCall, NoDataRace, NoOverflow, Termination, ValidMemSafety, ValidMemCleanup };
 
 // What violationWitness needs from the LLVM module, extracted before the
 // module is freed ahead of solving: compile-unit file paths, pointer
@@ -57,7 +56,8 @@ WitnessModuleInfo extractModuleInfo(const llvm::Module &m);
 llvm::Error violationWitness(
     solver::Model &model, const walker::Trace &trace, const checks::Checks &checks,
     unsigned violated, const WitnessModuleInfo &info, llvm::StringRef entry,
-    llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit);
+    llvm::function_ref<void(llvm::function_ref<void(llvm::raw_ostream &)>)> emit,
+    llvm::StringRef specification = "");
 
 struct LoopInvariant {
   ir::SourceLoc location;
@@ -70,6 +70,6 @@ struct LoopInvariant {
 llvm::Error correctnessWitness(const WitnessModuleInfo &info, llvm::StringRef entry,
                                llvm::raw_ostream &os,
                                llvm::ArrayRef<LoopInvariant> invariants = {},
-                               Specification specification = Specification::UnreachCall);
+                               llvm::StringRef specification = "", bool sourceInvariants = true);
 
 } // namespace vereda::witness

@@ -2,7 +2,7 @@
 // invalid free is not reported, and it does not cut the path short: the
 // reach_error after it is still found.
 // RUN: --ub-pointer-check=false
-// RUN: --property unreach-call
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT-NOT: non-dynamic
 // EXPECT: ^  reach_error$
 // EXPECT: ^VERIFICATION FAILED$

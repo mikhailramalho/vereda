@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^UNKNOWN$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // The guard constrains the stored limit. The counter shares its array.
 #ifdef SANITIZER_TEST
 unsigned __VERIFIER_nondet_uint(void) { return 100; }

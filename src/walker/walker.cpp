@@ -588,16 +588,16 @@ public:
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
-    mem.trackGarbage = counts(false) || opts.property == Property::ValidMemSafety;
+    mem.trackGarbage = counts(false) || opts.selection.memoryEvents || tracksLeaks();
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
     mem.initialise(st, m, [this](const Constant *c) { return enc.value(c); });
     if (threads || mutexOnly) {
-      if (opts.property != Property::All && opts.property != Property::UnreachCall &&
-          opts.property != Property::NoOverflow && opts.property != Property::NoDataRace &&
-          opts.property != Property::ValidMemSafety &&
-          !(mutexOnly && opts.property == Property::Termination))
+      if (!opts.selection.runtime && !opts.selection.errorOnly() &&
+          !opts.selection.overflowOnly() && !opts.selection.raceOnly() &&
+          !opts.selection.memoryEvents &&
+          !(mutexOnly && opts.selection.termination))
         throw Unsupported("unsupported thread property");
       threadMain = &f;
       findSharedLocals(m);
@@ -1375,7 +1375,7 @@ public:
     if (name == "pthread_mutex_trylock")
       result = t.ite(available, result, t.bv(16, 32)); // Linux EBUSY
     if (name == "pthread_mutex_lock") {
-      if (mutexOnly && opts.property == Property::Termination) {
+      if (mutexOnly && opts.selection.termination) {
         static const char blockedMutex = 0;
         claim(checks::Property::NonTermination, ir::location(c),
               "single thread blocked in pthread_mutex_lock", "", 0,
@@ -1525,7 +1525,7 @@ public:
         auto *f = ir::calledFunction(*caller.state.call);
         return f && f->getName() == "pthread_cond_timedwait";
       });
-      if (mutexOnly && opts.property == Property::Termination && !timed) {
+      if (mutexOnly && opts.selection.termination && !timed) {
         static const char blockedCondition = 0;
         claim(checks::Property::NonTermination, ir::location(c),
               "single thread may remain blocked in pthread_cond_wait", "", 0,
@@ -1866,7 +1866,7 @@ public:
 
   void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
     Term invalid;
-    if (opts.property == Property::ValidMemSafety) {
+    if (opts.selection.memoryEvents) {
       invalid = enc.fresh(Type::getInt1Ty(i.getContext()), "sc_invalid_access");
       assertion(i, t.land(guard, invalid), "dereference failure: invalid shared access", "",
                 &threadMemoryAdmission, checks::Property::InvalidPointer);
@@ -2657,7 +2657,7 @@ public:
 
   void processExit(Term guard, const memory::State &st, bool normal = true) {
     processExits.push_back({currentEvent, normal});
-    if (!normal || opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+    if (!normal || !opts.selection.memoryEvents || threadLocalGlobals.empty()) return;
     // The terminating thread's TLS is still live. Its private writes never
     // enter the SC ledger, so record its final pointer slots on this path.
     // An ordinary worker return or pthread_exit ends that thread's TLS.
@@ -2860,7 +2860,7 @@ public:
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
       }
-    if (opts.property == Property::ValidMemSafety && !threadHeap.empty())
+    if (opts.selection.memoryEvents && !threadHeap.empty())
       threadLeaks();
   }
 
@@ -5741,7 +5741,7 @@ private:
       fi.ownedLoops = std::make_unique<analysis::Loops>(
           f, fi.dt, fi.li, statics.tlii,
           analysis::Counted{opts.assertions && counts(false), counts(true),
-                            opts.property == Property::UnreachCall, counts(false)},
+                            opts.selection.errorCall, counts(false)},
           threads);
       fi.loops = fi.ownedLoops.get();
     }
@@ -6163,8 +6163,8 @@ private:
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
         return callee && !c->hasOperandBundles() &&
                (ir::recurrentEnd(*callee, c->arg_size()) ||
-                (opts.property == Property::UnreachCall && callee->isDeclaration() &&
-                 callee->getName() == "reach_error")) &&
+                (!opts.selection.errorCall.empty() && callee->isDeclaration() &&
+                 callee->getName() == opts.selection.errorCall)) &&
                !(opts.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
       };
       if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
@@ -6702,7 +6702,7 @@ private:
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
-    if (!equalities && opts.property == Property::Termination &&
+    if (!equalities && opts.selection.termination &&
         stack.front()->hasFnAttribute("vereda.recurrent.registers"))
       recurrentSet(l, reached, phis);
     if (state.phis.empty())
@@ -6918,7 +6918,7 @@ private:
           throw Unsupported("k-induction with stateful intrinsic " + n.str());
         continue;
       }
-      if (n == "reach_error" && opts.property == Property::UnreachCall)
+      if (!opts.selection.errorCall.empty() && n == opts.selection.errorCall)
         continue;
       inductionCalls(*callee, active, done, depth);
     }
@@ -7746,7 +7746,7 @@ private:
       bounds = entryBounds(l, fi, snapshot, frame.arrivals[header].front());
     }
     Transition iteration;
-    bool simple = opts.simplePath && opts.property == Property::UnreachCall &&
+    bool simple = opts.simplePath && opts.selection.errorOnly() &&
                   !opts.inductionHeader && inductionInnerLoops.empty() &&
                   stack.size() == 1 && !opts.multiProperty;
     if (simple && !recurrentAudit) {
@@ -7914,7 +7914,7 @@ private:
   // same state. Fresh inputs can reproduce any later visit on the first.
   // Inspect defined callees too, including calls containing other loops.
   bool registerNest(Loop *l) {
-    if (opts.property != Property::UnreachCall || threads || !opts.candidates)
+    if (!opts.selection.errorOnly() || threads || !opts.candidates)
       return false;
     SmallVector<BasicBlock *, 16> blocks(l->block_begin(), l->block_end());
     SmallPtrSet<Function *, 8> seen;
@@ -8337,7 +8337,7 @@ private:
     // and its header keeps the IR, debug info and loop numbers as they were.
     // Under termination such a path is the violation, so the loop unrolls
     // and the bound's unwinding check reports it.
-    if (opts.property != Property::Termination &&
+    if (!opts.selection.termination &&
         !(opts.induction && innerInvocation(l)) && !threads && endless(fi, l)) {
       frame.arrivals.erase(header);
       return;
@@ -8428,7 +8428,7 @@ private:
     // its taken call paths, rather than every block of every possible callee.
     // Termination inputs are assumed UB-free (2026-12-07 policy), including
     // source UB erased by clang. The proof still rejects partial operations.
-    bool recurrent = opts.property == Property::Termination && recurrentRegisters(l);
+    bool recurrent = opts.selection.termination && recurrentRegisters(l);
     bool cycleState = incremental && stateCycle(l);
     Term entryGuard = t.boolean(false);
     uint64_t nextQuery = 0;
@@ -8439,7 +8439,7 @@ private:
     // in the callee still belongs to this invocation of the enclosing loop.
     uint64_t cutsAtEntry = start ? frame.unrolled.lookup(l).cutsAtEntry : pathCuts;
     auto blockedAwait = [&](Term reached) {
-      if (!threads && opts.property == Property::Termination) {
+      if (!threads && opts.selection.termination) {
         static const char awaitClaim = 0;
         claim(checks::Property::NonTermination, loopLocation(l),
               "no-trace loop remains blocked", "", 0, reached, {l, &awaitClaim});
@@ -9000,13 +9000,13 @@ private:
     // A preceding writer needs one frame proof per step. Inside the
     // selected loop each visit would need a fresh proof under its guard.
     // Keep the transition there before changing range-analysis caches.
-    if (sum.proveFrame && (iterating || opts.property == Property::Termination ||
+    if (sum.proveFrame && (iterating || opts.selection.termination ||
                            (opts.induction && innerInvocation(l))))
       return false;
     // Abstract totals are proof hypotheses, never base-case executions.
     if (sum.fold && (!opts.induction || begin ||
-                     (opts.property != Property::UnreachCall &&
-                      opts.property != Property::NoOverflow)))
+                     (!opts.selection.errorOnly() &&
+                      !opts.selection.overflowOnly())))
       return false;
     if (!opts.summarise && !sum.fold)
       return false;
@@ -10343,7 +10343,7 @@ private:
   // For a null-tested pointer walk we can instead prove a finite bound
   // from the current memory. Never cache that proof across loop entries.
   bool iterateRest(Frame &frame, FunctionInfo &fi, Loop *l, unsigned i) {
-    if (opts.property != Property::Termination || summary || iterating)
+    if (!opts.selection.termination || summary || iterating)
       return false;
     // boundedRemainder overapproximates the prefix, including caller registers
     // and globals. A later callee lasso needs a genuinely reachable state,
@@ -10653,15 +10653,15 @@ private:
   // merging uthash's one per iteration grew with the bound.
   bool exitsWithoutMemory(const BasicBlock &bb) {
     if (auto *br = dyn_cast<UncondBrInst>(bb.getTerminator());
-        br && bb.size() == 1 && opts.property != Property::Termination) {
+        br && bb.size() == 1 && !opts.selection.termination) {
       FunctionInfo &fi = info(*const_cast<Function *>(bb.getParent()));
       Loop *l = fi.li.getLoopFor(br->getSuccessor(0));
       return l && l->getHeader() == br->getSuccessor(0) && !l->contains(&bb) && endless(fi, l);
     }
     StringRef f = endCall(bb);
-    if (cleansLeaks() || (tracksLeaks() && opts.memoryLeakCheck) || f.empty())
+    if (cleansLeaks() || (tracksLeaks() && !opts.noAbnormalMemoryLeak) || f.empty())
       return false;
-    return f == "abort" || opts.property != Property::ValidMemSafety;
+    return f == "abort" || !tracksLeaks();
   }
 
   // The function bb calls when all it does is end the program by calling
@@ -11045,7 +11045,7 @@ private:
         continue;
       // An SC prefix can stop immediately before this instruction. Its
       // operands and active frames still exist, including a pending return.
-      if (!workers.empty() && opts.property == Property::ValidMemSafety && arrival != guard) {
+      if (!workers.empty() && opts.selection.memoryEvents && arrival != guard) {
         mem.setContext(arrival);
         captureLeakRoots(frame, inst, st, t.land(arrival, t.lnot(guard)), nullptr, true);
         mem.setContext(guard);
@@ -11093,7 +11093,7 @@ private:
           // Non-reachability properties need per-generation size, lifetime
           // or contents, which this transition does not carry. An incremental
           // step can stop immediately; the exact base remains useful.
-          if (incremental && tr && opts.property != Property::UnreachCall)
+          if (incremental && tr && !opts.selection.errorOnly())
             refuse();
           // Reachability retains the existing feasibility test and all its
           // covered observations. Once a first hypothesis needs an uncovered
@@ -11127,7 +11127,7 @@ private:
         guard = call(frame, *c, guard, st);
         // A blocking operation can stop after the instruction was entered
         // but before it returned. Its caller still owns the same roots.
-        if (!workers.empty() && opts.property == Property::ValidMemSafety && guard != entered) {
+        if (!workers.empty() && opts.selection.memoryEvents && guard != entered) {
           const Function *f = ir::calledFunction(*c);
           if (f && is_contained<StringRef>({"pthread_mutex_lock", "pthread_rwlock_rdlock",
                   "pthread_rwlock_wrlock", "sem_wait", "__vereda_sync_once_enter",
@@ -11224,7 +11224,7 @@ private:
     // exact even when two generations have the same tag.
     if (inst.getType()->isPointerTy() && isa<SelectInst, FreezeInst, GetElementPtrInst>(inst))
       return true;
-    if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
+    if (threads || opts.sequentialThreadPrefix || !opts.selection.errorOnly())
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
@@ -12047,7 +12047,7 @@ private:
     if (name == "__vereda_sync_barrier_block" && callee->isDeclaration()) {
       if (!c.arg_empty() || !c.getType()->isVoidTy())
         throw Unsupported("invalid single-thread barrier blocking marker");
-      if (opts.property == Property::Termination) {
+      if (opts.selection.termination) {
         static const char blockedBarrier = 0;
         claim(checks::Property::NonTermination, ir::location(c),
               "single thread blocked in pthread_barrier_wait", "", 0,
@@ -12082,7 +12082,7 @@ private:
           if (ir::globalMutex(g, family) && !g.isConstant() &&
               t.isTrue(mem.equal(enc.value(c.getArgOperand(0)), mem.global(&g))))
             fixed = true;
-      if (!fixed || (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow))
+      if (!fixed || (!opts.selection.errorOnly() && !opts.selection.overflowOnly()))
         throw Unsupported("synchronization induction needs a fixed global object and scalar property");
       // The arbitrary header forgets all synthetic state as well as bytes.
       // Independent results and no blocking overapproximate every mutex
@@ -12202,7 +12202,7 @@ private:
       if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
-        if (normal && opts.property == Property::ValidMemSafety &&
+        if (normal && opts.selection.memoryEvents &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
@@ -12237,12 +12237,12 @@ private:
         // Only valid-memsafety's leak check reads the completed free
         // ledger. The other leak checks read the walk's heap, which a
         // threaded free leaves untouched.
-        if (opts.property != Property::ValidMemSafety && (cleansLeaks() || tracksLeaks()))
+        if (!opts.selection.memoryEvents && (cleansLeaks() || tracksLeaks()))
           throw Unsupported("threaded free under a leak check");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
         trace.heapAliases = false;
-        if (opts.property == Property::ValidMemSafety)
+        if (opts.selection.memoryEvents)
           assertion(c, t.land(guard, invalid), "dereference failure: invalid pointer freed", "",
                     &threadFrees, checks::Property::InvalidFree);
         else
@@ -12416,12 +12416,12 @@ private:
     // unreach-call it is the error location the property names; where no
     // check counts it, it is nothing.
     if (name == "__vereda_error_label") {
-      if (opts.property != Property::UnreachCall && !(opts.assertions && counts(false)))
+      if (opts.selection.errorCall.empty() && !(opts.assertions && counts(false)))
         return guard;
       assertion(c, guard, "error label", "");
       return opts.multiProperty ? guard : t.boolean(false);
     }
-    if (opts.property == Property::UnreachCall && name == "reach_error") {
+    if (!opts.selection.errorCall.empty() && name == opts.selection.errorCall) {
       assertion(c, guard, name.str(), "");
       return t.boolean(false);
     }
@@ -12832,7 +12832,7 @@ private:
     if (name == "__vereda_check_access") {
       uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       Term p = enc.value(c.getArgOperand(0));
-      if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+      if (threads && opts.selection.memoryEvents && !privateAddress(p))
         threadAccessCheck(c, p, bytes, false, guard);
       else
         accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
@@ -12845,7 +12845,7 @@ private:
     // wrote (Memory::garbage), nor into a heap object the path already
     // freed. The fourth picks the null check's wording.
     if (name == "__vereda_check_deref") {
-      if (!counts(false) && opts.property != Property::ValidMemSafety)
+      if (!opts.pointerCheck)
         return guard;
       static constexpr const char *nullComment[] = {
           "dereference failure: NULL pointer", "dereference failure: NULL pointer on DST",
@@ -12888,7 +12888,7 @@ private:
     }
     // Under termination, a bodyless reach_error is an unknown function that
     // returns, not the end of the run.
-    if (name == "reach_error" && opts.property == Property::Termination)
+    if (name == "reach_error" && opts.selection.termination)
       return guard;
     if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
       if (opts.assertions && counts(false))
@@ -13069,7 +13069,7 @@ private:
     if (is_contained<StringRef>({"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
                                 plain) &&
         (scanf || print) && opts.pointerCheck &&
-        (counts(false) || opts.property == Property::ValidMemSafety))
+        (counts(false) || opts.selection.memoryEvents))
       if (auto needs = formatArguments(f, scanf); needs && end - params < *needs)
         assertion(c.getDebugLoc() || !site ? c : *site, guard,
                   "dereference failure: array bounds violated by a format with too few arguments",
@@ -14836,7 +14836,7 @@ private:
   // Whether a failed assertion, or sanitizer check, violates the property
   // asked for. Under unreach-call only reach_error does, handled at the call.
   bool counts(bool sanitizer) const {
-    return opts.property == Property::All || (opts.property == Property::NoOverflow && sanitizer);
+    return sanitizer ? opts.selection.sanitizers : opts.selection.runtime;
   }
 
   // A check at inst, violated when violated holds; comment names it. An
@@ -14863,7 +14863,7 @@ private:
   // Whether the expired-local and bounds checks are made: gated as the
   // other pointer checks.
   bool accessChecked() {
-    return opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety);
+    return opts.pointerCheck && !opts.selection.freeOnly;
   }
 
   // ESBMC's checks of an access of a ty at p where guard holds, which prune
@@ -14873,7 +14873,7 @@ private:
   void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
     if (!accessChecked() ||
-        (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
+        (threads && opts.selection.memoryEvents && !privateAddress(p)))
       return;
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
@@ -14906,13 +14906,13 @@ private:
   // into a string literal or an object defined const: one assertion for
   // the literals and one per such object, worded as ESBMC's pointer check.
   void writes(const Instruction &inst, Term guard, Term p) {
-    if (!opts.pointerCheck)
+    if (!opts.pointerCheck && !opts.selection.pruneConstWrites)
       return;
     for (auto &[g, into] : mem.readOnly(p)) {
       Term violated = t.land(guard, into);
       if (t.isFalse(violated))
         continue;
-      if (!counts(false)) {
+      if (!counts(false) || !opts.pointerCheck) {
         t.addConstraint(t.lnot(violated));
         continue;
       }
@@ -14971,14 +14971,14 @@ private:
   }
 
   bool cleansLeaks() const {
-    return opts.property == Property::ValidMemCleanup ||
-           (opts.property == Property::All && opts.memoryLeakCheck &&
+    return opts.selection.cleanup ||
+           (opts.memoryLeakCheck &&
             !opts.noReachableMemoryLeak);
   }
 
   bool tracksLeaks() const {
-    return opts.property == Property::ValidMemSafety ||
-           (opts.property == Property::All && opts.memoryLeakCheck &&
+    return opts.selection.memoryEvents ||
+           (opts.memoryLeakCheck &&
             opts.noReachableMemoryLeak);
   }
 
@@ -14994,7 +14994,7 @@ private:
   // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
-    if (threads && opts.property == Property::ValidMemSafety)
+    if (threads && opts.selection.memoryEvents)
       return; // Only the completed event ledger knows which allocations survive.
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     // An assumed iteration needs no leak hypothesis. In particular the
@@ -15006,7 +15006,7 @@ private:
     Term lost;
     if (cleansLeaks())
       lost = mem.leaked(st);
-    else if (tracksLeaks() && (!abnormal || opts.memoryLeakCheck) && mem.anyHeap()) {
+    else if (tracksLeaks() && (!abnormal || !opts.noAbnormalMemoryLeak) && mem.anyHeap()) {
       lost = captureLeakRoots(frame, inst, st, guard, defer ? &exitGraph : nullptr);
     } else
       return;
@@ -15542,7 +15542,7 @@ private:
         if (!t.isTrue(initialized)) {
           Term before = guard;
           guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
-          if (!workers.empty() && opts.property == Property::ValidMemSafety)
+          if (!workers.empty() && opts.selection.memoryEvents)
             captureLeakRoots(frame, inst, st, t.land(before, t.lnot(guard)), nullptr, true);
           mem.setContext(guard);
         }
@@ -15944,7 +15944,7 @@ private:
   // program, has checks of its own.
   void lengthCheck(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
                    const char *comment, checks::Property property) {
-    if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
+    if (!opts.pointerCheck || opts.selection.freeOnly)
       return;
     Term n = enc.resize(len, mem.pointerBits(), false);
     Term touched = t.lnot(t.eq(n, t.bv(0, n.width())));
@@ -16180,7 +16180,7 @@ private:
     // a term offset costs far more than comparing it with where the zero
     // bytes are (26_exStbKey's key names).
     std::optional<SmallVector<uint64_t, 1>> zeros;
-    if (opts.pointerCheck) {
+    if (opts.pointerCheck || opts.selection.pruneConstWrites) {
       auto ro = mem.readOnly(p);
       auto *data = ro.size() == 1 && t.isTrue(ro[0].second) &&
                            ro[0].first->hasDefinitiveInitializer()
@@ -16518,8 +16518,7 @@ private:
     if (release)
       trace.heapAliases = false;
     Term p = enc.value(c.getArgOperand(0));
-    if (opts.pointerCheck && (opts.property == Property::All || opts.property == Property::ValidFree ||
-                              opts.property == Property::ValidMemSafety)) {
+    if ((opts.pointerCheck || opts.selection.freeOnly)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
       std::tuple<Term, const char *, checks::Property> reasons[] = {

@@ -1,4 +1,4 @@
-; RUN: --property termination --unwind 1
+; RUN: --unwind 1 --termination --prune-const-writes
 ; EXPECT: ^VERIFICATION UNKNOWN: call to __vereda_unknown_target
 ; An input annotation is not a loader certificate.
 ; Matching byte size does not make an i63 store a complete 64-bit pointer copy.

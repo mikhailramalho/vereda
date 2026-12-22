@@ -26,7 +26,7 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/pointer_write_aggregate_launder
-// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --property unreach-call
+// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --runtime-checks=false --sanitizer-checks=false --error-call=reach_error
 // MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict SUCCESSFUL

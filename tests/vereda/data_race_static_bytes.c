@@ -1,6 +1,6 @@
-// RUN: --property no-data-race
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
 // EXPECT-NOT: Static race
-// EXPECT: ^FALSE_DATARACE$
+// EXPECT: ^FAILED CHECK: data-race$
 // A call after creation reads the last byte of a worker's wider write.
 #include <pthread.h>
 

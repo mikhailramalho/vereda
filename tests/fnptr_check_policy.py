@@ -9,6 +9,8 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 sources = [
     "extern int (*target)(void); int main(void) { return target(); }",
     "extern int (*target)(void); int main(void) { int (*f)(void) = target; return f ? f() : 0; }",
@@ -25,8 +27,8 @@ int main(void) {
 """,
 ]
 policies = [([], True), (["--ub-pointer-check=false"], False),
-            (["--property", "unreach-call"], False),
-            (["--property", "no-overflow"], False)]
+            (profile_flags("unreach-call"), False),
+            (profile_flags("no-overflow"), False)]
 with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp)
     for number, source in enumerate(sources):

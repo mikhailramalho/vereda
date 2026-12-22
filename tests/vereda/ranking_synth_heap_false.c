@@ -1,5 +1,5 @@
-// RUN: -m32 --property termination --max-k-step 3
-// RUN: -m64 --property termination --max-k-step 3
+// RUN: -m32 --max-k-step 3 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION (FAILED|UNKNOWN)
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The second index aliases the counter and undoes the decrement.

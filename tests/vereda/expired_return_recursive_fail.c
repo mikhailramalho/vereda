@@ -1,6 +1,6 @@
-// RUN: -m64 --unwind 5 --property valid-memsafety
-// RUN: -m32 --unwind 5 --property valid-memsafety
-// RUN: --incremental-bmc --max-k-step 5 --property valid-memsafety
+// RUN: -m64 --unwind 5 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m32 --unwind 5 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: --incremental-bmc --max-k-step 5 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: accessed expired variable pointer
 

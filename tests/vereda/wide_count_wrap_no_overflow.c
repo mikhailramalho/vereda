@@ -1,5 +1,5 @@
-// RUN: --property no-overflow --ub-signed-overflow-check
-// RUN: --property no-overflow --ub-signed-overflow-check -m32
+// RUN: --ub-signed-overflow-check --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: --ub-signed-overflow-check -m32 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stddef.h>
 #include <stdint.h>

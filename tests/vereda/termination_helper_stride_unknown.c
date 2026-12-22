@@ -1,11 +1,11 @@
-// RUN: -m32 --property termination --unwind 3 -DFORM=0
-// RUN: -m64 --property termination --unwind 3 -DFORM=0
-// RUN: -m32 --property termination --unwind 3 -DFORM=1
-// RUN: -m64 --property termination --unwind 3 -DFORM=1
-// RUN: -m32 --property termination --unwind 3 -DFORM=2
-// RUN: -m64 --property termination --unwind 3 -DFORM=2
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 3 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=1 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORM=2 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=2 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Each form admits n = 3. Calls with equal inputs can make distinct
 // choices, a returning arm can bypass an assumption, and parity alone
 // cannot make a bound reachable in steps of four.

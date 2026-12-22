@@ -111,7 +111,11 @@ exit:
   checks::Checks checks;
   walker::Trace trace;
   walker::Options opts;
-  opts.property = allChecks ? walker::Property::All : walker::Property::UnreachCall;
+  if (!allChecks) {
+    opts.selection = {false, false, "reach_error", false, false, false, false, false, false};
+    opts.selection.pruneConstWrites = true;
+    opts.pointerCheck = false;
+  }
   opts.summarise = opts.showIterations = false;
   opts.maxBoundedUnroll = budget;
   opts.nextBound = [](unsigned bound) { return 2 * bound; };

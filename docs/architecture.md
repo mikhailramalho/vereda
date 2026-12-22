@@ -97,7 +97,7 @@ The repository root executable `vereda` compiles C and Rust and invokes
 `vereda-bin` (in the build directory, or beside the installed script).
 `vereda-wrapper.py -p property.prp --arch 64 task.c` supplies the SV-COMP
 property, entry point, witness and incremental bound schedule. Explicit
-Vereda flags can override the schedule. Property selection with
-`vereda --property no-overflow` enables signed overflow and shift
-instrumentation when no check flag is supplied. Public help shows frontend
+Vereda flags can override the schedule. The wrapper maps property files to ordinary check flags and maps generic
+verification results back to SV-COMP verdict words. The binary and front end
+have no `--property` option. Public help shows frontend
 flags followed by the Vereda option category; hidden help exposes LLVM options.

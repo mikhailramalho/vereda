@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
 // MODE: CORE
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // Ranking needs the assumption from the pre-loop callee (#1912).
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);

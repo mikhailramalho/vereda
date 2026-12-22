@@ -1,7 +1,7 @@
-// RUN: -m64 --property valid-memsafety
-// RUN: -m32 --property valid-memsafety
-// RUN: -m64 --property valid-memsafety -DINITIALIZE
-// RUN: -m32 --property valid-memsafety -DINITIALIZE
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m64 -DINITIALIZE --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m32 -DINITIALIZE --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: dereference failure: accessed expired variable pointer `x'
 

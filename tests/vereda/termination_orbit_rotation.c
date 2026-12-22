@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --max-k-step 1
-// RUN: -m64 --property termination --max-k-step 1
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // An odd stride on the rotating pair is not required. The
 // contribution of the two step coordinates cancels after four updates.
 extern unsigned __VERIFIER_nondet_uint(void);

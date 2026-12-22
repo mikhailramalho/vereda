@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --max-k-step 9
-// RUN: -m64 --property termination --max-k-step 9
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: FALSE_TERMINATION
+// RUN: -m32 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 9 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: FAILED CHECK: non-termination
 extern int __VERIFIER_nondet_int(void);
 int *escaped;
 int main(void) {

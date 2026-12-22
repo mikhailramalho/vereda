@@ -1,9 +1,9 @@
-// RUN: -m32 -DCASE=0 --property termination --max-k-step 4
-// RUN: -m64 -DCASE=0 --property termination --max-k-step 4
-// RUN: -m32 -DCASE=1 --property termination --max-k-step 4
-// RUN: -m64 -DCASE=1 --property termination --max-k-step 4
+// RUN: -m32 -DCASE=0 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DCASE=0 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m32 -DCASE=1 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DCASE=1 --max-k-step 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 extern unsigned __VERIFIER_nondet_uint(void);
 long cell = 1, other;
 long *slot = &other;

@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
-// EXPECT: ^UNKNOWN$
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assume(int);
 int main(void) {

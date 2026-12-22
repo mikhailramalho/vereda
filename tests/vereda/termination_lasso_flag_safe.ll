@@ -1,8 +1,8 @@
-; RUN: -m32 --property termination --unwind 6
-; RUN: -m64 --property termination --unwind 6
+; RUN: -m32 --unwind 6 --termination --prune-const-writes
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
 ; EXPECT: repeated loop-header state
-; EXPECT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; EXPECT: ^VERIFICATION SUCCESSFUL$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; The second header differs only in this flag. The next call exits.
 ; A gate of one would permit an unreachable cycle, so a ranking
 ; proof over an arbitrary header cannot discharge this control. Keep the

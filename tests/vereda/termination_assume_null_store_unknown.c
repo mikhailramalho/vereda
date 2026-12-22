@@ -1,11 +1,11 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
-// RUN: -m32 --property termination --unwind 3 -DFORCE_ODD
-// RUN: -m64 --property termination --unwind 3 -DFORCE_ODD
-// RUN: -m32 --property termination --unwind 3 -DFORCE_ODD -DNO_STORE
-// RUN: -m64 --property termination --unwind 3 -DFORCE_ODD -DNO_STORE
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORCE_ODD --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORCE_ODD --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORCE_ODD -DNO_STORE --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORCE_ODD -DNO_STORE --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Termination must not be inferred from LLVM's null-store UB reasoning.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);

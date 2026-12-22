@@ -1,7 +1,7 @@
 // An infeasible indirect-call unknown-target fallback must not leak a
 // multi-hop object graph across multiple subsequent opaque calls (#2245).
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: ^VERIFICATION FAILED$
 extern void reach_error(void);

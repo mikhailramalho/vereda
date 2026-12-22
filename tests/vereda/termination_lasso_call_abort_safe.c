@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // The loop has no exit and may look endless, but every run ends at its
 // fourth tick: abort, two calls down, ends the run, and a path that ends
 // there never comes back to the loop header (#1372).

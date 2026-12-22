@@ -211,8 +211,8 @@ static cl::opt<bool> fp2bv("fp2bv",
                                     "of the solver's floating-point theory"), cl::cat(veredaOptions));
 static cl::opt<std::string> witnessFile(
     "witness", cl::desc("Write the first counterexample that reaches reach_error to this file "
-                        "as an SV-COMP violation witness (YAML, format 2.0), and under "
-                        "any SV-COMP --property a TRUE answer as a correctness witness; - is "
+                        "as a violation witness (YAML, format 2.0), and "
+                        "with --witness-specification a proof as a correctness witness; - is "
                         "standard output"),
     cl::value_desc("file"), cl::cat(veredaOptions));
 static cl::list<std::string> sanitized(
@@ -220,26 +220,33 @@ static cl::list<std::string> sanitized(
     cl::desc("The clang sanitizer checks vereda compiled in, as -fsanitize= names them, "
              "for the [INFO] Checks line, which also lists those whose traps the IR holds"), cl::cat(veredaOptions));
 
-using vereda::walker::Property;
-static cl::opt<Property> property(
-    "property", cl::desc("Count only the failures of one Vereda property, and print its verdict"),
-    cl::values(clEnumValN(Property::All, "all", "every check (default)"),
-               clEnumValN(Property::UnreachCall, "unreach-call",
-                          "a call to reach_error, whose body is not walked"),
-               clEnumValN(Property::NoDataRace, "no-data-race", "conflicting concurrent accesses"),
-               clEnumValN(Property::NoOverflow, "no-overflow", "a clang sanitizer check"),
-               clEnumValN(Property::ValidFree, "valid-free",
-                          "a free of a pointer no allocator returned, or already freed"),
-               clEnumValN(Property::ValidMemSafety, "valid-memsafety",
-                          "an invalid free, an invalid dereference, or a heap object no "
-                          "pointer in memory points to at main's return, exit or _Exit"),
-               clEnumValN(Property::ValidMemCleanup, "valid-memcleanup",
-                          "a heap object not freed where the program ends: at main's "
-                          "return, exit, _Exit, abort or a failed assert"),
-               clEnumValN(Property::Termination, "termination",
-                          "every run ends: TRUE when loops and recursion are proved finite, "
-                          "or when the bound unwinds every loop; never FALSE")),
-    cl::init(Property::All), cl::cat(veredaOptions));
+static cl::opt<bool> pruneConstWrites("prune-const-writes",
+    cl::desc("End paths that write into constant objects without reporting a violation"), cl::cat(veredaOptions));
+static cl::opt<bool> runtimeChecks("runtime-checks", cl::init(true),
+    cl::desc("Check modeled runtime preconditions (default on)"), cl::cat(veredaOptions));
+static cl::opt<bool> sanitizerChecks("sanitizer-checks", cl::init(true),
+    cl::desc("Check compiled arithmetic sanitizer traps (default on)"), cl::cat(veredaOptions));
+static cl::opt<std::string> errorCall("error-call", cl::value_desc("name"),
+    cl::desc("Fail at calls to this function without walking its body"), cl::cat(veredaOptions));
+static cl::opt<bool> termination("termination", cl::desc("Check that every run terminates"), cl::cat(veredaOptions));
+static cl::opt<bool> memoryCleanupCheck("memory-cleanup-check", cl::desc("Check all live allocations at program end"), cl::cat(veredaOptions));
+static cl::opt<bool> memoryEventChecks("memory-event-checks",
+    cl::desc("Use completed thread memory events for pointer, free and leak checks"), cl::cat(veredaOptions));
+static cl::opt<bool> invalidFreeCheck("invalid-free-check", cl::desc("Check frees independently of dereferences"), cl::cat(veredaOptions));
+static cl::opt<bool> noAbnormalMemoryLeak("no-abnormal-memory-leak", cl::desc("Exclude abnormal exits from unreachable leak checks"), cl::cat(veredaOptions));
+static cl::opt<bool> violationWitness("violation-witness", cl::init(true), cl::desc("Write a violation witness for a failure"), cl::cat(veredaOptions));
+static cl::opt<std::string> witnessSpecificationFile("witness-specification",
+    cl::desc("The SV-COMP property file whose CHECK lines the witness names; with it, a proof "
+             "writes a correctness witness"),
+    cl::value_desc("file"), cl::cat(veredaOptions));
+// The CHECK lines of --witness-specification, one per line.
+static std::string witnessSpecification;
+static cl::opt<bool> witnessInvariants("witness-invariants", cl::init(true), cl::desc("Include source invariants in correctness witnesses"), cl::cat(veredaOptions));
+static vereda::walker::CheckSelection selection() {
+  return {runtimeChecks, sanitizerChecks, errorCall, termination, memoryEventChecks,
+          memoryCleanupCheck, invalidFreeCheck && !ubPointerCheck, ubDataRaceCheck,
+          ubPointerCheck, memoryLeakCheck && !memoryEventChecks, deadlockCheck, pruneConstWrites};
+}
 static cl::opt<camada::SolverKind> solverKind(
     "solver", cl::desc("SMT solver"),
     cl::values(clEnumValN(camada::SolverKind::Bitwuzla, "bitwuzla", "Bitwuzla (default)"),
@@ -276,13 +283,6 @@ static bool dump(StringRef name, function_ref<void(raw_ostream &)> write) {
   return true;
 }
 
-// Under --property, the SV-COMP verdict on a line of its own, as ESBMC's
-// wrapper prints it.
-static void svcomp(StringRef verdict) {
-  if (property != Property::All)
-    outs() << verdict << "\n";
-}
-
 // Exit code of a run that ends in an error rather than a verdict: a bad
 // option, an input that cannot be loaded, a solver that cannot be created,
 // a dump that cannot be written or no memory left. ESBMC uses 6 too, so 1
@@ -310,7 +310,6 @@ static int unknown(const Twine &reason) {
   workers.claim(false);
   results();
   outs() << "\nVERIFICATION UNKNOWN: " << reason << "\n";
-  svcomp("UNKNOWN");
   return 2;
 }
 
@@ -318,25 +317,7 @@ static int unknown(const Twine &reason) {
 // set under --witness.
 static std::optional<vereda::witness::WitnessModuleInfo> witnessInfo;
 
-// The SV-COMP property --property names, if it is one.
-static std::optional<vereda::witness::Specification> specification() {
-  using vereda::witness::Specification;
-  switch (property) {
-  case Property::UnreachCall: return Specification::UnreachCall;
-  case Property::NoDataRace: return Specification::NoDataRace;
-  case Property::NoOverflow: return Specification::NoOverflow;
-  case Property::Termination: return Specification::Termination;
-  case Property::ValidMemSafety: return Specification::ValidMemSafety;
-  case Property::ValidMemCleanup: return Specification::ValidMemCleanup;
-  default: return std::nullopt;
-  }
-}
-
-// Under the default property we can emit either kind of violation.
-static bool violationWitnesses() {
-  return property == Property::All || property == Property::UnreachCall ||
-         property == Property::NoDataRace;
-}
+static bool violationWitnesses() { return violationWitness; }
 
 // Set by a walk that left a check it could not make exactly
 // (walker::Options::incomplete): no violation then is UNKNOWN.
@@ -350,22 +331,20 @@ static std::string inductionStorageStop;
 static int successful(llvm::ArrayRef<vereda::witness::LoopInvariant> invariants = {}) {
   if (!incomplete.empty()) {
     outs() << "\nVERIFICATION UNKNOWN: incomplete: " << incomplete << "\n";
-    svcomp("UNKNOWN");
     return 2;
   }
-  if (witnessInfo && specification() && !noUnwindingAssertions) {
+  if (witnessInfo && !witnessSpecification.empty() && !noUnwindingAssertions) {
     outs().flush(); // the file may be standard output too
     std::error_code ec;
     raw_fd_ostream os(witnessFile, ec);
     if (ec)
       errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
     else if (Error err = vereda::witness::correctnessWitness(*witnessInfo, entry, os,
-                                                             invariants, *specification()))
+                                                             invariants, witnessSpecification, witnessInvariants))
       errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
   }
   WithColor(outs(), raw_ostream::GREEN, /*Bold=*/true) << "VERIFICATION SUCCESSFUL";
   outs() << "\n";
-  svcomp("TRUE");
   return 0;
 }
 
@@ -430,20 +409,21 @@ static bool trapsChecked(const cl::opt<bool> &own, const cl::opt<bool> *both = n
 // sanitizers are those vereda compiled in (--sanitized) and those whose
 // traps the IR holds.
 static std::string checkFamilies(const Module &m) {
-  bool all = property == Property::All;
+  bool all = selection().runtime;
   SmallVector<StringRef, 12> on;
-  if (property == Property::NoDataRace || (all && ubDataRaceCheck))
+  if (ubDataRaceCheck)
     on.push_back("data race");
   if (deadlockCheck)
     on.push_back("deadlock");
   if (all && !noAssertions)
     on.push_back("assertions");
-  if (property == Property::UnreachCall)
-    on.push_back("reach-error");
+  std::string callFamily = errorCall == "reach_error" ? "reach-error" : "error-call " + errorCall;
+  if (!errorCall.empty())
+    on.push_back(callFamily);
   // As the walker counts an error label: as an assertion, or the error
   // location under unreach-call.
   std::string label = "error-label " + errorLabel;
-  if (!errorLabel.empty() && ((all && !noAssertions) || property == Property::UnreachCall))
+  if (!errorLabel.empty() && ((all && !noAssertions) || !errorCall.empty()))
     on.push_back(label);
   if (!noUnwindingAssertions)
     on.push_back("unwinding-assertions");
@@ -451,11 +431,11 @@ static std::string checkFamilies(const Module &m) {
     on.push_back("pointer");
   if (all && ubPointerCheck && ubPointerRelationCheck)
     on.push_back("pointer-relation");
-  if (property == Property::ValidFree)
+  if (selection().freeOnly)
     on.push_back("valid-free");
-  if (property == Property::ValidMemSafety)
+  if (selection().memoryEvents)
     on.push_back("valid-memsafety");
-  if (property == Property::ValidMemCleanup)
+  if (selection().cleanup)
     on.push_back("valid-memcleanup");
   if (all && memoryLeakCheck)
     on.push_back(noReachableMemoryLeak ? "memory-leak (unreachable)" : "memory-leak");
@@ -467,7 +447,7 @@ static std::string checkFamilies(const Module &m) {
   if (const NamedMDNode *md = m.getNamedMetadata("vereda.sanitized"))
     for (const MDNode *n : md->operands())
       sanitizers.insert(cast<MDString>(n->getOperand(0))->getString().str());
-  if (all || property == Property::NoOverflow)
+  if (all || selection().overflowOnly())
     for (const std::string &s : sanitizers) {
       StringRef name = StringSwitch<StringRef>(s)
                            .Case("signed-integer-overflow", "signed-overflow")
@@ -594,7 +574,9 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
     BMCState state(std::move(*created), fn);
     vereda::walker::Options options;
     options.unwind = 1;
-    options.property = Property::UnreachCall;
+    options.selection = {false, false, "reach_error", false, false, false, false, false, false};
+    options.pointerCheck = false;
+    options.selection.pruneConstWrites = true;
     options.forceMallocSuccess = forceMallocSuccess;
     options.showIterations = false;
     options.pragmaBounds = false;
@@ -637,7 +619,9 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
     state = std::make_unique<BMCState>(std::move(*created), fn);
     vereda::walker::Options options;
     options.cycleInputs = inputs;
-    options.property = Property::Termination;
+    options.selection = {false, false, "", true};
+    options.pointerCheck = false;
+    options.selection.pruneConstWrites = true;
     options.showIterations = false;
     options.summarise = false;
     options.assertions = false;
@@ -669,6 +653,7 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
     auto verdict = vereda::solver::decide(state->terms, claims, false, false,
         [&](const auto &claim, auto &model) {
           proven = true;
+          outs() << "FAILED PROPERTY ID: " << claim.id() << "\n";
           model.assumeTrue(claim.violated);
           vereda::witness::printCounterexample(model, state->trace, state->checks,
               indices[&claim - claims.data()], outs(), showLibraryStates);
@@ -735,9 +720,9 @@ static void refuteOnTransition(BMCState &state, std::vector<vereda::analysis::Ca
 
 // Termination needs progress, not just preservation of safety checks.
 static bool hasSafetyStep() {
-  return property == Property::All || property == Property::UnreachCall ||
-         property == Property::NoOverflow || property == Property::ValidFree ||
-         property == Property::ValidMemSafety || property == Property::ValidMemCleanup;
+  return selection().runtime || selection().errorOnly() ||
+         selection().overflowOnly() || selection().freeOnly ||
+         selection().memoryEvents || selection().cleanup;
 }
 
 // The existing finite-cut progression doubles the last walked bound, rounded
@@ -935,7 +920,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   }
   bool inductInner = false;
   bool tryPartial = !header && !dumpSMTOnly && !dumpSMTToo &&
-                    property == Property::UnreachCall && !multiProperty;
+                    selection().errorOnly() && !multiProperty;
   bool initialQuery = true;
   std::optional<SmallVector<const GlobalVariable *, 8>> sampleGlobals;
   // A candidate refuted while an inner loop is replaced by its transition
@@ -972,7 +957,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           return false;
         }
         retained = std::make_unique<BMCState>(std::move(*created), fn,
-                                            ubUninitCheck && property == Property::All);
+                                            ubUninitCheck && selection().runtime);
         retained->memory->useEndpointDisjointness();
         candidates.checks.clear();
         candidates.innerChecks.clear();
@@ -996,18 +981,19 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         opts.maxBoundedUnroll = boundedUnrollLimit(k);
       opts.foldedTermBudget = foldedTermBudget;
       opts.inductionStorageStop = &inductionStorageStop;
-      opts.property = property;
+      opts.selection = selection();
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
       opts.summarise = !noSummarizeArrayLoops;
       opts.pointerCheck = ubPointerCheck;
       opts.memoryLeakCheck = memoryLeakCheck;
+      opts.noAbnormalMemoryLeak = noAbnormalMemoryLeak;
       opts.noReachableMemoryLeak = noReachableMemoryLeak;
       opts.vlaSizeCheck = vlaSizeCheck;
       opts.unlimitedScanfCheck = unlimitedScanfCheck;
       opts.assertions = !noAssertions;
       opts.multiProperty = multiProperty;
-      opts.uninitCheck = ubUninitCheck && property == Property::All;
+      opts.uninitCheck = ubUninitCheck && selection().runtime;
       opts.pragmaBounds = false;
       opts.induction = k;
       opts.simplePath = simplePath;
@@ -1584,7 +1570,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     baseHolds->assign(candidates->list.size(), false);
   std::unique_ptr<BMCState> local;
   auto &state = retained ? *retained : local;
-  bool checkUninit = ubUninitCheck && property == Property::All;
+  bool checkUninit = ubUninitCheck && selection().runtime;
   if (!state || !state->resumable()) {
     Expected<camada::SMTSolverRef> created =
         vereda::solver::create(solverKind, incrementalSolver || incrementalBMC);
@@ -1597,7 +1583,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       if (candidates) {
         // Try the abstraction once per fresh induction base. Subsequent
         // walks extend an exact prefix, including the terms in the trace.
-        if (!multiProperty && property == Property::UnreachCall)
+        if (!multiProperty && selection().errorOnly())
           state->terms.abstractFloatingPoint();
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
@@ -1640,7 +1626,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     vereda::walker::Options walkOpts{bound,
                                      !noUnwindingAssertions || incrementalBMC,
                                      forceMallocSuccess,
-                                     property,
+                                     selection(),
                                      !incrementalBMC,
                                      !noSummarizeArrayLoops,
                                      // Waypoints serve violation witnesses only.
@@ -1659,11 +1645,12 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;
-    if (property == Property::Termination && fn.hasFnAttribute("vereda.recurrent.checked")) {
+    if (selection().termination && fn.hasFnAttribute("vereda.recurrent.checked")) {
       walkOpts.checkedLassoCandidates = &state->checkedLassoCandidates;
       walkOpts.checkedLassoIncomplete = &state->checkedLassoIncomplete;
     }
     walkOpts.memoryLeakCheck = memoryLeakCheck;
+    walkOpts.noAbnormalMemoryLeak = noAbnormalMemoryLeak;
     walkOpts.unlimitedScanfCheck = unlimitedScanfCheck;
     walkOpts.noReachableMemoryLeak = noReachableMemoryLeak;
     walkOpts.pragmaBounds = !incrementalBMC;
@@ -1673,11 +1660,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       walkOpts.candidates = &state->baseCandidates;
     if (finishedLoops)
       walkOpts.finishedLoops = &state->finishedLoops;
-    if (candidates && witnessInfo && property == Property::UnreachCall)
+    if (candidates && witnessInfo && selection().errorOnly())
       walkOpts.reachedHeaders = &state->reachedHeaders;
     walkOpts.incomplete = &incomplete;
     walkOpts.deadlockCheck = deadlockCheck;
-    walkOpts.dataRaceCheck = property == Property::NoDataRace || (property == Property::All && ubDataRaceCheck);
+    walkOpts.dataRaceCheck = ubDataRaceCheck;
     walkOpts.allSchedules = &state->allSchedules;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
@@ -1701,7 +1688,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         consumeError(std::move(e));
         return BoundTooSmall;
       }
-      if (threaded && property != Property::Termination) {
+      if (threaded && !selection().termination) {
         std::string refusal = toString(std::move(e));
         info() << "Thread encoding unavailable: " << refusal
                << "; checking sequential prefixes before spawn\n";
@@ -1799,7 +1786,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // it keeps the module. It also covers the sequential prefix walk that
   // replaces an unavailable thread encoding.
   const bool threadProof = vereda::ir::needsThreadModel(*fn.getParent()) && incrementalBMC &&
-                           bound == 1 && property == Property::UnreachCall && !deadlockCheck &&
+                           bound == 1 && selection().errorOnly() && !deadlockCheck &&
                            !multiProperty && !dumpSMTToo && invariantMarkers.empty();
   for (const vereda::checks::Check &c : checks) {
     if (c.baseCandidate != SIZE_MAX || terms.isFalse(c.violated))
@@ -1818,7 +1805,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // BoundTooSmall those goals passed, even if they needed the solver.
   // Let finite cuts defer repeat steps within that prefix. Reconsider at
   // the next fresh bound, where new safety checks may need induction.
-  if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
+  if (finiteBase && (selection().overflowOnly() || selection().errorOnly()) &&
       hasOpenUnwind && (!hasNonConstAssert || betweenRetries)) {
     *finiteBase = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
@@ -1950,7 +1937,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
               errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
             else
               write(os);
-          });
+          }, witnessSpecification);
       if (err)
         errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
     }
@@ -2147,32 +2134,10 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     outs() << "\n";
     // A failed unwinding assertion is no violation of the property, nor any
     // failure of termination, which shows no non-termination.
-    auto deref = [&] {
-      vereda::checks::Property p = verdict.check->property;
-      return p == vereda::checks::Property::NullDereference ||
-             p == vereda::checks::Property::CodeDereference ||
-             p == vereda::checks::Property::InvalidPointer ||
-             p == vereda::checks::Property::UseAfterFree ||
-             p == vereda::checks::Property::InvalidPointer ||
-             p == vereda::checks::Property::MemcpyBounds ||
-             p == vereda::checks::Property::MemsetBounds ||
-             p == vereda::checks::Property::MemcmpBounds ||
-             p == vereda::checks::Property::ArrayBounds ||
-             p == vereda::checks::Property::HeapArrayBounds ||
-             p == vereda::checks::Property::ObjectBounds ||
-             p == vereda::checks::Property::HeapObjectBounds ||
-             p == vereda::checks::Property::ExpiredPointer;
-    };
-    svcomp(verdict.check->property == vereda::checks::Property::NonTermination ? "FALSE_TERMINATION"
-           : !bug || property == Property::Termination ? "UNKNOWN"
-           : property == Property::NoDataRace ? "FALSE_DATARACE"
-           : property == Property::UnreachCall ? "FALSE_REACH"
-           : property == Property::ValidMemCleanup ? "FALSE_MEMCLEANUP"
-           : verdict.check->property == vereda::checks::Property::MemoryLeak ? "FALSE_MEMTRACK"
-           : property == Property::ValidFree ||
-                   (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
-           : property == Property::ValidMemSafety ? "FALSE_DEREF"
-                                                  : "FALSE_OVERFLOW");
+    outs() << "FAILED CHECK: " << (verdict.check->isUnwinding() ? "unwinding" :
+        verdict.check->property == vereda::checks::Property::NonTermination ? "non-termination" :
+        verdict.check->kind()) << "\n";
+    outs() << "FAILED PROPERTY ID: " << verdict.check->id() << "\n";
     return finish(1);
   }
   if (kInduction)
@@ -2192,41 +2157,52 @@ static int run(int argc, char **argv) {
   // With an error stream, a bad option returns false instead of exiting with 1.
   if (!cl::ParseCommandLineOptions(argc, argv, "Vereda: LLVM-IR verifier\n", &errs()))
     return ErrorExit;
+  if (!witnessSpecificationFile.empty()) {
+    auto buffer = MemoryBuffer::getFile(witnessSpecificationFile);
+    if (!buffer) {
+      errs() << "vereda: cannot read " << witnessSpecificationFile << ": "
+             << buffer.getError().message() << "\n";
+      return ErrorExit;
+    }
+    SmallVector<StringRef, 4> lines;
+    (*buffer)->getBuffer().split(lines, '\n', -1, false);
+    for (StringRef line : lines)
+      if (!line.trim().empty())
+        witnessSpecification += (witnessSpecification.empty() ? "" : "\n") + line.trim().str();
+  }
+  if (termination) {
+    if (memoryCleanupCheck || memoryEventChecks || memoryLeakCheck || invalidFreeCheck ||
+        ubDataRaceCheck || deadlockCheck || !errorCall.empty()) {
+      errs() << "vereda: --termination conflicts with safety checks\n";
+      return ErrorExit;
+    }
+    runtimeChecks = false;
+    sanitizerChecks = false;
+    ubPointerCheck = false;
+    ubDivByZeroCheck = false;
+    ubCountZeroCheck = false;
+    ubFloatCastOverflowCheck = false;
+    ubAlignmentCheck = false;
+    ubUninitCheck = false;
+    vlaSizeCheck = false;
+    unlimitedScanfCheck = false;
+  }
   if (kInductionParallel)
     kInduction = true;
   if (kInductionParallel && dumpSMTToo && dumpDir.empty()) {
     errs() << "vereda: --k-induction-parallel with --dump-smt-too requires --dump-dir\n";
     return ErrorExit;
   }
-  if ((memoryLeakCheck || noReachableMemoryLeak) && property != Property::All) {
-    errs() << "vereda: --memory-leak-check and --no-reachable-memory-leak require "
-              "--property all\n";
-    return ErrorExit;
-  }
   if (noReachableMemoryLeak && !memoryLeakCheck) {
     errs() << "vereda: --no-reachable-memory-leak requires --memory-leak-check\n";
-    return ErrorExit;
-  }
-  if (deadlockCheck && property != Property::All) {
-    errs() << "vereda: --deadlock-check requires --property all\n";
     return ErrorExit;
   }
   if (freshSolver && incrementalSolver) {
     errs() << "vereda: --fresh-solver conflicts with --incremental-solver\n";
     return ErrorExit;
   }
-  if (noUnwindingAssertions && property == Property::Termination) {
-    errs() << "vereda: --no-unwinding-assertions conflicts with --property termination\n";
-    return ErrorExit;
-  }
-  if (noAssertions && property == Property::UnreachCall) {
-    errs() << "vereda: --no-assertions conflicts with --property unreach-call\n";
-    return ErrorExit;
-  }
-  if (!ubPointerCheck &&
-      (property == Property::ValidFree || property == Property::ValidMemSafety)) {
-    errs() << "vereda: --ub-pointer-check=false conflicts with --property "
-           << (property == Property::ValidFree ? "valid-free" : "valid-memsafety") << "\n";
+  if (noUnwindingAssertions && selection().termination) {
+    errs() << "vereda: --no-unwinding-assertions conflicts with --termination\n";
     return ErrorExit;
   }
   SmallVector<StringRef, 4> sets;
@@ -2265,7 +2241,7 @@ static int run(int argc, char **argv) {
     unchecked.insert("shift");
   if (!ubDivByZeroCheck)
     unchecked.insert("integer-divide-by-zero");
-  if (!vlaSizeCheck || property != Property::All)
+  if (!vlaSizeCheck || !selection().runtime)
     unchecked.insert("vla-bound");
   vereda::ir::WitnessBits witnessBits;
   std::vector<vereda::analysis::CheckedSourceCongruence> sourceCongruences;
@@ -2275,26 +2251,24 @@ static int run(int argc, char **argv) {
   bool inputHasOverflowChecks = true;
   auto loadModule = [&](bool endOverflows) {
     return vereda::ir::load(inputFile, ctx, sys::path::parent_path(self), entry,
-                       ubDivByZeroCheck && property == Property::All,
-                       ubCountZeroCheck && property == Property::All,
-                       ubFloatCastOverflowCheck && property == Property::All,
-                       ubAlignmentCheck && property == Property::All,
-                       ubUninitCheck && property == Property::All,
-                       ubPointerCheck && (property == Property::All ||
-                                          property == Property::ValidMemSafety),
+                       ubDivByZeroCheck && selection().runtime,
+                       ubCountZeroCheck && selection().runtime,
+                       ubFloatCastOverflowCheck && selection().runtime,
+                       ubAlignmentCheck && selection().runtime,
+                       ubUninitCheck && selection().runtime,
+                       ubPointerCheck,
                        errorLabel, unchecked,
-                       property == Property::ValidMemSafety ||
-                           (memoryLeakCheck && noReachableMemoryLeak),
-                       ubPointerCheck && ubPointerRelationCheck && property == Property::All,
-                       multiProperty, property == Property::Termination, endOverflows,
-                       kInduction && property == Property::UnreachCall && !witnessFile.empty()
+                       (memoryLeakCheck && noReachableMemoryLeak),
+                       ubPointerCheck && ubPointerRelationCheck && selection().runtime,
+                       multiProperty, selection().termination, endOverflows,
+                       kInduction && selection().errorOnly() && !witnessFile.empty()
                            ? &witnessBits : nullptr, !invariantMarkers.empty(),
                        [&](Module &m) {
                          sourceCongruences.clear();
-                         if (kInduction && property == Property::UnreachCall && !witnessFile.empty())
+                         if (kInduction && selection().errorOnly() && !witnessFile.empty())
                            sourceCongruences = vereda::analysis::checkedSourceCongruences(m);
                        }, callbackRefusal.empty() ? search : LassoSearch::Dispatch,
-                       property == Property::NoOverflow ? &inputHasOverflowChecks : nullptr);
+                       selection().overflowOnly() ? &inputHasOverflowChecks : nullptr);
   };
   Expected<std::unique_ptr<Module>> module = loadModule(false);
   if (!module) {
@@ -2304,7 +2278,7 @@ static int run(int argc, char **argv) {
   // A closed NORMAL-mutex ownership certificate permits an exact scalar
   // proof copy. This preserves the sequential simplifications available
   // before mutex modeling, without assuming that a lock can always return.
-  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
+  if (!deadlockCheck && (selection().errorOnly() || selection().runtime) &&
       !vereda::ir::needsThreadModel(**module) && vereda::ir::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
@@ -2313,14 +2287,14 @@ static int run(int argc, char **argv) {
   }
   // A disposable child runs the ordinary sequential proof machinery on the
   // interference abstraction. Its counterexamples never escape to the user.
-  if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
+  if (kInduction && !deadlockCheck && (!memoryLeakCheck || memoryEventChecks) && !multiProperty &&
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
-      (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
+      (selection().overflowOnly() || selection().memoryEvents) &&
       vereda::ir::needsThreadModel(**module)) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
-    if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
+    if (f && vereda::analysis::sequentializeThreads(*f, selection().memoryEvents)) {
       outs().flush();
       errs().flush();
       pid_t parent = getpid();
@@ -2358,11 +2332,11 @@ static int run(int argc, char **argv) {
     info() << "Threads detected, skipping sequential induction\n";
   // Expansion removes frames. Leak roots and return checks depend on those
   // frames. Keep the original calls for the memory properties.
-  if (sequentialInduction && !memoryLeakCheck &&
-      (property == Property::All || property == Property::UnreachCall ||
-       (property == Property::NoOverflow && vereda::ir::hasOverflowChecks(**module))))
+  if (sequentialInduction && (!memoryLeakCheck || memoryEventChecks) &&
+      (selection().runtime || selection().errorOnly() ||
+       (selection().overflowOnly() && vereda::ir::hasOverflowChecks(**module))))
     if (Function *f = (*module)->getFunction(entry))
-      if (Error e = vereda::ir::separateInductionCalls(*f, property == Property::UnreachCall)) {
+      if (Error e = vereda::ir::separateInductionCalls(*f, selection().errorOnly(), errorCall)) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }
@@ -2394,13 +2368,13 @@ static int run(int argc, char **argv) {
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
   const bool threaded = deadlockCheck || vereda::ir::needsThreadModel(**module);
-  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+  if (threaded && !deadlockCheck && selection().raceOnly() &&
       vereda::analysis::provesRaceFreedom(*fn)) {
     results();
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
-  if (threaded && !deadlockCheck && property == Property::NoDataRace &&
+  if (threaded && !deadlockCheck && selection().raceOnly() &&
       vereda::analysis::protocolRaceInvariant(*fn)) {
     results();
     outs() << "\nProtocol invariant excludes every conflicting access pair\n\n";
@@ -2409,13 +2383,13 @@ static int run(int argc, char **argv) {
   std::unique_ptr<Module> rankingModule;
   Function *rankingEntry = fn;
   bool totalSynchronization = true;
-  if (!threaded && property == Property::Termination &&
+  if (!threaded && selection().termination &&
       vereda::ir::usesSynchronization(**module)) {
     rankingModule = CloneModule(**module);
     rankingEntry = rankingModule->getFunction(entry);
     totalSynchronization = vereda::ir::eraseTotalSynchronization(*rankingEntry);
   }
-  if (!threaded && property == Property::Termination && totalSynchronization) {
+  if (!threaded && selection().termination && totalSynchronization) {
     bool ranked = false;
     bool orbitBounded = false;
     // Each proof stage calls a function's loop proofs together. A fresh
@@ -2505,7 +2479,7 @@ static int run(int argc, char **argv) {
 
   std::unique_ptr<Module> checkedModule;
   std::unique_ptr<BMCState> checkedState;
-  bool checkedUnavailable = property != Property::Termination || dumpSMTOnly ||
+  bool checkedUnavailable = !selection().termination || dumpSMTOnly ||
       (callbackRefusal.empty() && !fn->hasFnAttribute("vereda.recurrent.checked"));
   auto addFalse = [&](unsigned bound) {
     if (checkedUnavailable)
@@ -2535,7 +2509,7 @@ static int run(int argc, char **argv) {
             if (checkedLasso(candidate, inputs.size(), replay, inputs) == LassoResult::Proven) {
               results();
               outs() << "\nVERIFICATION FAILED\n";
-              svcomp("FALSE_TERMINATION");
+              outs() << "FAILED CHECK: non-termination\n";
               return true;
             }
           }
@@ -2553,7 +2527,7 @@ static int run(int argc, char **argv) {
         return false;
       results();
       outs() << "\nVERIFICATION FAILED\n";
-      svcomp("FALSE_TERMINATION");
+      outs() << "FAILED CHECK: non-termination\n";
       return true;
     } catch (const vereda::Unsupported &e) {
       info() << "Checked lasso unavailable: " << e.what() << "\n";
@@ -2565,14 +2539,14 @@ static int run(int argc, char **argv) {
   // A set certificate need not contain a short repeated state. Give the
   // checked copy its first reachable headers before waiting for an exact
   // recurrence hint from the ordinary walk. Keep an open search resumable.
-  if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty() &&
+  if (selection().termination && !dumpSMTOnly && callbackRefusal.empty() &&
       fn->hasFnAttribute("vereda.recurrent.checked")) {
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
     if (bound && addFalse(std::min(bound, 2u)))
       return finish(1);
   }
 
-  if (property == Property::Termination && !dumpSMTOnly && callbackRefusal.empty()) {
+  if (selection().termination && !dumpSMTOnly && callbackRefusal.empty()) {
     // Always give the original search its full opportunity. Cutting
     // calls may remove a necessary initializer, and a fixed heap object
     // can be audited even when it exceeds the promotion capacity.
@@ -2609,7 +2583,7 @@ static int run(int argc, char **argv) {
 
   // A pass may remove a check using facts invalidated by another thread.
   // In that case only the absence of checks before preparation is conclusive.
-  if (property == Property::NoOverflow && (!threaded || !inputHasOverflowChecks) &&
+  if (selection().overflowOnly() && (!threaded || !inputHasOverflowChecks) &&
       !vereda::ir::hasOverflowChecks(**module)) {
     results();
     outs() << (threaded ? "\nNo overflow check in threaded input or prepared IR\n\n"
@@ -2653,7 +2627,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
-  if (property == Property::UnreachCall && !multiProperty &&
+  if (selection().errorOnly() && !multiProperty &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;
@@ -2701,7 +2675,7 @@ static int run(int argc, char **argv) {
                                callee->getName().starts_with("__VERIFIER_nondet_uninitialised");
             }
       }
-  if (numericInputs && hasFloatInput && property == Property::UnreachCall &&
+  if (numericInputs && hasFloatInput && selection().errorOnly() &&
       !multiProperty && !dumpSMTOnly && !vereda::ir::needsThreadModel(*fn->getParent())) {
     auto add = [&](APFloat value) {
       if (!llvm::any_of(floatInputs, [&](const APFloat &old) {
@@ -2824,8 +2798,8 @@ static int run(int argc, char **argv) {
   vereda::walker::Candidates candidates;
   if (sequentialInduction)
     candidates.list = vereda::analysis::reachableCandidates(
-        *fn, false, property == Property::NoOverflow,
-        {property == Property::UnreachCall, multiProperty});
+        *fn, false, selection().overflowOnly(),
+        {selection().errorOnly(), multiProperty});
   for (auto &c : closureProposals)
     candidates.list.push_back(std::move(c));
   if (sequentialInduction && !invariantMarkers.empty()) {
@@ -2960,7 +2934,7 @@ static int run(int argc, char **argv) {
       std::memcpy(data.data(), &k, sizeof(k));
       data[sizeof(k)] = finiteBase;
       data[sizeof(k) + 1] = !incomplete.empty();
-      if (witnessInfo && property == Property::UnreachCall && retained)
+      if (witnessInfo && selection().errorOnly() && retained)
         for (size_t j = 0; j < stepHeaders.size(); ++j)
           data[flags + stepHeaders.size() + j] = retained->reachedHeader(stepHeaders[j]);
       for (size_t j = 0; j < stepHeaders.size(); ++j)
@@ -3052,7 +3026,7 @@ static int run(int argc, char **argv) {
     // Candidate removal invalidates all dependent steps. Otherwise a capped
     // depth has the same formula and its last result stands.
     unsigned depth = inductionStorageExhausted ? 0 : std::min(k, unsigned(maxInductiveStep));
-    bool linearOnly = property == Property::NoOverflow && finiteBase &&
+    bool linearOnly = selection().overflowOnly() && finiteBase &&
                       (unlimitedKSteps || uint64_t(k) + kStep <= maxKStep);
     // The proof needs every unretired loop's step, so the first inconclusive
     // one ends the round. A step assumes the candidates of the loops before
@@ -3292,7 +3266,7 @@ static int run(int argc, char **argv) {
           hasSafetyStep()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(
-            *fn, true, false, {property == Property::UnreachCall, multiProperty});
+            *fn, true, false, {selection().errorOnly(), multiProperty});
         auto relevantHeader = [&](const auto &c) {
           for (size_t j = 0; j < stepHeaders.size(); ++j)
             if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
@@ -3306,7 +3280,7 @@ static int run(int argc, char **argv) {
         outs().flush();
         vereda::analysis::AffineStats affineStats;
         auto affine = vereda::analysis::affineCandidates(
-            *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+            *fn, {selection().errorOnly(), multiProperty}, &affineStats);
         info() << "Affine analysis coordinates: " << affineStats.coordinates
                << " in " << affineStats.hulls << " hulls, " << affine.size()
                << " equalities\n";
@@ -3330,7 +3304,7 @@ static int run(int argc, char **argv) {
         // until its entry and preservation obligations have been added.
         vereda::util::Stopwatch octagonTime;
         auto projections = vereda::analysis::octagonCandidates(
-            *fn, {property == Property::UnreachCall, multiProperty});
+            *fn, {selection().errorOnly(), multiProperty});
         size_t start = extra.size();
         for (auto &c : projections) {
           // No additional claim on a settled suffix can strengthen
@@ -3465,7 +3439,7 @@ static int run(int argc, char **argv) {
       std::vector<vereda::witness::LoopInvariant> invariants;
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
-      if (witnessInfo && property == Property::UnreachCall && retained) {
+      if (witnessInfo && selection().errorOnly() && retained) {
         std::vector<vereda::walker::Candidates> witnessReplays;
         // A proof with candidates already supplies witness evidence. Only
         // supplement it with missing congruences: retaining a full-width phi

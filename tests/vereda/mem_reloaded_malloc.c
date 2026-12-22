@@ -1,7 +1,7 @@
 // A reloaded malloc result keeps its success guard and avoids a dead expansion.
 // Only the two malloc choices remain after dead initialization is removed.
-// RUN: -m32 --property unreach-call --unwind 4
-// RUN: -m64 --property unreach-call --unwind 4
+// RUN: -m32 --unwind 4 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --unwind 4 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Walk time: .* \(0 checks, 2 symbols,
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>

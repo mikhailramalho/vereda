@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --k-induction --max-k-step 32
-// RUN: -m64 --property termination --k-induction --max-k-step 32
-// RUN: -m32 -DHEAP --property termination --k-induction --max-k-step 32
-// RUN: -m64 -DHEAP --property termination --k-induction --max-k-step 32
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 --k-induction --max-k-step 32 --termination --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 32 --termination --prune-const-writes
+// RUN: -m32 -DHEAP --k-induction --max-k-step 32 --termination --prune-const-writes
+// RUN: -m64 -DHEAP --k-induction --max-k-step 32 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT: repeated loop-header state
 // Every cycle needs the call. The fixed allocation also exceeds the
 // promotion budget but its accessed cell has a precise footprint.

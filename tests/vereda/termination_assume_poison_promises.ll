@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 3
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^TRUE$
+; RUN: --unwind 3 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; Original poison promises cannot justify termination under the encoded semantics.
 target datalayout = "e-p:64:64"
 declare i8 @__VERIFIER_nondet_uchar()

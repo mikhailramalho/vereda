@@ -1,7 +1,7 @@
 // RUN: --ub-pointer-check=false
 // RUN: --ub-pointer-check=false -m32
-// RUN: --property unreach-call
-// RUN: --property unreach-call -m32
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <stddef.h>
 #include <stdint.h>

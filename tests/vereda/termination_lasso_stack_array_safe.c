@@ -1,10 +1,10 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// RUN: -m32 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --incremental-bmc --max-k-step 8
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --max-k-step 8 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // The index repeats after two steps, but the second element reaches zero.
 int main(void) {
   unsigned a[2];

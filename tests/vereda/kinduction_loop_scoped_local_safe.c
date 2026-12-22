@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: -m32 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // Each iteration resets the private buffer and changes only byte i.
 // Its neighbor stays 1, so the two bytes always sum to 3.
 // EXPECT: ^VERIFICATION SUCCESSFUL$

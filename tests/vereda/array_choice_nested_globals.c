@@ -1,6 +1,6 @@
 // Nested array choices must preserve the value used by a division guard.
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // From the #723 regression; keep all property reads to preserve the joins.
 // This file is part of the SV-Benchmarks collection of verification tasks:

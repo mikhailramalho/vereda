@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --k-induction --max-k-step 3
+// RUN: --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Base FP abstraction proved safety checks
 // EXPECT: Inductive step FP abstraction UNSAT
 // EXPECT: ^VERIFICATION SUCCESSFUL$

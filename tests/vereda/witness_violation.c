@@ -4,7 +4,7 @@
 // gives the column of the call's closing parenthesis only when another call
 // comes before it on the line; UAutomizer matches a nondet call in a
 // declaration only at the declaration's ';', or by the line alone.
-// RUN: --witness -
+// RUN: --property-file %S/properties/unreach-call.prp --witness -
 // EXPECT: entry_type: "violation_sequence"
 // EXPECT: format_version: "2.0"
 // EXPECT: specification: "CHECK\( init\(main\(\)\), LTL\(G ! call\(reach_error\(\)\)\) \)"

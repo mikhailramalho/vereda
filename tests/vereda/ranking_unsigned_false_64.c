@@ -1,6 +1,6 @@
-// RUN: -m64 --property termination --max-k-step 2
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 // x stays even, never reaches the odd ~0UL, and wraps back to 0.
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 int main(void) {

@@ -17,8 +17,5 @@ int main ( void )
   return 0;
 }
 // Imported from ESBMC regression/esbmc/00_memory_leak_11
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

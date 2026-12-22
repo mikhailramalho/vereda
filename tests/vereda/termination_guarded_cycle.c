@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --unwind 2
-// RUN: -m64 --property termination --unwind 2
-// EXPECT: ^UNKNOWN$
+// RUN: -m32 --unwind 2 --termination --prune-const-writes
+// RUN: -m64 --unwind 2 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 extern int __VERIFIER_nondet_int(void);
 struct node { struct node *next; };
 static struct node a, b, c, d;

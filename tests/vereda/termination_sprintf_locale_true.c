@@ -1,7 +1,7 @@
-// RUN: --property=termination --unwind 20
-// RUN: --property=termination --unwind 20 -m32
+// RUN: --unwind 20 --termination --prune-const-writes
+// RUN: --unwind 20 -m32 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION UNKNOWN
 #include <stdio.h>
 

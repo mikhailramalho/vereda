@@ -1,10 +1,10 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// RUN: -m32 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --unwind 8 --ub-uninit-check
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The loop cycles a field of a struct global, which the proof does not admit.
 struct pair { unsigned a, b; } s = {1, 0};
 int main(void) {

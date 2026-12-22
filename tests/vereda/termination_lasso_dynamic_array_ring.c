@@ -1,20 +1,20 @@
-// RUN: -m32 -DLENGTH=1 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=1 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=2 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=2 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=3 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=3 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=4 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=4 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=5 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=5 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=6 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=6 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=7 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=7 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=8 --property termination --max-k-step 9
-// RUN: -m64 -DLENGTH=8 --property termination --max-k-step 9
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 -DLENGTH=1 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=1 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=2 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=2 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=3 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=3 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=4 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=4 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=5 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=5 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=6 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=6 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=7 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=7 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=8 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=8 --max-k-step 9 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT: repeated loop-header state
 extern int __VERIFIER_nondet_int(void);
 int main(void) {

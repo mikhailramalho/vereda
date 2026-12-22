@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
 // A pointer phi rooted in an argument, a local or a global (#376).
 // EXPECT: Walking main
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 static char g[1000];

@@ -1,5 +1,5 @@
-// RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern int __VERIFIER_nondet_int(void);
 int main(void) {

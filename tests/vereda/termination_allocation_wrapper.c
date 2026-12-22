@@ -1,7 +1,7 @@
-// RUN: --property termination --unwind 3
+// RUN: --unwind 3 --termination --prune-const-writes
 // EXPECT: Recurrent register audit refused ptrtoint .*function allocate
 // EXPECT: Allocation outside the entry function: malloc in allocate with nonconstant size
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // The size is constant at the caller but not inside the wrapper.
 extern void *malloc(__SIZE_TYPE__);
 extern int __VERIFIER_nondet_int(void);

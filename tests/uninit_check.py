@@ -6,6 +6,8 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 flag = "--ub-uninit-check"
 
@@ -135,7 +137,7 @@ int main(void) {
 ''')
     check(command + [str(source), flag], 0, "VERIFICATION SUCCESSFUL")
 
-    # 6. Excluded under --property unreach-call and --property no-overflow (does not prune).
+    # 6. Excluded under the unreach-call and no-overflow flags (does not prune).
     source.write_text('''
 extern void __assert_fail(const char *, const char *, unsigned, const char *);
 void reach_error(void) { __assert_fail("0", "main.c", 2, "reach_error"); }
@@ -147,8 +149,8 @@ int main(void) {
   return 0;
 }
 ''')
-    check(command + [str(source), flag, "--property", "unreach-call"], 1, "VERIFICATION FAILED")
-    check(command + [str(source), flag, "--property", "no-overflow"], 0, "VERIFICATION SUCCESSFUL")
+    check(command + [str(source), flag, *profile_flags("unreach-call")], 1, "VERIFICATION FAILED")
+    check(command + [str(source), flag, *profile_flags("no-overflow")], 0, "VERIFICATION SUCCESSFUL")
 
     # 7. Atomic read-modify-write and compare-exchange must check initialisation before updating.
     source.write_text('''

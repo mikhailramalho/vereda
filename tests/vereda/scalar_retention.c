@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --dump-smt-too --max-k-step 1
-// RUN: -m64 --property unreach-call --dump-smt-too --max-k-step 1
+// RUN: -m32 --dump-smt-too --max-k-step 1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --dump-smt-too --max-k-step 1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: \(store
 // EXPECT-NOT: #b10101101

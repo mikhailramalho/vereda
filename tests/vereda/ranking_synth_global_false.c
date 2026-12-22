@@ -1,13 +1,13 @@
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint8_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint16_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint32_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint64_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint8_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint16_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint32_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint64_t
+// RUN: -m32 --max-k-step 3 -DT=uint8_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint16_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint32_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint64_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint8_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint16_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint32_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint64_t --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 // A callee can restore the global after a tentative update.
 #include <stdint.h>
 extern int __VERIFIER_nondet_int(void);

@@ -1,8 +1,8 @@
 ; From #1744
-; RUN: -m64 --property termination --unwind 6
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; Each successful iteration obtains a different object.
 target datalayout = "e-p:64:64"
 declare ptr @malloc(i64)

@@ -1,5 +1,5 @@
-// RUN: -m32 --property valid-free --incremental-bmc --k-induction --max-k-step 8
-// RUN: -m64 --property valid-free --incremental-bmc --k-induction --max-k-step 8
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --invalid-free-check --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --invalid-free-check --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>
 int main(void) {

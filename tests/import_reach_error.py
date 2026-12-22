@@ -30,7 +30,14 @@ class ReachErrorImport(unittest.TestCase):
 
     def inferred(self, source, extras=None, flags=""):
         entry = self.imported(source, extras, flags)
-        return "--property unreach-call" in entry.read_text()
+        return "--error-call=reach_error" in entry.read_text()
+
+    def test_general_mode_options(self):
+        flags, files, missing = import_esbmc.translate(
+            "--termination --no-abnormal-memory-leak", ".")
+        self.assertEqual(flags, ["--termination", "--no-abnormal-memory-leak"])
+        self.assertEqual(files, [])
+        self.assertFalse(missing)
 
     def test_direct_and_wrapper(self):
         self.assertTrue(self.inferred("void reach_error(void) {}\n"
@@ -109,7 +116,7 @@ class ReachErrorImport(unittest.TestCase):
                 self.assertFalse(self.inferred(declaration + "\n" + source))
         for flag in ("-DCHECK=__VERIFIER_assert", "-D CHECK=assert", "--overflow-check",
                      "--unsigned-overflow-check", "--uninitialised-vars-check",
-                     "--memory-leak-check", "--error-label ERROR"):
+                     "--memory-leak-check", "--termination", "--error-label ERROR"):
             with self.subTest(flag=flag):
                 self.assertFalse(self.inferred(source, flags=flag))
         self.assertTrue(self.inferred(source, flags="--no-pointer-check --no-bounds-check"))
@@ -117,13 +124,13 @@ class ReachErrorImport(unittest.TestCase):
     def test_existing_flags_and_missing_requirements(self):
         source = "void reach_error(void) {} int other(void) { reach_error(); }"
         entry = self.imported(source, flags="--function other --32")
-        self.assertIn("// RUN: --entry other -m32 --property unreach-call", entry.read_text())
+        self.assertIn("// RUN: --entry other -m32 " + " ".join(import_esbmc.UNREACH_CALL),
+                      entry.read_text())
         for flag in ("--property=termination", "--property unreach-call",
                      "--property-file checks.prp", "--unsupported-example"):
             entry = self.imported(source, flags=flag)
-            self.assertEqual("\n".join(line for line in entry.read_text().splitlines()
-                                     if line.startswith("// RUN:")).count("--property unreach-call"),
-                             int(flag == "--property unreach-call"))
+            self.assertNotIn("--error-call", "\n".join(
+                line for line in entry.read_text().splitlines() if line.startswith("// RUN:")))
 
 
 if __name__ == "__main__":

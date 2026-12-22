@@ -12,7 +12,7 @@ int main(void)
   return s;
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_reject_termination
-// Needs: --synthesise-loop-invariants --termination
+// Needs: --synthesise-loop-invariants
 // RUN: --synthesise-loop-invariants --termination
 // MODE: FUTURE
 // EXPECT: ^ERROR: --synthesise-loop-invariants cannot be combined with --termination$

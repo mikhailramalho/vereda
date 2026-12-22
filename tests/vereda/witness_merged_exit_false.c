@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 4 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: loop_invariant
 extern int __VERIFIER_nondet_int(void);

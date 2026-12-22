@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 3
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 3 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; The ABI extension leaves all byte values available, but range excludes
 ; zero. The lasso audit must reject that extra promise on the declaration.
 declare zeroext range(i8 1, 0) i8 @__VERIFIER_nondet_uchar()

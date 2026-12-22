@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 6
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 6 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; A user-defined abort must not turn a generated overflow edge into a lasso.
 define void @abort() {
 entry:

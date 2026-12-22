@@ -6,6 +6,8 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 flag = "--ub-float-cast-overflow-check"
 
@@ -89,7 +91,7 @@ int main(void) {{
         check(command + [str(source), flag, flag + "=false"], 0, "VERIFICATION SUCCESSFUL")
         check(command + [str(source), flag, "--no-assertions"], 1, "main.assertion.1")
 
-    # Excluded under --property unreach-call and --property no-overflow (must NOT prune reach_error).
+    # Excluded under the unreach-call and no-overflow flags (must NOT prune reach_error).
     source.write_text('''
 extern void __assert_fail(const char *, const char *, unsigned, const char *);
 void reach_error(void) { __assert_fail("0", "main.c", 2, "reach_error"); }
@@ -103,9 +105,9 @@ int main(void) {
   return 0;
 }
 ''')
-    check(command + [str(source), flag, "--property", "unreach-call"], 1, "VERIFICATION FAILED")
+    check(command + [str(source), flag, *profile_flags("unreach-call")], 1, "VERIFICATION FAILED")
     source.write_text("int main(void) { volatile int x = (int)1e30; (void)x; return 0; }\n")
-    check(command + [str(source), flag, "--property", "no-overflow"], 0, "VERIFICATION SUCCESSFUL")
+    check(command + [str(source), flag, *profile_flags("no-overflow")], 0, "VERIFICATION SUCCESSFUL")
 
     # Pruning an invalid cast must preserve earlier failures in multi-property mode.
     source.write_text('''

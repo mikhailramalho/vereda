@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Code an asm puts in .text runs where the asm stands: this jump never
 // ends (#1444).

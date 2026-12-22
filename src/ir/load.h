@@ -91,7 +91,8 @@ bool hasOverflowChecks(const llvm::Module &m);
 // building either the base case or the inductive steps. Acyclic direct calls
 // outside loops only; unsupported shapes retain the walker's refusal.
 // Under unreach-call, share identical register-only integer calls in a block.
-llvm::Error separateInductionCalls(llvm::Function &entry, bool unreachCall);
+llvm::Error separateInductionCalls(llvm::Function &entry, bool unreachCall,
+                                   llvm::StringRef errorCall = "");
 
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,

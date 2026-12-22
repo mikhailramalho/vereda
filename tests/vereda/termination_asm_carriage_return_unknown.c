@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // The assembler ends a statement at a carriage return, so the jump after
 // this one is a statement of its own and the asm is refused (#1368).

@@ -293,8 +293,7 @@ static std::string constraint(solver::Model &model, const walker::Trace &trace,
 // An entry's type and metadata for the selected property.
 static void header(raw_ostream &w, StringRef entryType, const std::map<std::string, Source> &files,
                    const WitnessModuleInfo &info, StringRef entry,
-                   Specification specification = Specification::UnreachCall) {
-  bool race = specification == Specification::NoDataRace && entryType == "violation_sequence";
+                   StringRef specification = "", bool race = false) {
   char now[32];
   std::time_t t = std::time(nullptr);
   std::strftime(now, sizeof now, "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
@@ -330,24 +329,11 @@ static void header(raw_ostream &w, StringRef entryType, const std::map<std::stri
     writeQuoted(w, toHex(SHA256::hash(arrayRefFromStringRef(source.text())), /*LowerCase=*/true));
     w << "\n";
   }
-  // The property file's text: valid-memsafety has a CHECK line per formula.
-  SmallVector<StringRef, 3> formulas;
-  switch (specification) {
-  case Specification::UnreachCall: formulas = {"G ! call(reach_error())"}; break;
-  case Specification::NoDataRace: formulas = {"G ! data-race"}; break;
-  case Specification::NoOverflow: formulas = {"G ! overflow"}; break;
-  case Specification::Termination: formulas = {"F end"}; break;
-  case Specification::ValidMemSafety:
-    formulas = {"G valid-free", "G valid-deref", "G valid-memtrack"};
-    break;
-  case Specification::ValidMemCleanup: formulas = {"G valid-memcleanup"}; break;
-  }
-  std::string text;
-  for (StringRef formula : formulas) {
-    if (!text.empty())
-      text += '\n';
-    text += ("CHECK( init(" + entry + "()), LTL(" + formula + ") )").str();
-  }
+  // Without a property file, the property the witness shows violated.
+  std::string text = specification.empty()
+      ? ("CHECK( init(" + entry + "()), LTL(" +
+         (race ? "G ! data-race" : "G ! call(reach_error())") + ") )").str()
+      : specification.str();
   w << "      specification: ";
   writeQuoted(w, text);
   w << "\n"
@@ -413,7 +399,7 @@ static ir::SourceLoc raceSite(const ir::SourceLoc &access) {
 Error violationWitness(solver::Model &model, const walker::Trace &trace,
                        const checks::Checks &checks, unsigned violated,
                        const WitnessModuleInfo &info, StringRef entry,
-                       function_ref<void(function_ref<void(raw_ostream &)>)> emit) {
+                       function_ref<void(function_ref<void(raw_ostream &)>)> emit, StringRef specification) {
   auto files = inputFiles(info);
   if (checks[violated].property == checks::Property::DataRace) {
     auto peer = trace.racePeers.find(violated);
@@ -426,7 +412,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
     // Two separate segments would order the accesses. Version 2.4 permits
     // any thread at a target, avoiding a dependence on dynamic spawn order.
     emit([&](raw_ostream &w) {
-      header(w, "violation_sequence", files, info, entry, Specification::NoDataRace);
+      header(w, "violation_sequence", files, info, entry, specification, true);
       w << "  content:\n  - segment:\n";
       for (const auto &site : sites)
         waypoint(w, "target", site.file, site.line, site.col, site.function, "",
@@ -668,20 +654,20 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
   waypoint(os, "target", targetLoc.file, targetLoc.line, targetLoc.col, targetLoc.function, "");
 
   emit([&](raw_ostream &w) {
-    header(w, "violation_sequence", files, info, entry);
+    header(w, "violation_sequence", files, info, entry, specification);
     w << "  content:\n" << content;
   });
   return Error::success();
 }
 
 Error correctnessWitness(const WitnessModuleInfo &info, StringRef entry, raw_ostream &os,
-                         ArrayRef<LoopInvariant> invariants, Specification specification) {
+                         ArrayRef<LoopInvariant> invariants, StringRef specification, bool sourceInvariants) {
   auto files = inputFiles(info);
   if (files.empty())
     return createStringError("no input file can be read");
   header(os, "invariant_set", files, info, entry, specification);
   // Only unreach-call collects source annotations yet.
-  if (specification != Specification::UnreachCall)
+  if (!sourceInvariants)
     invariants = {};
   std::string content;
   raw_string_ostream out(content);

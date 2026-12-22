@@ -1,6 +1,6 @@
 // From #1776
-// RUN: -m32 --property unreach-call --max-k-step 3
-// RUN: -m64 --property unreach-call --max-k-step 3
+// RUN: -m32 --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);

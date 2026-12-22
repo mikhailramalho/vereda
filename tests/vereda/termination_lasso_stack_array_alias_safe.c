@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // A second pointer into the array writes the byte the loop tests, so the
 // array is not private and no repeated state may be claimed; the loop ends
 // after three increments.

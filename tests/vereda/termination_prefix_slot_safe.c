@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --max-k-step 4
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 4 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // The array prefix and the independent pointer assignment must both
 // survive the unwind cut. The slot may first change after the cut.
 extern unsigned __VERIFIER_nondet_uint(void);

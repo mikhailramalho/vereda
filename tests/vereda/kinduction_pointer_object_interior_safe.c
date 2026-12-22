@@ -1,5 +1,5 @@
-// RUN: --k-induction -m32 --max-k-step 2 --property unreach-call
-// RUN: --k-induction -m64 --max-k-step 2 --property unreach-call
+// RUN: --k-induction -m32 --max-k-step 2 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: --k-induction -m64 --max-k-step 2 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: in pointer object set
 // EXPECT-NOT: Dropped loop invariant candidate
 // EXPECT: Proved by k-induction at bound 1

@@ -39,6 +39,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import run as regress  # noqa: E402
+from vereda_properties import enabled, profile_flags  # noqa: E402
 from importlib.machinery import SourceFileLoader
 vereda = SourceFileLoader("vereda", os.path.join(REPO_ROOT, "vereda")).load_module()
 wrapper = SourceFileLoader("vereda_wrapper", os.path.join(REPO_ROOT, "vereda-wrapper.py")).load_module()
@@ -168,7 +169,6 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
       args: parsed front-end namespace (I, D, m32, m64, std, property_file, invariant_witness, clang, bin)
       clang_flags: list of extra clang flags (target, sanitizers, ffp-contract, etc.)
       forwarded: list of flags forwarded to the vereda binary
-      selected_property: binary --property value ("all", "unreach-call", etc.)
       entry: entry function name (default "main")
       multi_property: bool
       witness_names: bool
@@ -213,8 +213,9 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
     entry_name = "main"
     if args.property_file:
         entry_name, prop, required = wrapper.read_property(args.property_file)
-        sanitize.update(required)
-        rest += ["--entry", entry_name, "--property", prop]
+        sanitize.update(vereda.SANITIZERS[flag] for flag in required)
+        rest += ["--entry", entry_name] + profile_flags(
+            prop, args.property_file, enabled(rest, "--ub-pointer-check", True))
         names = {a.partition("=")[0] for a in rest}
         off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
         incremental = "--incremental-bmc" in names or not off & names
@@ -232,7 +233,6 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
         flags.append("-frounding-math")
 
     selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selection.add_argument("--property", default="all")
     selection.add_argument("--entry", default=None)
     selection.add_argument("--function", default=None)
     selection.add_argument("--unwindsetname", action="append", default=[])
@@ -256,6 +256,11 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
     pointer_check = True
     vla_size = True
     multi_property = False
+    termination_mode = False
+    runtime_checks = True
+    error_call = None
+    data_race = False
+    deadlock = False
     for flag in forwarded:
         name = flag.partition("=")[0]
         if name == "--ub-div-by-zero-check":
@@ -272,8 +277,21 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
             alignment = vereda.boolean(flag)
         if name == "--multi-property":
             multi_property = vereda.boolean(flag)
+        if name == "--termination":
+            termination_mode = vereda.boolean(flag)
+        if name == "--runtime-checks":
+            runtime_checks = vereda.boolean(flag)
+        if name == "--error-call":
+            error_call = flag.partition("=")[2] or None
+        if name == "--ub-data-race-check":
+            data_race = vereda.boolean(flag)
+        if name == "--deadlock-check":
+            deadlock = vereda.boolean(flag)
+    if termination_mode:
+        runtime_checks = False
+        pointer_check = False
 
-    if selected.property == "all":
+    if runtime_checks:
         if vla_size:
             flags += ["-fsanitize=vla-bound", "-fsanitize-trap=vla-bound",
                       "-fsanitize-debug-trap-reasons=none"]
@@ -290,7 +308,7 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
                       "-fno-sanitize-recover=integer-divide-by-zero",
                       "-fsanitize-debug-trap-reasons=none"]
 
-    if pointer_check and selected.property in ("all", "valid-memsafety"):
+    if pointer_check:
         flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
         flags += ["-fsanitize=array-bounds", "-fsanitize-trap=array-bounds",
                   "-fsanitize-debug-trap-reasons=none"]
@@ -304,24 +322,17 @@ def parse_frontend_run(run_tokens, sources, clang, binary, tmp):
 
     flag_names = {a.partition("=")[0] for a in forwarded}
     witness_names = (
-        selected.property == "unreach-call"
+        error_call
         and "--witness" in flag_names
         and bool({"--k-induction", "--k-induction-parallel"} & flag_names)
     )
-    race_sites_enabled = "--witness" in flag_names and (
-        selected.property == "no-data-race" or "--ub-data-race-check" in flag_names
-    )
+    race_sites_enabled = "--witness" in flag_names and data_race
     dump_only = bool({"--dump-smt-only", "--dump-ir-only"} & flag_names)
-    uses_threads_flag = (
-        selected.property == "no-data-race"
-        or "--ub-data-race-check" in flag_names
-        or "--deadlock-check" in flag_names
-    )
+    uses_threads_flag = data_race or deadlock
     return {
         "args": args,
         "clang_flags": flags,
         "forwarded": forwarded,
-        "selected_property": selected.property,
         "entry": entry_name,
         "multi_property": multi_property,
         "witness_names": witness_names,

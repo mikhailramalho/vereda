@@ -3,7 +3,7 @@
 // first if to x == 5; its selected edge must still say false. Both loop
 // directions and both nested-if outcomes occur. The do-while, concrete
 // loop and final if around reach_error have no branching waypoints.
-// RUN: --unwind 18 --no-summarize-array-loops --property unreach-call --witness -
+// RUN: --unwind 18 --no-summarize-array-loops --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: value: "false"(\n.*){2}\n +line: 28\n +column: 3\n
 // EXPECT: value: "true"(\n.*){2}\n +line: 32\n +column: 3\n
 // EXPECT: value: "false"(\n.*){2}\n +line: 32\n +column: 3\n

@@ -1,5 +1,5 @@
 // Concrete loop conditions need no branching waypoints before the violation.
-// RUN: --incremental-bmc --unlimited-k-steps --property unreach-call --witness -
+// RUN: --incremental-bmc --unlimited-k-steps --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: type: "target"
 // EXPECT-NOT: type: "branching"

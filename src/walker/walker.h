@@ -22,25 +22,33 @@ namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
 
-// Which failures count: every check, or only those of one SV-COMP
-// property. A failure that does not count ends its path, as the abort it is.
-enum class Property {
-  All,
-  NoDataRace,
-  UnreachCall, // a call to reach_error, whose body is not walked
-  NoOverflow,  // a clang sanitizer check
-  ValidFree,   // a free of a pointer no allocator returned, or already freed
-  // valid-memsafety, as far as Vereda checks it: an invalid free, an invalid
-  // dereference, and, where the program ends as for valid-memcleanup, a live
-  // heap object no pointer points to (valid-memtrack).
-  ValidMemSafety,
-  // valid-memcleanup: a heap object not freed where the program ends, at
-  // the entry function's return, at exit, _Exit or abort, or at a failed
-  // assert.
-  ValidMemCleanup,
-  // No failure: a path ends only by ending the run, and the unwinding and
-  // recursion checks say whether the bound left some run unfinished.
-  Termination,
+// Independent obligations. The predicates describe proof eligibility, not a
+// competition property: adding another obligation disables a restricted proof.
+struct CheckSelection {
+  bool runtime = true;
+  bool sanitizers = true;
+  std::string errorCall;
+  bool termination = false;
+  bool memoryEvents = false;
+  bool cleanup = false;
+  bool freeOnly = false;
+  bool races = false;
+  bool pointers = true;
+  bool leaks = false;
+  bool deadlocks = false;
+  bool pruneConstWrites = false;
+  bool errorOnly() const {
+    return errorCall == "reach_error" && !runtime && !sanitizers && !termination &&
+           !memoryEvents && !cleanup && !freeOnly && !races && !pointers && !leaks && !deadlocks;
+  }
+  bool overflowOnly() const {
+    return sanitizers && !runtime && errorCall.empty() && !termination &&
+           !memoryEvents && !cleanup && !freeOnly && !races && !pointers && !leaks && !deadlocks;
+  }
+  bool raceOnly() const {
+    return races && !runtime && !sanitizers && errorCall.empty() && !termination &&
+           !memoryEvents && !cleanup && !freeOnly && !pointers && !leaks && !deadlocks;
+  }
 };
 
 // Source properties encountered across the base and step walks. Keep
@@ -128,7 +136,7 @@ struct Options {
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable
   bool unwindingAssertions = true; // check the bound instead of assuming it
   bool forceMallocSuccess = false; // malloc never returns null
-  Property property = Property::All;
+  CheckSelection selection;
   // An "Unwinding loop" line the first time a loop reaches each iteration,
   // and past iteration 1024 only at powers of two, so that a loop walked
   // again or a long loop does not flood the output (#383). Off under
@@ -163,9 +171,10 @@ struct Options {
   // A #pragma unroll bounds its loop. Off under --incremental-bmc, whose
   // bound grows from walk to walk and a fixed one would never let it end.
   bool pragmaBounds = true;
-  // Add leak checking to Property::All; properties otherwise select their checks.
+  // Leak policy, independent of the other enabled obligations.
   bool memoryLeakCheck = false;
   bool noReachableMemoryLeak = false;
+  bool noAbnormalMemoryLeak = false;
   // Report a scanf or fscanf string of no width, which some input makes
   // overflow, unless --unlimited-scanf-check=false.
   bool unlimitedScanfCheck = true;

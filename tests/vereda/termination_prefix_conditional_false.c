@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --max-k-step 4
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // A write prefix must leave every unreached byte at its entry value.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);

@@ -6,6 +6,8 @@ import re
 import subprocess
 import sys
 
+from vereda_properties import enabled, profile_flags, verdict
+
 ERROR_EXIT = 6
 
 
@@ -28,7 +30,7 @@ PROPERTIES = {
 CHECK = re.compile(r"CHECK\(\s*init\((\w+)\(\)\)\s*,\s*LTL\((.*)\)\s*\)")
 
 def read_property(path):
-    """(entry function, the binary's --property, check flags) for an SV-COMP
+    """(entry function, property name, check flags) for an SV-COMP
     property file. Exits on a property the binary cannot check."""
     with open(path, encoding="utf-8") as f:
         checks = [CHECK.fullmatch(line.strip()) for line in f if line.strip()]
@@ -59,12 +61,21 @@ def command(argv):
     args, rest = parser.parse_known_args(argv)
     frontend = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vereda")
     if args.version:
-        return [sys.executable, frontend, "--version"]
+        return [sys.executable, frontend, "--version"], None
     if not args.property_file:
         parser.error("--property-file is required")
     entry, prop, checks = read_property(args.property_file)
+    if enabled(rest, "--memory-leak-check") or enabled(rest, "--no-reachable-memory-leak"):
+        fail("vereda: explicit leak flags require verification without a property file")
+    if enabled(rest, "--deadlock-check"):
+        fail("vereda: --deadlock-check requires verification without a property file")
+    if prop == "valid-memsafety" and not enabled(rest, "--ub-pointer-check", True):
+        fail("vereda: --ub-pointer-check=false conflicts with valid-memsafety")
+    if prop == "unreach-call" and enabled(rest, "--no-assertions"):
+        fail("vereda: --no-assertions conflicts with unreach-call")
     # The property file fixes its checks, whatever check flags come with it.
-    rest += ["--entry", entry, "--property", prop] + checks
+    rest += ["--entry", entry] + profile_flags(
+        prop, args.property_file, enabled(rest, "--ub-pointer-check", True)) + checks
     names = {a.partition("=")[0] for a in rest}
     off = {"--no-incremental-bmc", "--unwind", "--unwindsetname"}
     incremental = "--incremental-bmc" in names or not off & names
@@ -78,11 +89,23 @@ def command(argv):
         rest += ["--witness", "witness.yml"]
     if args.arch:
         rest += ["-m" + args.arch]
-    return [sys.executable, frontend] + rest
+    return [sys.executable, frontend] + rest, prop
 
 
 if __name__ == "__main__":
     try:
-        os.execv(sys.executable, command(sys.argv[1:]))
+        cmd, name = command(sys.argv[1:])
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
+        lines = []
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if line.startswith(("VERIFICATION ", "FAILED CHECK:")):
+                lines.append(line)
+        code = process.wait()
+        # The SV-COMP answer on a line of its own, as ESBMC's wrapper prints it.
+        word = verdict("".join(lines), name) if name and code in (0, 1, 2) else None
+        if word:
+            print(word, flush=True)
+        raise SystemExit(code if code >= 0 else 128 - code)
     except OSError as exc:
         fail(str(exc))

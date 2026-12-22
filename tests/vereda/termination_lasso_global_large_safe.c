@@ -1,9 +1,9 @@
-// RUN: -m32 --property termination
-// RUN: -m64 --property termination
-// RUN: -m32 --property termination --ub-uninit-check
-// RUN: -m64 --property termination --ub-uninit-check
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // Collatz from 27 ends after 111 steps, each storing to a 1 MB global. The
 // repeated-state proof must compare only the stored byte, not the whole array.
 unsigned char a[1 << 20];

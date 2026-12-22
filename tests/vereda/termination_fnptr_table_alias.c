@@ -1,4 +1,4 @@
-// RUN: --property termination --incremental-bmc --k-induction
+// RUN: --incremental-bmc --k-induction --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: call to __vereda_unknown_target
 // An integer-derived writer may alias the table even though its address
 // does not occur in the writer expression. Do not close the target set.

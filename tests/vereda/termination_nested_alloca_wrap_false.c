@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --max-k-step 2
-// RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The inner loop stops at INT_MAX without overflowing, so n becomes
 // INT_MAX - 1 and the outer loop never ends for a positive n.
 extern int __VERIFIER_nondet_int(void);

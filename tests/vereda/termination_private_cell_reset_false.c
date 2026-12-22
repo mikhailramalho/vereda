@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The store in the body resets the recurrence on every iteration.
 int main(void) {
   int *cell = __builtin_alloca(sizeof(int));

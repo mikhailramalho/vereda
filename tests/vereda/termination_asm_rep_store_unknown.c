@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // A repeated store writes memory. The walker keeps memory across an asm that
 // does not say it writes memory, as the kernel's insl does not, so the bound

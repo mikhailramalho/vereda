@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: unwinding assertion loop 0
 // Going past an asm that calls outside the program proves nothing about the

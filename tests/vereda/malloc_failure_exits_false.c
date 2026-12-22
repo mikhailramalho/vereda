@@ -1,7 +1,7 @@
 // RUN: --unwind 3
 // RUN: --unwind 3 -DALIAS
 // RUN: --unwind 3 -DNOT_BARE
-// RUN: --unwind 3 --property=valid-memcleanup -DLEAK
+// RUN: --unwind 3 -DLEAK --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 
 // A failure that does something before exiting stays possible: a

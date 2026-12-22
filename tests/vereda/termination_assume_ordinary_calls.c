@@ -1,12 +1,12 @@
-// RUN: -m32 --property termination --unwind 3 -DFORM=0
-// RUN: -m64 --property termination --unwind 3 -DFORM=0
-// RUN: -m32 --property termination --unwind 3 -DFORM=1
-// RUN: -m64 --property termination --unwind 3 -DFORM=1
-// RUN: -m32 --property termination --unwind 3 -DFORM=2
-// RUN: -m64 --property termination --unwind 3 -DFORM=2
-// RUN: -m32 --property termination --unwind 3 -DFORM=3
-// RUN: -m64 --property termination --unwind 3 -DFORM=3
-// EXPECT: ^TRUE$
+// RUN: -m32 --unwind 3 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=1 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORM=2 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=2 --termination --prune-const-writes
+// RUN: -m32 --unwind 3 -DFORM=3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 -DFORM=3 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: unsupported verifier assumption
 // Unsupported proof-copy forms retain the ordinary-call fallback.
 #if FORM == 0

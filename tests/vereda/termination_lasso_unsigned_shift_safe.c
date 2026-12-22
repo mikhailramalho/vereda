@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 4
-// RUN: -m64 --property termination --unwind 4
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 int main(void) {
   unsigned long x = 2;
   while (x != 0)

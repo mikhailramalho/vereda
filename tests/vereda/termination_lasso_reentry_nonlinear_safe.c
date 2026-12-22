@@ -1,8 +1,8 @@
-// RUN: --property termination --unwind 5
-// RUN: --property termination --max-k-step 5
-// EXPECT: ^TRUE$
+// RUN: --unwind 5 --termination --prune-const-writes
+// RUN: --max-k-step 5 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: repeated loop-header state
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // The steps 2, 3 and 7 make each inner execution finite. The nonlinear
 // update keeps the ranking shortcut from bypassing the snapshot check.
 int main(void) {

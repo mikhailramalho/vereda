@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^TRUE$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // Retaining functions in llvm.compiler.used and llvm.used must not prevent
 // either the external call before exit or the stack cell proof (#2217).
 #include <stdlib.h>

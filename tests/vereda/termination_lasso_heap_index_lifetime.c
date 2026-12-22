@@ -1,11 +1,11 @@
-// RUN: -m32 --property termination --max-k-step 9 -DRELEASE
-// RUN: -m64 --property termination --max-k-step 9 -DRELEASE
-// RUN: -m32 --property termination --max-k-step 9 -DESCAPE
-// RUN: -m64 --property termination --max-k-step 9 -DESCAPE
-// RUN: -m32 --property termination --max-k-step 9 -DUNWRITTEN
-// RUN: -m64 --property termination --max-k-step 9 -DUNWRITTEN
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: FALSE_TERMINATION
+// RUN: -m32 --max-k-step 9 -DRELEASE --termination --prune-const-writes
+// RUN: -m64 --max-k-step 9 -DRELEASE --termination --prune-const-writes
+// RUN: -m32 --max-k-step 9 -DESCAPE --termination --prune-const-writes
+// RUN: -m64 --max-k-step 9 -DESCAPE --termination --prune-const-writes
+// RUN: -m32 --max-k-step 9 -DUNWRITTEN --termination --prune-const-writes
+// RUN: -m64 --max-k-step 9 -DUNWRITTEN --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: FAILED CHECK: non-termination
 extern int __VERIFIER_nondet_int(void);
 #include <stdlib.h>
 int *escaped;

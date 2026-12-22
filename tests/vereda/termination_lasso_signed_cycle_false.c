@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 6
-// RUN: -m64 --property termination --unwind 6
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 6 --termination --prune-const-writes
+// RUN: -m64 --unwind 6 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // All three signed operations execute without overflow on the cycle.
 int main(void) {
   int x = 1;

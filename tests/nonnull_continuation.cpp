@@ -51,8 +51,11 @@ static void run(unsigned width, bool recovering, bool symbolic, bool multi,
   opts.showIterations = false;
   opts.multiProperty = multi;
   opts.pointerCheck = enabled;
-  if (filtered)
-    opts.property = walker::Property::UnreachCall;
+  if (filtered) {
+    opts.selection = {false, false, "reach_error", false, false, false, false, false, false};
+    opts.selection.pruneConstWrites = enabled;
+    opts.pointerCheck = false;
+  }
   llvm::Error error = walker::walk(*m->getFunction("main"), opts, enc, mem, checks, trace);
   assert(!error);
   if (checks.size() != expected) {

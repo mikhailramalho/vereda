@@ -21,5 +21,5 @@ int main()
 // EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
 // MODE: FUTURE
-// RUN: --property unreach-call
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // Vereda: verdict none

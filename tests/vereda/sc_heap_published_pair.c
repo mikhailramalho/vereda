@@ -1,6 +1,6 @@
-// RUN: -m32 --property no-data-race
-// RUN: -m64 --property no-data-race
-// EXPECT: ^TRUE$
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // Distinct global pointer slots publish two separate heap locks.
 #include <pthread.h>
 #include <stdlib.h>

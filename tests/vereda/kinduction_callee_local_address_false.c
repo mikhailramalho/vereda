@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: -m32 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // The callee leaves its local's address in an integer global. Native calls
 // can reuse that address. The step must admit the repeated physical address
 // while keeping the two objects' identities and lifetimes separate. The exact

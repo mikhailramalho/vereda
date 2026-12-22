@@ -1,5 +1,5 @@
-// RUN: -m32 --property=valid-memcleanup --max-k-step=1
-// RUN: -m64 --property=valid-memcleanup --max-k-step=1
+// RUN: -m32 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m64 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: Memory safety follows
 #include <stdlib.h>

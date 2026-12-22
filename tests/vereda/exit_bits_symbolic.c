@@ -1,5 +1,5 @@
 // A symbolic exit can violate a mask that holds for all earlier exits.
-// RUN: --incremental-bmc --k-step 2 --max-k-step 129 --property unreach-call
+// RUN: --incremental-bmc --k-step 2 --max-k-step 129 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);

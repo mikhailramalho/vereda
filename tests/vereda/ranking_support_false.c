@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --max-k-step 4
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 int main(void) {
   long step = 1, x = 100;
   while (x > 0) {

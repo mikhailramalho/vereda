@@ -1,5 +1,5 @@
-; RUN: --property termination --unwind 2
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 2 --termination --prune-const-writes
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Modulo addition preserves oddness, but signed overflow produces poison.
 ; A candidate collected on the unchecked copy is never a proof.
 define i32 @main() {

@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // The asm passes spin to atexit by name in its text, where no IR use shows
 // the address taken; exit then runs spin, which never ends (#1388). ir

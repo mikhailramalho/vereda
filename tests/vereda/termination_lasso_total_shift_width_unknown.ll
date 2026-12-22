@@ -1,7 +1,7 @@
-; RUN: --property termination --unwind 4
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 4 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; The discarded result tests the audit before IR preparation erases it.
 define i32 @main() {
 entry:

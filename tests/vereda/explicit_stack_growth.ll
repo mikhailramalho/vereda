@@ -1,6 +1,6 @@
 ; From #1790
-; RUN: --property unreach-call
-; EXPECT: ^FALSE_REACH$
+; RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+; EXPECT: ^FAILED CHECK: assertion$
 ; Equal arguments and globals do not mean equal stacks.
 declare i32 @__VERIFIER_nondet_uint()
 declare void @reach_error()

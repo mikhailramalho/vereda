@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // The symbol an asm calls may be a label of another asm, even one in a
 // function no call reaches, here a loop: refused (#1388).

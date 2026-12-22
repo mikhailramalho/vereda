@@ -1,8 +1,8 @@
-; RUN: -m32 --property termination --unwind 6
-; RUN: -m64 --property termination --unwind 6
+; RUN: -m32 --unwind 6 --termination --prune-const-writes
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
 ; EXPECT: A linear ranking bounds every continuing iteration
-; EXPECT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; EXPECT: ^VERIFICATION SUCCESSFUL$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; The same program as termination_lasso_flag_safe.ll before it gained a
 ; callee write: @gate stays 0 through @slot, so the memory signs of the
 ; ranking synthesis prove termination without the repeated-state query.

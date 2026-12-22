@@ -9,6 +9,7 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 parser = argparse.ArgumentParser()
@@ -22,6 +23,9 @@ args = parser.parse_args()
 frontend, binary, clang = (str(p.resolve()) for p in
                            (args.frontend, args.binary, args.clang))
 native_clang = str((args.native_clang or args.clang).resolve())
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+UNREACH_CALL = str(Path(__file__).resolve().parent / "vereda/properties/unreach-call.prp")
 fixtures = Path(__file__).parent / "vereda"
 scratch = Path(binary).parent / "scratch"
 scratch.mkdir(exist_ok=True)
@@ -44,7 +48,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
             witness = root / "witness.yml"
             result = run(["python3", frontend, "--bin", binary, "--clang", clang,
                           f"-m{width}", str(fixture.resolve()), "--k-induction",
-                          "--max-k-step", "4", "--property", "unreach-call",
+                          "--max-k-step", "4", *profile_flags("unreach-call", UNREACH_CALL),
                           "--witness", str(witness)], cwd=root, preexec_fn=verifier_limit)
             assert result.returncode == (0 if safe else 1), result.stdout + result.stderr
             text = fixture.read_text()

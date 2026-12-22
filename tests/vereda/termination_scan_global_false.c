@@ -1,9 +1,9 @@
 // From #1780
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT-NOT: ^TRUE$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The hit path leaves i unchanged and fails to set the exit flag.
 int target = 2;
 int main(void) {

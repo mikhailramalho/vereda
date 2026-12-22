@@ -6,6 +6,8 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 flag = "--ub-count-zero-check"
 
@@ -72,7 +74,7 @@ int main(void) {
     check(command + [str(source), flag], 0, "VERIFICATION SUCCESSFUL")
     for prop in ("unreach-call", "no-overflow"):
         source.write_text("int main(void) { int unused = __builtin_ctz(0); }\n")
-        check(command + [str(source), flag, "--property", prop], 0, "VERIFICATION SUCCESSFUL")
+        check(command + [str(source), flag, *profile_flags(prop)], 0, "VERIFICATION SUCCESSFUL")
     source.write_text("int main(void) { __builtin_assume(0); }\n")
     check(command + [str(source), flag], 0, "VERIFICATION SUCCESSFUL")
     source.write_text("int main(void) { int a[1024]; int d = 1; "
@@ -147,7 +149,7 @@ int main(void) {
  if (x == 0) reach_error();
 }
 ''')
-    out = check(command + [str(source), flag, "--property", "unreach-call"],
+    out = check(command + [str(source), flag, *profile_flags("unreach-call")],
                 1, "VERIFICATION FAILED")
     assert "clz/ctz of zero" not in out, out
     source.write_text('''extern unsigned __VERIFIER_nondet_uint(void);
@@ -157,7 +159,7 @@ int main(void) {
  if (x == 0) { int n = 2147483647; n += 1; }
 }
 ''')
-    check(command + [str(source), flag, "--property", "no-overflow", "--ub-signed-overflow-check"],
+    check(command + [str(source), flag, *profile_flags("no-overflow"), "--ub-signed-overflow-check"],
           1, "VERIFICATION FAILED")
     ir.write_text('''declare i32 @llvm.cttz.i32(i32, i1 immarg)
 declare void @reach_error()
@@ -177,7 +179,7 @@ done:
     for prop in ("unreach-call", "no-overflow"):
         if prop == "no-overflow":
             ir.write_text(ir.read_text().replace(" call void @reach_error()\n", ""))
-        check([binary, str(ir), flag, "--property", prop], 1, "VERIFICATION FAILED")
+        check([binary, str(ir), flag, *profile_flags(prop)], 1, "VERIFICATION FAILED")
 
     # An assumption can stop a loop before completion; it is not a checked exit.
     source.write_text('''extern void reach_error(void);

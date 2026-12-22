@@ -1,8 +1,8 @@
 // NATIVE: BLOCK
 // RUN: -m32 --deadlock-check
 // RUN: -m64 --deadlock-check
-// RUN: -m32 --property=termination
-// RUN: -m64 --property=termination
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <pthread.h>
 pthread_mutex_t m;

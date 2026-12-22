@@ -1,7 +1,7 @@
-// RUN: -m32 -DKIND=0 --property=valid-memcleanup
-// RUN: -m64 -DKIND=0 --property=valid-memcleanup
-// RUN: -m32 -DKIND=1 --property=valid-memcleanup
-// RUN: -m64 -DKIND=1 --property=valid-memcleanup
+// RUN: -m32 -DKIND=0 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m64 -DKIND=0 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m32 -DKIND=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m64 -DKIND=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <err.h>
 #include <stdlib.h>

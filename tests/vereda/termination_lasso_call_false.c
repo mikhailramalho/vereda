@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
 // RUN: -m32 --property-file %S/properties/termination.prp --incremental-bmc
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // A reactive machine (the shape of eca-rers2012): the loop is in main, the
 // state in globals only step writes. Input 3 ends the run through exit and
 // an input out of range through return, but alternating 1 and 2 repeats the

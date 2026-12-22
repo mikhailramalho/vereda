@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^(TRUE|UNKNOWN)$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^(VERIFICATION SUCCESSFUL|(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding))$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // Uses only operations admitted by #1037. Equal inner phis across
 // activations omit y, which is an outer-loop live-in to the inner guard.
 extern unsigned __VERIFIER_nondet_uint(void);

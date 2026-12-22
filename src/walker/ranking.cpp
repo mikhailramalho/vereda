@@ -1247,7 +1247,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   Trace trace;
   std::vector<Transition> relations;
   Options opts = options;
-  opts.property = Property::Termination;
+  opts.selection = {false, false, "", true};
   // Never discard a path on the strength of a failed memory check.
   opts.pointerCheck = false;
   opts.unwind = 1;

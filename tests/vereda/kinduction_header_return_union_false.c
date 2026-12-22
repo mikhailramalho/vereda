@@ -1,6 +1,6 @@
-// RUN: -m32 --k-induction --max-k-step 10 --property unreach-call
-// RUN: -m64 --k-induction --max-k-step 10 --property unreach-call
-// EXPECT: ^FALSE_REACH$
+// RUN: -m32 --k-induction --max-k-step 10 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 10 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// EXPECT: ^FAILED CHECK: assertion$
 // Ignoring one of the helper's return values would leave b untouched
 // in the header before the check. The write occurs several visits earlier.
 extern void reach_error(void);

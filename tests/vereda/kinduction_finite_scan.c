@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --incremental-bmc --k-induction --max-k-step 2050
-// RUN: -m64 --property unreach-call --incremental-bmc --k-induction --max-k-step 2050
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 2050 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 2050 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Deferring inductive step while finite base unwinding remains
 // EXPECT: Proved by base case
 // EXPECT: ^VERIFICATION SUCCESSFUL$

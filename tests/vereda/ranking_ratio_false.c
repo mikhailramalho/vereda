@@ -1,8 +1,8 @@
 // From #1774
-// RUN: -m32 --property termination --max-k-step 5
-// RUN: -m64 --property termination --max-k-step 5
+// RUN: -m32 --max-k-step 5 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 5 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 extern int __VERIFIER_nondet_int(void);
 // Alternating choices restore both counters.
 int main(void) {

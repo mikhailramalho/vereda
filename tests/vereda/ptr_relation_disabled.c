@@ -4,8 +4,8 @@
 // which none counts it.
 // RUN: --ub-pointer-relation-check=false
 // RUN: --ub-pointer-check=false
-// RUN: --property valid-memsafety
-// RUN: --property unreach-call
+// RUN: --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: same-object
 extern void __VERIFIER_assert(int);

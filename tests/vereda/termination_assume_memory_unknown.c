@@ -1,15 +1,15 @@
-// RUN: -m32 --property termination --unwind 1 -DFORM=0
-// RUN: -m64 --property termination --unwind 1 -DFORM=0
-// RUN: -m32 --property termination --unwind 1 -DFORM=1
-// RUN: -m64 --property termination --unwind 1 -DFORM=1
-// RUN: -m32 --property termination --unwind 1 -DFORM=2
-// RUN: -m64 --property termination --unwind 1 -DFORM=2
-// RUN: -m32 --property termination --unwind 1 -DFORM=3
-// RUN: -m64 --property termination --unwind 1 -DFORM=3
-// RUN: -m32 --property termination --unwind 1 -DFORM=4
-// RUN: -m64 --property termination --unwind 1 -DFORM=4
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Defined unsigned cycles: the three near-miss Boolean forms admit n=3,
 // an odd bound is unreachable in steps of two, and a mutable memory bound
 // cannot be replaced by its earlier assumed value.

@@ -1,9 +1,9 @@
 // An MMIO write lowered from inline asm checks its pointer as a C write
 // does: a freed object is an invalid dereference (#2225).
-// RUN: -m32 --property valid-memsafety
-// RUN: -m64 --property valid-memsafety
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_DEREF$
+// EXPECT: ^FAILED CHECK: (?!unwinding|memory-leak|invalid-pointer-freed|free-non|invalidated-dynamic-object-freed).+$
 #include <stdlib.h>
 
 static void writel(unsigned val, volatile void *addr) {

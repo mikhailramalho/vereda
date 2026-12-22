@@ -1,5 +1,5 @@
-// RUN: --property no-data-race
-// EXPECT: ^TRUE$
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <pthread.h>
 #include <stdio.h>
 static int shared = 7;

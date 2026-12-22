@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --property unreach-call --max-k-step 3
-// RUN: -m64 --k-induction --property unreach-call --max-k-step 3
+// RUN: -m32 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // The output model's volatile string read contributes no loop writes.

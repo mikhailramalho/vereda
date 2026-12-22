@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 6
-; RUN: -m64 --property termination --unwind 6
+; RUN: -m32 --unwind 6 --termination --prune-const-writes
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
 ; EXPECT: repeated loop-header state
-; EXPECT: ^FALSE_TERMINATION$
+; EXPECT: ^FAILED CHECK: non-termination$
 ; Both reads and writes are exactly the width of this flag.
 @flag = global i1 true, align 1
 define i32 @main() {

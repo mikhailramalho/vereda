@@ -31,11 +31,10 @@ Supported today:
 
 - Properties: reachability of `reach_error`/`__VERIFIER_error`/`__assert_fail`,
   `__VERIFIER_assert`, plus unwinding and recursion assertions that check the
-  bound was enough. With `--property-file`, one SV-COMP property: unreach-call,
-  no-data-race under sequential consistency, no-overflow through clang's
-  signed-overflow sanitizer, or termination, shown
-  when SCEV bounds every loop and nothing recurses, or when the bound unwinds
-  every loop and recursion (never FALSE).
+  bound was enough. The wrapper selects SV-COMP property files for unreach-call,
+  no-overflow, termination, valid-memsafety, valid-memcleanup and no-data-race.
+  Termination can be proved by ranking or complete unwinding and refuted by
+  a checked non-terminating execution.
 - SV-COMP's `__VERIFIER_nondet_*` and `__VERIFIER_assume`, and `abort`/`exit`.
 - Stack allocations and VLAs above the target's `PTRDIFF_MAX` are reported as
   `alloca: size exceeds PTRDIFF_MAX`; exactly the limit remains valid.
@@ -108,7 +107,7 @@ short commit hash; builds without Git metadata report `commit unknown`.
 
 `vereda` takes C (`.c`, `.i`), Rust (`.rs`) or IR (`.ll`, `.bc`) inputs and its own
 flags (`--clang`, `--rustc`, `--bin`, `-m32`/`-m64`, `-I`, `-D`, `--keep-ir`,
-`--property-file`, `-v`, and the checks it compiles in with clang's
+`-v`, and the checks it compiles in with clang's
 sanitizers: `--ub-signed-overflow-check`, `--unsigned-overflow-check`,
 `--ub-shift-check`, `--overflow-check` for both overflow checks, and
 `--ub-checks`), and forwards everything else to the binary. Each check flag
@@ -159,23 +158,34 @@ The main verifier flags:
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |
-| `--witness FILE` | Write a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
+| `--witness FILE` | Write a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and with `--witness-specification` a successful answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
-| `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda-wrapper.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
+| `--error-call NAME` | Fail at a call to NAME without walking its body |
+| `--termination` | Select termination analysis |
+| `--memory-cleanup-check` | Check all live allocations at program end |
+| `--runtime-checks=false` | Disable modeled runtime preconditions; individual UB flags select instrumentation |
+| `--sanitizer-checks=false` | Disable compiled arithmetic sanitizer failures |
+| `--invalid-free-check` | Check frees independently of dereferences |
+| `--memory-event-checks` | Check memory obligations against completed thread events |
+| `--no-abnormal-memory-leak` | Exclude abnormal exits from unreachable leak checking |
+| `--witness-specification FILE` | The SV-COMP property file whose CHECK lines the witness names; with it, a proof writes a correctness witness |
+| `--witness-invariants=false` | Leave source loop invariants out of correctness witnesses |
+| `--violation-witness=false` | Write no violation witness |
+| `--prune-const-writes` | End a path that writes into a constant object instead of reporting it |
 | `--force-malloc-success` | `malloc` never returns null |
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |
 | `--ub-pointer-check` | Check writes into string literals and const objects, and invalid frees (default on; `=false` disables) |
-| `--ub-pointer-relation-check` | Check that `<`, `<=`, `>` and `>=` on C pointers compare pointers into one object or one past its end, ESBMC's `same-object-violation`; made only with `--ub-pointer-check` and without `--property` (default on; `=false` disables, as ESBMC's `--no-pointer-relation-check`) |
-| `--ub-div-by-zero-check` | Check integer division/remainder by zero (default on for C and IR inputs unless `--property` is given; `=false` disables) |
+| `--ub-pointer-relation-check` | Check that `<`, `<=`, `>` and `>=` on C pointers compare pointers into one object or one past its end, ESBMC's `same-object-violation`; made only with `--ub-pointer-check` (default on; `=false` disables, as ESBMC's `--no-pointer-relation-check`) |
+| `--ub-div-by-zero-check` | Check integer division/remainder by zero (default on for C and IR inputs; `=false` disables) |
 | `--ub-count-zero-check` | Check undefined zero arguments to `clz`/`ctz` builtins and LLVM count intrinsics; defined-zero variants remain valid (opt-in) |
 | `--ub-float-cast-overflow-check` | Check out-of-range floating-point to integer conversions (opt-in) |
 | `--ub-alignment-check` | Check alignment of typed memory accesses (opt-in) |
 | `--ub-uninit-check` | Check reads of uninitialised local values and memory (opt-in) |
 | `--ub-signed-overflow-check`, `--unsigned-overflow-check`, `--ub-shift-check`, `--overflow-check` | On IR input, `=false` leaves out the sanitizer traps of that kind compiled into the IR, and a branch that also checks a kind still on keeps its trap; `--overflow-check` stands for both overflow flags, and the later flag decides. With none of them every trap is checked |
 | `--memory-leak-check` | Request leak checking; currently errors because it is not implemented |
-| `--ub-data-race-check` | Check for conflicting concurrent shared accesses under sequential consistency. Use `--property no-data-race` or the SV-COMP property file to select only races (`FALSE_DATARACE`). |
-| `--deadlock-check` | Check global deadlock for finite SC programs with mutexes and joins under `--property all`. Enabled threads prevent deadlock. Other synchronization and atomic regions give UNKNOWN. |
+| `--ub-data-race-check` | Check for conflicting concurrent shared accesses under sequential consistency. The SV-COMP wrapper selects only races and prints `FALSE_DATARACE`. |
+| `--deadlock-check` | Check global deadlock for finite SC programs with mutexes and joins. Enabled threads prevent deadlock. Other synchronization and atomic regions give UNKNOWN. |
 | `--vla-size-check` | Report zero or negative VLA dimensions (undefined behaviour), and stack allocations above `PTRDIFF_MAX` (an implementation limit; their paths still end at the allocation). Default on under standard checks; `=false` disables both. |
 | `--unlimited-scanf-check` | Report a `%s` or `%[` of no width that `scanf` or `fscanf` reads, since some input overflows any object (default on; `=false` disables) |
 | `--solver bitwuzla\|z3\|cvc5` | SMT solver |
@@ -188,19 +198,20 @@ The main verifier flags:
 Assertions, the current pointer checks, integer division/remainder-by-zero checks,
 and unwinding checks are enabled by default. The pointer checks include ESBMC's
 checks on `free` and `realloc`: a pointer made from an integer, one into a
-non-heap object or into the middle of a heap object, and a second free. General
-pointer bounds and lifetime checks are not implemented yet. Signed overflow, unsigned overflow
-and shift checks are opt-in through the frontend flags above; existing Rust
-overflow and bounds panics remain program failures. Leak, race and deadlock flags
-are disabled by default and the binary rejects an enabled request with error
-exit code 6, before loading the input. `--no-assertions` conflicts with an
-unreach-call property request, `--ub-pointer-check=false` with valid-free, `--no-unwinding-assertions` with termination. A selected property reports only its own failures.
+non-heap object or into the middle of a heap object, and a second free. Pointer
+bounds and lifetime checks are part of pointer checking. Signed overflow,
+unsigned overflow and shift instrumentation are opt-in through the frontend
+flags above; existing Rust overflow and bounds panics remain program failures.
+Leak, race and deadlock flags are disabled by default. Unsupported program
+shapes produce UNKNOWN. Termination is a separate mode and conflicts with
+safety-check requests and `--no-unwinding-assertions`. The wrapper selects the
+check set for a property file; the binary has no property selector.
 An `[INFO] Checks:` line before the walk names the checks the run counts,
 each after the flag that controls it: `assertions`, `unwinding-assertions`,
 `pointer`, `div-by-zero` and `vla-size` by default, then the opt-in ones given
 (`signed-overflow`, `unsigned-overflow`, `shift`, `float-cast-overflow`,
-`count-zero`, `alignment`, `uninit`); under `--property`, `reach-error` or
-`valid-free` and the property's own checks. Run on IR directly, the binary
+`count-zero`, `alignment`, `uninit`); for selected check flags, `reach-error` or
+`valid-free` and the selected memory checks. Run on IR directly, the binary
 also lists the sanitizer checks whose traps the IR holds.
 
 The run ends with a counterexample for each violation, a results list and
@@ -269,7 +280,7 @@ The repository root executable `vereda` compiles C and Rust and invokes
 `vereda-bin` (in the build directory, or beside the installed script).
 `vereda-wrapper.py -p property.prp --arch 64 task.c` supplies the SV-COMP
 property, entry point, witness and incremental bound schedule. Explicit
-Vereda flags can override the schedule. Property selection with
-`vereda --property no-overflow` enables signed overflow and shift
-instrumentation when no check flag is supplied. Public help shows frontend
+Vereda flags can override the schedule. For no-overflow, the wrapper requests
+signed overflow and shift instrumentation. It maps property files to general
+flags and converts generic results back to SV-COMP verdict words. Public help shows frontend
 flags followed by the Vereda option category; hidden help exposes LLVM options.

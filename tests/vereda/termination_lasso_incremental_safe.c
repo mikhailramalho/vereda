@@ -1,6 +1,6 @@
-// RUN: --property termination --incremental-bmc
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: --incremental-bmc --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 int main(void) {
   unsigned x = 1;
   while (x) {

@@ -1,6 +1,6 @@
-// RUN: -DCASE=1 --property termination
-// RUN: -DCASE=2 --property termination
-// RUN: -DCASE=3 --property termination
+// RUN: -DCASE=1 --termination --prune-const-writes
+// RUN: -DCASE=2 --termination --prune-const-writes
+// RUN: -DCASE=3 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: call to __vereda_unknown_target
 // A function pointer parameter that may hold something else than a function
 // passed by a direct call keeps the unknown target, which termination

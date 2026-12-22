@@ -1,7 +1,7 @@
-// RUN: -m64 --ub-signed-overflow-check --property no-overflow --unwind 1
-// RUN: -m32 --ub-signed-overflow-check --property no-overflow --unwind 1
-// RUN: -m64 -DOVER_THRESHOLD --ub-signed-overflow-check --property no-overflow --unwind 1
-// RUN: -m32 -DOVER_THRESHOLD --ub-signed-overflow-check --property no-overflow --unwind 1
+// RUN: -m64 --ub-signed-overflow-check --unwind 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: -m32 --ub-signed-overflow-check --unwind 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: -m64 -DOVER_THRESHOLD --ub-signed-overflow-check --unwind 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: -m32 -DOVER_THRESHOLD --ub-signed-overflow-check --unwind 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <limits.h>
 extern int __VERIFIER_nondet_int(void);
