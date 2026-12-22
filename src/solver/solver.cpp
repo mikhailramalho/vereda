@@ -701,10 +701,10 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
     bool usedChain = t.hasDeferredFreeOrder();
     // Try the earliest claim before bit-blasting the whole phase. On a
     // retained walk solver a temporary assumption keeps useful clauses.
-    // Under incremental BMC any open loop cut only raises the bound, and
-    // the earliest is the one the search below would report, so probe it
-    // on a fresh solver too: the disjunction bit-blasts the cones of later
-    // cuts (list traversals over the heap) that this answer never needs.
+    // For loop cuts the earliest is the one the search below would report,
+    // in every mode, so probe it on a fresh solver too: the disjunction
+    // bit-blasts the cones of later cuts (list traversals over the heap)
+    // that this answer never needs.
     auto probeFirst = [&]() -> camada::CheckResult {
       if (!usedChain)
         return encode::checked(s, s.checkSatAssuming({groups.front().expr}));
@@ -735,8 +735,7 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
       // usedChain is now false. Keep it out of the UNSAT reuse below.
       return camada::CheckResult::UNKNOWN;
     };
-    if (!all && groups.size() > 1 &&
-        (unwinding() ? incrementalBMC : t.hasPreservedQueryState())) {
+    if (!all && groups.size() > 1 && (unwinding() || t.hasPreservedQueryState())) {
       camada::CheckResult probed = probeFirst();
       if (probed == camada::CheckResult::SAT) {
         *solverUsed = true;

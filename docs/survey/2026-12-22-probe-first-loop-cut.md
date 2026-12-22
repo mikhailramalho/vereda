@@ -22,16 +22,22 @@ incremental BMC any open cut only raises the bound.
 ## Change
 
 `solveAsserted` already probes the earliest claim alone before asserting the
-whole phase, but only for program checks on a retained walk solver. Under
-incremental BMC the unwinding phases now probe too, on any solver. A
+whole phase, but only for program checks on a retained walk solver. The
+unwinding phases now probe too, on any solver: the base case of incremental
+BMC and k-induction, the inductive step and plain BMC alike. A
 satisfiable probe is exactly the claim the binary search over the
 disjunction reports (the lowest-index failing group), so the verdict, the
 statuses and the bound schedule are unchanged. An unsatisfiable probe proves
 the first claim and asserts its negation before the disjunction of the rest,
 the same path the program-check probe takes; under a deferred chain order
 the existing probe logic (renew, conclusive only on SAT) applies unchanged.
-Plain BMC keeps the disjunction, since there a cut usually holds and the
-probe would be an extra query.
+Where the first cut holds, the probe is one extra query on a smaller formula
+before the disjunction of the rest. The first version limited the probe to
+incremental BMC; a second pass widened it, since the argument above does not
+depend on the mode. On ten uthash tasks under the nightly options (no-overflow,
+memcleanup, memsafety and unreach-call) the verdicts and bounds matched the
+first version within one bound (BER and FNV test2-2 reached 31 instead of 29).
+The two IR trackers kept their verdicts, with instruction counts within 0.07%.
 
 ## Measurements
 
