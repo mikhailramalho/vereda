@@ -6220,16 +6220,6 @@ static void keepAddressCompares(Module &m, bool keep) {
     }
     return false;
   };
-  // Whether a call that may free memory can run after from and before to.
-  auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
-    for (Instruction &i : instructions(*to->getFunction())) {
-      auto *c = dyn_cast<CallBase>(&i);
-      if (c && !isa<IntrinsicInst>(c) && !reportsOnly(c) && !c->hasFnAttr(Attribute::NoFree) &&
-          isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to))
-        return true;
-    }
-    return false;
-  };
   // A difference of two fixed offsets from the same SSA pointer cannot
   // reveal its address. The base cancels modulo the pointer width, even
   // after a wrapping GEP. A wider conversion could expose that wrap.
@@ -6281,6 +6271,23 @@ static void keepAddressCompares(Module &m, bool keep) {
           }
         }
     }
+    // Index candidate calls only if a rebuilt pointer needs a lifetime check.
+    std::optional<SmallVector<CallBase *>> mayFree;
+    auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
+      if (!mayFree) {
+        mayFree.emplace();
+        for (Instruction &i : instructions(f))
+          if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c) && !reportsOnly(c) &&
+              !c->hasFnAttr(Attribute::NoFree))
+            mayFree->push_back(c);
+      }
+      return any_of(*mayFree, [&](CallBase *c) {
+        return isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to);
+      });
+    };
+    // Every reached node in a single-source, PHI-free walk has the same
+    // source. Reuse it when another comparison shares part of the expression.
+    DenseMap<Value *, PtrToIntInst *> single;
     for (User *u : compares) {
       work.assign(u->op_begin(), u->op_end());
       SmallPtrSet<Value *, 16> seen;
@@ -6290,13 +6297,18 @@ static void keepAddressCompares(Module &m, bool keep) {
         Value *v = work.pop_back_val();
         if (!reached.contains(v) || !seen.insert(v).second)
           continue;
-        if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
+        if (auto *source = single.lookup(v)) {
+          from.insert(source);
+        } else if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
           from.insert(pi);
         } else {
           phi |= isa<PHINode>(v);
           append_range(work, cast<Instruction>(v)->operands());
         }
       }
+      if (from.size() == 1 && !phi)
+        for (Value *v : seen)
+          single.try_emplace(v, from.front());
       if (from.size() > 1 || phi ||
           (rebuilt.contains(u) && any_of(from, [&](PtrToIntInst *pi) {
              return mayFreeBetween(pi, cast<Instruction>(u));
