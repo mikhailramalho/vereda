@@ -1757,8 +1757,13 @@ void Encoder::encode(Instruction &inst) {
         bind(&inst, assuming(r));
         return;
       }
-      a = mem.address(a);
-      b = mem.address(b);
+      if (!cmp->isSigned() && mem.offsetsPreserveOrder(a, b)) {
+        a = mem.offset(a);
+        b = mem.offset(b);
+      } else {
+        a = mem.address(a);
+        b = mem.address(b);
+      }
     }
     // A distance of at least c + 1 bytes exceeds the constant c.
     auto exceeds = [&](Term d, Term c) {

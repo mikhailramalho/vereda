@@ -1034,6 +1034,28 @@ Term Memory::address(Term p) {
   return t.add(base(object(p)), offset(p));
 }
 
+bool Memory::offsetsPreserveOrder(Term p, Term q) {
+  Term owner = object(p);
+  const APInt *id = t.constant(owner);
+  if (!id || id->isZero() || id->uge(objects.size()) || object(q) != owner ||
+      decodedAddresses.count(p.id()) || decodedAddresses.count(q.id()))
+    return false;
+  // Layout forbids wrap through one past the end, but only when the
+  // object exists. Outside that interval addition can reverse the order.
+  const Object &o = objects[id->getZExtValue()];
+  if (!t.isTrue(o.exists))
+    return false;
+  auto size = t.range(o.size);
+  auto within = [&](Term x) {
+    auto off = t.range(offset(x));
+    return off && off->hi <= size->lo;
+  };
+  if (!size || !within(p) || !within(q))
+    return false;
+  ensureLayout(id->getZExtValue());
+  return true;
+}
+
 Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &memo) {
   auto leaf = [&](Term at) {
     const APInt *id = t.constant(object(at));
