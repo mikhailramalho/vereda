@@ -27,12 +27,15 @@ OPEN = {
 }
 
 functions = {}  # name -> (return type, parameter declarations)
-with open(os.path.join(root, 'models', 'math.c')) as f:
-    for ret, name, params in re.findall(
-            r'^((?:long double|double|float|int|long long|long)\s*)(\w+)\s*\(([^)]*)\)\s*\{',
-            f.read(), re.M):
-        functions[name] = (ret.strip(), [p.strip() for p in params.split(',')]
-                           if params.strip() != 'void' else [])
+# Expand the precision families before collecting their public signatures.
+source = subprocess.check_output(
+    [clang, '-E', '-P', '-include', os.path.join(root, 'models', 'prelude.h'),
+     os.path.join(root, 'models', 'math.c')], text=True)
+for ret, name, params in re.findall(
+        r'^((?:long double|double|float|int|long long|long)\s*)(\w+)\s*\(([^)]*)\)\s*\{',
+        source, re.M):
+    functions[name] = (ret.strip(), [p.strip() for p in params.split(',')]
+                       if params.strip() != 'void' else [])
 with open(os.path.join(root, 'src', 'ir', 'load.cpp')) as f:
     lowered = re.findall(r'\{"(\w+)", Intrinsic::\w+\}', f.read()) + ['fmod']
 assert lowered, 'libmToIntrinsics table not found'
