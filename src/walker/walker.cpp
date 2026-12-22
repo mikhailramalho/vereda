@@ -11611,9 +11611,25 @@ private:
       if (auto *load = dyn_cast<LoadInst>(&inst))
         return load->isSimple() && load->getType()->isIntegerTy() && liveHistory(inst) &&
                historicalExtent(load->getPointerOperand()).has_value();
-      if (auto *store = dyn_cast<StoreInst>(&inst))
-        return store->isSimple() && store->getValueOperand()->getType()->isIntegerTy() &&
-               liveHistory(inst) && historicalExtent(store->getPointerOperand()).has_value();
+      if (auto *store = dyn_cast<StoreInst>(&inst)) {
+        if (!store->isSimple() || !liveHistory(inst) ||
+            !historicalExtent(store->getPointerOperand()))
+          return false;
+        Value *value = store->getValueOperand();
+        if (value->getType()->isIntegerTy())
+          return true;
+        // The destination can be a live historical generation. The stored
+        // pointer itself must not need a generation-specific identity.
+        if (!value->getType()->isPointerTy() || value->getType()->getPointerAddressSpace() ||
+            store->getPointerAddressSpace() || summary || opts.uninitCheck)
+          return false;
+        if (isa<ConstantPointerNull, GlobalValue>(value))
+          return true;
+        if (isa<Constant>(value))
+          return false;
+        Term v = std::as_const(enc).bound(value);
+        return v && t.isFalse(mem.historical(v));
+      }
       if (auto *call = dyn_cast<CallBase>(&inst)) {
         auto *fn = call->getCalledFunction();
         if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
@@ -16168,6 +16184,11 @@ private:
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
+      // A strong update to a site row would also update every other
+      // generation at that site. Preserve the concrete arm and forget
+      // historical bytes and provenance, including overlapping aliases.
+      if (opts.induction && liveHistory(inst) && !t.isFalse(mem.historical(p)))
+        mem.havocHistory(st, historyPartitions(w->getPointerOperand()));
       if (summary && !accesses && !unchanged) {
         // All stores target the same cell. On each path the last store
         // wins. If none ran, the lambda keeps the original element.
