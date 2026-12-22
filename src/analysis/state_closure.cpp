@@ -47,10 +47,61 @@ struct Fact {
   auto operator<=>(const Fact &) const = default;
 };
 using Values = DenseMap<Value *, Fact>;
+constexpr size_t MaxSavedFacts = 500000;
+
+// Forks share a prefix. A null value starts a fresh invocation. Later
+// restrictions on any affine copy update that invocation only. The log is
+// outside the closure key and has no bearing on coverage or a proof.
+struct InputLog {
+  struct Entry {
+    size_t parent;
+    CallInst *site;
+    ConstantInt *value;
+  };
+  std::vector<Entry> entries;
+
+  void recover(size_t index, unsigned visits, ClosurePath &out) const {
+    ClosurePath path;
+    path.visits = visits;
+    DenseMap<CallInst *, ConstantInt *> values;
+    while (index) {
+      auto [parent, site, value] = entries[index - 1];
+      if (value)
+        values.try_emplace(site, value);
+      else {
+        auto *input = values.lookup(site);
+        if (!input)
+          input = ConstantInt::get(cast<IntegerType>(site->getType()), 0);
+        path.inputs.emplace_back(site, input);
+        values.erase(site);
+      }
+      index = parent;
+    }
+    std::reverse(path.inputs.begin(), path.inputs.end());
+    out = std::move(path);
+  }
+};
+
 struct State {
   Instruction *pc;
   Values globals, locals;
   std::vector<std::pair<CallInst *, Values>> stack;
+
+  InputLog *log;
+  size_t history = 0;
+  unsigned visits = 0;
+
+  void record(CallInst *site, ConstantInt *value) {
+    if (!log)
+      return;
+    // Limit optional replay storage independently of the proof.
+    if (log->entries.size() >= MaxSavedFacts) {
+      log = nullptr;
+      return;
+    }
+    log->entries.push_back({history, site, value});
+    history = log->entries.size();
+  }
 
   Fact read(Value *v) const {
     if (auto *c = dyn_cast<ConstantInt>(v))
@@ -82,6 +133,8 @@ struct State {
       f = next;
     };
     if (source.input) {
+      if (auto *site = dyn_cast<CallInst>(source.input))
+        record(site, ConstantInt::get(v->getContext(), narrowed.getLower() - source.offset->getValue()));
       for (auto &item : globals)
         restrict(item.second);
       for (auto &item : locals)
@@ -109,6 +162,7 @@ struct State {
     forget(locals);
     for (auto &frame : stack)
       forget(frame.second);
+    record(call, nullptr);
     locals[call] = Fact(ConstantInt::get(cast<IntegerType>(call->getType()), 0), call);
   }
 
@@ -343,9 +397,11 @@ bool scalar(GlobalVariable *g, Type *t) {
          t->getIntegerBitWidth() % 8 == 0;
 }
 
-bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracted) {
+bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracted,
+             ClosurePath &path) {
   Module &m = *entry.getParent();
-  State initial{&entry.getEntryBlock().front(), Values(), Values(), {}};
+  InputLog log;
+  State initial{&entry.getEntryBlock().front(), Values(), Values(), {}, &log};
   unsigned mutableScalars = 0;
   for (auto &g : m.globals())
     if (scalar(&g, g.getValueType())) {
@@ -439,6 +495,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         return false;
       if (headers.contains(i->getParent()) &&
           i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
+        ++s.visits;
         // Only arguments, incoming phis and dominating definitions
         // can still be live from the previous iteration.
         auto &dt = trees[i->getFunction()];
@@ -525,7 +582,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           break;
         if (summary.visits == 1)
           saved += key.size() + numbers.size();
-        if (saved > 500000 || seen.size() > 4096)
+        if (saved > MaxSavedFacts || seen.size() > 4096)
           return false;
         summary.restore(s);
       }
@@ -601,6 +658,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         auto *f = call->getCalledFunction();
         if (f && (ir::libraryName(*f) == "reach_error" ||
                   ir::libraryName(*f) == "__vereda_error_label")) {
+          if (s.log)
+            log.recover(s.history, s.visits, path);
           if (proposals && abstracted)
             propose(seen, m, *proposals);
           return false;
@@ -694,12 +753,12 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
 }
 } // namespace
 
-bool stateClosure(Function &entry, std::vector<Candidate> &proposals) {
+bool stateClosure(Function &entry, std::vector<Candidate> &proposals, ClosurePath &path) {
   bool abstracted = false;
-  if (explore(entry, &proposals, abstracted))
+  if (explore(entry, &proposals, abstracted, path))
     return true;
   // An arithmetic update can still describe a small finite cycle. If
   // joining those states lost a proof, retain the exact search as fallback.
-  return abstracted && explore(entry, nullptr, abstracted);
+  return abstracted && explore(entry, nullptr, abstracted, path);
 }
 } // namespace vereda::analysis

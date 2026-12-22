@@ -3622,7 +3622,7 @@ static bool stackPair(CallInst *c, StringRef code, StringRef ops, bool flags) {
 
 // Recognize the kernel's device-register asm before the threaded admission
 // scan as well as during lowering. Keep the original operand spellings.
-enum class KernelIO { None, In, Out, Read, Write, Current, Barrier };
+enum class KernelIO { None, In, Out, Read, Write, Current, Barrier, PortString };
 static KernelIO kernelIO(CallInst *c) {
   auto *ia = dyn_cast<InlineAsm>(c->getCalledOperand());
   if (!ia || ia->getDialect() != InlineAsm::AD_ATT || ia->canThrow() || ia->isAlignStack())
@@ -3640,6 +3640,22 @@ static KernelIO kernelIO(CallInst *c) {
     std::string suffix(1, "bwlq"[i]);
     std::string output = i == 0 ? "${0:b}" : "$0";
     if (i < 3 && ia->hasSideEffects()) {
+      // The tied pointer and count are the complete architectural outputs
+      // of forward string I/O. Require the native address size for both.
+      bool input = code.ends_with("ins" + suffix);
+      StringRef text = code;
+      text.consume_front("cld ; ");
+      if ((text.consume_front("rep; ") || text.consume_front("rep ; ") ||
+           text.consume_front("rep ")) &&
+          (text == "ins" + suffix || text == "outs" + suffix) &&
+          constraints == (input ? "={di},={cx},{dx},0,1" : "={si},={cx},{dx},0,1") &&
+          !c->hasOperandBundles() && c->arg_size() == 3 &&
+          c->getArgOperand(0)->getType()->isIntegerTy() &&
+          c->getArgOperand(1)->getType() == PointerType::getUnqual(c->getContext()) &&
+          c->getArgOperand(2)->getType()->isIntegerTy(arch == Triple::x86 ? 32 : 64) &&
+          c->getType() == StructType::get(c->getArgOperand(1)->getType(),
+                                         c->getArgOperand(2)->getType()))
+        return KernelIO::PortString;
       if ((code == "in" + suffix + " ${1:w}, " + output ||
            code == "in ${1:w},$0") && constraints == "={ax},N{dx}" &&
           c->getType()->isIntegerTy(width) && c->arg_size() == 1 &&
@@ -4184,7 +4200,22 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
     Instruction *before = c->getPrevNode(); // each lowering puts its instructions before c
     Value *r = nullptr;
     KernelIO io = kernelIO(c);
-    if (io == KernelIO::In) {
+    if (io == KernelIO::PortString) {
+      StringRef op = ia->getAsmString().rsplit(' ').second;
+      unsigned size = op.ends_with("b") ? 1 : op.ends_with("w") ? 2 : 4;
+      auto *addr = c->getArgOperand(1), *count = c->getArgOperand(2);
+      auto *ft = FunctionType::get(b.getVoidTy(), {b.getInt16Ty(), b.getPtrTy(), count->getType()}, false);
+      std::string name = ("__vereda_rep_" + op).str();
+      if (auto *g = m.getNamedValue(name); g && (!isa<Function>(g) || !g->isDeclaration() ||
+                                                g->getValueType() != ft))
+        continue;
+      auto port = b.CreateZExtOrTrunc(c->getArgOperand(0), b.getInt16Ty());
+      b.CreateCall(m.getOrInsertFunction(name, ft), {port, addr, count});
+      auto *bytes = b.CreateMul(count, ConstantInt::get(count->getType(), size));
+      Value *next = b.CreateGEP(b.getInt8Ty(), addr, bytes);
+      r = b.CreateInsertValue(PoisonValue::get(ty), next, 0);
+      r = b.CreateInsertValue(r, ConstantInt::get(count->getType(), 0), 1);
+    } else if (io == KernelIO::In) {
       c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
     } else if (io == KernelIO::Out) {
       r = PoisonValue::get(ty);
@@ -6636,6 +6667,15 @@ static void markClosedFormatter(Function &root, const SmallPtrSetImpl<Function *
       if (!call)
         continue;
       Function *callee = call->getCalledFunction();
+      // A C declaration without a prototype can win over a model's
+      // zero-argument declaration. The walker resolves the same target.
+      if (!callee && call->arg_empty()) {
+        auto *decl = calledFunction(*call);
+        if (decl && decl->isDeclaration() && decl->isVarArg() && decl->arg_empty() &&
+            decl->getReturnType() == call->getType() &&
+            decl->getName().starts_with("__VERIFIER_nondet_"))
+          callee = decl;
+      }
       if (!callee || !isa<CallInst>(i) || call->hasOperandBundles())
         return;
       StringRef name = callee->getName();
@@ -6687,8 +6727,10 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
         model->deleteBody();
   // An intrinsic still has LLVM transfer semantics when the program
   // supplies its own C function. Give just these calls a separate model.
-  for (StringRef name : {"memcpy", "memmove", "memset"}) {
-    std::string alias = ("__vereda_thread_" + name).str();
+  // Port wrappers in the input can likewise define insb and friends.
+  for (StringRef name : {"memcpy", "memmove", "memset", "insb", "insw", "insl",
+                         "outsb", "outsw", "outsl"}) {
+    std::string alias = ((name.starts_with("mem") ? "__vereda_thread_" : "__vereda_rep_") + name).str();
     Function *decl = m.getFunction(alias);
     Function *model = models->getFunction(name);
     if (!decl || !decl->isDeclaration() || !model || !model->isMaterializable()) continue;
@@ -7473,14 +7515,119 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
 
 // Under no-overflow the walker checks Clang's sanitizer traps and handlers
 // and Rust's overflow panics. Conservatively count every Rust mangled name.
+static bool overflowSite(StringRef n) {
+  return n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+         n.starts_with("_R") || n.starts_with("_ZN");
+}
+
 bool hasOverflowChecks(const Module &m) {
-  for (const Function &f : m) {
-    StringRef n = f.getName();
-    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
-                           n.starts_with("_R") || n.starts_with("_ZN")))
-      return true;
+  return any_of(m, [](const Function &f) {
+    return !f.use_empty() && overflowSite(f.getName());
+  });
+}
+
+// These external calls cannot run or register application code. Accept
+// definitions only by inspecting their bodies, including linked models.
+static bool closedOverflowCall(const CallBase &call) {
+  auto *f = call.getCalledFunction();
+  if (!f || !isa<CallInst>(call) || call.hasOperandBundles() ||
+      call.hasFnAttr(Attribute::ReturnsTwice))
+    return false;
+  StringRef n = f->getName();
+  if (!f->isDeclaration() || isSanitizerTrap(n))
+    return true;
+  if (f->isIntrinsic())
+    return call.hasFnAttr(Attribute::NoCallback) && !n.starts_with("llvm.eh.");
+  return nondetSignature(call, *f) || assumeSignature(call, *f) ||
+         isAssertFail(n, call.arg_size()) ||
+         is_contained<StringRef>({"malloc", "free", "calloc", "realloc", "exit", "abort"}, n);
+}
+
+// A sequential entry has no caller to observe what the final region
+// writes. Stop on edges from which no sanitizer site can be reached,
+// counting a site in a callee as reachable at every call to it.
+void pruneOverflowSuffix(Function &entry) {
+  Module &m = *entry.getParent();
+  if (!entry.use_empty() || entry.isDeclaration() || entry.doesNotReturn() ||
+      !entry.getReturnType()->isIntegerTy() || !m.ifunc_empty() ||
+      any_of(m.globals(), [](auto &g) {
+        return runsAtLoad(g) || g.getName().starts_with("__vereda_longjmp_");
+      }))
+    return;
+  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>> backedges;
+  FindFunctionBackedges(entry, backedges);
+  if (backedges.empty())
+    return;
+
+  // Demand a closed call graph. Even calls before the suffix can register
+  // deferred callbacks or establish targets for nonlocal transfers.
+  SmallVector<Function *> work;
+  SmallPtrSet<Function *, 16> checked;
+  DenseMap<Function *, SmallVector<CallBase *>> callers;
+  for (Function &f : m) {
+    if (runsAtLoad(f))
+      return;
+    if (overflowSite(f.getName())) {
+      checked.insert(&f);
+      work.push_back(&f);
+    }
+    for (BasicBlock &b : f) {
+      if (b.hasAddressTaken() ||
+          !isa<CondBrInst, UncondBrInst, SwitchInst, ReturnInst, UnreachableInst>(b.getTerminator()))
+        return;
+      for (Instruction &i : b)
+        if (auto *c = dyn_cast<CallBase>(&i)) {
+          if (!closedOverflowCall(*c))
+            return;
+          callers[c->getCalledFunction()].push_back(c);
+        }
+    }
   }
-  return false;
+
+  SmallPtrSet<BasicBlock *, 32> live;
+  SmallVector<BasicBlock *> blocks;
+  while (!work.empty()) {
+    for (auto *call : callers[work.pop_back_val()]) {
+      Function *f = call->getFunction();
+      if (f == &entry && live.insert(call->getParent()).second)
+        blocks.push_back(call->getParent());
+      if (checked.insert(f).second)
+        work.push_back(f);
+    }
+  }
+  if (blocks.empty())
+    return;
+  while (!blocks.empty())
+    for (auto *pred : predecessors(blocks.pop_back_val()))
+      if (live.insert(pred).second)
+        blocks.push_back(pred);
+
+  // Cut only paths into a check-free cycle. Preserving unrelated exits
+  // matters to the walker, which recognizes allocation failure that
+  // immediately calls exit and can omit its symbolic choice.
+  SmallPtrSet<const BasicBlock *, 32> suffix;
+  SmallVector<const BasicBlock *> pending;
+  auto add = [&](const BasicBlock *b) {
+    if (!live.contains(b) && suffix.insert(b).second)
+      pending.push_back(b);
+  };
+  for (auto edge : backedges)
+    add(edge.first);
+  if (!live.contains(&entry.getEntryBlock()) || pending.empty())
+    return;
+  while (!pending.empty())
+    for (auto *pred : predecessors(pending.pop_back_val()))
+      add(pred);
+
+  auto *done = BasicBlock::Create(m.getContext(), "overflow.done", &entry);
+  ReturnInst::Create(m.getContext(), Constant::getNullValue(entry.getReturnType()), done);
+  for (auto *b : live) {
+    auto *end = b->getTerminator();
+    for (unsigned i = 0; i < end->getNumSuccessors(); ++i)
+      if (suffix.contains(end->getSuccessor(i)))
+        end->setSuccessor(i, done);
+  }
+  EliminateUnreachableBlocks(entry);
 }
 
 static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {

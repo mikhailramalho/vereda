@@ -1556,7 +1556,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
-               bool betweenRetries = false, vereda::walker::FloatProbe *floatProbe = nullptr,
+               bool betweenRetries = false, vereda::walker::InputProbe *inputProbe = nullptr,
                ArrayRef<const BasicBlock *> stepHeaders = {}) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
@@ -1603,7 +1603,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
       }
     } catch (const vereda::Unsupported &e) {
-      if (floatProbe)
+      if (inputProbe)
         return BoundTooSmall;
       return walkUnknown(Twine("unsupported: ") + e.what());
     }
@@ -1653,8 +1653,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                                      loopBounds};
     walkOpts.moduleCache = &cache;
     walkOpts.foldedTermBudget = foldedTermBudget;
-    walkOpts.floatProbe = floatProbe;
-    if (floatProbe)
+    walkOpts.inputProbe = inputProbe;
+    if (inputProbe)
       walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
     state->checkedLassoIncomplete = false;
@@ -1696,7 +1696,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     historicalObjects = memory.historyCount();
     if (e) {
       walked();
-      if (floatProbe) {
+      if (inputProbe) {
         consumeError(std::move(e));
         return BoundTooSmall;
       }
@@ -1775,13 +1775,13 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // Candidate evaluation is never a proof of safety. Only an error check the
   // fixed inputs leave open goes on to the ordinary solver and witness path;
   // uninitialised pointers or unfolded memory can keep it symbolic.
-  if (floatProbe && !llvm::any_of(checks, [&](const auto &c) {
+  if (inputProbe && !llvm::any_of(checks, [&](const auto &c) {
         return !c.isUnwinding() && !terms.isFalse(c.violated);
       }))
     return BoundTooSmall;
-  if (floatProbe) {
+  if (inputProbe && inputProbe->value) {
     SmallString<32> text;
-    floatProbe->value.toString(text);
+    inputProbe->value->toString(text);
     info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
@@ -2021,7 +2021,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       verdict = decideBase();
     }
   }
-  if (floatProbe && (verdict.kind != vereda::solver::Verdict::Violated ||
+  if (inputProbe && (verdict.kind != vereda::solver::Verdict::Violated ||
                      verdict.check->isUnwinding()))
     return BoundTooSmall;
   // A forked counterexample prints its own solving time in onViolated.
@@ -2134,6 +2134,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       deferredBound = std::max(deferredBound, bound);
     else if (bound >= deferredBound)
       deferredBound = 0;
+    // Only a plain base walk can carry this proof forward. Publishing a
+    // delayed layout adds constraints, but releasing a speculative chain
+    // order can admit new models. Keep dumps and all-property runs complete.
+    if (state->resumable() && !candidates && !threaded && !multiProperty && !dumpSMTToo &&
+        !verdict.deferred && !terms.chainOrder())
+      for (size_t i = 0; i < checks.size(); ++i)
+        if (verdict.status[i] == Status::Holds)
+          state->walk->dischargeProgramCheck(i);
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
       if (state->resumable())
@@ -2331,13 +2339,14 @@ static int run(int argc, char **argv) {
         f && vereda::ir::eraseTotalSynchronization(*f))
       *module = std::move(proof);
   }
+  const bool threadedInput = vereda::ir::needsThreadModel(**module);
   // A disposable child runs the ordinary sequential proof machinery on the
   // interference abstraction. Its counterexamples never escape to the user.
   if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
       (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
-      vereda::ir::needsThreadModel(**module)) {
+      threadedInput) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
     if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
@@ -2386,6 +2395,13 @@ static int run(int argc, char **argv) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }
+  // The thread proof above can also build a sequential copy. Only the
+  // original sequential entry is free of observations by other threads.
+  if (sequentialInduction && !threadedInput && property == Property::NoOverflow &&
+      !memoryLeakCheck && !multiProperty && callbackRefusal.empty() &&
+      !noUnwindingAssertions && invariantMarkers.empty() && loopBounds.empty())
+    if (auto *f = (*module)->getFunction(entry))
+      vereda::ir::pruneOverflowSuffix(*f);
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";
@@ -2683,11 +2699,27 @@ static int run(int argc, char **argv) {
         *fn, !incrementalBMC, unknownTargets, witnessInfo && !noUnwindingAssertions ? &facts : nullptr);
     // Keep explicit induction limits and their step diagnostics intact.
     bool defaultLimit = kInduction && !maxKStep.getNumOccurrences();
+    vereda::analysis::ClosurePath path;
     if (proof == Exclusion::None && sequentialInduction && defaultLimit && incrementalBMC &&
-        vereda::analysis::stateClosure(*fn, closureProposals)) {
+        vereda::analysis::stateClosure(*fn, closureProposals, path)) {
       results();
       info() << "Finite loop state closure excludes all error calls\n";
       return finish(successful());
+    }
+    if (!path.inputs.empty() && !vereda::ir::needsThreadModel(*fn->getParent())) {
+      vereda::walker::InputProbe probe{nullptr, path.inputs};
+      progress("Replaying candidate inputs from finite state closure");
+      unsigned ignored = 0;
+      try {
+        unsigned bound = std::max(1u, path.visits);
+        if (!unlimitedKSteps)
+          bound = std::min(bound, maxKStep.getValue());
+        if (bmc(*fn, moduleCache, bound, nullptr, &ignored, nullptr, nullptr, nullptr,
+                nullptr, {}, nullptr, nullptr, {}, false, &probe) == 1)
+          return 1;
+      } catch (const vereda::Unsupported &) {
+        // The path may depend on an abstracted state. Continue symbolically.
+      }
     }
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
       for (const auto *site : unknownTargets)
@@ -2765,7 +2797,7 @@ static int run(int argc, char **argv) {
                 }
               }
     for (const auto &input : floatInputs) {
-      vereda::walker::FloatProbe probe{input};
+      vereda::walker::InputProbe probe{&input, {}};
       unsigned ignored = 0;
       int result;
       try {

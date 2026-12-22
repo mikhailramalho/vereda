@@ -87,6 +87,10 @@ llvm::Expected<std::unique_ptr<llvm::Module>> load(llvm::StringRef path, llvm::L
 // records this result on the parsed module before any transformation.
 bool hasOverflowChecks(const llvm::Module &m);
 
+// End sequential entry paths that have only check-free loops left.
+// Requires a single no-overflow property and no concurrent observers.
+void pruneOverflowSuffix(llvm::Function &entry);
+
 // Give multiply entered outer loops separate headers per call path before
 // building either the base case or the inductive steps. Acyclic direct calls
 // outside loops only; unsupported shapes retain the walker's refusal.
