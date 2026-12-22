@@ -2539,6 +2539,9 @@ public:
         spawned = t.lor(spawned, active);
         id = t.ite(match, t.bv(workers.size() + 1, mem.pointerBits()), id);
         workers.push_back({&worker, enc.value(c.getArgOperand(3)), active, currentEvent, trace.thread});
+        for (const auto &cert : mutexCertificates)
+          if (cert.thread == trace.thread && !t.isFalse(cert.initialized))
+            workers.back().initialized.emplace_back(cert.identity, cert.initialized);
       };
       if (auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts()))
         start(*worker, t.boolean(true));
@@ -3153,6 +3156,10 @@ public:
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
       trace.thread = index + 1;
+      // An initialization before the create happens before every worker
+      // event. No later write stores the uninitialized value, so it holds.
+      for (auto [identity, initialized] : worker.initialized)
+        mutexCertificates.push_back({trace.thread, identity, t.boolean(false), initialized});
       enc.facts = {};
       auto mark = enc.markBindings();
       if (!worker.function->arg_empty())
@@ -16771,6 +16778,8 @@ private:
     unsigned parent = 0;
     size_t end = 0;
     Term result, defined;
+    // The creator's mutex initialization certificates at the create.
+    std::vector<std::pair<Term, Term>> initialized;
   };
   Term undefinedThreadResult;
   std::vector<Worker> workers;
