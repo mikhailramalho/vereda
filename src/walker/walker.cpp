@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
@@ -2895,23 +2896,73 @@ public:
   // the same schedule. A join or lock handoff between the two necessarily
   // places the later interval after the earlier access has finished.
   void checkDataRaces() {
-    auto start = [&](size_t index) {
-      const auto &access = events.events[index];
-      unsigned thread = access.thread;
-      // A local marker or another part of this operation can share its
-      // clock. Starting there would make the access interval empty.
-      while (index && events.events[index - 1].thread == thread) {
-        const auto &previous = events.events[--index];
-        if (previous.clock != access.clock)
-          return previous.clock;
+    const auto &accesses = threadMemoryAdmission;
+    const auto &log = events.events;
+    if (accesses.size() < 2 || llvm::all_of(accesses, [&](const auto &access) {
+          return log[access.event].thread == log[accesses.front().event].thread;
+        }))
+      return;
+
+    // Accesses are appended in event order. Every marker and byte of
+    // one operation has the same preceding distinct clock.
+    struct AccessInfo { Term object, startClock; };
+    std::vector<AccessInfo> info;
+    info.reserve(accesses.size());
+    size_t next = 0;
+    Term start;
+    for (const auto &access : accesses) {
+      assert(next <= access.event + 1);
+      while (next <= access.event) {
+        const auto &event = log[next];
+        if (!next || log[next - 1].thread != event.thread)
+          start = event.thread ? log[workers[event.thread - 1].create].clock : t.bv(0, 64);
+        else if (log[next - 1].clock != event.clock)
+          start = log[next - 1].clock;
+        ++next;
       }
-      return thread ? events.events[workers[thread - 1].create].clock : t.bv(0, 64);
-    };
-    for (const auto &a : threadMemoryAdmission) {
-      for (const auto &b : threadMemoryAdmission) {
-        if (&a == &b) break;
-        unsigned later = events.events[a.event].thread;
-        unsigned earlier = events.events[b.event].thread;
+      info.push_back({mem.object(access.pointer), start});
+    }
+
+    // The ledger collects each thread in a contiguous run. Index completed
+    // runs only. A symbolic object can alias any preceding object. For a
+    // constant object merge its own bucket with all symbolic accesses in
+    // collection order so the first reported pair stays the same.
+    DenseMap<uint64_t, SmallVector<size_t, 4>> objects;
+    SmallVector<size_t, 4> symbolic, merged;
+    size_t first = 0;
+    for (size_t i = 0; i < accesses.size(); ++i) {
+      const auto &a = accesses[i];
+      unsigned later = log[a.event].thread;
+      if (later != log[accesses[first].event].thread)
+        for (; first < i; ++first) {
+          if (const auto *id = t.constant(info[first].object))
+            objects[id->getZExtValue()].push_back(first);
+          else
+            symbolic.push_back(first);
+        }
+
+      if (!first)
+        continue;
+      const auto *id = t.constant(info[i].object);
+      ArrayRef<size_t> candidates;
+      if (id) {
+        auto it = objects.find(id->getZExtValue());
+        if (it == objects.end())
+          candidates = symbolic;
+        else if (symbolic.empty())
+          candidates = it->second;
+        else {
+          merged.clear();
+          const auto &same = it->second;
+          std::merge(same.begin(), same.end(), symbolic.begin(), symbolic.end(),
+                     std::back_inserter(merged));
+          candidates = merged;
+        }
+      }
+      for (size_t k = 0, end = id ? candidates.size() : first; k < end; ++k) {
+        size_t j = id ? candidates[k] : k;
+        const auto &b = accesses[j];
+        unsigned earlier = log[b.event].thread;
         if (later == earlier || (!a.write && !b.write)) continue;
         Term bothAtomic = t.land(a.atomic, b.atomic);
         if (t.isTrue(bothAtomic)) continue;
@@ -2923,7 +2974,7 @@ public:
         if (child && b.event <= workers[child - 1].create) continue;
         if (any_of(a.locks, [&](Term lock) { return is_contained(b.locks, lock); }))
           continue;
-        Term alias = t.eq(mem.object(a.pointer), mem.object(b.pointer));
+        Term alias = t.eq(info[i].object, info[j].object);
         if (t.isFalse(alias)) continue;
         Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
         unsigned w = x.width();
@@ -2945,8 +2996,8 @@ public:
           return access.written ? access.written : t.boolean(access.write);
         };
         conflict = t.land(conflict, t.land(t.lnot(bothAtomic), t.lor(writes(a), writes(b))));
-        conflict = t.land(conflict, t.land(t.ult(start(a.event), b.clock),
-                                           t.ult(start(b.event), a.clock)));
+        conflict = t.land(conflict, t.land(t.ult(info[i].startClock, b.clock),
+                                           t.ult(info[j].startClock, a.clock)));
         auto other = ir::location(*b.inst);
         unsigned slot = claim(
             checks::Property::DataRace, ir::location(*a.inst),
@@ -15158,7 +15209,9 @@ private:
                        std::string expr, unsigned index, Term violated, unsigned slot,
                        bool inserted) {
     bool viaReachError = reachError || comment == "reach_error";
-    if (!opts.induction)
+    // A false occurrence cannot be selected for replay. Still record the
+    // claim below, since another visit can violate the same numbered slot.
+    if (!opts.induction && !t.isFalse(violated))
       trace.add(Step::Check, violated, reachError ? ir::location(*reachError) : loc,
                 viaReachError ? "reach_error" : "", {}, false, slot);
     if (iterating)
