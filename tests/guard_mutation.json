@@ -354,8 +354,8 @@
   {
     "name": "driver-base",
     "file": "src/driver/main.cpp",
-    "anchor": "                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)",
-    "replacement": "                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall && r != 1)",
+    "anchor": "\n          r != BoundTooSmall)",
+    "replacement": "\n          r != BoundTooSmall && r != 1)",
     "test": "tests/vereda/kinduction_scalar_false.c"
   },
   {
