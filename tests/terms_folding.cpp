@@ -16,6 +16,16 @@ int main() {
   camada::SMTSolver &s = **solver;
   Terms t(s);
 
+  {
+    Term a = t.symbol("arm_a", s.mkBoolSort()), b = t.symbol("arm_b", s.mkBoolSort());
+    Term neither = t.lnot(t.lor(a, b));
+    for (Term arm : {a, b}) {
+      assert(t.isFalse(t.land(arm, neither)));
+      assert(t.isFalse(t.land(neither, arm)));
+    }
+    assert(!t.isFalse(t.land(t.lnot(a), neither)));
+  }
+
   // Siblings can share either conjunct, even across operand positions.
   // Keep pure conjunctions together and ignore duplicate claims.
   {

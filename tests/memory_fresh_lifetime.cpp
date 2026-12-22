@@ -22,6 +22,10 @@ int main() {
     };
     auto c = t.symbol("alias", (*solver)->mkBoolSort());
     auto g = t.symbol("free-guard", (*solver)->mkBoolSort());
+    // An untouched object below the lifetime bound stays live even when
+    // the dead array contains a conditional store and a join.
+    auto untouched = heap();
+    auto local0 = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
     auto first = heap();
     for (unsigned i = 0; i < 300; ++i) {
       auto p = heap();
@@ -34,6 +38,20 @@ int main() {
     assert(t.isFalse(mem.freed(st, t.ite(c, fresh, mem.null()))));
     mem.free(st, t.ite(c, fresh, first));
     auto joined = mem.ite(g, st, before);
+    assert(t.isFalse(mem.freed(joined, untouched)));
+    std::vector<uint64_t> none;
+    assert(t.isFalse(mem.expired(joined, local0, none)));
+    assert(none.empty());
+    // Replacing the array with arbitrary input invalidates the summary,
+    // including through another store and a merge with a tracked path.
+    auto arbitrary = before;
+    arbitrary.dead = t.symbol("initial_dead", (*solver)->mkArraySort(
+        (*solver)->mkBVSort(mem.object(untouched).width()), (*solver)->mkBoolSort()));
+    auto dead = t.select(arbitrary.dead, mem.object(untouched));
+    equivalent(mem.freed(arbitrary, untouched), dead);
+    equivalent(mem.expired(arbitrary, local0, none), t.select(arbitrary.dead, mem.object(local0)));
+    mem.free(arbitrary, fresh);
+    equivalent(mem.freed(mem.ite(g, arbitrary, before), untouched), t.land(g, dead));
     equivalent(mem.freed(joined, fresh), t.land(g, c));
     equivalent(mem.freed(joined, first), t.land(g, t.lnot(c)));
     equivalent(mem.freed(joined, t.ite(c, fresh, first)), g);
@@ -47,6 +65,14 @@ int main() {
     assert(t.isFalse(mem.freed(before, fresh))); // snapshots retain the bound
     mem.free(joined, fresh);
     assert(t.isTrue(mem.freed(joined, fresh))); // a subsequent double free sees it
+    auto mark = mem.markObjects();
+    auto layout = mem.markLayout();
+    auto constraints = t.markConstraints();
+    auto speculative = joined;
+    mem.free(speculative, heap());
+    t.rollbackConstraints(constraints);
+    mem.rollbackObjects(mark);
+    mem.rollbackLayout(std::move(layout));
     auto local = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
     std::vector<uint64_t> locals;
     assert(t.isFalse(mem.expired(joined, local, locals)));

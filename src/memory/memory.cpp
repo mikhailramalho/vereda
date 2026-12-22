@@ -263,6 +263,16 @@ static bool preferChain(const Memory::FreeOrderState &st, unsigned bits) {
   return observed && observed * hidden + observed * (observed - 1) / 2 >= bits;
 }
 
+static Term alignedAddress(encode::Terms &t, Term addr, uint64_t align) {
+  if (align == 1)
+    return t.boolean(true);
+  if (isPowerOf2_64(align)) {
+    unsigned low = std::min<unsigned>(Log2_64(align), addr.width());
+    return t.eq(t.extract(addr, low - 1, 0), t.bv(0, low));
+  }
+  return t.eq(t.bvand(addr, t.bv(align - 1, addr.width())), t.bv(0, addr.width()));
+}
+
 // Each member satisfies objects[id].exists => select(dead, id). Existence
 // is immutable, so these summaries can be shared by every allocation snapshot.
 const llvm::BitVector &Memory::surelyDead(Term dead) {
@@ -370,7 +380,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       if (o.kind != Kind::Heap)
         layout = t.land(layout, t.uge(b, t.bv(FirstPage, ptrBits)));
       if (o.align > 1)
-        layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+        layout = t.land(layout, alignedAddress(t, b, o.align));
       t.addLayout(t.implies(o.exists, layout));
     }
     // A range includes both its start and its end: two
@@ -488,7 +498,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   if (reuseStack && o.kind == Kind::Stack)
     layout = t.land(layout, t.ugt(b, t.bv(FirstPage, ptrBits)));
   if (o.align > 1)
-    layout = t.land(layout, t.eq(t.bvand(b, t.bv(o.align - 1, ptrBits)), t.bv(0, ptrBits)));
+    layout = t.land(layout, alignedAddress(t, b, o.align));
   t.addLayout(t.implies(o.exists, layout));
   Term allocated = t.land(o.exists, t.lnot(reused));
   if (lowPast)
@@ -1029,8 +1039,7 @@ Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &m
     const APInt *id = t.constant(object(at));
     bool own = id && !id->isZero() && id->ult(objects.size()) &&
                objects[id->getZExtValue()].align >= align;
-    return t.eq(t.bvand(own ? offset(at) : address(at), t.bv(align - 1, ptrBits)),
-                t.bv(0, ptrBits));
+    return alignedAddress(t, own ? offset(at) : address(at), align);
   };
   Term c, x, y;
   if (!t.choice(p, c, x, y))
@@ -1073,6 +1082,8 @@ Term Memory::isNull(Term p, DenseMap<const void *, Term> &memo) {
 }
 
 Term Memory::equal(Term p, Term q) {
+  if (p == q)
+    return t.boolean(true);
   // Null is equal by both measures: no allocated object holds address 0, and
   // an outside pointer in object 0 has nonzero offset (address != 0). One of
   // bytes nothing wrote is compared by address too.
@@ -1082,9 +1093,14 @@ Term Memory::equal(Term p, Term q) {
   if (q == z)
     return isNull(p);
   auto out = [&](Term x) {
-    Term o = object(x),
-         r = t.land(t.eq(o, t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
-    return trackGarbage ? t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits))) : r;
+    Term o = object(x), r = t.boolean(false);
+    // Keep choices of ordinary objects off the numeric address path.
+    // An unresolved provenance still needs the exact comparison.
+    if (mayBe(o, 0))
+      r = t.land(t.eq(o, t.bv(0, ObjBits)), t.lnot(t.eq(offset(x), t.bv(0, ptrBits))));
+    if (trackGarbage && mayBe(o, GarbageProvenance))
+      r = t.lor(r, t.eq(o, t.bv(GarbageProvenance, ObjBits)));
+    return r;
   };
   Term outside = t.lor(out(p), out(q));
   // One past an observed object may be the base of another observed object
@@ -1720,6 +1736,7 @@ State Memory::initial(bool environment) {
   if (trackInit)
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
+  st.trackedDead = st.dead;
   st.freedStarts = t.constArray(s.mkBVSort(ptrBits), t.boolean(false));
   st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
   return st;
@@ -1867,6 +1884,8 @@ bool Memory::mayBe(Term root, int64_t v) {
   if (v == NoObjectProvenance && !noObjectStored)
     return false; // only a store writes it
   Term value = t.bv(v, ObjBits);
+  if (t.constant(root))
+    return root == value;
   SmallVector<Term, 16> work{root};
   SmallPtrSet<const void *, 32> seen;
   while (!work.empty()) {
@@ -1996,11 +2015,11 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
 }
 
 Term Memory::checked(Term p) {
-  Term obj = object(p), into = t.boolean(false);
+  SmallVector<uint64_t, 8> kept;
   for (uint64_t o : candidates(p, /*integers=*/false))
     if (o != 0 && o < objects.size() && !objects[o].unchecked)
-      into = t.lor(into, t.eq(obj, t.bv(o, ObjBits)));
-  return into;
+      kept.push_back(o);
+  return matchesObjects(p, kept);
 }
 
 Term Memory::readable(const State &st, Term p, uint64_t n) {
@@ -2228,23 +2247,15 @@ Term Memory::deadAt(const State &st, uint64_t id) {
 }
 
 Term Memory::freed(const State &st, Term p) {
-  Term obj = object(p);
-  // A lifetime store only affects the candidates of its pointer. IDs above
-  // their upper bound are untouched, even through nullable pointers and joins.
-  // Keep the original array read for candidates an earlier store may hit.
-  Term anyHeap = t.boolean(false);
-  for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size())
-      continue;
-    if (objects[o].kind != Kind::Heap || o > st.deadThrough)
-      continue;
-    anyHeap = t.lor(anyHeap, t.eq(obj, t.bv(o, ObjBits)));
-  }
-  // anyHeap is false for null pointers and non-heap objects, which are
-  // never freed; neither they nor untouched IDs need an array read.
-  if (t.isFalse(anyHeap))
-    return anyHeap;
-  return t.land(anyHeap, t.select(st.dead, obj));
+  SmallVector<uint64_t, 8> kept;
+  for (uint64_t o : candidates(p))
+    if (o && o < objects.size() && objects[o].kind == Kind::Heap && o <= st.deadThrough &&
+        (objects[o].everDead || st.trackedDead != st.dead))
+      kept.push_back(o);
+  Term any = matchesObjects(p, kept);
+  if (t.isFalse(any))
+    return any;
+  return t.land(any, t.select(st.dead, object(p)));
 }
 
 Term Memory::leaked(const State &st) {
@@ -2534,28 +2545,32 @@ Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
 }
 
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
-  Term obj = object(p), any = t.boolean(false);
-  for (uint64_t o : candidates(p)) {
-    if (o == 0 || o >= objects.size() || objects[o].kind != Kind::Stack ||
-        o > st.deadThrough)
-      continue;
-    any = t.lor(any, t.eq(obj, t.bv(o, ObjBits)));
-    locals.push_back(o);
-  }
+  size_t first = locals.size();
+  for (uint64_t o : candidates(p))
+    if (o && o < objects.size() && objects[o].kind == Kind::Stack && o <= st.deadThrough &&
+        (objects[o].everDead || st.trackedDead != st.dead))
+      locals.push_back(o);
+  Term any = matchesObjects(p, ArrayRef(locals).drop_front(first));
   if (t.isFalse(any))
     return any;
-  return t.land(any, t.select(st.dead, obj));
+  return t.land(any, t.select(st.dead, object(p)));
 }
 
 void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
   invalidateSCForwarding(st, p);
   Term obj = object(p);
   uint64_t through = st.deadThrough;
-  for (uint64_t id : candidates(p)) {
+  bool read;
+  auto ids = candidates(p, /*integers=*/true, &read);
+  if (read)
+    ids = candidates(p);
+  for (uint64_t id : ids) {
     // Provenance markers neither raise the bound nor name heap objects.
     if (id >= objects.size())
       continue;
     through = std::max(through, id);
+    if (!live)
+      objects[id].everDead = true;
     if (!live && objects[id].kind == Kind::Stack) {
       markPossiblyFreed(id);
       if (stackLifetime) {
@@ -2583,7 +2598,9 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
     st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
   st.deadThrough = through;
+  bool tracked = st.trackedDead == st.dead && (live || !read);
   st.dead = t.store(st.dead, obj, t.boolean(!live));
+  st.trackedDead = tracked ? st.dead : Term();
 }
 
 void Memory::free(State &st, Term p) {
@@ -4024,6 +4041,8 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     mergeInit(c, a, b, r);
     r.scForwardable = intersectSCForwarding(a, b);
     r.dead = t.ite(c, a.dead, b.dead);
+    if (a.trackedDead == a.dead && b.trackedDead == b.dead)
+      r.trackedDead = r.dead;
     r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
     r.heapLive = t.ite(c, a.heapLive, b.heapLive);
     r.deadThrough = std::max(a.deadThrough, b.deadThrough);
@@ -5152,6 +5171,20 @@ bool Memory::fillRange(State &st, Term p, Term byte, uint64_t n) {
                     [elem](const Term &, const Term &) { return elem; });
 }
 
+// Byte at a little-endian offset within a repeated element. Power-of-two
+// widths need only the low index bits, even for a symbolic runtime word.
+static Term elementByte(encode::Terms &t, Term elem, Term d) {
+  unsigned bytes = elem.width() / 8;
+  if (bytes == 1)
+    return elem;
+  Term index = isPowerOf2_64(bytes) ? t.extract(d, Log2_32(bytes) - 1, 0)
+                                    : t.urem(d, t.bv(bytes, d.width()));
+  Term r = t.extract(elem, elem.width() - 1, elem.width() - 8);
+  for (unsigned i = bytes - 1; i-- > 0;)
+    r = t.ite(t.eq(index, t.bv(i, index.width())), t.extract(elem, 8 * i + 7, 8 * i), r);
+  return r;
+}
+
 bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uint64_t count) {
   unsigned elemBytes = elem.width() / 8;
   uint64_t total = count * stride;
@@ -5189,15 +5222,8 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
                       [elem](const Term &, const Term &) { return elem; });
   }
   return applyRange(st, o, p, total, "fill",
-                    [this, elem, elemBytes](const Term &, const Term &d) {
-                      Term b = isPowerOf2_64(elemBytes)
-                                   ? t.bvand(d, t.bv(elemBytes - 1, ptrBits))
-                                   : t.urem(d, t.bv(elemBytes, ptrBits));
-                      Term r = t.extract(elem, 8 * elemBytes - 1, 8 * (elemBytes - 1));
-                      for (unsigned i = elemBytes - 1; i-- > 0;)
-                        r = t.ite(t.eq(b, t.bv(i, ptrBits)),
-                                  t.extract(elem, 8 * i + 7, 8 * i), r);
-                      return r;
+                    [this, elem](const Term &, const Term &d) {
+                      return elementByte(t, elem, d);
                     });
 }
 
@@ -5467,6 +5493,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       markPossiblyFreed(objects.size() - 1);
       st.deadThrough = std::max(st.deadThrough, history.back());
       st.dead = t.store(st.dead, t.bv(history.back(), ObjBits), t.boolean(true));
+      objects.back().everDead = true;
     }
   }
   if (releases || sites) {
@@ -5477,6 +5504,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       st.deadThrough = std::max(st.deadThrough, id);
       auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
+      objects[id].everDead = true;
     }
     if (reuseFreed) {
       st.freedStarts = t.symbol("history.freed#" + std::to_string(fresh++),
@@ -7024,11 +7052,10 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
   Term words = t.symbol("runtime#" + std::to_string(fresh++),
                         s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ptrBits)));
   Term prov = t.bv(RuntimeProvenance, ObjBits), wb = t.bv(llvm::Log2_32(w), ptrBits);
-  auto value = [this, words, prov, w, wb](const Term &d, bool) {
+  auto value = [this, words, prov, wb](const Term &d, bool) {
     Term a = t.select(words, t.lshr(d, wb));
     a = t.ite(t.ult(a, t.bv(FirstPage, ptrBits)), t.bv(0, ptrBits), a);
-    Term at = t.mul(t.bvand(d, t.bv(w - 1, ptrBits)), t.bv(8, ptrBits));
-    return State::Cell{t.extract(t.lshr(a, at), 7, 0), prov};
+    return State::Cell{elementByte(t, a, d), prov};
   };
   // The whole object, when p is its start: an index past what is written
   // here must not reach the environment's bytes below.
