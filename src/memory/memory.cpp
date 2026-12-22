@@ -271,9 +271,12 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
-    for (size_t id = (reuseStack || o.reused) ? 1 : firstHeap; id < objects.size(); ++id) {
+    // A fresh range needs separation only from potential reuses.
+    size_t count = o.reused ? objects.size() : reusedObjects.size();
+    for (size_t i = o.reused ? 1 : 0; i < count; ++i) {
+      size_t id = o.reused ? i : reusedObjects[i];
       const Object &other = objects[id];
-      if (&other == &o || !other.laidOut || (!o.reused && !other.reused)) continue;
+      if (&other == &o || !other.laidOut) continue;
       Term both = t.land(o.exists, other.exists);
       if (t.isFalse(both)) continue;
       if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
@@ -712,6 +715,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     reused = t.land(t.select(freed->freedStarts, b),
                     t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
   }
+  if (!t.isFalse(reused))
+    reusedObjects.push_back(id);
   if (defer && (!allBaseRows || !exposed)) {
     // ensureLayout records this object's place in the chain when its
     // address is first constructed. Terms can still withhold the chain if
@@ -816,6 +821,8 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   while (!history.empty() && history.back() >= mark.objects)
     history.pop_back();
   objects.resize(mark.objects);
+  while (!reusedObjects.empty() && reusedObjects.back() >= mark.objects)
+    reusedObjects.pop_back();
   while (!exposedObjects.empty() && exposedObjects.back() >= mark.objects)
     exposedObjects.pop_back();
   codeAddresses.resize(mark.codeAddresses);
@@ -1802,8 +1809,36 @@ bool Memory::arrayMayBe(Term root, int64_t v) {
   return *known(root);
 }
 
+Term Memory::matchesObjects(Term p, ArrayRef<uint64_t> kept, ArrayRef<uint64_t> complete) {
+  Term obj = object(p);
+  if (kept.size() > 1) {
+    // An unresolved read may also yield an id outside the candidate list.
+    bool read = false;
+    std::vector<uint64_t> all;
+    if (complete.empty()) {
+      all = candidates(p, /*integers=*/true, &read);
+      complete = all;
+    }
+    if (!read && complete.size() < 2 * kept.size()) {
+      SmallVector<uint64_t, 8> skipped;
+      std::set_difference(complete.begin(), complete.end(), kept.begin(), kept.end(),
+                          std::back_inserter(skipped));
+      if (skipped.size() < kept.size()) {
+        Term real = t.boolean(true);
+        for (uint64_t o : skipped)
+          real = t.land(real, t.lnot(t.eq(obj, t.bv(o, ObjBits))));
+        return real;
+      }
+    }
+  }
+  Term real = t.boolean(false);
+  for (uint64_t o : kept)
+    real = t.lor(real, t.eq(obj, t.bv(o, ObjBits)));
+  return real;
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
-  Term obj = object(p), real = t.boolean(false);
+  Term obj = object(p);
   heap = scalar = true;
   bool any = false;
   // An object read from memory with no known provenance could be any
@@ -1814,14 +1849,13 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   // those of a pointer from outside the program.
   bool read = false;
   bool converted = programConverted.count(obj.id());
-  llvm::SmallVector<uint64_t, 8> kept, skipped;
+  llvm::SmallVector<uint64_t, 8> kept;
   Term commonSize;
   bool uniformSize = true;
-  for (uint64_t o : candidates(p, /*integers=*/converted, &read)) {
-    if (o == 0 || o >= objects.size() || objects[o].unchecked) {
-      skipped.push_back(o);
+  auto ids = candidates(p, /*integers=*/converted, &read);
+  for (uint64_t o : ids) {
+    if (o == 0 || o >= objects.size() || objects[o].unchecked)
       continue;
-    }
     kept.push_back(o);
     if (!commonSize)
       commonSize = objects[o].size;
@@ -1837,33 +1871,7 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     heap = scalar = false;
     return t.boolean(false);
   }
-  bool useNegated = false;
-  if (!read && kept.size() > 1) {
-    if (converted) {
-      useNegated = skipped.size() < kept.size();
-    } else {
-      bool readAll = false;
-      auto allIds = candidates(p, /*integers=*/true, &readAll);
-      if (!readAll) {
-        llvm::SmallVector<uint64_t, 8> allSkipped;
-        for (uint64_t o : allIds)
-          if (!llvm::is_contained(kept, o))
-            allSkipped.push_back(o);
-        if (allSkipped.size() < kept.size()) {
-          skipped = std::move(allSkipped);
-          useNegated = true;
-        }
-      }
-    }
-  }
-  if (useNegated) {
-    real = t.boolean(true);
-    for (uint64_t o : skipped)
-      real = t.land(real, t.lnot(t.eq(obj, t.bv(o, ObjBits))));
-  } else {
-    for (uint64_t o : kept)
-      real = t.lor(real, t.eq(obj, t.bv(o, ObjBits)));
-  }
+  Term real = matchesObjects(p, kept, converted && !read ? ArrayRef(ids) : ArrayRef<uint64_t>());
   Term size = uniformSize ? commonSize : this->size(obj);
   Term fits = n == 1 ? t.ult(offset(p), size)
                      : t.land(t.ule(t.bv(n, ptrBits), size),
@@ -1882,18 +1890,40 @@ Term Memory::checked(Term p) {
 Term Memory::readable(const State &st, Term p, uint64_t n) {
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return t.boolean(false);
-  Term known = t.boolean(false), len = t.bv(n, ptrBits);
+  SmallVector<uint64_t, 8> kept;
+  Term commonSize, commonExists;
+  bool uniformSize = true, uniformExists = true;
   for (uint64_t o : candidates(p, /*integers=*/false)) {
     if (!o || o >= objects.size() || objects[o].unchecked ||
         isa_and_nonnull<Function>(objects[o].constant))
       continue;
-    const auto &obj = objects[o];
-    Term fits = n == 1 ? t.ult(offset(p), obj.size)
-                       : t.land(t.ule(len, obj.size),
-                                t.ule(offset(p), t.sub(obj.size, len)));
-    Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), obj.exists);
-    known = t.lor(known, t.land(here, fits));
+    if (kept.empty()) {
+      commonSize = objects[o].size;
+      commonExists = objects[o].exists;
+    }
+    kept.push_back(o);
+    uniformSize &= commonSize == objects[o].size;
+    uniformExists &= commonExists == objects[o].exists;
   }
+  if (kept.empty())
+    return t.boolean(false);
+  auto fits = [&](Term size) {
+    if (n == 1)
+      return t.ult(offset(p), size);
+    Term len = t.bv(n, ptrBits);
+    return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+  };
+  Term known = t.boolean(false);
+  if (uniformSize && uniformExists) {
+    known = t.land(matchesObjects(p, kept), commonExists);
+  } else {
+    for (uint64_t o : kept) {
+      Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), objects[o].exists);
+      known = t.lor(known, uniformSize ? here : t.land(here, fits(objects[o].size)));
+    }
+  }
+  if (uniformSize)
+    known = t.land(known, fits(commonSize));
   std::vector<uint64_t> locals;
   return t.land(known, t.lnot(t.lor(freed(st, p), expired(st, p, locals))));
 }
@@ -2138,6 +2168,31 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   } catch (const Unsupported &) {
     return false;
   }
+  // Only the copy captured by this exit is simplified. The stored root
+  // keeps its history for paths on which this exit does not occur.
+  encode::Terms::Assumed memo;
+  auto captured = [&](Term p) {
+    auto truth = [&](Term c) {
+      if (t.entails(guard, c))
+        return 1;
+      return t.entailsNot(guard, c) ? 0 : -1;
+    };
+    return t.assuming(p, {}, 256, truth, &memo);
+  };
+  // Each stack root normally names just its local or null. Index its
+  // exact active condition once for every possible target at this exit.
+  DenseMap<uint64_t, Term> stackActive;
+  for (Term p : stackRoots) {
+    Term obj = object(captured(p));
+    for (uint64_t id : candidates(p)) {
+      if (id >= objects.size() || objects[id].kind != Kind::Stack)
+        continue;
+      Term here = t.eq(obj, t.bv(id, ObjBits));
+      auto [it, inserted] = stackActive.try_emplace(id, here);
+      if (!inserted)
+        it->second = t.lor(it->second, here);
+    }
+  }
   {
     // Byte provenance is still needed for heap edges and call havoc. For
     // declared variables, read only source-level pointer slots from this
@@ -2147,13 +2202,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     // Its local memo bypasses even certificate validation for repeated bytes.
     llvm::DenseMap<const void *, Term> addresses;
     llvm::SaveAndRestore addressScope(slotAddresses, &addresses);
-    DenseSet<uint64_t> activeStack;
-    for (Term p : stackRoots)
-      for (uint64_t o : candidates(p, true))
-        activeStack.insert(o);
     for (uint64_t o = 1; o < objects.size(); ++o) {
       if (objects[o].kind == Kind::Heap ||
-          (objects[o].kind == Kind::Stack && !activeStack.contains(o)))
+          (objects[o].kind == Kind::Stack && !stackActive.contains(o)))
         continue;
       const Object &obj = objects[o];
       if (!obj.rootType && !obj.rootDebugType)
@@ -2192,16 +2243,6 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       });
     }
   }
-  // Only the copy captured by this exit is simplified. The stored root
-  // keeps its history for paths on which this exit does not occur.
-  auto captured = [&](Term p) {
-    auto truth = [&](Term c) {
-      if (t.entails(guard, c))
-        return 1;
-      return t.entailsNot(guard, c) ? 0 : -1;
-    };
-    return t.assuming(p, {}, 256, truth);
-  };
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
@@ -2219,9 +2260,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     Kind kind = o < objects.size() ? objects[o].kind : Kind::Static;
     Term active;
     if (kind == Kind::Stack) {
-      active = t.boolean(false);
-      for (Term p : stackRoots)
-        active = t.lor(active, t.eq(object(captured(p)), t.bv(o, ObjBits)));
+      active = stackActive.lookup(o);
+      if (!active)
+        continue;
       active = t.land(active, live(o));
       if (t.isFalse(active))
         continue;
@@ -6749,21 +6790,20 @@ void Memory::havoc(State &st, Term p, Term len, std::optional<uint64_t> bound,
   noteWrite(st, p);
   if (trackInit)
     initRange(st, p, len, t.boolean(true));
-  Term bytes =
-      t.symbol("havoc#" + std::to_string(fresh++), s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(8)));
   Term prov = t.bv(environment ? EnvProvenance : IntProvenance, ObjBits);
-  auto value = [this, bytes, prov](const Term &d, bool) {
-    return State::Cell{t.select(bytes, d), prov};
-  };
+  auto provenance = [prov](const Term &, bool) { return State::Cell{{}, prov}; };
   const char *why = nullptr;
-  if ((!bound || *bound >= MinSeparate) && !(why = writeRange(st, p, len, "havoc", value, {}, true)))
+  if ((!bound || *bound >= MinSeparate) &&
+      !(why = writeRange(st, p, len, "havoc", provenance, {}, RangeWrite::Havoc)))
     return;
   if (!bound || *bound > MaxBytes)
     throw Unsupported(std::string("nondet contents of a symbolic size ") + why);
   prepare(st, p);
+  Term bytes = t.symbol("havoc#" + std::to_string(fresh++),
+                        s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(8)));
   std::vector<State::Cell> cells;
   for (uint64_t i = 0; i < *bound; ++i)
-    cells.push_back(value(t.bv(i, ptrBits), false));
+    cells.push_back({t.select(bytes, t.bv(i, ptrBits)), prov});
   writeBytes(st, p, std::move(cells), len);
 }
 
@@ -6799,7 +6839,7 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
     st.separate.set({o, 0}, {data, t.constArray(index, prov)});
     return;
   }
-  if (const char *why = writeRange(st, p, len, "runtime", value, {}, true))
+  if (const char *why = writeRange(st, p, len, "runtime", value, {}, RangeWrite::Runtime))
     throw Unsupported(std::string("pointers the runtime wrote ") + why);
 }
 
@@ -6849,7 +6889,7 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
 
 const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                                const std::function<State::Cell(const Term &, bool)> &value,
-                               llvm::ArrayRef<ProvEdge> from, bool elements) {
+                               llvm::ArrayRef<ProvEdge> from, RangeWrite mode) {
   std::vector<uint64_t> objs = candidates(dst);
   if (objs.empty())
     return "through a pointer into no known object";
@@ -6860,7 +6900,8 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   // Validate all destinations before flushing or changing any of them.
   for (uint64_t o : objs) {
     unsigned shift = shifts.lookup(o);
-    if (shift && (!elements || !owned.count(o) || !st.separate.find({o, 0}) || !from.empty() ||
+    if (shift && (mode == RangeWrite::Bytes || !owned.count(o) ||
+                  !st.separate.find({o, 0}) || !from.empty() ||
                   !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
                   !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
       return "into an unaligned or mixed-size object of elements";
@@ -6901,9 +6942,9 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                             : t.ite(in, written, t.select(prov ? below.prov : below.data, j));
       };
     };
-    // Aligned integer havoc needs only to preserve elements outside the
-    // range. The array itself supplies independent values inside it.
-    Term data = elements && shift
+    // A fresh array supplies independent bytes or aligned elements
+    // inside the range. Runtime pointer bytes still need their definition.
+    Term data = (mode == RangeWrite::Havoc || shift)
         ? t.havoc(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
                   below.data, [=](const Term &j) { return inRange(j).first; })
         : t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),

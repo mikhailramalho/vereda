@@ -32,6 +32,17 @@ int main() {
     equivalent(mem.readable(st, t.ite(g, p, mem.null()), 4), g);
     auto absent = mem.allocate(t.bv(8, bits), 4, t.boolean(false));
     assert(t.isFalse(mem.readable(st, absent, 4)));
+    auto q = mem.allocate(t.bv(8, bits), 4, t.boolean(true));
+    auto h = t.symbol("other", (*solver)->mkBoolSort());
+    auto sameSize = t.ite(g, p, q);
+    assert(t.isTrue(mem.readable(st, sameSize, 8)));
+    equivalent(mem.readable(st, t.ite(h, sameSize, mem.null()), 8), h);
+    equivalent(mem.readable(st, t.ite(g, p, absent), 8), g);
+    // An opaque id may also name something outside the exposed set.
+    auto id = t.symbol("unknown", (*solver)->mkBVSort(32));
+    auto unknown = mem.ptr(id, t.bv(0, bits));
+    equivalent(mem.readable(st, unknown, 8),
+               t.lor(t.eq(id, mem.object(p)), t.eq(id, mem.object(q))));
     auto raw = mem.fromAddress(t.bv(4096, bits));
     assert(t.isFalse(mem.readable(st, raw, 4)));
     mem.free(st, p);
@@ -40,6 +51,8 @@ int main() {
     auto joined = mem.ite(g, st, before);
     equivalent(mem.readable(joined, p, 4), t.lnot(g));
     auto local = mem.allocate(t.bv(4, bits), 4, t.boolean(true));
+    equivalent(mem.readable(st, sameSize, 8), t.lnot(g));
+    equivalent(mem.readable(st, t.ite(g, local, q), 8), t.lnot(g));
     auto alive = st;
     mem.setLive(st, local, false);
     assert(t.isFalse(mem.readable(st, local, 4)));

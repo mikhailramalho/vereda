@@ -674,6 +674,10 @@ private:
   // Without integers, none for an object fromAddress made.
   std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
+  // Build membership from sorted ids. For a complete selector we may
+  // instead exclude a shorter complement, including integer arms.
+  encode::Term matchesObjects(encode::Term p, llvm::ArrayRef<uint64_t> kept,
+                              llvm::ArrayRef<uint64_t> complete = {});
   // havoc, with prov the provenance of the bytes of a whole object written;
   // a constant object is left as it is unless constants.
   void havocWith(State &st, encode::Term p, std::optional<uint64_t> n,
@@ -819,6 +823,7 @@ private:
   std::vector<uint64_t> exposedObjects; // index = object id; 0 is null
   bool expiredStack = false;
   bool expiredExposedStack = false;
+  std::vector<uint64_t> reusedObjects; // in allocation order, including deferred layouts
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
@@ -928,14 +933,15 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
   // from. Null when done, else why it cannot be, having changed nothing: dst
   // points into no known object, fields, or elements without aligned bounds.
-  // With elements, complete integer elements can be assembled from value's bytes.
+  // Only havoc and runtime initialization accept aligned element ranges.
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
-                         llvm::ArrayRef<ProvEdge> from, bool elements = false);
+                         llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   // Object selectors of fromProgramAddress results.
