@@ -2657,7 +2657,7 @@ public:
 
   void processExit(Term guard, const memory::State &st, bool normal = true) {
     processExits.push_back({currentEvent, normal});
-    if (!normal || opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+    if (!normal || !tracksLeaks() || threadLocalGlobals.empty()) return;
     // The terminating thread's TLS is still live. Its private writes never
     // enter the SC ledger, so record its final pointer slots on this path.
     // An ordinary worker return or pthread_exit ends that thread's TLS.
@@ -2860,7 +2860,7 @@ public:
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
       }
-    if (opts.property == Property::ValidMemSafety && !threadHeap.empty())
+    if (tracksLeaks() && !threadHeap.empty())
       threadLeaks();
   }
 
@@ -11045,7 +11045,7 @@ private:
         continue;
       // An SC prefix can stop immediately before this instruction. Its
       // operands and active frames still exist, including a pending return.
-      if (!workers.empty() && opts.property == Property::ValidMemSafety && arrival != guard) {
+      if (!workers.empty() && tracksLeaks() && arrival != guard) {
         mem.setContext(arrival);
         captureLeakRoots(frame, inst, st, t.land(arrival, t.lnot(guard)), nullptr, true);
         mem.setContext(guard);
@@ -11127,7 +11127,7 @@ private:
         guard = call(frame, *c, guard, st);
         // A blocking operation can stop after the instruction was entered
         // but before it returned. Its caller still owns the same roots.
-        if (!workers.empty() && opts.property == Property::ValidMemSafety && guard != entered) {
+        if (!workers.empty() && tracksLeaks() && guard != entered) {
           const Function *f = ir::calledFunction(*c);
           if (f && is_contained<StringRef>({"pthread_mutex_lock", "pthread_rwlock_rdlock",
                   "pthread_rwlock_wrlock", "sem_wait", "__vereda_sync_once_enter",
@@ -12202,7 +12202,7 @@ private:
       if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
-        if (normal && opts.property == Property::ValidMemSafety &&
+        if (normal && tracksLeaks() &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
@@ -12234,10 +12234,9 @@ private:
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
             !c.getType()->isVoidTy())
           throw Unsupported("threaded free signature");
-        // Only valid-memsafety's leak check reads the completed free
-        // ledger. The other leak checks read the walk's heap, which a
-        // threaded free leaves untouched.
-        if (opts.property != Property::ValidMemSafety && (cleansLeaks() || tracksLeaks()))
+        // Reachability checks read the completed free ledger. Cleanup
+        // still uses the walk's heap, which a threaded free leaves untouched.
+        if (cleansLeaks())
           throw Unsupported("threaded free under a leak check");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
@@ -14994,7 +14993,7 @@ private:
   // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
-    if (threads && opts.property == Property::ValidMemSafety)
+    if (threads && tracksLeaks())
       return; // Only the completed event ledger knows which allocations survive.
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     // An assumed iteration needs no leak hypothesis. In particular the
@@ -15542,7 +15541,7 @@ private:
         if (!t.isTrue(initialized)) {
           Term before = guard;
           guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
-          if (!workers.empty() && opts.property == Property::ValidMemSafety)
+          if (!workers.empty() && tracksLeaks())
             captureLeakRoots(frame, inst, st, t.land(before, t.lnot(guard)), nullptr, true);
           mem.setContext(guard);
         }
