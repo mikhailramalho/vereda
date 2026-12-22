@@ -2528,9 +2528,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
 }
 
 Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
-                       llvm::ArrayRef<Term> stackRoots) {
+                       llvm::ArrayRef<Term> stackRoots, Term guard) {
   LeakGraph graph;
-  if (!trackLeaks(graph, t.boolean(true), st, roots, stackRoots))
+  if (!trackLeaks(graph, guard ? guard : t.boolean(true), st, roots, stackRoots))
     return t.boolean(false);
   // A check's equations belong to its positive violation query. Keeping
   // unrelated return-state equations at solver level zero makes every
