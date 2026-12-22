@@ -7062,8 +7062,7 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   if (d && s && d->second == 0 && s->second == 0) {
     auto to = fieldStorage.find(d->first), from = fieldStorage.find(s->first);
     if (to != fieldStorage.end() && from != fieldStorage.end() &&
-        to->second.stride == from->second.stride &&
-        to->second.fields.size() == from->second.fields.size()) {
+        to->second.stride == from->second.stride) {
       const APInt *ds = t.constant(objects[d->first].size);
       const APInt *ss = t.constant(objects[s->first].size);
       std::vector<std::pair<FieldStorage, FieldStorage>> pairs;
@@ -7072,14 +7071,32 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
           for (const auto &b : from->second.fields)
             if (a.field.offset == b.field.offset && a.field.bytes == b.field.bytes)
               pairs.emplace_back(a, b);
-      if (pairs.size() == to->second.fields.size()) {
+      bool complete = pairs.size() == to->second.fields.size() &&
+                      pairs.size() == from->second.fields.size();
+      uint64_t stride = to->second.stride;
+      bool copyGaps = d->first != s->first && n <= MaxBytes && n % stride == 0;
+      if (complete || (!pairs.empty() && copyGaps)) {
         for (const auto &[a, b] : pairs)
           copy(st, ptr(t.bv(a.object, ObjBits), t.bv(0, ptrBits)),
                ptr(t.bv(b.object, ObjBits), t.bv(0, ptrBits)),
                (n / to->second.stride) * a.field.bytes);
         // The original backing still preserves padding and unobserved fields.
-        if (copyArray(st, dst, src, n, true))
+        if (complete && copyArray(st, dst, src, n, true))
           return;
+        // Keep shared field arrays even when the two objects partition
+        // different fields. Only unmatched fields and padding need bytes.
+        if (copyGaps) {
+          invalidateSCForwarding(st, dst);
+          llvm::BitVector covered(stride);
+          for (const auto &pair : pairs) {
+            const Field &f = pair.first.field;
+            covered.set(f.offset, f.offset + f.bytes);
+          }
+          for (uint64_t i = 0; i < n; ++i)
+            if (!covered[i % stride])
+              writeByte(st, ptr({d->first, i}), readByte(st, ptr({s->first, i})));
+          return;
+        }
       }
     }
   }
