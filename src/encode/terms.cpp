@@ -3987,7 +3987,7 @@ Ref Terms::rewriteArray(const Ref &array, llvm::DenseMap<const void *, Ref> &rep
 }
 
 Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
-                 const Ref &below, Def inside) {
+                 const Ref &below, Def inside, std::function<bool(const Ref &)> misses) {
   Ref r(s.mkSymbol(name, sort));
   // The self select is free inside the range. Equating it to this
   // definition constrains only the elements that havoc must preserve.
@@ -3998,7 +3998,8 @@ Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
     Ref arbitrary = make({Op::Select, r, index});
     return isTrue(in) ? arbitrary : ite(in, arbitrary, select(below, index));
   };
-  auto misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
+  if (!misses)
+    misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
   lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), std::move(inside)});
   preservedArrays.try_emplace(r.id(), below);
   return r;

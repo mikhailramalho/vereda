@@ -421,7 +421,7 @@ public:
   // A fresh array, arbitrary where inside(index) holds and equal to below
   // elsewhere.
   Ref havoc(const camada::SMTSortRef &sort, const std::string &name,
-            const Ref &below, Def inside);
+            const Ref &below, Def inside, std::function<bool(const Ref &)> misses = {});
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
   // Copy a scalar DAG using only the supplied leaf map (also within this solver).
