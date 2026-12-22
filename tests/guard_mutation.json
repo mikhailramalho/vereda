@@ -575,9 +575,9 @@
   {
     "name": "free-release",
     "file": "src/analysis/writes.cpp",
-    "anchor": "        writes.releases = true;",
-    "replacement": "        (void)0;",
-    "test": "tests/vereda/kinduction_heap_release_false.c"
+    "anchor": "free call in induction\");\n        writes.releaseSites.insert(c);",
+    "replacement": "free call in induction\");\n        (void)0;",
+    "test": "tests/vereda/kinduction_history_replace_twice.c"
   },
   {
     "name": "recurrent-pointer",
