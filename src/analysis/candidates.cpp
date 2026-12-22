@@ -1,7 +1,7 @@
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
-#include "analysis/guarded_range.h"
+#include "ir/guarded_range.h"
 #include "ir/callee.h"
 #include "analysis/differences.h"
 #include "analysis/intervals.h"
@@ -897,11 +897,11 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
 // Follow the acyclic arithmetic that scales a length. At a phi, join
 // incoming edge ranges without following recurrences through the back edge.
 static ConstantRange divisorRange(Value *v, Instruction &use, DominatorTree &dt) {
-  auto range = guardedRange(v, use.getParent(), nullptr, dt);
+  auto range = ir::guardedRange(v, use.getParent(), nullptr, dt);
   if (auto *phi = dyn_cast<PHINode>(v)) {
     auto incoming = ConstantRange::getEmpty(range.getBitWidth());
     for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
-      incoming = incoming.unionWith(guardedRange(phi->getIncomingValue(i),
+      incoming = incoming.unionWith(ir::guardedRange(phi->getIncomingValue(i),
                     phi->getIncomingBlock(i), phi->getParent(), dt));
     return range.intersectWith(incoming);
   }
