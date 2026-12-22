@@ -2730,7 +2730,7 @@ static int run(int argc, char **argv) {
       return finish(successful());
     }
     if (!path.inputs.empty() && !vereda::ir::needsThreadModel(*fn->getParent())) {
-      vereda::walker::InputProbe probe{nullptr, path.inputs};
+      vereda::walker::InputProbe probe{nullptr, path.inputs, path.edges};
       progress("Replaying candidate inputs from finite state closure");
       unsigned ignored = 0;
       try {
@@ -2820,7 +2820,7 @@ static int run(int argc, char **argv) {
                 }
               }
     for (const auto &input : floatInputs) {
-      vereda::walker::InputProbe probe{&input, {}};
+      vereda::walker::InputProbe probe{&input, {}, {}};
       unsigned ignored = 0;
       int result;
       try {

@@ -11544,6 +11544,18 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
+    // A unique live successor must match the private replay route.
+    if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+        isa<CondBrInst, SwitchInst>(pred->getTerminator())) {
+      auto &probe = *opts.inputProbe;
+      if (probe.nextEdge == probe.edges.size() ||
+          probe.edges[probe.nextEdge] != std::pair{pred->getTerminator(), succ}) {
+        util::info() << "Candidate input replay diverged at "
+                     << ir::location(*pred->getTerminator()).display() << "\n";
+        throw Unsupported("input replay left its proposed edge");
+      }
+      ++probe.nextEdge;
+    }
     // Where every path from succ ends the program, the end inspects memory
     // there (leaks) and nothing comes after, so succ is walked on arrival,
     // against the arriving path's own state and values, its phis taking
@@ -11687,6 +11699,11 @@ private:
             taken[1 - i] = guard;
             edge[1 - i] = Term();
           }
+      // Fixing integer inputs need not fix e.g. the address layout.
+      // When both edges remain possible the walk is no longer a single
+      // route. Keep checking the inputs and let the solver validate it.
+      if (opts.inputProbe && !t.isFalse(taken[0]) && !t.isFalse(taken[1]))
+        opts.inputProbe->edges = {};
       arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
       arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
@@ -11733,6 +11750,11 @@ private:
       Term fallback = enc.assuming(t.lnot(anyCase));
       Term &d = taken[sw->getDefaultDest()];
       d = d ? t.lor(d, fallback) : fallback;
+      if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+          llvm::count_if(taken, [&](const auto &arm) {
+            return !t.isFalse(t.land(guard, arm.second));
+          }) > 1)
+        opts.inputProbe->edges = {};
       for (auto &[succ, to] : taken)
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {

@@ -470,8 +470,17 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
     points.erase(std::unique(points.begin(), points.end()), points.end());
   }
   std::map<Key, Summary> seen;
-  std::vector<State> pending;
-  pending.push_back(std::move(initial));
+  // Exploration is depth first. Each pending alternative needs only
+  // the length of the shared edge prefix and its own successor. Keep
+  // one active route outside the coverage key and the input budget.
+  decltype(path.edges) edges;
+  struct Pending {
+    State state;
+    size_t depth;
+    BasicBlock *successor = nullptr;
+  };
+  std::vector<Pending> pending;
+  pending.emplace_back(std::move(initial), 0);
   unsigned steps = 0;
   size_t saved = 0, copied = 0;
   // Charge the whole live stack before forking, including values we
@@ -488,8 +497,16 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   // Every successor is explored, covered by a previous header summary,
   // or forces fallback to ordinary BMC.
   while (!pending.empty()) {
-    State s = std::move(pending.back());
+    auto [s, depth, successor] = std::move(pending.back());
     pending.pop_back();
+    edges.resize(depth);
+    auto take = [&](BasicBlock *to) {
+      if (s.log && edges.size() < MaxSavedFacts)
+        edges.emplace_back(s.pc, to);
+      s.jump(to);
+    };
+    if (successor)
+      take(successor);
     while (Instruction *i = s.pc) {
       if (++steps > 50000000 || pending.size() > 2048 || s.stack.size() > 32)
         return false;
@@ -531,7 +548,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
               if (!affordable(s, parts.size() - 1))
                 return false;
               for (size_t n = 1; n < parts.size(); ++n) {
-                auto &other = pending.emplace_back(s);
+                auto &other = pending.emplace_back(s, edges.size()).state;
                 (isa<GlobalVariable>(v) ? other.globals : other.locals)[v] =
                     Fact::from(m.getContext(), parts[n].second);
               }
@@ -608,30 +625,26 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         if (!known) {
           if (!affordable(s, 1))
             return false;
-          auto &other = pending.emplace_back(s);
-          if (assume(other, false))
-            other.jump(b->getSuccessor(1));
-          else
+          auto &other = pending.emplace_back(s, edges.size(), b->getSuccessor(1)).state;
+          if (!assume(other, false))
             pending.pop_back();
         }
         bool edge = !known || !known->isZero();
         if (!known && !assume(s, edge))
           break;
-        s.jump(b->getSuccessor(!edge));
+        take(b->getSuccessor(!edge));
         continue;
       }
       if (auto *sw = dyn_cast<SwitchInst>(i)) {
         auto *v = sw->getCondition();
         if (auto *c = s.read(v).constant())
-          s.jump(sw->findCaseValue(c)->getCaseSuccessor());
+          take(sw->findCaseValue(c)->getCaseSuccessor());
         else {
           if (sw->getNumCases() > 128 || !affordable(s, sw->getNumCases()))
             return false;
           for (auto item : sw->cases()) {
-            auto &other = pending.emplace_back(s);
-            if (other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
-              other.jump(item.getCaseSuccessor());
-            else
+            auto &other = pending.emplace_back(s, edges.size(), item.getCaseSuccessor()).state;
+            if (!other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
               pending.pop_back();
           }
           bool feasible = true;
@@ -639,7 +652,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             feasible &= s.assume(v, item.getCaseValue(), ICmpInst::ICMP_NE);
           if (!feasible)
             break;
-          s.jump(sw->getDefaultDest());
+          take(sw->getDefaultDest());
         }
         continue;
       }
@@ -658,8 +671,13 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         auto *f = call->getCalledFunction();
         if (f && (ir::libraryName(*f) == "reach_error" ||
                   ir::libraryName(*f) == "__vereda_error_label")) {
-          if (s.log)
+          if (s.log) {
             log.recover(s.history, s.visits, path);
+            // Keep input replay available even when a long route fills
+            // the optional storage. Only compare against a complete path.
+            if (edges.size() < MaxSavedFacts)
+              path.edges = std::move(edges);
+          }
           if (proposals && abstracted)
             propose(seen, m, *proposals);
           return false;
