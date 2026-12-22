@@ -28,18 +28,18 @@ available. No partial route is used for matching.
 
 ## Private replay only
 
-The walker ignores folded-false arrivals. On any other conditional or
-switch arrival it checks the next route entry before interpreting the
-destination. A different source, destination or extra live edge abandons
-the private walk. Even if the predicted arm was visited first, a second
-possible arm can invalidate the replay. This conservative check does
-not require proving feasibility and does not constrain the symbolic
-fallback. Neither abandoning nor following the route supplies a verdict.
-An error still needs the normal solver and witness path.
+The walker ignores folded-false arrivals. For a unique live
+conditional or switch successor it checks the next route entry before
+interpreting the destination. A different source, destination or extra
+edge abandons the private walk. When several successors are live,
+the walk can visit multiple paths and a linear sequence cannot tell
+which of them is wrong. Stop comparing edges and keep the original
+input replay in that case. No symbolic path is constrained and an
+error still needs the normal solver and witness path.
 
 ## Measurements
 
-Main d63da10a8 and the patch used Release LLVM 23.1.6 builds, the
+Main d63da10a8 and 5a10f4dcb used Release LLVM 23.1.6 builds, the
 unreach-call wrapper for ILP32, incremental BMC and k-induction, query
 tracing, two logical CPUs per job, 6 GiB of address space and a 60-second
 wall limit. Four tasks ran at once on each build. The sample is the ten
@@ -76,4 +76,26 @@ The regression suite covers a divergent conditional, a switch taking
 the wrong destination, two live arms and a matching 257-input route
 with shared switch destinations. All 34 focused registrations passed.
 The broader selection of 1,764 tests had 11 skips and no failures.
+## Symbolic forks
+
+CI found a regression in chain_order_unlimited@run2. Fixing integer
+inputs leaves global addresses symbolic. The first comparison in pad
+therefore had two live successors. Discarding the replay there forced
+several ordinary bounds and repeated layout solves. The private replay
+can already check all feasible layouts at its recorded bound.
+
+Three interleaved tests/run.py runs per build with the ILP32 property
+file and k-induction yielded these medians. Each found the error.
+
+| Build | Wall (s) | Solve (s) | Peak (MiB) |
+|---|---:|---:|---:|
+| CI base 3ac63565c | 1.22 | 0.77 | 130 |
+| 5a10f4dcb | 5.58 | 2.00 | 295 |
+| Keep replay on symbolic forks | 1.32 | 0.93 | 130 |
+
+All 38 state and chain controls passed. The repeated 20-task sample
+retained all 12 identical witnesses, verified independently as above,
+and the same eight timeouts. The six unsuccessful attempts still
+detected a divergence.
+
 Follow-up issues: none.
