@@ -37,6 +37,7 @@
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/WithColor.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/xxhash.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -558,6 +559,42 @@ struct BMCState {
   }
 
   bool resumable() const { return walk && walk->resumable(); }
+
+  // An inductive step this state found inconclusive in a single round, with
+  // nothing refined: its walk's sizes and hypotheses, and once the same sizes
+  // came back, a hash of its formula. A later bound whose walk builds the
+  // same formula under the same hypotheses gets the same answer.
+  struct StepQuery {
+    std::array<size_t, 4> sizes;
+    bool propertyFirst;
+    std::vector<vereda::analysis::Candidate> candidates;
+    std::optional<uint64_t> formula;
+    bool sameWalk(const StepQuery &other) const {
+      return sizes == other.sizes && propertyFirst == other.propertyFirst &&
+             candidates == other.candidates;
+    }
+  };
+  std::optional<StepQuery> inconclusiveStep;
+
+  // The assertions, the pending layout separations and every check's
+  // claim, as the solver sees them. Nothing is asserted: flushing the
+  // separations would make the later solve eager.
+  uint64_t formulaHash() {
+    std::string text, part;
+    solver->dump(text);
+    auto add = [&](vereda::encode::Term term) {
+      part.clear();
+      terms.solverTerm(term)->dump(part);
+      text += part;
+    };
+    for (const auto &separation : terms.separations())
+      add(terms.separationConstraint(separation));
+    for (const auto &check : checks) {
+      text += check.comment + check.loc.str();
+      add(check.violated);
+    }
+    return llvm::xxh3_64bits(text);
+  }
 };
 
 static vereda::analysis::WitnessDeclarations witnessDeclarations() {
@@ -956,13 +993,16 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   };
   struct BaseFinished {};
   bool keepPreserved = false;
+  unsigned rounds = 0;
   try {
     for (;;) {
       if (!std::exchange(keepPreserved, false))
         candidates.preserved.clear();
+      ++rounds;
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
+        auto inconclusiveStep = retained ? std::move(retained->inconclusiveStep) : std::nullopt;
         auto created = vereda::solver::create(solverKind, true, /*inductionStep=*/true);
         if (!created) {
           consumeError(created.takeError());
@@ -972,6 +1012,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         retained = std::make_unique<BMCState>(std::move(*created), fn,
                                             ubUninitCheck && property == Property::All);
         retained->memory->useEndpointDisjointness();
+        retained->inconclusiveStep = std::move(inconclusiveStep);
         candidates.checks.clear();
         candidates.innerChecks.clear();
       }
@@ -1136,6 +1177,22 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
             !state.terms.linearStep(roots)) {
           stepInfo() << "Deferring nonlinear step obligations at bound " << k << "\n";
           return false;
+        }
+      }
+      // Solving the same formula again cannot change the answer. Only a first
+      // round counts: a retry follows a refinement made within this call.
+      std::optional<BMCState::StepQuery> query;
+      if (rounds == 1 && !reuse && !sample && !witnessReplay && !dumpSMTOnly && !dumpSMTToo) {
+        query.emplace(BMCState::StepQuery{
+            {state.checks.size(), state.encoder->symbolCount(), state.memory->objectCount(),
+             state.memory->historyCount()},
+            propertyFirst, candidates.list, std::nullopt});
+        if (state.inconclusiveStep && state.inconclusiveStep->sameWalk(*query)) {
+          query->formula = state.formulaHash();
+          if (query->formula == state.inconclusiveStep->formula) {
+            stepInfo() << "Inductive step k = " << k << " inconclusive (same query as before)\n";
+            return false;
+          }
         }
       }
       stepInfo() << (witnessReplay ? "checking preservation k = " : "Solving inductive step k = ")
@@ -1518,6 +1575,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         }
       }
       stepInfo() << "Inductive step k = " << k << (holds ? " holds" : " inconclusive") << "\n";
+      if (!holds && rounds == 1 && query)
+        state.inconclusiveStep = std::move(query);
       if (!holds)
         restore();
       return holds;
