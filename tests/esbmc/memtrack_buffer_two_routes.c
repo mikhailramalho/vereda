@@ -42,8 +42,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memtrack_buffer_two_routes
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

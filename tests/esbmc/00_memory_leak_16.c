@@ -23,8 +23,5 @@ void really ( void )
    free(p);
 }
 // Imported from ESBMC regression/esbmc/00_memory_leak_16
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

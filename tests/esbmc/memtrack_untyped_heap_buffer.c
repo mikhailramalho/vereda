@@ -27,8 +27,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/memtrack_untyped_heap_buffer
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: verdict none

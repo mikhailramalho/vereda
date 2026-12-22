@@ -12,7 +12,7 @@ int main(void)
   return s;
 }
 // Imported from ESBMC regression/esbmc/synth_loop_invariant_reject_termination_check
-// Needs: --loop-invariant-check --termination
+// Needs: --loop-invariant-check
 // RUN: --loop-invariant-check --termination
 // MODE: FUTURE
 // EXPECT: ^ERROR: --loop-invariant-check cannot be combined with --termination$

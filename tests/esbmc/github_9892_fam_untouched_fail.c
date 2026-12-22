@@ -23,8 +23,5 @@ int main()
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_9892_fam_untouched_fail
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak
-// MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: verdict none

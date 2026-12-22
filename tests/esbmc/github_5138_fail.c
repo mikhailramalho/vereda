@@ -38,9 +38,6 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc/github_5138_fail
-// Needs: --no-abnormal-memory-leak
 // RUN: --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --force-malloc-success -m64
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: ^.*forgotten memory.*$
-// MODE: FUTURE
-// Vereda: verdict none

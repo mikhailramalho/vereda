@@ -26,9 +26,8 @@ int main(void)
   }
 }
 // Imported from ESBMC regression/esbmc/nonterm_eca_discarded_result_fail
-// Needs: --termination
 // RUN: --termination --max-inductive-step 3 --k-step 2 --unlimited-k-steps
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Recurrent set shows a non-terminating execution
-// Vereda: verdict none
+// Vereda: verdict FAILED
