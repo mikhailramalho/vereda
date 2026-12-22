@@ -437,10 +437,29 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     bool sequence = r.memory && all_of(sources, [&](size_t j) { return ordered(j, i); });
     sources.append(local);
-    for (size_t k = 1; sequence && k < sources.size(); ++k) {
-      const auto &a = events[sources[k - 1]], &b = events[sources[k]];
-      sequence = ordered(sources[k - 1], sources[k]) ||
-                 (a.thread == b.thread && a.clock == b.clock && t.isFalse(alias(a, b)));
+    // ordered(a, b) holds under b's guard. Chaining adjacent pairs
+    // would assume that every intermediate store ran. Instead each new
+    // store must follow the last clock of every earlier writer thread.
+    // Program order covers that thread's older clocks even if disabled.
+    llvm::SmallVector<size_t, 4> priorWriters;
+    for (size_t k = 0; sequence && k < sources.size(); ++k) {
+      size_t j = sources[k];
+      const auto &w = events[j];
+      bool seen = false;
+      for (size_t &earlier : priorWriters) {
+        const auto &a = events[earlier];
+        bool same = a.thread == w.thread;
+        if (!ordered(earlier, j) &&
+            !(same && a.clock == w.clock && t.isFalse(alias(a, w)))) {
+          sequence = false;
+          break;
+        }
+        if (same) {
+          earlier = j;
+          seen = true;
+        }
+      }
+      if (!seen) priorWriters.push_back(j);
     }
     if (sequence) {
       Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
