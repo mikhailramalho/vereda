@@ -831,6 +831,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
   decodedAddresses.clear();
+  mixedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
@@ -937,6 +938,15 @@ Term Memory::global(const GlobalValue *g) const {
 Term Memory::globalIfAny(const GlobalValue *g) const {
   auto it = globals.find(g);
   return it == globals.end() ? Term() : it->second;
+}
+
+Term Memory::integerAddress(Term p) {
+  if (auto it = mixedAddresses.find(p.id()); it != mixedAddresses.end()) {
+    // Preserve the base publication and layout effects of address().
+    base(object(p));
+    return it->second.second;
+  }
+  return address(p);
 }
 
 Term Memory::address(Term p) {
@@ -1167,8 +1177,46 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromProgramAddress(Term a) {
-  Term r = fromAddress(a);
-  if (Term o = object(r); fromInteger.count(o.id()))
+  // Addressing a pointer with a symbolic object may have read its base
+  // from the layout table. Recover that object only if every possible
+  // row identifies a live, exposed allocation containing the result.
+  Term r;
+  if (bases && !deferAddress && !addressExists && !hasHistory()) {
+    auto recover = [&](Term b, Term off) -> Term {
+      Term table, obj;
+      if (!t.selected(b, table, obj) || table != bases)
+        return {};
+      bool unknown;
+      auto ids = candidates(obj, true, &unknown);
+      if (unknown || ids.empty() || ids.front() == 0 || ids.back() >= objects.size())
+        return {};
+      for (uint64_t id : ids) {
+        const Object &o = objects[id];
+        if (!o.exposed || !baseRows.contains(id) || o.possiblyFreed || o.reused)
+          return {};
+        // Keep one-past addresses in the general search. Another observed
+        // object may start there. Check the actual pointer-width offset,
+        // including any wrapping in the integer arithmetic.
+        Term inside = t.land(o.exists, t.ult(off, o.size));
+        if (!t.isTrue(inside) && !(known && t.decide(inside, known) == 1) &&
+            !addressEntails(inside))
+          return {};
+      }
+      return ptr(obj, off);
+    };
+    Term x, y;
+    if (t.isAdd(a, x, y)) {
+      r = recover(x, y);
+      if (!r)
+        r = recover(y, x);
+    } else {
+      r = recover(a, t.bv(0, ptrBits));
+    }
+  }
+  bool recovered = bool(r);
+  if (!r)
+    r = fromAddress(a);
+  if (Term o = object(r); recovered || fromInteger.count(o.id()))
     programConverted.try_emplace(o.id(), o);
   return r;
 }
@@ -4448,8 +4496,17 @@ Term Memory::load(State &st, Term p, Type *ty) {
         Term b = base(obj);
         Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
         r = ptr(obj, off);
-        if (conv)
-          r = t.ite(isInt, conv, r);
+        if (conv) {
+          Term typed = r;
+          r = t.ite(isInt, conv, typed);
+          // The typed arm adds back the base just subtracted. If the
+          // integer arm also re-encodes to these bits, ptrtoint of the
+          // whole choice can use them without choosing a base again.
+          auto it = decodedAddresses.find(conv.id());
+          if (it != decodedAddresses.end() && it->second.second == bits &&
+              t.choice(r, c, x, y) && c == isInt && x == conv && y == typed)
+            mixedAddresses.try_emplace(r.id(), r, bits);
+        }
       }
       // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids
       // both fromAddress(a) and select(bases, obj), while still
