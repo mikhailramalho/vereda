@@ -6110,6 +6110,26 @@ static void keepAddressCompares(Module &m, bool keep) {
     }
     return false;
   };
+  // A difference of two fixed offsets from the same SSA pointer cannot
+  // reveal its address. The base cancels modulo the pointer width, even
+  // after a wrapping GEP. A wider conversion could expose that wrap.
+  auto relative = [&](User *u) {
+    auto *sub = dyn_cast<BinaryOperator>(u);
+    if (!sub || sub->getOpcode() != Instruction::Sub || !sub->getType()->isIntegerTy())
+      return false;
+    auto *a = dyn_cast<PtrToIntInst>(sub->getOperand(0));
+    auto *b = dyn_cast<PtrToIntInst>(sub->getOperand(1));
+    if (!a || !b || a->getPointerAddressSpace() || b->getPointerAddressSpace())
+      return false;
+    const DataLayout &dl = m.getDataLayout();
+    unsigned bits = dl.getIndexSizeInBits(0);
+    if (sub->getType()->getIntegerBitWidth() > bits)
+      return false;
+    APInt x(bits, 0), y(bits, 0);
+    auto *base = a->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, x, true);
+    return !isa<UndefValue>(base) &&
+           base == b->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, y, true);
+  };
   SetVector<PtrToIntInst *> kept;
   bool escapes = false;
   for (Function &f : m) {
@@ -6128,9 +6148,10 @@ static void keepAddressCompares(Module &m, bool keep) {
       if (!reached.insert(v).second)
         continue;
       for (User *u : v->users())
-        if (transparent(u))
-          work.push_back(u);
-        else if (isa<ICmpInst, CondBrInst, SwitchInst>(u))
+        if (transparent(u)) {
+          if (!relative(u))
+            work.push_back(u);
+        } else if (isa<ICmpInst, CondBrInst, SwitchInst>(u))
           compares.insert(u);
         else if (!reportsOnly(u)) {
           escapes = true;
