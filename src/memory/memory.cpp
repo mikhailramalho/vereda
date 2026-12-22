@@ -1404,6 +1404,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
+      // Retain layout order even for a conditional allocation absent on
+      // this path. A deferred conversion uses its own event clock, and a
+      // reusable slot decode must not depend on unrecorded encoder facts.
+      if (!addressExists && !recordingAddress && !t.isTrue(o.exists) &&
+          side(o.exists, /*useFacts=*/true) == 0)
+        continue;
       const APInt *size = t.constant(o.size);
       bool smallAligned = size && o.align > 1 && llvm::isPowerOf2_64(o.align) &&
                           size->ult(o.align) && llvm::Log2_64(o.align) < ptrBits;
@@ -3613,16 +3619,15 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   return out;
 }
 
-int Memory::side(const Term &c, bool writing) {
+int Memory::side(const Term &c, bool useFacts) {
   if (context) {
     if (t.entails(context, c))
       return 1;
     if (t.entailsNot(context, c))
       return 0;
   }
-  // Facts select an effect's destination, without specializing the pointer
-  // values returned by loads and address conversions to the current path.
-  return writing && decideCondition ? decideCondition(c) : -1;
+  // Only callers whose decisions stay on this path may use encoder facts.
+  return useFacts && decideCondition ? decideCondition(c) : -1;
 }
 
 // Compute the symbolic row before reading the backing byte. Visit only
@@ -3704,7 +3709,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
     at = fieldPointer(at);
   Term cond, x, y;
   if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
-    if (int pick = side(cond, /*writing=*/true); pick >= 0) {
+    if (int pick = side(cond, /*useFacts=*/true); pick >= 0) {
       writeByte(st, pick ? x : y, c, projected);
       return;
     }
