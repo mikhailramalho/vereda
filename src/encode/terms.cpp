@@ -1964,6 +1964,8 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
+    if (ca && ca->isAllOnes()) return sub(bv(0, a.width()), b);
     // Multiplication by 2^k + 1 places a second copy k bits above
     // the first. If they cannot overlap, concatenate their surviving
     // bits directly, including any truncation of the upper copy.
@@ -2040,6 +2042,8 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return udiv(x, y); }))
       return r;
     if (cb && cb->isOne()) return a;
+    if (ca && ca->isZero())
+      return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     // x * c / c is x when x * c does not wrap.
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
       if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -2082,6 +2086,7 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sdiv(x, y); }))
       return r;
     if (cb && cb->isOne()) return a;
+    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
     // SMT division of zero by zero yields all ones, as in udiv.
     if (ca && ca->isZero())
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
@@ -2108,6 +2113,7 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
     if (ca && cb && !cb->isZero()) return bv(ca->urem(*cb));
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return urem(x, y); }))
       return r;
+    if (ca && ca->isZero()) return a;
     if (cb && cb->isOne()) return bv(0, a.width());
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
       if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -2141,6 +2147,7 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return srem(x, y); }))
       return r;
     if (cb && cb->isOne()) return bv(0, a.width());
+    if (cb && cb->isAllOnes()) return bv(0, a.width());
     // SMT remainder by zero returns the dividend.
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
@@ -2250,6 +2257,7 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
       return r;
     if (ca && (ca->isZero() || ca->isAllOnes())) return a;
     if (cb && cb->isZero()) return a;
+    if (unsignedBits(a) < a.width()) return lshr(a, b);
     if (!cb) return make({Op::AShr, a, b});
     unsigned w = a.width();
     if (cb->uge(w)) {
@@ -2731,6 +2739,7 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   if (const APInt *ca = constant(a)) return bv(ca->sext(ca->getBitWidth() + n));
   if (Ref r = lift(a, [&](const Ref &x) { return sext(x, n); }))
     return r;
+  if (unsignedBits(a) < a.width()) return zext(a, n);
   if (const Node *z = node(a)) {
     if (z->op == Op::SExt)
       return sext(z->a, z->x + n);
@@ -2900,6 +2909,11 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
+    if (const APInt *k = ca ? ca : cb; k && !k->isZero()) {
+      const Ref &x = ca ? b : a;
+      if (k->countr_zero() < zeros(x) || k->getActiveBits() > unsignedBits(x))
+        return boolean(false);
+    }
     if (!ca && !cb) {
       auto shlMulEqual = [&](const Ref &s, const Ref &m) {
         const Node *ns = node(s), *nm = node(m);
@@ -3077,10 +3091,33 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
       (max && (sign ? max->isMaxSignedValue() : max->isAllOnes())))
     return boolean(inclusive);
 
+  // At a one-value endpoint, the comparison fixes the operand.
+  if (cb) {
+    APInt low = sign ? APInt::getSignedMinValue(a.width()) : APInt(a.width(), 0);
+    if (*cb == (inclusive ? low : low + 1))
+      return eq(a, bv(low));
+  }
+  if (ca) {
+    APInt high = sign ? APInt::getSignedMaxValue(b.width()) : APInt::getAllOnes(b.width());
+    if (*ca == (inclusive ? high : high - 1))
+      return eq(b, bv(high));
+  }
+
   auto fits = [](const APInt &c, unsigned w) {
     return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
   };
   const Node *na = node(a), *nb = node(b);
+  // Different high words decide the order. With matching high words
+  // the low words compare unsigned even for a signed whole.
+  if (const Node *n = ca ? nb : cb ? na : nullptr; n && n->op == Op::Concat)
+    if (const APInt *prefix = constant(n->a)) {
+      const APInt &k = ca ? *ca : *cb;
+      APInt high = k.extractBits(prefix->getBitWidth(), n->b.width());
+      if (*prefix != high)
+        return boolean((sign ? prefix->slt(high) : prefix->ult(high)) != bool(ca));
+      Ref low = bv(k.trunc(n->b.width()));
+      return compare<inclusive ? Op::Ule : Op::Ult>(ca ? low : n->b, ca ? n->b : low);
+    }
   if (na && nb && na->op == Op::Ite && nb->op == Op::Ite)
     if (Ref r = compareChoices(op, *na, *nb))
       return r;
