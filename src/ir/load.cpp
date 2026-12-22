@@ -8021,7 +8021,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
   // LLVM may only synthesize library calls the verifier can resolve. In
   // particular exp2 has no model, whereas pow does. Preserve simplification
-  // for supported intrinsics, modelled strings and byte-transfer primitives.
+  // for supported intrinsics, modelled strings and byte-transfer primitives,
+  // and for functions the program already declares: those calls exist
+  // anyway, and LLVM folds them on constant arguments (exp(0.3)).
   TargetLibraryInfoImpl library(module->getTargetTriple());
   TargetLibraryInfo runtimeLibrary(library);
   for (unsigned i = 1; i < NumLibFuncs; ++i) {
@@ -8032,7 +8034,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       return suffix.consume_front(entry.first) &&
              (suffix.empty() || suffix == "f" || suffix == "l");
     });
-    if (!modelledNames.contains(name) && !intrinsic &&
+    if (!modelledNames.contains(name) && !intrinsic && !module->getFunction(name) &&
         !is_contained<StringRef>({"memcpy", "memmove", "memset", "fmod", "fmodf", "fmodl",
                                  "printf", "fprintf", "dprintf"}, name))
       library.setUnavailable(fn);
