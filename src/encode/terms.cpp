@@ -4203,51 +4203,60 @@ Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
 std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
                                           const ReadValues *selected) {
   auto &cache = known ? scratch : ranges;
-  llvm::SmallVector<Ref, 32> stack{e};
-  llvm::SmallVector<std::pair<Ref, ReadValues>, 1> reads;
+  // A suspended node resumes with every scheduled operand cached. Entries
+  // live in a deque, so the node pointer stays valid as the walk builds terms.
+  llvm::SmallVector<std::pair<Ref, const Node *>, 32> stack{{e, nullptr}};
+  llvm::SmallVector<ReadValues, 1> reads;
   while (!stack.empty()) {
-    Ref x = stack.back();
-    if (cache.count(x.id())) {
+    auto [x, resume] = stack.back();
+    if (!resume && cache.count(x.id())) {
       stack.pop_back();
       continue;
     }
-    const Node *n = node(x);
-    bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
-               n->op == Op::Concat || n->op == Op::URem;
-    bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
-    bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
-                   constant(n->b);
-    bool bvand = n->op == Op::BVAnd;
-    bool ite = n->op == Op::Ite;
-    Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
-    Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
-    // A read may suspend while its values get their ranges. Remember
-    // only those pending reads, in the same order as the work stack.
-    ReadValues operands;
-    bool read = n->op == Op::Select;
-    if (read && !reads.empty() && reads.back().first == x)
-      operands = reads.pop_back_val().second;
-    else if (read) {
-      if (x != e || !selected)
-        operands = selectValues(*n, known);
-    } else
-      operands.append({k0, k1});
-    const auto &children = x == e && selected ? *selected : operands;
-    size_t before = stack.size();
-    for (const Ref &k : children)
-      if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
-          !cache.count(k.id()))
-        stack.push_back(k);
-    if (stack.size() != before) {
-      if (!lookInto(knownBudget, ite, known)) { // as on every path
-        stack.resize(before - 1);
-        cache.try_emplace(x.id(), shapes(x, {}));
-      } else if (read && (x != e || !selected))
-        reads.emplace_back(x, std::move(operands));
-      continue;
+    const Node *n = resume ? resume : node(x);
+    ReadValues values;
+    const ReadValues *children = x == e ? selected : nullptr;
+    if (n->op == Op::Select && !children) {
+      values = resume ? reads.pop_back_val() : selectValues(*n, known);
+      children = &values;
+    }
+    if (!resume) {
+      size_t before = stack.size();
+      auto schedule = [&](const Ref &k) {
+        if (k && k.isBV() && k.width() <= 64 && node(k) && !bounds.count(k.id()) &&
+            !cache.count(k.id()))
+          stack.emplace_back(k, nullptr);
+      };
+      bool ite = n->op == Op::Ite;
+      if (children) {
+        for (const Ref &k : *children)
+          schedule(k);
+      } else {
+        bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
+                   n->op == Op::Concat || n->op == Op::URem;
+        bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
+        bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
+                       constant(n->b);
+        bool bvand = n->op == Op::BVAnd;
+        Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
+        Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
+        schedule(k0);
+        schedule(k1);
+      }
+      if (stack.size() != before) {
+        if (!lookInto(knownBudget, ite, known)) {
+          stack.resize(before - 1);
+          cache.try_emplace(x.id(), shapes(x, {}));
+        } else {
+          stack[before - 1].second = n;
+          if (children == &values)
+            reads.push_back(std::move(values));
+        }
+        continue;
+      }
     }
     stack.pop_back();
-    cache.try_emplace(x.id(), shape(*n, x.width(), known, children));
+    cache.try_emplace(x.id(), shape(*n, x.width(), known, children ? *children : values));
   }
   return cache.lookup(e.id());
 }
@@ -4405,17 +4414,17 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
-  // Iterative, as a sum can be deeper than the stack: each term after the
-  // operands its sign extension or signed arithmetic reads.
-  llvm::SmallVector<Ref, 32> stack{e};
-  llvm::SmallVector<std::pair<Ref, ReadValues>, 1> reads;
+  // Resume after each term's signed operands, as in shapes. Symbols and
+  // constants have no node and never suspend.
+  llvm::SmallVector<std::pair<Ref, const Node *>, 32> stack{{e, nullptr}};
+  llvm::SmallVector<ReadValues, 1> reads;
   while (!stack.empty()) {
-    Ref x = stack.back();
-    if (cache.count(x.id())) {
+    auto [x, resume] = stack.back();
+    if (!resume && cache.count(x.id())) {
       stack.pop_back();
       continue;
     }
-    const Node *n = node(x);
+    const Node *n = resume ? resume : node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
     bool byConst = n &&
@@ -4425,27 +4434,33 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     bool ite = n && n->op == Op::Ite;
     bool read = n && n->op == Op::Select;
     ReadValues children;
-    if (read && !reads.empty() && reads.back().first == x)
-      children = reads.pop_back_val().second;
-    else if (read)
-      children = selectValues(*n, known);
-    else
-      children.append({ite ? n->b : arith || ext || byConst ? n->a : Ref(),
-                       ite ? n->c : arith ? n->b : Ref()});
-    size_t before = stack.size();
-    for (const Ref &k : children)
-      if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
-        stack.push_back(k);
-    // Past the budget, a term whose operands this query has not seen takes
-    // its range as on every path.
-    bool cut = stack.size() != before;
-    if (cut) {
-      if (lookInto(knownSBudget, ite, known)) {
-        if (read)
-          reads.emplace_back(x, std::move(children));
-        continue;
+    if (read)
+      children = resume ? reads.pop_back_val() : selectValues(*n, known);
+    bool cut = false;
+    if (!resume) {
+      size_t before = stack.size();
+      auto schedule = [&](const Ref &k) {
+        if (k && k.isBV() && k.width() <= 64 && !cache.count(k.id()))
+          stack.emplace_back(k, nullptr);
+      };
+      if (read) {
+        for (const Ref &k : children)
+          schedule(k);
+      } else {
+        schedule(ite ? n->b : arith || ext || byConst ? n->a : Ref());
+        schedule(ite ? n->c : arith ? n->b : Ref());
       }
-      stack.resize(before);
+      // Past the budget, use the range on every path.
+      if (stack.size() != before) {
+        if (lookInto(knownSBudget, ite, known)) {
+          stack[before - 1].second = n;
+          if (read)
+            reads.push_back(std::move(children));
+          continue;
+        }
+        stack.resize(before);
+        cut = true;
+      }
     }
     stack.pop_back();
     unsigned w = x.width();
