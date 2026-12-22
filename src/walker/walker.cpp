@@ -7386,6 +7386,12 @@ private:
         }
         if (!check)
           continue;
+        // An earlier walk of this step proved its preservation under weaker
+        // hypotheses (Candidates::preserved). Only assume it.
+        if (evidence && opts.induction && opts.candidates->preserved.contains(list[n].id)) {
+          (assume ? (*evidence)[n].stepChecked : (*evidence)[n].entryChecked) = true;
+          continue;
+        }
         // An ordinary check even in an assumed iteration.
         bool assuming = std::exchange(assumingIteration, false);
         indices[n] = claimCandidate(loopLocation(l), "loop invariant candidate", violated,
