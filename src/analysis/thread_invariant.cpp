@@ -209,6 +209,7 @@ struct Facts {
 struct Assertion {
   Facts facts;
   unsigned updates = 0;
+  bool queued = false;
   explicit Assertion(const Facts &f) : facts(f) {}
 };
 
@@ -233,6 +234,16 @@ struct Proof {
     return it->second.contains(b);
   }
 
+  Control observed(const Control &control, const Facts &facts) const {
+    Control partition = control;
+    partition.observations.clear();
+    for (const auto &[key, fact] : facts.values)
+      if (finite.contains(key.second) && fact.range && fact.range->isSingleElement())
+        partition.observations.emplace_back(key.first, key.second,
+            fact.range->getSingleElement()->getZExtValue());
+    return partition;
+  }
+
   void arrive(const Control &control, const Facts &facts, bool loop = false) {
     if (race) {
       if (refused) return;
@@ -253,21 +264,18 @@ struct Proof {
         return;
       }
     }
-    Control partition = control;
-    if (race) {
-      partition.observations.clear();
-      for (const auto &[key, fact] : facts.values)
-        if (finite.contains(key.second) && fact.range && fact.range->isSingleElement())
-          partition.observations.emplace_back(key.first, key.second,
-              fact.range->getSingleElement()->getZExtValue());
-    }
-    auto [it, fresh] = invariant.try_emplace(std::move(partition), facts);
+    auto [it, fresh] = race ? invariant.try_emplace(observed(control, facts), facts)
+                            : invariant.try_emplace(control, facts);
     auto &known = it->second;
     auto policy = loop && known.updates >= 3 ? numerical::WidenPolicy::UnsignedExtrema
                                              : numerical::WidenPolicy::JoinOnly;
     if (fresh || known.facts.join(facts, policy)) {
       ++known.updates;
-      pending.push_back(it);
+      // Each visit consumes the latest join, including intervening arrivals.
+      if (!known.queued) {
+        known.queued = true;
+        pending.push_back(it);
+      }
     }
   }
 
@@ -687,6 +695,7 @@ static bool invariantProof(Function &entry, bool race) {
     if (proof.refused) return false;
     auto it = proof.pending.front();
     proof.pending.pop_front();
+    it->second.queued = false;
     const auto &[control, state] = *it;
     const auto &facts = state.facts;
     if (race) {

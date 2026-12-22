@@ -420,8 +420,12 @@ struct State {
     if (scalar.contains(x) && r != old.range) {
       Fact now(r, old.stride, old.residue);
       scalar.insert_or_assign(x, now);
+      // Without a stored relation the independent product already
+      // allows every value of y with every remaining value of x.
+      if (pairs.empty())
+        return true;
       for (auto &[y, f] : scalar) {
-        if (x == y || bits(x) != bits(y))
+        if (x == y || (!related(x, y, false) && !related(x, y, true)))
           continue;
         f = f.meet(pair(y, x, false).combine(now, true));
         f = f.meet(pair(y, x, true).combine(now, false));

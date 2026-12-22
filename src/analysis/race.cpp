@@ -7,6 +7,7 @@
 
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -145,7 +146,7 @@ class Proof {
       return;
     for (User *u : slot->users())
       if (isa<StoreInst, LifetimeIntrinsic>(u) &&
-          isPotentiallyReachable(create, cast<Instruction>(u)) &&
+          afterSpawn(create, cast<Instruction>(u)) &&
           isPotentiallyReachable(cast<Instruction>(u), load))
         return;
     joined[create] = &join;
@@ -402,16 +403,37 @@ class Proof {
     return true;
   }
 
+  // Spawns in one block share a successor closure. On a cycle even
+  // earlier instructions in that block are reachable on the next visit.
+  DenseMap<BasicBlock *, SmallPtrSet<BasicBlock *, 8>> reachable;
+  bool afterSpawn(CallInst *spawn, Instruction *site) {
+    auto *start = spawn->getParent();
+    if (start == site->getParent())
+      return repeated.contains(start) || site == spawn || spawn->comesBefore(site);
+    auto [it, fresh] = reachable.try_emplace(start);
+    auto &seen = it->second;
+    if (fresh) {
+      SmallVector<BasicBlock *> work{start};
+      while (!work.empty()) {
+        auto *block = work.pop_back_val();
+        for (BasicBlock *succ : successors(block))
+          if (seen.insert(succ).second)
+            work.push_back(succ);
+      }
+    }
+    return seen.contains(site->getParent());
+  }
+
   bool precedes(const Access &a, const Access &b) {
     Instruction *start = b.spawn ? b.spawn : b.site;
     if (!a.spawn)
-      return b.spawn && !isPotentiallyReachable(b.spawn, a.site);
+      return b.spawn && !afterSpawn(b.spawn, a.site);
     auto it = joined.find(a.spawn);
     return it != joined.end() && dom.dominates(it->second, start);
   }
 
   bool safe(const Value *obj, const Access &a, const Access &b, bool threadPrivateLocal) {
-    if ((!a.write && !b.write) || a.end <= b.begin || b.end <= a.begin ||
+    if (a.end <= b.begin || b.end <= a.begin ||
         (a.atomic && b.atomic))
       return true;
     if (a.spawn == b.spawn &&
@@ -437,7 +459,7 @@ public:
     // Every pthread_mutex_init must strictly precede all thread spawns.
     for (auto [m, init] : mutexInits)
       for (CallInst *sp : spawns)
-        if (isPotentiallyReachable(sp, init))
+        if (afterSpawn(sp, init))
           return false;
     // Collect any alloca whose address was stored into another object; such a
     // local could be observed by another dynamic thread invocation.
@@ -452,7 +474,7 @@ public:
         if (isa<AllocaInst>(target))
           storedLocals.insert(target);
     }
-    for (const auto &[obj, list] : accesses) {
+    for (auto &[obj, list] : accesses) {
       // Ordinary accesses must not touch synchronization bytes. Distinct
       // data fields in a structure containing a mutex remain ordinary data.
       for (Lock m : mutexes)
@@ -469,9 +491,11 @@ public:
             owner != nullptr &&
             all_of(list, [&](const Access &a) { return a.spawn == owner; });
       }
-      for (size_t i = 0; i < list.size(); ++i)
-        for (size_t j = i; j < list.size(); ++j)
-          if (!safe(obj, list[i], list[j], threadPrivateLocal))
+      // Include a write paired with itself for repeated dynamic spawns.
+      auto reads = llvm::partition(list, [](const Access &a) { return a.write; });
+      for (auto i = list.begin(); i != reads; ++i)
+        for (auto j = i; j != list.end(); ++j)
+          if (!safe(obj, *i, *j, threadPrivateLocal))
             return false;
     }
     return true;

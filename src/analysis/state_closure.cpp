@@ -3,6 +3,7 @@
 #include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
@@ -140,67 +141,72 @@ void append(Key &key, const Values &values) {
 // Memory facts are separate and are never removed by this projection.
 class Liveness {
   using Live = SmallPtrSet<Value *, 16>;
-  DenseMap<Instruction *, Live> before;
+  struct Block {
+    Live out;
+    DenseMap<Value *, Instruction *> lastUse;
+  };
+  DenseMap<BasicBlock *, Block> blocks;
 
 public:
   void scan(Function &f) {
     DenseMap<BasicBlock *, Live> entry;
-    auto transfer = [](Instruction &i, Live &live) {
-      live.erase(&i);
-      // Edge transfer also reads the comparison operands for refinement.
-      if (auto *br = dyn_cast<CondBrInst>(&i))
-        if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition()))
-          for (Value *v : cmp->operands())
-            if (isa<Instruction, Argument>(v))
-              live.insert(v);
-      for (Value *v : i.operands())
-        if (isa<Instruction, Argument>(v))
-          live.insert(v);
-    };
-    bool changed;
-    do {
-      changed = false;
-      for (BasicBlock &bb : llvm::reverse(f)) {
-        Live live;
-        for (BasicBlock *succ : successors(&bb)) {
-          for (Value *v : entry[succ])
-            live.insert(v);
-          for (PHINode &phi : succ->phis())
-            for (Value *v : phi.incoming_values())
-              if (isa<Instruction, Argument>(v))
-                live.insert(v);
-        }
-        for (Instruction &i : llvm::reverse(bb))
-          transfer(i, live);
-        auto &old = entry[&bb];
-        if (old.size() != live.size() ||
-            llvm::any_of(live, [&](Value *v) { return !old.contains(v); })) {
-          old = std::move(live);
-          changed = true;
-        }
-      }
-    } while (changed);
+    SetVector<BasicBlock *> pending;
     for (BasicBlock &bb : f) {
-      Live live;
-      for (BasicBlock *succ : successors(&bb)) {
-        for (Value *v : entry[succ])
-          live.insert(v);
-        for (PHINode &phi : succ->phis())
-          for (Value *v : phi.incoming_values())
-            if (isa<Instruction, Argument>(v))
-              live.insert(v);
-      }
+      auto &block = blocks[&bb];
+      auto &in = entry[&bb];
       for (Instruction &i : llvm::reverse(bb)) {
-        transfer(i, live);
-        before[&i] = live;
+        in.erase(&i);
+        auto use = [&](Value *v) {
+          if (isa<Instruction, Argument>(v)) {
+            in.insert(v);
+            block.lastUse.try_emplace(v, &i);
+          }
+        };
+        // Edge transfer also reads comparison operands for refinement.
+        if (auto *br = dyn_cast<CondBrInst>(&i))
+          if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition()))
+            for (Value *v : cmp->operands())
+              use(v);
+        for (Value *v : i.operands())
+          use(v);
+      }
+      // Even a phi operand defined in this block is read on entry from
+      // a back edge. Propagate it to predecessors despite the local kill.
+      for (PHINode &phi : bb.phis())
+        for (Value *v : phi.incoming_values())
+          if (isa<Instruction, Argument>(v))
+            in.insert(v);
+      pending.insert(&bb);
+    }
+    while (!pending.empty()) {
+      BasicBlock *bb = pending.pop_back_val();
+      for (BasicBlock *pred : predecessors(bb)) {
+        auto &out = blocks[pred].out;
+        auto &in = entry[pred];
+        for (Value *v : entry[bb]) {
+          auto *def = dyn_cast<Instruction>(v);
+          if (out.insert(v).second && (!def || def->getParent() != pred) &&
+              in.insert(v).second)
+            pending.insert(pred);
+        }
       }
     }
   }
 
   void project(Values &values, Instruction *pc) const {
-    const auto &live = before.find(pc)->second;
-    values.remove_if(
-        [&](const auto &item) { return !live.contains(item.first); });
+    // Projection occurs after phi transfer. A same-block definition
+    // must precede pc, and its last use must still be ahead or live out.
+    auto *bb = pc->getParent();
+    const auto &block = blocks.find(bb)->second;
+    values.remove_if([&](const auto &item) {
+      auto *def = dyn_cast<Instruction>(item.first);
+      if (def && def->getParent() == bb && !def->comesBefore(pc))
+        return true;
+      if (block.out.contains(item.first))
+        return false;
+      auto *last = block.lastUse.lookup(item.first);
+      return !last || last->comesBefore(pc);
+    });
   }
 };
 
