@@ -1390,6 +1390,15 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // Expand the starting-base lookup at this address directly. A store
     // array introduces unnecessary array reasoning for the same finite choice.
     Term baseOwner = obj;
+    // A run of one-byte objects needs only one update to selectedBase.
+    // On a one-past match the base is always a - 1, even modulo ptrBits.
+    Term pastByte = t.boolean(false);
+    auto flushPast = [&] {
+      if (!t.isFalse(pastByte)) {
+        selectedBase = t.ite(pastByte, t.sub(a, t.bv(1, ptrBits)), selectedBase);
+        pastByte = t.boolean(false);
+      }
+    };
     size_t observedCount = 0;
     bool matched = false;
     if (known)
@@ -1405,6 +1414,21 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       ensureLayout(id);
       const Object &o = objects[id];
       const APInt *size = t.constant(o.size);
+      // Once the final baseOwner lookup is guaranteed, it already handles
+      // every exact start of a winning observed object. A one-byte static
+      // object (including a function) has only its one-past address left
+      // to test. Keep the usual order in obj at shared boundaries.
+      bool preferred = anyObserved && !addressExists && o.observed && wins(id);
+      if (preferred)
+        baseOwner = t.ite(t.land(o.exists, t.eq(a, o.base)), t.bv(id, ObjBits), baseOwner);
+      if (preferred && observedCount >= 2 && size && size->isOne() &&
+          (o.kind == Kind::Code || o.kind == Kind::Static)) {
+        Term key = t.bv(id, ObjBits);
+        Term past = t.land(o.exists, t.eq(a, t.add(o.base, o.size)));
+        obj = t.ite(past, key, obj);
+        pastByte = t.lor(pastByte, past);
+        continue;
+      }
       bool smallAligned = size && o.align > 1 && llvm::isPowerOf2_64(o.align) &&
                           size->ult(o.align) && llvm::Log2_64(o.align) < ptrBits;
       bool freshEndpoints = !reuseFreed || o.kind != Kind::Heap;
@@ -1459,8 +1483,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         }
       }
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
-      if (anyObserved && !addressExists && o.observed && wins(id))
-        baseOwner = t.ite(t.land(exists, t.eq(a, o.base)), t.bv(id, ObjBits), baseOwner);
       Term inside = t.land(exists, within);
       Term matchedInside = t.land(exists, matchedWithin);
       // One past an observed object, where another observed object may
@@ -1494,10 +1516,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       if (recordingAddress && o.kind == Kind::Heap)
         heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
       obj = t.ite(choose, t.bv(id, ObjBits), obj);
+      flushPast();
       selectedBase = t.ite(choose, o.base, selectedBase);
     }
     if (matched)
       continue;
+    flushPast();
     if (anyObserved && !addressExists && observedCount >= 2) {
       // PNVI-ae-udi: if a winning observed object starts at a, it beats any
       // earlier or later observed object whose one-past address also equals a.
