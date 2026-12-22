@@ -73,6 +73,26 @@ int main() {
     }
   };
 
+  // The product contains a copy at bit zero and another at bit k.
+  // Check truncation, gaps and overlap against the solver's multiplier.
+  for (unsigned w : {3u, 8u, 17u, 64u, 129u}) {
+    for (unsigned k : {1u, w / 2, w - 1}) {
+      Term factor = t.bv(APInt::getOneBitSet(w, k) + 1);
+      for (unsigned n : {k, k + 1}) {
+        Term part = t.symbol("part_" + std::to_string(w) + "_" + std::to_string(k) +
+                                 "_" + std::to_string(n), s.mkBVSort(n));
+        Term x = t.zext(part, w - n);
+        Term product = t.mul(x, factor);
+        assert(product == t.mul(factor, x));
+        Term copies = t.concat(t.extract(x, w - k - 1, 0), t.extract(x, k - 1, 0));
+        assert((product == copies) == (n == k));
+        auto native = s.mkBVMul(t.solverTerm(x), t.solverTerm(factor));
+        auto same = s.mkEqual(t.solverTerm(product), native);
+        assert(s.checkSatAssuming({s.mkNot(same)}) == camada::CheckResult::UNSAT);
+      }
+    }
+  }
+
   // Reordered reductions preserve every bit, including carries discarded
   // at the original width. Compare small examples to native solver terms.
   for (unsigned w : {4u, 32u, 64u, 129u}) {
