@@ -296,7 +296,8 @@ public:
            symbols.size() + floating.size() + made.size() + growthOrdinals.size() +
            arith.size() +
            strides.size() + filled.size() + constArrays.size() + lambdas.size() +
-           preservedArrays.size() + under.size() + constrained.size() + reduced.size() +
+           preservedArrays.size() + writtenArrays.size() + sharedWrite.size() +
+           inWrite.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
            scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
@@ -384,6 +385,10 @@ public:
   using Def = std::function<Ref(const Ref &)>;
   Ref lambda(const camada::SMTSortRef &sort, const std::string &name, Def def,
              const Ref &below = {}, std::function<bool(const Ref &)> misses = {});
+  // Group the whole-pointer arrays of one range write. Every member must
+  // read the same value inside the range and its own below array outside.
+  // Pass the same initially empty representative for this write alone.
+  void shareWrite(const Ref &array, Ref &representative, Def inside);
   // A fresh array, arbitrary where inside(index) holds and equal to below
   // elsewhere.
   Ref havoc(const camada::SMTSortRef &sort, const std::string &name,
@@ -625,9 +630,9 @@ private:
   Ref read(Ref &arr, const llvm::APInt &i, unsigned &steps, Join join = Join::Top);
   // select without the cache below.
   Ref uncached(const Ref &array, const Ref &index);
-  // Replace one havoc base by below through array stores and choices.
-  // The caller has checked that below contains no lambda.
-  Ref preservedArray(const Ref &array);
+  // Rebuild stores and choices using the supplied replacements for
+  // reachable lambdas. Cache rebuilt arrays in the same map.
+  Ref rewriteArray(const Ref &array, llvm::DenseMap<const void *, Ref> &replacements);
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
   unsigned decisionBudget = 64;
@@ -881,9 +886,12 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     Def inside; // Set when this array supplies its own arbitrary inside values.
   };
   std::unordered_map<const void *, Lambda> lambdas;
-  // A single havoc's array expression with that havoc replaced by below.
-  // Stores and choices are rebuilt once, independently of the read index.
-  llvm::DenseMap<const void *, Ref> preservedArrays;
+  // Stores and choices rebuilt once with each range lambda replaced by
+  // its old array (also for havoc) or the common writer, respectively.
+  llvm::DenseMap<const void *, Ref> preservedArrays, writtenArrays;
+  // A common writer when all reachable lambdas come from the same write.
+  llvm::DenseMap<const void *, Ref> sharedWrite;
+  std::unordered_map<const void *, Def> inWrite;
   // At most two descendants covering each array's reachable lambdas. Forward
   // their children when the union fits, otherwise keep the two choice arms.
   llvm::DenseMap<const void *, llvm::SmallVector<Ref, 2>> under;
