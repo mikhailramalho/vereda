@@ -371,7 +371,9 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       saving = pairs - cost;
     }
   }
+  std::vector<size_t> localPrefix;
   if (history) {
+    localPrefix.resize(clocks.size());
     const auto &first = events[history->first];
     histories.resize(clocks.size());
     empty = t.constArray(t.solver().mkBVSort(first.object.width()),
@@ -443,10 +445,13 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         if (h.empty()) continue;
         Term available = empty;
         if (events[h.front().index].thread == r.thread) {
-          for (const auto &[j, state] : h) {
-            if (j >= i || events[j].clock == r.clock) break;
-            available = state;
-          }
+          // Reads advance in ledger order. Keep the first snapshot not
+          // yet visible, excluding all writes at this instruction's clock.
+          auto &next = localPrefix[r.thread];
+          while (next < h.size() && h[next].index < i &&
+                 events[h[next].index].clock != r.clock)
+            ++next;
+          if (next) available = h[next - 1].state;
         } else {
           for (const auto &[j, state] : h)
             available = t.ite(precedes(j, i), state, available);
