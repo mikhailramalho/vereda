@@ -638,6 +638,14 @@ private:
   const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
+  // Cache only complete leaf scans with no path-based range folds.
+  // Keep the key alive and validate conditional owners on each hit.
+  struct AddressScan {
+    encode::Term address, result;
+    std::vector<std::pair<unsigned, bool>> guards;
+    bool program = false;
+  };
+  llvm::DenseMap<const void *, AddressScan> addressScans;
   bool programCast = false;
   int addressSide(const encode::Term &condition);
   bool addressEntails(const encode::Term &condition);
@@ -651,6 +659,7 @@ private:
   bool hasFoldableAddress(encode::Term a, unsigned &budget,
                           llvm::DenseSet<const void *> &seen) const;
   encode::Term bytePtr(encode::Term p, uint64_t i);
+  void markPossiblyFreed(uint64_t id);
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
   void pinSize(uint64_t id);
