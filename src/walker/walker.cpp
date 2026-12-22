@@ -25,6 +25,7 @@
 #include <limits>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -1942,6 +1943,21 @@ public:
       temporary.scForwardable = st.scForwardable;
     }
     threadMemoryEvents.clear();
+    const Value *site = nullptr;
+    if (!eventRegionsUnknown) {
+      const Value *address = getLoadStorePointerOperand(&i);
+      if (auto *rmw = dyn_cast<AtomicRMWInst>(&i)) address = rmw->getPointerOperand();
+      if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) address = cx->getPointerOperand();
+      const auto *pt = address ? getPointsTo() : nullptr;
+      analysis::PointsTo::Result targets;
+      if (pt && pt->valid()) targets = pt->targets(address);
+      if (targets.complete && !targets.objects.empty()) {
+        site = targets.objects.front();
+        for (const Value *object : targets.objects) eventRegions.unionSets(site, object);
+      } else {
+        eventRegionsUnknown = true;
+      }
+    }
     for (uint64_t b = 0; b < n; ++b) {
       // Keep the ledger's byte symbols for fragments. Equating them here
       // lets admission use the known data and provenance without expanding
@@ -1956,6 +1972,7 @@ public:
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
       e.memory = true;
+      if (site) eventSites.emplace_back(events.events.size(), site);
       events.events.push_back(e);
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
@@ -3525,6 +3542,9 @@ public:
     }
     resolveKeys();
     collapseMutexSections();
+    if (!eventRegionsUnknown)
+      for (auto [index, site] : eventSites)
+        events.events[index].region = eventRegions.getLeaderValue(site);
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
@@ -16692,6 +16712,12 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
+  // The storage each memory event may access, from its address's complete
+  // points-to set. Sets that share a site join one region. Without a
+  // complete set for every access, all of them stay in one unknown region.
+  EquivalenceClasses<const Value *> eventRegions;
+  std::vector<std::pair<size_t, const Value *>> eventSites;
+  bool eventRegionsUnknown = false;
   struct PublishedPointer { Term guard, pointer, clock; };
   std::vector<PublishedPointer> threadPointers;
   DenseMap<const Value *, Term> copiedProvenance;

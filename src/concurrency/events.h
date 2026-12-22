@@ -19,6 +19,8 @@ struct Event {
   bool memory = false; // Byte locations use symbolic object/offset equality.
   Term initialValue;
   Term readValue; // RMW observes before, then writes at the same clock.
+  // Memory events in different nonnull regions never alias; null is unknown.
+  const void *region = nullptr;
 };
 
 // Collection owns identities and guards; a consistency backend only consumes
