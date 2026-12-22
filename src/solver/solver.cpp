@@ -326,39 +326,83 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
   return result;
 }
 
-Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
-               function_ref<void(const checks::Check &, Model &)> violated,
-               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {
-  camada::SMTSolver &s = t.solver();
-  // Assertions first, then unwinding assertions, as ESBMC's incremental BMC:
-  // a bug within the bound is reported even where a loop is not unwound.
-  Verdict v;
-  v.status.assign(checks.size(), Status::NotChecked);
+namespace {
+struct Group {
+  camada::SMTExprRef expr;
+  SmallVector<size_t, 1> indices;
+};
 
-  struct Group {
-    camada::SMTExprRef expr;
-    SmallVector<size_t, 1> indices;
-  };
+std::vector<camada::SMTExprRef> expressions(ArrayRef<Group> groups) {
+  std::vector<camada::SMTExprRef> result;
+  result.reserve(groups.size());
+  for (const auto &g : groups)
+    result.push_back(g.expr);
+  return result;
+}
 
-  // Under incremental BMC (single property), an open bound cut advances to the
-  // next bound without claiming safety. Try all phases under the retractable
-  // chain order first and release full free order only when no check fails
-  // under the chain order.
-  const bool deferAcrossPhases = incrementalBMC && !all && t.hasDeferredFreeOrder();
-  std::vector<size_t> chainHolds;
-  auto clearChainHolds = [&] {
+// One decision owns the verdict and the obligations proved only under the
+// retractable chain order. Assumptions leave the walk solver intact. An
+// asserted disjunction instead consumes the solver until the next renewal.
+struct DecisionDriver {
+  encode::Terms &t;
+  const checks::Checks &checks;
+  bool all;
+  bool incrementalBMC;
+  function_ref<void(const checks::Check &, Model &)> violated;
+  function_ref<size_t(size_t, Model &)> selectViolation;
+  bool parallelWitness;
+  bool *solverUsed; // Non-null for asserted queries only.
+
+  Verdict v{};
+  std::vector<size_t> chainHolds{};
+  bool redo = false;
+  bool deferredPass = false;
+  unsigned phase = 0;
+
+  bool asserted() const { return solverUsed != nullptr; }
+  bool unwinding() const { return phase != 0; }
+  bool inPhase(const checks::Check &c) const {
+    return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;
+  }
+
+  void hold(ArrayRef<size_t> indices, bool chained) {
+    for (size_t idx : indices) {
+      v.status[idx] = Status::Holds;
+      if (chained)
+        chainHolds.push_back(idx);
+    }
+  }
+
+  // A conditional proof cannot count towards a final verdict.
+  bool clearChainHolds() {
+    bool cleared = false;
     for (size_t idx : chainHolds)
-      if (v.status[idx] == Status::Holds)
+      if (v.status[idx] == Status::Holds) {
         v.status[idx] = Status::NotChecked;
+        cleared = true;
+      }
     chainHolds.clear();
-  };
+    return cleared;
+  }
+
+  camada::CheckResult exact(camada::SMTExprRef query) {
+    if (asserted()) {
+      // Drop the asserted order and query, replaying only Terms' constraints.
+      t.renew();
+      t.releaseChainOrder();
+      t.solver().addConstraint(query);
+      return encode::checked(t.solver(), t.solver().check());
+    }
+    auto &s = t.solver();
+    return encode::checked(s, s.checkSatAssuming({query}));
+  }
+
   // A failure of anything but a bound cut stands only if the checks before
   // it that held under the chain order alone also hold in the exact order:
   // one exact query rechecks them, and another gives the failure's model
   // back. Otherwise redo every phase in the exact order, which reports the
   // failure sequential exact solving reports.
-  bool redo = false;
-  auto mustRedo = [&](size_t idx) {
+  bool mustRedo(size_t idx) {
     if (checks[idx].boundCut)
       return false;
     SmallVector<camada::SMTExprRef, 16> held;
@@ -368,68 +412,85 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
     chainHolds.clear();
     if (held.empty())
       return false;
-    t.releaseChainOrder();
-    redo = encode::checked(s, s.checkSatAssuming({disjunction(s, held)})) !=
-               camada::CheckResult::UNSAT ||
-           encode::checked(s, s.checkSatAssuming({t.solverTerm(checks[idx].violated)})) !=
-               camada::CheckResult::SAT;
-    return redo;
-  };
-  // Before any other early return, a Holds seen only under the chain order
-  // goes back to NotChecked and the verdict is reported as deferred.
-  auto settle = [&] {
-    v.deferred = llvm::any_of(chainHolds, [&](size_t j) {
-      return v.status[j] == Status::Holds;
-    });
-    clearChainHolds();
-  };
-
-  for (int pass = 0; pass < 2; ++pass) {
-    bool deferredPass = pass == 0 && deferAcrossPhases;
-    if (pass == 1) {
-      if (!redo && (!deferAcrossPhases || !t.hasDeferredFreeOrder()))
-        break;
-      if (std::exchange(redo, false)) {
-        v.status.assign(checks.size(), Status::NotChecked);
-        v.kind = Verdict::Safe;
-        v.check = nullptr;
-        chainHolds.clear();
-      }
-      clearChainHolds();
+    if (!asserted())
       t.releaseChainOrder();
+    redo = exact(disjunction(t.solver(), held)) != camada::CheckResult::UNSAT ||
+           exact(t.solverTerm(checks[idx].violated)) != camada::CheckResult::SAT;
+    return redo;
+  }
+
+  void markFailure(size_t idx) {
+    v.status[idx] = Status::Fails;
+    v.kind = Verdict::Violated;
+    v.check = &checks[idx];
+    // As in sequential solving, omit constant-false checks after idx
+    // in this phase. Earlier unchecked groups retain their status.
+    for (size_t j = idx + 1; j < checks.size(); ++j)
+      if (inPhase(checks[j]))
+        v.status[j] = Status::NotChecked;
+  }
+
+  void reportFirst(size_t idx) {
+    Model model(t.solver(), t);
+    model.assumeTrue(checks[idx].violated);
+    if (selectViolation && !unwinding())
+      idx = selectViolation(idx, model);
+    markFailure(idx);
+    violated(checks[idx], model);
+  }
+
+  // Stop this pass. A redo must rebuild the model before any callback.
+  bool firstFailure(size_t idx, bool notify = true) {
+    if (!mustRedo(idx)) {
+      if (notify)
+        reportFirst(idx);
+      else
+        markFailure(idx);
     }
+    return true;
+  }
 
-  // Check unsupported coverage before bound cuts: a larger bound cannot
-  // discharge it, even when another path also reaches a loop cut.
-  for (unsigned phase : {0u, 1u, 2u}) {
-    bool unwinding = phase != 0;
-    auto inPhase = [&](const checks::Check &c) {
-      return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;
-    };
-    JointQuery joint;
-    auto markFailure = [&](size_t idx) {
+  void reportAll(ArrayRef<size_t> failed, bool notify = true) {
+    Model model(t.solver(), t);
+    for (size_t idx : failed) {
       v.status[idx] = Status::Fails;
-      v.kind = Verdict::Violated;
-      v.check = &checks[idx];
-      // As in sequential solving, omit constant-false checks after idx
-      // in this phase. Earlier unchecked groups retain their status.
-      for (size_t j = idx + 1; j < checks.size(); ++j)
-        if (inPhase(checks[j]))
-          v.status[j] = Status::NotChecked;
-    };
-    auto reportFirst = [&](size_t idx) {
-      Model model(s, t);
-      model.assumeTrue(checks[idx].violated);
-      if (selectViolation && !unwinding)
-        idx = selectViolation(idx, model);
-      markFailure(idx);
-      violated(checks[idx], model);
-    };
+      if (!v.check) {
+        v.kind = Verdict::Violated;
+        v.check = &checks[idx];
+      }
+      if (notify)
+        violated(checks[idx], model);
+    }
+  }
 
+  // An unknown answer leaves any earlier violation in place.
+  bool unknown(size_t idx, std::string detail) {
+    if (!v.check) {
+      v.kind = Verdict::Unknown;
+      v.check = &checks[idx];
+      v.detail = std::move(detail);
+    }
+    return true;
+  }
+
+  void append(std::vector<Group> &groups, DenseMap<const void *, size_t> &byId, size_t idx) {
+    const auto &term = checks[idx].violated;
+    auto [it, fresh] = byId.try_emplace(term.id(), groups.size());
+    if (fresh)
+      groups.push_back({t.solverTerm(term), {idx}});
+    else
+      groups[it->second].indices.push_back(idx);
+  }
+
+  bool solveAssuming(std::vector<Group> &groups);
+  bool solveAsserted(std::vector<size_t> &pending);
+
+  bool runPhase() {
+    std::vector<size_t> pending;
     std::vector<Group> groups;
     DenseMap<const void *, size_t> byId;
     for (size_t i = 0; i < checks.size(); ++i) {
-      const checks::Check &check = checks[i];
+      const auto &check = checks[i];
       if (check.baseCandidate != SIZE_MAX || !inPhase(check) ||
           v.status[i] != Status::NotChecked)
         continue;
@@ -437,204 +498,359 @@ Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool in
         v.status[i] = Status::Holds;
         continue;
       }
-      // As in decideNonIncremental: a constant failure needs no solver call,
-      // and a call would switch Bitwuzla to its incremental mode.
-      if (unwinding && incrementalBMC && t.isTrue(check.violated)) {
-        if (!all) {
-          if (mustRedo(i))
-            break;
-          reportFirst(i);
-          settle();
-          return v;
-        }
-        v.status[i] = Status::Fails;
-        if (!v.check) {
-          v.kind = Verdict::Violated;
-          v.check = &checks[i];
-        }
-        Model model(s, t);
-        violated(checks[i], model);
+      // A constant unwinding failure needs no query. The asserted path
+      // skips its model callback, as requested by skipUnwindModel.
+      if (unwinding() && incrementalBMC && t.isTrue(check.violated)) {
+        if (!all)
+          return firstFailure(i, !asserted());
+        reportAll({i}, !asserted());
         continue;
       }
-      auto [it, fresh] = byId.try_emplace(check.violated.id(), groups.size());
-      if (fresh)
-        groups.push_back({t.solverTerm(check.violated), {i}});
+      // Asserted queries must materialize expressions after each renewal.
+      if (asserted())
+        pending.push_back(i);
       else
-        groups[it->second].indices.push_back(i);
+        append(groups, byId, i);
     }
+    return asserted() ? solveAsserted(pending) : solveAssuming(groups);
+  }
 
-    // Retaining an ordinary proof can slow down sibling claims in this
-    // phase. Count distinct program claims before runPhase moves groups
-    // or reduces them to a smaller set for rechecking.
-    const size_t incrementalClaims = incrementalBMC && !unwinding ? groups.size() : 0;
-    auto checkIndividuallyPhase = [&](ArrayRef<Group> rem) -> bool {
-      for (const Group &g : rem) {
-        size_t winner = SIZE_MAX;
-        if (std::getenv("VEREDA_TRACE_QUERIES")) {
-          const auto &check = checks[g.indices[0]];
-          outs() << "[INFO] Solver claim: " << check.comment << " at "
-                 << check.loc.str() << "\n";
-          outs().flush();
-        }
-        auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
-                                  incrementalClaims, joint, winner);
-        if (winner != SIZE_MAX) {
-          markFailure(winner);
-          return true;
-        }
-        switch (result) {
-        case camada::CheckResult::SAT: {
-          if (!all) {
-            if (!mustRedo(g.indices[0]))
-              reportFirst(g.indices[0]);
-            return true;
-          }
-          Model model(s, t);
-          for (size_t idx : g.indices) {
-            v.status[idx] = Status::Fails;
-            if (!v.check) {
-              v.kind = Verdict::Violated;
-              v.check = &checks[idx];
-            }
-            violated(checks[idx], model);
-          }
-          break;
-        }
-        case camada::CheckResult::UNSAT:
-          for (size_t idx : g.indices) {
-            v.status[idx] = Status::Holds;
-            if (t.hasDeferredFreeOrder())
-              chainHolds.push_back(idx);
-          }
-          break;
-        case camada::CheckResult::UNKNOWN:
-          if (!v.check) {
-            v.kind = Verdict::Unknown;
-            v.check = &checks[g.indices[0]];
-            v.detail = "solver answered unknown: " + s.reasonUnknownDetail();
-          }
-          return true;
-        }
+  void runPass() {
+    // Assertions before unsupported coverage, then bound cuts. A larger
+    // bound cannot discharge unsupported coverage.
+    for (phase = 0; phase < 3; ++phase) {
+      if (runPhase()) {
+        if (!redo)
+          v.deferred = clearChainHolds();
+        return;
       }
-      return false;
-    };
+    }
+  }
 
-    // Always keep the same individual assumptions and order as sequential
-    // BMC. A joint OR alone can block even the first counterexample by
-    // bit-blasting unrelated cones (#1415). Search it in a snapshot only
-    // for opposite branches, and only while the primary solve is pending.
-    auto runPhase = [&](std::vector<Group> pendingGroups) -> bool {
-      if (!all) {
-        if (parallelWitness && incrementalBMC && !unwinding && pendingGroups.size() > 1) {
-          SmallVector<encode::Term, 16> guards;
-          for (const Group &g : pendingGroups)
-            guards.push_back(checks[g.indices.front()].violated);
-          if (t.oppositeBranches(guards) && joint.start()) {
-            try {
-              // The parent may pass a check that holds only under the chain
-              // order while this search runs; a model in the exact order
-              // reports a failure sequential exact solving could report.
-              t.releaseChainOrder();
-              SmallVector<camada::SMTExprRef, 16> exprs;
-              for (const Group &g : pendingGroups)
-                exprs.push_back(g.expr);
-              if (s.checkSatAssuming({disjunction(s, exprs)}) ==
-                  camada::CheckResult::SAT) {
-                for (const Group &g : pendingGroups) {
-                  if (auto value = s.getBool(g.expr); value && value.value()) {
-                    joint.offer();
-                    reportFirst(g.indices.front());
-                    outs().flush();
-                    joint.finish(v.check - checks.data());
-                  }
+  Verdict run() {
+    v.status.assign(checks.size(), Status::NotChecked);
+    // An open bound cut advances incremental BMC without claiming safety.
+    // Otherwise finish the deferred proofs in exact order, or restart all
+    // phases if the earlier checks could change the first failure.
+    deferredPass = incrementalBMC && !all && t.hasDeferredFreeOrder();
+    runPass();
+    if (redo) {
+      v.status.assign(checks.size(), Status::NotChecked);
+      v.kind = Verdict::Safe;
+      v.check = nullptr;
+      redo = false;
+    } else if (!deferredPass || chainHolds.empty() || !t.hasDeferredFreeOrder()) {
+      return std::move(v);
+    }
+    clearChainHolds();
+    t.releaseChainOrder();
+    deferredPass = false;
+    runPass();
+    return std::move(v);
+  }
+};
+
+bool DecisionDriver::solveAssuming(std::vector<Group> &groups) {
+  auto &s = t.solver();
+  JointQuery joint;
+  // Retaining an ordinary proof can slow down sibling claims in this
+  // phase. Count distinct program claims before solveGroups moves groups
+  // or reduces them to a smaller set for rechecking.
+  const size_t incrementalClaims = incrementalBMC && !unwinding() ? groups.size() : 0;
+  auto checkIndividually = [&](ArrayRef<Group> rem) -> bool {
+    for (const Group &g : rem) {
+      size_t winner = SIZE_MAX;
+      if (std::getenv("VEREDA_TRACE_QUERIES")) {
+        const auto &check = checks[g.indices[0]];
+        outs() << "[INFO] Solver claim: " << check.comment << " at "
+               << check.loc.str() << "\n";
+        outs().flush();
+      }
+      auto result = checkJoined(t, checks[g.indices[0]].violated, g.expr,
+                                incrementalClaims, joint, winner);
+      if (winner != SIZE_MAX) {
+        markFailure(winner);
+        return true;
+      }
+      switch (result) {
+      case camada::CheckResult::SAT:
+        if (!all)
+          return firstFailure(g.indices.front());
+        reportAll(g.indices);
+        break;
+      case camada::CheckResult::UNSAT:
+        hold(g.indices, t.hasDeferredFreeOrder());
+        break;
+      case camada::CheckResult::UNKNOWN:
+        if (v.check)
+          return true;
+        return unknown(g.indices.front(), "solver answered unknown: " + s.reasonUnknownDetail());
+      }
+    }
+    return false;
+  };
+
+  // Always keep the same individual assumptions and order as sequential
+  // BMC. A joint OR alone can block even the first counterexample by
+  // bit-blasting unrelated cones (#1415). Search it in a snapshot only
+  // for opposite branches, and only while the primary solve is pending.
+  auto solveGroups = [&](std::vector<Group> pendingGroups) -> bool {
+    if (!all) {
+      if (parallelWitness && incrementalBMC && !unwinding() && pendingGroups.size() > 1) {
+        SmallVector<encode::Term, 16> guards;
+        for (const Group &g : pendingGroups)
+          guards.push_back(checks[g.indices.front()].violated);
+        if (t.oppositeBranches(guards) && joint.start()) {
+          try {
+            // The parent may pass a check that holds only under the chain
+            // order while this search runs; a model in the exact order
+            // reports a failure sequential exact solving could report.
+            t.releaseChainOrder();
+            if (s.checkSatAssuming({disjunction(s, expressions(pendingGroups))}) ==
+                camada::CheckResult::SAT) {
+              for (const Group &g : pendingGroups) {
+                if (auto value = s.getBool(g.expr); value && value.value()) {
+                  joint.offer();
+                  reportFirst(g.indices.front());
+                  outs().flush();
+                  joint.finish(v.check - checks.data());
                 }
               }
-            } catch (...) {
-              // No result from the optional search is a proof.
             }
-            std::_Exit(0);
+          } catch (...) {
+            // No result from the optional search is a proof.
           }
+          std::_Exit(0);
         }
-        return checkIndividuallyPhase(pendingGroups);
       }
+      return checkIndividually(pendingGroups);
+    }
 
-      while (!pendingGroups.empty()) {
-        if (pendingGroups.size() == 1)
-          return checkIndividuallyPhase(pendingGroups);
-        std::vector<camada::SMTExprRef> exprs;
-        exprs.reserve(pendingGroups.size());
+    while (!pendingGroups.empty()) {
+      if (pendingGroups.size() == 1)
+        return checkIndividually(pendingGroups);
+      auto query = disjunction(s, expressions(pendingGroups));
+      switch (encode::checked(s, s.checkSatAssuming(t.withChainOrder({query})))) {
+      case camada::CheckResult::UNSAT:
         for (const Group &g : pendingGroups)
-          exprs.push_back(g.expr);
-        switch (encode::checked(s, s.checkSatAssuming(t.withChainOrder({disjunction(s, exprs)})))) {
-        case camada::CheckResult::UNSAT:
-          for (const Group &g : pendingGroups)
-            for (size_t idx : g.indices) {
-              v.status[idx] = Status::Holds;
-              if (t.hasDeferredFreeOrder())
-                chainHolds.push_back(idx);
-            }
-          pendingGroups.clear();
-          break;
-        case camada::CheckResult::SAT: {
-          std::vector<size_t> failed;
-          std::vector<Group> next;
-          for (Group &g : pendingGroups) {
-            if (auto b = s.getBool(g.expr); b && b.value()) {
-              failed.insert(failed.end(), g.indices.begin(), g.indices.end());
-            } else {
-              next.push_back(std::move(g));
-            }
+          hold(g.indices, t.hasDeferredFreeOrder());
+        return false;
+      case camada::CheckResult::SAT: {
+        std::vector<size_t> failed;
+        std::vector<Group> next;
+        for (Group &g : pendingGroups) {
+          if (auto b = s.getBool(g.expr); b && b.value()) {
+            failed.insert(failed.end(), g.indices.begin(), g.indices.end());
+          } else {
+            next.push_back(std::move(g));
           }
-          if (failed.empty())
-            return checkIndividuallyPhase(next);
-          std::sort(failed.begin(), failed.end());
-          Model model(s, t);
-          for (size_t idx : failed) {
-            v.status[idx] = Status::Fails;
-            if (!v.check) {
-              v.kind = Verdict::Violated;
-              v.check = &checks[idx];
-            }
-            violated(checks[idx], model);
-          }
-          pendingGroups = std::move(next);
-          break;
         }
-        case camada::CheckResult::UNKNOWN:
-          return checkIndividuallyPhase(pendingGroups);
-        }
-      }
-      return false;
-    };
-
-    bool usedChain = t.hasDeferredFreeOrder();
-    if (redo || runPhase(groups)) {
-      if (redo)
+        if (failed.empty())
+          return checkIndividually(next);
+        std::sort(failed.begin(), failed.end());
+        reportAll(failed);
+        pendingGroups = std::move(next);
         break;
-      settle();
-      return v;
-    }
-    if (!deferredPass && usedChain && t.hasDeferredFreeOrder()) {
-      chainHolds.clear();
-      std::vector<Group> recheck;
-      for (Group &g : groups) {
-        if (v.status[g.indices.front()] == Status::Holds) {
-          for (size_t idx : g.indices)
-            v.status[idx] = Status::NotChecked;
-          recheck.push_back(std::move(g));
-        }
       }
-      if (!recheck.empty()) {
+      case camada::CheckResult::UNKNOWN:
+        return checkIndividually(pendingGroups);
+      }
+    }
+    return false;
+  };
+
+  bool usedChain = t.hasDeferredFreeOrder();
+  if (solveGroups(groups))
+    return true;
+  if (!deferredPass && usedChain && t.hasDeferredFreeOrder()) {
+    chainHolds.clear();
+    std::vector<Group> recheck;
+    for (Group &g : groups) {
+      if (v.status[g.indices.front()] == Status::Holds) {
+        for (size_t idx : g.indices)
+          v.status[idx] = Status::NotChecked;
+        recheck.push_back(std::move(g));
+      }
+    }
+    if (!recheck.empty()) {
+      t.releaseChainOrder();
+      return solveGroups(std::move(recheck));
+    }
+  }
+  return false;
+}
+
+bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
+  while (!pending.empty()) {
+    // A later query must not see the disjunction an earlier one asserted.
+    if (*solverUsed)
+      t.renew();
+    camada::SMTSolver &s = t.solver();
+    std::vector<Group> groups;
+    DenseMap<const void *, size_t> byId;
+    for (size_t idx : pending)
+      append(groups, byId, idx);
+    auto violatedInModel = [&](const Group &g) {
+      auto b = s.getBool(g.expr);
+      return b && b.value();
+    };
+    // A satisfying model for a single group needs no evaluation.
+    auto firstViolated = [&](ArrayRef<Group> gs) {
+      return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
+    };
+    bool usedChain = t.hasDeferredFreeOrder();
+    // Try the earliest claim before bit-blasting the whole phase. On a
+    // retained walk solver a temporary assumption keeps useful clauses.
+    auto probeFirst = [&]() -> camada::CheckResult {
+      if (!usedChain)
+        return encode::checked(s, s.checkSatAssuming({groups.front().expr}));
+      // With a deferred order, assert both the order and the claim on a
+      // fresh solver so preprocessing can simplify the layout under the
+      // claim. Only SAT under this stronger order is conclusive. Discard
+      // both assertions on a miss before checking every group again.
+      t.renew();
+      s.addConstraint(t.solverTerm(t.chainOrder()));
+      s.addConstraint(groups.front().expr);
+      auto result = encode::checked(s, s.check());
+      if (result == camada::CheckResult::SAT)
+        return result;
+      t.renew();
+      // After UNSAT a later chain failure would need an exact check of
+      // the first group (mustRedo), and proving the phase requires exact
+      // order too. Go straight to that order unless a bound cut can still
+      // defer the proof. Never carry the probe's UNSAT into exact order.
+      auto pendingCut = [&](const checks::Check &c) {
+        return c.boundCut && c.baseCandidate == SIZE_MAX && !t.isFalse(c.violated);
+      };
+      if (result == camada::CheckResult::UNSAT &&
+          (!deferredPass || llvm::none_of(checks, pendingCut))) {
         t.releaseChainOrder();
-        if (runPhase(std::move(recheck)))
-          return v;
+        usedChain = false;
+      }
+      // The probe cannot prove the group in exact order, even when
+      // usedChain is now false. Keep it out of the UNSAT reuse below.
+      return camada::CheckResult::UNKNOWN;
+    };
+    if (!all && !unwinding() && groups.size() > 1 && t.hasPreservedQueryState()) {
+      camada::CheckResult probed = probeFirst();
+      if (probed == camada::CheckResult::SAT) {
+        *solverUsed = true;
+        return firstFailure(groups.front().indices.front());
+      }
+      if (probed == camada::CheckResult::UNSAT && !usedChain) {
+        *solverUsed = true;
+        hold(groups.front().indices, false);
+        llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
+        s.addConstraint(s.mkNot(groups.front().expr));
+        groups.erase(groups.begin());
+        if (groups.empty())
+          break;
       }
     }
-  }
-    if (!redo && (!deferredPass || chainHolds.empty()))
+    if (usedChain)
+      s.addConstraint(t.solverTerm(t.chainOrder()));
+    s.addConstraint(disjunction(s, expressions(groups)));
+    *solverUsed = true;
+
+    switch (encode::checked(s, s.check())) {
+    case camada::CheckResult::UNSAT:
+      if (!deferredPass && usedChain && t.hasDeferredFreeOrder()) {
+        t.releaseChainOrder();
+        break;
+      }
+      hold(pending, usedChain);
+      return false;
+    case camada::CheckResult::SAT: {
+      if (!all) {
+        ArrayRef<Group> candidates(groups);
+        const Group *first = firstViolated(candidates);
+        if (first == candidates.end())
+          return unknown(pending[0], "the solver's model violates no check");
+        // Search for the lowest failing check. Groups are
+        // in index order, so binary search over [lo, hi) for an earlier
+        // failing group: each slice's disjunction implies the one asserted,
+        // and popping after each step keeps the solver at push depth 1.
+        size_t lo = 0, hi = first - candidates.begin();
+        bool needModel = false;
+        while (lo < hi) {
+          size_t mid = lo + (hi - lo + 1) / 2;
+          ArrayRef<Group> slice = candidates.slice(lo, mid - lo);
+          s.push();
+          s.addConstraint(disjunction(s, expressions(slice)));
+          camada::CheckResult earlierResult = encode::checked(s, s.check());
+          if (earlierResult == camada::CheckResult::SAT) {
+            const Group *earlier = firstViolated(slice);
+            if (earlier == slice.end()) {
+              s.pop();
+              return unknown(pending[0], "the solver's model violates no check");
+            }
+            first = earlier;
+            hi = first - candidates.begin();
+            if (lo == hi) {
+              needModel = false;
+              break;
+            }
+            s.pop();
+            needModel = true;
+          } else {
+            // Unsatisfiable: the disjunction already asserted covers slice,
+            // so none of those groups can fail anywhere; unknown says nothing.
+            if (earlierResult == camada::CheckResult::UNSAT) {
+              for (const Group &g : slice)
+                hold(g.indices, usedChain);
+              s.pop();
+              lo = mid;
+              needModel = true;
+            } else {
+              s.pop();
+              needModel = true;
+              break;
+            }
+          }
+        }
+        if (needModel) {
+          s.addConstraint(first->expr);
+          if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
+            return unknown(first->indices[0],
+                           "solver answered unknown: " + s.reasonUnknownDetail());
+        }
+        return firstFailure(first->indices.front());
+      }
+      std::vector<size_t> failed, next;
+      for (const Group &g : groups) {
+        std::vector<size_t> &to = groups.size() == 1 || violatedInModel(g) ? failed : next;
+        to.insert(to.end(), g.indices.begin(), g.indices.end());
+      }
+      if (failed.empty())
+        return unknown(pending[0], "the solver's model violates no check");
+      std::sort(failed.begin(), failed.end());
+      reportAll(failed);
+      pending = std::move(next);
       break;
+    }
+    case camada::CheckResult::UNKNOWN:
+      return unknown(pending[0], "solver answered unknown: " + s.reasonUnknownDetail());
+    }
   }
-  return v;
+  return false;
+}
+} // namespace
+
+Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
+               function_ref<void(const checks::Check &, Model &)> violated,
+               function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {
+  return DecisionDriver{t, checks, all, incrementalBMC, violated, selectViolation,
+                        parallelWitness, nullptr}.run();
+}
+
+Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
+                             bool skipUnwindModel,
+                             function_ref<void(const checks::Check &, Model &)> violated,
+                             bool &solverUsed,
+                             function_ref<size_t(size_t, Model &)> selectViolation) {
+  solverUsed = false;
+  return DecisionDriver{t, checks, all, skipUnwindModel, violated, selectViolation,
+                        false, &solverUsed}.run();
 }
 
 void refuteRemaining(encode::Terms &t, const checks::Checks &checks, Verdict &verdict,
@@ -693,338 +909,6 @@ void refuteRemaining(encode::Terms &t, const checks::Checks &checks, Verdict &ve
       break;
     }
   }
-}
-
-Verdict decideNonIncremental(encode::Terms &t, const checks::Checks &checks, bool all,
-                             bool skipUnwindModel,
-                             function_ref<void(const checks::Check &, Model &)> violated,
-                             bool &solverUsed,
-                             function_ref<size_t(size_t, Model &)> selectViolation) {
-  Verdict v;
-  v.status.assign(checks.size(), Status::NotChecked);
-  solverUsed = false;
-
-  struct Group {
-    camada::SMTExprRef expr;
-    SmallVector<size_t, 1> indices;
-  };
-
-  const bool deferAcrossPhases = skipUnwindModel && !all && t.hasDeferredFreeOrder();
-  std::vector<size_t> chainHolds;
-  auto clearChainHolds = [&] {
-    for (size_t idx : chainHolds)
-      if (v.status[idx] == Status::Holds)
-        v.status[idx] = Status::NotChecked;
-    chainHolds.clear();
-  };
-  // As in decide(): a failure other than a bound cut after a Holds seen
-  // only under the chain order stands only after an exact recheck of those,
-  // else every phase is redone in the exact order; any other early return
-  // drops such Holds and reports the verdict deferred.
-  bool redo = false;
-  auto mustRedo = [&](size_t idx) {
-    if (checks[idx].boundCut)
-      return false;
-    SmallVector<camada::SMTExprRef, 16> held;
-    for (size_t j : chainHolds)
-      if (v.status[j] == Status::Holds)
-        held.push_back(t.solverTerm(checks[j].violated));
-    chainHolds.clear();
-    if (held.empty())
-      return false;
-    // This solver asserts chainOrder; a fresh one replays only Terms'.
-    auto exact = [&](camada::SMTExprRef query) {
-      t.renew();
-      t.releaseChainOrder();
-      t.solver().addConstraint(query);
-      return encode::checked(t.solver(), t.solver().check());
-    };
-    redo = exact(disjunction(t.solver(), held)) != camada::CheckResult::UNSAT ||
-           exact(t.solverTerm(checks[idx].violated)) != camada::CheckResult::SAT;
-    return redo;
-  };
-  auto settle = [&] {
-    v.deferred = llvm::any_of(chainHolds, [&](size_t j) {
-      return v.status[j] == Status::Holds;
-    });
-    clearChainHolds();
-  };
-
-  for (int pass = 0; pass < 2; ++pass) {
-    bool deferredPass = pass == 0 && deferAcrossPhases;
-    if (pass == 1) {
-      if (!redo && (!deferAcrossPhases || !t.hasDeferredFreeOrder()))
-        break;
-      if (std::exchange(redo, false)) {
-        v.status.assign(checks.size(), Status::NotChecked);
-        v.kind = Verdict::Safe;
-        v.check = nullptr;
-        chainHolds.clear();
-      }
-      clearChainHolds();
-      t.releaseChainOrder();
-    }
-
-  // Check unsupported coverage before bound cuts: a larger bound cannot
-  // discharge it, even when another path also reaches a loop cut.
-  for (unsigned phase : {0u, 1u, 2u}) {
-    bool unwinding = phase != 0;
-    auto inPhase = [&](const checks::Check &c) {
-      return (c.isUnwinding() ? (c.boundCut ? 2u : 1u) : 0u) == phase;
-    };
-    auto reportFirst = [&](size_t idx, bool callViolated) {
-      Model model(t.solver(), t);
-      if (callViolated) {
-        model.assumeTrue(checks[idx].violated);
-        if (selectViolation && !unwinding)
-          idx = selectViolation(idx, model);
-      }
-      v.status[idx] = Status::Fails;
-      v.kind = Verdict::Violated;
-      v.check = &checks[idx];
-      for (size_t j = idx + 1; j < checks.size(); ++j)
-        if (inPhase(checks[j]))
-          v.status[j] = Status::NotChecked;
-      if (callViolated)
-        violated(checks[idx], model);
-    };
-
-    std::vector<size_t> pending;
-    for (size_t i = 0; i < checks.size(); ++i) {
-      if (checks[i].baseCandidate != SIZE_MAX || !inPhase(checks[i]) ||
-          v.status[i] != Status::NotChecked)
-        continue;
-      if (t.isFalse(checks[i].violated)) {
-        v.status[i] = Status::Holds;
-        continue;
-      }
-      if (unwinding && skipUnwindModel && t.isTrue(checks[i].violated)) {
-        if (!all) {
-          if (mustRedo(i))
-            goto exact;
-          reportFirst(i, /*callViolated=*/false);
-          settle();
-          return v;
-        }
-        v.status[i] = Status::Fails;
-        if (!v.check) {
-          v.kind = Verdict::Violated;
-          v.check = &checks[i];
-        }
-        continue;
-      }
-      pending.push_back(i);
-    }
-
-    // A violation already found stands; an unknown answer only leaves the
-    // remaining checks unchecked, as in decide().
-    auto unknown = [&](size_t idx, std::string detail) {
-      if (!v.check) {
-        v.kind = Verdict::Unknown;
-        v.check = &checks[idx];
-        v.detail = std::move(detail);
-      }
-      settle();
-      return v;
-    };
-
-    while (!pending.empty()) {
-      // A later query must not see the disjunction an earlier one asserted.
-      if (solverUsed)
-        t.renew();
-      camada::SMTSolver &s = t.solver();
-      std::vector<Group> groups;
-      DenseMap<const void *, size_t> byId;
-      for (size_t idx : pending) {
-        const checks::Check &check = checks[idx];
-        auto [it, fresh] = byId.try_emplace(check.violated.id(), groups.size());
-        if (fresh)
-          groups.push_back({t.solverTerm(check.violated), {idx}});
-        else
-          groups[it->second].indices.push_back(idx);
-      }
-      auto exprs = [](ArrayRef<Group> gs) {
-        std::vector<camada::SMTExprRef> es;
-        for (const Group &g : gs)
-          es.push_back(g.expr);
-        return es;
-      };
-      auto violatedInModel = [&](const Group &g) {
-        auto b = s.getBool(g.expr);
-        return b && b.value();
-      };
-      // The first of gs, whose disjunction was satisfied, the model violates;
-      // a lone one needs no evaluating.
-      auto firstViolated = [&](ArrayRef<Group> gs) {
-        return gs.size() == 1 ? gs.begin() : llvm::find_if(gs, violatedInModel);
-      };
-      bool usedChain = t.hasDeferredFreeOrder();
-      // Try the earliest claim before bit-blasting the whole phase. On a
-      // retained walk solver a temporary assumption keeps useful clauses.
-      auto probeFirst = [&]() -> camada::CheckResult {
-        if (!usedChain)
-          return encode::checked(s, s.checkSatAssuming({groups.front().expr}));
-        // With a deferred order, assert both the order and the claim on a
-        // fresh solver so preprocessing can simplify the layout under the
-        // claim. Only SAT under this stronger order is conclusive. Discard
-        // both assertions on a miss before checking every group again.
-        t.renew();
-        s.addConstraint(t.solverTerm(t.chainOrder()));
-        s.addConstraint(groups.front().expr);
-        auto result = encode::checked(s, s.check());
-        if (result == camada::CheckResult::SAT)
-          return result;
-        t.renew();
-        // After UNSAT a later chain failure would need an exact check of
-        // the first group (mustRedo), and proving the phase requires exact
-        // order too. Go straight to that order unless a bound cut can still
-        // defer the proof. Never carry the probe's UNSAT into exact order.
-        auto pendingCut = [&](const checks::Check &c) {
-          return c.boundCut && c.baseCandidate == SIZE_MAX && !t.isFalse(c.violated);
-        };
-        if (result == camada::CheckResult::UNSAT &&
-            (!deferredPass || llvm::none_of(checks, pendingCut))) {
-          t.releaseChainOrder();
-          usedChain = false;
-        }
-        // The probe cannot prove the group in exact order, even when
-        // usedChain is now false. Keep it out of the UNSAT reuse below.
-        return camada::CheckResult::UNKNOWN;
-      };
-      if (!all && !unwinding && groups.size() > 1 && t.hasPreservedQueryState()) {
-        camada::CheckResult probed = probeFirst();
-        if (probed == camada::CheckResult::SAT) {
-          solverUsed = true;
-          size_t first = groups.front().indices.front();
-          if (mustRedo(first))
-            goto exact;
-          reportFirst(first, /*callViolated=*/true);
-          settle();
-          return v;
-        }
-        if (probed == camada::CheckResult::UNSAT && !usedChain) {
-          solverUsed = true;
-          for (size_t idx : groups.front().indices)
-            v.status[idx] = Status::Holds;
-          llvm::erase_if(pending, [&](size_t idx) { return v.status[idx] == Status::Holds; });
-          s.addConstraint(s.mkNot(groups.front().expr));
-          groups.erase(groups.begin());
-          if (groups.empty())
-            break;
-        }
-      }
-      if (usedChain)
-        s.addConstraint(t.solverTerm(t.chainOrder()));
-      s.addConstraint(disjunction(s, exprs(groups)));
-      solverUsed = true;
-
-      switch (encode::checked(s, s.check())) {
-      case camada::CheckResult::UNSAT:
-        if (!deferredPass && usedChain && t.hasDeferredFreeOrder()) {
-          t.releaseChainOrder();
-          break;
-        }
-        for (size_t idx : pending) {
-          v.status[idx] = Status::Holds;
-          if (usedChain)
-            chainHolds.push_back(idx);
-        }
-        pending.clear();
-        break;
-      case camada::CheckResult::SAT: {
-        if (!all) {
-          ArrayRef<Group> phase(groups);
-          const Group *first = firstViolated(phase);
-          if (first == phase.end())
-            return unknown(pending[0], "the solver's model violates no check");
-          // Search for the lowest failing check. Groups are
-          // in index order, so binary search over [lo, hi) for an earlier
-          // failing group: each slice's disjunction implies the one asserted,
-          // and popping after each step keeps the solver at push depth 1.
-          size_t lo = 0, hi = first - phase.begin();
-          bool needModel = false;
-          while (lo < hi) {
-            size_t mid = lo + (hi - lo + 1) / 2;
-            ArrayRef<Group> slice = phase.slice(lo, mid - lo);
-            s.push();
-            s.addConstraint(disjunction(s, exprs(slice)));
-            camada::CheckResult earlierResult = encode::checked(s, s.check());
-            if (earlierResult == camada::CheckResult::SAT) {
-              const Group *earlier = firstViolated(slice);
-              if (earlier == slice.end()) {
-                s.pop();
-                return unknown(pending[0], "the solver's model violates no check");
-              }
-              first = earlier;
-              hi = first - phase.begin();
-              if (lo == hi) {
-                needModel = false;
-                break;
-              }
-              s.pop();
-              needModel = true;
-            } else {
-              // Unsatisfiable: the disjunction already asserted covers slice,
-              // so none of those groups can fail anywhere; unknown says nothing.
-              if (earlierResult == camada::CheckResult::UNSAT) {
-                for (const Group &g : slice)
-                  for (size_t idx : g.indices) {
-                    v.status[idx] = Status::Holds;
-                    if (usedChain)
-                      chainHolds.push_back(idx);
-                  }
-                s.pop();
-                lo = mid;
-                needModel = true;
-              } else {
-                s.pop();
-                needModel = true;
-                break;
-              }
-            }
-          }
-          if (needModel) {
-            s.addConstraint(first->expr);
-            if (encode::checked(s, s.check()) != camada::CheckResult::SAT)
-              return unknown(first->indices[0],
-                             "solver answered unknown: " + s.reasonUnknownDetail());
-          }
-          if (mustRedo(first->indices[0]))
-            goto exact;
-          reportFirst(first->indices[0], /*callViolated=*/true);
-          settle();
-          return v;
-        }
-        std::vector<size_t> failed, next;
-        for (const Group &g : groups) {
-          std::vector<size_t> &to = groups.size() == 1 || violatedInModel(g) ? failed : next;
-          to.insert(to.end(), g.indices.begin(), g.indices.end());
-        }
-        if (failed.empty())
-          return unknown(pending[0], "the solver's model violates no check");
-        std::sort(failed.begin(), failed.end());
-        Model model(s, t);
-        for (size_t idx : failed) {
-          v.status[idx] = Status::Fails;
-          if (!v.check) {
-            v.kind = Verdict::Violated;
-            v.check = &checks[idx];
-          }
-          violated(checks[idx], model);
-        }
-        pending = std::move(next);
-        break;
-      }
-      case camada::CheckResult::UNKNOWN:
-        return unknown(pending[0], "solver answered unknown: " + s.reasonUnknownDetail());
-      }
-    }
-  }
-  exact:
-    if (!redo && (!deferredPass || chainHolds.empty()))
-      break;
-  }
-  return v;
 }
 
 } // namespace vereda::solver
