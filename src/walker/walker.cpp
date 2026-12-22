@@ -11301,6 +11301,60 @@ private:
     return value;
   }
 
+  // Follow direct allocation wrappers only when every normal return
+  // returns the very same call result. Substitute scalar arguments at
+  // each call site so different uses of one wrapper may have different
+  // extents. Recursion, pointer adjustments and unknown sizes stay opaque.
+  std::optional<uint64_t> allocationExtent(const CallBase *call) {
+    SmallVector<const CallBase *, 4> callers;
+    SmallPtrSet<const Function *, 4> seen;
+    auto *f = call->getCalledFunction();
+    while (f && !f->isDeclaration()) {
+      if (call->hasOperandBundles() || f->getMetadata("vereda.linked.model") ||
+          !seen.insert(f).second)
+        return std::nullopt;
+      const CallBase *origin = nullptr;
+      for (const BasicBlock &block : *f)
+        if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) {
+          auto *result = dyn_cast_or_null<CallBase>(ret->getReturnValue());
+          if (!result || (origin && origin != result))
+            return std::nullopt;
+          origin = result;
+        }
+      if (!origin)
+        return std::nullopt;
+      callers.push_back(call);
+      call = origin;
+      f = call->getCalledFunction();
+    }
+    if (!f || call->hasOperandBundles() ||
+        (f->getName() != "malloc" && f->getName() != "calloc") ||
+        call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
+      return std::nullopt;
+    unsigned bits = mem.pointerBits();
+    APInt extent(bits, 1);
+    for (const auto &arg : call->args()) {
+      const Value *actual = arg.get();
+      for (auto *caller : reverse(callers)) {
+        auto *formal = dyn_cast<Argument>(actual);
+        if (!formal)
+          break;
+        if (formal->getParent() != caller->getCalledFunction() ||
+            formal->getArgNo() >= caller->arg_size())
+          return std::nullopt;
+        actual = caller->getArgOperand(formal->getArgNo());
+      }
+      auto *c = dyn_cast<ConstantInt>(actual);
+      if (!c || c->getBitWidth() != bits)
+        return std::nullopt;
+      bool overflow = false;
+      extent = extent.umul_ov(c->getValue(), overflow);
+      if (overflow)
+        return std::nullopt;
+    }
+    return extent.getZExtValue();
+  }
+
   // An old tag may represent multiple allocations. Recover a common size
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
@@ -11331,24 +11385,10 @@ private:
         continue;
       }
       auto *call = dyn_cast<CallBase>(v);
-      auto *f = call ? call->getCalledFunction() : nullptr;
-      if (!f || !f->isDeclaration() ||
-          (f->getName() != "malloc" && f->getName() != "calloc") ||
-          call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
+      auto extent = call ? allocationExtent(call) : std::nullopt;
+      if (!extent || (size && *size != *extent))
         return std::nullopt;
-      APInt extent(bits, 1);
-      for (const auto &arg : call->args()) {
-        auto *c = dyn_cast<ConstantInt>(arg.get());
-        if (!c || c->getBitWidth() != bits)
-          return std::nullopt;
-        bool overflow = false;
-        extent = extent.umul_ov(c->getValue(), overflow);
-        if (overflow)
-          return std::nullopt;
-      }
-      if (size && *size != extent.getZExtValue())
-        return std::nullopt;
-      size = extent.getZExtValue();
+      size = extent;
     }
     if (!size)
       return std::nullopt;
@@ -11383,9 +11423,25 @@ private:
       if (auto *load = dyn_cast<LoadInst>(&inst))
         return load->isSimple() && load->getType()->isIntegerTy() && liveHistory(inst) &&
                historicalExtent(load->getPointerOperand()).has_value();
-      if (auto *store = dyn_cast<StoreInst>(&inst))
-        return store->isSimple() && store->getValueOperand()->getType()->isIntegerTy() &&
-               liveHistory(inst) && historicalExtent(store->getPointerOperand()).has_value();
+      if (auto *store = dyn_cast<StoreInst>(&inst)) {
+        if (!store->isSimple() || !liveHistory(inst) ||
+            !historicalExtent(store->getPointerOperand()))
+          return false;
+        Value *value = store->getValueOperand();
+        if (value->getType()->isIntegerTy())
+          return true;
+        // The destination can be a live historical generation. The stored
+        // pointer itself must not need a generation-specific identity.
+        if (!value->getType()->isPointerTy() || value->getType()->getPointerAddressSpace() ||
+            store->getPointerAddressSpace() || summary || opts.uninitCheck)
+          return false;
+        if (isa<ConstantPointerNull, GlobalValue>(value))
+          return true;
+        if (isa<Constant>(value))
+          return false;
+        Term v = std::as_const(enc).bound(value);
+        return v && t.isFalse(mem.historical(v));
+      }
       if (auto *call = dyn_cast<CallBase>(&inst)) {
         auto *fn = call->getCalledFunction();
         if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
@@ -15900,6 +15956,11 @@ private:
         mem.markUninitialised(st, p);
       if (auto it = shadows.find(v); it != shadows.end())
         mem.setInitBytes(st, p, it->second);
+      // A strong update to a site row would also update every other
+      // generation at that site. Preserve the concrete arm and forget
+      // historical bytes and provenance, including overlapping aliases.
+      if (opts.induction && liveHistory(inst) && !t.isFalse(mem.historical(p)))
+        mem.havocHistory(st, historyPartitions(w->getPointerOperand()));
       if (summary && !accesses && !unchanged) {
         // All stores target the same cell. On each path the last store
         // wins. If none ran, the lambda keeps the original element.
