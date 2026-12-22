@@ -372,12 +372,13 @@ std::string number(const APInt &x, bool uns) {
 }
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
-    const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits) {
+    const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits,
+    LoopCache *cache) {
   if (!c.memoryTerms.empty() || !c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
-  DominatorTree dt(f);
-  LoopInfo loops(dt);
+  LoopCache local;
+  auto &[dt, loops] = (cache ? *cache : local).get(f);
   Loop *loop = loops.getLoopFor(c.header);
   if (!loop || loop->getHeader() != c.header)
     return std::nullopt;
@@ -517,7 +518,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       Candidate weaker = c;
       weaker.modulus = APInt::getOneBitSet(width, low);
       weaker.allowed = {ConstantRange(c.allowed.front().getLower().urem(*weaker.modulus))};
-      return sourceInvariant(weaker, declarations, bits);
+      return sourceInvariant(weaker, declarations, bits, cache ? cache : &local);
     }
   }
   if (c.modulus)
@@ -582,8 +583,8 @@ std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
   for (Function &f : module) {
     if (f.isDeclaration())
       continue;
-    DominatorTree dt(f);
-    LoopInfo loops(dt);
+    LoopCache cache;
+    auto &[dt, loops] = cache.get(f);
     auto ordered = loops.getLoopsInPreorder();
     for (Loop *loop : ordered) {
       auto point = loop->getStartLoc();
@@ -657,7 +658,7 @@ std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
         auto name = variable(&phi, c, point.get(), width, dt, {});
         if (!name || !name->isUnsigned)
           continue;
-        if (auto source = sourceInvariant(c))
+        if (auto source = sourceInvariant(c, {}, nullptr, &cache))
           result.push_back({loop->getHeader(), source->first, source->second});
       }
     }

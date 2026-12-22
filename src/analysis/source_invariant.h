@@ -1,6 +1,7 @@
 // Stage analysis: translate a checked header candidate to a C source predicate.
 #pragma once
 #include "analysis/candidates.h"
+#include "analysis/loop_cache.h"
 #include "ir/debug.h"
 #include <optional>
 #include <llvm/IR/ValueHandle.h>
@@ -33,7 +34,7 @@ public:
 // Optional Clang JSON evidence records CU paths, source names, linkage and types.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, const WitnessDeclarations &declarations = {},
-    const ir::WitnessBits *bits = nullptr);
+    const ir::WitnessBits *bits = nullptr, LoopCache *cache = nullptr);
 
 HeaderRanges witnessInputs(llvm::Loop &loop, const llvm::DominatorTree &dt);
 

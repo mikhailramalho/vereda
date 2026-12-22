@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
@@ -669,10 +670,10 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   // This is a CFG/call-graph test, independent of task size or solve time.
   // Mark descendants too: proposing at the inner header would reintroduce
   // the same obligations into its enclosing step.
+  LoopCache cache;
   SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
   for (Function *f : reachable) {
-    DominatorTree dt(*f);
-    LoopInfo li(dt);
+    auto &li = cache.get(*f).loops;
     for (Loop *outer : li) {
       SmallPtrSet<const BasicBlock *, 16> headers;
       for (Loop *loop : outer->getLoopsInPreorder())
@@ -691,8 +692,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         Function *callee = callees.pop_back_val();
         if (!seen.insert(callee).second)
           continue;
-        DominatorTree calleeDT(*callee);
-        LoopInfo calleeLI(calleeDT);
+        auto &calleeLI = cache.get(*callee).loops;
         for (Loop *loop : calleeLI.getLoopsInPreorder())
           headers.insert(loop->getHeader());
         for (const BasicBlock &block : *callee)
@@ -762,6 +762,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       for (const Value *operand : i->operand_values())
         pending.push_back(operand);
   }
+  DenseMap<const Value *, unsigned> cellIndex;
+  for (unsigned n = 0; n < cells.size(); ++n)
+    cellIndex[cells[n].global] = n;
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (Function *f : reachable) {
     SmallVector<unsigned, 8> writes;
@@ -773,9 +776,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         continue;
       for (Instruction &i : instructions(callee)) {
         if (auto *store = dyn_cast<StoreInst>(&i))
-          for (unsigned n = 0; n < cells.size(); ++n)
-            if (store->getPointerOperand() == cells[n].global && !is_contained(writes, n))
-              writes.push_back(n);
+          if (auto it = cellIndex.find(store->getPointerOperand());
+              it != cellIndex.end() && !is_contained(writes, it->second))
+            writes.push_back(it->second);
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *target = ir::calledFunction(*call))
             callees.push_back(target);
@@ -831,8 +834,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
     }
   };
   for (Function *f : reachable) {
-    DominatorTree dt(*f);
-    LoopInfo li(dt);
+    auto &li = cache.get(*f).loops;
     for (Loop *loop : li.getLoopsInPreorder()) {
       for (auto [a, b] : pairs)
         propose(loop->getHeader(), cells[a].global, cells[b].global, cells[a].constants);

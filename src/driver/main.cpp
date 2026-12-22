@@ -573,11 +573,12 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
   if (facts.empty())
     return {};
   auto declarations = witnessDeclarations();
+  vereda::analysis::LoopCache cache;
   std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
   for (const auto &[header, global, value] : facts) {
     vereda::analysis::Candidate candidate{
         header, {{global, APInt(value->getBitWidth(), 1)}}, {ConstantRange(value->getValue())}};
-    if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits))
+    if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits, &cache))
       mapped.push_back({header, {source->first, source->second}});
   }
   if (mapped.empty())
@@ -3647,6 +3648,7 @@ static int run(int argc, char **argv) {
             witnessReplays.push_back(std::move(replay));
         }
         auto declarationEvidence = witnessDeclarations();
+        vereda::analysis::LoopCache cache;
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -3658,7 +3660,7 @@ static int run(int argc, char **argv) {
         };
         auto emit = [&](const auto &candidate) {
           if (auto source = vereda::analysis::sourceInvariant(
-                  candidate, declarationEvidence, &witnessBits))
+                  candidate, declarationEvidence, &witnessBits, &cache))
             invariants.push_back({source->first, source->second});
         };
         // Retirement clears step evidence. The all-visits proof is indexed
@@ -3687,8 +3689,7 @@ static int run(int argc, char **argv) {
           auto *header = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(source.header));
           if (!header)
             continue;
-          DominatorTree dt(*header->getParent());
-          LoopInfo loops(dt);
+          auto &loops = cache.get(*header->getParent()).loops;
           auto *loop = loops.getLoopFor(header);
           if (!loop || loop->getHeader() != header || !loop->getStartLoc())
             continue;
