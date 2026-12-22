@@ -263,6 +263,52 @@ static bool preferChain(const Memory::FreeOrderState &st, unsigned bits) {
   return observed && observed * hidden + observed * (observed - 1) / 2 >= bits;
 }
 
+// Each member satisfies objects[id].exists => select(dead, id). Existence
+// is immutable, so these summaries can be shared by every allocation snapshot.
+const llvm::BitVector &Memory::surelyDead(Term dead) {
+  if (auto it = surelyDeadSets.find(dead.id()); it != surelyDeadSets.end())
+    return it->second;
+  llvm::SmallVector<std::pair<uint64_t, bool>, 8> writes;
+  llvm::BitVector set;
+  for (Term at = dead, a, i, v;;) {
+    if (auto it = surelyDeadSets.find(at.id()); it != surelyDeadSets.end()) {
+      set = it->second;
+      break;
+    }
+    if (t.stored(at, a, i, v)) {
+      if (const APInt *k = t.constant(i)) {
+        if (k->ult(objects.size()))
+          writes.push_back({k->getZExtValue(), t.isTrue(v)});
+      } else if (!t.isTrue(v)) {
+        break; // An unknown index may clear any earlier flag.
+      }
+      at = a;
+      continue;
+    }
+    Term c, x, y;
+    if (t.choice(at, c, x, y)) {
+      set = surelyDead(x);
+      llvm::BitVector other = surelyDead(y);
+      unsigned size = std::max(set.size(), other.size());
+      set.resize(size);
+      other.resize(size);
+      for (unsigned id = 0; id < size; ++id) {
+        bool left = set.test(id), right = other.test(id);
+        set[id] = (left && right) ||
+                  (left && t.entails(objects[id].exists, c)) ||
+                  (right && t.entailsNot(objects[id].exists, c));
+      }
+    }
+    break;
+  }
+  for (auto [id, isDead] : llvm::reverse(writes)) {
+    if (id >= set.size())
+      set.resize(id + 1);
+    set[id] = isDead;
+  }
+  return surelyDeadSets[dead.id()] = std::move(set);
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -277,6 +323,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       size_t id = o.reused ? i : reusedObjects[i];
       const Object &other = objects[id];
       if (&other == &o || !other.laidOut) continue;
+      if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
+        const Object &newer = &o > &other ? o : other;
+        size_t older = &o > &other ? id : &o - objects.data();
+        if (newer.allocationDead && older <= newer.allocationDeadThrough) {
+          const auto &surely = surelyDead(newer.allocationDead);
+          if (older < surely.size() && surely.test(older)) continue;
+        }
+      }
       Term both = t.land(o.exists, other.exists);
       if (t.isFalse(both)) continue;
       if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
@@ -829,6 +883,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
+  surelyDeadSets.clear(); // Rolled-back ids may acquire different existence guards.
   rootAddressReads.clear();
   decodedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
