@@ -597,7 +597,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       // outside this range cannot affect its summarized memory. Unobserved
       // suffixes stay existential and cost no per-iteration work.
       APInt end = first;
-      for (size_t i = summary.begin; i < summary.end; ++i) {
+      for (size_t i = summary.begin; i < summary.end && end != trips; ++i) {
         if (trace[i].kind == walker::Step::Call) {
           for (auto read : reads[i]) {
             const APInt *v = model.value(read);
@@ -608,7 +608,7 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
           }
           // Reusing a call site after the loop needs all preceding calls at
           // that site, even when their return values are otherwise unused.
-          for (size_t j = summary.end; j < trace.size(); ++j) {
+          for (size_t j = summary.end; j < trace.size() && end != trips; ++j) {
             if (trace[j].kind == walker::Step::Check && trace[j].check == violated &&
                 model.reaches(trace[j].guard))
               break;

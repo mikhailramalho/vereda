@@ -396,6 +396,11 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   llvm::DenseMap<const void *, llvm::SmallVector<const Events::Initial *, 2>> initialByObj;
   for (const auto &init : ledger.initial)
     initialByObj[init.object.id()].push_back(&init);
+  struct AliasEntry {
+    size_t reader = SIZE_MAX;
+    Term value;
+  };
+  std::vector<AliasEntry> aliases;
   for (size_t i = 0; i < events.size(); ++i) {
     if (!cells[i]) continue;
     auto &cell = *cells[i];
@@ -448,8 +453,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
             available = state;
           }
         } else {
-          for (const auto &[j, state] : h)
-            available = t.ite(precedes(j, i), state, available);
+          for (const auto &[j, state] : h) {
+            // Only the reader guard is assumed. A reverse ordering needs
+            // the writer guard too, since a snapshot includes prior stores.
+            if (ordered(j, i))
+              available = state;
+            else if (!ordered(i, j) || !t.entails(r.guard, events[j].guard))
+              available = t.ite(precedes(j, i), state, available);
+          }
         }
         if (available == empty) continue;
         Term candidate = t.select(available, r.object);
@@ -490,11 +501,21 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // read and to alias it, even a cell's only store. All earlier writes in
     // that thread, and all writes in the store's own prefix, are necessarily
     // overwritten.
+    auto aliasesRead = [&](size_t j) {
+      if (aliases.empty())
+        aliases.resize(events.size());
+      auto &entry = aliases[j];
+      if (entry.reader != i) {
+        entry.reader = i;
+        entry.value = alias(r, events[j]);
+      }
+      return entry.value;
+    };
     Prefix last, overwritten;
     if (!ledger.edges.empty() && !cell.writes.empty()) {
       for (size_t j : cell.writes) {
         const auto &w = events[j];
-        if (!t.isTrue(alias(r, w)) || !ordered(j, i)) continue;
+        if (!t.isTrue(aliasesRead(j)) || !ordered(j, i)) continue;
         if (t.entails(r.guard, w.guard) ||
             (w.thread != r.thread &&
              t.entails(events[past(i).limit(w.thread) - 1].guard, w.guard)))
@@ -511,7 +532,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     llvm::SmallVector<size_t, 8> sources, local;
     for (size_t j : cell.writes) {
       const auto &w = events[j];
-      if (&w == &r || t.isFalse(w.guard) || t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(w.guard) || t.isFalse(aliasesRead(j)))
         continue;
       bool same = w.thread == r.thread;
       if (same ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
@@ -549,7 +570,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (sequence) {
       Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
       for (size_t j : sources)
-        ok = t.ite(t.land(events[j].guard, alias(r, events[j])), matches(events[j].value), ok);
+        ok = t.ite(t.land(events[j].guard, aliasesRead(j)), matches(events[j].value), ok);
       require(r.guard, ok);
       continue;
     }
@@ -571,7 +592,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       while (ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
         endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
       const auto &w = events[j];
-      if (&w == &r || t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(aliasesRead(j)))
         continue;
       // Program order excludes future local sources. Of the preceding local
       // writes, only the last enabled aliasing one can source the read or supply the
@@ -583,10 +604,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         continue;
       if (j < overwritten.limit(w.thread))
         continue;
-      Term enabled = t.land(w.guard, alias(r, w));
+      Term enabled = t.land(w.guard, aliasesRead(j));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
-        laterLocal = t.lor(laterLocal, t.land(w.guard, alias(r, w)));
+        laterLocal = t.lor(laterLocal, t.land(w.guard, aliasesRead(j)));
         // A last local write inside an unclosed balanced region must supply
         // this observation: no foreign instruction can intervene. Keep the
         // ordinary SC constraints too; this entailed data equality avoids
