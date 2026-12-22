@@ -2005,15 +2005,17 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   };
   auto verdict = decideBase();
   // A deferred verdict may only advance the bound. Where it would end the
-  // run or prove a base case, decide again under the exact order.
+  // run or prove a base case, discharge its pending proofs before using it.
   if (verdict.deferred && verdict.kind == vereda::solver::Verdict::Violated &&
       (exactBase || kInductionParallel || !incomplete.empty())) {
-    terms.releaseChainOrder();
     if (solverUsed) {
       terms.renew();
       solverUsed = false;
     }
-    verdict = decideBase();
+    if (!vereda::solver::dischargeDeferred(terms, checks, verdict)) {
+      terms.releaseChainOrder();
+      verdict = decideBase();
+    }
   }
   if (floatProbe && (verdict.kind != vereda::solver::Verdict::Violated ||
                      verdict.check->isUnwinding()))
