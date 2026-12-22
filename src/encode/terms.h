@@ -615,9 +615,10 @@ public:
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
   // A failed postcondition on a join that merges symbolic data values.
   bool symbolicJoin(const Ref &claim) const;
-  enum class Budget { Nodes, ComparisonLeaves };
+  enum class Budget { Nodes, ComparisonLeaves, NoReads };
   // Whether e has at most cap distinct nodes, leaves included. ComparisonLeaves
   // counts a bit-vector symbol's equality with a constant as one Boolean literal.
+  // NoReads also rejects an expression containing an array read.
   bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:
@@ -797,6 +798,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     return ite(sa ? ca : cb, f(ax, bx), f(ay, by));
   }
   camada::SMTExprRef build(const Node &n);
+  Ref compareChoices(Op op, const Node &a, const Node &b);
   template <Op op> Ref compare(const Ref &a, const Ref &b);
   template <bool scalarOnly, typename Resolve, typename Finish>
   Ref rebuildDag(Ref e, Resolve known, Finish finish) const;
@@ -1031,6 +1033,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Bits needed for every unsigned value of e, using only global ranges
   // and structural zero extensions. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
+  bool fitsArithmetic(Op op, Ref a, Ref b);
   // zeros' results for sums and products, kept as ranges are.
   llvm::DenseMap<const void *, unsigned> zeroBits;
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;

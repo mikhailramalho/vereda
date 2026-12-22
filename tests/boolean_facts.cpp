@@ -295,6 +295,21 @@ int main() {
       assert(t.isFalse(enc.assuming(t.eq(x, t.bv(n, 32)))));
   enc.facts = {};
 
+  // Every cancellation below reduces to a == b. Keep exclusions from
+  // either side and leave the adjacent value feasible.
+  for (Term fact : {t.eq(t.add(a, c), t.add(c, b)), t.eq(t.sub(c, a), t.sub(c, b)),
+                    t.eq(t.bvxor(a, c), t.bvxor(c, b)), t.eq(t.bvnot(a), t.bvnot(b)),
+                    t.eq(t.sub(a, b), t.bv(0, 32)), t.eq(t.bv(0, 32), t.bvxor(a, b))}) {
+    enc.facts = {};
+    enc.learn(t.lnot(t.eq(a, t.bv(5, 32))), enc.facts);
+    enc.learn(t.lnot(t.eq(b, t.bv(6, 32))), enc.facts);
+    enc.learn(fact, enc.facts);
+    for (Term side : {a, b})
+      for (unsigned n : {5, 6, 7})
+        assert(t.isFalse(enc.assuming(t.eq(side, t.bv(n, 32)))) == (n != 7));
+  }
+  enc.facts = {};
+
   // Normalizing a comparison against a constant moves its exclusion
   // onto the input. Carry it across distinct wrapping bijections in both
   // directions, without excluding the adjacent feasible value.

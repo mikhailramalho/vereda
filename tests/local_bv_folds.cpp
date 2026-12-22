@@ -22,10 +22,64 @@ int main() {
            camada::CheckResult::UNSAT);
   };
   Term g = t.symbol("guard", s.mkBoolSort());
+  Term h = t.symbol("other_guard", s.mkBoolSort());
+  // An unequal constant arm exposes the guard on a scalar choice. Keep
+  // the shared choice when the other arm contains an array read.
+  {
+    auto byte = s.mkBVSort(8);
+    Term x = t.symbol("scalar", byte), index = t.symbol("index", byte);
+    Term mem = t.symbol("memory", s.mkArraySort(byte, byte));
+    Term read = t.select(mem, index), one = t.bv(1, 8), two = t.bv(2, 8);
+    assert(t.eq(t.ite(g, x, one), two) == t.land(g, t.eq(x, two)));
+    for (Term arm : {read, t.add(read, one)})
+      for (Term choice : {t.ite(g, arm, one), t.ite(g, one, arm)}) {
+        Term result = t.eq(choice, two);
+        assert(raw(result)->getKind() == camada::SMTExprKind::Equal);
+        same(result, s.mkEqual(raw(choice), raw(two)));
+      }
+  }
+  auto compare = [&](Term a, Term b) {
+    same(t.eq(a, b), s.mkEqual(raw(a), raw(b)));
+    same(t.ult(a, b), s.mkBVUlt(raw(a), raw(b)));
+    same(t.ule(a, b), s.mkBVUle(raw(a), raw(b)));
+    same(t.slt(a, b), s.mkBVSlt(raw(a), raw(b)));
+    same(t.sle(a, b), s.mkBVSle(raw(a), raw(b)));
+  };
+  auto overflow = [&](Term a, Term b) {
+    same(t.uaddo(a, b), s.mkBVUAddOverflow(raw(a), raw(b)));
+    same(t.saddo(a, b), s.mkBVSAddOverflow(raw(a), raw(b)));
+    same(t.ssubo(a, b), s.mkBVSSubOverflow(raw(a), raw(b)));
+    same(t.umulo(a, b), s.mkBVUMulOverflow(raw(a), raw(b)));
+    same(t.smulo(a, b), s.mkBVSMulOverflow(raw(a), raw(b)));
+  };
   for (unsigned w : {1u, 2u, 7u, 8u, 32u, 65u}) {
     auto c = [&](uint64_t k) { return t.bv(APInt(64, k).zextOrTrunc(w)); };
     Term x = t.symbol("input" + std::to_string(w), s.mkBVSort(w));
     Term min = t.bv(APInt::getSignedMinValue(w)), ones = t.bv(APInt::getAllOnes(w));
+    Term y = t.symbol("y" + std::to_string(w), s.mkBVSort(w));
+    Term z = t.symbol("z" + std::to_string(w), s.mkBVSort(w));
+    Term equal = t.eq(x, y);
+    for (auto [a, b] : {std::pair(t.add(x, z), t.add(z, y)),
+                        std::pair(t.sub(x, z), t.sub(y, z)),
+                        std::pair(t.sub(z, x), t.sub(z, y)),
+                        std::pair(t.bvxor(x, z), t.bvxor(z, y)),
+                        std::pair(t.bvnot(x), t.bvnot(y)),
+                        std::pair(t.sub(x, y), c(0)),
+                        std::pair(c(0), t.bvxor(x, y))}) {
+      assert(t.eq(a, b) == equal);
+      if (w <= 8)
+        same(t.eq(a, b), s.mkEqual(raw(a), raw(b)));
+    }
+    for (auto v : {t.ite(g, x, min), t.ite(g, min, x)})
+      same(t.eq(v, c(0)), s.mkEqual(raw(v), raw(c(0))));
+    for (auto hi : {min, ones, c(1)}) {
+      Term p = t.ite(g, hi, c(0)), q = t.ite(h, hi, c(0));
+      assert(t.eq(p, q) == t.eq(g, h));
+      compare(p, q);
+      compare(p, t.ite(h, c(0), hi));
+    }
+    if (w <= 8)
+      overflow(x, y);
     auto divide = [&](Term a, Term b) {
       same(t.sdiv(a, b), s.mkBVSDiv(raw(a), raw(b)));
       same(t.srem(a, b), s.mkBVSRem(raw(a), raw(b)));
@@ -65,6 +119,37 @@ int main() {
     Term small = t.extract(x, k - 1, 0);
     Term low = t.zext(small, w - k);
     Term high = t.shl(x, c(k));
+    for (Term limit : {min, ones, c(0), c(1), c(1ull << k), t.bv(APInt::getLowBitsSet(w, k))}) {
+      compare(low, limit);
+      compare(limit, low);
+    }
+    if (w <= 8) {
+      for (unsigned i = 1; i < w; ++i)
+        for (unsigned j = 1; j < w; ++j) {
+          auto left = t.extract(x, i - 1, 0), right = t.extract(y, j - 1, 0);
+          for (Term a : {t.zext(left, w - i), t.sext(left, w - i)})
+            for (Term b : {t.zext(right, w - j), t.sext(right, w - j)})
+              overflow(a, b);
+        }
+    }
+    if (w == 8) {
+      Term smallY = t.extract(y, 2, 0);
+      Term index = t.symbol("bounded", s.mkBVSort(w));
+      t.bound(index, 8);
+      Term factor = t.sext(smallY, 5);
+      assert(t.isFalse(t.smulo(index, factor)));
+      assert(s.checkSatAssuming({s.mkBVUlt(raw(index), raw(c(8))),
+                                 s.mkBVSMulOverflow(raw(index), raw(factor))}) ==
+             camada::CheckResult::UNSAT);
+      for (Term a : {t.bvand(x, c(6)), t.lshr(x, c(5)), t.urem(x, c(7)),
+                     t.concat(t.bv(0, 5), t.extract(x, 2, 0))}) {
+        Term b = t.zext(smallY, 5);
+        overflow(a, b);
+        assert(t.isFalse(t.uaddo(a, b)) && t.isFalse(t.saddo(a, b)));
+        assert(t.isFalse(t.ssubo(a, b)) && t.isFalse(t.umulo(a, b)));
+        assert(t.isFalse(t.smulo(a, b)));
+      }
+    }
     for (Term other : {high, min, c(3), t.bvor(min, c(1))}) {
       same(t.bvor(low, other), s.mkBVOr(raw(low), raw(other)));
       same(t.bvxor(other, low), s.mkBVXor(raw(other), raw(low)));
