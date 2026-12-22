@@ -1,9 +1,9 @@
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --k-induction --k-step 2 --max-k-step 9
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --k-induction --k-step 2 --max-k-step 9
-// EXPECT: Inductive step k = 3 inconclusive \(historical allocation\)
+// EXPECT-NOT: Inductive step k = 3 inconclusive \(historical allocation\)
 // EXPECT: ^FALSE_OVERFLOW$
 // The first loop retires at depth three. The fresh step for the second
-// loop still needs the old head's contents. The exact prefix can reach
+// loop can now read an arbitrary old value. The exact base must catch
 // the bad shift on the iteration after storing 32.
 #include <stdlib.h>
 extern short __VERIFIER_nondet_short(void);
