@@ -191,14 +191,8 @@ Term Encoder::assuming(Term e) {
   // choice where both sides stored the same one (github_1069 went from 0.4
   // to 3.3 GB by bound 25).
   auto bounds = [&](const Term &x) { return known(facts, x); };
-  auto truth = [&](const Term &x) {
-    Term v = root(facts, x);
-    if (t.isTrue(v)) return 1;
-    if (t.isFalse(v)) return 0;
-    if (int d = decideFloat(x); d >= 0) return d;
+  auto orders = [&]() -> const Terms::OrderRelations & {
     if (!assumedOrders) {
-      if (!t.orderQuery(x))
-        return -1;
       assumedOrders.emplace();
       facts.forEach([&](auto k, const Fact &f) {
         if (k.second == 0 && (t.isTrue(f.equal) || t.isFalse(f.equal)))
@@ -206,13 +200,22 @@ Term Encoder::assuming(Term e) {
                          t.isTrue(f.equal));
       });
     }
-    return t.orderTruth(*assumedOrders, x, bounds);
+    return *assumedOrders;
+  };
+  auto truth = [&](const Term &x) {
+    Term v = root(facts, x);
+    if (t.isTrue(v)) return 1;
+    if (t.isFalse(v)) return 0;
+    if (int d = decideFloat(x); d >= 0) return d;
+    if (!assumedOrders && !t.orderQuery(x))
+      return -1;
+    return t.orderTruth(orders(), x, bounds);
   };
   // The ranges the last walk found under these facts hold here too: a
   // value built over many steps is then walked one step per query instead
   // of to the node budget, so a fact far below it still folds (#1258).
   bool keep = same && t.scratchClears == assumedClears;
-  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep)
+  Term r = e.isBool() ? t.assuming(e, bounds, 256, truth, nullptr, keep, orders)
                       : t.assuming(e, bounds, 256, {}, &assumedNodes, keep);
   assumedClears = t.scratchClears;
   if (r != e)

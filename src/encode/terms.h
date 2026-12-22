@@ -480,8 +480,17 @@ public:
   // Orders known on one path. Edges mean <=, with a strict bit for <.
   // Signed and unsigned orders stay separate; equality contributes to both.
   struct OrderRelations {
-    using Edges = llvm::DenseMap<const void *,
-                                llvm::SmallVector<std::pair<const void *, bool>, 2>>;
+    struct Edges {
+      void add(Ref a, Ref b, bool strict);
+      bool reaches(Ref a, Ref b, bool strict) const;
+
+    private:
+      llvm::DenseMap<const void *, llvm::SmallVector<std::pair<const void *, bool>, 2>> next;
+      // Cache only the current pair, in both directions.
+      enum Path { Unchecked, None, Inclusive, Strict };
+      mutable const void *from = nullptr, *to = nullptr;
+      mutable Path forward = Unchecked, reverse = Unchecked;
+    };
     Edges unsignedEdges, signedEdges;
     // Boolean facts that actually contributed an edge or an offset limit.
     llvm::DenseSet<const void *> premises;
@@ -547,6 +556,9 @@ public:
               llvm::function_ref<void(const Ref &, const Bounds &)> set,
               NarrowMemo *memo = nullptr,
               llvm::function_ref<uint64_t()> version = {});
+  // Supply orders only when truth uses existing term identities plus
+  // this graph. Other truth callbacks can recognize newly built terms.
+  using KnownOrders = llvm::function_ref<const OrderRelations &()>;
   // e as known's path sees it: every comparison and overflow test decide
   // settles there is its constant, an ite whose condition it settles is
   // that side, and a read past a store whose index the read's is never
@@ -561,7 +573,7 @@ public:
   // changed since, keeps the ranges that walk found.
   using Assumed = llvm::DenseMap<const void *, Ref>;
   Ref assuming(const Ref &e, Known known, unsigned budget = 256, KnownBool truth = {},
-               Assumed *memo = nullptr, bool keep = false);
+               Assumed *memo = nullptr, bool keep = false, KnownOrders orders = {});
   // How many times the ranges found under a known have been dropped.
   uint64_t scratchClears = 0;
   // e where cond holds (or fails, when !holds), as assuming rebuilds it
@@ -639,15 +651,22 @@ private:
   // Rebuild stores and choices using the supplied replacements for
   // reachable lambdas. Cache rebuilt arrays in the same map.
   Ref rewriteArray(const Ref &array, llvm::DenseMap<const void *, Ref> &replacements);
+  struct PathTruth {
+    KnownBool lookup;
+    KnownOrders orders;
+    explicit operator bool() const { return bool(lookup); }
+    int operator()(const Ref &x) const { return lookup(x); }
+  };
+  int orderTruth(const OrderRelations &relations, const Node *n, Known known) const;
   // decide without clearing scratch, for queries under one known.
-  int decided(const Ref &cmp, Known known, KnownBool truth = {}, unsigned depth = 0);
+  int decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth = 0);
   unsigned decisionBudget = 64;
   // The entry index plus one of the youngest comparison, overflow test or
   // select at or below e, 0 for none; a select counts as younger than every
   // term, as the walk compares its index with a new equality.
   uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
-  Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth);
+  Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth);
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
