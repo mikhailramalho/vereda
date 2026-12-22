@@ -1542,6 +1542,11 @@ static void reportProperties(vereda::checks::Checks &checks,
   outs() << "\n";
 }
 
+struct BaseProgress {
+  bool finite = false;
+  bool hasClaims = false;
+};
+
 // Walks fn with the given bound, solves and prints the verdict; returns the
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
@@ -1557,7 +1562,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                const vereda::walker::Candidates *candidates = nullptr,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
-               bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
+               BaseProgress *baseProgress = nullptr, std::optional<std::string> threadRefusal = {},
                bool betweenRetries = false, vereda::walker::FloatProbe *floatProbe = nullptr) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
@@ -1574,8 +1579,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   const bool threaded = !sequentialThreadPrefix &&
                         (deadlockCheck || vereda::ir::needsThreadModel(*fn.getParent()) ||
                          vereda::ir::needsMutexLedger(*fn.getParent()));
-  if (finiteBase)
-    *finiteBase = false;
+  if (baseProgress)
+    *baseProgress = {};
   if (checkedCandidate)
     *checkedCandidate = false;
   if (finishedLoops)
@@ -1710,7 +1715,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         state.reset();
         incomplete.clear();
         return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
+                   candidates, baseHolds, addFalse, checkedCandidate, baseProgress,
                    std::move(refusal), betweenRetries);
       }
       return finish(walkUnknown(toString(std::move(e))));
@@ -1812,15 +1817,17 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         hasNonConstUnwind = true;
     }
   }
+  if (baseProgress)
+    baseProgress->hasClaims = hasNonConstAssert;
   // These are certificates for the cuts exposed by this prefix, not a bound
   // on code beyond them. A prefix advanced between retries has already
   // checked its safety goals by the time a shallower step reuses it. On
   // BoundTooSmall those goals passed, even if they needed the solver.
   // Let finite cuts defer repeat steps within that prefix. Reconsider at
   // the next fresh bound, where new safety checks may need induction.
-  if (finiteBase && (property == Property::NoOverflow || property == Property::UnreachCall) &&
+  if (baseProgress && (property == Property::NoOverflow || property == Property::UnreachCall) &&
       hasOpenUnwind && (!hasNonConstAssert || betweenRetries)) {
-    *finiteBase = llvm::all_of(checks, [&](const auto &c) {
+    baseProgress->finite = llvm::all_of(checks, [&](const auto &c) {
       return c.baseCandidate != SIZE_MAX || !c.isUnwinding() || terms.isFalse(c.violated) ||
              c.unwindsAt > bound;
     });
@@ -2867,7 +2874,7 @@ static int run(int argc, char **argv) {
   std::map<const BasicBlock *, bool> witnessReached;
   std::vector<const BasicBlock *> latestFinished;
   std::vector<bool> latestBaseHolds;
-  bool latestFiniteBase = false;
+  BaseProgress latestBase;
   bool firstWalk = true;
   bool inductionStorageExhausted = false;
   bool baseHasAdvanced = false;
@@ -2905,7 +2912,6 @@ static int run(int argc, char **argv) {
     std::vector<const BasicBlock *> finishedLoops;
     std::vector<bool> baseHolds;
     bool checkedCandidate = false;
-    bool finiteBase = false;
     // Fork on the first open bound. Both sides inherit the same base
     // prefix for candidate initiation. Only the base extends it thereafter,
     // except when the step needs the exact solver state for a witness.
@@ -2918,7 +2924,7 @@ static int run(int argc, char **argv) {
       std::memcpy(&k, data.data(), sizeof(k));
       if (data[sizeof(k) + 1])
         incomplete = "base case incomplete";
-      finiteBase = data[sizeof(k)];
+      latestBase.finite = data[sizeof(k)];
       for (size_t j = 0; j < stepHeaders.size(); ++j)
         if (data[flags + j])
           finishedLoops.push_back(stepHeaders[j]);
@@ -2930,20 +2936,19 @@ static int run(int argc, char **argv) {
     } else if (k <= walked) {
       finishedLoops = latestFinished;
       baseHolds = latestBaseHolds;
-      finiteBase = latestFiniteBase;
     } else {
       if (int r = bmc(*fn, moduleCache, k, &*module, &unwindsAt, &retained,
                       sequentialInduction ? &finishedLoops : nullptr,
                       sequentialInduction ? &candidates : nullptr,
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+                      sequentialInduction ? &latestBase : nullptr); r != BoundTooSmall)
         return r;
       baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
       latestFinished = finishedLoops;
       latestBaseHolds = baseHolds;
-      latestFiniteBase = finiteBase;
     }
+    bool finiteBase = latestBase.finite;
     // A run without a last bound (--unlimited-k-steps) must still meet a
     // failure only the exact order allows. Decide exactly at bounds 8, 64,
     // 512, ...: each walk is at least eight times as deep as the last, so
@@ -3097,14 +3102,22 @@ static int run(int argc, char **argv) {
             unsigned next = nextDoublingBound(walked);
             if (!next)
               return false;
+            // Each retry refines the same inductive depth. If the base
+            // already checks program claims across symbolic exits, let
+            // it run one increment ahead. Keep doubling through unwind
+            // checks alone so a distant failure can still surface early.
+            bool resumable = retained && retained->resumable();
+            bool symbolicExit = !latestBase.finite &&
+                                !(resumable && retained->walk->foldedContinuation());
+            if (reason == BaseYield::Retry && symbolicExit && latestBase.hasClaims) {
+              if (walked > depth)
+                return false;
+              next = walked + kStep;
+            }
             // Keep history-driven progress linear in distinct sites. The
             // doubling window above also checks the last configured bound.
             if (reason == BaseYield::History) {
-              // Prefer the prefix while its open cuts have finite bounds
-              // or the saved header test folded to the loop body. A
-              // symbolic exit can make deeper base solves costly.
-              if (!retained || !retained->resumable() ||
-                  (!latestFiniteBase && !retained->walk->foldedContinuation()))
+              if (!resumable || symbolicExit)
                 return false;
               next = walked + kStep;
             }
@@ -3120,7 +3133,7 @@ static int run(int argc, char **argv) {
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, moduleCache, next, nullptr, &unwindsAt, &retained, &latestFinished,
-                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
+                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestBase,
                         /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact);
             walked = next;
             if (r != BoundTooSmall)

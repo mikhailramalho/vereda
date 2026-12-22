@@ -3,6 +3,7 @@
 // EXPECT: ^VERIFICATION FAILED
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // EXPECT: Inductive step
+// EXPECT: Checking base bound k = 128 between inductive retries
 // The inner loop is bounded. Its state is written across outer iterations.
 extern void __VERIFIER_error(void);
 extern unsigned __VERIFIER_nondet_uint(void);
