@@ -109,8 +109,8 @@ struct PointsTo::Graph {
   DenseMap<const Value *, unsigned> cells;
   DenseMap<Target, unsigned> fields;
   DenseMap<const Value *, SmallVector<std::pair<uint64_t, unsigned>, 4>> objectFields;
-  DenseMap<const Value *, SmallVector<std::pair<uint64_t, uint64_t>, 4>> unknownRanges;
-  DenseMap<const Value *, SmallVector<std::pair<uint64_t, uint64_t>, 4>> escapedRanges;
+  using ByteRanges = DenseMap<const Value *, SmallVector<std::pair<uint64_t, uint64_t>, 4>>;
+  ByteRanges unknownRanges, escapedRanges;
   DenseSet<const Value *> collapsed;
   SmallSetVector<const Function *, 16> functions;
   DenseMap<const Function *, unsigned> returns;
@@ -169,6 +169,17 @@ struct PointsTo::Graph {
     return ts.isScalable() ? 0 : ts.getFixedValue();
   }
 
+  bool overlapsField(Target at, const ByteRanges &ranges) const {
+    auto it = ranges.find(at.first);
+    if (it == ranges.end())
+      return false;
+    for (auto [b, e] : it->second)
+      if (!ptrSize || at.second + ptrSize < at.second ||
+          rangesOverlap(at.second, at.second + ptrSize, b, e))
+        return true;
+    return false;
+  }
+
   unsigned field(Target at) {
     auto [it, fresh] = fields.try_emplace(at);
     if (fresh) {
@@ -177,22 +188,10 @@ struct PointsTo::Graph {
       objectFields[at.first].emplace_back(at.second, id);
       if (collapsed.contains(at.first))
         copy(cell(at.first), id);
-      if (auto ur = unknownRanges.find(at.first); ur != unknownRanges.end()) {
-        for (auto [b, e] : ur->second)
-          if (!ptrSize || at.second + ptrSize < at.second ||
-              rangesOverlap(at.second, at.second + ptrSize, b, e)) {
-            markUnknown(id);
-            break;
-          }
-      }
-      if (auto er = escapedRanges.find(at.first); er != escapedRanges.end()) {
-        for (auto [b, e] : er->second)
-          if (!ptrSize || at.second + ptrSize < at.second ||
-              rangesOverlap(at.second, at.second + ptrSize, b, e)) {
-            escapeNode(id);
-            break;
-          }
-      }
+      if (overlapsField(at, unknownRanges))
+        markUnknown(id);
+      if (overlapsField(at, escapedRanges))
+        escapeNode(id);
     }
     return it->second;
   }
@@ -262,67 +261,50 @@ struct PointsTo::Graph {
     pendingEscape.push_back(id);
   }
 
-  void markByteRangeUnknown(const Value *obj, uint64_t off, uint64_t sz) {
-    if (!obj || limit())
-      return;
-    if (!ptrSize || sz == 0 || off + sz < off) {
-      collapseObject(obj);
-      markUnknown(cell(obj));
-      return;
-    }
-    uint64_t end = off + sz;
-    markUnknown(cell(obj));
-    if (collapsed.contains(obj))
-      return;
-    auto &ranges = unknownRanges[obj];
-    bool covered = false;
-    for (auto [b, e] : ranges)
-      if (b <= off && end <= e) {
-        covered = true;
-        break;
-      }
-    if (!covered) {
-      if (ranges.size() >= 64) {
-        collapseObject(obj);
-        return;
-      }
-      ranges.emplace_back(off, end);
-    }
-    if (auto it = objectFields.find(obj); it != objectFields.end()) {
-      SmallVector<std::pair<uint64_t, unsigned>, 4> fs = it->second;
-      for (auto [fOff, fId] : fs)
-        if (fOff + ptrSize < fOff || rangesOverlap(fOff, fOff + ptrSize, off, end))
-          markUnknown(fId);
-    }
-  }
+  enum class ByteEffect { Unknown, Escape };
 
-  void escapeByteRange(const Value *obj, uint64_t off, uint64_t sz) {
+  void applyByteRange(const Value *obj, uint64_t off, uint64_t sz, ByteEffect effect) {
     if (!obj || limit())
       return;
-    if (!ptrSize || sz == 0 || off + sz < off || collapsed.contains(obj)) {
-      escapeNode(cell(obj));
+    bool escape = effect == ByteEffect::Escape;
+    // An unknown write invalidates the summary even for a precise range.
+    // An escape exposes the summary only when the range is imprecise.
+    if (!ptrSize || !sz || off + sz < off || collapsed.contains(obj)) {
+      if (escape)
+        escapeNode(cell(obj));
+      else {
+        collapseObject(obj);
+        markUnknown(cell(obj));
+      }
       return;
     }
+    if (!escape)
+      markUnknown(cell(obj));
     uint64_t end = off + sz;
-    auto &ranges = escapedRanges[obj];
-    bool covered = false;
-    for (auto [b, e] : ranges)
-      if (b <= off && end <= e) {
-        covered = true;
-        break;
-      }
+    auto &ranges = (escape ? escapedRanges : unknownRanges)[obj];
+    bool covered = llvm::any_of(ranges, [&](auto r) {
+      return r.first <= off && end <= r.second;
+    });
     if (!covered) {
       if (ranges.size() >= 64) {
-        escapeNode(cell(obj));
+        if (escape)
+          escapeNode(cell(obj));
+        else
+          collapseObject(obj);
         return;
       }
       ranges.emplace_back(off, end);
     }
     if (auto it = objectFields.find(obj); it != objectFields.end()) {
-      SmallVector<std::pair<uint64_t, unsigned>, 4> fs = it->second;
-      for (auto [fOff, fId] : fs)
-        if (fOff + ptrSize < fOff || rangesOverlap(fOff, fOff + ptrSize, off, end))
+      auto fields = it->second;
+      for (auto [fOff, fId] : fields) {
+        if (fOff + ptrSize >= fOff && !rangesOverlap(fOff, fOff + ptrSize, off, end))
+          continue;
+        if (escape)
           escapeNode(fId);
+        else
+          markUnknown(fId);
+      }
     }
   }
 
@@ -445,7 +427,9 @@ struct PointsTo::Graph {
         copy(value(call.getArgOperand(0)), value(&call));
       return;
     }
-    if (name == "memset" && call.arg_size() >= 2) {
+    // Both forms take destination, byte and length in that order. A
+    // short library declaration may omit the length, leaving it unknown.
+    if ((name == "memset" && call.arg_size() >= 2) || isa<MemSetInst>(call)) {
       unsigned dst = value(call.getArgOperand(0));
       uint64_t len = 0;
       if (call.arg_size() >= 3)
@@ -465,19 +449,6 @@ struct PointsTo::Graph {
       unsigned dst = value(mc->getRawDest());
       unsigned src = value(mc->getRawSource());
       memCopies.emplace_back(dst, src);
-      return;
-    }
-    if (auto *ms = dyn_cast<MemSetInst>(&call)) {
-      unsigned dst = value(ms->getRawDest());
-      uint64_t len = 0;
-      if (auto *cl = dyn_cast<ConstantInt>(ms->getLength()))
-        if (cl->getBitWidth() <= 64)
-          len = cl->getZExtValue();
-      auto *cv = dyn_cast<ConstantInt>(ms->getValue());
-      if (cv && cv->isZero() && ptrSize && len > 0 && (len % ptrSize) == 0)
-        invalidateZeroBytes(dst, len);
-      else
-        invalidateBytes(dst, len);
       return;
     }
     if (isHeapAllocName(name) && call.getType()->isPointerTy()) {
@@ -564,7 +535,7 @@ struct PointsTo::Graph {
           escapeNode(value(ce->getOperand(0)));
           if (owner) {
             if (off)
-              markByteRangeUnknown(owner, *off, fixedStoreSize(ty));
+              applyByteRange(owner, *off, fixedStoreSize(ty), ByteEffect::Unknown);
             else {
               collapseObject(owner);
               markUnknown(cell(owner));
@@ -588,7 +559,7 @@ struct PointsTo::Graph {
       }
       if (owner && !cur->isNullValue() && cur->getNumOperands() == 0) {
         if (off)
-          markByteRangeUnknown(owner, *off, fixedStoreSize(ty));
+          applyByteRange(owner, *off, fixedStoreSize(ty), ByteEffect::Unknown);
         else {
           collapseObject(owner);
           markUnknown(cell(owner));
@@ -729,7 +700,7 @@ struct PointsTo::Graph {
     SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
     for (Target t : fs)
       if (t.first)
-        markByteRangeUnknown(t.first, t.second, size);
+        applyByteRange(t.first, t.second, size, ByteEffect::Unknown);
   }
 
   // Zero-filling an aligned range of whole pointer slots writes only null.
@@ -746,7 +717,7 @@ struct PointsTo::Graph {
     SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
     for (Target t : fs)
       if (t.first && (!ptrSize || (t.second % ptrSize) != 0))
-        markByteRangeUnknown(t.first, t.second, size);
+        applyByteRange(t.first, t.second, size, ByteEffect::Unknown);
   }
 
   void readBytes(const Value *address, uint64_t size = 0) {
@@ -762,7 +733,7 @@ struct PointsTo::Graph {
     SmallVector<Target, 4> fs(nodes[ptr].facts.begin(), nodes[ptr].facts.end());
     for (Target t : fs)
       if (t.first)
-        escapeByteRange(t.first, t.second, size);
+        applyByteRange(t.first, t.second, size, ByteEffect::Escape);
   }
 
   void scanFunction(const Function *f) {
@@ -843,6 +814,24 @@ struct PointsTo::Graph {
     }
   }
 
+  // Both an unknown pointer and a lost offset force accesses through
+  // the known objects' summary cells. Only stores collapse their fields.
+  void propagateUnknownAccesses(const Node &n) {
+    bool stores = !n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty();
+    if (!stores && n.loads.empty() && n.byteLoads.empty())
+      return;
+    SmallVector<const Value *, 4> objects(n.objects.begin(), n.objects.end());
+    for (const Value *obj : objects) {
+      if (stores)
+        collapseObject(obj);
+      unsigned c = cell(obj);
+      for (unsigned dst : n.loads)
+        copy(c, dst);
+      if (!n.byteLoads.empty())
+        escapeNode(c);
+    }
+  }
+
   explicit Graph(const Function &entry)
       : dl(entry.getParent()->getDataLayout()),
         ptrBits(dl.getPointerSizeInBits()),
@@ -890,19 +879,7 @@ struct PointsTo::Graph {
           markUnknownOffset(dst);
         for (auto &[dst, deltas] : n.shifts)
           markUnknownOffset(dst);
-        if (!n.loads.empty() || !n.stores.empty() || !n.byteStores.empty() ||
-            !n.zeroByteStores.empty() || !n.byteLoads.empty()) {
-          SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
-          for (const Value *obj : objs) {
-            if (!n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty())
-              collapseObject(obj);
-            unsigned c = cell(obj);
-            for (unsigned dst : n.loads)
-              copy(c, dst);
-            if (!n.byteLoads.empty())
-              escapeNode(c);
-          }
-        }
+        propagateUnknownAccesses(n);
         progress = true;
       }
       while (!pendingUnknown.empty() && !exhausted) {
@@ -920,19 +897,7 @@ struct PointsTo::Graph {
           handleOpaqueCall(*call);
         for (auto [call, argNode] : n.threadStarts)
           escapeNode(argNode);
-        if (!n.loads.empty() || !n.stores.empty() || !n.byteStores.empty() ||
-            !n.zeroByteStores.empty() || !n.byteLoads.empty()) {
-          SmallVector<const Value *, 4> objs(n.objects.begin(), n.objects.end());
-          for (const Value *obj : objs) {
-            if (!n.stores.empty() || !n.byteStores.empty() || !n.zeroByteStores.empty())
-              collapseObject(obj);
-            unsigned c = cell(obj);
-            for (unsigned dst : n.loads)
-              copy(c, dst);
-            if (!n.byteLoads.empty())
-              escapeNode(c);
-          }
-        }
+        propagateUnknownAccesses(n);
         progress = true;
       }
       while (!pendingFacts.empty() && !exhausted) {
@@ -961,16 +926,16 @@ struct PointsTo::Graph {
           if (sz == 0)
             collapseObject(t.first);
           else
-            markByteRangeUnknown(t.first, t.second, sz);
+            applyByteRange(t.first, t.second, sz, ByteEffect::Unknown);
         }
         if (!ptrSize || (t.second % ptrSize) != 0)
           for (uint64_t sz : n.zeroByteStores)
-            markByteRangeUnknown(t.first, t.second, sz);
+            applyByteRange(t.first, t.second, sz, ByteEffect::Unknown);
         for (uint64_t sz : n.byteLoads) {
           if (sz == 0)
             escapeNode(cell(t.first));
           else
-            escapeByteRange(t.first, t.second, sz);
+            applyByteRange(t.first, t.second, sz, ByteEffect::Escape);
         }
         progress = true;
       }
