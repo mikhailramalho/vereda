@@ -1977,7 +1977,14 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
   for (;;) {
     const APInt *ca = constant(a), *cb = constant(b);
     if (ca && cb && !cb->isZero()) return bv(ca->sdiv(*cb));
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sdiv(x, y); }))
+      return r;
     if (cb && cb->isOne()) return a;
+    // SMT division of zero by zero yields all ones, as in udiv.
+    if (ca && ca->isZero())
+      return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
+    if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
+      return udiv(a, b);
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
@@ -2029,7 +2036,13 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
   for (;;) {
     const APInt *ca = constant(a), *cb = constant(b);
     if (ca && cb && !cb->isZero()) return bv(ca->srem(*cb));
+    if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return srem(x, y); }))
+      return r;
     if (cb && cb->isOne()) return bv(0, a.width());
+    // SMT remainder by zero returns the dividend.
+    if (ca && ca->isZero()) return a;
+    if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
+      return urem(a, b);
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
@@ -2198,6 +2211,32 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
     return makeComm(Op::BVAnd, a, b);
   }
 }
+// Both OR and XOR copy the high half of a constant mask above a zero
+// extension. If the low bits of one operand are zero and the other fits
+// entirely in them, neither operation has overlapping bits to combine.
+Ref Terms::joinBits(Op op, const Ref &a, const Ref &b) {
+  auto join = [&](Ref high, Ref low) -> Ref {
+    if (const APInt *mask = constant(high)) {
+      if (const Node *n = node(low); n && n->op == Op::ZExt) {
+        unsigned k = n->a.width();
+        Ref c = bv(mask->trunc(k));
+        Ref bits = op == Op::BVOr ? bvor(n->a, c) : bvxor(n->a, c);
+        return mask->getActiveBits() <= k ? zext(bits, n->x)
+                                          : concat(bv(mask->lshr(k).trunc(n->x)), bits);
+      }
+    }
+    unsigned k = zeros(high);
+    if (k == high.width())
+      return low;
+    if (k && unsignedBits(low) <= k)
+      return concat(extract(high, high.width() - 1, k), extract(low, k - 1, 0));
+    return {};
+  };
+  if (Ref r = join(a, b))
+    return r;
+  return join(b, a);
+}
+
 Ref Terms::bvor(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2213,8 +2252,11 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
       return bv(APInt::getAllOnes(a.width()));
     if (const Node *nb = node(b); nb && nb->op == Op::BVNot && nb->a == a)
       return bv(APInt::getAllOnes(a.width()));
-    if (!regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
-      return makeComm(Op::BVOr, a, b);
+    if (regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
+      continue;
+    if (Ref r = joinBits(Op::BVOr, a, b))
+      return r;
+    return makeComm(Op::BVOr, a, b);
   }
 }
 Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
@@ -2246,6 +2288,8 @@ Ref Terms::bvxor(const Ref &a0, const Ref &b0) {
       continue;
     if (cb && cb->isAllOnes()) return bvnot(a);
     if (ca && ca->isAllOnes()) return bvnot(b);
+    if (Ref r = joinBits(Op::BVXor, a, b))
+      return r;
     return makeComm(Op::BVXor, a, b);
   }
 }
@@ -2617,8 +2661,34 @@ std::pair<Ref, APInt> Terms::splitOffset(const Ref &e) const {
   return {e, APInt(e.width(), 0)};
 }
 
-Ref Terms::eq(const Ref &a, const Ref &b) {
-  if (a == b) return boolean(true);
+Ref Terms::eq(const Ref &a0, const Ref &b0) {
+  if (a0 == b0) return boolean(true);
+  Ref a = a0, b = b0;
+  // Peel bijections in the original bit width, including wraparound.
+  // Mixed chains can be deep, so move the constant iteratively.
+  if (a.isBV() && b.isBV() && (constant(a) || constant(b))) {
+    bool leftConstant = constant(a);
+    Ref &x = leftConstant ? b : a, &c = leftConstant ? a : b;
+    while (const Node *n = node(x)) {
+      const APInt &target = *constant(c);
+      if (n->op == Op::BVNot) {
+        c = bv(~target);
+        x = n->a;
+        continue;
+      }
+      if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor)
+        break;
+      const APInt *left = constant(n->a);
+      const APInt *k = left ? left : constant(n->b);
+      if (!k)
+        break;
+      if (n->op == Op::Sub)
+        c = bv(left ? *k - target : target + *k);
+      else
+        c = bv(n->op == Op::Add ? target - *k : target ^ *k);
+      x = left ? n->b : n->a;
+    }
+  }
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
@@ -5301,10 +5371,13 @@ unsigned Terms::zeros(const Ref &e) {
     case Op::BVAnd:
     case Op::BVOr:
     case Op::BVXor:
+    case Op::Extract:
+    case Op::Concat:
     case Op::ZExt:
     case Op::SExt:
     case Op::Ite:
       break;
+    case Op::LShr:
     case Op::Shl:
       if (!constant(n->b))
         return 0;
@@ -5326,6 +5399,18 @@ unsigned Terms::zeros(const Ref &e) {
       continue;
     }
     const Node *n = node(x);
+    if (n->op == Op::Extract || n->op == Op::LShr) {
+      auto a = get(n->a);
+      if (!a) {
+        stack.push_back(n->a);
+        continue;
+      }
+      unsigned skip = n->op == Op::Extract ? n->y : constant(n->b)->getZExtValue();
+      stack.pop_back();
+      zeroBits[x.id()] = *a == n->a.width() ? x.width()
+                         : *a > skip ? std::min(*a - skip, x.width()) : 0;
+      continue;
+    }
     if (n->op == Op::Shl) {
       // Shift amount is below x.width() because shl folds larger ones (#712).
       const APInt *sh = constant(n->b);
@@ -5351,7 +5436,13 @@ unsigned Terms::zeros(const Ref &e) {
     }
     const Ref &lhs = n->op == Op::Ite ? n->b : n->a;
     const Ref &rhs = n->op == Op::Ite ? n->c : n->b;
-    std::optional<unsigned> a = get(lhs), b = get(rhs);
+    std::optional<unsigned> b = get(rhs);
+    if (n->op == Op::Concat && b && *b != rhs.width()) {
+      stack.pop_back();
+      zeroBits[x.id()] = *b;
+      continue;
+    }
+    std::optional<unsigned> a = get(lhs);
     if (!a)
       stack.push_back(lhs);
     if (!b)
@@ -5360,7 +5451,9 @@ unsigned Terms::zeros(const Ref &e) {
       continue;
     stack.pop_back();
     unsigned res = 0;
-    if (n->op == Op::Mul)
+    if (n->op == Op::Concat)
+      res = *b == rhs.width() ? *b + *a : *b;
+    else if (n->op == Op::Mul)
       res = std::min(*a + *b, x.width());
     else if (n->op == Op::BVAnd)
       res = std::max(*a, *b);
@@ -5369,6 +5462,23 @@ unsigned Terms::zeros(const Ref &e) {
     zeroBits[x.id()] = res;
   }
   return *get(e);
+}
+
+Ref Terms::countZeros(const Ref &a, bool leading) {
+  unsigned w = a.width();
+  if (const APInt *c = constant(a))
+    return bv(leading ? c->countl_zero() : c->countr_zero(), w);
+  unsigned low = zeros(a), high = unsignedBits(a);
+  unsigned bits = std::bit_width(w);
+  Ref result = bv(w, bits);
+  // Later set bits override earlier ones. Only the possible nonzero
+  // window matters, but the count is relative to the original width.
+  for (unsigned i = low; i < high; ++i) {
+    unsigned bit = leading ? i : high - 1 - (i - low);
+    result = ite(eq(extract(a, bit, bit), bv(1, 1)),
+                 bv(leading ? w - 1 - bit : bit, bits), result);
+  }
+  return zext(result, w - bits);
 }
 
 Ref Terms::store(const Ref &array, const Ref &index, const Ref &value) {
