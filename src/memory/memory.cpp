@@ -599,9 +599,8 @@ Term Memory::base(Term obj) {
   if (unknown && !allBaseRows) {
     // An opaque read can name every exposed object. Finite reads only need
     // the rows below; creating their table must not place unrelated objects.
-    for (unsigned id = 1; id < objects.size(); ++id)
-      if (objects[id].exposed)
-        ensureLayout(id);
+    for (uint64_t id : ArrayRef(exposedObjects).drop_front())
+      ensureLayout(id);
     // An opaque ID may name even a future private allocation. Preserve the
     // general API's full-table invariant, including later materializations.
     allBaseRows = true;
@@ -1610,9 +1609,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term tmpA, tmpB, tmpC;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
-    for (unsigned id = 1; id < objects.size(); ++id) {
-      if (!objects[id].exposed)
-        continue;
+    for (uint64_t id : ArrayRef(exposedObjects).drop_front()) {
       if (objects[id].observed && !t.isFalse(objects[id].exists))
         ++observedCount;
       ensureLayout(id);
@@ -1836,9 +1833,7 @@ Memory::InvalidCode Memory::invalidCode(Term p) {
   // open-world alternative outside the program's exposed objects.
   Term raw = t.land(t.eq(obj, t.bv(0, ObjBits)), t.lnot(isNull(p)));
   if (!t.isFalse(raw)) {
-    for (size_t o = 1; o < objects.size(); ++o) {
-      if (!objects[o].exposed)
-        continue;
+    for (uint64_t o : ArrayRef(exposedObjects).drop_front()) {
       ensureLayout(o);
       Term off = t.sub(offset(p), objects[o].base);
       Term in = t.land(raw, t.land(objects[o].exists, t.ule(off, objects[o].size)));
@@ -2607,7 +2602,6 @@ Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
     Term open = t.land(where, run.predicate);
     return run.finished ? t.lor(run.finished, open) : open;
   };
-  auto live = [&](uint64_t o) { return predicate(graph.live.lookup(o)); };
   Term constraints = t.boolean(true);
   auto constrain = [&](Term c) { constraints = t.land(constraints, c); };
   // Where each heap object is reachable from a root: with heap objects
@@ -2644,14 +2638,22 @@ Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
       if (exact)
         rank[x] = t.symbol("rank#" + n, s.mkBVSort(bits));
     }
+    // Each predecessor contributes the same guarded liveness predicate
+    // to every outgoing edge. Build it in first-use order.
+    llvm::DenseMap<uint64_t, Term> live;
     for (uint64_t x : nodes) {
       Term some = rootedAt(x), lower = some;
-      for (const auto &[y, cond] : from.lookup(x)) {
-        Term step = t.land(reach[y], t.land(live(y), predicate(cond)));
-        some = t.lor(some, step);
-        if (exact)
-          lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
-      }
+      auto incoming = from.find(x);
+      if (incoming != from.end())
+        for (const auto &[y, cond] : incoming->second) {
+          auto [it, inserted] = live.try_emplace(y);
+          if (inserted)
+            it->second = predicate(graph.live.lookup(y));
+          Term step = t.land(reach[y], t.land(it->second, predicate(cond)));
+          some = t.lor(some, step);
+          if (exact)
+            lower = t.lor(lower, t.land(step, t.ult(rank[y], rank[x])));
+        }
       constrain(t.implies(some, reach[x]));
       if (exact)
         constrain(t.implies(reach[x], lower));
@@ -5395,8 +5397,8 @@ Term Memory::into(Term obj, uint64_t o, bool integers,
 }
 
 void Memory::appendExposedObjects(llvm::SmallVectorImpl<Term> &roots) {
-  for (uint64_t id = 1; id < objects.size(); ++id)
-    if (objects[id].exposed && objects[id].kind != Kind::Code)
+  for (uint64_t id : ArrayRef(exposedObjects).drop_front())
+    if (objects[id].kind != Kind::Code)
       roots.push_back(ptr(t.bv(id, ObjBits), t.bv(0, ptrBits)));
 }
 
@@ -6250,10 +6252,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // A pointer read from memory may point to every exposed object, which
   // goes to an object once: each byte of a pointer copied may have a
   // provenance of its own.
-  std::vector<uint64_t> exposed;
-  for (uint64_t id = 1; id < objects.size(); ++id)
-    if (objects[id].exposed)
-      exposed.push_back(id);
+  auto exposed = ArrayRef(exposedObjects).drop_front();
   llvm::DenseSet<uint64_t> holdsRead;
   bool usedExposedSuper = false;
   // The objects a byte of provenance prov may point to, for each object in,

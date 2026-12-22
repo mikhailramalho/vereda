@@ -495,5 +495,22 @@ int main() {
     baseMemory.rollbackObjects(objectMark);
     Term replacement = baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
     sameBase(replacement, baseMemory.address(replacement));
+
+    // Rollback can reuse an exposed id for private storage. Root scans
+    // must skip that id, the null sentinel and exposed code addresses.
+    auto exposureSlot = [&](bool exposed, Memory::Kind kind = Memory::Kind::Stack) {
+      return baseMemory.allocate(bt.bv(8, bits), 8, bt.boolean(true), exposed, kind);
+    };
+    Term firstRoot = exposureSlot(true);
+    auto mark = baseMemory.markObjects();
+    exposureSlot(true);
+    baseMemory.rollbackObjects(mark);
+    exposureSlot(false);
+    exposureSlot(true, Memory::Kind::Code);
+    Term lastRoot = exposureSlot(true);
+    llvm::SmallVector<Term, 4> exposedRoots;
+    baseMemory.appendExposedObjects(exposedRoots);
+    assert(exposedRoots.size() == 2 && exposedRoots[0] == firstRoot &&
+           exposedRoots[1] == lastRoot);
   }
 }
