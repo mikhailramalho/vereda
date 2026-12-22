@@ -711,6 +711,8 @@ private:
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   template <typename Project>
   Ref constantProjection(const Node &root, Project project);
+  Ref leftScale(const Node &n, unsigned &shift);
+  bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
@@ -735,14 +737,15 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // each; null when no operand is one, or two have different conditions.
   // Pointers from an allocation that may fail, ite(ok, p, null), stay
   // constant on each side through offsets, comparisons and memory.
-  // Separate depth caps for the three recursive simplification rewrites that
-  // can chain with input depth (eq on Concat, lor on shared-prefix Ands, and
-  // select on Ite arrays), so pathological inputs fall through to make()
+  // Separate depth caps for recursive simplifications that can chain with
+  // input depth, so pathological inputs fall through to make()
   // without order-dependent interaction between unrelated folds.
   static constexpr unsigned MaxFoldDepth = 64;
   unsigned eqConcatDepth = 0;
   unsigned lorDepth = 0;
   unsigned selectDepth = 0;
+  unsigned maskDepth = 0;
+  unsigned sliceDepth = 0, sliceBudget = 0;
   struct FoldGuard {
     unsigned &depth;
     explicit FoldGuard(unsigned &d) : depth(d) { ++depth; }

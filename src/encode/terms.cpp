@@ -2091,6 +2091,26 @@ Ref Terms::shl(const Ref &a0, const Ref &b0) {
 }
 // A logical right shift by the width or more is 0 (SMT-LIB), and
 // (x >> c1) >> c2 is x >> (c1 + c2) for amounts below the width (#708), looped.
+// Both forms discard the top shift bits modulo the operand width.
+Ref Terms::leftScale(const Node &n, unsigned &shift) {
+  if (n.op == Op::Shl) {
+    if (const APInt *c = constant(n.b); c && c->ult(n.a.width())) {
+      shift = c->getZExtValue();
+      return n.a;
+    }
+  } else if (n.op == Op::Mul) {
+    const APInt *c = constant(n.b);
+    Ref base = c ? n.a : n.b;
+    if (!c)
+      c = constant(n.a);
+    if (c && c->isPowerOf2()) {
+      shift = c->logBase2();
+      return base;
+    }
+  }
+  return {};
+}
+
 Ref Terms::lshr(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2118,20 +2138,15 @@ Ref Terms::lshr(const Ref &a0, const Ref &b0) {
         continue;
       }
     }
-    // Drop exactly the low bits lost by a power-of-two address scale.
-    if (n && n->op == Op::Mul) {
-      Ref base = n->a;
-      const APInt *scale = constant(n->b);
-      if (!scale) {
-        base = n->b;
-        scale = constant(n->a);
-      }
-      if (scale && scale->isPowerOf2() && scale->logBase2() == shift)
-        return zext(extract(base, w - shift - 1, 0), shift);
+    if (n && n->op == Op::ZExt) {
+      unsigned bits = n->a.width();
+      return shift >= bits ? bv(0, w) : zext(extract(n->a, bits - 1, shift), n->x + shift);
     }
-    if (n && n->op == Op::Shl)
-      if (const APInt *s1 = constant(n->b); s1 && s1->ult(w) && s1->getZExtValue() == shift)
-        return zext(extract(n->a, w - shift - 1, 0), shift);
+    if (n && (n->op == Op::Mul || n->op == Op::Shl)) {
+      unsigned left;
+      if (Ref base = leftScale(*n, left); base && left <= shift)
+        return zext(extract(base, w - left - 1, shift - left), shift);
+    }
     const APInt *c1 = n && n->op == Op::LShr ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::LShr, a, b});
     b = bv(*c1 + *cb);
@@ -2211,14 +2226,26 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
       if ((~*mask).getActiveBits() <= z)
         return x;
       const Node *n = node(x);
-      // zext(e) & c is zext(e & c'), c' the low bits of c, as the high bits of
-      // zext(e) are zero: a mask after a mask still folds (#708).
-      if (n && n->op == Op::ZExt)
+      if (n && (n->op == Op::ZExt ||
+                (n->op == Op::SExt && mask->getActiveBits() <= n->a.width())))
         return zext(bvand(n->a, bv(mask->trunc(n->a.width()))), n->x);
-      // x & (2^k - 1) is the low k bits of x, zero-extended (#708).
+      // Preserve the canonical zero extension for bytes assembled with
+      // leading zeroes. Comparisons can then shed the matching extensions.
+      if (mask->countr_one() && (!n || n->op != Op::Concat) &&
+          mask->countr_one() >= unsignedBits(x))
+        return x;
       if (mask->isMask()) {
         unsigned k = mask->countr_one();
         return zext(extract(x, k - 1, 0), a.width() - k);
+      }
+      if (n && n->op == Op::Concat && maskDepth < MaxFoldDepth) {
+        // Descend at most one nontrivial half on each step.
+        APInt high = mask->lshr(n->b.width()).trunc(n->a.width());
+        APInt low = mask->trunc(n->b.width());
+        if (high.isZero() || high.isAllOnes() || low.isZero() || low.isAllOnes()) {
+          FoldGuard guard(maskDepth);
+          return concat(bvand(n->a, bv(high)), bvand(n->b, bv(low)));
+        }
       }
       if (n && n->op == Op::Ite)
         if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
@@ -2383,6 +2410,104 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
+// Both extract and its constant probe walk through single operands
+// iteratively. Return true to continue on a smaller slice. Otherwise
+// result holds the folded expression, or is empty if the rule failed.
+bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
+                      Ref &result, bool constants) {
+  unsigned shift = 0;
+  Ref base = n.a;
+  switch (n.op) {
+  case Op::Extract:
+    hi += n.y;
+    lo += n.y;
+    e = n.a;
+    return true;
+  case Op::Concat:
+    if (hi < n.b.width()) {
+      e = n.b;
+      return true;
+    }
+    if (lo >= n.b.width()) {
+      hi -= n.b.width();
+      lo -= n.b.width();
+      e = n.a;
+      return true;
+    }
+    break;
+  case Op::Mul:
+  case Op::Shl:
+    base = leftScale(n, shift);
+    if (!base)
+      return false;
+    if (lo >= shift) {
+      hi -= shift;
+      lo -= shift;
+      e = base;
+      return true;
+    }
+    if (hi < shift) {
+      result = bv(0, hi - lo + 1);
+      return false;
+    }
+    break;
+  case Op::AShr:
+  case Op::LShr: {
+    const APInt *amount = constant(n.b);
+    if (!amount || amount->uge(n.a.width()))
+      return false;
+    shift = amount->getZExtValue();
+    [[fallthrough]];
+  }
+  case Op::SExt:
+  case Op::ZExt:
+    if (hi < n.a.width() - shift) {
+      hi += shift;
+      lo += shift;
+      e = n.a;
+      return true;
+    }
+    if ((n.op == Op::ZExt || n.op == Op::LShr) && lo >= n.a.width() - shift) {
+      result = bv(0, hi - lo + 1);
+      return false;
+    }
+    break;
+  default:
+    return false;
+  }
+
+  // Only crossing a boundary needs recursion. Cap total splits, including
+  // both branches of a shared concatenation, to bound work and stack use.
+  if (!sliceDepth)
+    sliceBudget = MaxFoldDepth;
+  if (!sliceBudget)
+    return false;
+  --sliceBudget;
+  FoldGuard guard(sliceDepth);
+  auto part = [&](const Ref &x, unsigned h, unsigned l) {
+    return constants ? extractConst(x, h, l) : extract(x, h, l);
+  };
+  if (n.op == Op::Concat) {
+    unsigned w = n.b.width();
+    if (Ref high = part(n.a, hi - w, 0))
+      if (Ref low = part(n.b, w - 1, lo))
+        result = concat(high, low);
+  } else if (n.op == Op::Shl || n.op == Op::Mul) {
+    if (Ref high = part(base, hi - shift, 0))
+      result = concat(high, bv(0, shift - lo));
+  } else {
+    // The high bits are zero or copies of the original sign, even when
+    // the entire slice is in the sign padding.
+    unsigned top = n.a.width() - 1;
+    unsigned start = lo >= top - shift ? top : lo + shift;
+    if (Ref low = part(n.a, top, start)) {
+      unsigned extra = hi - lo + 1 - low.width();
+      result = n.op == Op::SExt || n.op == Op::AShr ? sext(low, extra) : zext(low, extra);
+    }
+  }
+  return false;
+}
+
 Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
   struct Item {
     Ref e;
@@ -2394,116 +2519,35 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
   while (!work.empty()) {
     auto [e, h, l] = work.pop_back_val();
     for (;;) {
-      if (const APInt *ce = constant(e)) {
-        Ref v = l == 0 && h + 1 == e.width() ? e : bv(ce->extractBits(h - l + 1, l));
-        if (!found)
-          found = v;
-        else if (found != v)
+      Ref v;
+      if (const APInt *ce = constant(e))
+        v = l == 0 && h + 1 == e.width() ? e : bv(ce->extractBits(h - l + 1, l));
+      else if (h < zeros(e))
+        v = bv(0, h - l + 1);
+      else {
+        const Node *n = node(e);
+        if (!n)
           return {};
-        break;
-      }
-      if (h < zeros(e)) {
-        Ref v = bv(0, h - l + 1);
-        if (!found)
-          found = v;
-        else if (found != v)
-          return {};
-        break;
-      }
-      const Node *n = node(e);
-      if (!n)
-        return {};
-      switch (n->op) {
-      case Op::Ite: {
-        const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
-          Ref v = constantProjection(*n, [&](const APInt &a) {
-            return a.extractBits(h - l + 1, l);
-          });
-          if (!v || (found && found != v))
-            return {};
-          found = v;
-          break;
-        }
-        uint64_t slice = (uint64_t(h) << 32) | l;
-        if (!seen.insert({e.id(), slice}).second)
-          break;
-        work.push_back({n->c, h, l});
-        e = n->b;
-        continue;
-      }
-      case Op::Extract:
-        h += n->y;
-        l += n->y;
-        e = n->a;
-        continue;
-      case Op::Concat: {
-        unsigned w = n->b.width();
-        if (h < w) {
-          e = n->b;
-          continue;
-        }
-        if (l >= w) {
-          h -= w;
-          l -= w;
-          e = n->a;
-          continue;
-        }
-        return {};
-      }
-      case Op::ZExt:
-        if (h < n->a.width()) {
-          e = n->a;
-          continue;
-        }
-        if (l >= n->a.width()) {
-          Ref v = bv(0, h - l + 1);
-          if (!found)
-            found = v;
-          else if (found != v)
-            return {};
-          break;
-        }
-        return {};
-      case Op::SExt:
-        if (h < n->a.width()) {
-          e = n->a;
-          continue;
-        }
-        return {};
-      case Op::LShr:
-        if (const APInt *c = constant(n->b); c && c->ult(e.width())) {
-          unsigned s = c->getZExtValue();
-          if (l >= e.width() - s) {
-            Ref v = bv(0, h - l + 1);
-            if (!found)
-              found = v;
-            else if (found != v)
-              return {};
-            break;
-          }
-          if (h < e.width() - s) {
-            h += s;
-            l += s;
-            e = n->a;
+        if (n->op == Op::Ite) {
+          const Node *b = node(n->b), *c = node(n->c);
+          if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
+            v = constantProjection(*n, [&](const APInt &a) {
+              return a.extractBits(h - l + 1, l);
+            });
+          } else {
+            uint64_t slice = (uint64_t(h) << 32) | l;
+            if (!seen.insert({e.id(), slice}).second)
+              break;
+            work.push_back({n->c, h, l});
+            e = n->b;
             continue;
           }
-        }
-        return {};
-      case Op::Shl:
-        if (const APInt *c = constant(n->b); c && c->ult(e.width())) {
-          unsigned s = c->getZExtValue();
-          if (l >= s) {
-            h -= s;
-            l -= s;
-            e = n->a;
-            continue;
-          }
-        }
-        return {};
-      default:
-        return {};
+        } else if (sliceStep(*n, e, h, l, v, true))
+          continue;
       }
+      if (!v || (found && found != v))
+        return {};
+      found = v;
       break;
     }
   }
@@ -2569,67 +2613,14 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         }
         break;
       }
-      case Op::Extract:
-        hi += n->y;
-        lo += n->y;
-        a = n->a;
-        continue;
-      case Op::Concat: {
-        unsigned w = n->b.width();
-        if (hi < w) {
-          a = n->b;
+      default: {
+        Ref result;
+        if (sliceStep(*n, a, hi, lo, result, false))
           continue;
-        }
-        if (lo >= w) {
-          hi -= w;
-          lo -= w;
-          a = n->a;
-          continue;
-        }
+        if (result)
+          return result;
         break;
       }
-      case Op::ZExt:
-        if (hi < n->a.width()) {
-          a = n->a;
-          continue;
-        }
-        if (lo >= n->a.width())
-          return bv(0, hi - lo + 1);
-        break;
-      case Op::SExt:
-        if (hi < n->a.width()) {
-          a = n->a;
-          continue;
-        }
-        if (lo >= n->a.width())
-          return sext(extract(n->a, n->a.width() - 1, n->a.width() - 1), hi - lo);
-        break;
-      case Op::LShr:
-        if (const APInt *c = constant(n->b); c && c->ult(a.width())) {
-          unsigned s = c->getZExtValue();
-          if (lo >= a.width() - s)
-            return bv(0, hi - lo + 1);
-          if (hi < a.width() - s) {
-            hi += s;
-            lo += s;
-            a = n->a;
-            continue;
-          }
-        }
-        break;
-      case Op::Shl:
-        if (const APInt *c = constant(n->b); c && c->ult(a.width())) {
-          unsigned s = c->getZExtValue();
-          if (lo >= s) {
-            hi -= s;
-            lo -= s;
-            a = n->a;
-            continue;
-          }
-        }
-        break;
-      default:
-        break;
       }
     }
     return make({Op::Extract, a, {}, {}, hi, lo});
@@ -3550,13 +3541,11 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
     }
     return Location{prefix, at, std::move(offset)};
   };
-  // Peel provably-disjoint outer stores on symbolic BV indices (e.g.,
-  // multi-byte writes at p+0..p+7 or stores into a different constant object).
-  if (last && last->op == Op::Store && index.isBV() && !constant(index)) {
-    Location wanted = location(index);
-    const APInt *wantedPrefix = wanted.prefix ? constant(wanted.prefix) : nullptr;
-    for (unsigned budget = 16; budget; --budget) {
-      const Node *n = node(arr);
+  // Compare modular displacements only under a common base. Different
+  // constant object prefixes cannot alias regardless of the displacement.
+  auto peel = [&](Ref &from, const Ref &stop, const Location &wanted, unsigned budget) -> Ref {
+    for (; budget && from != stop; --budget) {
+      const Node *n = node(from);
       if (!n || n->op != Op::Store)
         break;
       if (n->b == index)
@@ -3566,46 +3555,56 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
           at.offset.getBitWidth() == wanted.offset.getBitWidth()) {
         if (at.offset == wanted.offset)
           return n->c;
-        arr = n->a;
-        continue;
+      } else {
+        if (!at.prefix || !wanted.prefix || at.prefix.width() != wanted.prefix.width())
+          break;
+        const APInt *x = constant(at.prefix), *y = constant(wanted.prefix);
+        if (!x || !y || *x == *y)
+          break;
       }
-      if (wantedPrefix && at.prefix && at.prefix.width() == wanted.prefix.width()) {
-        if (const APInt *atPrefix = constant(at.prefix); atPrefix && *atPrefix != *wantedPrefix) {
-          arr = n->a;
-          continue;
-        }
-      }
-      break;
+      from = n->a;
     }
+    return {};
+  };
+  if (last && last->op == Op::Store && index.isBV() && !constant(index)) {
+    if (Ref hit = peel(arr, {}, location(index), 16))
+      return hit;
     last = node(arr);
   }
-  // Each arm just stored at the read index: select the values, without
-  // asking the solver to construct either complete array model.
   if (last && last->op == Op::Ite) {
     const Node *yes = node(last->b), *no = node(last->c);
-    if (yes && no && yes->op == Op::Store && no->op == Op::Store &&
-        yes->b == index && no->b == index) {
-      Ref guard = last->a, a = yes->c, b = no->c;
-      return ite(guard, a, b);
-    }
-    if (yes && no && yes->op == Op::Store && no->op == Op::Store && index.isBV()) {
+    bool left = yes && yes->op == Op::Store, right = no && no->op == Op::Store;
+    if (left && right && yes->b == index && no->b == index)
+      return ite(last->a, yes->c, no->c);
+    // Keep constant reads on read()'s shared budget and guard policy.
+    if (index.isBV() && (left || right) && ((left && right) || !constant(index))) {
       Location wanted = location(index);
-      auto readStore = [&](Ref array) -> Ref {
-        for (unsigned budget = 8; budget; --budget) {
-          const Node *n = node(array);
-          if (!n || n->op != Op::Store) return {};
-          if (n->b == index) return n->c;
-          Location at = location(n->b);
-          if (at.prefix != wanted.prefix || at.base != wanted.base ||
-              at.offset.getBitWidth() != wanted.offset.getBitWidth())
-            return {}; // this store may alias the read
-          if (at.offset == wanted.offset) return n->c;
-          array = n->a; // unequal modular displacements cannot alias
-        }
-        return {};
-      };
-      Ref guard = last->a, a = readStore(last->b), b = a ? readStore(last->c) : Ref();
-      if (a && b) return ite(guard, a, b);
+      Ref a = last->b, b = last->c;
+      Ref x = peel(a, b, wanted, 8), y = peel(b, last->b, wanted, 8);
+      if (x && y)
+        return ite(last->a, x, y);
+      if (!constant(index) && selectDepth < MaxFoldDepth) {
+        // Stop on the first hit. Only look through the older writes to
+        // establish that the opposite arm is the original array.
+        auto over = [this](Ref from, Ref base) {
+          for (unsigned i = 0; i < 8; ++i) {
+            const Node *n = node(from);
+            if (!n || n->op != Op::Store)
+              return false;
+            from = n->a;
+            if (from == base)
+              return true;
+          }
+          return false;
+        };
+        FoldGuard depth(selectDepth);
+        if (a == last->c || b == last->b)
+          return select(a == last->c ? last->c : last->b, index);
+        if (x && over(last->b, last->c))
+          return ite(last->a, x, select(last->c, index));
+        if (y && over(last->c, last->b))
+          return ite(last->a, select(last->b, index), y);
+      }
     }
   }
   // A read of a constant array is its value, at any index.
@@ -4266,10 +4265,10 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
           schedule(k);
       } else {
         bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
-                   n->op == Op::Concat || n->op == Op::URem;
+                   n->op == Op::Concat || n->op == Op::URem || n->op == Op::UDiv ||
+                   n->op == Op::BVOr || n->op == Op::BVXor;
         bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
-        bool byConst = (n->op == Op::Shl || n->op == Op::LShr || n->op == Op::UDiv) &&
-                       constant(n->b);
+        bool byConst = (n->op == Op::Shl || n->op == Op::LShr) && constant(n->b);
         bool bvand = n->op == Op::BVAnd;
         Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
         Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
@@ -4355,10 +4354,10 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::UDiv:
-    if (const APInt *c = constant(n.b); c && !c->isZero()) {
-      uint64_t d = c->getZExtValue();
+    // A possible zero divisor admits the full-width all-ones result.
+    if ((b = get(n.b)) && b->lo && b->lo <= b->hi) {
       a = get(n.a);
-      r = a ? make(a->lo / d, a->hi / d, 1) : make(0, max / d, 1);
+      r = a ? make(a->lo / b->hi, a->hi / b->lo, 1) : make(0, max / b->lo, 1);
     }
     break;
   case Op::URem:
@@ -4377,9 +4376,19 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   }
+  case Op::BVOr:
+  case Op::BVXor:
+    if ((a = get(n.a)) && (b = get(n.b))) {
+      unsigned bits = std::bit_width(a->hi | b->hi);
+      r = make(n.op == Op::BVOr ? std::max(a->lo, b->lo) : 0, (U(1) << bits) - 1, 1);
+    }
+    break;
   case Op::Extract:
     if ((a = get(n.a)))
       r = right(*a, n.y);
+    // Truncation can wrap the interval. Retain only the field width.
+    if (!r)
+      r = make(0, max, 1);
     break;
   case Op::ZExt: // any value of the operand's width, if nothing narrower
     r = (a = get(n.a)) ? a : make(0, umax(n.a.width()), 1);

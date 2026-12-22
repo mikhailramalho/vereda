@@ -72,6 +72,25 @@ int main() {
     equal(t.select(mismatched, at),
           t.ite(c, v, t.select(t.store(other, t.bv(701, 64), w), at)));
   }
+  // Conditional updates over a common base, in either orientation. The
+  // second store either misses modulo 2^64 or may alias the first.
+  Term j = t.symbol("j", indexSort);
+  for (bool reversed : {false, true}) {
+    auto update = [&](Term last, Term at) {
+      Term stores = t.store(t.store(original, k, v), last, w);
+      Term choice = reversed ? t.ite(c, original, stores) : t.ite(c, stores, original);
+      Term result = t.select(choice, at);
+      equal(result, t.fromSolver((*solver)->mkArraySelect(t.solverTerm(choice), t.solverTerm(at))));
+      return result;
+    };
+    Term next = t.add(k, t.bv(1, 64));
+    Term oldValue = t.select(original, k);
+    Term expected = reversed ? t.ite(c, oldValue, v) : t.ite(c, v, oldValue);
+    assert(update(next, k) == expected);
+    Term prior = t.sub(k, t.bv(1, 64));
+    assert(update(next, prior) == t.select(original, prior));
+    assert(update(j, k) != expected);
+  }
   // Different constant arms fold all the way through a comparison.
   Term flags = t.ite(c, t.store(a, k, t.bv(1, 32)), t.store(other, k, t.bv(0, 32)));
   assert(t.eq(t.select(flags, k), t.bv(1, 32)) == c);

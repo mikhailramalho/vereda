@@ -82,6 +82,81 @@ int main() {
     }
   }
 
+  // Compare every slice of a small word, and boundary slices at larger
+  // widths, with the native operations before any local simplification.
+  for (unsigned w : {1u, 5u, 32u, 64u, 129u}) {
+    auto c = [&](unsigned k) { return t.bv(APInt(w, k)); };
+    Term x = t.symbol("slice" + std::to_string(w), s.mkBVSort(w));
+    auto slices = [&](Term value, auto native) {
+      for (unsigned h = 0; h < w; ++h)
+        for (unsigned l = 0; l <= h; ++l)
+          if (w <= 5 || ((l == 1 || l == w / 2) && h >= w - 2))
+            same(t.extract(value, h, l), s.mkBVExtract(h, l, native));
+    };
+    for (unsigned left : {0u, w / 2, w - 1, w}) {
+      auto shift = raw(c(left));
+      slices(t.ashr(x, c(left)), s.mkBVAshr(raw(x), shift));
+      slices(t.lshr(x, c(left)), s.mkBVLshr(raw(x), shift));
+      Term scale = t.bv(APInt(w, 1).shl(left));
+      auto product = s.mkBVMul(raw(scale), raw(x));
+      slices(t.mul(scale, x), product);
+      for (unsigned by : {0u, left, w - 1, w}) {
+        same(t.lshr(t.shl(x, c(left)), c(by)),
+             s.mkBVLshr(s.mkBVShl(raw(x), shift), raw(c(by))));
+        same(t.lshr(t.mul(x, scale), c(by)), s.mkBVLshr(product, raw(c(by))));
+      }
+    }
+    if (w == 1)
+      continue;
+    unsigned k = w / 2;
+    Term y = t.symbol("part" + std::to_string(w), s.mkBVSort(k));
+    Term z = t.zext(y, w - k), sign = t.sext(y, w - k);
+    Term joined = t.concat(t.extract(x, w - k - 1, 0), y);
+    for (Term term : {z, sign, joined}) {
+      slices(term, raw(term));
+      for (Term mask : {c(5), t.bv(APInt::getHighBitsSet(w, k))})
+        same(t.bvand(term, mask), s.mkBVAnd(raw(term), raw(mask)));
+    }
+    same(t.lshr(z, c(1)), s.mkBVLshr(raw(z), raw(c(1))));
+  }
+
+  // Both arms have a constant projected field despite symbolic low bits.
+  Term tail = t.symbol("symbolic_tail", s.mkBVSort(4));
+  Term negative = t.concat(t.bv(11, 4), tail);
+  Term positive = t.concat(t.bv(3, 4), tail);
+  Term joined = t.ite(g, t.ashr(negative, t.bv(2, 8)), t.ashr(positive, t.bv(2, 8)));
+  Term fieldChoice = t.extract(joined, 7, 4);
+  assert(fieldChoice == t.ite(g, t.bv(14, 4), t.bv(0, 4)));
+  same(fieldChoice, s.mkBVExtract(7, 4, raw(joined)));
+
+  // Width alone bounds a truncated unknown. A nonzero symbolic divisor
+  // tightens a quotient, but zero can still yield all ones.
+  Term a = t.symbol("numerator", s.mkBVSort(8));
+  Term b = t.symbol("divisor", s.mkBVSort(8));
+  Term field = t.extract(a, 5, 2);
+  assert(t.range(field) && t.range(field)->hi == 15);
+  Term divisor = t.add(t.zext(field, 4), t.bv(2, 8));
+  Term quotient = t.udiv(b, divisor);
+  assert(t.range(quotient) && t.range(quotient)->hi == 127);
+  assert(t.bvand(quotient, t.bv(127, 8)) == quotient);
+  same(quotient, s.mkBVUDiv(raw(b), raw(divisor)));
+  // A contradictory path can give a bare symbol an empty interval.
+  assert(!t.range(t.udiv(a, b), [&](Term term) -> std::optional<Terms::Bounds> {
+    if (term == b)
+      return Terms::Bounds{1, 0, 0, 0};
+    return std::nullopt;
+  }));
+  Term maybeZero = t.zext(field, 4);
+  Term possible = t.udiv(b, maybeZero);
+  auto bounds = t.range(possible);
+  assert(!bounds || bounds->hi == 255);
+  same(t.bvand(possible, t.bv(127, 8)),
+       s.mkBVAnd(s.mkBVUDiv(raw(b), raw(maybeZero)), raw(t.bv(127, 8))));
+  for (Term bits : {t.bvor(quotient, divisor), t.bvxor(divisor, quotient)}) {
+    assert(t.range(bits) && t.range(bits)->hi == 127);
+    same(t.bvand(bits, t.bv(127, 8)), s.mkBVAnd(raw(bits), raw(t.bv(127, 8))));
+  }
+
   llvm::LLVMContext ctx;
   llvm::Module module("bv", ctx);
   module.setDataLayout("e-p:64:64");
