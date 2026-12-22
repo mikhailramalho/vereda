@@ -3331,7 +3331,8 @@ void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell 
   updateArrays(st, object, storeOwn(object, arrays, at, c));
 }
 
-State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected) {
+State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected,
+                              ReadDispatch *dispatch) {
   if (!projected && nonPowerFields(at))
     return readByte(st, at, withProvenance);
   Term mapped = projected ? at : fieldPointer(at);
@@ -3343,6 +3344,9 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
       return readOwn(obj->getZExtValue(), *own, at, withProvenance);
     return {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
   }
+  // A dispatch is local to a single read from an unchanged state.
+  if (dispatch && dispatch->selector == objTerm && (!withProvenance || dispatch->arrays.prov))
+    return readOwn(dispatch->object, dispatch->arrays, at, withProvenance);
   std::vector<uint64_t> objs = candidates(at);
   bool allSeparate = !objs.empty();
   llvm::SmallVector<std::pair<uint64_t, const State::Cell *>, 4> sep;
@@ -3352,24 +3356,72 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
     else
       allSeparate = false;
   }
-  // These partitions use the same whole-pointer index. Dispatch arrays
-  // before selecting a byte: select(ite(c, a, b), i) is exactly
-  // ite(c, select(a, i), select(b, i)). Successive bytes then share the
-  // array dispatch instead of building one select per object per byte.
-  // Offset-indexed and element arrays still need readOwn's projection.
-  if (!sep.empty() && llvm::all_of(sep, [&](const auto &entry) {
-        return !owned.count(entry.first) && !shifts.lookup(entry.first);
-      })) {
-    Term data = allSeparate ? sep.front().second->data : st.data;
-    Term prov = withProvenance ? (allSeparate ? sep.front().second->prov : st.prov) : Term();
-    for (size_t i = allSeparate ? 1 : 0; i < sep.size(); ++i) {
-      const auto &[o, own] = sep[i];
-      Term is = t.eq(objTerm, t.bv(o, ObjBits));
-      data = t.ite(is, own->data, data);
-      if (withProvenance)
-        prov = t.ite(is, own->prov, prov);
-    }
-    return {t.select(data, at), withProvenance ? t.select(prov, at) : Term()};
+  // Select the arrays once, then project each byte. Whole-pointer
+  // partitions can share the backing arrays. Owned partitions require
+  // the same element width and offset index on every arm.
+  auto compatible = [&] {
+    bool local = owned.count(sep.front().first);
+    if (local && !allSeparate)
+      return false;
+    unsigned shift = shifts.lookup(sep.front().first);
+    return llvm::all_of(sep, [&](const auto &entry) {
+      return owned.count(entry.first) == local && shifts.lookup(entry.first) == shift;
+    });
+  };
+  if (!sep.empty() && compatible()) {
+    // A guarded write followed by dispatch on the same selector puts the
+    // same stores on each chosen arm. Factor their common suffix out of
+    // the choice so select can forward those bytes directly.
+    auto choose = [&](Term State::Cell::*member, Term shared) {
+      struct Arm { Term guard, array, original, below; };
+      SmallVector<Arm, 4> arms;
+      if (!allSeparate)
+        arms.push_back({{}, shared, {}, {}});
+      // Unexplained selectors include object zero. Keep the first
+      // partition's default in that case, even if zero is separate.
+      bool guarded = allSeparate && sep.front().first != 0;
+      for (auto [o, own] : sep) {
+        Term is = t.eq(objTerm, t.bv(o, ObjBits));
+        Term array = own->*member, guard, yes, no;
+        if (guarded && t.choice(array, guard, yes, no) && guard == is)
+          arms.push_back({is, yes, no, {}});
+        else {
+          guarded = false;
+          arms.push_back({is, array, {}, {}});
+        }
+      }
+      SmallVector<std::pair<Term, Term>, 8> stores;
+      // Stop at the old arrays, even when they share a long store chain.
+      while (guarded && arms.size() > 1) {
+        Term index, value;
+        if (!llvm::all_of(arms, [&](Arm &arm) {
+              Term at, v;
+              if (arm.array == arm.original || !t.stored(arm.array, arm.below, at, v))
+                return false;
+              if (!index) {
+                index = at;
+                value = v;
+              }
+              return at == index && v == value;
+            }))
+          break;
+        stores.emplace_back(index, value);
+        for (auto &arm : arms)
+          arm.array = arm.below;
+      }
+      Term result = arms.front().array;
+      for (const Arm &arm : ArrayRef(arms).drop_front())
+        result = t.ite(arm.guard, arm.array, result);
+      for (auto [index, value] : llvm::reverse(stores))
+        result = t.store(result, index, value);
+      return result;
+    };
+    Term data = choose(&State::Cell::data, st.data);
+    Term prov = withProvenance ? choose(&State::Cell::prov, st.prov) : Term();
+    uint64_t representative = sep.front().first;
+    if (dispatch)
+      *dispatch = {objTerm, representative, {data, prov}};
+    return readOwn(representative, {data, prov}, at, withProvenance);
   }
   State::Cell r;
   if (!allSeparate)
@@ -3595,32 +3647,19 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
 }
 
 std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
-  if (p.width() == ObjBits) {
-    if (const APInt *id = t.constant(p)) {
-      if (!integers && fromInteger.count(p.id())) {
-        if (read)
-          *read = false;
-        return {};
-      }
-      if (read)
-        *read = false;
-      return {id->getZExtValue()};
-    }
-  } else {
+  // Match collectCandidates: only a pointer choice needs both arms.
+  // Bytes at different offsets otherwise share the object selector.
+  if (p.width() != ObjBits) {
     Term c, x, y;
-    if (!t.choice(p, c, x, y)) {
-      Term o = object(p);
-      if (const APInt *id = t.constant(o)) {
-        if (!integers && fromInteger.count(o.id())) {
-          if (read)
-            *read = false;
-          return {};
-        }
-        if (read)
-          *read = false;
-        return {id->getZExtValue()};
-      }
-    }
+    if (!t.choice(p, c, x, y))
+      p = object(p);
+  }
+  if (const APInt *id = t.constant(p)) {
+    if (read)
+      *read = false;
+    if (!integers && fromInteger.count(p.id()))
+      return {};
+    return {id->getZExtValue()};
   }
   auto &pmemo = pointerCandidates[integers];
   auto cached = pmemo.find(p.id());
@@ -3668,7 +3707,8 @@ const Memory::StructStorage *Memory::nonPowerFields(Term p) {
   return it != fieldStorage.end() && !isPowerOf2_64(it->second.stride) ? &it->second : nullptr;
 }
 
-State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool projected) {
+State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool projected,
+                            ReadDispatch *dispatch) {
   if (!projected)
     if (const StructStorage *storage = nonPowerFields(at)) {
       Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
@@ -3701,7 +3741,7 @@ State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool
   if (std::optional<Key> k = key(at))
     if (const State::Cell *c = st.known.find(*k))
       return *c;
-  return readArrays(st, at, withProvenance, projected);
+  return readArrays(st, at, withProvenance, projected, dispatch);
 }
 
 void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected) {
@@ -3758,41 +3798,75 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
       storeArrays(st, obj->getZExtValue(), at, c);
       return;
     }
-    bool shared = false;
-    llvm::SmallVector<std::pair<uint64_t, const State::Cell *>, 4> sepTargets;
-    for (uint64_t o : candidates(at)) {
-      const State::Cell *own = st.separate.find({o, 0});
-      if (!own) {
-        shared = true;
-        continue;
-      }
-      sepTargets.push_back({o, own});
+    writeSymbolic(st, at, 1, [&](uint64_t) { return c; }, projected);
+    return;
+  }
+  st.known.set(*k, c);
+  trimKnown(st);
+}
+
+void Memory::writeSpan(State &st, Term p, uint64_t n,
+                       llvm::function_ref<State::Cell(uint64_t)> byte) {
+  Term c, x, y;
+  if (n > 1 && !t.constant(object(p)) && !t.split(p, c, x, y)) {
+    invalidateSCForwarding(st, p);
+    writeSymbolic(st, p, n, byte, false);
+    return;
+  }
+  for (uint64_t i = 0; i < n; ++i)
+    writeByte(st, bytePtr(p, i), byte(i));
+}
+
+void Memory::writeSymbolic(State &st, Term p, uint64_t n,
+                           llvm::function_ref<State::Cell(uint64_t)> byte, bool projected) {
+  // Advancing wraps only the offset. Each candidate therefore takes
+  // every byte or none. Resolve the candidates just once per span.
+  struct Target {
+    uint64_t id;
+    Term guard;
+    State::Cell original, updated;
+  };
+  llvm::SmallVector<Target, 4> targets;
+  bool shared = false;
+  Term obj = object(p);
+  auto ids = candidates(p);
+  for (uint64_t o : ids) {
+    const State::Cell *own = st.separate.find({o, 0});
+    if (!own) {
+      shared = true;
+      continue;
     }
-    if (!shared && sepTargets.size() == 1) {
-      auto [o, own] = sepTargets.front();
-      if (!projected && fieldStorage.count(o))
-        throw Unsupported("field array write with an unresolved offset");
-      st.separate.set({o, 0}, storeOwn(o, *own, at, c));
-      return;
-    }
-    for (auto [o, own] : sepTargets) {
-      Term is = t.eq(objTerm, t.bv(o, ObjBits));
-      if (t.isFalse(is))
+    targets.push_back({o, {}, *own, *own});
+  }
+  auto choose = [&](Term guard, const State::Cell &stored, const State::Cell &old) {
+    return State::Cell{t.ite(guard, stored.data, old.data), t.ite(guard, stored.prov, old.prov)};
+  };
+  for (uint64_t i = 0; i < n; ++i) {
+    Term at = bytePtr(p, i);
+    State::Cell c = byte(i);
+    for (auto &target : targets) {
+      if (!target.guard)
+        target.guard = ids.size() == 1 ? t.boolean(true) : t.eq(obj, t.bv(target.id, ObjBits));
+      if (t.isFalse(target.guard))
         continue;
-      if (!projected && fieldStorage.count(o))
+      if (!i && !projected && fieldStorage.count(target.id))
         throw Unsupported("field array write with an unresolved offset");
-      State::Cell stored = storeOwn(o, *own, at, c);
-      st.separate.set({o, 0}, {t.ite(is, stored.data, own->data),
-                               t.ite(is, stored.prov, own->prov)});
+      State::Cell stored = storeOwn(target.id, target.updated, at, c);
+      // A shared fallback takes unconditional byte stores. Keep the same
+      // byte order on the separate arms so mixed dispatch retains the
+      // original array structure. Only a complete dispatch can forward
+      // a common suffix of stores on every arm.
+      target.updated = shared ? choose(target.guard, stored, target.updated) : stored;
     }
     if (shared) {
       st.data = t.store(st.data, at, c.data);
       st.prov = t.store(st.prov, at, c.prov);
     }
-    return;
   }
-  st.known.set(*k, c);
-  trimKnown(st);
+  for (const auto &target : targets)
+    if (!t.isFalse(target.guard))
+      st.separate.set({target.id, 0}, shared ? target.updated
+                                             : choose(target.guard, target.updated, target.original));
 }
 
 static void mergePredicateCounts(vereda::encode::Terms &t, Term c,
@@ -4097,8 +4171,9 @@ void Memory::storeBytes(State &st, Term p, Term bits, Term prov) {
     return;
   }
   prepare(st, p);
-  for (unsigned i = 0; i < n; ++i)
-    writeByte(st, bytePtr(p, i), {t.extract(bits, 8 * i + 7, 8 * i), prov});
+  writeSpan(st, p, n, [&](uint64_t i) {
+    return State::Cell{t.extract(bits, 8 * i + 7, 8 * i), prov};
+  });
 }
 
 void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner) {
@@ -4807,10 +4882,11 @@ Term Memory::load(State &st, Term p, Type *ty) {
     for (unsigned i = 1; i < n; ++i)
       bits = t.concat(readAt(i).data, bits);
   } else {
-    first = readByte(st, p, ty->isPointerTy());
+    ReadDispatch dispatch{};
+    first = readByte(st, p, ty->isPointerTy(), false, &dispatch);
     bits = first.data;
     for (unsigned i = 1; i < n; ++i)
-      bits = t.concat(readByte(st, bytePtr(p, i), false).data, bits);
+      bits = t.concat(readByte(st, bytePtr(p, i), false, false, &dispatch).data, bits);
   }
   return finishLoad(first, bits);
 }
@@ -6463,8 +6539,7 @@ void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
     return;
   }
   prepare(st, p);
-  for (uint64_t i = 0; i < n; ++i)
-    writeByte(st, bytePtr(p, i), {byte, prov});
+  writeSpan(st, p, n, [&](uint64_t) { return State::Cell{byte, prov}; });
 }
 
 bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) {
@@ -7014,8 +7089,9 @@ std::vector<State::Cell> Memory::readBytes(State &st, Term p, uint64_t n) {
         bytes.push_back(readArrays(st, ptr(ki)));
     }
   } else {
+    ReadDispatch dispatch{};
     for (uint64_t i = 0; i < n; ++i)
-      bytes.push_back(readByte(st, bytePtr(p, i)));
+      bytes.push_back(readByte(st, bytePtr(p, i), true, false, &dispatch));
   }
   return bytes;
 }
@@ -7039,8 +7115,7 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
       trimKnown(st);
     }
   } else {
-    for (uint64_t i = 0; i < bytes.size(); ++i)
-      writeByte(st, bytePtr(p, i), bytes[i]);
+    writeSpan(st, p, bytes.size(), [&](uint64_t i) { return bytes[i]; });
   }
 }
 

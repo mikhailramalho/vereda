@@ -706,10 +706,15 @@ private:
   void flushObject(State &st, uint64_t object);
   // Evict objects in allocation order only until the known-byte cache fits.
   void trimKnown(State &st);
+  struct ReadDispatch {
+    encode::Term selector;
+    uint64_t object;
+    State::Cell arrays;
+  };
   // Data-only reads may leave prov null; state updates and copies need both.
   // projected skips field routing for a private column or the source backing.
   State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true,
-                       bool projected = false);
+                       bool projected = false, ReadDispatch *dispatch = nullptr);
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
   State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
@@ -721,7 +726,7 @@ private:
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
   State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
-                         bool projected = false);
+                         bool projected = false, ReadDispatch *dispatch = nullptr);
   // Give a known object not targeted by unresolved writes its own arrays.
   // Otherwise return the shared arrays. Existing partitions are retained,
   // including the offset-indexed arrays registered by own().
@@ -764,6 +769,10 @@ private:
       setBytes(st, p, byte, n);
   }
   void writeByte(State &st, encode::Term at, const State::Cell &c, bool projected = false);
+  void writeSpan(State &st, encode::Term p, uint64_t n,
+                 llvm::function_ref<State::Cell(uint64_t)> byte);
+  void writeSymbolic(State &st, encode::Term p, uint64_t n,
+                     llvm::function_ref<State::Cell(uint64_t)> byte, bool projected);
   encode::Term fieldRemainder(encode::Term off, uint64_t stride);
   struct StructStorage;
   const StructStorage *nonPowerFields(encode::Term p);
