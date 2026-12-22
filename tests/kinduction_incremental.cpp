@@ -723,7 +723,71 @@ loop:
   }
 }
 
+// Proving the current disjunction must leave the trace and live checks
+// unchanged. Only an identical saved disjunction can be retired on resume.
+static void provedBasePrefix() {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+declare i32 @__VERIFIER_nondet_uint()
+declare void @__VERIFIER_assert(i32)
+define i32 @main() {
+entry:
+  %a = call i32 @__VERIFIER_nondet_uint()
+  %aa = mul i32 %a, %a
+  %ok = icmp ne i32 %aa, 2
+  %x = zext i1 %ok to i32
+  call void @__VERIFIER_assert(i32 %x)
+  %b = call i32 @__VERIFIER_nondet_uint()
+  %bb = mul i32 %b, %b
+  %safe = icmp ne i32 %bb, 2
+  %y = zext i1 %safe to i32
+  call void @__VERIFIER_assert(i32 %y)
+  br label %loop
+loop:
+  %v = call i32 @__VERIFIER_nondet_uint()
+  %done = icmp eq i32 %v, 0
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 0
+}
+)", diagnostic, ctx);
+  assert(module);
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto backend = std::move(*created);
+  encode::Terms terms(*backend);
+  memory::Memory memory(terms, module->getDataLayout());
+  encode::Encoder encoder(terms, memory);
+  checks::Checks checks;
+  walker::Trace trace;
+  walker::Options opts;
+  opts.unwind = 1;
+  opts.summarise = opts.showIterations = false;
+  walker::Incremental walk(*module->getFunction("main"), opts, encoder, memory, checks, trace);
+  auto error = walk.advance(1);
+  assert(!error && walk.resumable() && checks.size() >= 3);
+  auto first = checks[0].violated, second = checks[1].violated;
+  assert(!terms.isFalse(first) && !terms.isFalse(second));
+  // Simulate an extra guarded occurrence merged in the replayable suffix.
+  auto merged = terms.lor(first, second);
+  assert(merged != second);
+  checks[1].violated = merged;
+  auto verdict = solver::decide(terms, checks, false, true, [](const auto &, auto &) {});
+  assert(verdict.kind == solver::Verdict::Violated && verdict.check->boundCut);
+  assert(verdict.status[0] == solver::Status::Holds && verdict.status[1] == solver::Status::Holds);
+  auto size = trace.size();
+  walk.dischargeProgramCheck(0);
+  walk.dischargeProgramCheck(1);
+  assert(checks[0].violated == first && checks[1].violated == merged && trace.size() == size);
+  error = walk.advance(3);
+  assert(!error && terms.isFalse(checks[0].violated) && checks[1].violated == second);
+}
+
 int main() {
+  provedBasePrefix();
   cachePolicies();
   for (bool tablesInPrefix : {false, true})
     for (bool renew : {false, true})

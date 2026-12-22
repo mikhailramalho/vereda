@@ -7515,14 +7515,119 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
 
 // Under no-overflow the walker checks Clang's sanitizer traps and handlers
 // and Rust's overflow panics. Conservatively count every Rust mangled name.
+static bool overflowSite(StringRef n) {
+  return n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
+         n.starts_with("_R") || n.starts_with("_ZN");
+}
+
 bool hasOverflowChecks(const Module &m) {
-  for (const Function &f : m) {
-    StringRef n = f.getName();
-    if (!f.use_empty() && (n == "llvm.ubsantrap" || n.starts_with("__ubsan_handle_") ||
-                           n.starts_with("_R") || n.starts_with("_ZN")))
-      return true;
+  return any_of(m, [](const Function &f) {
+    return !f.use_empty() && overflowSite(f.getName());
+  });
+}
+
+// These external calls cannot run or register application code. Accept
+// definitions only by inspecting their bodies, including linked models.
+static bool closedOverflowCall(const CallBase &call) {
+  auto *f = call.getCalledFunction();
+  if (!f || !isa<CallInst>(call) || call.hasOperandBundles() ||
+      call.hasFnAttr(Attribute::ReturnsTwice))
+    return false;
+  StringRef n = f->getName();
+  if (!f->isDeclaration() || isSanitizerTrap(n))
+    return true;
+  if (f->isIntrinsic())
+    return call.hasFnAttr(Attribute::NoCallback) && !n.starts_with("llvm.eh.");
+  return nondetSignature(call, *f) || assumeSignature(call, *f) ||
+         isAssertFail(n, call.arg_size()) ||
+         is_contained<StringRef>({"malloc", "free", "calloc", "realloc", "exit", "abort"}, n);
+}
+
+// A sequential entry has no caller to observe what the final region
+// writes. Stop on edges from which no sanitizer site can be reached,
+// counting a site in a callee as reachable at every call to it.
+void pruneOverflowSuffix(Function &entry) {
+  Module &m = *entry.getParent();
+  if (!entry.use_empty() || entry.isDeclaration() || entry.doesNotReturn() ||
+      !entry.getReturnType()->isIntegerTy() || !m.ifunc_empty() ||
+      any_of(m.globals(), [](auto &g) {
+        return runsAtLoad(g) || g.getName().starts_with("__vereda_longjmp_");
+      }))
+    return;
+  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>> backedges;
+  FindFunctionBackedges(entry, backedges);
+  if (backedges.empty())
+    return;
+
+  // Demand a closed call graph. Even calls before the suffix can register
+  // deferred callbacks or establish targets for nonlocal transfers.
+  SmallVector<Function *> work;
+  SmallPtrSet<Function *, 16> checked;
+  DenseMap<Function *, SmallVector<CallBase *>> callers;
+  for (Function &f : m) {
+    if (runsAtLoad(f))
+      return;
+    if (overflowSite(f.getName())) {
+      checked.insert(&f);
+      work.push_back(&f);
+    }
+    for (BasicBlock &b : f) {
+      if (b.hasAddressTaken() ||
+          !isa<CondBrInst, UncondBrInst, SwitchInst, ReturnInst, UnreachableInst>(b.getTerminator()))
+        return;
+      for (Instruction &i : b)
+        if (auto *c = dyn_cast<CallBase>(&i)) {
+          if (!closedOverflowCall(*c))
+            return;
+          callers[c->getCalledFunction()].push_back(c);
+        }
+    }
   }
-  return false;
+
+  SmallPtrSet<BasicBlock *, 32> live;
+  SmallVector<BasicBlock *> blocks;
+  while (!work.empty()) {
+    for (auto *call : callers[work.pop_back_val()]) {
+      Function *f = call->getFunction();
+      if (f == &entry && live.insert(call->getParent()).second)
+        blocks.push_back(call->getParent());
+      if (checked.insert(f).second)
+        work.push_back(f);
+    }
+  }
+  if (blocks.empty())
+    return;
+  while (!blocks.empty())
+    for (auto *pred : predecessors(blocks.pop_back_val()))
+      if (live.insert(pred).second)
+        blocks.push_back(pred);
+
+  // Cut only paths into a check-free cycle. Preserving unrelated exits
+  // matters to the walker, which recognizes allocation failure that
+  // immediately calls exit and can omit its symbolic choice.
+  SmallPtrSet<const BasicBlock *, 32> suffix;
+  SmallVector<const BasicBlock *> pending;
+  auto add = [&](const BasicBlock *b) {
+    if (!live.contains(b) && suffix.insert(b).second)
+      pending.push_back(b);
+  };
+  for (auto edge : backedges)
+    add(edge.first);
+  if (!live.contains(&entry.getEntryBlock()) || pending.empty())
+    return;
+  while (!pending.empty())
+    for (auto *pred : predecessors(pending.pop_back_val()))
+      add(pred);
+
+  auto *done = BasicBlock::Create(m.getContext(), "overflow.done", &entry);
+  ReturnInst::Create(m.getContext(), Constant::getNullValue(entry.getReturnType()), done);
+  for (auto *b : live) {
+    auto *end = b->getTerminator();
+    for (unsigned i = 0; i < end->getNumSuccessors(); ++i)
+      if (suffix.contains(end->getSuccessor(i)))
+        end->setSuccessor(i, done);
+  }
+  EliminateUnreachableBlocks(entry);
 }
 
 static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext &ctx) {

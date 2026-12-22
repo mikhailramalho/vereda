@@ -3911,6 +3911,22 @@ public:
   }
 
   bool resumable() const { return stopped.has_value(); }
+
+  void dischargeProgramCheck(size_t index) {
+    // Ordinary BMC keeps its prefix constraints. A step can pop a solver
+    // scope on resume, so its proof need not survive. A suffix can also
+    // add occurrences to this slot after the checkpoint was taken.
+    if (!stopped || opts.induction || stopped->constraints || index >= stopped->checks)
+      return;
+    const auto &check = checks[index];
+    if (check.isUnwinding() || check.baseCandidate != SIZE_MAX ||
+        stopped->violated[index] != check.violated)
+      return;
+    // recordClaim will OR in each new guarded occurrence on resume.
+    // Leave the current result and all trace entries available to witnesses.
+    stopped->violated[index] = t.boolean(false);
+  }
+
   bool foldedContinuation() const { return stopped && stopped->foldedContinuation; }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
@@ -7390,6 +7406,12 @@ private:
         }
         if (!check)
           continue;
+        // An earlier walk of this step proved its preservation under weaker
+        // hypotheses (Candidates::preserved). Only assume it.
+        if (evidence && opts.induction && opts.candidates->preserved.contains(list[n].id)) {
+          (assume ? (*evidence)[n].stepChecked : (*evidence)[n].entryChecked) = true;
+          continue;
+        }
         // An ordinary check even in an assumed iteration.
         bool assuming = std::exchange(assumingIteration, false);
         indices[n] = claimCandidate(loopLocation(l), "loop invariant candidate", violated,
@@ -10916,7 +10938,14 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
-    memory::State st = exitsWithoutMemory(bb) ? arrivals[0].mem : merged(arrivals, guard);
+    // At a bare return from the sequential entry there is no caller to
+    // consume memory. Keep the incoming guards and values for the trace.
+    bool finalReturn = stack.size() == 1 && bb.getParent() == entryFn && !threads &&
+                       !mutexOnly && opts.property == Property::NoOverflow &&
+                       !tracksLeaks() && !cleansLeaks() && bb.size() == 1 &&
+                       isa<ReturnInst>(bb.back());
+    memory::State st = finalReturn || exitsWithoutMemory(bb)
+                           ? arrivals[0].mem : merged(arrivals, guard);
 
     SmallVector<PhiHull, 4> hulls;
     unsigned p = 0;
@@ -11304,7 +11333,8 @@ private:
   // An old tag may represent multiple allocations. Recover a common size
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
-  std::optional<std::pair<uint64_t, uint64_t>> historicalExtent(const Value *p) {
+  std::optional<std::pair<uint64_t, uint64_t>>
+  historicalExtent(const Value *p, const Loop *local = nullptr) {
     unsigned bits = mem.pointerBits();
     APInt offset(bits, 0);
     const Value *base = p->stripAndAccumulateConstantOffsets(mem.layout(), offset, true);
@@ -11315,6 +11345,10 @@ private:
       const Value *v = work.pop_back_val();
       if (!seen.insert(v).second || isa<ConstantPointerNull>(v))
         continue;
+      // A value carried out of this loop and back in may have passed
+      // through a release outside the inventoried transition.
+      if (local && (!isa<Instruction>(v) || !local->contains(cast<Instruction>(v))))
+        return std::nullopt;
       if (auto *phi = dyn_cast<PHINode>(v)) {
         for (const auto &op : phi->incoming_values())
           work.push_back(op.get());
@@ -11327,7 +11361,8 @@ private:
       }
       auto *call = dyn_cast<CallBase>(v);
       auto *f = call ? call->getCalledFunction() : nullptr;
-      if (!f || !f->isDeclaration() || (f->getName() != "malloc" && f->getName() != "calloc") ||
+      if (!f || !f->isDeclaration() ||
+          (f->getName() != "malloc" && f->getName() != "calloc") ||
           call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
         return std::nullopt;
       APInt extent(bits, 1);
@@ -11349,6 +11384,22 @@ private:
     return std::make_pair(*size, offset.getZExtValue());
   }
 
+  // The selected loop contributes one heap tag per allocation site.
+  // Require the complete history to come from this cut. Every generation
+  // starts live, and no instruction in this loop or a callee can release
+  // it. This says nothing about allocations after leaving the loop.
+  bool liveHistory(const Instruction &inst) {
+    if (!inductionLoop || !inductionLoop->contains(&inst) || !mem.hasHistory() ||
+        opts.property != Property::ValidMemSafety || threads || opts.sequentialThreadPrefix ||
+        innerInvocation(inductionLoop))
+      return false;
+    auto &fi = info(*inductionLoop->getHeader()->getParent());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    return !effects.external && !effects.releases && effects.stackSites.empty() &&
+           effects.sites.size() == mem.historyCount() &&
+           llvm::equal(historySites, effects.sites);
+  }
+
   bool coversHistory(Instruction &inst) {
     // These carry the tag and update at most the offset. Historical
     // offsets are relative to the tag's base, so the address remains
@@ -11358,11 +11409,19 @@ private:
     if (!threads && !opts.sequentialThreadPrefix && opts.property == Property::ValidMemSafety) {
       if (auto *cmp = dyn_cast<ICmpInst>(&inst))
         return cmp->isEquality() && cmp->getOperand(0)->getType()->isPointerTy();
+      if (auto *load = dyn_cast<LoadInst>(&inst))
+        return load->isSimple() && load->getType()->isIntegerTy() && liveHistory(inst) &&
+               historicalExtent(load->getPointerOperand()).has_value();
+      if (auto *store = dyn_cast<StoreInst>(&inst))
+        return store->isSimple() && store->getValueOperand()->getType()->isIntegerTy() &&
+               liveHistory(inst) && historicalExtent(store->getPointerOperand()).has_value();
       if (auto *call = dyn_cast<CallBase>(&inst)) {
         auto *fn = call->getCalledFunction();
         if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
             !call->getArgOperand(0)->getType()->isPointerTy())
           return false;
+        if (fn->getName() == "__vereda_check_deref")
+          return liveHistory(inst);
         if (fn->getName() == "__vereda_object_size" || fn->getName() == "__vereda_check_access")
           return historicalExtent(call->getArgOperand(0)).has_value();
       }
@@ -13048,6 +13107,14 @@ private:
                       : t.boolean(false);
       Term freed = t.land(touched, mem.freed(st, p));
       Term invalid = t.land(touched, mem.garbage(p));
+      if (opts.induction && liveHistory(c)) {
+        // A loop-local allocation or null cannot be uninitialised, even
+        // though the arbitrary pointer domain also contains garbage tags.
+        if (historicalExtent(c.getArgOperand(0), inductionLoop))
+          freed = invalid = t.boolean(false);
+        else
+          freed = t.land(freed, t.lnot(mem.historical(p)));
+      }
       // In a model, at the program's call to it.
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       Term holds = t.boolean(true);
@@ -15104,13 +15171,21 @@ private:
     // What the path's facts settle, as for a branch: an index the path
     // bounds leaves no check.
     Term bounds = mem.outOfBounds(p, n, heap, scalar);
-    if (opts.induction && mem.hasHistory() && opts.property == Property::ValidMemSafety)
+    if (opts.induction && mem.hasHistory() && opts.property == Property::ValidMemSafety) {
+      const Value *address = getLoadStorePointerOperand(&inst);
       if (auto *c = dyn_cast<CallBase>(&inst); c && c->getCalledFunction() &&
           c->getCalledFunction()->getName() == "__vereda_check_access")
-        if (auto extent = historicalExtent(c->getArgOperand(0))) {
+        address = c->getArgOperand(0);
+      if (address)
+        if (auto extent = historicalExtent(address)) {
           auto [size, offset] = *extent;
-          bounds = t.ite(mem.historical(p), t.boolean(offset > size || n > size - offset), bounds);
+          if (offset <= size && n <= size - offset && liveHistory(inst) &&
+              historicalExtent(address, inductionLoop))
+            bounds = t.land(bounds, t.eq(mem.object(p), mem.object(mem.null())));
+          else
+            bounds = t.ite(mem.historical(p), t.boolean(offset > size || n > size - offset), bounds);
         }
+    }
     Term violated = t.land(guard, enc.assuming(bounds));
     if (t.isFalse(violated))
       return;
@@ -15275,7 +15350,7 @@ private:
         return mem.untracked(goal);
       }
       if (!graph)
-        return mem.untracked(st, roots, stackRoots);
+        return mem.untracked(st, roots, stackRoots, guard);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
     bool returning = !suspended && isa<ReturnInst>(inst);
@@ -17147,6 +17222,10 @@ Incremental::Incremental(Function &entry, const Options &opts, encode::Encoder &
     : impl(std::make_unique<Impl>(entry, opts, enc, mem, checks, trace)) {}
 
 Incremental::~Incremental() = default;
+
+void Incremental::dischargeProgramCheck(size_t index) {
+  impl->walk.dischargeProgramCheck(index);
+}
 
 bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();

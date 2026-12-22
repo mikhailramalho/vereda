@@ -953,8 +953,11 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
     retained.reset();
   };
   struct BaseFinished {};
+  bool keepPreserved = false;
   try {
     for (;;) {
+      if (!std::exchange(keepPreserved, false))
+        candidates.preserved.clear();
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
@@ -1147,11 +1150,15 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
+      // Ids of the candidates whose preservation the last exact decision
+      // proved for this whole walk, checked or already preserved.
+      std::vector<uint64_t> held;
       std::vector<const GlobalVariable *> proposed;
       std::vector<BMCState::EntryBound> rejected;
       auto decideStep = [&](bool exact) {
         proposed.clear();
         rejected.clear();
+        held.clear();
         if (sample)
           sample->reset();
         // If this is an abstract SAT result, the exact retry below
@@ -1241,6 +1248,15 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
             }
           }
           auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
+          // A partial walk covers only a fragment of the step. A proof under
+          // the retractable chain order is conditional.
+          if (!state.partialInner && !state.terms.hasDeferredFreeOrder())
+            for (size_t n = 0; n < candidates.list.size(); ++n) {
+              size_t i = n < candidates.checks.size() ? candidates.checks[n] : SIZE_MAX;
+              if (i != SIZE_MAX ? result.status[i] == vereda::solver::Status::Holds
+                                : candidates.preserved.contains(candidates.list[n].id))
+                held.push_back(candidates.list[n].id);
+            }
           // Refute in a batch only on an exact model. The flags are read
           // after the solve, so they cover every term built so far.
           bool exactModel = exact || (!state.terms.hasAbstractDivisions() &&
@@ -1336,6 +1352,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (verdict.kind == vereda::solver::Verdict::Violated &&
           !candidateCheck(verdict.check - state.checks.data()) && !proposed.empty()) {
         candidates.entryGlobals.insert(proposed.begin(), proposed.end());
+        // More entry bounds only strengthen the hypotheses of the same
+        // transition and candidate list, so every preservation proved here
+        // still holds in the next walk.
+        candidates.preserved.insert(held.begin(), held.end());
+        if (!held.empty())
+          stepInfo() << "Keeping " << held.size() << " preserved loop invariant candidates\n";
+        keepPreserved = true;
         retained.reset();
         continue;
       }
@@ -2150,6 +2173,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       deferredBound = std::max(deferredBound, bound);
     else if (bound >= deferredBound)
       deferredBound = 0;
+    // Only a plain base walk can carry this proof forward. Publishing a
+    // delayed layout adds constraints, but releasing a speculative chain
+    // order can admit new models. Keep dumps and all-property runs complete.
+    if (state->resumable() && !candidates && !threaded && !multiProperty && !dumpSMTToo &&
+        !verdict.deferred && !terms.chainOrder())
+      for (size_t i = 0; i < checks.size(); ++i)
+        if (verdict.status[i] == Status::Holds)
+          state->walk->dischargeProgramCheck(i);
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
       if (state->resumable())
@@ -2347,13 +2378,14 @@ static int run(int argc, char **argv) {
         f && vereda::ir::eraseTotalSynchronization(*f))
       *module = std::move(proof);
   }
+  const bool threadedInput = vereda::ir::needsThreadModel(**module);
   // A disposable child runs the ordinary sequential proof machinery on the
   // interference abstraction. Its counterexamples never escape to the user.
   if (kInduction && !deadlockCheck && !memoryLeakCheck && !multiProperty &&
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
       (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
-      vereda::ir::needsThreadModel(**module)) {
+      threadedInput) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
     if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
@@ -2402,6 +2434,13 @@ static int run(int argc, char **argv) {
         errs() << argv[0] << ": " << toString(std::move(e)) << "\n";
         return ErrorExit;
       }
+  // The thread proof above can also build a sequential copy. Only the
+  // original sequential entry is free of observations by other threads.
+  if (sequentialInduction && !threadedInput && property == Property::NoOverflow &&
+      !memoryLeakCheck && !multiProperty && callbackRefusal.empty() &&
+      !noUnwindingAssertions && invariantMarkers.empty() && loopBounds.empty())
+    if (auto *f = (*module)->getFunction(entry))
+      vereda::ir::pruneOverflowSuffix(*f);
   info() << "Target: " << (*module)->getDataLayout().getPointerSizeInBits() << "-bit "
          << ((*module)->getDataLayout().isLittleEndian() ? "little" : "big") << "-endian "
          << (*module)->getTargetTriple().str() << "\n";

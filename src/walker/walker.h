@@ -68,6 +68,10 @@ struct Candidates {
   std::vector<size_t> innerChecks;
   std::set<const llvm::GlobalVariable *> entryGlobals;
   std::set<EntryBound> rejectedEntryBounds;
+  // Ids of candidates in list whose step checks all held in an earlier walk
+  // of the same step whose transition and candidate list were the same and
+  // whose hypotheses were weaker. The step assumes them without checking.
+  std::set<uint64_t> preserved;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
   std::vector<const llvm::BasicBlock *> relationalHeaders;
@@ -344,6 +348,9 @@ public:
   llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {},
                       llvm::function_ref<void(const llvm::Instruction *)> onHistory = {});
   bool resumable() const;
+  // After an exact UNSAT proof for this guarded program check, omit its
+  // unchanged prefix from the next bound. Keep the slot and trace intact.
+  void dischargeProgramCheck(size_t index);
   // The saved loop test continued on every path reaching its header.
   bool foldedContinuation() const;
 
