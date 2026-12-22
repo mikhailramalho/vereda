@@ -77,6 +77,14 @@ public:
   // names one access and this table stores its peer even at the same site.
   std::unordered_map<unsigned, ir::SourceLoc> racePeers;
 
+  // Clang can share a return at the closing brace among several explicit
+  // returns. Preserve the guarded source edges into that common exit.
+  struct ReturnEdge {
+    encode::Term guard;
+    ir::SourceLoc from;
+  };
+  std::unordered_map<uint32_t, std::vector<ReturnEdge>> returnEdges;
+
   uint32_t internLoc(const ir::SourceLoc &l) {
     auto [it, fresh] = locIds.try_emplace(l, static_cast<uint32_t>(locs.size()));
     if (fresh)
