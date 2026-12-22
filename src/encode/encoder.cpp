@@ -2160,6 +2160,25 @@ bool Encoder::intrinsic(CallBase &c) {
     bind(&c, t.ite(assuming(t.slt(a, zero)), t.sub(zero, a), a));
     return true;
   }
+  case Intrinsic::uadd_sat:
+  case Intrinsic::usub_sat:
+  case Intrinsic::sadd_sat:
+  case Intrinsic::ssub_sat: { // LangRef: clamped to the type's range
+    Term a = value(c.getArgOperand(0)), b = value(c.getArgOperand(1));
+    unsigned w = a.width();
+    Intrinsic::ID id = f->getIntrinsicID();
+    bool add = id == Intrinsic::uadd_sat || id == Intrinsic::sadd_sat;
+    Term exact = add ? t.add(a, b) : t.sub(a, b);
+    if (id == Intrinsic::uadd_sat || id == Intrinsic::usub_sat) {
+      bind(&c, t.ite(add ? t.uaddo(a, b) : t.ult(a, b),
+                     t.bv(add ? APInt::getMaxValue(w) : APInt::getZero(w)), exact));
+    } else { // overflow goes past the bound on a's side of zero
+      Term past = t.ite(t.slt(a, t.bv(0, w)), t.bv(APInt::getSignedMinValue(w)),
+                        t.bv(APInt::getSignedMaxValue(w)));
+      bind(&c, t.ite(add ? t.saddo(a, b) : t.ssubo(a, b), past, exact));
+    }
+    return true;
+  }
   default: break;
   }
   Term (Terms::*overflow)(const Term &, const Term &) = nullptr;
