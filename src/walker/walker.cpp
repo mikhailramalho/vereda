@@ -11153,6 +11153,8 @@ private:
             auto loc = ir::location(inst);
             util::info() << "Historical observation: " << inst.getOpcodeName()
                          << " in " << loc.function << " line " << loc.line << "\n";
+            if (auto *c = dyn_cast<CallBase>(&inst); c && c->getCalledFunction())
+              util::info() << "Historical callee: " << c->getCalledFunction()->getName() << "\n";
             throw HistoricalObservationRefused{};
           };
           // Non-reachability properties need per-generation size, lifetime
@@ -11283,12 +11285,73 @@ private:
     return value;
   }
 
+  // An old tag may represent multiple allocations. Recover a common size
+  // from all SSA origins and a constant displacement from their base.
+  // Null cannot be the historical alternative.
+  std::optional<std::pair<uint64_t, uint64_t>> historicalExtent(const Value *p) {
+    unsigned bits = mem.pointerBits();
+    APInt offset(bits, 0);
+    const Value *base = p->stripAndAccumulateConstantOffsets(mem.layout(), offset, true);
+    SmallVector<const Value *, 8> work{base};
+    SmallPtrSet<const Value *, 16> seen;
+    std::optional<uint64_t> size;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!seen.insert(v).second || isa<ConstantPointerNull>(v))
+        continue;
+      if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (const auto &op : phi->incoming_values())
+          work.push_back(op.get());
+        continue;
+      }
+      if (auto *sel = dyn_cast<SelectInst>(v)) {
+        work.push_back(sel->getTrueValue());
+        work.push_back(sel->getFalseValue());
+        continue;
+      }
+      auto *call = dyn_cast<CallBase>(v);
+      auto *f = call ? call->getCalledFunction() : nullptr;
+      if (!f || !f->isDeclaration() || (f->getName() != "malloc" && f->getName() != "calloc") ||
+          call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
+        return std::nullopt;
+      APInt extent(bits, 1);
+      for (const auto &arg : call->args()) {
+        auto *c = dyn_cast<ConstantInt>(arg.get());
+        if (!c || c->getBitWidth() != bits)
+          return std::nullopt;
+        bool overflow = false;
+        extent = extent.umul_ov(c->getValue(), overflow);
+        if (overflow)
+          return std::nullopt;
+      }
+      if (size && *size != extent.getZExtValue())
+        return std::nullopt;
+      size = extent.getZExtValue();
+    }
+    if (!size)
+      return std::nullopt;
+    return std::make_pair(*size, offset.getZExtValue());
+  }
+
   bool coversHistory(Instruction &inst) {
     // These carry the tag and update at most the offset. Historical
     // offsets are relative to the tag's base, so the address remains
     // exact even when two generations have the same tag.
     if (inst.getType()->isPointerTy() && isa<SelectInst, FreezeInst, GetElementPtrInst>(inst))
       return true;
+    if (!threads && !opts.sequentialThreadPrefix && opts.property == Property::ValidMemSafety) {
+      if (auto *cmp = dyn_cast<ICmpInst>(&inst))
+        return cmp->isEquality() && cmp->getOperand(0)->getType()->isPointerTy();
+      if (auto *call = dyn_cast<CallBase>(&inst)) {
+        auto *fn = call->getCalledFunction();
+        if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
+            !call->getArgOperand(0)->getType()->isPointerTy())
+          return false;
+        if (fn->getName() == "__vereda_object_size" || fn->getName() == "__vereda_check_access")
+          return historicalExtent(call->getArgOperand(0)).has_value();
+      }
+      return false;
+    }
     if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
@@ -13014,8 +13077,19 @@ private:
       if (opts.induction && mem.hasHistory() && coversHistory(c) &&
           mayBeHistorical(c.getArgOperand(0))) {
         Term old = mem.historical(p);
-        if (!t.isFalse(old))
-          room = t.ite(old, enc.fresh(c.getType(), "history.room"), room);
+        if (!t.isFalse(old)) {
+          auto extent = opts.property == Property::ValidMemSafety
+                            ? historicalExtent(c.getArgOperand(0)) : std::nullopt;
+          Term observed = extent ? enc.resize(t.bv(extent->first - extent->second, mem.pointerBits()),
+                                              c.getType()->getIntegerBitWidth(), false)
+                                 : enc.fresh(c.getType(), "history.room");
+          // For a base address every possible non-null origin has this size.
+          // Keep null's ordinary meaning in the arbitrary header state.
+          if (extent && !extent->second)
+            room = t.ite(mem.equal(p, mem.null()), room, observed);
+          else
+            room = t.ite(old, observed, room);
+        }
       }
       enc.bind(&c, room);
       return guard;
@@ -14997,7 +15071,15 @@ private:
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     // What the path's facts settle, as for a branch: an index the path
     // bounds leaves no check.
-    Term violated = t.land(guard, enc.assuming(mem.outOfBounds(p, n, heap, scalar)));
+    Term bounds = mem.outOfBounds(p, n, heap, scalar);
+    if (opts.induction && mem.hasHistory() && opts.property == Property::ValidMemSafety)
+      if (auto *c = dyn_cast<CallBase>(&inst); c && c->getCalledFunction() &&
+          c->getCalledFunction()->getName() == "__vereda_check_access")
+        if (auto extent = historicalExtent(c->getArgOperand(0))) {
+          auto [size, offset] = *extent;
+          bounds = t.ite(mem.historical(p), t.boolean(offset > size || n > size - offset), bounds);
+        }
+    Term violated = t.land(guard, enc.assuming(bounds));
     if (t.isFalse(violated))
       return;
     assertion(at, violated,
