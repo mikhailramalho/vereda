@@ -388,6 +388,9 @@ void Terms::releaseWalkTables() {
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
   decltype(givenBounds)().swap(givenBounds);
+  lastSelection.reset();
+  indexedEntries = 0;
+  decltype(readEntries)().swap(readEntries);
   decltype(entries)().swap(entries);
   decltype(memoBuckets)().swap(memoBuckets);
   memoCount = 0;
@@ -3381,9 +3384,16 @@ Ref Terms::smulo(const Ref &a, const Ref &b) {
 
 std::vector<Ref> Terms::readIndices(const Ref &array) const {
   std::vector<Ref> result;
-  for (const auto &entry : entries)
-    if (entry.n.op == Op::Select && entry.n.a == array)
-      result.push_back(entry.n.b);
+  for (; indexedEntries < entries.size(); ++indexedEntries) {
+    const Node &n = entries[indexedEntries].n;
+    if (n.op == Op::Select)
+      readEntries[n.a.id()].push_back(indexedEntries);
+  }
+  if (auto it = readEntries.find(array.id()); it != readEntries.end()) {
+    result.reserve(it->second.size());
+    for (uint32_t i : it->second)
+      result.push_back(entries[i].n.b);
+  }
   return result;
 }
 
@@ -3636,6 +3646,11 @@ Ref Terms::reduce(const Ref &l, const Ref &index) {
 }
 
 Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
+  // A symbol cannot occur beneath an entry made before its birth.
+  // Its first possible user has exactly that index. Other replacements
+  // (including compound terms) still use the ordinary structural walk.
+  auto symbol = symbols.find(from.id());
+  uint32_t birth = symbol == symbols.end() ? 0 : symbol->second.birth;
   auto &slot = freeOf[from.id()];
   if (!slot)
     slot = std::make_unique<llvm::DenseSet<const void *>>();
@@ -3645,7 +3660,13 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
   auto known = [&](const Ref &x) -> Ref {
     if (x == from)
       return to;
-    if (!node(x) || same.count(x.id()))
+    if (birth) {
+      auto entry = nodes.find(x.id());
+      if (entry == nodes.end() || entry->second.idx < birth)
+        return x;
+    } else if (!node(x))
+      return x;
+    if (same.count(x.id()))
       return x;
     auto it = done.find(x.id());
     return it == done.end() ? Ref() : it->second;
@@ -3989,6 +4010,7 @@ void Terms::setReadRanges(bool enabled) {
   if (arrayReadRanges == enabled)
     return;
   arrayReadRanges = enabled;
+  lastSelection.reset();
   ranges.clear();
   sranges.clear();
   clearScratch();
@@ -4005,6 +4027,12 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
   llvm::SmallVector<std::optional<Range>, 2> index;
   for (unsigned low = 0; low < read.b.width(); low += 64)
     index.push_back(rangeOf(extract(read.b, std::min(low + 63, read.b.width() - 1), low), known));
+  // A constant store index has the same range on every path. For a
+  // symbolic index the store's own bounds might have changed even when
+  // the read's bounds did not. Never cache those traversals.
+  if (lastSelection && lastSelection->read == &read && lastSelection->index == index)
+    return lastSelection->values;
+  bool constantStores = true;
   while (!pending.empty()) {
     Ref array = pending.pop_back_val();
     if (!seen.insert(array.id()).second)
@@ -4022,6 +4050,7 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
     }
     if (n->op != Op::Store)
       return {};
+    constantStores &= constant(n->b) != nullptr;
     bool disjoint = false, same = true;
     for (unsigned part = 0; part < index.size(); ++part) {
       unsigned low = 64 * part;
@@ -4042,6 +4071,8 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
     if (!same)
       pending.push_back(n->a);
   }
+  if (constantStores)
+    lastSelection.emplace(ReadSelection{&read, std::move(index), values});
   return values;
 }
 
@@ -4446,6 +4477,19 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
 }
 
+bool Terms::orderQuery(const Ref &condition) const {
+  const Node *n = node(condition);
+  if (!n)
+    return false;
+  // Signed offset limits also apply to non-leaf left sides.
+  if (n->op == Op::Slt && n->a.width() <= 64)
+    return true;
+  return (n->op == Op::Eq || n->op == Op::Ult || n->op == Op::Ule ||
+          n->op == Op::Slt || n->op == Op::Sle) &&
+         leaf(n->a) && leaf(n->b) && n->a.isBV() && n->b.isBV() &&
+         n->a.width() == n->b.width();
+}
+
 void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) const {
   auto it = nodes.find(id);
   if (it == nodes.end())
@@ -4455,6 +4499,7 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
     auto [y, shift] = splitOffset(n.b);
     if (y && shift.isNegative()) {
       auto [x, offset] = splitOffset(n.a);
+      relations.premises.insert(id);
       relations.limits[{x.id(), y.id()}].push_back({offset.getZExtValue(), (-shift).getZExtValue()});
     }
   }
@@ -4462,6 +4507,7 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
       n.a.width() != n.b.width())
     return;
   auto edge = [&](OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
+    relations.premises.insert(id);
     edges[a.id()].emplace_back(b.id(), strict);
   };
   if (n.op == Op::Eq) {

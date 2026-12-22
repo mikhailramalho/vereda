@@ -171,12 +171,13 @@ Term Encoder::assuming(Term e) {
       Facts::diff(assumedFacts, facts, [&](auto k, const Fact *old, const Fact *now) {
         if (!assumedOrders || k.second != 0)
           return;
-        if (old && (t.isTrue(old->equal) || t.isFalse(old->equal))) {
-          if (!now || old->equal != now->equal)
-            assumedOrders.reset();
-        } else if (now && (t.isTrue(now->equal) || t.isFalse(now->equal)))
-          t.addOrderFact(*assumedOrders, reinterpret_cast<const void *>(k.first),
-                         t.isTrue(now->equal));
+        if (old && now && old->equal == now->equal)
+          return;
+        const void *id = reinterpret_cast<const void *>(k.first);
+        if (assumedOrders->premises.contains(id))
+          assumedOrders.reset();
+        else if (now && (t.isTrue(now->equal) || t.isFalse(now->equal)))
+          t.addOrderFact(*assumedOrders, id, t.isTrue(now->equal));
       });
     assumedCache.clear();
     assumedNodes.clear();
@@ -196,6 +197,8 @@ Term Encoder::assuming(Term e) {
     if (t.isFalse(v)) return 0;
     if (int d = decideFloat(x); d >= 0) return d;
     if (!assumedOrders) {
+      if (!t.orderQuery(x))
+        return -1;
       assumedOrders.emplace();
       facts.forEach([&](auto k, const Fact &f) {
         if (k.second == 0 && (t.isTrue(f.equal) || t.isFalse(f.equal)))
