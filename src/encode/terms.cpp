@@ -2921,108 +2921,53 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
   return makeComm(Op::Eq, a, b);
 }
 
-Ref Terms::ult(const Ref &a, const Ref &b) {
-  FOLD2(boolean(ca->ult(*cb)))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return ult(x, y); }))
+template <Terms::Op op>
+Ref Terms::compare(const Ref &a, const Ref &b) {
+  constexpr bool sign = op == Op::Slt || op == Op::Sle;
+  constexpr bool inclusive = op == Op::Ule || op == Op::Sle;
+  constexpr Op extension = sign ? Op::SExt : Op::ZExt;
+  FOLD2(boolean((inclusive && *ca == *cb) || (sign ? ca->slt(*cb) : ca->ult(*cb))))
+  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return compare<op>(x, y); }))
     return r;
-  if (a == b) return boolean(false);
-  // Nothing is below the least value or above the greatest, here and in
-  // ule, slt and sle: x >= g with g a global still zero when loaded is true.
-  if ((cb && cb->isZero()) || (ca && ca->isAllOnes())) return boolean(false);
+  if (a == b) return boolean(inclusive);
+
+  // Nothing is below the minimum or above the maximum. For <= these
+  // endpoints on the opposite sides instead make the result true.
+  const APInt *min = inclusive ? ca : cb, *max = inclusive ? cb : ca;
+  if ((min && (sign ? min->isMinSignedValue() : min->isZero())) ||
+      (max && (sign ? max->isMaxSignedValue() : max->isAllOnes())))
+    return boolean(inclusive);
+
+  auto fits = [](const APInt &c, unsigned w) {
+    return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
+  };
   const Node *na = node(a), *nb = node(b);
-  if (na && na->op == Op::ZExt) {
-    if (nb && nb->op == Op::ZExt && na->x == nb->x)
-      return ult(na->a, nb->a);
+  if (na && na->op == extension) {
+    if (nb && nb->op == extension && na->x == nb->x)
+      return compare<op>(na->a, nb->a);
     if (cb) {
       unsigned w = na->a.width();
-      if (cb->getActiveBits() > w) return boolean(true);
-      return ult(na->a, bv(cb->trunc(w)));
+      if (!fits(*cb, w)) return boolean(!sign || cb->isNonNegative());
+      return compare<op>(na->a, bv(cb->trunc(w)));
     }
-  } else if (ca && nb && nb->op == Op::ZExt) {
+  } else if (ca && nb && nb->op == extension) {
     unsigned w = nb->a.width();
-    if (ca->getActiveBits() > w) return boolean(false);
-    return ult(bv(ca->trunc(w)), nb->a);
+    if (!fits(*ca, w)) return boolean(sign && ca->isNegative());
+    return compare<op>(bv(ca->trunc(w)), nb->a);
+  } else if (sign && na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
+             na->x == nb->x && na->x >= 1) {
+    // Both sign bits are zero. The narrow operands are unsigned.
+    return inclusive ? ule(na->a, nb->a) : ult(na->a, nb->a);
   }
-  if (int o = order(a, b, false, false); o >= 0) return boolean(o);
-  if (Ref r = pushed(Op::Ult, a, b)) return r;
-  return make({Op::Ult, a, b});
+  if (int o = order(a, b, inclusive, sign); o >= 0) return boolean(o);
+  if (Ref r = pushed(op, a, b)) return r;
+  return make({op, a, b});
 }
-Ref Terms::ule(const Ref &a, const Ref &b) {
-  FOLD2(boolean(ca->ule(*cb)))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return ule(x, y); }))
-    return r;
-  if (a == b) return boolean(true);
-  if ((ca && ca->isZero()) || (cb && cb->isAllOnes())) return boolean(true);
-  const Node *na = node(a), *nb = node(b);
-  if (na && na->op == Op::ZExt) {
-    if (nb && nb->op == Op::ZExt && na->x == nb->x)
-      return ule(na->a, nb->a);
-    if (cb) {
-      unsigned w = na->a.width();
-      if (cb->getActiveBits() > w) return boolean(true);
-      return ule(na->a, bv(cb->trunc(w)));
-    }
-  } else if (ca && nb && nb->op == Op::ZExt) {
-    unsigned w = nb->a.width();
-    if (ca->getActiveBits() > w) return boolean(false);
-    return ule(bv(ca->trunc(w)), nb->a);
-  }
-  if (int o = order(a, b, true, false); o >= 0) return boolean(o);
-  if (Ref r = pushed(Op::Ule, a, b)) return r;
-  return make({Op::Ule, a, b});
-}
-Ref Terms::slt(const Ref &a, const Ref &b) {
-  FOLD2(boolean(ca->slt(*cb)))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return slt(x, y); }))
-    return r;
-  if (a == b) return boolean(false);
-  if ((cb && cb->isMinSignedValue()) || (ca && ca->isMaxSignedValue())) return boolean(false);
-  const Node *na = node(a), *nb = node(b);
-  if (na && na->op == Op::SExt) {
-    if (nb && nb->op == Op::SExt && na->x == nb->x)
-      return slt(na->a, nb->a);
-    if (cb) {
-      unsigned w = na->a.width();
-      if (!cb->isSignedIntN(w)) return boolean(cb->isNonNegative());
-      return slt(na->a, bv(cb->trunc(w)));
-    }
-  } else if (ca && nb && nb->op == Op::SExt) {
-    unsigned w = nb->a.width();
-    if (!ca->isSignedIntN(w)) return boolean(ca->isNegative());
-    return slt(bv(ca->trunc(w)), nb->a);
-  } else if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x && na->x >= 1) {
-    return ult(na->a, nb->a);
-  }
-  if (int o = order(a, b, false, true); o >= 0) return boolean(o);
-  if (Ref r = pushed(Op::Slt, a, b)) return r;
-  return make({Op::Slt, a, b});
-}
-Ref Terms::sle(const Ref &a, const Ref &b) {
-  FOLD2(boolean(ca->sle(*cb)))
-  if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sle(x, y); }))
-    return r;
-  if (a == b) return boolean(true);
-  if ((ca && ca->isMinSignedValue()) || (cb && cb->isMaxSignedValue())) return boolean(true);
-  const Node *na = node(a), *nb = node(b);
-  if (na && na->op == Op::SExt) {
-    if (nb && nb->op == Op::SExt && na->x == nb->x)
-      return sle(na->a, nb->a);
-    if (cb) {
-      unsigned w = na->a.width();
-      if (!cb->isSignedIntN(w)) return boolean(cb->isNonNegative());
-      return sle(na->a, bv(cb->trunc(w)));
-    }
-  } else if (ca && nb && nb->op == Op::SExt) {
-    unsigned w = nb->a.width();
-    if (!ca->isSignedIntN(w)) return boolean(ca->isNegative());
-    return sle(bv(ca->trunc(w)), nb->a);
-  } else if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x && na->x >= 1) {
-    return ule(na->a, nb->a);
-  }
-  if (int o = order(a, b, true, true); o >= 0) return boolean(o);
-  if (Ref r = pushed(Op::Sle, a, b)) return r;
-  return make({Op::Sle, a, b});
-}
+
+Ref Terms::ult(const Ref &a, const Ref &b) { return compare<Op::Ult>(a, b); }
+Ref Terms::ule(const Ref &a, const Ref &b) { return compare<Op::Ule>(a, b); }
+Ref Terms::slt(const Ref &a, const Ref &b) { return compare<Op::Slt>(a, b); }
+Ref Terms::sle(const Ref &a, const Ref &b) { return compare<Op::Sle>(a, b); }
 
 Ref Terms::lnot(const Ref &a) {
   if (const APInt *ca = constant(a)) return boolean(ca->isZero());
@@ -3789,6 +3734,36 @@ Ref Terms::reduce(const Ref &l, const Ref &index) {
   return r;
 }
 
+// Iterative postorder for deep guards. The caller resolves leaves and
+// memoized results, and records each node once all its children are ready.
+template <bool scalarOnly, typename Resolve, typename Finish>
+Ref Terms::rebuildDag(Ref e, Resolve known, Finish finish) const {
+  llvm::SmallVector<Ref, 32> pending{e};
+  while (!pending.empty()) {
+    Ref x = pending.back();
+    if (known(x)) {
+      pending.pop_back();
+      continue;
+    }
+    const Node *n = node(x);
+    if (!n || (scalarOnly && ((!x.isBool() && !x.isBV()) ||
+                              n->op == Op::Select || n->op == Op::Store)))
+      return {};
+    Ref kids[3] = {n->a, n->b, n->c}, now[3];
+    bool ready = true;
+    for (unsigned j = 0; j < 3; ++j)
+      if (kids[j] && !(now[j] = known(kids[j]))) {
+        pending.push_back(kids[j]);
+        ready = false;
+      }
+    if (!ready)
+      continue;
+    pending.pop_back();
+    finish(x, *n, now[0], now[1], now[2]);
+  }
+  return known(e);
+}
+
 Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
   // A symbol cannot occur beneath an entry made before its birth.
   // Its first possible user has exactly that index. Other replacements
@@ -3815,31 +3790,13 @@ Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
     auto it = done.find(x.id());
     return it == done.end() ? Ref() : it->second;
   };
-  // Iterative, as a guard can be deeper than the stack.
-  llvm::SmallVector<Ref, 32> stack{e};
-  while (!stack.empty()) {
-    Ref x = stack.back();
-    if (known(x)) {
-      stack.pop_back();
-      continue;
-    }
-    const Node &n = *node(x);
-    Ref kids[3] = {n.a, n.b, n.c}, now[3];
-    bool ready = true;
-    for (unsigned i = 0; i < 3; ++i)
-      if (kids[i] && !(now[i] = known(kids[i]))) {
-        stack.push_back(kids[i]);
-        ready = false;
-      }
-    if (!ready)
-      continue;
-    stack.pop_back();
-    if (now[0] == kids[0] && now[1] == kids[1] && now[2] == kids[2])
+  auto finish = [&](Ref x, const Node &n, Ref a, Ref b, Ref c) {
+    if (a == n.a && b == n.b && c == n.c)
       freeOfEntries += same.insert(x.id()).second;
     else
-      done.try_emplace(x.id(), rebuild(n, now[0], now[1], now[2]));
-  }
-  return known(e);
+      done.try_emplace(x.id(), rebuild(n, a, b, c));
+  };
+  return rebuildDag<false>(e, known, finish);
 }
 
 Ref Terms::copyScalar(Ref e, Terms &destination,
@@ -3853,29 +3810,10 @@ Ref Terms::copyScalar(Ref e, Terms &destination,
       return destination.bv(*value);
     return {};
   };
-  llvm::SmallVector<Ref, 32> pending{e};
-  while (!pending.empty()) {
-    Ref x = pending.back();
-    if (known(x)) {
-      pending.pop_back();
-      continue;
-    }
-    const Node *n = node(x);
-    if ((!x.isBool() && !x.isBV()) || !n || n->op == Op::Select || n->op == Op::Store)
-      return {};
-    Ref kids[3] = {n->a, n->b, n->c}, now[3];
-    bool ready = true;
-    for (unsigned j = 0; j < 3; ++j)
-      if (kids[j] && !(now[j] = known(kids[j]))) {
-        pending.push_back(kids[j]);
-        ready = false;
-      }
-    if (!ready)
-      continue;
-    pending.pop_back();
-    copies.try_emplace(x.id(), destination.rebuild(*n, now[0], now[1], now[2]));
-  }
-  return known(e);
+  auto finish = [&](Ref x, const Node &n, Ref a, Ref b, Ref c) {
+    copies.try_emplace(x.id(), destination.rebuild(n, a, b, c));
+  };
+  return rebuildDag<true>(e, known, finish);
 }
 
 Ref Terms::rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c) {

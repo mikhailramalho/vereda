@@ -766,6 +766,9 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     return ite(sa ? ca : cb, f(ax, bx), f(ay, by));
   }
   camada::SMTExprRef build(const Node &n);
+  template <Op op> Ref compare(const Ref &a, const Ref &b);
+  template <bool scalarOnly, typename Resolve, typename Finish>
+  Ref rebuildDag(Ref e, Resolve known, Finish finish) const;
   // n's operation applied to other operands.
   Ref rebuild(const Node &n, const Ref &a, const Ref &b, const Ref &c);
   // Combine disjoint bit fields or split a mask at a zero extension.
