@@ -3,6 +3,7 @@
 #include "ir/mutex.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
+#include "ir/guarded_range.h"
 #include "ir/pass_analyses.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
@@ -7543,6 +7544,100 @@ static bool closedOverflowCall(const CallBase &call) {
          is_contained<StringRef>({"malloc", "free", "calloc", "realloc", "exit", "abort"}, n);
 }
 
+// Recover the value of a scalar spilled for address-taking reads. Reject
+// captures and writes through derived pointers, including aliases formed by
+// a pointer phi. Direct stores and lifetime markers are checked on the paths
+// to this particular load.
+static Value *privateReload(LoadInst &load, DominatorTree &dt) {
+  auto *slot = dyn_cast<AllocaInst>(load.getPointerOperand());
+  if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() || !load.isSimple() ||
+      slot->getAllocatedType() != load.getType() || PointerMayBeCaptured(slot, true))
+    return nullptr;
+  SmallVector<Value *> pointers{slot};
+  SmallPtrSet<Value *, 16> seen;
+  SmallPtrSet<Instruction *, 8> writes;
+  while (!pointers.empty()) {
+    Value *p = pointers.pop_back_val();
+    if (!seen.insert(p).second)
+      continue;
+    for (Use &use : p->uses()) {
+      auto *user = use.getUser();
+      if (isa<GetElementPtrInst, PHINode, SelectInst>(user)) {
+        pointers.push_back(user);
+        continue;
+      }
+      if (auto *read = dyn_cast<LoadInst>(user); read && read->isSimple())
+        continue;
+      if (auto *store = dyn_cast<StoreInst>(user);
+          store && store->isSimple() && store->getPointerOperand() == slot &&
+          store->getValueOperand()->getType() == load.getType()) {
+        writes.insert(store);
+        continue;
+      }
+      if (auto *ii = dyn_cast<IntrinsicInst>(user); ii && ii->isLifetimeStartOrEnd()) {
+        writes.insert(ii);
+        continue;
+      }
+      auto *call = dyn_cast<CallBase>(user);
+      if (!call || !call->isArgOperand(&use) || !call->doesNotCapture(use.getOperandNo()) ||
+          !call->onlyReadsMemory(use.getOperandNo()))
+        return nullptr;
+    }
+  }
+
+  // Walk each predecessor once, stopping at its last definition. A cycle
+  // without a store cannot supply a new value. The unique definition must
+  // dominate the load, ruling out a path that bypasses initialization.
+  SmallVector<BasicBlock::iterator> pending{load.getIterator()};
+  SmallPtrSet<BasicBlock *, 16> visited;
+  StoreInst *source = nullptr;
+  while (!pending.empty()) {
+    auto end = pending.pop_back_val();
+    BasicBlock *block = end.getNodeParent();
+    auto before = reverse(make_range(block->begin(), end));
+    auto last = find_if(before, [&](Instruction &i) { return writes.contains(&i); });
+    if (last != before.end()) {
+      auto *store = dyn_cast<StoreInst>(&*last);
+      if (!store || (source && source != store))
+        return nullptr;
+      source = store;
+      continue;
+    }
+    for (BasicBlock *pred : predecessors(block))
+      if (visited.insert(pred).second)
+        pending.push_back(pred->end());
+  }
+  return source && dt.dominates(source, &load) ? source->getValueOperand() : nullptr;
+}
+
+// A trap reached only on the overflow bit of a checked operation is
+// unreachable when the explicit guards imply no wrap. Avoid LLVM ranges
+// that assume a variable shift elsewhere in the function is defined.
+static bool forwardAndProveNoWrap(BasicBlock &trap, DominatorTree &dt) {
+  auto *pred = trap.getSinglePredecessor();
+  auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
+  if (!br || br->getSuccessor(0) != &trap || br->getSuccessor(1) == &trap)
+    return false;
+  auto *bit = dyn_cast<ExtractValueInst>(br->getCondition());
+  auto *op = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
+  if (!op || bit->getIndices()[0] != 1 || !op->getLHS()->getType()->isIntegerTy())
+    return false;
+  // Preserve the SSA recurrence even when the check itself stays.
+  // ScalarEvolution can then see the finite trip count of a loop
+  // whose induction variable was spilled for a later read.
+  for (Use &arg : op->args())
+    if (auto *load = dyn_cast<LoadInst>(arg.get()))
+      if (Value *stored = privateReload(*load, dt); stored && !isa<UndefValue>(stored))
+        arg.set(stored);
+  auto range = [&](Value *v) {
+    return guardedRange(v, op->getParent(), nullptr, dt, /*guardedBounds=*/true);
+  };
+  ConstantRange left = range(op->getLHS()), right = range(op->getRHS());
+  return !left.isEmptySet() && !right.isEmptySet() &&
+         ConstantRange::makeGuaranteedNoWrapRegion(op->getBinaryOp(), right,
+                                                   op->getNoWrapKind()).contains(left);
+}
+
 // A sequential entry has no caller to observe what the final region
 // writes. Stop on edges from which no sanitizer site can be reached,
 // counting a site in a callee as reachable at every call to it.
@@ -7584,12 +7679,14 @@ void pruneOverflowSuffix(Function &entry) {
     }
   }
 
+  DominatorTree dt(entry);
   SmallPtrSet<BasicBlock *, 32> live;
   SmallVector<BasicBlock *> blocks;
   while (!work.empty()) {
     for (auto *call : callers[work.pop_back_val()]) {
       Function *f = call->getFunction();
-      if (f == &entry && live.insert(call->getParent()).second)
+      if (f == &entry && !forwardAndProveNoWrap(*call->getParent(), dt) &&
+          live.insert(call->getParent()).second)
         blocks.push_back(call->getParent());
       if (checked.insert(f).second)
         work.push_back(f);

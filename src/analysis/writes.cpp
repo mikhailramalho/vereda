@@ -1,7 +1,7 @@
 #include "analysis/writes.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
-#include "analysis/guarded_range.h"
+#include "ir/guarded_range.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
@@ -45,7 +45,7 @@ struct LocalInteger {
 // cannot constrain an unrelated value. Ignore no-wrap and poison promises.
 static ConstantRange indexRange(const Value *v, const Instruction *use,
                                 DominatorTree &dt, unsigned depth = 0) {
-  auto range = guardedRange(v, use->getParent(), nullptr, dt);
+  auto range = ir::guardedRange(v, use->getParent(), nullptr, dt);
   auto *i = dyn_cast<Instruction>(v);
   if (!i || depth >= 16)
     return range;
