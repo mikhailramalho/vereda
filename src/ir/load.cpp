@@ -2577,8 +2577,37 @@ static bool functionSlots(Type *t) {
   return t->isPointerTy();
 }
 
+// Lowering a call edits its caller. Retain the writer instructions of
+// other functions, but always read their current operands and attributes.
+// A later split can move a load, so dominators share the same lifetime.
+struct FunctionObjects {
+  DenseMap<Function *, SmallVector<Instruction *, 4>> writes;
+  DenseMap<Function *, std::unique_ptr<DominatorTree>> trees;
+
+  ArrayRef<Instruction *> writers(Function &f) {
+    auto [it, fresh] = writes.try_emplace(&f);
+    if (fresh)
+      for (Instruction &i : instructions(f))
+        if (isa<CallBase>(i) || i.mayWriteToMemory())
+          it->second.push_back(&i);
+    return it->second;
+  }
+
+  bool dominates(Instruction *a, Instruction *b) {
+    auto &tree = trees[b->getFunction()];
+    if (!tree)
+      tree = std::make_unique<DominatorTree>(*b->getFunction());
+    return tree->dominates(a, b);
+  }
+
+  void invalidate(Function *f) {
+    writes.erase(f);
+    trees.erase(f);
+  }
+};
+
 static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
-                          SmallPtrSetImpl<Value *> &, bool = false, bool = false);
+                          SmallPtrSetImpl<Value *> &, FunctionObjects * = nullptr, bool = false);
 
 // Disjoint allocations are harmless. Follow direct-call parameters too;
 // an untraceable pointer, including one made from an integer, may alias.
@@ -2626,7 +2655,7 @@ static Value *functionStorage(Value *p) {
 // conservatively by the module-wide writer scan below.
 static bool functionObject(LoadInst &load, StringRef entry,
                            SmallSetVector<Function *, 4> &targets,
-                           SmallPtrSetImpl<Value *> &seen) {
+                           SmallPtrSetImpl<Value *> &seen, FunctionObjects &facts) {
   Value *object = functionStorage(load.getPointerOperand());
   auto *global = dyn_cast_or_null<GlobalVariable>(object);
   auto *local = dyn_cast_or_null<AllocaInst>(object);
@@ -2641,7 +2670,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
       return true;
     if (auto *a = dyn_cast<ConstantArray>(c))
       return all_of(a->operands(), [&](Value *v) { return self(self, cast<Constant>(v)); });
-    return onlyFunctions(c, entry, targets, seen, true, true);
+    return onlyFunctions(c, entry, targets, seen, &facts, true);
   };
   if (global && (!global->hasInitializer() || global->isExternallyInitialized() ||
                  !constant(constant, global->getInitializer())))
@@ -2653,7 +2682,6 @@ static bool functionObject(LoadInst &load, StringRef entry,
     return false;
   bool initialized = global;
   SmallSetVector<uint64_t, 4> initializedSlots;
-  DominatorTree dt(*load.getFunction());
   SmallVector<Value *, 16> pending{object};
   SmallPtrSet<Value *, 32> visited;
   const DataLayout &dl = load.getModule()->getDataLayout();
@@ -2689,9 +2717,9 @@ static bool functionObject(LoadInst &load, StringRef entry,
         Value *value = store->getValueOperand();
         if (store->getPointerOperand() != address || value == address ||
             value->getType() != slotType || store->isVolatile() || store->isAtomic() ||
-            !onlyFunctions(value, entry, targets, seen, true, true))
+            !onlyFunctions(value, entry, targets, seen, &facts, true))
           return false;
-        if (local && store->getFunction() == load.getFunction() && dt.dominates(store, &load)) {
+        if (local && store->getFunction() == load.getFunction() && facts.dominates(store, &load)) {
           APInt offset(dl.getIndexTypeSizeInBits(address->getType()), 0);
           Value *base = address->stripAndAccumulateConstantOffsets(dl, offset, true);
           uint64_t bytes = offset.getLimitedValue();
@@ -2710,7 +2738,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
             !length || length->getValue() != dl.getTypeAllocSize(type).getFixedValue() ||
             copy->isVolatile() || !constant(constant, source->getInitializer()))
           return false;
-        if (copy->getFunction() == load.getFunction() && dt.dominates(copy, &load))
+        if (copy->getFunction() == load.getFunction() && facts.dominates(copy, &load))
           initialized = true;
       } else if (auto *intrinsic = dyn_cast<IntrinsicInst>(u)) {
         if (!intrinsic->isLifetimeStartOrEnd())
@@ -2730,7 +2758,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
   // An address derived without using object (for example inttoptr, or a
   // loaded alias) is absent from its use graph. Check every writer as well.
   for (Function &f : *load.getModule())
-    for (Instruction &i : instructions(f)) {
+    for (Instruction *writer : facts.writers(f)) {
+      Instruction &i = *writer;
       Value *dest = nullptr;
       if (auto *store = dyn_cast<StoreInst>(&i))
         dest = store->getPointerOperand();
@@ -2794,7 +2823,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
 // null or otherwise unknown value gives false. The termination-only object
 // query also follows loads, and allows null within their stored values.
 static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 4> &targets,
-                          SmallPtrSetImpl<Value *> &seen, bool objects, bool allowNull) {
+                          SmallPtrSetImpl<Value *> &seen, FunctionObjects *objects, bool allowNull) {
   p = p->stripPointerCasts();
   if (!seen.insert(p).second)
     return true;
@@ -2804,7 +2833,7 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
     return true;
   if (objects)
     if (auto *load = dyn_cast<LoadInst>(p))
-      return functionObject(*load, entry, targets, seen);
+      return functionObject(*load, entry, targets, seen, *objects);
   auto all = [&](auto &&values) {
     return all_of(values, [&](Value *v) { return onlyFunctions(v, entry, targets, seen, objects, allowNull); });
   };
@@ -2865,6 +2894,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   // call lowered before it, and every tail is named after the block the
   // program has, not after the tail before it: front to back, K calls in one
   // block moved K^2 instructions and made K^2 bytes of names.
+  FunctionObjects facts;
   for (CallInst *c : reverse(calls)) {
     IRBuilder<> b(c);
     // The contracts checkNonnullArguments marked on target f and did not
@@ -2881,6 +2911,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
           checkNonnull(b, c->getArgOperand(n));
     };
     if (auto *f = calledFunction(*c)) {
+      facts.invalidate(c->getFunction());
       checkContracts(*f); // the call mem2reg made direct
       if (f->isDeclaration() || c->getCalledFunction() || !compatible(*c, *f, dl))
         continue; // bodyless ones go by name; the walker rejects the others
@@ -2901,13 +2932,14 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
     SmallSetVector<Function *, 4> closed;
     SmallPtrSet<Value *, 8> closedSeen;
     MDNode *certificate = nullptr;
-    if (termination && onlyFunctions(c->getCalledOperand(), entry, closed, closedSeen, true) &&
+    if (termination && onlyFunctions(c->getCalledOperand(), entry, closed, closedSeen, &facts) &&
         !closed.empty() && all_of(closed, [&](Function *f) { return compatible(*c, *f, dl); })) {
       SmallVector<Metadata *, 4> values;
       for (Function *f : closed)
         values.push_back(ValueAsMetadata::get(f));
       certificate = MDNode::get(m.getContext(), values);
     }
+    facts.invalidate(c->getFunction());
     BasicBlock *head = c->getParent();
     BasicBlock *tail = head->splitBasicBlock(c, head->getName() + ".called");
     head->getTerminator()->eraseFromParent();
@@ -8010,6 +8042,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
           CallInst::Create(end, "", ret->getIterator());
     }
+    // This pass preserves type definitions and debug types. Cache both
+    // layouts, including unknown or conflicting module-wide evidence.
+    struct SyncLayout {
+      bool scanned = false;
+      StructType *fallback = nullptr;
+      uint64_t size = 0, align = 0;
+    } mutexLayout, condLayout;
     // A pure unsupported operation (e.g. an unused pthread_self or relaxed
     // atomic load) can disappear in InstCombine. Retain its execution point
     // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
@@ -8056,23 +8095,25 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           // Opaque pointers to malloc storage need not retain a typed GEP.
           // Recover the ABI type from the module instead of guessing a host
           // size. Reject ambiguous layouts rather than choosing one.
-          if (!libraryType(type)) {
-            type = nullptr;
+          auto &layout = expected == "pthread_mutex_t" ? mutexLayout : condLayout;
+          if (!layout.scanned) {
+            layout.scanned = true;
+            StructType *fallback = nullptr;
             for (StructType *candidate : module->getIdentifiedStructTypes()) {
               if (!libraryType(candidate) ||
                   !candidate->isSized()) continue;
-              if (type && (module->getDataLayout().getTypeAllocSize(type) !=
-                           module->getDataLayout().getTypeAllocSize(candidate) ||
-                           module->getDataLayout().getABITypeAlign(type) !=
-                           module->getDataLayout().getABITypeAlign(candidate))) {
-                type = nullptr;
+              if (fallback && (module->getDataLayout().getTypeAllocSize(fallback) !=
+                               module->getDataLayout().getTypeAllocSize(candidate) ||
+                               module->getDataLayout().getABITypeAlign(fallback) !=
+                               module->getDataLayout().getABITypeAlign(candidate))) {
+                fallback = nullptr;
                 break;
               }
-              type = candidate;
+              fallback = candidate;
             }
-          }
-          uint64_t size = 0, align = 0;
-          {
+            layout.fallback = fallback;
+            auto &size = layout.size;
+            auto &align = layout.align;
             // A declaration using opaque pointers may leave no LLVM struct.
             // Its source typedef still records sizeof in debug information.
             DebugInfoFinder finder;
@@ -8107,6 +8148,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
               align = required;
             }
           }
+          if (!libraryType(type))
+            type = layout.fallback;
+          uint64_t size = layout.size, align = layout.align;
           if (type && type->isSized()) {
             uint64_t moduleSize = module->getDataLayout().getTypeAllocSize(type).getFixedValue();
             if (size && size != moduleSize)
