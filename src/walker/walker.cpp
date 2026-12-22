@@ -10921,7 +10921,14 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
-    memory::State st = exitsWithoutMemory(bb) ? arrivals[0].mem : merged(arrivals, guard);
+    // At a bare return from the sequential entry there is no caller to
+    // consume memory. Keep the incoming guards and values for the trace.
+    bool finalReturn = stack.size() == 1 && bb.getParent() == entryFn && !threads &&
+                       !mutexOnly && opts.property == Property::NoOverflow &&
+                       !tracksLeaks() && !cleansLeaks() && bb.size() == 1 &&
+                       isa<ReturnInst>(bb.back());
+    memory::State st = finalReturn || exitsWithoutMemory(bb)
+                           ? arrivals[0].mem : merged(arrivals, guard);
 
     SmallVector<PhiHull, 4> hulls;
     unsigned p = 0;
