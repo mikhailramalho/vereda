@@ -5,6 +5,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Demangle/Demangle.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DebugLoc.h>
 #include <llvm/IR/DebugProgramInstruction.h>
@@ -145,6 +146,12 @@ inline std::optional<DebugRootRecord> debugRootRecord(const llvm::DbgRecord &rec
     const llvm::Value *v = d->getVariableLocationOp(0);
     if (v && v->getType()->isPointerTy() && !llvm::isa<llvm::UndefValue>(v))
       root.value = v;
+  } else if (d->isDbgValue() && !d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
+             d->getExpression()->isDeref()) {
+    // The variable now lives in a local's memory, which the leak check
+    // scans as a stack root; its register holds nothing more.
+    if (auto *a = llvm::dyn_cast_or_null<llvm::AllocaInst>(d->getVariableLocationOp(0)))
+      root.value = llvm::ConstantPointerNull::get(a->getType());
   }
   return root;
 }
