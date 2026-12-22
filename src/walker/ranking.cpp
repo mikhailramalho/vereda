@@ -556,30 +556,35 @@ public:
     }
     // Memory and SSA form one finite monotone system. A changed store value
     // wakes every read of its cell, including reads preceding it in the CFG.
-    bool changed = true;
-    while (changed || !work.empty()) {
-      changed = false;
-      for (Cell &cell : cells) {
-        unsigned mask = cell.mask;
-        for (StoreInst *s : cell.stores)
-          mask |= unaudited.contains(s->getValueOperand()) ? All :
-                  at(s->getValueOperand(), s->getParent());
-        if (mask != cell.mask) {
-          cell.mask = mask;
-          changed = true;
-          work.append(cell.loads.begin(), cell.loads.end());
-        }
+    // The dominance filters are fixed. Only the sign of the stored SSA
+    // value can change, so evaluate each store once and on its value's updates.
+    DenseMap<StoreInst *, Cell *> destinations;
+    auto update = [&](StoreInst *s, Cell &cell) {
+      Value *value = s->getValueOperand();
+      unsigned mask = unaudited.contains(value) ? All : at(value, s->getParent());
+      if (mask & ~cell.mask) {
+        cell.mask |= mask;
+        work.append(cell.loads.begin(), cell.loads.end());
       }
-      if (work.empty())
-        continue;
+    };
+    for (Cell &cell : cells)
+      for (StoreInst *s : cell.stores) {
+        destinations[s] = &cell;
+        update(s, cell);
+      }
+    while (!work.empty()) {
       Instruction *i = work.pop_back_val();
       unsigned added = transfer(i) & ~signs.lookup(i);
       if (!added)
         continue;
       signs[i] |= added;
-      for (User *u : i->users())
+      for (User *u : i->users()) {
         if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
           work.push_back(use);
+        if (auto *store = dyn_cast<StoreInst>(u))
+          if (Cell *cell = destinations.lookup(store))
+            update(store, *cell);
+      }
     }
   }
 
