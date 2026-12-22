@@ -490,6 +490,7 @@ static std::string checkFamilies(const Module &m) {
 }
 
 struct BMCState {
+  vereda::walker::CleanupInputs cleanupInputs;
   bool allSchedules = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
@@ -1677,6 +1678,9 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.moduleCache = &cache;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
+    if (!inputProbe && !threaded && !sequentialThreadPrefix && incrementalBMC &&
+        !multiProperty && !dumpSMTOnly && !dumpSMTToo && property == Property::ValidMemCleanup)
+      walkOpts.cleanupInputs = &state->cleanupInputs;
     if (inputProbe)
       walkOpts.summarise = false;
     state->checkedLassoCandidates.clear();
@@ -1808,6 +1812,34 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
+  // A join can turn known heap links into symbolic array reads. Replay
+  // the scalar alternatives only when such reads affect a cleanup check.
+  // Keep the original solver untouched. No private result proves safety.
+  auto readsMemory = [&](const auto &check) {
+    return check.property == vereda::checks::Property::MemoryLeak &&
+           !terms.within(check.violated, UINT_MAX, vereda::encode::Terms::Budget::NoReads);
+  };
+  if (inputProbe && inputProbe->partial &&
+      (!inputProbe->inputs.empty() || llvm::any_of(checks, readsMemory)))
+    return BoundTooSmall;
+  if (!state->cleanupInputs.values.empty() && llvm::any_of(checks, readsMemory)) {
+    auto values = std::exchange(state->cleanupInputs.values, {});
+    for (auto &value : values) {
+      vereda::walker::InputProbe probe{nullptr, ArrayRef(value), {}};
+      probe.partial = true;
+      info() << "Replaying cleanup input " << value.second->getZExtValue() << "\n";
+      unsigned ignored = 0;
+      try {
+        // Use the same exact finite-loop folding as the incremental base.
+        std::unique_ptr<BMCState> replay;
+        if (bmc(fn, cache, bound, nullptr, &ignored, &replay, nullptr, nullptr,
+                nullptr, {}, nullptr, nullptr, {}, false, &probe) == 1)
+          return 1;
+      } catch (const vereda::Unsupported &) {
+        // An unsupported replay says nothing about the symbolic base.
+      }
+    }
+  }
   const bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
   bool assumeSiblings = false;
   // Even a final walk can reuse solver work between sibling claims. Check
