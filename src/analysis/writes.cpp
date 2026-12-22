@@ -646,26 +646,12 @@ struct Writes {
 
   void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
     if (c.isInlineAsm()) {
-      if (ir::registerOnlyAsm(c))
-        return;
-      if (!isa<CallInst>(c))
+      auto memory = ir::asmMemory(c);
+      if (!memory)
         throw Unsupported("a loop transition over jumping inline assembly");
-      auto *ia = cast<InlineAsm>(c.getCalledOperand());
-      bool other = false;
-      unsigned arg = 0;
-      for (const auto &ci : ia->ParseConstraints()) {
-        if (ci.Type == InlineAsm::isLabel)
-          throw Unsupported("a loop transition over jumping inline assembly");
-        if (ci.Type == InlineAsm::isClobber) {
-          other |= ci.Codes[0] == "{memory}";
-          continue;
-        }
-        if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
-          targets.push_back(c.getArgOperand(arg));
-        if (ci.isIndirect || ci.Type == InlineAsm::isInput)
-          ++arg;
-      }
-      if (other) {
+      if (!memory->mayWrite())
+        return;
+      if (memory->clobber) {
         targets.clear();
         unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
         for (const Value *a : c.args()) {
@@ -675,12 +661,10 @@ struct Writes {
                    a->getType()->getIntegerBitWidth() >= width)
             throw Unsupported("a loop transition over inline assembly with an integer address");
         }
-        SmallVector<StringRef, 8> names;
-        ir::asmNames(ia->getAsmString(), names);
-        for (StringRef name : names)
-          if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
-              g && !g->isConstant())
-            targets.push_back(g);
+        for (auto *g : ir::asmMutableGlobals(c))
+          targets.push_back(g);
+      } else {
+        targets.append(memory->outputs.begin(), memory->outputs.end());
       }
       result.asmEffects = true;
       result.directStoresOnly = false;

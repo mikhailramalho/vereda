@@ -2,7 +2,7 @@
 // type, and the C library calls' string arguments.
 #pragma once
 #include <llvm/ADT/StringSwitch.h>
-#include <llvm/IR/Constants.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/InlineAsm.h>
@@ -11,6 +11,8 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Regex.h>
+#include <cctype>
+#include <optional>
 
 namespace vereda::ir {
 
@@ -56,18 +58,77 @@ inline bool terminationExcludes(const llvm::CallBase &call) {
   return true;
 }
 
-// The ordinary walk models these calls by fresh register outputs and no
-// program-memory writes. Labels and exceptional control flow are not calls.
-inline bool registerOnlyAsm(const llvm::CallBase &call) {
+// The caller decides whether the function has library semantics and
+// which pointer arguments it may read. A nonconstant format can write.
+inline bool outputWithoutCountStore(const llvm::CallBase &call, llvm::StringRef name) {
+  if (name == "puts" || name == "putchar")
+    return true;
+  if (name != "printf" || call.arg_empty())
+    return false;
+  llvm::StringRef fmt;
+  if (!llvm::getConstantStringInfo(call.getArgOperand(0), fmt))
+    return false;
+  // %n writes to a pointer argument; reject any format string containing it.
+  for (size_t i = 0; i < fmt.size(); ++i) {
+    if (fmt[i] != '%')
+      continue;
+    ++i;
+    while (i < fmt.size() && !std::isalpha(static_cast<unsigned char>(fmt[i])) && fmt[i] != '%')
+      ++i;
+    while (i < fmt.size() &&
+           llvm::is_contained<char>({'h', 'l', 'j', 'z', 't', 'L'}, fmt[i]))
+      ++i;
+    if (i < fmt.size() && fmt[i] == 'n')
+      return false;
+  }
+  return true;
+}
+
+struct AsmMemory {
+  llvm::SmallVector<llvm::Value *, 4> outputs;
+  bool indirect = false;
+  bool clobber = false;
+
+  bool mayWrite() const { return clobber || !outputs.empty(); }
+};
+
+// Constraint numbers include register outputs, but only indirect
+// operands and inputs consume call arguments. Leave jumping assembly
+// and unrecognized constraints to the caller's unsupported path.
+inline std::optional<AsmMemory> asmMemory(const llvm::CallBase &call) {
   auto *ia = llvm::dyn_cast<llvm::InlineAsm>(call.getCalledOperand());
   if (!ia || !llvm::isa<llvm::CallInst>(call))
-    return false;
-  for (const llvm::InlineAsm::ConstraintInfo &ci : ia->ParseConstraints())
-    if ((ci.Type == llvm::InlineAsm::isOutput && ci.isIndirect) ||
-        (ci.Type == llvm::InlineAsm::isClobber && ci.Codes[0] == "{memory}") ||
-        ci.Type == llvm::InlineAsm::isLabel)
-      return false;
-  return true;
+    return std::nullopt;
+  auto constraints = ia->ParseConstraints();
+  if (constraints.empty() && !ia->getConstraintString().empty())
+    return std::nullopt;
+  AsmMemory memory;
+  unsigned arg = 0;
+  for (const auto &ci : constraints) {
+    if (ci.Type == llvm::InlineAsm::isLabel)
+      return std::nullopt;
+    if (ci.Type == llvm::InlineAsm::isClobber) {
+      if (ci.Codes.empty())
+        return std::nullopt;
+      memory.clobber |= ci.Codes[0] == "{memory}";
+      continue;
+    }
+    if (!ci.isIndirect && ci.Type != llvm::InlineAsm::isInput)
+      continue;
+    if (arg >= call.arg_size())
+      return std::nullopt;
+    memory.indirect |= ci.isIndirect;
+    if (ci.Type == llvm::InlineAsm::isOutput)
+      memory.outputs.push_back(call.getArgOperand(arg));
+    ++arg;
+  }
+  return memory;
+}
+
+// Indirect inputs can read memory without writing it.
+inline bool registerOnlyAsm(const llvm::CallBase &call) {
+  auto memory = asmMemory(call);
+  return memory && !memory->mayWrite();
 }
 
 // A formal without an actual of the same type has no known value. Extra
@@ -218,6 +279,21 @@ inline llvm::GlobalValue *asmSymbol(const llvm::Module &m, llvm::StringRef name)
 // The names in an asm's text, which is where it refers to a symbol.
 inline void asmNames(llvm::StringRef text, llvm::SmallVectorImpl<llvm::StringRef> &names) {
   llvm::SplitString(text, names, " \t\n\r;,()*$%+-:{}@=");
+}
+
+// A memory clobber may modify mutable globals named in the literal
+// assembly text in addition to the objects reached through operands.
+inline llvm::SmallVector<llvm::GlobalVariable *, 4>
+asmMutableGlobals(const llvm::CallBase &call) {
+  auto *ia = llvm::cast<llvm::InlineAsm>(call.getCalledOperand());
+  llvm::SmallVector<llvm::StringRef, 8> names;
+  asmNames(ia->getAsmString(), names);
+  llvm::SmallVector<llvm::GlobalVariable *, 4> globals;
+  for (llvm::StringRef name : names)
+    if (auto *g = llvm::dyn_cast_or_null<llvm::GlobalVariable>(asmSymbol(*call.getModule(), name));
+        g && !g->isConstant())
+      globals.push_back(g);
+  return globals;
 }
 
 // The symbols an asm's text may define, which another asm can call or jump to
