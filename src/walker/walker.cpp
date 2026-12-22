@@ -15161,7 +15161,7 @@ private:
         return mem.untracked(goal);
       }
       if (!graph)
-        return mem.untracked(st, roots, stackRoots);
+        return mem.untracked(st, roots, stackRoots, guard);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
     bool returning = !suspended && isa<ReturnInst>(inst);
