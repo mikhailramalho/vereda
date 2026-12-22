@@ -18,6 +18,18 @@ int main() {
   llvm::DataLayout dl("e-p:64:64");
   vereda::memory::Memory memory(t, dl);
   Encoder enc(t, memory);
+  // Neither endpoint comparison exists. Deduce the signs agree without
+  // interning comparisons just to look them up in the path facts.
+  {
+    auto sort = (*solver)->mkBVSort(32);
+    auto a = t.symbol("start", sort), b = t.symbol("mid", sort), c = t.symbol("end", sort);
+    for (Term fact : {t.ult(a, b), t.ule(b, c), t.slt(a, b), t.sle(b, c)})
+      enc.learn(fact, enc.facts);
+    auto overflow = t.ssubo(a, c);
+    auto count = t.retainedCount();
+    assert(t.isFalse(enc.assuming(overflow)));
+    assert(t.retainedCount() <= count);
+  }
   for (unsigned width : {1u, 8u, 32u, 64u, 128u}) {
     auto sort = (*solver)->mkBVSort(width);
     auto u = t.symbol("u" + std::to_string(width), sort);
@@ -150,10 +162,15 @@ int main() {
           auto truth = [&](const Term &x) {
             return x == orders[f] ? int(first) : x == orders[g] ? int(second) : -1;
           };
+          enc.facts = {};
+          enc.learn(first ? orders[f] : t.lnot(orders[f]), enc.facts);
+          enc.learn(second ? orders[g] : t.lnot(orders[g]), enc.facts);
           for (unsigned q = 0; q < queries.size(); ++q) {
             uint64_t yes = path & models[q];
             int expected = !yes ? 0 : yes == path ? 1 : -1;
             assert(t.decide(queries[q], {}, truth) == expected);
+            Term result = enc.assuming(queries[q]);
+            assert((t.isTrue(result) ? 1 : t.isFalse(result) ? 0 : -1) == expected);
           }
         }
   enc.facts = {};

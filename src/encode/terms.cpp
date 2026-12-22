@@ -4787,7 +4787,7 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
     return;
   auto edge = [&](OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
     relations.premises.insert(id);
-    edges[a.id()].emplace_back(b.id(), strict);
+    edges.add(a, b, strict);
   };
   if (n.op == Op::Eq) {
     if (holds)
@@ -4806,8 +4806,51 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
        holds ? n.a : n.b, holds ? n.b : n.a, holds ? strict : !strict);
 }
 
+void Terms::OrderRelations::Edges::add(Ref a, Ref b, bool strict) {
+  next[a.id()].emplace_back(b.id(), strict);
+  forward = reverse = Unchecked;
+}
+
+bool Terms::OrderRelations::Edges::reaches(Ref a, Ref b, bool strict) const {
+  if (next.empty() || !next.count(a.id()))
+    return false;
+  if ((from != a.id() || to != b.id()) && (from != b.id() || to != a.id())) {
+    from = a.id();
+    to = b.id();
+    forward = reverse = Unchecked;
+  }
+  Path &path = from == a.id() ? forward : reverse;
+  if (path == Unchecked) {
+    path = None;
+    // A strict edge anywhere makes the path strict. An inclusive path
+    // alone cannot rule out a later strict path to the same target.
+    llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
+    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
+    while (!work.empty()) {
+      auto [at, pathStrict] = work.pop_back_val();
+      unsigned bit = pathStrict ? 2 : 1;
+      if (seen[at] & bit)
+        continue;
+      seen[at] |= bit;
+      if (at == b.id()) {
+        path = pathStrict ? Strict : Inclusive;
+        if (pathStrict)
+          break;
+      }
+      auto it = next.find(at);
+      if (it != next.end())
+        for (auto [dest, edgeStrict] : it->second)
+          work.emplace_back(dest, pathStrict || edgeStrict);
+    }
+  }
+  return path == Strict || (!strict && path == Inclusive);
+}
+
 int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Known known) const {
-  const Node *n = node(condition);
+  return orderTruth(relations, node(condition), known);
+}
+
+int Terms::orderTruth(const OrderRelations &relations, const Node *n, Known known) const {
   if (n && n->op == Op::Slt && known && !relations.limits.empty() && n->a.width() <= 64) {
     auto [x, offset] = splitOffset(n->a);
     auto it = relations.limits.find({x.id(), n->b.id()});
@@ -4828,33 +4871,11 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
   if (!n || !leaf(n->a) || !leaf(n->b) || !n->a.isBV() || !n->b.isBV() ||
       n->a.width() != n->b.width())
     return -1;
-  // A strict edge anywhere makes a composed path strict. Revisit a node
-  // reached inclusively when a later path reaches it strictly.
-  auto reaches = [](const OrderRelations::Edges &edges, Ref a, Ref b, bool strict) {
-    if (edges.empty() || !edges.count(a.id()))
-      return false;
-    llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
-    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
-    while (!work.empty()) {
-      auto [at, pathStrict] = work.pop_back_val();
-      unsigned bit = pathStrict ? 2 : 1;
-      if (seen[at] & bit)
-        continue;
-      seen[at] |= bit;
-      if (at == b.id() && (!strict || pathStrict))
-        return true;
-      auto it = edges.find(at);
-      if (it != edges.end())
-        for (auto [next, edgeStrict] : it->second)
-          work.emplace_back(next, pathStrict || edgeStrict);
-    }
-    return false;
-  };
   if (n->op == Op::Eq) {
     for (auto *edges : {&relations.unsignedEdges, &relations.signedEdges}) {
-      if (reaches(*edges, n->a, n->b, true) || reaches(*edges, n->b, n->a, true))
+      if (edges->reaches(n->a, n->b, true) || edges->reaches(n->b, n->a, true))
         return 0;
-      if (reaches(*edges, n->a, n->b, false) && reaches(*edges, n->b, n->a, false))
+      if (edges->reaches(n->a, n->b, false) && edges->reaches(n->b, n->a, false))
         return 1;
     }
     return -1;
@@ -4864,24 +4885,24 @@ int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Kno
   if (!sign && n->op != Op::Ult && n->op != Op::Ule)
     return -1;
   const auto &edges = sign ? relations.signedEdges : relations.unsignedEdges;
-  if (reaches(edges, n->a, n->b, strict))
+  if (edges.reaches(n->a, n->b, strict))
     return 1;
-  if (reaches(edges, n->b, n->a, !strict))
+  if (edges.reaches(n->b, n->a, !strict))
     return 0;
   return -1;
 }
 
 int Terms::decide(const Ref &cmp, Known known, KnownBool truth) {
   clearScratch();
-  return decided(cmp, known, truth);
+  return decided(cmp, known, {truth, {}});
 }
 
 int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
   resetKnownBudgets();
-  return decided(cmp, known, truth);
+  return decided(cmp, known, {truth, {}});
 }
 
-int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth) {
+int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -4917,32 +4938,60 @@ int Terms::decided(const Ref &cmp, Known known, KnownBool truth, unsigned depth)
     if (!truth || !leaf(a) || !leaf(b) || !a.isBV() || !b.isBV())
       return All;
     unsigned possible = All;
-    auto restrict = [&](const Ref &condition, unsigned mask) {
+    auto query = [&](Op op, Ref x, Ref y) {
+      // A general truth callback may recognize even a newly built term.
+      // The encoder instead has an identity map plus a separate order graph.
+      if (!truth.orders) {
+        Ref test = rebuild(Node{op, x, y}, x, y, {});
+        return isTrue(test) ? 1 : isFalse(test) ? 0 : truth(test);
+      }
+      if (!x || !y)
+        return -1;
+      if (x == y)
+        return int(op == Op::Eq || op == Op::Ule || op == Op::Sle);
+      if (op != Op::Eq && !bounds.empty())
+        if (int d = order(x, y, op == Op::Ule || op == Op::Sle,
+                          op == Op::Slt || op == Op::Sle); d >= 0)
+          return d;
+      Ref test = memoFind({op, x.id(), y.id(), nullptr, 0, 0});
+      if (!test && op == Op::Eq)
+        test = memoFind({op, y.id(), x.id(), nullptr, 0, 0});
+      if (test)
+        return truth(test);
+      // A comparison absent from the term table has no explicit fact.
+      // Transitive paths and signed limits can still decide it.
+      Node candidate{op, x, y};
+      return orderTruth(truth.orders(), &candidate, known);
+    };
+    auto restrict = [&](Op op, Ref x, Ref y, unsigned mask) {
       if (!decisionBudget)
         return;
       --decisionBudget;
-      int d = isTrue(condition) ? 1 : isFalse(condition) ? 0 : truth(condition);
+      int d = query(op, x, y);
       if (d >= 0)
         possible &= d ? mask : (All ^ mask);
     };
-    auto unsignedOrder = [&](const Ref &x, const Ref &y) {
-      restrict(eq(x, y), Equal);
-      restrict(ult(x, y), ULess);
-      restrict(ule(x, y), ULess | Equal);
-      restrict(ult(y, x), UGreater);
-      restrict(ule(y, x), UGreater | Equal);
+    auto unsignedOrder = [&](Ref x, Ref y) {
+      restrict(Op::Eq, x, y, Equal);
+      restrict(Op::Ult, x, y, ULess);
+      restrict(Op::Ule, x, y, ULess | Equal);
+      restrict(Op::Ult, y, x, UGreater);
+      restrict(Op::Ule, y, x, UGreater | Equal);
     };
     if (n->op == Op::UAddO) {
-      // a + b overflows iff a > ~b. Comparing b with ~a gives
-      // the same unsigned order, including equality at UINT_MAX.
-      unsignedOrder(a, bvnot(b));
-      unsignedOrder(b, bvnot(a));
+      // A complement of a leaf cannot participate in transitive orders.
+      // Without an existing complement there is no direct fact either.
+      auto complement = [&](Ref x) {
+        return truth.orders ? memoFind({Op::BVNot, x.id(), nullptr, nullptr, 0, 0}) : bvnot(x);
+      };
+      unsignedOrder(a, complement(b));
+      unsignedOrder(b, complement(a));
     } else {
       unsignedOrder(a, b);
-      restrict(slt(a, b), SLess);
-      restrict(sle(a, b), SLess | Equal);
-      restrict(slt(b, a), SGreater);
-      restrict(sle(b, a), SGreater | Equal);
+      restrict(Op::Slt, a, b, SLess);
+      restrict(Op::Sle, a, b, SLess | Equal);
+      restrict(Op::Slt, b, a, SGreater);
+      restrict(Op::Sle, b, a, SGreater | Equal);
     }
     return possible ? possible : All;
   };
@@ -5374,7 +5423,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   });
 }
 
-Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, KnownBool truth) {
+Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
 #endif
@@ -5522,7 +5571,7 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, K
 }
 
 Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth, Assumed *memo,
-                    bool keep) {
+                    bool keep, KnownOrders orders) {
   Assumed local;
   if (!keep) {
     assert(!rangeQueryDepth && "assuming would replace an open range query's scratch");
@@ -5530,7 +5579,7 @@ Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth,
   }
   bool outer = inAssuming;
   inAssuming = true;
-  Ref r = assumed(e, known, memo ? *memo : local, budget, truth);
+  Ref r = assumed(e, known, memo ? *memo : local, budget, {truth, orders});
   inAssuming = outer;
   return r;
 }
