@@ -1553,7 +1553,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                std::vector<bool> *baseHolds = nullptr,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
-               bool betweenRetries = false, vereda::walker::FloatProbe *floatProbe = nullptr) {
+               bool betweenRetries = false, vereda::walker::FloatProbe *floatProbe = nullptr,
+               ArrayRef<const BasicBlock *> stepHeaders = {}) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
     if (stop.empty())
@@ -1706,7 +1707,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         incomplete.clear();
         return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
                    candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
-                   std::move(refusal), betweenRetries);
+                   std::move(refusal), betweenRetries, nullptr, stepHeaders);
       }
       return finish(walkUnknown(toString(std::move(e))));
     }
@@ -2041,8 +2042,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         it->second &= verdict.status[i] == Status::Holds;
       }
     }
-    for (auto [header, holds] : discharged)
-      if (holds)
+    // Only a separate step can retire. A nested loop may finish in this
+    // prefix, but its candidates are checked by the enclosing transition.
+    // Solving them here cannot supply evidence to any retired step.
+    for (const auto *header : stepHeaders)
+      if (auto it = discharged.find(header); it != discharged.end() && it->second)
         finishedLoops->push_back(header);
   }
 
@@ -2947,7 +2951,8 @@ static int run(int argc, char **argv) {
                       sequentialInduction ? &finishedLoops : nullptr,
                       sequentialInduction ? &candidates : nullptr,
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      sequentialInduction ? &finiteBase : nullptr); r != BoundTooSmall)
+                      sequentialInduction ? &finiteBase : nullptr, {}, false, nullptr, stepHeaders);
+          r != BoundTooSmall)
         return r;
       baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
       walked = k;
@@ -3132,7 +3137,8 @@ static int run(int argc, char **argv) {
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, moduleCache, next, nullptr, &unwindsAt, &retained, &latestFinished,
                         &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
-                        /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact);
+                        /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact,
+                        nullptr, stepHeaders);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;
