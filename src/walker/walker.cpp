@@ -2753,16 +2753,70 @@ public:
     for (const auto &e : events.events)
       if (e.memory && (e.kind == Event::Write || e.kind == Event::RMW))
         writes.push_back(&e);
+    // The address is an object/offset pair. A constant address can alias
+    // its own bucket, a symbolic offset on the same object, or any write
+    // with a symbolic owner. Keep the original event order in every list.
+    struct ObjectWrites {
+      SmallVector<size_t, 4> all, symbolic;
+    };
+    DenseMap<const void *, ObjectWrites> byObject;
+    DenseMap<const void *, SmallVector<size_t, 1>> exact;
+    SmallVector<size_t, 4> unknown;
+    for (size_t i = 0; i < writes.size(); ++i) {
+      Term address = writes[i]->object, owner = mem.object(address);
+      if (!t.constant(owner)) {
+        unknown.push_back(i);
+        continue;
+      }
+      auto &bucket = byObject[owner.id()];
+      bucket.all.push_back(i);
+      if (t.constant(address))
+        exact[address.id()].push_back(i);
+      else
+        bucket.symbolic.push_back(i);
+    }
+    auto candidates = [&](Term address, auto visit) {
+      Term owner = mem.object(address);
+      if (!t.constant(owner)) {
+        for (size_t i = 0; i < writes.size(); ++i)
+          visit(i);
+        return;
+      }
+      ArrayRef<size_t> lists[3] = {{}, {}, unknown};
+      if (auto it = byObject.find(owner.id()); it != byObject.end()) {
+        if (t.constant(address)) {
+          if (auto at = exact.find(address.id()); at != exact.end())
+            lists[0] = at->second;
+          lists[1] = it->second.symbolic;
+        } else
+          lists[0] = it->second.all;
+      }
+      // These lists are disjoint. Merge them to keep the same masking
+      // order and the same nested byte choices as a full scan.
+      for (;;) {
+        ArrayRef<size_t> *next = nullptr;
+        for (auto &list : lists)
+          if (!list.empty() && (!next || list.front() < next->front()))
+            next = &list;
+        if (!next)
+          return;
+        visit(next->front());
+        *next = next->drop_front();
+      }
+    };
+
     std::vector<FinalByte> bytes;
+    bytes.reserve(writes.size());
     for (const Event *w : writes) {
       Term last = w->guard;
-      for (const Event *other : writes) {
-        if (other->clock == w->clock) continue;
+      candidates(w->object, [&](size_t i) {
+        const Event *other = writes[i];
+        if (other->clock == w->clock) return;
         Term alias = t.eq(w->object, other->object);
-        if (t.isFalse(alias)) continue;
+        if (t.isFalse(alias)) return;
         Term later = t.land(other->guard, t.ult(w->clock, other->clock));
         last = t.land(last, t.lnot(t.land(alias, later)));
-      }
+      });
       bytes.push_back({w->object, w->value, last});
     }
     // A pointer store is a single SC instruction. All its bytes share
@@ -2798,22 +2852,28 @@ public:
     // A foreign write may have replaced the pointer in the owner's frame.
     auto *ty = PointerType::get(threadMain->getContext(), 0);
     auto sharedRoots = [&](Term base, Type *type, Term live) {
-      if (none_of(bytes, [&](const FinalByte &b) {
-            return !t.isFalse(t.eq(mem.object(base), mem.object(b.address)));
-          })) return;
+      Term owner = mem.object(base);
+      auto touches = [&](Term at) { return !t.isFalse(t.eq(owner, mem.object(at))); };
+      if (t.constant(owner)) {
+        if (!byObject.contains(owner.id()) &&
+            none_of(unknown, [&](size_t i) { return touches(bytes[i].address); }))
+          return;
+      } else if (none_of(bytes, [&](const FinalByte &b) { return touches(b.address); }))
+        return;
       for (Term slot : mem.rootSlots(base, type)) {
         memory::State snapshot = threadInitial;
         auto cells = mem.eventBytes(snapshot, slot, mem.pointerBits() / 8);
         Term changed = t.boolean(false);
         for (unsigned i = 0; i < cells.size(); ++i) {
           Term at = mem.advance(slot, t.bv(i, mem.pointerBits()));
-          for (const auto &b : bytes) {
+          candidates(at, [&](size_t j) {
+            const auto &b = bytes[j];
             Term hit = t.land(b.guard, t.eq(at, b.address));
-            if (t.isFalse(hit)) continue;
+            if (t.isFalse(hit)) return;
             changed = t.lor(changed, hit);
             cells[i].data = t.ite(hit, t.extract(b.value, 7, 0), cells[i].data);
             cells[i].prov = t.ite(hit, t.extract(b.value, b.value.width() - 1, 8), cells[i].prov);
-          }
+          });
         }
         if (t.isFalse(changed)) continue;
         mem.eventBytes(snapshot, slot, std::move(cells));
@@ -10789,30 +10849,45 @@ private:
   // bounded by its edge facts. The union therefore lies in this hull on
   // every path reaching the block. Facts refine local simplification only;
   // they must not be asserted without the block's guard.
-  void learnPhiRange(ArrayRef<Arrival> arrivals, unsigned p, Term result) {
-    // With one arrival its facts and value already survive unchanged.
-    if (arrivals.size() == 1 || !result.isBV() || t.constant(result))
+  struct PhiHull {
+    Term result;
+    unsigned index;
+    uint64_t lo = UINT64_MAX, hi = 0;
+  };
+
+  void learnPhiRanges(ArrayRef<Arrival> arrivals, MutableArrayRef<PhiHull> hulls) {
+    // Each arrival has its own immutable facts. Share range queries only
+    // within that arrival, even for the same term on two incoming edges.
+    if (hulls.empty())
       return;
-    std::optional<encode::Terms::Range> hull;
     for (const Arrival &a : arrivals) {
-      auto range = t.range(a.phiValues[p], [&](const Term &x) {
-        return encode::Encoder::known(a.facts, x);
-      });
-      if (!range)
-        return;
-      if (!hull)
-        hull = range;
-      else {
-        hull->lo = std::min(hull->lo, range->lo);
-        hull->hi = std::max(hull->hi, range->hi);
+      t.beginDecideBatch();
+      bool active = false;
+      for (auto &h : hulls) {
+        if (!h.result)
+          continue;
+        auto range = t.rangeReuse(a.phiValues[h.index], [&](const Term &x) {
+          return encode::Encoder::known(a.facts, x);
+        });
+        if (!range) {
+          h.result = {};
+          continue;
+        }
+        h.lo = std::min(h.lo, range->lo);
+        h.hi = std::max(h.hi, range->hi);
+        if (!h.lo && h.hi == APInt::getMaxValue(h.result.width()).getZExtValue())
+          h.result = {}; // no later arrival narrows a full-width hull
+        else
+          active = true;
       }
-      // range() supports at most 64 bits. A full-width interval adds no
-      // fact, and no later arrival narrows it.
-      if (hull->lo == 0 && hull->hi == APInt::getMaxValue(result.width()).getZExtValue())
+      if (!active)
         return;
     }
-    enc.learn(t.land(t.ule(t.bv(hull->lo, result.width()), result),
-                     t.ule(result, t.bv(hull->hi, result.width()))), enc.facts);
+    // Publish in the original PHI order after all incoming queries.
+    for (const auto &h : hulls)
+      if (Term r = h.result)
+        enc.learn(t.land(t.ule(t.bv(h.lo, r.width()), r),
+                         t.ule(r, t.bv(h.hi, r.width()))), enc.facts);
   }
 
   void block(Frame &frame, BasicBlock &bb) {
@@ -10825,6 +10900,7 @@ private:
     enc.facts = common(arrivals);
     memory::State st = exitsWithoutMemory(bb) ? arrivals[0].mem : merged(arrivals, guard);
 
+    SmallVector<PhiHull, 4> hulls;
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
       Term defined;
@@ -10856,10 +10932,12 @@ private:
       if (phi.getType()->isIntegerTy())
         t.polynomialVariable(r);
       // common() cannot transfer bounds between differently named values.
-      learnPhiRange(arrivals, p, r);
+      if (arrivals.size() > 1 && r.isBV() && r.width() <= 64 && !t.constant(r))
+        hulls.push_back({r, p});
       ++p;
     }
 
+    learnPhiRanges(arrivals, hulls);
     walkInstructions(frame, bb.begin(), guard, st);
   }
 
@@ -11369,6 +11447,45 @@ private:
     frame.arrivals[succ].push_back(std::move(a));
   }
 
+  // Case labels do not change when a switch is revisited. Keep targets
+  // in first-edge order and sort only the labels within each target.
+  struct SwitchRun {
+    BasicBlock *dest;
+    ConstantInt *lo, *hi;
+  };
+  struct SwitchPlan {
+    SmallVector<SwitchRun, 2> runs;
+    ConstantInt *lo = nullptr, *hi = nullptr;
+  };
+  DenseMap<const SwitchInst *, SwitchPlan> switches;
+
+  const SwitchPlan &switchPlan(SwitchInst &sw) {
+    auto [it, fresh] = switches.try_emplace(&sw);
+    SwitchPlan &plan = it->second;
+    if (!fresh)
+      return plan;
+    SmallMapVector<BasicBlock *, SmallVector<ConstantInt *, 2>, 4> labels;
+    for (auto c : sw.cases())
+      labels[c.getCaseSuccessor()].push_back(c.getCaseValue());
+    auto less = [](ConstantInt *a, ConstantInt *b) { return a->getValue().ult(b->getValue()); };
+    for (auto &[dest, values] : labels) {
+      llvm::sort(values, less);
+      if (!plan.lo || less(values.front(), plan.lo))
+        plan.lo = values.front();
+      if (!plan.hi || less(plan.hi, values.back()))
+        plan.hi = values.back();
+      for (ConstantInt *v : values) {
+        // i1 is encoded as a Boolean and keeps individual equalities.
+        if (!plan.runs.empty() && plan.runs.back().dest == dest && v->getBitWidth() > 1 &&
+            v->getValue() - plan.runs.back().hi->getValue() == 1)
+          plan.runs.back().hi = v;
+        else
+          plan.runs.push_back({dest, v, v});
+      }
+    }
+    return plan;
+  }
+
   void terminator(Frame &frame, Instruction &term, Term guard, const memory::State &st) {
     BasicBlock *bb = term.getParent();
     if (auto *br = dyn_cast<UncondBrInst>(&term)) {
@@ -11447,22 +11564,36 @@ private:
             if (bb == l->getHeader() || l->isLoopLatch(bb))
               frame.unrolled[l].symbolicControl = true;
           }
+      const auto &plan = switchPlan(*sw);
+      auto matches = [&](ConstantInt *lo, ConstantInt *hi) {
+        if (lo == hi)
+          return enc.assuming(t.eq(cond, enc.value(lo)));
+        // Unsigned modular displacement is in range exactly on [lo, hi].
+        return enc.assuming(t.ule(t.sub(cond, t.bv(lo->getValue())),
+                                  t.bv(hi->getValue() - lo->getValue())));
+      };
+      bool dense = cond.isBV() && plan.lo &&
+                   plan.hi->getValue() - plan.lo->getValue() == sw->getNumCases() - 1;
       Term anyCase = t.boolean(false);
-      MapVector<BasicBlock *, Term> taken; // in case order, for a stable formula
-      for (const auto &c : sw->cases()) {
-        Term eq = enc.assuming(t.eq(cond, enc.value(c.getCaseValue())));
-        if (t.isTrue(eq)) {
-          arrive(frame, bb, c.getCaseSuccessor(), guard, st);
+      MapVector<BasicBlock *, Term> taken;
+      for (const auto &run : plan.runs) {
+        Term hit = matches(run.lo, run.hi);
+        if (t.isTrue(hit)) {
+          arrive(frame, bb, run.dest, guard, st);
           return;
         }
-        if (t.isFalse(eq))
+        if (t.isFalse(hit))
           continue;
-        anyCase = t.lor(anyCase, eq);
-        Term &to = taken[c.getCaseSuccessor()];
-        to = to ? t.lor(to, eq) : eq;
+        if (!dense)
+          anyCase = t.lor(anyCase, hit);
+        Term &to = taken[run.dest];
+        to = to ? t.lor(to, hit) : hit;
       }
+      if (dense)
+        anyCase = matches(plan.lo, plan.hi);
+      Term fallback = enc.assuming(t.lnot(anyCase));
       Term &d = taken[sw->getDefaultDest()];
-      d = d ? t.lor(d, t.lnot(anyCase)) : t.lnot(anyCase);
+      d = d ? t.lor(d, fallback) : fallback;
       for (auto &[succ, to] : taken)
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {

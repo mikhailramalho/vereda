@@ -524,6 +524,15 @@ public:
   // Reuse scratch ranges across multiple decide queries under the same known
   // callback: call beginDecideBatch() once before the batch, then decideReuse().
   void beginDecideBatch() { clearScratch(); }
+  // As with decideReuse, every query in the batch uses the same facts.
+  std::optional<Range> rangeReuse(const Ref &e, Known known) {
+    resetKnownBudgets();
+    auto r = rangeOf(e, known);
+    // Budget exhaustion may have cached path-independent fallbacks.
+    if (!knownBudget.nodes || !knownBudget.ites)
+      clearScratch();
+    return r;
+  }
   int decideReuse(const Ref &cmp, Known known, KnownBool truth = {});
   // Calls set(x, b) for each term x that cond being true, or false when
   // !holds, bounds tighter than its range under known: x on one side of a
