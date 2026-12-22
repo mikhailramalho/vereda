@@ -30,9 +30,13 @@ if(TARGET libvereda)
   target_link_libraries(vereda-low-bits PRIVATE libvereda)
   add_test(NAME vereda/low_bits COMMAND vereda-low-bits)
   set_tests_properties(vereda/low_bits PROPERTIES LABELS vereda TIMEOUT 60)
-  add_test(NAME vereda/sc_native COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/sc_native.py"
-    "${LLVM_TOOLS_BINARY_DIR}/clang")
-  set_tests_properties(vereda/sc_native PROPERTIES LABELS vereda TIMEOUT 240)
+  set(sc_native_groups 6)
+  foreach(group RANGE 1 ${sc_native_groups})
+    add_test(NAME vereda/sc_native_${group} COMMAND python3 -u
+      "${CMAKE_CURRENT_SOURCE_DIR}/sc_native.py" "${LLVM_TOOLS_BINARY_DIR}/clang"
+      --group ${group} ${sc_native_groups})
+    set_tests_properties(vereda/sc_native_${group} PROPERTIES LABELS vereda TIMEOUT 240)
+  endforeach()
   add_executable(vereda-source-congruences source_congruences.cpp)
   target_link_libraries(vereda-source-congruences PRIVATE libvereda)
   add_test(NAME vereda/source_congruences COMMAND vereda-source-congruences)
