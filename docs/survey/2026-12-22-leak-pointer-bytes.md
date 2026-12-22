@@ -20,8 +20,11 @@ already scans as a stack root; it now gives the variable a null register value.
 global or local (#1018), so a pointer copied into a char array, a struct's
 byte field or a union member was no root at all, a wrong leak at main's
 return. Each root's other pointer-aligned words now count too when all their
-bytes carry the provenance of one heap object. A flipped or missing byte has
-integer provenance, so that word no longer counts.
+bytes carry the provenance of one heap object x and the address they form, in
+order, lies in x (an interior pointer counts, as for LeakSanitizer). A flipped
+or missing byte has integer provenance; swapped or shifted bytes of the pointer
+keep x's provenance but form another address. Either way the word no longer
+counts. Provenance alone was not enough: a review found the swapped copy.
 
 ## Results
 
@@ -36,6 +39,7 @@ Both widths, valid-memsafety:
 | struct byte field | FAILED (wrong) | SUCCESSFUL |
 | union byte member | FAILED (wrong) | SUCCESSFUL |
 | copy skipping a byte | FAILED | FAILED |
+| bytes 0 and 1 swapped, or rotated by one | FAILED | FAILED |
 | pointer in a global `uintptr_t` | FAILED (wrong) | FAILED (wrong), #2440 |
 
 Five tests written for the declared-slot rule of #1018 now expect

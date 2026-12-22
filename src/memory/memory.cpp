@@ -2407,18 +2407,24 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           }
       });
       // As LeakSanitizer, any other aligned word of the root holds a
-      // pointer when its bytes rebuild one: every byte has that pointer's
-      // provenance, whatever the declared type of the storage.
+      // pointer to x, whatever the declared type of the storage, when every
+      // byte has x's provenance and the address the bytes form, in order,
+      // lies in x. Reordered or shifted bytes of a pointer form another
+      // address.
       uint64_t step = dl.getPointerABIAlignment(0).value();
       for (uint64_t off = 0; !targets.empty() && n <= size->getZExtValue() - off; off += step) {
         if (seen.contains(off))
           continue;
         SmallVector<Term, 8> provs;
-        for (uint64_t i = 0; i < n; ++i)
-          provs.push_back(
-              readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits))).prov);
+        Term bits;
+        for (uint64_t i = 0; i < n; ++i) {
+          State::Cell c = readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits)));
+          provs.push_back(c.prov);
+          bits = bits ? t.concat(c.data, bits) : c.data;
+        }
         for (uint64_t x : targets) {
-          Term cond = t.boolean(true);
+          Term at = t.sub(bits, base(t.bv(x, ObjBits)));
+          Term cond = t.lor(t.eq(at, t.bv(0, ptrBits)), t.ult(at, objects[x].size));
           for (Term prov : provs)
             cond = t.land(cond, t.eq(prov, t.bv(x, ObjBits)));
           if (t.isFalse(cond))
