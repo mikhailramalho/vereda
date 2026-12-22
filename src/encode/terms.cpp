@@ -1964,8 +1964,15 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
-    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
-    if (ca && ca->isAllOnes()) return sub(bv(0, a.width()), b);
+    // Match a negated operand as a factor of -1 before regrouping.
+    if (ca || cb) {
+      const Node *n = node(ca ? b : a);
+      if (n && n->op == Op::Sub && constant(n->a) && constant(n->a)->isZero()) {
+        a = n->b;
+        b = bv(-(ca ? *ca : *cb));
+        continue;
+      }
+    }
     // Multiplication by 2^k + 1 places a second copy k bits above
     // the first. If they cannot overlap, concatenate their surviving
     // bits directly, including any truncation of the upper copy.
@@ -2005,8 +2012,11 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       if (product)
         return sub(bv(0, a.width()), product);
     }
-    if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
-      return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
+    if (regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
+      continue;
+    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
+    if (ca && ca->isAllOnes()) return sub(bv(0, a.width()), b);
+    return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
 }
 
@@ -2909,11 +2919,6 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
-    if (const APInt *k = ca ? ca : cb; k && !k->isZero()) {
-      const Ref &x = ca ? b : a;
-      if (k->countr_zero() < zeros(x) || k->getActiveBits() > unsignedBits(x))
-        return boolean(false);
-    }
     if (!ca && !cb) {
       auto shlMulEqual = [&](const Ref &s, const Ref &m) {
         const Node *ns = node(s), *nm = node(m);
