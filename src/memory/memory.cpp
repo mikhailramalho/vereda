@@ -6877,6 +6877,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   // bytes of object o, indexed by offset if own() gave o its arrays, or
   // (no o) the shared arrays. Each wrap names its lambdas apart: one name
   // and sort is one symbol, so a second wrap would read the first's.
+  Term representative;
   auto wrap = [&](const State::Cell &below, std::optional<uint64_t> o) {
     std::string id = std::to_string(fresh++);
     bool byOffset = o && owned.count(*o);
@@ -6912,6 +6913,11 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                   below.data, [=](const Term &j) { return inRange(j).first; })
         : t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)), name + ("#" + id),
                    def(false), below.data, misses);
+    // With a whole pointer as index, both the range test and the copied
+    // or filled byte are independent of the partition. Offset-indexed
+    // arrays need their own object test. Havoc bytes must stay fresh.
+    if (!byOffset && mode == RangeWrite::Bytes && objs.size() > 1)
+      t.shareWrite(data, representative, [inRange](const Term &j) { return inRange(j).first; });
     State::Cell after{data, below.prov};
     if (!shift && (!from.empty() || t.filledWith(below.prov) != intProv)) {
       after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),

@@ -420,6 +420,9 @@ void Terms::releaseWalkTables() {
   decltype(constArrays)().swap(constArrays);
   decltype(lambdas)().swap(lambdas);
   decltype(preservedArrays)().swap(preservedArrays);
+  decltype(writtenArrays)().swap(writtenArrays);
+  decltype(sharedWrite)().swap(sharedWrite);
+  decltype(inWrite)().swap(inWrite);
   decltype(under)().swap(under);
   decltype(constrained)().swap(constrained);
   decltype(reduced)().swap(reduced);
@@ -1094,6 +1097,11 @@ Ref Terms::make(Node n) {
       add(n.b), add(n.c);
     if (kids.size() > 2)
       kids = {n.b, n.c};
+    if (!kids.empty() && !sharedWrite.empty()) {
+      Ref common = sharedWrite.lookup(kids.front().id());
+      if (common && (kids.size() == 1 || sharedWrite.lookup(kids.back().id()) == common))
+        sharedWrite.try_emplace(r.id(), common);
+    }
     if (!kids.empty())
       under.try_emplace(r.id(), kids.begin(), kids.end());
   }
@@ -3632,8 +3640,23 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       Ref in = l->second.inside(index);
       if (isTrue(in))
         return make({Op::Select, arr, index});
-      Ref old = select(preservedArray(arr), index);
+      Ref old = select(rewriteArray(arr, preservedArrays), index);
       return isFalse(in) ? old : ite(in, make({Op::Select, arr, index}), old);
+    }
+  }
+  // All partitions of one write agree inside its range. Outside, each
+  // keeps its own old bytes. At this index both substitutions commute
+  // with every intervening store or array choice, so only one writer
+  // needs a defining equation even when the read has many candidates.
+  if (auto u = under.find(arr.id());
+      u != under.end() && u->second.size() > 1 && selectDepth < MaxFoldDepth) {
+    if (Ref common = sharedWrite.lookup(arr.id())) {
+      FoldGuard guard(selectDepth);
+      Ref in = inWrite.at(common.id())(index);
+      if (isTrue(in))
+        return select(rewriteArray(arr, writtenArrays), index);
+      Ref old = select(rewriteArray(arr, preservedArrays), index);
+      return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
   }
   bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
@@ -3662,13 +3685,23 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
   return r;
 }
 
-Ref Terms::preservedArray(const Ref &array) {
+void Terms::shareWrite(const Ref &array, Ref &representative, Def inRange) {
+  if (!representative) {
+    representative = array;
+    inWrite.try_emplace(array.id(), std::move(inRange));
+  }
+  sharedWrite.try_emplace(array.id(), representative);
+  writtenArrays.try_emplace(array.id(), representative);
+  preservedArrays.try_emplace(array.id(), lambdas.at(array.id()).below);
+}
+
+Ref Terms::rewriteArray(const Ref &array, llvm::DenseMap<const void *, Ref> &replacements) {
   auto known = [&](const Ref &a) {
-    return preservedArrays.count(a.id()) || !under.count(a.id());
+    return replacements.count(a.id()) || !under.count(a.id());
   };
   auto value = [&](const Ref &a) {
-    auto it = preservedArrays.find(a.id());
-    return it == preservedArrays.end() ? a : it->second;
+    auto it = replacements.find(a.id());
+    return it == replacements.end() ? a : it->second;
   };
   llvm::SmallVector<Ref, 16> work{array};
   while (!work.empty()) {
@@ -3683,7 +3716,7 @@ Ref Terms::preservedArray(const Ref &array) {
         work.push_back(n.a);
         continue;
       }
-      preservedArrays.try_emplace(a.id(), store(value(n.a), n.b, n.c));
+      replacements.try_emplace(a.id(), store(value(n.a), n.b, n.c));
     } else {
       assert(n.op == Op::Ite);
       if (!known(n.b)) {
@@ -3694,7 +3727,7 @@ Ref Terms::preservedArray(const Ref &array) {
         work.push_back(n.c);
         continue;
       }
-      preservedArrays.try_emplace(a.id(), ite(n.a, value(n.b), value(n.c)));
+      replacements.try_emplace(a.id(), ite(n.a, value(n.b), value(n.c)));
     }
     work.pop_back();
   }
