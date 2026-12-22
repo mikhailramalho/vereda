@@ -9801,7 +9801,7 @@ private:
       return enc.bound(i);
     };
     SmallVector<memory::Memory::HeaderRange, 4> ranges;
-    bool fixed = !writes.external && !writes.releases && writes.sites.empty() &&
+    bool fixed = !writes.external && !writes.releases() && writes.sites.empty() &&
                  writes.stackSites.empty() && !opts.uninitCheck;
     for (auto [base, offset, bytes] : writes.ranges) {
       auto p = binding(base);
@@ -9819,7 +9819,7 @@ private:
     SmallVector<Term, 4> slots;
     SmallVector<memory::Memory::HeaderStore, 4> stores;
     for (const auto &assignment : writes.assignments) {
-      if (writes.releases || opts.uninitCheck)
+      if (writes.releases() || opts.uninitCheck)
         roots.push_back(enc.value(assignment.base));
       else
         stores.push_back(headerStore(assignment));
@@ -9907,7 +9907,7 @@ private:
         args.append(values);
         return true;
       };
-      if (!writes.releases && (writes.assignments.empty() || !opts.uninitCheck) &&
+      if (!writes.releases() && (writes.assignments.empty() || !opts.uninitCheck) &&
           llvm::all_of(writes.arguments, collect))
         try {
           closure = mem.loopCallObjects(st, args);
@@ -9927,7 +9927,7 @@ private:
     if (historySites.size() > mem.historyCount())
       historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
-                                   writes.releases, slots, ranges, stores, sources,
+                                   writes.releases(), slots, ranges, stores, sources,
                                    writes.stackSites.size());
     for (const CallBase *site : writes.sites)
       historySites.push_back(site);
@@ -10000,7 +10000,7 @@ private:
     SmallVector<memory::Memory::HeaderStore, 4> assignments;
     if (requireLinkRank) {
       const auto &effects = headerEffects(fi, l);
-      if (!effects.unknown && !effects.external && !effects.releases &&
+      if (!effects.unknown && !effects.external && !effects.releases() &&
           !effects.implicitWrites && effects.roots.empty() && effects.slots.empty() &&
           effects.ranges.empty())
         for (const auto &assignment : effects.assignments)
@@ -11384,10 +11384,61 @@ private:
     return std::make_pair(*size, offset.getZExtValue());
   }
 
-  // The selected loop contributes one heap tag per allocation site.
-  // Require the complete history to come from this cut. Every generation
-  // starts live, and no instruction in this loop or a callee can release
-  // it. This says nothing about allocations after leaving the loop.
+  // The header receives null on entry and a fresh allocation or null on
+  // every backedge. If only the old header value can be released, the
+  // replacement stays live even when it is allocated before the release.
+  // Prove this for the SSA value, never for every generation of its tag.
+  bool liveReplacement(const Instruction &inst, const analysis::HeaderWrites &effects) {
+    const Value *address = getLoadStorePointerOperand(&inst);
+    auto *call = dyn_cast<CallBase>(&inst);
+    if (call)
+      address = call->getArgOperand(0);
+    if (!address || !historicalExtent(address, inductionLoop))
+      return false;
+    APInt offset(mem.pointerBits(), 0);
+    auto *phi = dyn_cast<PHINode>(
+        address->stripAndAccumulateConstantOffsets(mem.layout(), offset, true));
+    auto *header = inductionLoop->getHeader();
+    if (!phi || phi->getParent() != header)
+      return false;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      auto *v = phi->getIncomingValue(i);
+      if (isa<ConstantPointerNull>(v))
+        continue;
+      auto *alloc = dyn_cast<CallBase>(v);
+      if (!inductionLoop->contains(phi->getIncomingBlock(i)) || !alloc ||
+          !effects.sites.contains(alloc))
+        return false;
+    }
+
+    // Stop at the header, where the SSA value changes. Include cycles
+    // through the observation's own block, even for free itself.
+    SmallVector<const BasicBlock *, 8> work;
+    for (auto *release : effects.releaseSites) {
+      auto *f = release->getCalledFunction();
+      if (!inductionLoop->contains(release) || !f || !f->isDeclaration() ||
+          f->getName() != "free" || release->getArgOperand(0) != phi)
+        return false;
+      if (release->getParent() == inst.getParent() && release->comesBefore(&inst))
+        return false;
+      for (auto *next : successors(release->getParent()))
+        work.push_back(next);
+    }
+    SmallPtrSet<const BasicBlock *, 8> seen;
+    while (!work.empty()) {
+      auto *bb = work.pop_back_val();
+      if (bb == header || !inductionLoop->contains(bb) || !seen.insert(bb).second)
+        continue;
+      if (bb == inst.getParent())
+        return false;
+      for (auto *next : successors(bb))
+        work.push_back(next);
+    }
+    return true;
+  }
+
+  // With no releases the entire history stays live. Otherwise require
+  // an individual proof for the pointer observed by this instruction.
   bool liveHistory(const Instruction &inst) {
     if (!inductionLoop || !inductionLoop->contains(&inst) || !mem.hasHistory() ||
         opts.property != Property::ValidMemSafety || threads || opts.sequentialThreadPrefix ||
@@ -11395,9 +11446,21 @@ private:
       return false;
     auto &fi = info(*inductionLoop->getHeader()->getParent());
     const auto &effects = headerEffects(fi, inductionLoop);
-    return !effects.external && !effects.releases && effects.stackSites.empty() &&
+    return !effects.external && effects.stackSites.empty() &&
            effects.sites.size() == mem.historyCount() &&
-           llvm::equal(historySites, effects.sites);
+           llvm::equal(historySites, effects.sites) &&
+           (!effects.releases() || liveReplacement(inst, effects));
+  }
+
+  // Free observes the base itself. A derived address with a nonzero
+  // displacement is never justified by the lifetime proof.
+  bool liveHeaderBase(const CallBase &call) {
+    if (!inductionLoop || call.arg_size() != 1 || call.hasOperandBundles() ||
+        call.isByValArgument(0))
+      return false;
+    auto *phi = dyn_cast<PHINode>(call.getArgOperand(0));
+    return phi && phi->getParent() == inductionLoop->getHeader() && liveHistory(call) &&
+           historicalExtent(phi, inductionLoop).has_value();
   }
 
   bool coversHistory(Instruction &inst) {
@@ -11420,6 +11483,8 @@ private:
         if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
             !call->getArgOperand(0)->getType()->isPointerTy())
           return false;
+        if (fn->getName() == "free" || fn->getName() == "__vereda_check_free")
+          return liveHeaderBase(*call);
         if (fn->getName() == "__vereda_check_deref")
           return liveHistory(inst);
         if (fn->getName() == "__vereda_object_size" || fn->getName() == "__vereda_check_access")
@@ -16845,6 +16910,9 @@ private:
                               opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
+      // A certified header value is either null or a live heap base.
+      if (opts.induction && liveHeaderBase(c))
+        bad.integer = bad.nonHeap = bad.offset = bad.dead = t.boolean(false);
       std::tuple<Term, const char *, checks::Property> reasons[] = {
           {bad.integer, "dereference failure: invalid pointer freed",
            checks::Property::InvalidFree},

@@ -48,7 +48,9 @@ struct HeaderWrites {
   };
   llvm::SmallVector<Range, 4> ranges;
   bool unknown = false;
-  bool releases = false;
+  // Includes realloc declarations and releases in transitively called bodies.
+  llvm::SmallSetVector<const llvm::CallBase *, 2> releaseSites;
+  bool releases() const { return !releaseSites.empty(); }
   bool external = false;
   // Opaque calls may change the library locale unless their contract excludes
   // it.
