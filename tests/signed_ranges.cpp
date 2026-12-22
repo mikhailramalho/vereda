@@ -756,6 +756,16 @@ int main() {
     innerReads = outerReads = 0;
     assert(t.decide(t.smulo(nested, t.bv(300000000, 32)), counts) == -1);
     assert(innerReads == 1 && outerReads == 1);
+    // Both operands schedule the same suspended read. Its second visit
+    // must use the completed range without consuming another read frame.
+    Term square = t.mul(nested, nested);
+    innerReads = outerReads = 0;
+    hull = t.range(square, counts);
+    assert(hull && hull->lo == 9 && hull->hi == 64);
+    assert(innerReads == 1 && outerReads == 1);
+    innerReads = outerReads = 0;
+    assert(t.decide(t.smulo(square, t.bv(40000000, 32)), counts) == -1);
+    assert(innerReads == 1 && outerReads == 1);
     innerReads = 0;
     assert(!t.range(t.select(partial, ri), counts));
     assert(innerReads == 1);

@@ -12,7 +12,6 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 
-#include <cctype>
 #include <limits>
 #include <map>
 #include <optional>
@@ -41,29 +40,6 @@ struct Access {
   bool write, atomic;
   Protection protection;
 };
-
-bool isSafePrintf(const CallInst &c, StringRef name) {
-  if (name == "puts" || name == "putchar")
-    return true;
-  if (name != "printf" || c.arg_empty())
-    return false;
-  StringRef fmt;
-  if (!getConstantStringInfo(c.getArgOperand(0), fmt))
-    return false;
-  for (size_t i = 0; i < fmt.size(); ++i) {
-    if (fmt[i] != '%')
-      continue;
-    ++i;
-    while (i < fmt.size() && !std::isalpha(static_cast<unsigned char>(fmt[i])) && fmt[i] != '%')
-      ++i;
-    while (i < fmt.size() &&
-           is_contained<char>({'h', 'l', 'j', 'z', 't', 'L'}, fmt[i]))
-      ++i;
-    if (i < fmt.size() && fmt[i] == 'n')
-      return false;
-  }
-  return true;
-}
 
 class Proof {
   Function &entry;
@@ -244,7 +220,7 @@ class Proof {
     StringRef name = fn->getName();
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
-        !(library && (name == "pthread_mutex_init" || isSafePrintf(c, name) ||
+        !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
                       name == "malloc" || name == "calloc" || name == "aligned_alloc" ||
                       name == "valloc" || name == "free" || name == "sleep" ||
                       name == "usleep" || name == "sched_yield")))
@@ -347,7 +323,7 @@ class Proof {
     if (name == "free" && c.arg_size() == 1)
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
                     false);
-    if (isSafePrintf(c, name)) {
+    if (ir::outputWithoutCountStore(c, name)) {
       for (unsigned i = (name == "printf" ? 1u : 0u); i < c.arg_size(); ++i)
         if (c.getArgOperand(i)->getType()->isPointerTy())
           if (!record(spawn, outer ? outer : &c, state, c.getArgOperand(i), std::nullopt, false,

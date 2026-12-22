@@ -295,6 +295,27 @@ int main() {
       assert(t.isFalse(enc.assuming(t.eq(x, t.bv(n, 32)))));
   enc.facts = {};
 
+  // Normalizing a comparison against a constant moves its exclusion
+  // onto the input. Carry it across distinct wrapping bijections in both
+  // directions, without excluding the adjacent feasible value.
+  Term lhs = t.bvxor(t.sub(t.bv(11, 32), a), t.bv(0x55, 32));
+  Term rhs = t.bvnot(t.sub(b, t.bv(9, 32)));
+  Term equal = t.eq(lhs, rhs);
+  Term notL = t.lnot(t.eq(lhs, t.bv(13, 32)));
+  Term notR = t.lnot(t.eq(rhs, t.bv(17, 32)));
+  for (Term fact : {notL, notR, equal})
+    enc.learn(fact, enc.facts);
+  for (Term side : {lhs, rhs})
+    for (unsigned n : {13, 17, 18}) {
+      Term eq = t.eq(side, t.bv(n, 32));
+      bool excluded = n != 18;
+      assert(t.isFalse(enc.assuming(eq)) == excluded);
+      auto result = (*solver)->checkSatAssuming(
+          {t.solverTerm(notL), t.solverTerm(notR), t.solverTerm(equal), t.solverTerm(eq)});
+      assert(result == (excluded ? camada::CheckResult::UNSAT : camada::CheckResult::SAT));
+    }
+  enc.facts = {};
+
   enc.learn(p, enc.facts);
   auto parent = enc.facts;
   enc.learn(q, enc.facts);

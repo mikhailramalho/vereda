@@ -1141,6 +1141,30 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   }
 }
 
+static bool counterWidth(const PHINode &phi) {
+  auto *ty = dyn_cast<IntegerType>(phi.getType());
+  return ty && ty->getBitWidth() >= 8 && ty->getBitWidth() <= 64;
+}
+
+// Both proposals need one element per index at a loop-invariant base.
+// Only the pointwise prefix proof handles a truncated counter.
+static PHINode *storeIndex(Loop &loop, StoreInst &store, bool allowTruncation) {
+  auto *gep = dyn_cast<GetElementPtrInst>(store.getPointerOperand());
+  if (!store.isSimple() || !gep || gep->getNumIndices() != 1 ||
+      !loop.isLoopInvariant(gep->getPointerOperand()))
+    return nullptr;
+  Value *index = gep->getOperand(1);
+  if (isa<SExtInst, ZExtInst>(index) || (allowTruncation && isa<TruncInst>(index)))
+    index = cast<Instruction>(index)->getOperand(0);
+  auto *phi = dyn_cast<PHINode>(index);
+  auto *ty = dyn_cast<IntegerType>(store.getValueOperand()->getType());
+  if (!phi || phi->getParent() != loop.getHeader() || !counterWidth(*phi) || !ty ||
+      ty->getBitWidth() < 8 || ty->getBitWidth() > 64 || !isPowerOf2_32(ty->getBitWidth()) ||
+      gep->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != ty->getBitWidth() / 8)
+    return nullptr;
+  return phi;
+}
+
 // Only propose a single pointwise store indexed by the sole header phi.
 // A conditional store is a proposal too. Preservation has to rule out holes.
 static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
@@ -1148,29 +1172,15 @@ static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
   if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
       !hasSingleElement(header->phis()))
     return;
-  auto &counter = *header->phis().begin();
-  if (!counter.getType()->isIntegerTy() || counter.getType()->getIntegerBitWidth() < 8 ||
-      counter.getType()->getIntegerBitWidth() > 64)
-    return;
   StoreInst *store = nullptr;
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &i : *bb)
       if (auto *w = dyn_cast<StoreInst>(&i)) {
-        if (store || !w->isSimple())
+        if (store)
           return;
         store = w;
       }
-  if (!store || !store->getValueOperand()->getType()->isIntegerTy())
-    return;
-  auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
-  if (!gep || gep->getNumIndices() != 1 || !loop.isLoopInvariant(gep->getPointerOperand()))
-    return;
-  Value *index = gep->getOperand(1);
-  if (isa<TruncInst, SExtInst, ZExtInst>(index))
-    index = cast<Instruction>(index)->getOperand(0);
-  unsigned bits = store->getValueOperand()->getType()->getIntegerBitWidth();
-  if (index != &counter || bits < 8 || bits > 64 || !isPowerOf2_32(bits) ||
-      header->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != bits / 8)
+  if (!store || !storeIndex(loop, *store, /*allowTruncation=*/true))
     return;
   Candidate c{header, {}, {}};
   c.prefixStore = store;
@@ -1187,25 +1197,10 @@ static void predicateCounts(Loop &loop, std::vector<Candidate> &out) {
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &inst : *bb) {
       auto *store = dyn_cast<StoreInst>(&inst);
-      if (!store || !store->isSimple()) continue;
-      auto *gep = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
-      if (!gep || gep->getNumIndices() != 1 ||
-          !loop.isLoopInvariant(gep->getPointerOperand())) continue;
-      Value *index = gep->getOperand(1);
-      if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
-      auto *phi = dyn_cast<PHINode>(index);
-      auto *ty = dyn_cast<IntegerType>(store->getValueOperand()->getType());
-      if (!phi || phi->getParent() != loop.getHeader() ||
-          !phi->getType()->isIntegerTy() || phi->getType()->getIntegerBitWidth() < 8 ||
-          phi->getType()->getIntegerBitWidth() > 64 || !ty ||
-          ty->getBitWidth() < 8 || ty->getBitWidth() > 64 ||
-          !isPowerOf2_32(ty->getBitWidth()) ||
-          gep->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != ty->getBitWidth()/8)
-        continue;
+      auto *phi = store ? storeIndex(loop, *store, /*allowTruncation=*/false) : nullptr;
+      if (!phi) continue;
       for (PHINode &count : loop.getHeader()->phis()) {
-        if (&count == phi || !count.getType()->isIntegerTy() ||
-            count.getType()->getIntegerBitWidth() < 8 ||
-            count.getType()->getIntegerBitWidth() > 64) continue;
+        if (&count == phi || !counterWidth(count)) continue;
         Candidate c{loop.getHeader(), {}, {}};
         c.prefixStore = store;
         c.predicateIndex = phi;

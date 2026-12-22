@@ -17,6 +17,7 @@
 #include "ir/source.h"
 #include "util/log.h"
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdlib>
 #include <functional>
@@ -87,6 +88,17 @@ Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) 
     work.pop_back();
   }
   return results.lookup(value.id());
+}
+
+// Both the live step and a saved base visit test the same modular sum.
+// The latter validates widths before using the recorded terms.
+Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) {
+  if (c.modulus)
+    sum = t.urem(sum, t.bv(*c.modulus));
+  Term in = t.boolean(false);
+  for (const ConstantRange &r : c.allowed)
+    in = t.lor(in, candidateInRange(t, sum, r));
+  return in;
 }
 
 // Per-function CFG facts, computed once.
@@ -2943,7 +2955,8 @@ public:
 
     // Accesses are appended in event order. Every marker and byte of
     // one operation has the same preceding distinct clock.
-    struct AccessInfo { Term object, startClock; };
+    struct AccessInfo { Term object, offset, startClock; };
+    uint64_t widest = 1;
     std::vector<AccessInfo> info;
     info.reserve(accesses.size());
     size_t next = 0;
@@ -2958,15 +2971,36 @@ public:
           start = log[next - 1].clock;
         ++next;
       }
-      info.push_back({mem.object(access.pointer), start});
+      info.push_back({mem.object(access.pointer), mem.offset(access.pointer), start});
+      widest = std::max(widest, access.bytes);
     }
 
-    // The ledger collects each thread in a contiguous run. Index completed
-    // runs only. A symbolic object can alias any preceding object. For a
-    // constant object merge its own bucket with all symbolic accesses in
-    // collection order so the first reported pair stays the same.
-    DenseMap<uint64_t, SmallVector<size_t, 4>> objects;
-    SmallVector<size_t, 4> symbolic, merged;
+    // An access fits in at most two adjacent cells if the cell size is
+    // the next power of two at least as large as the widest access. Align
+    // the endpoints modulo the pointer width so wrapping is adjacent too.
+    // Object and offset are independent: even a symbolic object can have
+    // a fixed offset. Keep unknowns in each index as unconditional matches.
+    unsigned shift = std::bit_width(widest - 1);
+    uint64_t mask = shift >= 64 ? 0 : (UINT64_MAX << shift);
+    mask &= UINT64_MAX >> (64 - mem.pointerBits());
+    auto cells = [&](size_t i) -> std::optional<std::pair<uint64_t, uint64_t>> {
+      const auto *offset = t.constant(info[i].offset);
+      if (!offset || !accesses[i].bytes)
+        return std::nullopt;
+      uint64_t x = offset->getZExtValue();
+      return std::pair{x & mask, (x + accesses[i].bytes - 1) & mask};
+    };
+    using Bucket = SmallVector<size_t, 4>;
+    using Index = DenseMap<uint64_t, Bucket>;
+    Index objects, offsets;
+    Bucket unknownObject, unknownOffset;
+    auto lookup = [](const Index &index, uint64_t key) -> ArrayRef<size_t> {
+      auto it = index.find(key);
+      return it == index.end() ? ArrayRef<size_t>() : ArrayRef<size_t>(it->second);
+    };
+
+    // Only index completed thread runs. Pick the smaller candidate list,
+    // merging in ledger order to retain the first race and property IDs.
     size_t first = 0;
     for (size_t i = 0; i < accesses.size(); ++i) {
       const auto &a = accesses[i];
@@ -2976,29 +3010,52 @@ public:
           if (const auto *id = t.constant(info[first].object))
             objects[id->getZExtValue()].push_back(first);
           else
-            symbolic.push_back(first);
+            unknownObject.push_back(first);
+          if (auto span = cells(first)) {
+            offsets[span->first].push_back(first);
+            if (span->first != span->second)
+              offsets[span->second].push_back(first);
+          } else {
+            unknownOffset.push_back(first);
+          }
         }
 
       if (!first)
         continue;
-      const auto *id = t.constant(info[i].object);
-      ArrayRef<size_t> candidates;
-      if (id) {
-        auto it = objects.find(id->getZExtValue());
-        if (it == objects.end())
-          candidates = symbolic;
-        else if (symbolic.empty())
-          candidates = it->second;
-        else {
-          merged.clear();
-          const auto &same = it->second;
-          std::merge(same.begin(), same.end(), symbolic.begin(), symbolic.end(),
-                     std::back_inserter(merged));
-          candidates = merged;
+      ArrayRef<size_t> left, right, unknown;
+      size_t count = first;
+      if (const auto *id = t.constant(info[i].object)) {
+        left = lookup(objects, id->getZExtValue());
+        unknown = unknownObject;
+        count = left.size() + unknown.size();
+      }
+      if (auto span = cells(i); span && count > unknownOffset.size()) {
+        auto lo = lookup(offsets, span->first);
+        ArrayRef<size_t> hi;
+        if (span->first != span->second)
+          hi = lookup(offsets, span->second);
+        size_t total = lo.size() + hi.size() + unknownOffset.size();
+        if (total < count) {
+          left = lo;
+          right = hi;
+          unknown = unknownOffset;
+          count = total;
         }
       }
-      for (size_t k = 0, end = id ? candidates.size() : first; k < end; ++k) {
-        size_t j = id ? candidates[k] : k;
+      // A pair spanning both cells occurs in both ordered lists.
+      auto front = [first](ArrayRef<size_t> list) { return list.empty() ? first : list.front(); };
+      for (size_t k = 0; k < count;) {
+        size_t j = k;
+        if (count == first) {
+          ++k;
+        } else {
+          j = std::min({front(left), front(right), front(unknown)});
+          for (auto *list : {&left, &right, &unknown})
+            if (front(*list) == j) {
+              *list = list->drop_front();
+              ++k;
+            }
+        }
         const auto &b = accesses[j];
         unsigned earlier = log[b.event].thread;
         if (later == earlier || (!a.write && !b.write)) continue;
@@ -3014,7 +3071,7 @@ public:
           continue;
         Term alias = t.eq(info[i].object, info[j].object);
         if (t.isFalse(alias)) continue;
-        Term x = mem.offset(a.pointer), y = mem.offset(b.pointer);
+        Term x = info[i].offset, y = info[j].offset;
         unsigned w = x.width();
         Term overlap;
         if (a.bytes == 1 && b.bytes == 1) {
@@ -4381,6 +4438,81 @@ private:
     }
   }
 
+  // Follow one use at a time. A value used as both an argument and a
+  // bundle operand must pass both checks, as must repeated arguments.
+  struct ValueFlow {
+    SmallVector<const Value *, 8> pending;
+    SmallPtrSet<const Value *, 16> seen;
+
+    explicit ValueFlow(const Value *root) { push(root); }
+    void push(const Value *v) {
+      if (seen.insert(v).second)
+        pending.push_back(v);
+    }
+    const Value *next() { return pending.empty() ? nullptr : pending.pop_back_val(); }
+
+    enum Kind { Integer, Pointer };
+    bool argument(const CallBase &call, const Use &use, Kind kind) {
+      if (!call.isArgOperand(&use))
+        return false;
+      const Function *callee = ir::calledFunction(call);
+      unsigned i = call.getArgOperandNo(&use);
+      if (!callee || callee->isDeclaration() || i >= callee->arg_size())
+        return false;
+      if (kind == Pointer && (call.paramHasAttr(i, Attribute::ByVal) ||
+                              call.paramHasAttr(i, Attribute::InAlloca)))
+        return false;
+      push(callee->getArg(i));
+      return true;
+    }
+
+    // An indirect use prevents a complete list. Keep any direct callers
+    // already queued for policies that continue after an escape.
+    bool callers(const ReturnInst &ret) {
+      const Function *f = ret.getFunction();
+      for (const Use &use : f->uses()) {
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
+          return false;
+        push(call);
+      }
+      return true;
+    }
+  };
+
+  static bool pointerExpression(const ConstantExpr &ce) {
+    return isa<GEPOperator>(ce) || ce.getOpcode() == Instruction::BitCast ||
+           ce.getOpcode() == Instruction::AddrSpaceCast;
+  }
+
+  struct PointerTracker : CaptureTracker {
+    ValueFlow flow;
+    bool found = false;
+    explicit PointerTracker(const Value *root) : flow(root) {}
+    void tooManyUses() override { found = true; }
+    bool run() {
+      while (const Value *v = flow.next()) {
+        PointerMayBeCaptured(v, this, MaxCaptureUses);
+        if (found)
+          break;
+      }
+      return found;
+    }
+
+    bool forward(const Use &use) {
+      const User *user = use.getUser();
+      if (auto *ce = dyn_cast<ConstantExpr>(user); ce && pointerExpression(*ce)) {
+        flow.push(ce);
+        return true;
+      }
+      if (auto *call = dyn_cast<CallBase>(user))
+        return flow.argument(*call, use, ValueFlow::Pointer);
+      if (auto *ret = dyn_cast<ReturnInst>(user))
+        return flow.callers(*ret);
+      return false;
+    }
+  };
+
   bool exposed(const Value *v) {
     // The library can obtain errno through its own accessor, even when the
     // program never calls __errno_location or otherwise exposes its address.
@@ -4412,10 +4544,10 @@ private:
         at = next;
       }
     }
-    struct Tracker : CaptureTracker {
+    struct Tracker : PointerTracker {
       bool local, tls;
-      bool exposed = false;
-      explicit Tracker(bool local, bool tls) : local(local), tls(tls) {}
+      Tracker(const Value *v, bool tls)
+          : PointerTracker(v), local(isa<AllocaInst>(v)), tls(tls) {}
       bool shouldExplore(const Use *u) override {
         // Threaded IR marks observations volatile. An atomic access through
         // a TLS pointer is still private, but storing the pointer can publish it.
@@ -4428,56 +4560,20 @@ private:
         }
         return !local || !analysis::volatileAddressUse(u);
       }
-      SmallVector<const Value *, 8> work;
-      SmallPtrSet<const Value *, 16> seen;
-      void tooManyUses() override { exposed = true; }
       Action captured(const Use *u, UseCaptureInfo ci) override {
-        auto *ce = dyn_cast<ConstantExpr>(u->getUser());
-        if (ce && (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-                   ce->getOpcode() == Instruction::AddrSpaceCast)) {
-          work.push_back(ce);
+        if (forward(*u) || integerDifference(u->getUser()))
           return ContinueIgnoringReturn;
-        }
-        if (integerDifference(u->getUser()))
-          return ContinueIgnoringReturn;
-        if (auto *call = dyn_cast<CallBase>(u->getUser());
-            call && call->isArgOperand(u)) {
-          const Function *f = ir::calledFunction(*call);
-          unsigned i = call->getArgOperandNo(u);
-          if (f && !f->isDeclaration() && i < f->arg_size() &&
-              !call->paramHasAttr(i, Attribute::ByVal) &&
-              !call->paramHasAttr(i, Attribute::InAlloca)) {
-            work.push_back(f->getArg(i));
-            return ContinueIgnoringReturn;
-          }
-        }
-        if (auto *ret = dyn_cast<ReturnInst>(u->getUser())) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-              exposed = true;
-              return Stop;
-            }
-            work.push_back(call);
-          }
-          return ContinueIgnoringReturn;
-        }
-        exposed = !isa<Instruction>(u->getUser()) || !capturesAddressIsNullOnly(ci.UseCC);
-        return exposed ? Stop : Continue;
+        // A return that could not be followed has an indirect caller.
+        found = isa<ReturnInst>(u->getUser()) || !isa<Instruction>(u->getUser()) ||
+                !capturesAddressIsNullOnly(ci.UseCC);
+        return found ? Stop : Continue;
       }
     };
     auto [it, inserted] = statics.exposes.try_emplace(v, true);
     if (inserted) {
       auto *global = dyn_cast<GlobalVariable>(v);
-      Tracker tracker(isa<AllocaInst>(v), threads && global && global->isThreadLocal());
-      tracker.work.push_back(v);
-      while (!tracker.work.empty() && !tracker.exposed) {
-        const Value *p = tracker.work.pop_back_val();
-        if (tracker.seen.insert(p).second)
-          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
-      }
-      it->second = tracker.exposed;
+      Tracker tracker(v, threads && global && global->isThreadLocal());
+      it->second = tracker.run();
     }
     return it->second;
   }
@@ -4984,27 +5080,21 @@ private:
   bool observedUnattributed() const { return statics.observation->indirect; }
   bool observed(const Value *v) {
     const ObservationFacts &facts = *statics.observation;
-    struct Tracker : CaptureTracker {
+    struct Tracker : PointerTracker {
       Walk &walk;
-      bool observed = false, escaped = false;
-      SmallVector<const Value *, 8> work;
-      SmallPtrSet<const Value *, 16> seen;
-      explicit Tracker(Walk &walk) : walk(walk) {}
-      void tooManyUses() override { observed = true; }
+      bool escaped = false;
+      Tracker(const Value *v, Walk &walk) : PointerTracker(v), walk(walk) {}
       Action captured(const Use *u, UseCaptureInfo) override {
         const User *user = u->getUser();
         if (auto *inst = dyn_cast<Instruction>(user);
             inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
           return Continue;
+        if (forward(*u))
+          return ContinueIgnoringReturn;
         if (auto *ce = dyn_cast<ConstantExpr>(user)) {
-          if (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-              ce->getOpcode() == Instruction::AddrSpaceCast) {
-            work.push_back(ce);
-            return ContinueIgnoringReturn;
-          }
           if (ce->getOpcode() == Instruction::PtrToInt) {
-            observed = !walk.unobservedAddress(ce);
-            return observed ? Stop : Continue;
+            found = !walk.unobservedAddress(ce);
+            return found ? Stop : Continue;
           }
           escaped = true;
           return Continue;
@@ -5013,40 +5103,16 @@ private:
         if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
           return Continue;
         if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
-          observed = !walk.unobservedAddress(cast);
-          return observed ? Stop : Continue;
+          found = !walk.unobservedAddress(cast);
+          return found ? Stop : Continue;
         }
         if (auto *cmp = dyn_cast<ICmpInst>(user)) {
-          observed = walk.comparesObjects(cmp);
-          return observed ? Stop : Continue;
+          found = walk.comparesObjects(cmp);
+          return found ? Stop : Continue;
         }
-        if (auto *call = dyn_cast<CallBase>(user)) {
-          if (call->isInlineAsm()) {
-            observed = true;
-            return Stop;
-          }
-          const Function *f = ir::calledFunction(*call);
-          if (call->isArgOperand(u)) {
-            unsigned i = call->getArgOperandNo(u);
-            if (f && !f->isDeclaration() && i < f->arg_size() &&
-                !call->paramHasAttr(i, Attribute::ByVal) &&
-                !call->paramHasAttr(i, Attribute::InAlloca)) {
-              work.push_back(f->getArg(i));
-              return ContinueIgnoringReturn;
-            }
-          }
-        }
-        if (auto *ret = dyn_cast<ReturnInst>(user)) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-              escaped = true;
-              return Continue;
-            }
-            work.push_back(call);
-          }
-          return ContinueIgnoringReturn;
+        if (auto *call = dyn_cast<CallBase>(user); call && call->isInlineAsm()) {
+          found = true;
+          return Stop;
         }
         escaped = true;
         return Continue;
@@ -5054,14 +5120,8 @@ private:
     };
     auto [it, inserted] = statics.observes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker(*this);
-      tracker.work.push_back(v);
-      while (!tracker.work.empty() && !tracker.observed) {
-        const Value *p = tracker.work.pop_back_val();
-        if (tracker.seen.insert(p).second)
-          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
-      }
-      it->second = tracker.observed || (tracker.escaped && facts.indirect);
+      Tracker tracker(v, *this);
+      it->second = tracker.run() || (tracker.escaped && facts.indirect);
     }
     return it->second;
   }
@@ -5122,9 +5182,7 @@ private:
         if (capturedProvenance)
           return Stop;
         auto *ce = dyn_cast<ConstantExpr>(u->getUser());
-        if (ce && ce->getType()->isPointerTy() &&
-            (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-             ce->getOpcode() == Instruction::AddrSpaceCast)) {
+        if (ce && ce->getType()->isPointerTy() && pointerExpression(*ce)) {
           // LLVM conservatively captures constant expressions. As in exposed,
           // follow pointer-preserving expressions to their actual uses instead.
           work.push_back(ce);
@@ -5214,18 +5272,15 @@ private:
   // reconstruct an address. Follow SSA integer computations; memory and
   // unknown calls are excluded because they could hide a later inttoptr.
   static bool integerOnly(const Value *root) {
-    SmallVector<const Value *, 8> work{root};
-    SmallPtrSet<const Value *, 16> seen;
-    while (!work.empty()) {
-      const Value *v = work.pop_back_val();
-      if (!seen.insert(v).second)
-        continue;
-      for (const User *u : v->users()) {
+    ValueFlow flow(root);
+    while (const Value *v = flow.next()) {
+      for (const Use &use : v->uses()) {
+        const User *u = use.getUser();
         if (isa<UncondBrInst, CondBrInst, SwitchInst>(u))
           continue;
         if ((isa<BinaryOperator, PHINode, SelectInst, CastInst, ICmpInst>(u)) &&
             u->getType()->isIntegerTy()) {
-          work.push_back(u);
+          flow.push(u);
           continue;
         }
         if (auto *call = dyn_cast<CallBase>(u)) {
@@ -5233,33 +5288,11 @@ private:
           if (f && (f->getName() == "__VERIFIER_assume" ||
                     f->getName() == "__VERIFIER_assert"))
             continue;
-          if (f && !f->isDeclaration()) {
-            bool passed = false;
-            for (const Use &use : call->operands())
-              if (use.get() == v && !call->isArgOperand(&use))
-                return false;
-            for (unsigned i = 0; i < call->arg_size(); ++i) {
-              if (call->getArgOperand(i) != v)
-                continue;
-              if (i >= f->arg_size())
-                return false;
-              passed = true;
-              work.push_back(f->getArg(i));
-            }
-            if (passed)
-              continue;
-          }
+          if (flow.argument(*call, use, ValueFlow::Integer))
+            continue;
         }
-        if (auto *ret = dyn_cast<ReturnInst>(u)) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
-              return false;
-            work.push_back(call);
-          }
+        if (auto *ret = dyn_cast<ReturnInst>(u); ret && flow.callers(*ret))
           continue;
-        }
         return false;
       }
     }
@@ -5383,16 +5416,14 @@ private:
         ok = false;
         break;
       }
-      SmallVector<const Value *, 8> work{v};
-      SmallPtrSet<const Value *, 8> seen{v};
-      while (!work.empty() && ok) {
-        const Value *p = work.pop_back_val();
-        for (const User *u : p->users()) {
+      ValueFlow flow(v);
+      while (const Value *p = flow.next()) {
+        for (const Use &use : p->uses()) {
+          const User *u = use.getUser();
           if (isa<ICmpInst>(u) || isa<LoadInst>(u) || integerDifference(u))
             continue;
           if (isa<GEPOperator, PHINode, SelectInst>(u)) {
-            if (seen.insert(u).second)
-              work.push_back(u);
+            flow.push(u);
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
@@ -5423,49 +5454,17 @@ private:
                 continue;
               }
             }
-            if (callee && !callee->isDeclaration()) {
-              bool passed = false, supported = true;
-              for (const Use &use : c->operands())
-                if (use.get() == p && !c->isArgOperand(&use))
-                  supported = false;
-              for (unsigned i = 0; i < c->arg_size(); ++i) {
-                if (c->getArgOperand(i) != p)
-                  continue;
-                passed = true;
-                if (i >= callee->arg_size() || c->paramHasAttr(i, Attribute::ByVal) ||
-                    c->paramHasAttr(i, Attribute::InAlloca)) {
-                  supported = false;
-                  break;
-                }
-                const Argument *arg = callee->getArg(i);
-                if (seen.insert(arg).second)
-                  work.push_back(arg);
-              }
-              if (passed && supported)
-                continue;
-            }
-          }
-          if (auto *ret = dyn_cast<ReturnInst>(u)) {
-            // A returned alias may be used by any caller. Checking all of
-            // them is conservative, including recursive call graphs.
-            const Function *f = ret->getFunction();
-            bool direct = true;
-            for (const Use &use : f->uses()) {
-              auto *call = dyn_cast<CallBase>(use.getUser());
-              if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-                direct = false;
-                break;
-              }
-              if (seen.insert(call).second)
-                work.push_back(call);
-            }
-            if (direct)
+            if (flow.argument(*c, use, ValueFlow::Pointer))
               continue;
           }
+          if (auto *ret = dyn_cast<ReturnInst>(u); ret && flow.callers(*ret))
+            continue;
           noPointers[v] = false;
           ok = false;
           break;
         }
+        if (!ok)
+          break;
       }
     }
     if (ok) {
@@ -6186,38 +6185,6 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
-      case Instruction::SRem:
-      case Instruction::URem:
-      case Instruction::SDiv:
-      case Instruction::UDiv:
-        if (!ir::recurrentDivision(inst))
-          return false;
-        break;
-      case Instruction::Shl:
-      case Instruction::LShr:
-      case Instruction::AShr: {
-        // A constant in-range count makes an unflagged shift total.
-        auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-        if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
-          return false;
-        break;
-      }
-      case Instruction::Add:
-      case Instruction::Sub:
-      case Instruction::Mul:
-      case Instruction::PHI:
-      case Instruction::Select:
-      case Instruction::Trunc:
-      case Instruction::ZExt:
-      case Instruction::SExt:
-      case Instruction::And:
-      case Instruction::Or:
-      case Instruction::Xor:
-      case Instruction::CondBr:
-      case Instruction::UncondBr:
-      case Instruction::Switch:
-      case Instruction::Ret:
-        break;
       case Instruction::ExtractValue:
         if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
           return false;
@@ -6241,21 +6208,13 @@ private:
             return false;
           break;
         }
-        bool nondet = name.starts_with("__VERIFIER_nondet_") &&
-                      c.arg_empty() && c.getType()->isIntegerTy() &&
-                      c.getType() == callee->getReturnType();
-        bool assume = name == "__VERIFIER_assume" && c.arg_size() == 1 &&
-                      c.getType()->isVoidTy() &&
-                      c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-                      !callee->isVarArg() && callee->arg_size() == 1 &&
-                      callee->getReturnType()->isVoidTy() &&
-                      callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
-        if (!nondet && !assume)
+        if (!ir::recurrentBuiltin(c, *callee))
           return false;
         break;
       }
       default:
-        return false;
+        if (!ir::recurrentOpcode(inst))
+          return false;
       }
     }
     return audited[&f] = true;
@@ -7047,6 +7006,35 @@ private:
     return mem.load(st, ptr, cell.getType());
   }
 
+  // Snapshot only values specific to this arrival. An immutable operand
+  // can be encoded while checking a candidate, but recording a base visit
+  // must not introduce bindings or symbols for it.
+  Term arrivalValue(const analysis::Candidate &c, const Arrival &a, const Value *v,
+                    bool encodeImmutable) {
+    if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
+      unsigned p = 0;
+      for (const PHINode &other : c.header->phis()) {
+        if (&other == phi)
+          break;
+        ++p;
+      }
+      return a.phiValues[p];
+    }
+    if (auto *cell = c.cell(v)) {
+      memory::State st = a.mem;
+      return readCell(st, *cell);
+    }
+    if (auto *g = dyn_cast<GlobalVariable>(v)) {
+      memory::State st = a.mem;
+      return mem.load(st, mem.global(g), g->getValueType());
+    }
+    if (auto *slot = dyn_cast<AllocaInst>(v)) {
+      memory::State st = a.mem;
+      return mem.load(st, enc.value(slot), slot->getAllocatedType());
+    }
+    return encodeImmutable ? enc.value(v) : Term{};
+  }
+
   // Whether c holds at an arrival on its header, read under the arrival's
   // own facts. The encoder's are those of the block walked last, in the
   // step the code after the loop or the end of a resumed walk: another
@@ -7062,29 +7050,7 @@ private:
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
-    auto input = [&](const Value *v) {
-      Term x;
-      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
-        unsigned p = 0;
-        for (const PHINode &other : c.header->phis()) {
-          if (&other == phi)
-            break;
-          ++p;
-        }
-        x = a.phiValues[p];
-      } else if (auto *cell = c.cell(v)) {
-        memory::State st = a.mem;
-        x = readCell(st, *cell);
-      } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
-        memory::State st = a.mem;
-        x = mem.load(st, mem.global(g), g->getValueType());
-      } else if (auto *slot = dyn_cast<AllocaInst>(v)) {
-        memory::State st = a.mem;
-        x = mem.load(st, enc.value(slot), slot->getAllocatedType());
-      } else
-        x = enc.value(v);
-      return x;
-    };
+    auto input = [&](const Value *v) { return arrivalValue(c, a, v, true); };
     if (c.pointer) {
       auto old = mem.getContext();
       mem.setContext(a.guard);
@@ -7219,10 +7185,7 @@ private:
       }
       if (!constantSum.isZero() || !sum)
         sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
-      if (c.modulus)
-        sum = t.urem(sum, t.bv(*c.modulus));
-      for (const ConstantRange &r : c.allowed)
-        in = t.lor(in, candidateInRange(t, sum, r));
+      in = candidateAllowed(t, c, sum);
     }
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
@@ -7288,25 +7251,7 @@ private:
           if (c.header != l->getHeader() || !evaluable(c, l, fi))
             continue;
           for (const auto &[value, coefficient] : c.terms) {
-            Term x;
-            if (auto *phi = dyn_cast<PHINode>(value); phi && phi->getParent() == c.header) {
-              unsigned p = 0;
-              for (const PHINode &other : c.header->phis()) {
-                if (&other == phi)
-                  break;
-                ++p;
-              }
-              x = a.phiValues[p];
-            } else if (auto *cell = c.cell(value)) {
-              memory::State st = a.mem;
-              x = readCell(st, *cell);
-            } else if (auto *g = dyn_cast<GlobalVariable>(value)) {
-              memory::State st = a.mem;
-              x = mem.load(st, mem.global(g), g->getValueType());
-            } else if (auto *slot = dyn_cast<AllocaInst>(value)) {
-              memory::State st = a.mem;
-              x = mem.load(st, enc.value(slot), slot->getAllocatedType());
-            }
+            Term x = arrivalValue(c, a, value, false);
             if (x) {
               visit.values.try_emplace(value, x);
               if (captureConstants)
@@ -11904,36 +11849,22 @@ private:
     // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
-    if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
+    if (c.isInlineAsm()) {
       if (mutexOnly)
         throw Unsupported("inline assembly with synchronization ledger");
-      SmallVector<Term, 8> written;
-      // An asm with no memory operand and no "memory" clobber only sets its
-      // registers, which each thread has its own of: no SC event.
-      bool other = false, reads = false;
-      unsigned arg = 0;
-      // An asm goto may leave by a label (ir::registerOnlyAsm).
-      if (!isa<CallInst>(c) || c.getMetadata("vereda.asm.undeclared.write"))
+      auto memory = ir::asmMemory(c);
+      if (!memory || c.getMetadata("vereda.asm.undeclared.write"))
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-      for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
-        if (ci.Type == InlineAsm::isLabel)
-          throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-        if (ci.Type == InlineAsm::isClobber) {
-          other |= ci.Codes[0] == "{memory}";
-          continue;
-        }
-        if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
-          written.push_back(enc.value(c.getArgOperand(arg)));
-        reads |= ci.isIndirect;
-        if (ci.isIndirect || ci.Type == InlineAsm::isInput)
-          ++arg;
-      }
-      if (threads && (other || reads))
+      SmallVector<Term, 8> written;
+      for (Value *output : memory->outputs)
+        written.push_back(enc.value(output));
+      // Indirect inputs also access memory and need a threaded event.
+      if (threads && (memory->clobber || memory->indirect))
         throw Unsupported("inline assembly in threaded program");
-      if (other || !written.empty()) {
+      if (memory->mayWrite()) {
         if (accessChecked())
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-        if (other) {
+        if (memory->clobber) {
           written.clear();
           for (Value *a : c.args())
             if (a->getType()->isPointerTy())
@@ -11949,19 +11880,15 @@ private:
             return t.boolean(false);
           }
           mem.appendExposedObjects(written);
-          SmallVector<StringRef, 8> names;
-          ir::asmNames(ia->getAsmString(), names);
-          for (StringRef name : names)
-            if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
-                g && !g->isConstant())
-              written.push_back(enc.value(g));
+          for (auto *g : ir::asmMutableGlobals(c))
+            written.push_back(enc.value(g));
           for (GlobalVariable *g : externs)
             written.push_back(enc.value(g));
           written.push_back(mem.outside());
           localeUnknown = true;
         }
-        mem.havocCall(st, written, {}, other);
-        if (other && errnoObject)
+        mem.havocCall(st, written, {}, memory->clobber);
+        if (memory->clobber && errnoObject)
           mem.havoc(st, enc.value(errnoObject));
       }
       if (!c.getType()->isVoidTy())
@@ -12700,21 +12627,28 @@ private:
       enc.learn(holds, enc.facts);
       return t.land(guard, holds);
     }
+    // Only counted checks reach this point in their handlers. In
+    // multi-property mode a failure leaves later properties reachable.
+    auto countedCheck = [&](Term holds, checks::Property property, const char *comment) {
+      if (t.isTrue(holds))
+        return guard;
+      assertion(c, t.land(guard, t.lnot(holds)),
+                property == checks::Property::FloatCastOverflow
+                    ? ir::checkComment(c, comment) : comment,
+                "", nullptr, property);
+      if (opts.multiProperty)
+        return guard;
+      enc.learn(holds, enc.facts);
+      return t.land(guard, holds);
+    };
     if (name == "__vereda_check_alignment") {
       uint64_t align = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       // As below: an uncounted check must not prune the paths violating it.
       if (align <= 1 || !counts(false))
         return guard;
       Term holds = mem.aligned(enc.value(c.getArgOperand(0)), align);
-      if (t.isTrue(holds))
-        return guard;
-      assertion(c, t.land(guard, t.lnot(holds)),
-                "dereference failure: Incorrect alignment when accessing data object", "",
-                nullptr, checks::Property::Alignment);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      return countedCheck(holds, checks::Property::Alignment,
+                          "dereference failure: Incorrect alignment when accessing data object");
     }
     if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull") {
       if (!accessChecked())
@@ -12740,22 +12674,13 @@ private:
       if (!counts(false))
         return guard;
       Term holds = enc.isTrue(c.getArgOperand(0));
-      if (t.isTrue(holds))
-        return guard;
-      bool isDiv = name == "__vereda_check_divisor";
-      bool isCount = name == "__vereda_check_count_zero";
-      assertion(c, t.land(guard, t.lnot(holds)),
-                isDiv     ? "division by zero"
-                : isCount ? "__builtin_clz/ctz of zero is undefined"
-                          : ir::checkComment(c, "floating-point conversion out of range on typecast"),
-                "", nullptr,
-                isDiv     ? checks::Property::DivisionByZero
-                : isCount ? checks::Property::CountZero
-                          : checks::Property::FloatCastOverflow);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      if (name == "__vereda_check_divisor")
+        return countedCheck(holds, checks::Property::DivisionByZero, "division by zero");
+      if (name == "__vereda_check_count_zero")
+        return countedCheck(holds, checks::Property::CountZero,
+                            "__builtin_clz/ctz of zero is undefined");
+      return countedCheck(holds, checks::Property::FloatCastOverflow,
+                          "floating-point conversion out of range on typecast");
     }
     // A relational comparison of two pointers (ir's checkPointerRelations),
     // which must point into one object, its end included as the object
@@ -12767,16 +12692,9 @@ private:
       Term p = enc.value(c.getArgOperand(0)), q = enc.value(c.getArgOperand(1));
       Term holds = t.land(t.eq(mem.object(p), mem.object(q)),
                           t.eq(mem.equal(p, mem.null()), mem.equal(q, mem.null())));
-      if (t.isTrue(holds))
-        return guard;
-      assertion(c, t.land(guard, t.lnot(holds)),
-                "Relational comparison between pointers is only valid for pointers to the "
-                "same object",
-                "", nullptr, checks::Property::SameObject);
-      if (opts.multiProperty) // goes on past a failure, as an assertion does
-        return guard;
-      enc.learn(holds, enc.facts);
-      return t.land(guard, holds);
+      return countedCheck(holds, checks::Property::SameObject,
+                          "Relational comparison between pointers is only valid for pointers "
+                          "to the same object");
     }
     // An element count whose byte extent cannot fit any addressable object,
     // an index whose scaled offset cannot (2), or a constant subscript
@@ -16959,18 +16877,11 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
       x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
     sum = t.add(sum, t.mul(t.bv(coefficient), x));
   }
-  if (c.modulus) {
-    if (c.modulus->getBitWidth() != width || c.modulus->isZero())
-      return std::nullopt;
-    sum = t.urem(sum, t.bv(*c.modulus));
-  }
-  auto in = t.boolean(false);
-  for (const auto &range : c.allowed) {
-    if (range.getBitWidth() != width)
-      return std::nullopt;
-    in = t.lor(in, candidateInRange(t, sum, range));
-  }
-  return t.land(visit.guard, t.lnot(in));
+  if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
+    return std::nullopt;
+  if (any_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() != width; }))
+    return std::nullopt;
+  return t.land(visit.guard, t.lnot(candidateAllowed(t, c, sum)));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
