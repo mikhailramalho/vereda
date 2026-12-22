@@ -2451,6 +2451,39 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (heap(x))
         root(x, t.eq(object(r), t.bv(x, ObjBits)));
   }
+  // A root and a chain of live edges known at this exit certify reachability
+  // without any fixpoint variables. Never seed a cycle from its own edges.
+  {
+    DenseSet<uint64_t> reached;
+    SmallVector<uint64_t, 16> pending;
+    auto visit = [&](uint64_t o) {
+      if (reached.insert(o).second)
+        pending.push_back(o);
+    };
+    for (const auto &[x, where] : rooted)
+      if (t.isTrue(captured(where)))
+        visit(x);
+    DenseMap<uint64_t, SmallVector<uint64_t, 2>> outgoing;
+    for (const auto &[x, ys] : from)
+      for (const auto &[y, where] : ys)
+        if (t.isTrue(captured(where)))
+          outgoing[y].push_back(x);
+    while (!pending.empty()) {
+      uint64_t o = pending.pop_back_val();
+      if (auto it = outgoing.find(o); it != outgoing.end() && t.isTrue(captured(live(o))))
+        for (uint64_t target : it->second)
+          visit(target);
+    }
+    bool covered = true;
+    for (uint64_t o = 1; o < objects.size(); ++o)
+      if (heap(o) && !objects[o].libraryHeld && !reached.contains(o) &&
+          !t.isFalse(captured(live(o)))) {
+        covered = false;
+        break;
+      }
+    if (covered)
+      return true;
+  }
   Term before = graph.prefix ? graph.prefix : t.boolean(false);
   graph.prefix = t.lor(before, guard);
   ++graph.arrivals;
