@@ -385,37 +385,14 @@ struct DecisionDriver {
     return cleared;
   }
 
-  camada::CheckResult exact(camada::SMTExprRef query) {
-    if (asserted()) {
-      // Drop the asserted order and query, replaying only Terms' constraints.
-      t.renew();
-      t.releaseChainOrder();
-      t.solver().addConstraint(query);
-      return encode::checked(t.solver(), t.solver().check());
-    }
-    auto &s = t.solver();
-    return encode::checked(s, s.checkSatAssuming({query}));
-  }
-
-  // A failure of anything but a bound cut stands only if the checks before
-  // it that held under the chain order alone also hold in the exact order:
-  // one exact query rechecks them, and another gives the failure's model
-  // back. Otherwise redo every phase in the exact order, which reports the
-  // failure sequential exact solving reports.
+  // A chain failure is conclusive only when no earlier proof depends
+  // on the chain. Otherwise decide in exact order directly. Probing the
+  // held checks first would destroy the current model and require another
+  // exact solve both when they hold and when one fails.
   bool mustRedo(size_t idx) {
     if (checks[idx].boundCut)
       return false;
-    SmallVector<camada::SMTExprRef, 16> held;
-    for (size_t j : chainHolds)
-      if (v.status[j] == Status::Holds)
-        held.push_back(t.solverTerm(checks[j].violated));
-    chainHolds.clear();
-    if (held.empty())
-      return false;
-    if (!asserted())
-      t.releaseChainOrder();
-    redo = exact(disjunction(t.solver(), held)) != camada::CheckResult::UNSAT ||
-           exact(t.solverTerm(checks[idx].violated)) != camada::CheckResult::SAT;
+    redo = clearChainHolds();
     return redo;
   }
 
