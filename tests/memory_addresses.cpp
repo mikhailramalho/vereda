@@ -531,9 +531,12 @@ int main(int argc, char **argv) {
     Term outside = mem.ptr(t.bv(0, mem.object(p).width()), x);
     Term shared = mem.fromAddress(x);
     assert(shared != outside);
+    // An unpruned cast must not suppress a later absence proof.
+    assert(mem.fromProgramAddress(x) == shared);
     Term fixed = t.bv(8192, bits);
     Term common = mem.fromProgramAddress(fixed);
     mem.setContext(t.lnot(live));
+    assert(mem.fromProgramAddress(x) == outside);
     assert(mem.fromProgramAddress(x) == outside);
     assert(mem.fromAddress(x) == shared);
     mem.setContext(t.boolean(true));
@@ -541,6 +544,7 @@ int main(int argc, char **argv) {
     assert(mem.fromProgramAddress(x) == outside);
     assert(mem.fromAddress(x) == shared);
     assert(mem.fromProgramAddress(fixed) == common);
+    assert(mem.fromProgramAddress(x) == outside);
 
     // Deferred conversions consult their own event, even when the
     // current encoder would have excluded the allocation.
@@ -560,6 +564,35 @@ int main(int argc, char **argv) {
     for (Term result : {deferred, joined})
       assert((*solver)->checkSatAssuming({t.queryTerm(t.lnot(t.eq(result, expected)))}) ==
              camada::CheckResult::UNSAT);
+  }
+
+  // A new allocation can claim a previously external address. Rolling
+  // back the allocation must also retire its selector, even for the same
+  // integer term and a subsequent allocation with the same object ID.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term x = t.symbol("address-across-rollback", (*solver)->mkBVSort(bits));
+    Term outside = mem.fromProgramAddress(x);
+    auto objects = mem.markObjects();
+    for (unsigned n : {4u, 8u}) {
+      auto layout = mem.markLayout();
+      auto constraints = t.markConstraints();
+      Term p = mem.allocate(t.bv(n, bits), 4, t.boolean(true));
+      Term decoded = mem.fromProgramAddress(x);
+      assert(mem.fromProgramAddress(x) == decoded);
+      Term at = t.eq(x, mem.address(p));
+      assert((*solver)->checkSatAssuming({t.queryTerm(at)}) == camada::CheckResult::SAT);
+      assert((*solver)->checkSatAssuming({t.queryTerm(at), t.queryTerm(t.lnot(t.eq(decoded, p)))}) ==
+             camada::CheckResult::UNSAT);
+      t.rollbackConstraints(constraints);
+      mem.rollbackObjects(objects);
+      mem.rollbackLayout(std::move(layout));
+      assert(mem.fromProgramAddress(x) == outside);
+    }
   }
 
   // An absent starting object must leave the one-past owner intact.

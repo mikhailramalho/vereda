@@ -12976,30 +12976,38 @@ private:
           unresolvedFormat = true;
           return;
         }
+        // Constant bytes extend the text in a loop; only a choice between
+        // bytes forks, and past MaxFormatSplits forks the format stays
+        // unresolved (the opaque call's havoc) rather than growing the
+        // stack and the format list with every choice.
+        static constexpr unsigned MaxFormatSplits = 64;
+        unsigned splits = 0;
         std::function<void(size_t, Term, std::string)> decode =
             [&](size_t i, Term path, std::string text) {
-              if (t.isFalse(path))
+              for (; !t.isFalse(path) && !unresolvedFormat; ++i) {
+                if (i == bytes->bytes.size()) {
+                  unresolvedFormat = true;
+                  return;
+                }
+                Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
+                if (const APInt *v = t.constant(byte)) {
+                  if (v->isZero()) {
+                    formats.emplace_back(path, std::move(text));
+                    return;
+                  }
+                  text += char(v->getZExtValue());
+                  continue;
+                }
+                Term condition, yes, no;
+                if (t.choice(byte, condition, yes, no) && ++splits <= MaxFormatSplits) {
+                  decode(i, t.land(path, condition), text);
+                  decode(i, t.land(path, t.lnot(condition)), std::move(text));
+                } else {
+                  // An arbitrary byte has no finite format grammar to summarize.
+                  // Retain the opaque call's destination havoc, as for main.
+                  unresolvedFormat = true;
+                }
                 return;
-              if (i == bytes->bytes.size()) {
-                unresolvedFormat = true;
-                return;
-              }
-              Term byte = enc.assuming(t.given(bytes->bytes[i], path, true));
-              if (const APInt *v = t.constant(byte)) {
-                if (v->isZero())
-                  formats.emplace_back(path, std::move(text));
-                else
-                  decode(i + 1, path, text + char(v->getZExtValue()));
-                return;
-              }
-              Term condition, yes, no;
-              if (t.choice(byte, condition, yes, no)) {
-                decode(i, t.land(path, condition), text);
-                decode(i, t.land(path, t.lnot(condition)), std::move(text));
-              } else {
-                // An arbitrary byte has no finite format grammar to summarize.
-                // Retain the opaque call's destination havoc, as for main.
-                unresolvedFormat = true;
               }
             };
         decode(0, when, "");
@@ -13164,6 +13172,16 @@ private:
                   name.starts_with("__vereda_unknown_target"))
                      ? mem.headerPointer()
                      : enc.fresh(c.getType(), tag(), true);
+      // C17 7.21.8.2: fwrite returns at most nmemb, and 0 when size or
+      // nmemb is 0.
+      if (name == "fwrite" && c.arg_size() == 4 &&
+          c.getArgOperand(1)->getType() == c.getType() &&
+          c.getArgOperand(2)->getType() == c.getType()) {
+        Term size = enc.value(c.getArgOperand(1)), count = enc.value(c.getArgOperand(2));
+        Term zero = t.bv(0, size.width());
+        ret = t.ite(t.lor(t.eq(size, zero), t.eq(count, zero)), zero,
+                    t.ite(t.ule(ret, count), ret, count));
+      }
       enc.bind(&c, ret);
     }
     return guard;

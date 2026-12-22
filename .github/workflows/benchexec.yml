@@ -34,7 +34,9 @@
 # tool needs a cgroup of its own: BenchExec leaves its cgroup with
 # controllers enabled for children, where no process may join.
 name: BenchExec
-run-name: BenchExec (${{ inputs.strategy }})
+# A run on fewer tasks than all is titled partial, so nightly.yml never
+# picks it as the baseline to compare a full run with.
+run-name: BenchExec (${{ inputs.strategy }}${{ (inputs.sets != 'all' || inputs.filter != '') && ', partial' || '' }})
 
 on:
   workflow_dispatch:

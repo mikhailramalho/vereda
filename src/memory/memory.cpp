@@ -273,6 +273,52 @@ static Term alignedAddress(encode::Terms &t, Term addr, uint64_t align) {
   return t.eq(t.bvand(addr, t.bv(align - 1, addr.width())), t.bv(0, addr.width()));
 }
 
+// Each member satisfies objects[id].exists => select(dead, id). Existence
+// is immutable, so these summaries can be shared by every allocation snapshot.
+const llvm::BitVector &Memory::surelyDead(Term dead) {
+  if (auto it = surelyDeadSets.find(dead.id()); it != surelyDeadSets.end())
+    return it->second;
+  llvm::SmallVector<std::pair<uint64_t, bool>, 8> writes;
+  llvm::BitVector set;
+  for (Term at = dead, a, i, v;;) {
+    if (auto it = surelyDeadSets.find(at.id()); it != surelyDeadSets.end()) {
+      set = it->second;
+      break;
+    }
+    if (t.stored(at, a, i, v)) {
+      if (const APInt *k = t.constant(i)) {
+        if (k->ult(objects.size()))
+          writes.push_back({k->getZExtValue(), t.isTrue(v)});
+      } else if (!t.isTrue(v)) {
+        break; // An unknown index may clear any earlier flag.
+      }
+      at = a;
+      continue;
+    }
+    Term c, x, y;
+    if (t.choice(at, c, x, y)) {
+      set = surelyDead(x);
+      llvm::BitVector other = surelyDead(y);
+      unsigned size = std::max(set.size(), other.size());
+      set.resize(size);
+      other.resize(size);
+      for (unsigned id = 0; id < size; ++id) {
+        bool left = set.test(id), right = other.test(id);
+        set[id] = (left && right) ||
+                  (left && t.entails(objects[id].exists, c)) ||
+                  (right && t.entailsNot(objects[id].exists, c));
+      }
+    }
+    break;
+  }
+  for (auto [id, isDead] : llvm::reverse(writes)) {
+    if (id >= set.size())
+      set.resize(id + 1);
+    set[id] = isDead;
+  }
+  return surelyDeadSets[dead.id()] = std::move(set);
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
@@ -287,6 +333,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       size_t id = o.reused ? i : reusedObjects[i];
       const Object &other = objects[id];
       if (&other == &o || !other.laidOut) continue;
+      if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
+        const Object &newer = &o > &other ? o : other;
+        size_t older = &o > &other ? id : &o - objects.data();
+        if (newer.allocationDead && older <= newer.allocationDeadThrough) {
+          const auto &surely = surelyDead(newer.allocationDead);
+          if (older < surely.size() && surely.test(older)) continue;
+        }
+      }
       Term both = t.land(o.exists, other.exists);
       if (t.isFalse(both)) continue;
       if (reuseStack && o.kind == Kind::Stack && other.kind == Kind::Stack) {
@@ -455,6 +509,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
     emptyHigh = t.land(empty, t.lnot(high));
   }
   end = t.ite(high, past, end);
+}
+
+void Memory::markPossiblyFreed(uint64_t id) {
+  // A possibly freed start no longer wins at a shared boundary.
+  if (!objects[id].possiblyFreed) {
+    objects[id].possiblyFreed = true;
+    addressScans.clear();
+  }
 }
 
 void Memory::ensureLayout(uint64_t id) {
@@ -662,6 +724,7 @@ Term Memory::fits(Term size) {
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       State *freed, Term scheduledReuse, bool freshStack) {
   rootAddressReads.clear();
+  addressScans.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
   // A saved integer address can reach a replacement local even when that
@@ -807,6 +870,7 @@ Memory::LayoutMark Memory::markLayout() const {
 }
 
 void Memory::rollbackLayout(LayoutMark mark) {
+  addressScans.clear();
   assert(objects.size() == mark.laidOut.size());
   end = mark.end;
   lowEnd = mark.lowEnd;
@@ -839,7 +903,9 @@ void Memory::rollbackLayout(LayoutMark mark) {
 }
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
+  surelyDeadSets.clear(); // Rolled-back ids may acquire different existence guards.
   rootAddressReads.clear();
+  addressScans.clear();
   decodedAddresses.clear();
   mixedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
@@ -1449,6 +1515,26 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       }
     }
+    // Deferred conversions have their own event clock. A slot read
+    // records its own dependencies and heap selectors.
+    bool reusable = !addressExists && !recordingAddress;
+    bool prune = reusable && programCast && !t.constant(a);
+    AddressScan scan;
+    if (reusable) {
+      auto found = addressScans.find(a.id());
+      if (found != addressScans.end()) {
+        const AddressScan &old = found->second;
+        // A program cast must recheck which allocations to omit. A
+        // general load may reuse a cast only if it omitted nothing.
+        if ((!prune || old.program) && llvm::all_of(old.guards, [&](auto guard) {
+              auto [id, omitted] = guard;
+              return omitted == (prune && side(objects[id].exists, /*useFacts=*/true) == 0);
+            })) {
+          memo[a.id()] = old.result;
+          continue;
+        }
+      }
+    }
     // Test each exposed object created so far. Keep the object selector
     // separate from the offset, so object() remains a choice of constants.
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
@@ -1470,10 +1556,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     if (known)
       t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
-    // Loads, external inputs and constant addresses often recur across
-    // paths. Keep their selectors shared. Specialize only symbolic program
-    // casts outside event-clock conversions and reusable slot reads.
-    bool prune = programCast && !t.constant(a) && !addressExists && !recordingAddress;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -1483,8 +1565,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
-      if (prune && !t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) == 0)
-        continue;
+      if (prune && !t.isTrue(o.exists)) {
+        bool omitted = side(o.exists, /*useFacts=*/true) == 0;
+        if (reusable)
+          scan.guards.emplace_back(id, omitted);
+        if (omitted)
+          continue;
+      }
       const APInt *size = t.constant(o.size);
       // Once the final baseOwner lookup is guaranteed, it already handles
       // every exact start of a winning observed object. A one-byte static
@@ -1518,8 +1605,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         }
         if (known && !t.isTrue(within) && !t.isFalse(within)) {
           int d = t.decideReuse(within, known);
-          if (d >= 0)
+          if (d >= 0) {
+            reusable = false;
             within = t.boolean(d);
+          }
         }
         matchedWithin = within;
       } else {
@@ -1534,8 +1623,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         within = t.ule(x, o.size);
         if (known) {
           int d = t.decideReuse(within, known);
-          if (d >= 0)
+          if (d >= 0) {
+            reusable = false;
             within = t.boolean(d);
+          }
         }
         // Preserve the original shortcut's condition and lazy layout order.
         matchedWithin = within;
@@ -1626,6 +1717,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
     if (!t.constant(r))
       nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
+    if (reusable) {
+      scan.address = a;
+      scan.result = r;
+      scan.program = prune;
+      addressScans[a.id()] = std::move(scan);
+    }
     memo[a.id()] = r;
   }
   return memo.lookup(root.id());
@@ -2192,12 +2289,6 @@ std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
 
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                          llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
-  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
-  try {
-    to = pointers(st, true, true);
-  } catch (const Unsupported &) {
-    return false;
-  }
   // Only the copy captured by this exit is simplified. The stored root
   // keeps its history for paths on which this exit does not occur.
   encode::Terms::Assumed memo;
@@ -2222,6 +2313,21 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (!inserted)
         it->second = t.lor(it->second, here);
     }
+  }
+  // Inactive stack sources are discarded below, irrespective of their
+  // bytes. Avoid traversing those bytes when constructing the graph.
+  llvm::DenseSet<uint64_t> sources;
+  st.known.forObjects([&](uint64_t o) {
+    uint64_t owner = fieldOwners.count(o) ? fieldOwners.lookup(o) : o;
+    if (owner >= objects.size() || objects[owner].kind != Kind::Stack ||
+        stackActive.contains(owner))
+      sources.insert(o);
+  });
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
+  try {
+    to = pointers(st, true, true, &sources);
+  } catch (const Unsupported &) {
+    return false;
   }
   {
     // Byte provenance is still needed for heap edges and call havoc. For
@@ -2308,6 +2414,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       }
   }
   for (Term r : roots) {
+    // Candidates over-approximate every value of r, including after capture.
+    auto xs = candidates(r);
+    if (llvm::none_of(xs, heap))
+      continue;
     r = captured(r);
     for (uint64_t x : candidates(r))
       if (heap(x))
@@ -2462,7 +2572,7 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
     if (!live)
       objects[id].everDead = true;
     if (!live && objects[id].kind == Kind::Stack) {
-      objects[id].possiblyFreed = true;
+      markPossiblyFreed(id);
       if (stackLifetime) {
         expiredStack = true;
         expiredExposedStack |= objects[id].exposed;
@@ -2483,7 +2593,7 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
     st.heapLive = t.store(st.heapLive, base, t.ite(transition, updated, count));
     if (live)
       continue;
-    objects[id].possiblyFreed = true;
+    markPossiblyFreed(id);
     Term old = t.select(st.freedStarts, base);
     st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
@@ -5380,7 +5490,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     history.push_back(objects.size() - 1);
     targets.insert(history.back());
     if (stack) {
-      objects.back().possiblyFreed = true;
+      markPossiblyFreed(objects.size() - 1);
       st.deadThrough = std::max(st.deadThrough, history.back());
       st.dead = t.store(st.dead, t.bv(history.back(), ObjBits), t.boolean(true));
       objects.back().everDead = true;
@@ -5390,7 +5500,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     for (uint64_t id = firstHeap; id < objects.size(); ++id) {
       if (objects[id].kind != Kind::Heap)
         continue;
-      objects[id].possiblyFreed = true;
+      markPossiblyFreed(id);
       st.deadThrough = std::max(st.deadThrough, id);
       auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
@@ -5584,6 +5694,9 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                        llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   st.predicateCounts.clear();
   st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
+  // Pointer propagation combines many transient path guards. Keep only
+  // the guards that survive merging in the backend.
+  auto deferred = t.deferJoins();
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
@@ -6009,7 +6122,8 @@ llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
 
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
-                                                                         bool exact) {
+                                                                         bool exact,
+                                                                         const llvm::DenseSet<uint64_t> *sources) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -6095,11 +6209,35 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   llvm::DenseSet<std::pair<uint64_t, const void *>> added;
   Term envProv = t.bv(EnvProvenance, ObjBits), noObjProv = t.bv(NoObjectProvenance, ObjBits),
        runtimeProv = t.bv(RuntimeProvenance, ObjBits);
-  st.known.forEach([&](Key k, const State::Cell &c) {
+  auto known = [&](Key k, const State::Cell &c) {
     if (c.prov != intProv && c.prov != envProv && c.prov != noObjProv && c.prov != runtimeProv &&
         added.insert({k.first, c.prov.id()}).second)
       add(k.first, c.prov);
-  });
+  };
+  if (sources) {
+    CellMap::diff(leakKnown, st.known,
+                  [&](Key k, const State::Cell *before, const State::Cell *after) {
+      if (!before || !after || before->prov != after->prov)
+        leakKnownProvenance.erase(k.first);
+    });
+    leakKnown = st.known;
+    for (uint64_t o : *sources) {
+      auto [it, inserted] = leakKnownProvenance.try_emplace(o);
+      if (inserted) {
+        llvm::DenseSet<const void *> seen;
+        st.known.forObject(o, [&](Key, const State::Cell &c) {
+          if (seen.insert(c.prov.id()).second)
+            it->second.push_back(c.prov);
+        });
+      }
+      // Only the byte summary is shared. Candidate expansion and selectors
+      // are rebuilt, since address exposure can grow without a memory write.
+      for (Term prov : it->second)
+        known({o, 0}, State::Cell{{}, prov});
+    }
+  } else {
+    st.known.forEach(known);
+  }
   // Summarize each provenance array (array, byOffset) at most once, factoring
   // out source/dest copy fan-out so many-to-many writeRange copies never
   // multiply the array DAG walk (#2245, #2282).

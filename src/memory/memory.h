@@ -72,6 +72,7 @@
 #include "encode/terms.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
@@ -641,6 +642,14 @@ private:
   const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
+  // Cache only complete leaf scans with no path-based range folds.
+  // Keep the key alive and validate conditional owners on each hit.
+  struct AddressScan {
+    encode::Term address, result;
+    std::vector<std::pair<unsigned, bool>> guards;
+    bool program = false;
+  };
+  llvm::DenseMap<const void *, AddressScan> addressScans;
   bool programCast = false;
   int addressSide(const encode::Term &condition);
   bool addressEntails(const encode::Term &condition);
@@ -654,6 +663,7 @@ private:
   bool hasFoldableAddress(encode::Term a, unsigned &budget,
                           llvm::DenseSet<const void *> &seen) const;
   encode::Term bytePtr(encode::Term p, uint64_t i);
+  void markPossiblyFreed(uint64_t id);
   void ensureLayout(uint64_t id);
   void pinBase(uint64_t id);
   void pinSize(uint64_t id);
@@ -705,7 +715,8 @@ private:
   // With exact, each condition is kept whole, however large, for the one
   // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
-  pointers(const State &st, bool integers = false, bool exact = false);
+  pointers(const State &st, bool integers = false, bool exact = false,
+           const llvm::DenseSet<uint64_t> *sources = nullptr);
   // The stores in arrays that newer ones wrote over: each at an index a
   // store above it wrote on every path from the top, a join keeping the
   // indices written on all its sides (#764). Up to MaxOverwritten indices
@@ -945,6 +956,14 @@ private:
     uint64_t limit;
   };
   llvm::DenseMap<const void *, HeaderTagEntry> headerTags;
+  // One snapshot and per-source provenance summaries for return leak scans.
+  // Trie differences invalidate only objects whose known bytes changed.
+  CellMap leakKnown;
+  llvm::DenseMap<uint64_t, std::vector<encode::Term>> leakKnownProvenance;
+
+  // Object ids whose existence implies death in this immutable array term.
+  const llvm::BitVector &surelyDead(encode::Term dead);
+  llvm::DenseMap<const void *, llvm::BitVector> surelyDeadSets;
   struct CandidateSet {
     llvm::SmallVector<uint64_t, 4> ids;
     bool fromMemory = false;

@@ -91,6 +91,44 @@ int main() {
       llvm::consumeError(created.takeError());
   }
 
+  // A join needed only for replay must survive release of the walk tables.
+  // Materialize a shared guard once, without visiting a discarded sibling.
+  {
+    struct Joins : Counting {
+      unsigned count = 0;
+      camada::SMTExprRef mkAndImpl(const camada::SMTExprRef &a,
+                                   const camada::SMTExprRef &b) override {
+        ++count;
+        return Counting::mkAndImpl(a, b);
+      }
+      camada::SMTExprRef mkOrImpl(const camada::SMTExprRef &a,
+                                  const camada::SMTExprRef &b) override {
+        ++count;
+        return Counting::mkOrImpl(a, b);
+      }
+    } s;
+    encode::Terms t(s);
+    auto x = t.symbol("join_x", s.mkBoolSort());
+    auto y = t.symbol("join_y", s.mkBoolSort());
+    auto z = t.symbol("join_z", s.mkBoolSort());
+    auto [both, either] = [&] {
+      auto deferred = t.deferJoins();
+      auto both = t.land(x, y);
+      (void)t.lor(x, y);
+      return std::pair(both, t.lor(both, z));
+    }();
+    assert(s.count == 0 && either.isBool() && !either.isBV() && !t.isLiteral(either));
+    (void)t.land(y, z);
+    assert(s.count == 1);
+    t.releaseWalkTables();
+    auto query = t.solverTerm(either);
+    assert(s.count == 3);
+    assert(s.checkSatAssuming({query, s.mkNot(t.solverTerm(z)),
+                               s.mkNot(t.solverTerm(both))}) == camada::CheckResult::UNSAT);
+    assert(s.checkSatAssuming({query, t.solverTerm(z)}) == camada::CheckResult::SAT);
+    assert(s.count == 3);
+  }
+
   // Only marked queries suppress automatic renewal, including an incomplete
   // search. Forced and later-phase renewal discard that state, while keeping
   // global constraints and all existing term handles valid.

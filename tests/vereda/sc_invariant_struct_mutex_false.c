@@ -16,8 +16,15 @@ void *worker(void *p) {
 }
 int main(void) {
   pthread_t t;
+#ifdef VEREDA_NATIVE
+  // Keep the worker out until x is 6. Joining alone only orders the
+  // decrement and still lets the worker run before the increment.
+  pthread_mutex_lock(&l.mutex);
+  pthread_create(&t, 0, worker, 0);
+#else
   pthread_create(&t, 0, worker, 0);
   pthread_mutex_lock(&l.mutex);
+#endif
   x++;
   pthread_mutex_unlock(&l.mutex);
 #ifdef VEREDA_NATIVE
