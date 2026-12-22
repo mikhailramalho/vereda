@@ -62,6 +62,51 @@ static void knownGlobal(unsigned bits) {
   assert(sample(word) == llvm::APInt(64, 0xf7f6f5f4f3f2f1f0ULL));
 }
 
+// Compare the symbolic address lookup with full modular containment. In
+// particular a code entry beats one-past of an adjacent object in either
+// allocation order, and an absent object cannot affect the chosen offset.
+static void codeBoundaries(unsigned bits) {
+  using Memory = vereda::memory::Memory;
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  Memory mem(t, dl);
+  Term a = t.symbol("cast", (*solver)->mkBVSort(bits));
+  Term live = t.symbol("present", (*solver)->mkBoolSort());
+  Term expected = mem.ptr(t.bv(0, mem.object(mem.null()).width()), a);
+  Term start = mem.null();
+  auto add = [&](Memory::Kind kind, unsigned n, Term exists) {
+    mem.observing = true;
+    Term size = t.bv(n, bits);
+    Term p = mem.allocate(size, 1, exists, true, kind);
+    Term base = mem.address(p), offset = t.sub(a, base);
+    expected = t.ite(t.land(exists, t.ule(offset, size)), mem.advance(p, offset), expected);
+    start = t.ite(t.land(exists, t.eq(a, base)), p, start);
+    return p;
+  };
+  Term data = add(Memory::Kind::Static, 4, t.boolean(true));
+  Term f = add(Memory::Kind::Code, 1, t.boolean(true));
+  Term g = add(Memory::Kind::Code, 1, t.boolean(true));
+  add(Memory::Kind::Static, 1, live);
+  Term result = mem.fromAddress(a);
+  expected = t.ite(t.eq(start, mem.null()), expected, start);
+  // Fix two bases to keep the proof small. The cast, the other two
+  // addresses and which side of a boundary the code occupies remain free.
+  Term fixed = t.land(t.eq(mem.address(data), t.bv(8192, bits)),
+                      t.eq(mem.address(g), t.bv(8200, bits)));
+  assert((*solver)->checkSatAssuming({t.solverTerm(fixed),
+                                      t.solverTerm(t.lnot(t.eq(result, expected)))}) ==
+         camada::CheckResult::UNSAT);
+  auto possible = [&](Term cond) {
+    assert((*solver)->checkSatAssuming({t.solverTerm(fixed), t.solverTerm(cond)}) ==
+           camada::CheckResult::SAT);
+  };
+  possible(t.land(t.eq(a, mem.address(mem.advance(data, t.bv(4, bits)))), t.eq(result, f)));
+  possible(t.land(t.eq(a, mem.address(mem.advance(g, t.bv(1, bits)))), t.eq(result, f)));
+  possible(t.eq(result, mem.advance(f, t.bv(1, bits))));
+}
+
 // Keep the independent boundary matrices separate from the deep-choice stress
 // checks so each unit has a small CPU budget under parallel CTest runs.
 static void addressBoundaries(unsigned bits) {
@@ -296,6 +341,7 @@ int main(int argc, char **argv) {
       }
     } else {
       addressBoundaries(bits);
+      codeBoundaries(bits);
     }
     return 0;
   }

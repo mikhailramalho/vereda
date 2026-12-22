@@ -290,7 +290,10 @@ public:
 
   // The size in bytes of the object with id obj, a pointer-width term.
   encode::Term size(encode::Term obj);
-  encode::Term address(encode::Term p);   // ptrtoint
+  encode::Term address(encode::Term p);
+  // Explicit pointer-to-integer conversions can reuse the bytes of a
+  // mixed pointer load instead of reconstructing its numeric address.
+  encode::Term integerAddress(encode::Term p);
   // Whether p is a multiple of align (a power of two). Each object a choice
   // of pointers may point to is decided on its own: by the offset alone when
   // the object's alignment already is one, so no base address is needed; a
@@ -970,6 +973,9 @@ private:
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   // Exact inverse of a completed address-range decode; keep both terms alive.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> decodedAddresses;
+  // Like decodedAddresses, but only for explicit conversions. Stores and
+  // pointer comparisons retain the ordinary object/offset expression.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> mixedAddresses;
   // The object of a pointer load made (kept alive) -> where it is garbage,
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
