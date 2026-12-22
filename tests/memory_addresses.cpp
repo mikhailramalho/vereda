@@ -8,6 +8,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
+#include <algorithm>
 #include <cassert>
 #include <string_view>
 
@@ -258,6 +259,13 @@ static void separationBoundaries(unsigned bits) {
             conditional ? present : t.boolean(true)));
         mem.observing = bObserved;
         Term b = mem.address(mem.allocate(t.bv(4, bits), 4, t.boolean(true)));
+        Term distance = t.ite(t.ult(a, b), t.sub(b, a), t.sub(a, b));
+        Term minimum = t.bv(std::min(size, 4u), bits);
+        assert(mem.separatedBy(distance, t.bv(1, bits)) == (size && !conditional));
+        mem.setContext(present);
+        assert(mem.separatedBy(distance, minimum));
+        assert(!mem.separatedBy(distance, t.bv(std::min(size, 4u) + 1, bits)));
+        mem.setContext({});
         if (deferred) t.releaseChainOrder();
         for (int64_t delta : {-4112, -4096, -32, -16, -8, -4, 0, 4, 8, 16, 32, 4096, 4112}) {
           const int64_t base = 65536;

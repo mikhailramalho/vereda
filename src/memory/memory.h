@@ -311,6 +311,8 @@ public:
     encode::Term data, offset, invalid;
   };
   InvalidCode invalidCode(encode::Term p);
+  // True when the current path proves an unsigned base distance >= bytes.
+  bool separatedBy(encode::Term distance, encode::Term bytes);
   // p == q: object and offset equal, or, when one is outside the program,
   // the addresses: it may hold the address of an object allocated since it
   // was converted.
