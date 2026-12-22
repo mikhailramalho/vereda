@@ -101,21 +101,22 @@ void Terms::flushSeparations() {
     addLayout(separationConstraint(p));
 }
 
+static uint64_t mixTermKey(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
 uint32_t Terms::hashKey(const Key &k) {
-  auto mix = [](uint64_t x) -> uint64_t {
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-  };
   uint64_t h = static_cast<uint64_t>(k.op) ^ (static_cast<uint64_t>(k.x) << 8) ^
                (static_cast<uint64_t>(k.y) << 36);
-  h = mix(h ^ reinterpret_cast<uintptr_t>(k.a));
+  h = mixTermKey(h ^ reinterpret_cast<uintptr_t>(k.a));
   if (k.b)
-    h = mix(h ^ reinterpret_cast<uintptr_t>(k.b));
+    h = mixTermKey(h ^ reinterpret_cast<uintptr_t>(k.b));
   if (k.c)
-    h = mix(h ^ reinterpret_cast<uintptr_t>(k.c));
+    h = mixTermKey(h ^ reinterpret_cast<uintptr_t>(k.c));
   return static_cast<uint32_t>(h);
 }
 
@@ -231,11 +232,32 @@ const Terms::Node *Terms::nodeSlow(const void *id) const {
   return res;
 }
 
+unsigned Terms::ConstantInfo::getHashValue(const APInt &v) {
+  if (v.getBitWidth() > 64)
+    return llvm::DenseMapInfo<APInt>::getHashValue(v);
+  return static_cast<unsigned>(mixTermKey(v.getZExtValue() ^
+                                         (uint64_t(v.getBitWidth()) << 56)));
+}
+
 Ref Terms::bv(const APInt &v) {
-  auto [it, fresh] = bvs.try_emplace(v);
-  if (fresh)
-    it->second = &constants.emplace_back(Term::Constant{v, {}});
-  return Ref(it->second);
+  // A byte value is common both as a byte and zero-extended to a wider
+  // word. Allocate a page only for widths the program actually uses.
+  unsigned width = v.getBitWidth();
+  if (width <= 64 && v.getZExtValue() <= 255) {
+    auto &page = byteValues[width];
+    if (!page)
+      page = std::make_unique<const Term::Constant *[]>(256);
+    auto &entry = page[v.getZExtValue()];
+    if (!entry)
+      entry = &constants.emplace_back(Term::Constant{v, {}});
+    return Ref(entry);
+  }
+  auto it = bvs.find_as(v);
+  if (it != bvs.end())
+    return Ref(*it);
+  const auto *entry = &constants.emplace_back(Term::Constant{v, {}});
+  bvs.insert(entry);
+  return Ref(entry);
 }
 
 Ref Terms::boolean(bool b) { return bools[b]; }
@@ -422,6 +444,8 @@ void Terms::releaseWalkTables() {
   decltype(symbols)().swap(symbols);
   decltype(floating)().swap(floating);
   decltype(bvs)().swap(bvs);
+  for (auto &page : byteValues)
+    page.reset();
   decltype(made)().swap(made);
   for (auto &r : recentEntail)
     r = {};
