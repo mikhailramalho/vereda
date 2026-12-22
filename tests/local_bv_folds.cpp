@@ -58,6 +58,21 @@ int main() {
     Term min = t.bv(APInt::getSignedMinValue(w)), ones = t.bv(APInt::getAllOnes(w));
     Term y = t.symbol("y" + std::to_string(w), s.mkBVSort(w));
     Term z = t.symbol("z" + std::to_string(w), s.mkBVSort(w));
+    same(t.mul(x, ones), s.mkBVMul(raw(x), raw(ones)));
+    same(t.sdiv(x, ones), s.mkBVSDiv(raw(x), raw(ones)));
+    same(t.srem(x, ones), s.mkBVSRem(raw(x), raw(ones)));
+    same(t.udiv(c(0), x), s.mkBVUDiv(raw(c(0)), raw(x)));
+    same(t.urem(c(0), x), s.mkBVURem(raw(c(0)), raw(x)));
+    for (Term k : {c(0), c(1), min, ones, t.add(min, c(1)), t.sub(ones, c(1))}) {
+      compare(x, k);
+      compare(k, x);
+      compare(t.concat(ones, x), t.concat(min, k));
+      compare(t.concat(ones, k), t.concat(ones, x));
+    }
+    Term positive = t.zext(x, 1);
+    assert(t.sext(positive, 1) == t.zext(x, 2));
+    assert(t.ashr(positive, t.zext(y, 1)) == t.lshr(positive, t.zext(y, 1)));
+    assert(t.isFalse(t.eq(t.concat(x, c(0)), t.concat(c(0), c(1)))));
     Term equal = t.eq(x, y);
     for (auto [a, b] : {std::pair(t.add(x, z), t.add(z, y)),
                         std::pair(t.sub(x, z), t.sub(y, z)),
