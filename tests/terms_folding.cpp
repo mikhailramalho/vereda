@@ -14,6 +14,28 @@ int main() {
   auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
   assert(solver);
   camada::SMTSolver &s = **solver;
+  // The index owns no literals. Exercise width-sensitive lookup, growth,
+  // and materialization of saved terms after the walk indices are gone.
+  {
+    Terms literals(s);
+    Term byte = literals.bv(255, 8), word = literals.bv(255, 64);
+    assert(byte != word);
+    // These 64-bit values have the same 32-bit table hash.
+    Term a = literals.bv(111357, 64), b = literals.bv(172917, 64);
+    assert(a != b);
+    APInt high = APInt::getOneBitSet(129, 128);
+    Term wide = literals.bv(high);
+    assert(wide != literals.bv(APInt(129, 0)));
+    for (unsigned i = 0; i < 4096; ++i)
+      literals.bv(i, 32);
+    assert(byte == literals.bv(255, 8) && word == literals.bv(255, 64));
+    assert(a == literals.bv(111357, 64) && b == literals.bv(172917, 64));
+    assert(wide == literals.bv(high));
+    literals.releaseWalkTables();
+    assert(*literals.constant(wide) == high);
+    for (Term x : {byte, word, a, b, wide})
+      assert(literals.solverTerm(x)->getWidth() == x.width());
+  }
   Terms t(s);
 
   {

@@ -906,9 +906,20 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::deque<Term::Join> joins;
   camada::SMTExprRef materialize(const Term::Join *root);
   llvm::DenseMap<const void *, Ref> floating;
-  // The constants' entries, which stay where they are, and each by value.
+  // Constant entries have stable addresses. Index them by their own value so
+  // the hash table needs only a pointer per bucket, even for wide literals.
+  struct ConstantInfo {
+    using Ptr = const Term::Constant *;
+    static unsigned getHashValue(const llvm::APInt &v);
+    static unsigned getHashValue(Ptr p) { return getHashValue(p->value); }
+    static bool isEqual(const llvm::APInt &v, Ptr p) {
+      return llvm::DenseMapInfo<llvm::APInt>::isEqual(v, p->value);
+    }
+    static bool isEqual(Ptr a, Ptr b) { return isEqual(a->value, b); }
+  };
   std::deque<Term::Constant> constants;
-  llvm::DenseMap<llvm::APInt, const Term::Constant *> bvs;
+  llvm::DenseSet<const Term::Constant *, ConstantInfo> bvs;
+  std::unique_ptr<const Term::Constant *[]> byteValues[65];
   // Per solver term made for a constant, the constant.
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
