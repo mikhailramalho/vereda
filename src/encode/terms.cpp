@@ -2507,6 +2507,25 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
   unsigned shift = 0;
   Ref base = n.a;
   switch (n.op) {
+  case Op::BVAnd:
+  case Op::BVOr:
+  case Op::BVXor: {
+    const APInt *mask = constant(n.b);
+    if (!mask) {
+      mask = constant(n.a);
+      base = n.b;
+    }
+    if (!mask)
+      return false;
+    APInt bits = mask->extractBits(hi - lo + 1, lo);
+    if (n.op == Op::BVAnd ? bits.isAllOnes() : bits.isZero()) {
+      e = base;
+      return true;
+    }
+    if ((n.op == Op::BVAnd && bits.isZero()) || (n.op == Op::BVOr && bits.isAllOnes()))
+      result = bv(bits);
+    return false;
+  }
   case Op::Extract:
     hi += n.y;
     lo += n.y;
@@ -3676,6 +3695,13 @@ Ref Terms::select(const Ref &array, const Ref &index) {
   return r;
 }
 
+bool Terms::differentPrefix(const Ref &index, const APInt &value) {
+  if (const Node *n = node(index); n && n->op == Op::Concat)
+    if (const APInt *prefix = constant(n->a))
+      return *prefix != value.extractBits(prefix->getBitWidth(), n->b.width());
+  return false;
+}
+
 Ref Terms::uncached(const Ref &array, const Ref &index) {
   Ref arr = array;
   if (!lambdas.empty()) {
@@ -3733,6 +3759,12 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
           at.offset.getBitWidth() == wanted.offset.getBitWidth()) {
         if (at.offset == wanted.offset)
           return n->c;
+      } else if (at.prefix && !wanted.prefix && !wanted.base) {
+        if (!differentPrefix(n->b, wanted.offset))
+          break;
+      } else if (wanted.prefix && !at.prefix && !at.base) {
+        if (!differentPrefix(index, at.offset))
+          break;
       } else {
         if (!at.prefix || !wanted.prefix || at.prefix.width() != wanted.prefix.width())
           break;
@@ -4088,7 +4120,7 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         auto past = [&](Ref &x) {
           for (const Node *m = node(x); steps && m && m->op == Op::Store; m = node(x), --steps) {
             const APInt *cs = constant(m->b);
-            if (!cs || *cs == i)
+            if (cs ? *cs == i : !differentPrefix(m->b, i))
               return;
             x = m->a;
           }
@@ -4122,9 +4154,9 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
     if (!n || n->op != Op::Store)
       break;
     const APInt *cs = constant(n->b);
-    if (!cs)
+    if (!cs && !differentPrefix(n->b, i))
       break;
-    if (*cs == i)
+    if (cs && *cs == i)
       return n->c;
     arr = n->a;
     n = n->x ? &entries[n->x - 1].n : node(arr);
@@ -4444,12 +4476,12 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
       } else {
         bool two = n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
                    n->op == Op::Concat || n->op == Op::URem || n->op == Op::UDiv ||
-                   n->op == Op::BVOr || n->op == Op::BVXor;
-        bool one = two || n->op == Op::Extract || n->op == Op::ZExt || n->op == Op::SExt;
+                   n->op == Op::BVOr || n->op == Op::BVXor || n->op == Op::BVAnd;
+        bool one = two || n->op == Op::BVNot || n->op == Op::Extract ||
+                   n->op == Op::ZExt || n->op == Op::SExt;
         bool byConst = (n->op == Op::Shl || n->op == Op::LShr) && constant(n->b);
-        bool bvand = n->op == Op::BVAnd;
-        Ref k0 = ite ? n->b : (one || byConst || (bvand && constant(n->b))) ? n->a : Ref();
-        Ref k1 = ite ? n->c : (two || (bvand && constant(n->a))) ? n->b : Ref();
+        Ref k0 = ite ? n->b : (one || byConst) ? n->a : Ref();
+        Ref k1 = ite ? n->c : two ? n->b : Ref();
         schedule(k0);
         schedule(k1);
       }
@@ -4545,15 +4577,16 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
       r = make(0, a ? std::min(a->hi, lim) : lim, 1);
     }
     break;
-  case Op::BVAnd: {
-    const APInt *ca = constant(n.a), *cb = constant(n.b);
-    if (ca || cb) {
-      uint64_t mask = (ca ? *ca : *cb).getZExtValue();
-      a = get(ca ? n.b : n.a);
-      r = make(0, a ? std::min(a->hi, mask) : mask, 1);
-    }
+  case Op::BVNot:
+    if ((a = get(n.a)))
+      r = make(max - a->hi, max - a->lo, a->stride);
     break;
-  }
+  case Op::BVAnd:
+    a = get(n.a);
+    b = get(n.b);
+    if (a || b)
+      r = make(0, std::min<U>(a ? a->hi : max, b ? b->hi : max), 1);
+    break;
   case Op::BVOr:
   case Op::BVXor:
     if ((a = get(n.a)) && (b = get(n.b))) {
@@ -4647,6 +4680,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     const Node *n = resume ? resume : node(x);
     bool arith = n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
     bool ext = n && n->op == Op::SExt;
+    bool complement = n && n->op == Op::BVNot;
     bool byConst = n &&
                    (n->op == Op::Shl || n->op == Op::AShr || n->op == Op::SDiv ||
                     n->op == Op::SRem) &&
@@ -4667,7 +4701,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
         for (const Ref &k : children)
           schedule(k);
       } else {
-        schedule(ite ? n->b : arith || ext || byConst ? n->a : Ref());
+        schedule(ite ? n->b : arith || ext || complement || byConst ? n->a : Ref());
         schedule(ite ? n->c : arith ? n->b : Ref());
       }
       // Past the budget, use the range on every path.
@@ -4702,6 +4736,9 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     if (ext)
       if (auto a = cache.lookup(n->a.id()))
         meet(a->first, a->second);
+    if (complement)
+      if (auto a = cache.lookup(n->a.id()))
+        meet(~a->second, ~a->first);
     // Signed arithmetic that cannot wrap.
     if (arith)
       if (auto a = cache.lookup(n->a.id()))
