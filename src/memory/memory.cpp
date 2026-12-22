@@ -12,6 +12,7 @@
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <set>
+#include <utility>
 #include <vector>
 
 using namespace llvm;
@@ -908,6 +909,7 @@ void Memory::rollbackObjects(const ObjectMark &mark) {
   addressScans.clear();
   decodedAddresses.clear();
   mixedAddresses.clear();
+  tableByteCache.clear(); // Release byte maps retained by discarded table roots.
   addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
@@ -1999,7 +2001,7 @@ Term Memory::matchesObjects(Term p, ArrayRef<uint64_t> kept, ArrayRef<uint64_t> 
   if (kept.size() > 1) {
     // An unresolved read may also yield an id outside the candidate list.
     bool read = false;
-    std::vector<uint64_t> all;
+    SmallVector<uint64_t, 4> all;
     if (complete.empty()) {
       all = candidates(p, /*integers=*/true, &read);
       complete = all;
@@ -2437,18 +2439,25 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       for (uint64_t off = 0; !targets.empty() && n <= size->getZExtValue() - off; off += step) {
         if (seen.contains(off))
           continue;
-        SmallVector<Term, 8> provs;
+        SmallVector<State::Cell, 8> bytes;
+        for (uint64_t i = 0; i < n; ++i)
+          bytes.push_back(readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits))));
         Term bits;
-        for (uint64_t i = 0; i < n; ++i) {
-          State::Cell c = readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits)));
-          provs.push_back(c.prov);
-          bits = bits ? t.concat(c.data, bits) : c.data;
-        }
         for (uint64_t x : targets) {
-          Term at = t.sub(bits, base(t.bv(x, ObjBits)));
+          Term id = t.bv(x, ObjBits);
+          // Reject impossible words before publishing the allocation layout.
+          // Keep the original guard order for symbolic provenance.
+          if (llvm::any_of(bytes, [&](const auto &byte) {
+                return t.constant(byte.prov) && byte.prov != id;
+              }))
+            continue;
+          if (!bits)
+            for (const auto &byte : bytes)
+              bits = bits ? t.concat(byte.data, bits) : byte.data;
+          Term at = t.sub(bits, base(id));
           Term cond = t.lor(t.eq(at, t.bv(0, ptrBits)), t.ult(at, objects[x].size));
-          for (Term prov : provs)
-            cond = t.land(cond, t.eq(prov, t.bv(x, ObjBits)));
+          for (const auto &byte : bytes)
+            cond = t.land(cond, t.eq(byte.prov, id));
           if (t.isFalse(cond))
             continue;
           auto [it, inserted] = edges.try_emplace(x, cond);
@@ -3592,7 +3601,7 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
   // A dispatch is local to a single read from an unchanged state.
   if (dispatch && dispatch->selector == objTerm && (!withProvenance || dispatch->arrays.prov))
     return readOwn(dispatch->object, dispatch->arrays, at, withProvenance);
-  std::vector<uint64_t> objs = candidates(at);
+  auto objs = candidates(at);
   bool allSeparate = !objs.empty();
   llvm::SmallVector<std::pair<uint64_t, const State::Cell *>, 4> sep;
   for (uint64_t o : objs) {
@@ -3891,7 +3900,7 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
   }
 }
 
-std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
+llvm::SmallVector<uint64_t, 4> Memory::candidates(Term p, bool integers, bool *read) {
   // Match collectCandidates: only a pointer choice needs both arms.
   // Bytes at different offsets otherwise share the object selector.
   if (p.width() != ObjBits) {
@@ -3924,7 +3933,7 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   }
   if (!res.fromMemory)
     return {res.ids.begin(), res.ids.end()};
-  std::vector<uint64_t> out;
+  SmallVector<uint64_t, 4> out;
   out.reserve(res.ids.size() + exposedObjects.size());
   std::set_union(res.ids.begin(), res.ids.end(),
                  exposedObjects.begin(), exposedObjects.end(),
@@ -5856,7 +5865,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
       noteWrite(st, ps[i]);
     if (t.isTrue(t.eq(ps[i], null())))
       continue;
-    std::vector<uint64_t> rs = candidates(ps[i]);
+    auto rs = candidates(ps[i]);
     if (i < written.size()) {
       if (const APInt *obj = t.constant(object(ps[i]))) {
         uint64_t o = obj->getZExtValue();
@@ -6540,21 +6549,24 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
 
     llvm::DenseMap<LocalKey, llvm::SmallVector<Term, 4>> incoming;
-    llvm::DenseMap<LocalKey, llvm::DenseSet<const void *>> written;
+    using Written = llvm::DenseSet<const void *>;
+    llvm::DenseMap<LocalKey, Written> written;
     std::vector<LocalKey> work;
     incoming[rootKey].push_back(t.boolean(true));
     written[rootKey] = {};
     if (!parents.lookup(rootKey))
       work.push_back(rootKey);
 
+    // At a fork, copy the first arm only if it establishes a new set.
+    // Later arrivals intersect in place, and the last arm can move.
     auto deliver = [&](const LocalKey &childKey, const Term &cond,
-                       llvm::DenseSet<const void *> w, bool resetWritten) {
+                       auto &&w) {
       if (!t.isFalse(cond)) {
         incoming[childKey].push_back(cond);
-        if (resetWritten) {
+        if (w.empty()) {
           written[childKey].clear();
         } else {
-          auto [wIt, first] = written.try_emplace(childKey, std::move(w));
+          auto [wIt, first] = written.try_emplace(childKey, std::forward<decltype(w)>(w));
           if (!first)
             for (const void *k : llvm::make_early_inc_range(wIt->second))
               if (!w.count(k))
@@ -6625,7 +6637,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
             if (u.second) {
               addProvToBag(res.allObj, v, path);
             } else {
-              std::vector<uint64_t> cs = candidates(i);
+              auto cs = candidates(i);
               bool guarded = exact && cs.size() > 1;
               for (uint64_t o : cs) {
                 if (!used(o))
@@ -6638,25 +6650,25 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           if (!isReplaced && w.size() < MaxOverwritten)
             w.insert(i.id());
         }
-        deliver(LocalKey{a.id(), u.second}, path, std::move(w), false);
+        deliver(LocalKey{a.id(), u.second}, path, std::move(w));
       } else if (t.choice(e, c, a, v)) {
         LocalKey ka{a.id(), u.second}, kv{v.id(), u.second};
         int pick = pickOf(c);
         if (pick >= 0) {
-          deliver(pick ? ka : kv, path, std::move(w), false);
+          deliver(pick ? ka : kv, path, std::move(w));
         } else if (t.isFalse(path)) {
-          deliver(ka, path, {}, false);
-          deliver(kv, path, {}, false);
+          deliver(ka, path, Written{});
+          deliver(kv, path, Written{});
         } else {
-          deliver(ka, t.land(path, c), w, false);
-          deliver(kv, t.land(path, t.lnot(c)), std::move(w), false);
+          deliver(ka, t.land(path, c), w);
+          deliver(kv, t.land(path, t.lnot(c)), std::move(w));
         }
       } else if (auto it = provBelow.find(e.id()); it != provBelow.end()) {
         for (const ProvEdge &pe : it->second.edges) {
           if (skipSpeculative(pe))
             continue;
           if (!pe.fromObject) {
-            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, {}, true);
+            deliver(LocalKey{pe.array.id(), (u.second || pe.byOffset) ? 1u : 0u}, path, Written{});
           } else if (!t.isFalse(path)) {
             deferredEdges.push_back({pe, path});
           }
@@ -6902,7 +6914,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
     return false;
 
   // Flush all objects src may point into so their arrays are up to date.
-  std::vector<uint64_t> srcObjs = candidates(src);
+  auto srcObjs = candidates(src);
   flushSources(st, srcObjs);
 
   Term dstOff = offset(dst);
@@ -7240,7 +7252,7 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
     return;
   if (trackInit)
     copyInitRange(st, dst, src, len);
-  std::vector<uint64_t> srcObjs = candidates(src);
+  auto srcObjs = candidates(src);
   const char *why = nullptr;
   if ((!bound || *bound >= MinSeparate) && !(why = copyRange(st, dst, src, srcObjs, len)))
     return;
@@ -7254,7 +7266,7 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
 const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
                                const std::function<State::Cell(const Term &, bool)> &value,
                                llvm::ArrayRef<ProvEdge> from, RangeWrite mode) {
-  std::vector<uint64_t> objs = candidates(dst);
+  auto objs = candidates(dst);
   if (objs.empty())
     return "through a pointer into no known object";
   if (any_of(objs, [&](uint64_t o) { return fieldStorage.count(o); }))

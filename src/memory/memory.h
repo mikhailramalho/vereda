@@ -700,7 +700,7 @@ private:
   // private IDs. An unexplained read includes object 0 and every exposed
   // object, or sets *read so the caller adds those.
   // Without integers, none for an object fromAddress made.
-  std::vector<uint64_t> candidates(encode::Term p, bool integers = true,
+  llvm::SmallVector<uint64_t, 4> candidates(encode::Term p, bool integers = true,
                                    bool *read = nullptr);
   // Build membership from sorted ids. For a complete selector we may
   // instead exclude a shorter complement, including integer arms.
