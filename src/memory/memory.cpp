@@ -831,6 +831,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
   decodedAddresses.clear();
+  mixedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
@@ -937,6 +938,15 @@ Term Memory::global(const GlobalValue *g) const {
 Term Memory::globalIfAny(const GlobalValue *g) const {
   auto it = globals.find(g);
   return it == globals.end() ? Term() : it->second;
+}
+
+Term Memory::integerAddress(Term p) {
+  if (auto it = mixedAddresses.find(p.id()); it != mixedAddresses.end()) {
+    // Preserve the base publication and layout effects of address().
+    base(object(p));
+    return it->second.second;
+  }
+  return address(p);
 }
 
 Term Memory::address(Term p) {
@@ -1167,8 +1177,48 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromProgramAddress(Term a) {
-  Term r = fromAddress(a);
-  if (Term o = object(r); fromInteger.count(o.id()))
+  // Addressing a pointer with a symbolic object may have read its base
+  // from the layout table. Recover that object only if every possible
+  // row identifies a live, exposed allocation containing the result.
+  Term r;
+  if (bases && !deferAddress && !addressExists && !hasHistory()) {
+    auto recover = [&](Term b, Term off) -> Term {
+      Term table, obj;
+      if (!t.selected(b, table, obj) || table != bases)
+        return {};
+      bool unknown;
+      auto ids = candidates(obj, true, &unknown);
+      if (unknown || ids.empty() || ids.front() == 0 || ids.back() >= objects.size())
+        return {};
+      for (uint64_t id : ids) {
+        const Object &o = objects[id];
+        if (!o.exposed || !baseRows.contains(id) || o.possiblyFreed || o.reused)
+          return {};
+        // Keep one-past addresses in the general search. Another observed
+        // object may start there. Check the actual pointer-width offset,
+        // including any wrapping in the integer arithmetic.
+        Term inside = t.land(o.exists, t.ult(off, o.size));
+        if (!t.isTrue(inside) && !(known && t.decide(inside, known) == 1) &&
+            !addressEntails(inside))
+          return {};
+      }
+      return ptr(obj, off);
+    };
+    Term x, y;
+    if (t.isAdd(a, x, y)) {
+      r = recover(x, y);
+      if (!r)
+        r = recover(y, x);
+    } else {
+      r = recover(a, t.bv(0, ptrBits));
+    }
+  }
+  bool recovered = bool(r);
+  if (!r) {
+    llvm::SaveAndRestore castScope(programCast, true);
+    r = fromAddress(a);
+  }
+  if (Term o = object(r); recovered || fromInteger.count(o.id()))
     programConverted.try_emplace(o.id(), o);
   return r;
 }
@@ -1390,11 +1440,24 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // Expand the starting-base lookup at this address directly. A store
     // array introduces unnecessary array reasoning for the same finite choice.
     Term baseOwner = obj;
+    // A run of one-byte objects needs only one update to selectedBase.
+    // On a one-past match the base is always a - 1, even modulo ptrBits.
+    Term pastByte = t.boolean(false);
+    auto flushPast = [&] {
+      if (!t.isFalse(pastByte)) {
+        selectedBase = t.ite(pastByte, t.sub(a, t.bv(1, ptrBits)), selectedBase);
+        pastByte = t.boolean(false);
+      }
+    };
     size_t observedCount = 0;
     bool matched = false;
     if (known)
       t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
+    // Loads, external inputs and constant addresses often recur across
+    // paths. Keep their selectors shared. Specialize only symbolic program
+    // casts outside event-clock conversions and reusable slot reads.
+    bool prune = programCast && !t.constant(a) && !addressExists && !recordingAddress;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -1404,7 +1467,24 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
+      if (prune && !t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) == 0)
+        continue;
       const APInt *size = t.constant(o.size);
+      // Once the final baseOwner lookup is guaranteed, it already handles
+      // every exact start of a winning observed object. A one-byte static
+      // object (including a function) has only its one-past address left
+      // to test. Keep the usual order in obj at shared boundaries.
+      bool preferred = anyObserved && !addressExists && o.observed && wins(id);
+      if (preferred)
+        baseOwner = t.ite(t.land(o.exists, t.eq(a, o.base)), t.bv(id, ObjBits), baseOwner);
+      if (preferred && observedCount >= 2 && size && size->isOne() &&
+          (o.kind == Kind::Code || o.kind == Kind::Static)) {
+        Term key = t.bv(id, ObjBits);
+        Term past = t.land(o.exists, t.eq(a, t.add(o.base, o.size)));
+        obj = t.ite(past, key, obj);
+        pastByte = t.lor(pastByte, past);
+        continue;
+      }
       bool smallAligned = size && o.align > 1 && llvm::isPowerOf2_64(o.align) &&
                           size->ult(o.align) && llvm::Log2_64(o.align) < ptrBits;
       bool freshEndpoints = !reuseFreed || o.kind != Kind::Heap;
@@ -1459,8 +1539,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         }
       }
       Term exists = addressExists ? addressExists(id, o.exists) : o.exists;
-      if (anyObserved && !addressExists && o.observed && wins(id))
-        baseOwner = t.ite(t.land(exists, t.eq(a, o.base)), t.bv(id, ObjBits), baseOwner);
       Term inside = t.land(exists, within);
       Term matchedInside = t.land(exists, matchedWithin);
       // One past an observed object, where another observed object may
@@ -1494,10 +1572,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
       if (recordingAddress && o.kind == Kind::Heap)
         heaps = t.ite(inside, t.bv(id, ObjBits), heaps);
       obj = t.ite(choose, t.bv(id, ObjBits), obj);
+      flushPast();
       selectedBase = t.ite(choose, o.base, selectedBase);
     }
     if (matched)
       continue;
+    flushPast();
     if (anyObserved && !addressExists && observedCount >= 2) {
       // PNVI-ae-udi: if a winning observed object starts at a, it beats any
       // earlier or later observed object whose one-past address also equals a.
@@ -3626,16 +3706,15 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   return out;
 }
 
-int Memory::side(const Term &c, bool writing) {
+int Memory::side(const Term &c, bool useFacts) {
   if (context) {
     if (t.entails(context, c))
       return 1;
     if (t.entailsNot(context, c))
       return 0;
   }
-  // Facts select an effect's destination, without specializing the pointer
-  // values returned by loads and address conversions to the current path.
-  return writing && decideCondition ? decideCondition(c) : -1;
+  // Only callers whose decisions stay on this path may use encoder facts.
+  return useFacts && decideCondition ? decideCondition(c) : -1;
 }
 
 // Compute the symbolic row before reading the backing byte. Visit only
@@ -3717,7 +3796,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
     at = fieldPointer(at);
   Term cond, x, y;
   if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
-    if (int pick = side(cond, /*writing=*/true); pick >= 0) {
+    if (int pick = side(cond, /*useFacts=*/true); pick >= 0) {
       writeByte(st, pick ? x : y, c, projected);
       return;
     }
@@ -4437,8 +4516,17 @@ Term Memory::load(State &st, Term p, Type *ty) {
         Term b = base(obj);
         Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
         r = ptr(obj, off);
-        if (conv)
-          r = t.ite(isInt, conv, r);
+        if (conv) {
+          Term typed = r;
+          r = t.ite(isInt, conv, typed);
+          // The typed arm adds back the base just subtracted. If the
+          // integer arm also re-encodes to these bits, ptrtoint of the
+          // whole choice can use them without choosing a base again.
+          auto it = decodedAddresses.find(conv.id());
+          if (it != decodedAddresses.end() && it->second.second == bits &&
+              t.choice(r, c, x, y) && c == isInt && x == conv && y == typed)
+            mixedAddresses.try_emplace(r.id(), r, bits);
+        }
       }
       // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids
       // both fromAddress(a) and select(bases, obj), while still

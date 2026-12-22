@@ -25,6 +25,7 @@
 #include <limits>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/EquivalenceClasses.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -1942,6 +1943,21 @@ public:
       temporary.scForwardable = st.scForwardable;
     }
     threadMemoryEvents.clear();
+    const Value *site = nullptr;
+    if (!eventRegionsUnknown) {
+      const Value *address = getLoadStorePointerOperand(&i);
+      if (auto *rmw = dyn_cast<AtomicRMWInst>(&i)) address = rmw->getPointerOperand();
+      if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) address = cx->getPointerOperand();
+      const auto *pt = address ? getPointsTo() : nullptr;
+      analysis::PointsTo::Result targets;
+      if (pt && pt->valid()) targets = pt->targets(address);
+      if (targets.complete && !targets.objects.empty()) {
+        site = targets.objects.front();
+        for (const Value *object : targets.objects) eventRegions.unionSets(site, object);
+      } else {
+        eventRegionsUnknown = true;
+      }
+    }
     for (uint64_t b = 0; b < n; ++b) {
       // Keep the ledger's byte symbols for fragments. Equating them here
       // lets admission use the known data and provenance without expanding
@@ -1956,6 +1972,7 @@ public:
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
       e.memory = true;
+      if (site) eventSites.emplace_back(events.events.size(), site);
       events.events.push_back(e);
       threadMemoryEvents.push_back(index);
       if (!write) bytes[b] = {t.extract(v, 7, 0), t.extract(v, v.width() - 1, 8)};
@@ -2551,6 +2568,9 @@ public:
         spawned = t.lor(spawned, active);
         id = t.ite(match, t.bv(workers.size() + 1, mem.pointerBits()), id);
         workers.push_back({&worker, enc.value(c.getArgOperand(3)), active, currentEvent, trace.thread});
+        for (const auto &cert : mutexCertificates)
+          if (cert.thread == trace.thread && !t.isFalse(cert.initialized))
+            workers.back().initialized.emplace_back(cert.identity, cert.initialized);
       };
       if (auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts()))
         start(*worker, t.boolean(true));
@@ -2669,7 +2689,7 @@ public:
 
   void processExit(Term guard, const memory::State &st, bool normal = true) {
     processExits.push_back({currentEvent, normal});
-    if (!normal || opts.property != Property::ValidMemSafety || threadLocalGlobals.empty()) return;
+    if (!normal || !tracksLeaks() || threadLocalGlobals.empty()) return;
     // The terminating thread's TLS is still live. Its private writes never
     // enter the SC ledger, so record its final pointer slots on this path.
     // An ordinary worker return or pthread_exit ends that thread's TLS.
@@ -2872,7 +2892,7 @@ public:
         auto byte = mem.eventBytes(threadInitial, event.object, 1).front();
         event.initialValue = t.concat(byte.prov, byte.data);
       }
-    if (opts.property == Property::ValidMemSafety && !threadHeap.empty())
+    if (tracksLeaks() && !threadHeap.empty())
       threadLeaks();
   }
 
@@ -3210,6 +3230,10 @@ public:
     for (unsigned index = 0; index < workers.size(); ++index) {
       auto worker = workers[index];
       trace.thread = index + 1;
+      // An initialization before the create happens before every worker
+      // event. No later write stores the uninitialized value, so it holds.
+      for (auto [identity, initialized] : worker.initialized)
+        mutexCertificates.push_back({trace.thread, identity, t.boolean(false), initialized});
       enc.facts = {};
       auto mark = enc.markBindings();
       if (!worker.function->arg_empty())
@@ -3518,6 +3542,9 @@ public:
     }
     resolveKeys();
     collapseMutexSections();
+    if (!eventRegionsUnknown)
+      for (auto [index, site] : eventSites)
+        events.events[index].region = eventRegions.getLeaderValue(site);
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
@@ -8812,10 +8839,18 @@ private:
       if (store) {
         bad = t.lnot(t.eq(p, here));
       } else {
-        // Modular byte distances cover partial overlap and offset wrap.
+        // The written object is constant here. A read whose candidate
+        // objects leave it out cannot meet it: the candidates cover every
+        // object the read may reach, integer and environment provenance
+        // included, as the loads that prepare() flushes for rely on. A
+        // deferred thread address can still name a later allocation.
+        const APInt *dst = t.constant(mem.object(other));
+        if (dst && !mem.deferAddress && !mem.mayPointInto(p, dst->getZExtValue()))
+          continue;
         Term same = t.eq(mem.object(p), mem.object(other));
         if (t.isFalse(same))
           continue;
+        // Modular byte distances cover partial overlap and offset wrap.
         Term a = mem.offset(p), b = mem.offset(other);
         Term overlap = t.lor(t.ult(t.sub(a, b), t.bv(size, bits)),
                               t.ult(t.sub(b, a), t.bv(bytes, bits)));
@@ -10990,7 +11025,7 @@ private:
         continue;
       // An SC prefix can stop immediately before this instruction. Its
       // operands and active frames still exist, including a pending return.
-      if (!workers.empty() && opts.property == Property::ValidMemSafety && arrival != guard) {
+      if (!workers.empty() && tracksLeaks() && arrival != guard) {
         mem.setContext(arrival);
         captureLeakRoots(frame, inst, st, t.land(arrival, t.lnot(guard)), nullptr, true);
         mem.setContext(guard);
@@ -11072,7 +11107,7 @@ private:
         guard = call(frame, *c, guard, st);
         // A blocking operation can stop after the instruction was entered
         // but before it returned. Its caller still owns the same roots.
-        if (!workers.empty() && opts.property == Property::ValidMemSafety && guard != entered) {
+        if (!workers.empty() && tracksLeaks() && guard != entered) {
           const Function *f = ir::calledFunction(*c);
           if (f && is_contained<StringRef>({"pthread_mutex_lock", "pthread_rwlock_rdlock",
                   "pthread_rwlock_wrlock", "sem_wait", "__vereda_sync_once_enter",
@@ -12129,7 +12164,7 @@ private:
       if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
-        if (normal && opts.property == Property::ValidMemSafety &&
+        if (normal && tracksLeaks() &&
             !t.isTrue(captureLeakRoots(frame, c, st, guard, nullptr)))
           throw Unsupported("unresolved thread exit roots");
         return t.boolean(false);
@@ -12161,10 +12196,9 @@ private:
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
             !c.getType()->isVoidTy())
           throw Unsupported("threaded free signature");
-        // Only valid-memsafety's leak check reads the completed free
-        // ledger. The other leak checks read the walk's heap, which a
-        // threaded free leaves untouched.
-        if (opts.property != Property::ValidMemSafety && (cleansLeaks() || tracksLeaks()))
+        // Reachability checks read the completed free ledger. Cleanup
+        // still uses the walk's heap, which a threaded free leaves untouched.
+        if (cleansLeaks())
           throw Unsupported("threaded free under a leak check");
         Term invalid = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_invalid_free");
         threadFrees.push_back({enc.value(c.getArgOperand(0)), guard, trace.clock, invalid});
@@ -14912,7 +14946,7 @@ private:
   // makes no claim and collects no roots.
   void leaks(Frame &frame, const Instruction &inst, Term guard, const memory::State &st,
              bool abnormal = false) {
-    if (threads && opts.property == Property::ValidMemSafety)
+    if (threads && tracksLeaks())
       return; // Only the completed event ledger knows which allocations survive.
     bool returning = isa<ReturnInst>(inst) && stack.size() > 1;
     // An assumed iteration needs no leak hypothesis. In particular the
@@ -15460,7 +15494,7 @@ private:
         if (!t.isTrue(initialized)) {
           Term before = guard;
           guard = t.land(guard, enc.fresh(Type::getInt1Ty(inst.getContext()), "sc_continue"));
-          if (!workers.empty() && opts.property == Property::ValidMemSafety)
+          if (!workers.empty() && tracksLeaks())
             captureLeakRoots(frame, inst, st, t.land(before, t.lnot(guard)), nullptr, true);
           mem.setContext(guard);
         }
@@ -16678,6 +16712,12 @@ private:
   };
   std::vector<ThreadMemoryAccess> threadMemoryAdmission;
   std::vector<size_t> threadMemoryEvents;
+  // The storage each memory event may access, from its address's complete
+  // points-to set. Sets that share a site join one region. Without a
+  // complete set for every access, all of them stay in one unknown region.
+  EquivalenceClasses<const Value *> eventRegions;
+  std::vector<std::pair<size_t, const Value *>> eventSites;
+  bool eventRegionsUnknown = false;
   struct PublishedPointer { Term guard, pointer, clock; };
   std::vector<PublishedPointer> threadPointers;
   DenseMap<const Value *, Term> copiedProvenance;
@@ -16689,6 +16729,8 @@ private:
     unsigned parent = 0;
     size_t end = 0;
     Term result, defined;
+    // The creator's mutex initialization certificates at the create.
+    std::vector<std::pair<Term, Term>> initialized;
   };
   Term undefinedThreadResult;
   std::vector<Worker> workers;
