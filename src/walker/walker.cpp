@@ -13172,6 +13172,16 @@ private:
                   name.starts_with("__vereda_unknown_target"))
                      ? mem.headerPointer()
                      : enc.fresh(c.getType(), tag(), true);
+      // C17 7.21.8.2: fwrite returns at most nmemb, and 0 when size or
+      // nmemb is 0.
+      if (name == "fwrite" && c.arg_size() == 4 &&
+          c.getArgOperand(1)->getType() == c.getType() &&
+          c.getArgOperand(2)->getType() == c.getType()) {
+        Term size = enc.value(c.getArgOperand(1)), count = enc.value(c.getArgOperand(2));
+        Term zero = t.bv(0, size.width());
+        ret = t.ite(t.lor(t.eq(size, zero), t.eq(count, zero)), zero,
+                    t.ite(t.ule(ret, count), ret, count));
+      }
       enc.bind(&c, ret);
     }
     return guard;

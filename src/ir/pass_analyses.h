@@ -1,6 +1,7 @@
 // Stage ir: LLVM analysis managers for one pass pipeline.
 #pragma once
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 
 namespace vereda::ir {
 // Proxies refer to the other managers. Keep them at stable addresses and
@@ -12,7 +13,9 @@ struct PassAnalyses {
   llvm::ModuleAnalysisManager modules;
   llvm::PassBuilder builder;
 
-  PassAnalyses() {
+  explicit PassAnalyses(const llvm::TargetLibraryInfoImpl *library = nullptr) {
+    if (library)
+      functions.registerPass([library] { return llvm::TargetLibraryAnalysis(*library); });
     builder.registerModuleAnalyses(modules);
     builder.registerCGSCCAnalyses(sccs);
     builder.registerFunctionAnalyses(functions);

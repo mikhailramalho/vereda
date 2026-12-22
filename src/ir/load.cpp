@@ -1707,7 +1707,7 @@ static void forwardOverflowInputs(Function &f) {
 // breaks a cycle where it first meets it, and CVP, asking at a loop header
 // before the checks inside, caches the header's counter as unbounded and
 // leaves a check this loop settles (bubblesort's j - 1).
-static void settleOverflowChecks(Module &m) {
+static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library) {
   // function-attrs ran before this step. Even an empty function can be a
   // checked reach_error, or contain a checked unreachable. Its call is an
   // observable event to the walker, regardless of LLVM's memory effects.
@@ -1726,7 +1726,7 @@ static void settleOverflowChecks(Module &m) {
         c->removeFnAttrs(callAttrs);
       }
   }
-  ir::PassAnalyses analyses;
+  ir::PassAnalyses analyses(&library);
   FunctionPassManager passes;
   passes.addPass(CorrelatedValuePropagationPass());
   passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
@@ -3017,8 +3017,7 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
 // intrinsic when the program gives no body, so the encoder computes them.
 // errno is not set; clang keeps sqrt and fma as calls only for it.
 // fmod has no intrinsic; it is lowered to the frem instruction instead.
-static void libmToIntrinsics(Module &m) {
-  static const std::pair<const char *, Intrinsic::ID> names[] = {
+static const std::pair<const char *, Intrinsic::ID> libmIntrinsics[] = {
       {"sqrt", Intrinsic::sqrt},   {"fabs", Intrinsic::fabs},
       {"floor", Intrinsic::floor}, {"ceil", Intrinsic::ceil},
       {"trunc", Intrinsic::trunc}, {"round", Intrinsic::round},
@@ -3026,7 +3025,8 @@ static void libmToIntrinsics(Module &m) {
       {"fmin", Intrinsic::minnum}, {"fmax", Intrinsic::maxnum},
       {"fma", Intrinsic::fma},     {"copysign", Intrinsic::copysign},
       {"roundeven", Intrinsic::roundeven}};
-  for (auto [base, id] : names)
+static void libmToIntrinsics(Module &m) {
+  for (auto [base, id] : libmIntrinsics)
     for (const char *suffix : {"", "f", "l"}) {
       Function *f = m.getFunction(std::string(base) + suffix);
       if (!f || !f->isDeclaration() || f->isVarArg() || !f->getReturnType()->isFloatingPointTy() ||
@@ -3086,7 +3086,10 @@ static void roundInCurrentMode(Module &m) {
       {Intrinsic::fmuladd, Intrinsic::experimental_constrained_fmuladd},
       {Intrinsic::rint, Intrinsic::experimental_constrained_rint},
       {Intrinsic::nearbyint, Intrinsic::experimental_constrained_nearbyint}};
-  for (Function &f : m)
+  for (Function &f : m) {
+    // Linked models deliberately retain their nearest-rounding semantics.
+    if (f.getMetadata("vereda.linked.model"))
+      continue;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       Type *ty = i.getType();
       if (!ty->isFloatingPointTy())
@@ -3123,6 +3126,7 @@ static void roundInCurrentMode(Module &m) {
       i.replaceAllUsesWith(r);
       i.eraseFromParent();
     }
+  }
 }
 
 // The functions the models (models-<bits>.bc in dir) define, read lazily:
@@ -6170,8 +6174,9 @@ static void keepAddressCompares(Module &m, bool keep) {
     m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
-static Error runPipeline(Module &m, StringRef pipeline) {
-  ir::PassAnalyses analyses;
+static Error runPipeline(Module &m, StringRef pipeline,
+                         const TargetLibraryInfoImpl *library = nullptr) {
+  ir::PassAnalyses analyses(library);
   ModulePassManager mpm;
   if (Error e = analyses.builder.parsePassPipeline(mpm, pipeline))
     return e;
@@ -8014,6 +8019,27 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // otherwise aborts when InstCombine needs more than one iteration.
   SmallVector<GlobalVariable *, 4> written = unconstantWritten(*module);
   StringSet<> modelledNames = modelled(models, module->getDataLayout());
+  // LLVM may only synthesize library calls the verifier can resolve. In
+  // particular exp2 has no model, whereas pow does. Preserve simplification
+  // for supported intrinsics, modelled strings, byte-transfer primitives,
+  // fwrite (a walker builtin that printf and fputs fold into),
+  // and for functions the program already declares: those calls exist
+  // anyway, and LLVM folds them on constant arguments (exp(0.3)).
+  TargetLibraryInfoImpl library(module->getTargetTriple());
+  TargetLibraryInfo runtimeLibrary(library);
+  for (unsigned i = 1; i < NumLibFuncs; ++i) {
+    auto fn = static_cast<LibFunc>(i);
+    StringRef name = runtimeLibrary.getName(fn);
+    bool intrinsic = any_of(libmIntrinsics, [&](const auto &entry) {
+      StringRef suffix = name;
+      return suffix.consume_front(entry.first) &&
+             (suffix.empty() || suffix == "f" || suffix == "l");
+    });
+    if (!modelledNames.contains(name) && !intrinsic && !module->getFunction(name) &&
+        !is_contained<StringRef>({"memcpy", "memmove", "memset", "fmod", "fmodf", "fmodl", "fwrite",
+                                 "printf", "fprintf", "dprintf"}, name))
+      library.setUnavailable(fn);
+  }
   keepModelledCalls(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
@@ -8024,7 +8050,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // after beforeCombine has observed the unanchored IR, before the first
   // InstCombine.
   auto witnessAnchors = bits ? keepWitnessState(*module) : SmallVector<WeakTrackingVH, 4>();
-  if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)"))
+  if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)", &library))
     return std::move(e);
   restoreMissingArguments(missingArguments);
   // Each combining pass can infer poison-generating flags again. Do not let
@@ -8051,6 +8077,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     f->setName(name);
   keepNullChoices(*module, {});
   keepAddressCompares(*module, false);
+  // InstCombine can introduce new libm calls after the initial lowering.
+  libmToIntrinsics(*module);
+  roundInCurrentMode(*module);
   intrinsicsToLibm(*module, modelledNames);
   dropSafeChecks(*module, "__vereda_check_divisor");
   dropSafeChecks(*module, "__vereda_check_count_zero");
@@ -8274,7 +8303,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // bare unreachable blocks after the checked CFG cleanup, failing its audit.
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
-    settleOverflowChecks(*module);
+    settleOverflowChecks(*module, library);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
     // restore exit snapshots before the walker can rebind those registers.
@@ -8289,6 +8318,18 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (isa<AssumeInst>(i))
           i.eraseFromParent();
   }
+  // Overflow settling also runs InstCombine, after the first model link.
+  // Resolve its new calls before handing the module to the walker. Models
+  // are already prepared when built; linkModels instruments only new bodies.
+  libmToIntrinsics(*module);
+  roundInCurrentMode(*module);
+  intrinsicsToLibm(*module, modelledNames);
+  if (any_of(*module, [&](const Function &f) {
+        return f.isDeclaration() && !f.use_empty() && modelledNames.contains(f.getName());
+      }))
+    if (Error e = linkModels(*module, models, divByZeroCheck, countZeroCheck,
+                             floatCastOverflowCheck, alignmentCheck, derefCheck, entry))
+      return std::move(e);
   restoreWitnessLocals(*module, observations);
   dropUnusedNondetLocals(nondetValues);
   dropWitnessState(witnessAnchors);
