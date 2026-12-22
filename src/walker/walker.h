@@ -17,7 +17,7 @@
 #include <tuple>
 #include <vector>
 
-namespace llvm { class APFloat; class CallBase; class DominatorTree; class LoopInfo; }
+namespace llvm { class APFloat; class CallInst; class ConstantInt; class CallBase; class DominatorTree; class LoopInfo; }
 namespace vereda::analysis { class Loops; }
 
 namespace vereda::walker {
@@ -114,10 +114,11 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &cand
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &terms);
 
-// One private bug probe. Each floating input receives this value and each
-// integer input receives zero. All copies of Options report to the same trial.
-struct FloatProbe {
-  const llvm::APFloat &value;
+// A floating trial fixes one float and uses zero for integer inputs.
+// An integer replay consumes the proposed calls in execution order.
+struct InputProbe {
+  const llvm::APFloat *value;
+  llvm::ArrayRef<std::pair<llvm::CallInst *, llvm::ConstantInt *>> inputs;
   bool used = false;
 };
 
@@ -202,7 +203,7 @@ struct Options {
   bool *checkedLassoIncomplete = nullptr;
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
-  FloatProbe *floatProbe = nullptr;
+  InputProbe *inputProbe = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
   analysis::WitnessRanges *witnessRanges = nullptr;
