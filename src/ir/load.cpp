@@ -3622,7 +3622,7 @@ static bool stackPair(CallInst *c, StringRef code, StringRef ops, bool flags) {
 
 // Recognize the kernel's device-register asm before the threaded admission
 // scan as well as during lowering. Keep the original operand spellings.
-enum class KernelIO { None, In, Out, Read, Write, Current, Barrier };
+enum class KernelIO { None, In, Out, Read, Write, Current, Barrier, PortString };
 static KernelIO kernelIO(CallInst *c) {
   auto *ia = dyn_cast<InlineAsm>(c->getCalledOperand());
   if (!ia || ia->getDialect() != InlineAsm::AD_ATT || ia->canThrow() || ia->isAlignStack())
@@ -3640,6 +3640,22 @@ static KernelIO kernelIO(CallInst *c) {
     std::string suffix(1, "bwlq"[i]);
     std::string output = i == 0 ? "${0:b}" : "$0";
     if (i < 3 && ia->hasSideEffects()) {
+      // The tied pointer and count are the complete architectural outputs
+      // of forward string I/O. Require the native address size for both.
+      bool input = code.ends_with("ins" + suffix);
+      StringRef text = code;
+      text.consume_front("cld ; ");
+      if ((text.consume_front("rep; ") || text.consume_front("rep ; ") ||
+           text.consume_front("rep ")) &&
+          (text == "ins" + suffix || text == "outs" + suffix) &&
+          constraints == (input ? "={di},={cx},{dx},0,1" : "={si},={cx},{dx},0,1") &&
+          !c->hasOperandBundles() && c->arg_size() == 3 &&
+          c->getArgOperand(0)->getType()->isIntegerTy() &&
+          c->getArgOperand(1)->getType() == PointerType::getUnqual(c->getContext()) &&
+          c->getArgOperand(2)->getType()->isIntegerTy(arch == Triple::x86 ? 32 : 64) &&
+          c->getType() == StructType::get(c->getArgOperand(1)->getType(),
+                                         c->getArgOperand(2)->getType()))
+        return KernelIO::PortString;
       if ((code == "in" + suffix + " ${1:w}, " + output ||
            code == "in ${1:w},$0") && constraints == "={ax},N{dx}" &&
           c->getType()->isIntegerTy(width) && c->arg_size() == 1 &&
@@ -4184,7 +4200,22 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
     Instruction *before = c->getPrevNode(); // each lowering puts its instructions before c
     Value *r = nullptr;
     KernelIO io = kernelIO(c);
-    if (io == KernelIO::In) {
+    if (io == KernelIO::PortString) {
+      StringRef op = ia->getAsmString().rsplit(' ').second;
+      unsigned size = op.ends_with("b") ? 1 : op.ends_with("w") ? 2 : 4;
+      auto *addr = c->getArgOperand(1), *count = c->getArgOperand(2);
+      auto *ft = FunctionType::get(b.getVoidTy(), {b.getInt16Ty(), b.getPtrTy(), count->getType()}, false);
+      std::string name = ("__vereda_rep_" + op).str();
+      if (auto *g = m.getNamedValue(name); g && (!isa<Function>(g) || !g->isDeclaration() ||
+                                                g->getValueType() != ft))
+        continue;
+      auto port = b.CreateZExtOrTrunc(c->getArgOperand(0), b.getInt16Ty());
+      b.CreateCall(m.getOrInsertFunction(name, ft), {port, addr, count});
+      auto *bytes = b.CreateMul(count, ConstantInt::get(count->getType(), size));
+      Value *next = b.CreateGEP(b.getInt8Ty(), addr, bytes);
+      r = b.CreateInsertValue(PoisonValue::get(ty), next, 0);
+      r = b.CreateInsertValue(r, ConstantInt::get(count->getType(), 0), 1);
+    } else if (io == KernelIO::In) {
       c->setMetadata("vereda.asm.outside", MDNode::get(m.getContext(), {}));
     } else if (io == KernelIO::Out) {
       r = PoisonValue::get(ty);
@@ -6615,6 +6646,15 @@ static void markClosedFormatter(Function &root, const SmallPtrSetImpl<Function *
       if (!call)
         continue;
       Function *callee = call->getCalledFunction();
+      // A C declaration without a prototype can win over a model's
+      // zero-argument declaration. The walker resolves the same target.
+      if (!callee && call->arg_empty()) {
+        auto *decl = calledFunction(*call);
+        if (decl && decl->isDeclaration() && decl->isVarArg() && decl->arg_empty() &&
+            decl->getReturnType() == call->getType() &&
+            decl->getName().starts_with("__VERIFIER_nondet_"))
+          callee = decl;
+      }
       if (!callee || !isa<CallInst>(i) || call->hasOperandBundles())
         return;
       StringRef name = callee->getName();
@@ -6666,8 +6706,10 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
         model->deleteBody();
   // An intrinsic still has LLVM transfer semantics when the program
   // supplies its own C function. Give just these calls a separate model.
-  for (StringRef name : {"memcpy", "memmove", "memset"}) {
-    std::string alias = ("__vereda_thread_" + name).str();
+  // Port wrappers in the input can likewise define insb and friends.
+  for (StringRef name : {"memcpy", "memmove", "memset", "insb", "insw", "insl",
+                         "outsb", "outsw", "outsl"}) {
+    std::string alias = ((name.starts_with("mem") ? "__vereda_thread_" : "__vereda_rep_") + name).str();
     Function *decl = m.getFunction(alias);
     Function *model = models->getFunction(name);
     if (!decl || !decl->isDeclaration() || !model || !model->isMaterializable()) continue;
