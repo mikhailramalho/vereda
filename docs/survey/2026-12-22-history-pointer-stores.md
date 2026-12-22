@@ -11,10 +11,9 @@ A pointer store into a possibly historical object is now admitted when
 three facts hold. The target is live (the loop proof from the liveness
 step). Every SSA origin of the target has one constant extent. The stored
 pointer is null, a global or a value whose history tag folds to false.
-Constant extents now also follow allocation wrappers: functions whose
-every return gives the same direct call, with scalar arguments mapped from
-each call site. Recursion, operand bundles, linked library models,
-adjusted pointers and sizes that are not constant stay opaque.
+Constant extents still come only from direct `malloc` and `calloc` calls.
+Following allocation wrappers was tried and dropped: no wrapper variant,
+not even one that only returns `malloc(n)`, ever proved a step.
 
 One site row stands for every generation at an allocation site, so a
 strong update to that row would also update the other generations. After

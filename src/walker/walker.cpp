@@ -11324,60 +11324,6 @@ private:
     return value;
   }
 
-  // Follow direct allocation wrappers only when every normal return
-  // returns the very same call result. Substitute scalar arguments at
-  // each call site so different uses of one wrapper may have different
-  // extents. Recursion, pointer adjustments and unknown sizes stay opaque.
-  std::optional<uint64_t> allocationExtent(const CallBase *call) {
-    SmallVector<const CallBase *, 4> callers;
-    SmallPtrSet<const Function *, 4> seen;
-    auto *f = call->getCalledFunction();
-    while (f && !f->isDeclaration()) {
-      if (call->hasOperandBundles() || f->getMetadata("vereda.linked.model") ||
-          !seen.insert(f).second)
-        return std::nullopt;
-      const CallBase *origin = nullptr;
-      for (const BasicBlock &block : *f)
-        if (auto *ret = dyn_cast<ReturnInst>(block.getTerminator())) {
-          auto *result = dyn_cast_or_null<CallBase>(ret->getReturnValue());
-          if (!result || (origin && origin != result))
-            return std::nullopt;
-          origin = result;
-        }
-      if (!origin)
-        return std::nullopt;
-      callers.push_back(call);
-      call = origin;
-      f = call->getCalledFunction();
-    }
-    if (!f || call->hasOperandBundles() ||
-        (f->getName() != "malloc" && f->getName() != "calloc") ||
-        call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
-      return std::nullopt;
-    unsigned bits = mem.pointerBits();
-    APInt extent(bits, 1);
-    for (const auto &arg : call->args()) {
-      const Value *actual = arg.get();
-      for (auto *caller : reverse(callers)) {
-        auto *formal = dyn_cast<Argument>(actual);
-        if (!formal)
-          break;
-        if (formal->getParent() != caller->getCalledFunction() ||
-            formal->getArgNo() >= caller->arg_size())
-          return std::nullopt;
-        actual = caller->getArgOperand(formal->getArgNo());
-      }
-      auto *c = dyn_cast<ConstantInt>(actual);
-      if (!c || c->getBitWidth() != bits)
-        return std::nullopt;
-      bool overflow = false;
-      extent = extent.umul_ov(c->getValue(), overflow);
-      if (overflow)
-        return std::nullopt;
-    }
-    return extent.getZExtValue();
-  }
-
   // Both properties check scalar observations. Neither asks whether an
   // access fits in the object or the generation is still alive.
   bool scalarHistoryProperty() const {
@@ -11414,10 +11360,24 @@ private:
         continue;
       }
       auto *call = dyn_cast<CallBase>(v);
-      auto extent = call ? allocationExtent(call) : std::nullopt;
-      if (!extent || (size && *size != *extent))
+      auto *f = call ? call->getCalledFunction() : nullptr;
+      if (!f || !f->isDeclaration() ||
+          (f->getName() != "malloc" && f->getName() != "calloc") ||
+          call->arg_size() != (f->getName() == "malloc" ? 1u : 2u))
         return std::nullopt;
-      size = extent;
+      APInt extent(bits, 1);
+      for (const auto &arg : call->args()) {
+        auto *c = dyn_cast<ConstantInt>(arg.get());
+        if (!c || c->getBitWidth() != bits)
+          return std::nullopt;
+        bool overflow = false;
+        extent = extent.umul_ov(c->getValue(), overflow);
+        if (overflow)
+          return std::nullopt;
+      }
+      if (size && *size != extent.getZExtValue())
+        return std::nullopt;
+      size = extent.getZExtValue();
     }
     if (!size)
       return std::nullopt;
