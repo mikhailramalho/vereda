@@ -10796,6 +10796,95 @@ private:
            !exitsWithoutMemory(bb) && endRegion(bb, MaxEndRegion) <= MaxEndRegion;
   }
 
+  // A result stored through a pointer chain may be tested after writes
+  // to other fields. Resolve each access in the pre-allocation heap.
+  // Only the final pointer reload may observe a write in this block.
+  bool storedFailureExits(const CallBase &c, const memory::State &st) {
+    if (threads || mutexOnly || opts.sequentialThreadPrefix || opts.induction ||
+        opts.property != Property::UnreachCall || c.isTerminator() ||
+        !c.getType()->isPointerTy() || c.getType()->getPointerAddressSpace() ||
+        mem.layout().getIndexSizeInBits(0) != mem.pointerBits())
+      return false;
+    auto *br = dyn_cast<CondBrInst>(c.getParent()->getTerminator());
+    auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+    if (!cmp || !cmp->isEquality() || !isa<ConstantPointerNull>(cmp->getOperand(1)) ||
+        !exitsWithoutMemory(*br->getSuccessor(cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1)))
+      return false;
+    auto *test = dyn_cast<LoadInst>(cmp->getOperand(0));
+    if (!test || test->getParent() != c.getParent() || !c.comesBefore(test))
+      return false;
+
+    const auto &dl = mem.layout();
+    DenseMap<const Value *, Term> reads;
+    auto address = [&](const Value *v, uint64_t bytes) -> Term {
+      if (v->getType()->getPointerAddressSpace())
+        return {};
+      APInt delta(mem.pointerBits(), 0);
+      auto *base = v->stripAndAccumulateConstantOffsets(dl, delta, true);
+      Term p = reads.lookup(base);
+      if (!p) {
+        auto *def = dyn_cast<Instruction>(base);
+        if (!def || (def->getParent() == c.getParent() && !def->comesBefore(&c)))
+          return {};
+        p = enc.bound(base);
+      }
+      return p ? mem.heapRange(p, delta.getZExtValue(), bytes) : Term();
+    };
+    SmallVector<std::pair<Term, uint64_t>, 4> writes;
+    auto untouched = [&](Term at, uint64_t bytes) {
+      // heapRange returns a concrete object and offset within its extent.
+      for (const auto &[other, size] : writes) {
+        if (mem.object(at) != mem.object(other))
+          continue;
+        auto a = t.constant(mem.offset(at))->getZExtValue();
+        auto b = t.constant(mem.offset(other))->getZExtValue();
+        if (a < b + size && b < a + bytes)
+          return false;
+      }
+      return true;
+    };
+
+    Term saved;
+    for (auto it = std::next(c.getIterator()); !it->isTerminator(); ++it) {
+      const Instruction &i = *it;
+      if (&i == cmp || isa<GetElementPtrInst>(i))
+        continue;
+      if (auto *store = dyn_cast<StoreInst>(&i)) {
+        auto *v = store->getValueOperand();
+        if (!store->isSimple() || (v != &c && !isa<ConstantInt>(v)))
+          return false;
+        uint64_t bytes = dl.getTypeStoreSize(v->getType());
+        Term at = address(store->getPointerOperand(), bytes);
+        if (!at || !untouched(at, bytes))
+          return false;
+        writes.emplace_back(at, bytes);
+        if (v == &c)
+          saved = at;
+        continue;
+      }
+      auto *load = dyn_cast<LoadInst>(&i);
+      if (!load || !load->isSimple() || load->getType() != c.getType())
+        return false;
+      uint64_t bytes = dl.getTypeStoreSize(load->getType());
+      Term at = address(load->getPointerOperand(), bytes);
+      if (!at)
+        return false;
+      if (load == test) {
+        if (at != saved)
+          return false;
+        continue;
+      }
+      if (!untouched(at, bytes))
+        return false;
+      auto snapshot = st;
+      Term value = mem.load(snapshot, at, load->getType());
+      if (!mem.stablePointerSource(snapshot, at, value, mem.getContext()))
+        return false;
+      reads[load] = value;
+    }
+    return true;
+  }
+
   // Whether an allocation failing at c only exits: c's block tests its result
   // against null and the null side calls exit or spins at once
   // (exitsWithoutMemory).
@@ -16856,7 +16945,7 @@ private:
       size = t.mul(count, size);
     }
     ok = t.land(ok, mem.fits(size));
-    if (!opts.forceMallocSuccess && !failureExits(c))
+    if (!opts.forceMallocSuccess && !failureExits(c) && !storedFailureExits(c, st))
       ok = t.land(ok, enc.fresh(Type::getInt1Ty(c.getContext()), "malloc_succeeds"));
     size_t firstObject = mem.objectCount();
     Term reused;
