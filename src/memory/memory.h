@@ -296,6 +296,8 @@ public:
   // The size in bytes of the object with id obj, a pointer-width term.
   encode::Term size(encode::Term obj);
   encode::Term address(encode::Term p);
+  // Whether unsigned address order is exactly offset order for this pair.
+  bool offsetsPreserveOrder(encode::Term p, encode::Term q);
   // Explicit pointer-to-integer conversions can reuse the bytes of a
   // mixed pointer load instead of reconstructing its numeric address.
   encode::Term integerAddress(encode::Term p);

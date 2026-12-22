@@ -117,6 +117,32 @@ static void addressBoundaries(unsigned bits) {
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     vereda::memory::Memory mem(t, dl);
+    Term size = t.bv(16, bits);
+    Term p = mem.allocate(size, 1, t.boolean(true));
+    Term q = mem.allocate(size, 1, t.boolean(true));
+    Term g = t.symbol("present", (*solver)->mkBoolSort());
+    Term optional = mem.allocate(size, 1, g);
+    Term i = t.symbol("index", (*solver)->mkBVSort(bits));
+    Term within = mem.advance(p, t.bvand(i, t.bv(15, bits)));
+    Term end = mem.advance(p, size);
+    assert(mem.offsetsPreserveOrder(p, end));
+    assert(mem.offsetsPreserveOrder(within, end));
+    assert(!mem.offsetsPreserveOrder(p, mem.advance(p, t.bv(17, bits))));
+    assert(!mem.offsetsPreserveOrder(p, mem.advance(p, t.bv(-1, bits))));
+    assert(!mem.offsetsPreserveOrder(p, mem.advance(p, i)));
+    assert(!mem.offsetsPreserveOrder(p, q));
+    assert(!mem.offsetsPreserveOrder(mem.null(), mem.null()));
+    assert(!mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    Term less = t.ult(mem.address(within), mem.address(end));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(less))}) ==
+           camada::CheckResult::UNSAT);
+  }
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
     mem.trackGarbage = true;
     Term g = t.symbol("branch", (*solver)->mkBoolSort());
     Term p = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
