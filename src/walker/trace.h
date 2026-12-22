@@ -3,6 +3,7 @@
 #pragma once
 #include "encode/terms.h"
 #include "ir/debug.h"
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <llvm/ADT/Hashing.h>
@@ -143,10 +144,28 @@ public:
   auto begin() const { return steps.begin(); }
   auto end() const { return steps.end(); }
   size_t size() const { return steps.size(); }
+  // An incremental walk retains both this trace and its Terms. Previously
+  // observed roots are immutable, so visit just the suffix added since the
+  // last bound. A checkpoint can replace that suffix even at the same size.
+  void observeLayout(encode::Terms &terms) {
+    while (observedSteps < steps.size() && terms.delayingLayout()) {
+      const auto &step = steps[observedSteps++];
+      for (auto term : {step.guard, step.value, step.offset})
+        terms.observeLayout(term);
+    }
+    while (observedSummaries < summaries.size() && terms.delayingLayout()) {
+      const auto &range = summaries[observedSummaries++];
+      for (auto term : {range.guard, range.index, range.trips, range.lower})
+        terms.observeLayout(term);
+    }
+  }
+
   void truncate(size_t n) {
     steps.resize(n);
     while (!summaries.empty() && summaries.back().end > n)
       summaries.pop_back();
+    observedSteps = std::min(observedSteps, n);
+    observedSummaries = std::min(observedSummaries, summaries.size());
   }
   void summarise(size_t begin, encode::Term index, encode::Term trips, encode::Term guard,
                  encode::Term lower = {}) {
@@ -181,6 +200,7 @@ private:
     }
   };
 
+  size_t observedSteps = 0, observedSummaries = 0;
   std::deque<Step> steps;
   std::vector<SummaryTrace> summaries;
   std::vector<ir::SourceLoc> locs;

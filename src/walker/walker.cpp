@@ -6191,6 +6191,7 @@ private:
     });
     DenseMap<Value *, Term> env, roots;
     SmallVector<Term, 4> predicates;
+    SmallVector<std::pair<Term, Term>, 4> equalities;
     SmallVector<APInt, 4> constants;
     SmallVector<Value *> variables;
     SmallVector<Term> actual;
@@ -6269,8 +6270,11 @@ private:
       // roots and no path facts. Only total scalar operations reach here.
       enc.encode(i);
       env[&i] = enc.bound(&i);
-      if (isa<ICmpInst>(i))
+      if (auto *cmp = dyn_cast<ICmpInst>(&i)) {
         predicates.push_back(env[&i]);
+        if (cmp->isEquality() && get(cmp->getOperand(0)).isBV())
+          equalities.emplace_back(get(cmp->getOperand(0)), get(cmp->getOperand(1)));
+      }
 
       return true;
     };
@@ -6479,6 +6483,23 @@ private:
             candidates.push_back(t.land(candidates[k], t.ule(t.bv(constant), before[j])));
           }
       }
+    }
+    // When the distance between two compared values changes by a constant
+    // stride, its low countr_zero(stride) bits survive even a wrap. Unequal
+    // residues keep the comparison unequal forever. Propose the relation at
+    // that width and check closure and reachability as for every other set.
+    for (auto [a, b] : equalities) {
+      Term nextA = replace(a, after);
+      Term nextB = replace(b, after);
+      if (!nextA || !nextB)
+        continue;
+      Term stride = t.sub(t.sub(nextA, a), t.sub(nextB, b));
+      const APInt *step = t.constant(stride);
+      if (!step || step->isZero() || !step->countr_zero())
+        continue;
+      unsigned high = step->countr_zero() - 1;
+      Term same = t.eq(t.extract(a, high, 0), t.extract(b, high, 0));
+      candidates.push_back(t.land(path, t.lnot(same)));
     }
     // Closure contains only fresh scalar roots. Keep it independent of the
     // walk's prefix constraints, search state, and array encoding.

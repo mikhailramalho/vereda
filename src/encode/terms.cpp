@@ -604,6 +604,11 @@ bool Terms::entails(const Ref &guard, const Ref &lit) {
     return true;
   const void *gid = guard.id();
   const void *lid = lit.id();
+  // A term is made after its operands, so a node made after guard is not in
+  // its and/or structure: guard does not entail it.
+  if (auto l = nodes.find(lid); l != nodes.end())
+    if (auto g = nodes.find(gid); g != nodes.end() && g->second.idx < l->second.idx)
+      return false;
   for (auto &slot : entailCache) {
     if (slot.guard == gid) {
       slot.stamp = ++entailStamp;
@@ -2661,6 +2666,66 @@ std::pair<Ref, APInt> Terms::splitOffset(const Ref &e) const {
   return {e, APInt(e.width(), 0)};
 }
 
+// A reduction over a permutation can leave the solver two long adder or
+// XOR chains. Compare their leaves without rebuilding intermediate sums.
+// Count visits across equalities so comparing every prefix stays linear,
+// even if unfolding a shared DAG would take exponential work. Each node
+// pays for two binary trees (one per side) including their leaves.
+bool Terms::sameReduction(Ref a, Ref b) {
+  const size_t limit = 4 * nodes.size();
+  const Node *l = node(a), *r = node(b);
+  while (l && r && l->op == r->op) {
+    // Identical outer operations preserve equality. In particular, do
+    // not distribute division over addition or compare truncated inputs.
+    bool slice = l->op == Op::Extract && l->x == r->x && l->y == r->y;
+    bool divide = (l->op == Op::SDiv || l->op == Op::UDiv) && l->b == r->b;
+    if (!slice && !divide)
+      break;
+    if (reductionVisits >= limit)
+      return false;
+    ++reductionVisits;
+    a = l->a;
+    b = r->a;
+    l = node(a);
+    r = node(b);
+  }
+  if (!l || !r || l->op != r->op || (l->op != Op::Add && l->op != Op::BVXor) ||
+      a.width() != b.width())
+    return false;
+
+  // Addition needs the same multiplicities, XOR only the same parity.
+  // Constants combine at the reduction width, including modular wrap.
+  bool isXor = l->op == Op::BVXor;
+  APInt offset(a.width(), 0);
+  llvm::SmallDenseMap<const void *, int64_t, 16> balance;
+  llvm::SmallVector<Ref, 32> work;
+  for (int sign : {1, -1}) {
+    work.push_back(sign == 1 ? a : b);
+    while (!work.empty()) {
+      if (reductionVisits >= limit)
+        return false;
+      ++reductionVisits;
+      Ref x = work.pop_back_val();
+      if (const Node *n = node(x); n && n->op == l->op) {
+        work.push_back(n->a);
+        work.push_back(n->b);
+      } else if (const APInt *v = constant(x)) {
+        if (isXor)
+          offset ^= *v;
+        else if (sign > 0)
+          offset += *v;
+        else
+          offset -= *v;
+      } else if (isXor) {
+        balance[x.id()] ^= 1;
+      } else {
+        balance[x.id()] += sign;
+      }
+    }
+  }
+  return offset.isZero() && llvm::all_of(balance, [](auto entry) { return !entry.second; });
+}
+
 std::optional<Terms::Bijection> Terms::bijection(const Ref &x) const {
   const Node *n = node(x);
   if (!n) return {};
@@ -2736,6 +2801,8 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
         return boolean(oa == ob);
       const Node *na = node(a), *nb = node(b);
       if (na && nb) {
+        if (na->op == nb->op && sameReduction(a, b))
+          return boolean(true);
         if (na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x)
           return eq(na->a, nb->a);
         if (na->op == Op::SExt && nb->op == Op::SExt && na->x == nb->x)
@@ -4101,12 +4168,17 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
       return {};
     bool disjoint = false, same = true;
     for (unsigned part = 0; part < index.size(); ++part) {
+      // Without the read's range in this word, the write's cannot show
+      // either answer: neither extract nor range it.
+      const auto &wanted = index[part];
+      if (!wanted) {
+        same = false;
+        continue;
+      }
       unsigned low = 64 * part;
       auto at = rangeOf(extract(n->b, std::min(low + 63, n->b.width() - 1), low), known);
-      const auto &wanted = index[part];
-      same &= wanted && at && wanted->lo == wanted->hi && at->lo == at->hi &&
-              wanted->lo == at->lo;
-      if (!wanted || !at)
+      same &= at && wanted->lo == wanted->hi && at->lo == at->hi && wanted->lo == at->lo;
+      if (!at)
         continue;
       uint64_t stride = std::gcd(wanted->stride, at->stride);
       disjoint |= wanted->hi < at->lo || at->hi < wanted->lo ||
@@ -5289,7 +5361,7 @@ Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth,
 
 Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
-  if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
+  if (inAssuming || constant(e) || !(e.isBV() || e.isBool()) || noBounds.contains(key))
     return e;
   assert(!rangeQueryDepth && "given would disturb an open range query");
   auto it = givenBounds.find(key);

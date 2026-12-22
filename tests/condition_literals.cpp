@@ -78,5 +78,12 @@ int main() {
   assert(evicted && nested == positive);
   assert(collect(condition, true) == positive);
   assert(collect(condition, false) == negative);
+
+  // entails answers by structure: a literal made after the guard is not
+  // in it, one made before may be, below a conjunction or both disjuncts.
+  Term p = lit(), q = lit();
+  Term guard = t.land(shared(p, 3), t.lor(t.land(q, lit()), t.land(lit(), q)));
+  assert(t.entails(guard, p) && t.entails(guard, q));
+  assert(!t.entails(guard, lit()) && !t.entails(p, guard));
   return 0;
 }
