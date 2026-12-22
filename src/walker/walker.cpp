@@ -4292,6 +4292,81 @@ private:
     }
   }
 
+  // Follow one use at a time. A value used as both an argument and a
+  // bundle operand must pass both checks, as must repeated arguments.
+  struct ValueFlow {
+    SmallVector<const Value *, 8> pending;
+    SmallPtrSet<const Value *, 16> seen;
+
+    explicit ValueFlow(const Value *root) { push(root); }
+    void push(const Value *v) {
+      if (seen.insert(v).second)
+        pending.push_back(v);
+    }
+    const Value *next() { return pending.empty() ? nullptr : pending.pop_back_val(); }
+
+    enum Kind { Integer, Pointer };
+    bool argument(const CallBase &call, const Use &use, Kind kind) {
+      if (!call.isArgOperand(&use))
+        return false;
+      const Function *callee = ir::calledFunction(call);
+      unsigned i = call.getArgOperandNo(&use);
+      if (!callee || callee->isDeclaration() || i >= callee->arg_size())
+        return false;
+      if (kind == Pointer && (call.paramHasAttr(i, Attribute::ByVal) ||
+                              call.paramHasAttr(i, Attribute::InAlloca)))
+        return false;
+      push(callee->getArg(i));
+      return true;
+    }
+
+    // An indirect use prevents a complete list. Keep any direct callers
+    // already queued for policies that continue after an escape.
+    bool callers(const ReturnInst &ret) {
+      const Function *f = ret.getFunction();
+      for (const Use &use : f->uses()) {
+        auto *call = dyn_cast<CallBase>(use.getUser());
+        if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
+          return false;
+        push(call);
+      }
+      return true;
+    }
+  };
+
+  static bool pointerExpression(const ConstantExpr &ce) {
+    return isa<GEPOperator>(ce) || ce.getOpcode() == Instruction::BitCast ||
+           ce.getOpcode() == Instruction::AddrSpaceCast;
+  }
+
+  struct PointerTracker : CaptureTracker {
+    ValueFlow flow;
+    bool found = false;
+    explicit PointerTracker(const Value *root) : flow(root) {}
+    void tooManyUses() override { found = true; }
+    bool run() {
+      while (const Value *v = flow.next()) {
+        PointerMayBeCaptured(v, this, MaxCaptureUses);
+        if (found)
+          break;
+      }
+      return found;
+    }
+
+    bool forward(const Use &use) {
+      const User *user = use.getUser();
+      if (auto *ce = dyn_cast<ConstantExpr>(user); ce && pointerExpression(*ce)) {
+        flow.push(ce);
+        return true;
+      }
+      if (auto *call = dyn_cast<CallBase>(user))
+        return flow.argument(*call, use, ValueFlow::Pointer);
+      if (auto *ret = dyn_cast<ReturnInst>(user))
+        return flow.callers(*ret);
+      return false;
+    }
+  };
+
   bool exposed(const Value *v) {
     // The library can obtain errno through its own accessor, even when the
     // program never calls __errno_location or otherwise exposes its address.
@@ -4323,10 +4398,10 @@ private:
         at = next;
       }
     }
-    struct Tracker : CaptureTracker {
+    struct Tracker : PointerTracker {
       bool local, tls;
-      bool exposed = false;
-      explicit Tracker(bool local, bool tls) : local(local), tls(tls) {}
+      Tracker(const Value *v, bool tls)
+          : PointerTracker(v), local(isa<AllocaInst>(v)), tls(tls) {}
       bool shouldExplore(const Use *u) override {
         // Threaded IR marks observations volatile. An atomic access through
         // a TLS pointer is still private, but storing the pointer can publish it.
@@ -4339,56 +4414,20 @@ private:
         }
         return !local || !analysis::volatileAddressUse(u);
       }
-      SmallVector<const Value *, 8> work;
-      SmallPtrSet<const Value *, 16> seen;
-      void tooManyUses() override { exposed = true; }
       Action captured(const Use *u, UseCaptureInfo ci) override {
-        auto *ce = dyn_cast<ConstantExpr>(u->getUser());
-        if (ce && (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-                   ce->getOpcode() == Instruction::AddrSpaceCast)) {
-          work.push_back(ce);
+        if (forward(*u) || integerDifference(u->getUser()))
           return ContinueIgnoringReturn;
-        }
-        if (integerDifference(u->getUser()))
-          return ContinueIgnoringReturn;
-        if (auto *call = dyn_cast<CallBase>(u->getUser());
-            call && call->isArgOperand(u)) {
-          const Function *f = ir::calledFunction(*call);
-          unsigned i = call->getArgOperandNo(u);
-          if (f && !f->isDeclaration() && i < f->arg_size() &&
-              !call->paramHasAttr(i, Attribute::ByVal) &&
-              !call->paramHasAttr(i, Attribute::InAlloca)) {
-            work.push_back(f->getArg(i));
-            return ContinueIgnoringReturn;
-          }
-        }
-        if (auto *ret = dyn_cast<ReturnInst>(u->getUser())) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-              exposed = true;
-              return Stop;
-            }
-            work.push_back(call);
-          }
-          return ContinueIgnoringReturn;
-        }
-        exposed = !isa<Instruction>(u->getUser()) || !capturesAddressIsNullOnly(ci.UseCC);
-        return exposed ? Stop : Continue;
+        // A return that could not be followed has an indirect caller.
+        found = isa<ReturnInst>(u->getUser()) || !isa<Instruction>(u->getUser()) ||
+                !capturesAddressIsNullOnly(ci.UseCC);
+        return found ? Stop : Continue;
       }
     };
     auto [it, inserted] = exposes.try_emplace(v, true);
     if (inserted) {
       auto *global = dyn_cast<GlobalVariable>(v);
-      Tracker tracker(isa<AllocaInst>(v), threads && global && global->isThreadLocal());
-      tracker.work.push_back(v);
-      while (!tracker.work.empty() && !tracker.exposed) {
-        const Value *p = tracker.work.pop_back_val();
-        if (tracker.seen.insert(p).second)
-          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
-      }
-      it->second = tracker.exposed;
+      Tracker tracker(v, threads && global && global->isThreadLocal());
+      it->second = tracker.run();
     }
     return it->second;
   }
@@ -4899,27 +4938,21 @@ private:
   bool observedUnattributed() const { return observation->indirect; }
   bool observed(const Value *v) {
     const ObservationFacts &facts = *observation;
-    struct Tracker : CaptureTracker {
+    struct Tracker : PointerTracker {
       Walk &walk;
-      bool observed = false, escaped = false;
-      SmallVector<const Value *, 8> work;
-      SmallPtrSet<const Value *, 16> seen;
-      explicit Tracker(Walk &walk) : walk(walk) {}
-      void tooManyUses() override { observed = true; }
+      bool escaped = false;
+      Tracker(const Value *v, Walk &walk) : PointerTracker(v), walk(walk) {}
       Action captured(const Use *u, UseCaptureInfo) override {
         const User *user = u->getUser();
         if (auto *inst = dyn_cast<Instruction>(user);
             inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
           return Continue;
+        if (forward(*u))
+          return ContinueIgnoringReturn;
         if (auto *ce = dyn_cast<ConstantExpr>(user)) {
-          if (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-              ce->getOpcode() == Instruction::AddrSpaceCast) {
-            work.push_back(ce);
-            return ContinueIgnoringReturn;
-          }
           if (ce->getOpcode() == Instruction::PtrToInt) {
-            observed = !walk.unobservedAddress(ce);
-            return observed ? Stop : Continue;
+            found = !walk.unobservedAddress(ce);
+            return found ? Stop : Continue;
           }
           escaped = true;
           return Continue;
@@ -4928,40 +4961,16 @@ private:
         if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
           return Continue;
         if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
-          observed = !walk.unobservedAddress(cast);
-          return observed ? Stop : Continue;
+          found = !walk.unobservedAddress(cast);
+          return found ? Stop : Continue;
         }
         if (auto *cmp = dyn_cast<ICmpInst>(user)) {
-          observed = walk.comparesObjects(cmp);
-          return observed ? Stop : Continue;
+          found = walk.comparesObjects(cmp);
+          return found ? Stop : Continue;
         }
-        if (auto *call = dyn_cast<CallBase>(user)) {
-          if (call->isInlineAsm()) {
-            observed = true;
-            return Stop;
-          }
-          const Function *f = ir::calledFunction(*call);
-          if (call->isArgOperand(u)) {
-            unsigned i = call->getArgOperandNo(u);
-            if (f && !f->isDeclaration() && i < f->arg_size() &&
-                !call->paramHasAttr(i, Attribute::ByVal) &&
-                !call->paramHasAttr(i, Attribute::InAlloca)) {
-              work.push_back(f->getArg(i));
-              return ContinueIgnoringReturn;
-            }
-          }
-        }
-        if (auto *ret = dyn_cast<ReturnInst>(user)) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-              escaped = true;
-              return Continue;
-            }
-            work.push_back(call);
-          }
-          return ContinueIgnoringReturn;
+        if (auto *call = dyn_cast<CallBase>(user); call && call->isInlineAsm()) {
+          found = true;
+          return Stop;
         }
         escaped = true;
         return Continue;
@@ -4969,14 +4978,8 @@ private:
     };
     auto [it, inserted] = observes.try_emplace(v, true);
     if (inserted) {
-      Tracker tracker(*this);
-      tracker.work.push_back(v);
-      while (!tracker.work.empty() && !tracker.observed) {
-        const Value *p = tracker.work.pop_back_val();
-        if (tracker.seen.insert(p).second)
-          PointerMayBeCaptured(p, &tracker, MaxCaptureUses);
-      }
-      it->second = tracker.observed || (tracker.escaped && facts.indirect);
+      Tracker tracker(v, *this);
+      it->second = tracker.run() || (tracker.escaped && facts.indirect);
     }
     return it->second;
   }
@@ -5037,9 +5040,7 @@ private:
         if (capturedProvenance)
           return Stop;
         auto *ce = dyn_cast<ConstantExpr>(u->getUser());
-        if (ce && ce->getType()->isPointerTy() &&
-            (isa<GEPOperator>(ce) || ce->getOpcode() == Instruction::BitCast ||
-             ce->getOpcode() == Instruction::AddrSpaceCast)) {
+        if (ce && ce->getType()->isPointerTy() && pointerExpression(*ce)) {
           // LLVM conservatively captures constant expressions. As in exposed,
           // follow pointer-preserving expressions to their actual uses instead.
           work.push_back(ce);
@@ -5129,18 +5130,15 @@ private:
   // reconstruct an address. Follow SSA integer computations; memory and
   // unknown calls are excluded because they could hide a later inttoptr.
   static bool integerOnly(const Value *root) {
-    SmallVector<const Value *, 8> work{root};
-    SmallPtrSet<const Value *, 16> seen;
-    while (!work.empty()) {
-      const Value *v = work.pop_back_val();
-      if (!seen.insert(v).second)
-        continue;
-      for (const User *u : v->users()) {
+    ValueFlow flow(root);
+    while (const Value *v = flow.next()) {
+      for (const Use &use : v->uses()) {
+        const User *u = use.getUser();
         if (isa<UncondBrInst, CondBrInst, SwitchInst>(u))
           continue;
         if ((isa<BinaryOperator, PHINode, SelectInst, CastInst, ICmpInst>(u)) &&
             u->getType()->isIntegerTy()) {
-          work.push_back(u);
+          flow.push(u);
           continue;
         }
         if (auto *call = dyn_cast<CallBase>(u)) {
@@ -5148,33 +5146,11 @@ private:
           if (f && (f->getName() == "__VERIFIER_assume" ||
                     f->getName() == "__VERIFIER_assert"))
             continue;
-          if (f && !f->isDeclaration()) {
-            bool passed = false;
-            for (const Use &use : call->operands())
-              if (use.get() == v && !call->isArgOperand(&use))
-                return false;
-            for (unsigned i = 0; i < call->arg_size(); ++i) {
-              if (call->getArgOperand(i) != v)
-                continue;
-              if (i >= f->arg_size())
-                return false;
-              passed = true;
-              work.push_back(f->getArg(i));
-            }
-            if (passed)
-              continue;
-          }
+          if (flow.argument(*call, use, ValueFlow::Integer))
+            continue;
         }
-        if (auto *ret = dyn_cast<ReturnInst>(u)) {
-          const Function *f = ret->getFunction();
-          for (const Use &use : f->uses()) {
-            auto *call = dyn_cast<CallBase>(use.getUser());
-            if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f)
-              return false;
-            work.push_back(call);
-          }
+        if (auto *ret = dyn_cast<ReturnInst>(u); ret && flow.callers(*ret))
           continue;
-        }
         return false;
       }
     }
@@ -5298,16 +5274,14 @@ private:
         ok = false;
         break;
       }
-      SmallVector<const Value *, 8> work{v};
-      SmallPtrSet<const Value *, 8> seen{v};
-      while (!work.empty() && ok) {
-        const Value *p = work.pop_back_val();
-        for (const User *u : p->users()) {
+      ValueFlow flow(v);
+      while (const Value *p = flow.next()) {
+        for (const Use &use : p->uses()) {
+          const User *u = use.getUser();
           if (isa<ICmpInst>(u) || isa<LoadInst>(u) || integerDifference(u))
             continue;
           if (isa<GEPOperator, PHINode, SelectInst>(u)) {
-            if (seen.insert(u).second)
-              work.push_back(u);
+            flow.push(u);
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
@@ -5338,49 +5312,17 @@ private:
                 continue;
               }
             }
-            if (callee && !callee->isDeclaration()) {
-              bool passed = false, supported = true;
-              for (const Use &use : c->operands())
-                if (use.get() == p && !c->isArgOperand(&use))
-                  supported = false;
-              for (unsigned i = 0; i < c->arg_size(); ++i) {
-                if (c->getArgOperand(i) != p)
-                  continue;
-                passed = true;
-                if (i >= callee->arg_size() || c->paramHasAttr(i, Attribute::ByVal) ||
-                    c->paramHasAttr(i, Attribute::InAlloca)) {
-                  supported = false;
-                  break;
-                }
-                const Argument *arg = callee->getArg(i);
-                if (seen.insert(arg).second)
-                  work.push_back(arg);
-              }
-              if (passed && supported)
-                continue;
-            }
-          }
-          if (auto *ret = dyn_cast<ReturnInst>(u)) {
-            // A returned alias may be used by any caller. Checking all of
-            // them is conservative, including recursive call graphs.
-            const Function *f = ret->getFunction();
-            bool direct = true;
-            for (const Use &use : f->uses()) {
-              auto *call = dyn_cast<CallBase>(use.getUser());
-              if (!call || !call->isCallee(&use) || ir::calledFunction(*call) != f) {
-                direct = false;
-                break;
-              }
-              if (seen.insert(call).second)
-                work.push_back(call);
-            }
-            if (direct)
+            if (flow.argument(*c, use, ValueFlow::Pointer))
               continue;
           }
+          if (auto *ret = dyn_cast<ReturnInst>(u); ret && flow.callers(*ret))
+            continue;
           noPointers[v] = false;
           ok = false;
           break;
         }
+        if (!ok)
+          break;
       }
     }
     if (ok) {
