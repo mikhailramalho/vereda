@@ -2,13 +2,11 @@
 #include "ir/callee.h"
 
 #include "analysis/global_pointer_slots.h"
-#include <cctype>
 #include <deque>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SparseBitVector.h>
-#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
@@ -23,30 +21,6 @@ namespace {
 bool isHeapAllocName(StringRef name) {
   return is_contained<StringRef>(
       {"malloc", "calloc", "aligned_alloc", "valloc", "strdup", "strndup"}, name);
-}
-
-bool isPurePrintf(const CallBase &call, StringRef name) {
-  if (name == "puts" || name == "putchar")
-    return true;
-  if (name != "printf" || call.arg_empty())
-    return false;
-  StringRef fmt;
-  if (!getConstantStringInfo(call.getArgOperand(0), fmt))
-    return false;
-  // %n writes to a pointer argument; reject any format string containing it.
-  for (size_t i = 0; i < fmt.size(); ++i) {
-    if (fmt[i] != '%')
-      continue;
-    ++i;
-    while (i < fmt.size() && !std::isalpha(static_cast<unsigned char>(fmt[i])) && fmt[i] != '%')
-      ++i;
-    while (i < fmt.size() &&
-           is_contained<char>({'h', 'l', 'j', 'z', 't', 'L'}, fmt[i]))
-      ++i;
-    if (i < fmt.size() && fmt[i] == 'n')
-      return false;
-  }
-  return true;
 }
 
 bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
@@ -67,7 +41,7 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
     return true;
   if (name.starts_with("__VERIFIER_nondet_") && !call.getType()->isPointerTy())
     return true;
-  if (isPurePrintf(call, name))
+  if (ir::outputWithoutCountStore(call, name))
     return true;
   return false;
 }

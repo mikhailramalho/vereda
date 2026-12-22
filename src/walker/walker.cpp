@@ -11818,36 +11818,22 @@ private:
     // checking such an asm stays refused. Making an object unknown does not
     // check that the write, whose address and size the asm's text alone
     // gives, is inside a live object.
-    if (auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand())) {
+    if (c.isInlineAsm()) {
       if (mutexOnly)
         throw Unsupported("inline assembly with synchronization ledger");
-      SmallVector<Term, 8> written;
-      // An asm with no memory operand and no "memory" clobber only sets its
-      // registers, which each thread has its own of: no SC event.
-      bool other = false, reads = false;
-      unsigned arg = 0;
-      // An asm goto may leave by a label (ir::registerOnlyAsm).
-      if (!isa<CallInst>(c) || c.getMetadata("vereda.asm.undeclared.write"))
+      auto memory = ir::asmMemory(c);
+      if (!memory || c.getMetadata("vereda.asm.undeclared.write"))
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-      for (const InlineAsm::ConstraintInfo &ci : ia->ParseConstraints()) {
-        if (ci.Type == InlineAsm::isLabel)
-          throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-        if (ci.Type == InlineAsm::isClobber) {
-          other |= ci.Codes[0] == "{memory}";
-          continue;
-        }
-        if (ci.Type == InlineAsm::isOutput && ci.isIndirect)
-          written.push_back(enc.value(c.getArgOperand(arg)));
-        reads |= ci.isIndirect;
-        if (ci.isIndirect || ci.Type == InlineAsm::isInput)
-          ++arg;
-      }
-      if (threads && (other || reads))
+      SmallVector<Term, 8> written;
+      for (Value *output : memory->outputs)
+        written.push_back(enc.value(output));
+      // Indirect inputs also access memory and need a threaded event.
+      if (threads && (memory->clobber || memory->indirect))
         throw Unsupported("inline assembly in threaded program");
-      if (other || !written.empty()) {
+      if (memory->mayWrite()) {
         if (accessChecked())
           throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
-        if (other) {
+        if (memory->clobber) {
           written.clear();
           for (Value *a : c.args())
             if (a->getType()->isPointerTy())
@@ -11863,19 +11849,15 @@ private:
             return t.boolean(false);
           }
           mem.appendExposedObjects(written);
-          SmallVector<StringRef, 8> names;
-          ir::asmNames(ia->getAsmString(), names);
-          for (StringRef name : names)
-            if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(*c.getModule(), name));
-                g && !g->isConstant())
-              written.push_back(enc.value(g));
+          for (auto *g : ir::asmMutableGlobals(c))
+            written.push_back(enc.value(g));
           for (GlobalVariable *g : externs)
             written.push_back(enc.value(g));
           written.push_back(mem.outside());
           localeUnknown = true;
         }
-        mem.havocCall(st, written, {}, other);
-        if (other && errnoObject)
+        mem.havocCall(st, written, {}, memory->clobber);
+        if (memory->clobber && errnoObject)
           mem.havoc(st, enc.value(errnoObject));
       }
       if (!c.getType()->isVoidTy())
