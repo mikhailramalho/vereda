@@ -618,7 +618,26 @@ int main() {
     };
     assert(t.decide(t.land(first, second), known) == 1);
   }
-  return 0;
+  // Translate unsigned bounds, including runs crossing either boundary.
+  {
+    Term x = t.symbol("translated", byte);
+    auto check = [&](Term cond, unsigned lo, unsigned hi, int slo, int shi) {
+      std::optional<Terms::Bounds> got;
+      t.narrow(cond, true, {}, [&](const Term &v, const Terms::Bounds &b) {
+        if (v == x)
+          got = b;
+      });
+      assert(got && got->ulo == lo && got->uhi == hi && got->slo == slo && got->shi == shi);
+    };
+    check(t.ule(t.sub(x, t.bv(50, 8)), t.bv(10, 8)), 50, 60, 50, 60);
+    check(t.ult(t.add(x, t.bv(3, 8)), t.bv(7, 8)), 0, 255, -3, 3);
+    check(t.ult(t.sub(x, t.bv(126, 8)), t.bv(5, 8)), 126, 130, -128, 127);
+    Term a = t.zext(x, 24), b = t.zext(t.symbol("residue", byte), 24);
+    auto multiple = [&](Term v, unsigned k) { return t.mul(v, t.bv(k, 32)); };
+    Term six = multiple(a, 6), nine = multiple(b, 9);
+    assert(t.decide(t.eq(six, t.add(nine, t.bv(1, 32))), {}) == 0);
+    assert(t.decide(t.eq(six, t.add(nine, t.bv(3, 32))), {}) == -1);
+  }
   // Repeated root queries have identical fresh-query budgets. Facts (including
   // absent facts) are fetched once per version, and a set inside narrow must
   // invalidate both kinds of cached answer before the next literal.
@@ -646,6 +665,12 @@ int main() {
     assert(first > 0);
     query();
     assert(reads == first && t.scratchClears == clears);
+    // A new root with shared operands can also reuse this generation.
+    Term sibling = t.ule(t.sub(x, y), t.bv(200, 32));
+    t.narrow(sibling, true, known, [&](const Term &, const Terms::Bounds &) {},
+             &memo, [&] { return version; });
+    assert(t.scratchClears == clears);
+    first = reads;
     // An intervening query replaces scratch even when it leaves the facts
     // version alone. The cached answer must invalidate that generation.
     t.decide(cond, {});
@@ -791,7 +816,8 @@ int main() {
   // than zero and one can still overflow. Check the solver agrees.
   Term minimum = t.bv(llvm::APInt::getSignedMinValue(32));
   Term minOverflow = t.smulo(t.select(other, ri), minimum);
-  assert(t.decide(minOverflow, {}) == -1);
+  // Both possible reads (7 and 8) are outside the safe interval [0, 1].
+  assert(t.decide(minOverflow, {}) == 1);
   assert((*solver)->checkSatAssuming({t.solverTerm(minOverflow)}) == camada::CheckResult::SAT);
   auto zeroOne = [&](const Term &x) -> std::optional<Terms::Bounds> {
     return x == ri ? std::optional<Terms::Bounds>({0, 1, 0, 1}) : std::nullopt;

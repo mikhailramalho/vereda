@@ -5178,6 +5178,13 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     std::optional<Range> x = rangeOf(n->a, known), y = rangeOf(n->b, known);
     if (x && y && (x->hi < y->lo || y->hi < x->lo))
       return 0;
+    if (x && y) {
+      // Equal values must agree modulo every common divisor of the strides.
+      // A singleton has stride zero and contributes its only residue.
+      uint64_t d = std::gcd(x->stride, y->stride);
+      if (d > 1 && x->lo % d != y->lo % d)
+        return 0;
+    }
     if (x && y && x->lo == x->hi && y->lo == y->hi) // one value each, the same
       return 1;
     // A join can keep Boolean exclusions but only a coarse numeric hull.
@@ -5296,7 +5303,14 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       if (!f || (f->slo <= v && v <= f->shi))
         b.slo = b.shi = v;
     } else {
-      clearScratch(); // set may have moved a bound since the last query
+      // Reuse shared subexpressions only within the same facts generation.
+      // Exhaustion can leave coarse answers in scratch, so a new root
+      // needs a fresh walk then. Each root gets its own traversal budget.
+      if (memo->scratchClears != scratchClears || !knownBudget.nodes || !knownBudget.ites ||
+          !knownSBudget.nodes || !knownSBudget.ites)
+        clearScratch();
+      else
+        resetKnownBudgets();
       if (std::optional<Range> r = rangeOf(e, known ? Known(facts) : Known(), &f))
         b.ulo = r->lo, b.uhi = r->hi;
       if (auto s = srange(e, known ? Known(facts) : Known(), &f))
@@ -5347,6 +5361,35 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
     // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
     const Node *x = node(e);
+    // Undo a constant translation in the bit-vector ring. A circular
+    // interval can cross zero or the sign boundary. In each order only
+    // tighten the hull when its endpoints are still in increasing order.
+    if (x && (x->op == Op::Add || x->op == Op::Sub)) {
+      auto step = bijection(e);
+      if (!step || (step->op == Op::Sub && step->constantLeft))
+        return;
+      auto inverse = [&](uint64_t v) {
+        return step->map(APInt(w, v), true).getZExtValue();
+      };
+      Ref a = step->input;
+      Bounds ba = now(a), na = ba;
+      uint64_t lo = inverse(b.ulo), hi = inverse(b.uhi);
+      if (lo <= hi) {
+        na.ulo = std::max(ba.ulo, lo);
+        na.uhi = std::min(ba.uhi, hi);
+      }
+      if (toSigned(lo, w) <= toSigned(hi, w)) {
+        na.slo = std::max(ba.slo, toSigned(lo, w));
+        na.shi = std::min(ba.shi, toSigned(hi, w));
+      }
+      for (uint64_t v : b.excluded) {
+        uint64_t u = inverse(v);
+        if (!llvm::is_contained(na.excluded, u))
+          na.excluded.push_back(u);
+      }
+      update(a, ba, na);
+      return;
+    }
     // A wrapping signed abs has nonnegative values only after INT_MIN is
     // excluded. Its upper bound then bounds either sign of the same operand.
     if (x && x->op == Op::Ite && e.isBV() && w <= 64) {
