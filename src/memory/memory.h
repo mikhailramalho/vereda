@@ -631,6 +631,7 @@ private:
   const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
+  bool programCast = false;
   int addressSide(const encode::Term &condition);
   bool addressEntails(const encode::Term &condition);
   // Set only during one typed-slot scan, whose context and facts stay fixed.
@@ -1001,7 +1002,7 @@ private:
   encode::Term context;
   bool initialising = false;
   // Whether the context settles a condition, optionally using encoder facts
-  // for byte stores and uncached address conversions.
+  // for byte stores and explicit integer-to-pointer casts.
   int side(const encode::Term &c, bool useFacts = false);
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);

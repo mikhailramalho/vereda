@@ -20,7 +20,49 @@ paths, since its recorded read set does not include the encoder's
 Boolean answers. Deferred concurrent conversions use their own
 event-clock visibility and keep the old search as well.
 
-## vmwgfx
+## Scope after the bench run
+
+The original implementation at 81a3f4a17 applied this proof to all
+ordinary conversions. Bench found a regression in both 32_floppy runs.
+The first case went from 22.95 to 63.47 seconds on CI, and the second
+from 35.84 to 90.02 seconds. Both continued to find the violation.
+
+On the first run a diagnostic recorded 128 skipped visits. Implicit
+loads contributed 80 and other implicit decodes 39. The remaining
+nine were explicit casts. On the second run the explicit casts that
+dropped owners were constants. Specializing only explicit casts
+recovered the first run locally, but the second still took 137.77 s
+vs 79.78 s on main. Sharing the same selectors for recurring inputs
+matters as much as making individual selectors small.
+
+Apply the extra guard decision only to symbolic explicit casts. Keep
+the existing general search for implicit loads, outside addresses
+and constants. Scope the distinction to the conversion and restore
+it on return. The 32- and 64-bit tests check both the shared decoders
+and the path-specific cast on the same allocation.
+
+On vmwgfx main3 the revised proof skips 99,210 of 666,725 candidate
+visits, including 91,134 stack and 8,076 heap visits. In the first
+query the count of reachable 64-bit unsigned less-than-or-equal
+nodes falls from 537,439 to 425,173 and 64-bit choices from 294,266
+to 224,682. With 03686d331 and 79e7848ea included on both sides,
+the corresponding counts fall from 216,575 to 127,364 and from
+139,700 to 79,461. The diagnostic stops before solving.
+
+On the 32-bit heap control below, the revised branch proves SUCCESSFUL
+in 28.53 seconds and 562,124 KiB, compared with 67.06 seconds and
+925,396 KiB on main. The first 32_floppy case returns the expected
+FAILED in 52.76 seconds compared with 53.67 seconds on main and
+142.46 seconds with the original change. The second walk returns
+to 396 checks in 14.84 seconds, compared with 396 in 16.60 seconds
+on main and 384 in 120.37 seconds with the original change.
+
+## Original measurements at 81a3f4a17
+
+The following vmwgfx runs and controls describe the initial broader
+implementation before the scope change.
+
+### vmwgfx
 
 Release, LLVM 23.1.6, Camada 0.27, Bitwuzla 0.11.1 on a shared host.
 Compare 6096ce806 against the change. The separate integration pair
@@ -63,7 +105,7 @@ walk before a property query. Neither gained a verdict.
 | main2 main | incomplete | | 217.13 | 5,381,384 |
 | main2 change | incomplete | | 211.56 | 5,226,620 |
 
-## Completed controls
+### Completed controls
 
 Both synthetic controls put allocations in one branch. The other
 branch repeatedly converts an arbitrary unsigned long via uintptr_t

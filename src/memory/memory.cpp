@@ -1167,6 +1167,7 @@ Term Memory::fromAddress(Term a) {
 }
 
 Term Memory::fromProgramAddress(Term a) {
+  llvm::SaveAndRestore castScope(programCast, true);
   Term r = fromAddress(a);
   if (Term o = object(r); fromInteger.count(o.id()))
     programConverted.try_emplace(o.id(), o);
@@ -1395,6 +1396,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     if (known)
       t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
+    // Loads, external inputs and constant addresses often recur across
+    // paths. Keep their selectors shared. Specialize only symbolic program
+    // casts outside event-clock conversions and reusable slot reads.
+    bool prune = programCast && !t.constant(a) && !addressExists && !recordingAddress;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -1404,11 +1409,7 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
-      // Retain layout order even for a conditional allocation absent on
-      // this path. A deferred conversion uses its own event clock, and a
-      // reusable slot decode must not depend on unrecorded encoder facts.
-      if (!addressExists && !recordingAddress && !t.isTrue(o.exists) &&
-          side(o.exists, /*useFacts=*/true) == 0)
+      if (prune && !t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) == 0)
         continue;
       const APInt *size = t.constant(o.size);
       bool smallAligned = size && o.align > 1 && llvm::isPowerOf2_64(o.align) &&

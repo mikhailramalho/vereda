@@ -446,11 +446,18 @@ int main(int argc, char **argv) {
     Term p = mem.allocate(t.bv(8, bits), 1, live);
     Term x = t.symbol("raw-address", (*solver)->mkBVSort(bits));
     Term outside = mem.ptr(t.bv(0, mem.object(p).width()), x);
+    Term shared = mem.fromAddress(x);
+    assert(shared != outside);
+    Term fixed = t.bv(8192, bits);
+    Term common = mem.fromProgramAddress(fixed);
     mem.setContext(t.lnot(live));
     assert(mem.fromProgramAddress(x) == outside);
+    assert(mem.fromAddress(x) == shared);
     mem.setContext(t.boolean(true));
     mem.decideCondition = [&](Term c) { return c == live ? 0 : -1; };
     assert(mem.fromProgramAddress(x) == outside);
+    assert(mem.fromAddress(x) == shared);
+    assert(mem.fromProgramAddress(fixed) == common);
 
     // Deferred conversions consult their own event, even when the
     // current encoder would have excluded the allocation.
