@@ -1,4 +1,5 @@
 #include "analysis/affine.h"
+#include "analysis/call_slice.h"
 #include "analysis/integer_rows.h"
 #include "analysis/writes.h"
 #include "ir/callee.h"
@@ -15,6 +16,7 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <map>
@@ -876,77 +878,49 @@ bool sameAffineEquality(const Candidate &a, const Candidate &b) {
 std::vector<Candidate> affineCandidates(const Function &entry,
                                          CandidateCallOptions calls, AffineStats *stats) {
   std::vector<Candidate> out;
-  SmallVector<const Function *> work{&entry}, seen;
+  CallSlice slice;
+  SmallVector<const Function *> work{&entry};
+  SetVector<const Function *> seen;
   while (!work.empty()) {
     auto *f = work.pop_back_val();
-    if (f->isDeclaration() || llvm::is_contained(seen, f))
+    if (f->isDeclaration() || !seen.insert(f))
       continue;
-    seen.push_back(f);
-    for (auto &b : *f)
-      for (auto &i : b)
-        if (auto *call = dyn_cast<CallBase>(&i))
-          if (auto *callee = ir::calledFunction(*call))
-            work.push_back(callee);
+    for (auto &i : instructions(f))
+      if (auto *call = dyn_cast<CallBase>(&i))
+        if (auto *callee = ir::calledFunction(*call)) {
+          work.push_back(callee);
+          if (calls.unreachCall) {
+            slice.sites[callee].push_back(call);
+            if (callee->getName() == "reach_error")
+              slice.relevant.insert(f);
+          }
+        }
   }
+
   DenseSet<const Value *> needed;
-  const DenseSet<const Value *> *selection = nullptr;
-  if (calls.unreachCall) {
-    DenseMap<const Function *, SmallVector<const CallBase *>> sites;
-    SmallVector<const Function *> targets;
-    for (auto *f : seen)
-      for (auto &b : *f)
-        for (auto &i : b)
-          if (auto *call = dyn_cast<CallBase>(&i))
-            if (auto *callee = ir::calledFunction(*call)) {
-              sites[callee].push_back(call);
-              if (callee->getName() == "reach_error")
-                targets.push_back(f);
-            }
-    DenseSet<const Function *> relevant;
-    while (!targets.empty()) {
-      auto *f = targets.pop_back_val();
-      if (relevant.insert(f).second)
-        for (auto *site : sites[f])
-          targets.push_back(site->getFunction());
-    }
-    // Match the octagon call relevance: private callee loops enter through
-    // actual data dependencies. Seed control predicates in property-reaching
-    // functions and writes that can communicate with a later property check.
-    // Keeping every such predicate/write is conservative; no path is pruned.
+  if (!slice.relevant.empty()) {
+    slice.includeCallers();
+    // Keep control predicates in property-reaching functions and all
+    // writes that could communicate with a later property check.
     SmallVector<const Value *> todo;
-    if (!relevant.empty()) {
-      selection = &needed;
-      for (auto *f : seen)
-        for (auto &b : *f)
-          for (auto &i : b)
-            if ((relevant.contains(f) &&
-                 isa<CondBrInst, SwitchInst, IndirectBrInst>(i)) ||
-                isa<StoreInst>(i))
-              for (auto &v : i.operands())
-                todo.push_back(v);
-    }
+    for (auto *f : seen)
+      for (auto &i : instructions(f))
+        if (isa<StoreInst>(i) || (slice.relevant.contains(f) &&
+                                  isa<CondBrInst, SwitchInst, IndirectBrInst>(i)))
+          append_range(todo, i.operands());
     while (!todo.empty()) {
       auto *v = todo.pop_back_val();
       if (!needed.insert(v).second)
         continue;
-      if (auto *arg = dyn_cast<Argument>(v)) {
-        for (auto *site : sites[arg->getParent()])
-          if (auto *actual = ir::calledArgument(*site, *arg))
-            todo.push_back(actual);
-      } else if (auto *call = dyn_cast<CallBase>(v)) {
-        if (auto *callee = ir::calledFunction(*call))
-          for (auto &b : *callee)
-            if (auto *ret = dyn_cast<ReturnInst>(b.getTerminator());
-                ret && ret->getReturnValue())
-              todo.push_back(ret->getReturnValue());
-      } else if (auto *i = dyn_cast<Instruction>(v)) {
-        for (auto &operand : i->operands())
-          todo.push_back(operand);
-      }
+      if (isa<Argument, CallBase>(v))
+        slice.addInputs(v, todo);
+      else if (auto *i = dyn_cast<Instruction>(v))
+        append_range(todo, i->operands());
     }
   }
   for (auto *f : seen)
-    analyze(*const_cast<Function *>(f), f == &entry, out, selection, stats);
+    analyze(*const_cast<Function *>(f), f == &entry, out,
+            slice.relevant.empty() ? nullptr : &needed, stats);
   return out;
 }
 } // namespace vereda::analysis

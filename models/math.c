@@ -152,55 +152,42 @@ double acos(double x) {
 float acosf(float x) { return libm_float_result(acos(x)); }
 long double acosl(long double x) { return (double)acos(x); }
 
+#define DBL_FIELD(u) (((u).i >> 52) & 0x7ff)
+#define FLT_FIELD(u) (((u).i >> 23) & 0xff)
+#define LDBL_FIELD(u) ((u).i.se & 0x7fff)
+
 // frexp splits x into m·2^e with 0.5 <= |m| < 1 (C17 7.12.6.4, F.10.3.4);
 // a zero, an infinity and a NaN come back as they are, with e = 0.
-double frexp(double x, int *e) {
-  union dbits u;
-  u.f = x;
-  unsigned long long field = (u.i >> 52) & 0x7ff;
-
-  if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
-    *e = 0;
-    return x;
+#define DEFINE_FREXP(Name, T, Bits, Word, Shift, Field, Half, Scale, Lift)     \
+  T Name(T x, int *e) {                                                        \
+    union Bits u;                                                              \
+    u.f = x;                                                                   \
+    Word field = Field(u);                                                     \
+    if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {                  \
+      *e = 0;                                                                  \
+      return x;                                                                \
+    }                                                                          \
+    int k = 0;                                                                 \
+    if (field == 0) {                                                          \
+      u.f = x * Scale;                                                         \
+      field = Field(u);                                                        \
+      k = -Lift;                                                               \
+    }                                                                          \
+    *e = (int)field - Half + k;                                                \
+    u.i = (u.i & ((Word)1 << (sizeof(Word) * CHAR_BIT - 1))) |                 \
+          (u.i & (((Word)1 << Shift) - 1)) | ((Word)Half << Shift);            \
+    return u.f;                                                                \
   }
+DEFINE_FREXP(frexp, double, dbits, unsigned long long, 52, DBL_FIELD, 1022,
+             0x1p52, 52)
+DEFINE_FREXP(frexpf, float, fbits, unsigned, 23, FLT_FIELD, 126, 0x1p25f, 25)
+#undef DEFINE_FREXP
 
-  int k = 0;
-  if (field == 0) {
-    u.f = x * 0x1p52;
-    field = (u.i >> 52) & 0x7ff;
-    k = -52;
-  }
-
-  *e = (int)field - 1022 + k;
-  u.i = (u.i & 0x8000000000000000ULL) | (u.i & 0x000FFFFFFFFFFFFFULL) |
-        ((unsigned long long)1022ULL << 52);
-  return u.f;
-}
-float frexpf(float x, int *e) {
-  union fbits u;
-  u.f = x;
-  unsigned field = (u.i >> 23) & 0xff;
-
-  if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
-    *e = 0;
-    return x;
-  }
-
-  int k = 0;
-  if (field == 0) {
-    u.f = x * 0x1p25f;
-    field = (u.i >> 23) & 0xff;
-    k = -25;
-  }
-
-  *e = (int)field - 126 + k;
-  u.i = (u.i & 0x80000000U) | (u.i & 0x007FFFFFU) | ((unsigned)126 << 23);
-  return u.f;
-}
+// The x87 exponent occupies its own word alongside the sign.
 long double frexpl(long double x, int *e) {
   union lbits u;
   u.f = x;
-  unsigned field = u.i.se & 0x7fff;
+  unsigned field = LDBL_FIELD(u);
 
   if (x == 0 || __builtin_isnan(x) || __builtin_isinf(x)) {
     *e = 0;
@@ -209,7 +196,7 @@ long double frexpl(long double x, int *e) {
 
   if (field == 0) {
     u.f = x * 0x1p16383L;
-    field = u.i.se & 0x7fff;
+    field = LDBL_FIELD(u);
     *e = (int)field - 32765;
     u.i.se = (unsigned short)((u.i.se & 0x8000) | 16382);
     return u.f;
@@ -222,118 +209,79 @@ long double frexpl(long double x, int *e) {
 
 // ilogb is x's unbiased exponent, a subnormal's as if normalised
 // (C17 7.12.6.5); FP_ILOGB0 and FP_ILOGBNAN are INT_MIN, as on glibc/x86.
-int ilogb(double x) {
-  union dbits u;
-  u.f = x;
-  unsigned long long field = (u.i >> 52) & 0x7ff;
-
-  if (x == 0 || __builtin_isnan(x))
-    return INT_MIN;
-  if (field == 0x7ff)
-    return INT_MAX;
-
-  if (field == 0) {
-    u.f = x * 0x1p52;
-    field = (u.i >> 52) & 0x7ff;
-    return (int)field - 1023 - 52;
+#define DEFINE_ILOGB(Name, T, Bits, Word, Field, Mask, Bias, Scale, Lift)      \
+  int Name(T x) {                                                              \
+    union Bits u;                                                              \
+    u.f = x;                                                                   \
+    Word field = Field(u);                                                     \
+    if (x == 0 || __builtin_isnan(x))                                          \
+      return INT_MIN;                                                          \
+    if (field == Mask)                                                         \
+      return INT_MAX;                                                          \
+    if (field == 0) {                                                          \
+      u.f = x * Scale;                                                         \
+      field = Field(u);                                                        \
+      return (int)field - Bias - Lift;                                         \
+    }                                                                          \
+    return (int)field - Bias;                                                  \
   }
-
-  return (int)field - 1023;
-}
-int ilogbf(float x) {
-  union fbits u;
-  u.f = x;
-  unsigned field = (u.i >> 23) & 0xff;
-
-  if (x == 0 || __builtin_isnan(x))
-    return INT_MIN;
-  if (field == 0xff)
-    return INT_MAX;
-
-  if (field == 0) {
-    u.f = x * 0x1p25f;
-    field = (u.i >> 23) & 0xff;
-    return (int)field - 127 - 25;
-  }
-
-  return (int)field - 127;
-}
-int ilogbl(long double x) {
-  union lbits u;
-  u.f = x;
-  unsigned field = u.i.se & 0x7fff;
-
-  if (x == 0 || __builtin_isnan(x))
-    return INT_MIN;
-  if (field == 0x7fff)
-    return INT_MAX;
-
-  if (field == 0) {
-    u.f = x * 0x1p64L;
-    field = u.i.se & 0x7fff;
-    return (int)field - 16383 - 64;
-  }
-
-  return (int)field - 16383;
-}
+DEFINE_ILOGB(ilogb, double, dbits, unsigned long long, DBL_FIELD, 0x7ff,
+             1023, 0x1p52, 52)
+DEFINE_ILOGB(ilogbf, float, fbits, unsigned, FLT_FIELD, 0xff, 127, 0x1p25f, 25)
+DEFINE_ILOGB(ilogbl, long double, lbits, unsigned, LDBL_FIELD, 0x7fff,
+             16383, 0x1p64L, 64)
+#undef DEFINE_ILOGB
+#undef DBL_FIELD
+#undef FLT_FIELD
+#undef LDBL_FIELD
 
 // logb is the same exponent as a floating value (C17 7.12.6.11,
 // F.10.3.11): -inf for a zero, +inf for an infinity, a NaN as it is.
-double logb(double x) {
-  if (x == 0.0)
-    return -__builtin_inf();
-  if (__builtin_isinf(x))
-    return __builtin_inf();
-  if (__builtin_isnan(x))
-    return x;
-  return ilogb(x);
-}
-float logbf(float x) {
-  if (x == 0.0f)
-    return -__builtin_inf();
-  if (__builtin_isinf(x))
-    return __builtin_inf();
-  if (__builtin_isnan(x))
-    return x;
-  return ilogbf(x);
-}
-long double logbl(long double x) {
-  if (x == 0.0L)
-    return -__builtin_inf();
-  if (__builtin_isinf(x))
-    return __builtin_inf();
-  if (__builtin_isnan(x))
-    return x;
-  return (long double)ilogbl(x);
-}
+#define DEFINE_LOGB(Name, T, Ilogb)                                            \
+  T Name(T x) {                                                                \
+    if (x == 0)                                                                \
+      return -__builtin_inf();                                                 \
+    if (__builtin_isinf(x))                                                    \
+      return __builtin_inf();                                                  \
+    if (__builtin_isnan(x))                                                    \
+      return x;                                                                \
+    return Ilogb(x);                                                           \
+  }
+DEFINE_LOGB(logb, double, ilogb)
+DEFINE_LOGB(logbf, float, ilogbf)
+DEFINE_LOGB(logbl, long double, ilogbl)
+#undef DEFINE_LOGB
 
 // scalbn is x·2^n correctly rounded (C17 7.12.6.13), as musl computes it:
 // at most two scalings that cannot round, then one exact power of two. It
 // rounds an overflow or underflow in the current mode, as glibc's does:
 // under FENV_ACCESS ON clang emits each operation as a constrained one,
 // which rounds as fesetround set (models/fenv.c).
+#define SCALE_EXPONENT(y, n, Max, MinMag, Shift, Large, Small) {               \
+  if (n > Max) {                                                               \
+    y *= Large;                                                                \
+    n -= Max;                                                                  \
+    if (n > Max) {                                                             \
+      y *= Large;                                                              \
+      n -= Max;                                                                \
+      if (n > Max)                                                             \
+        n = Max;                                                               \
+    }                                                                          \
+  } else if (n < -MinMag) {                                                    \
+    y *= Small;                                                                \
+    n += MinMag - Shift;                                                       \
+    if (n < -MinMag) {                                                         \
+      y *= Small;                                                              \
+      n += MinMag - Shift;                                                     \
+      if (n < -MinMag)                                                         \
+        n = -MinMag;                                                           \
+    }                                                                          \
+  }                                                                            \
+}
 double scalbn(double x, int n) {
 #pragma STDC FENV_ACCESS ON
   double y = x;
-  if (n > 1023) {
-    y *= 0x1p1023;
-    n -= 1023;
-    if (n > 1023) {
-      y *= 0x1p1023;
-      n -= 1023;
-      if (n > 1023)
-        n = 1023;
-    }
-  } else if (n < -1022) {
-    y *= 0x1p-1022 * 0x1p53;
-    n += 1022 - 53;
-    if (n < -1022) {
-      y *= 0x1p-1022 * 0x1p53;
-      n += 1022 - 53;
-      if (n < -1022)
-        n = -1022;
-    }
-  }
+  SCALE_EXPONENT(y, n, 1023, 1022, 53, 0x1p1023, 0x1p-1022 * 0x1p53);
   union dbits u;
   u.i = (unsigned long long)(0x3ff + n) << 52;
   return y * u.f;
@@ -341,25 +289,7 @@ double scalbn(double x, int n) {
 float scalbnf(float x, int n) {
 #pragma STDC FENV_ACCESS ON
   float y = x;
-  if (n > 127) {
-    y *= 0x1p127f;
-    n -= 127;
-    if (n > 127) {
-      y *= 0x1p127f;
-      n -= 127;
-      if (n > 127)
-        n = 127;
-    }
-  } else if (n < -126) {
-    y *= 0x1p-126f * 0x1p24f;
-    n += 126 - 24;
-    if (n < -126) {
-      y *= 0x1p-126f * 0x1p24f;
-      n += 126 - 24;
-      if (n < -126)
-        n = -126;
-    }
-  }
+  SCALE_EXPONENT(y, n, 127, 126, 24, 0x1p127f, 0x1p-126f * 0x1p24f);
   union fbits u;
   u.i = (unsigned)(0x7f + n) << 23;
   return y * u.f;
@@ -367,30 +297,13 @@ float scalbnf(float x, int n) {
 long double scalbnl(long double x, int n) {
 #pragma STDC FENV_ACCESS ON
   long double y = x;
-  if (n > 16383) {
-    y *= 0x1p16383L;
-    n -= 16383;
-    if (n > 16383) {
-      y *= 0x1p16383L;
-      n -= 16383;
-      if (n > 16383)
-        n = 16383;
-    }
-  } else if (n < -16382) {
-    y *= 0x1p-16382L * 0x1p113L;
-    n += 16382 - 113;
-    if (n < -16382) {
-      y *= 0x1p-16382L * 0x1p113L;
-      n += 16382 - 113;
-      if (n < -16382)
-        n = -16382;
-    }
-  }
+  SCALE_EXPONENT(y, n, 16383, 16382, 113, 0x1p16383L, 0x1p-16382L * 0x1p113L);
   union lbits u;
   u.i.m = 1ULL << 63;
   u.i.se = (unsigned short)(0x3fff + n);
   return y * u.f;
 }
+#undef SCALE_EXPONENT
 
 // ldexp is scalbn (C17 7.12.6.6).
 double ldexp(double x, int n) { return scalbn(x, n); }
@@ -415,69 +328,42 @@ long double scalblnl(long double x, long n) {
 // the low bits of t come from exact subtractions of 4|y|, 2|y| and |y| from
 // fmod(|x|, 8|y|), and r moves by |y| when more than half of |y| is left, or
 // exactly half and t is odd. The float forms compute in double, exactly.
-double remquo(double x, double y, int *q) {
-  *q = 0;
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  if (__builtin_isinf(x) || y == 0)
-    return __builtin_nan("");
-  if (__builtin_isinf(y))
-    return x;
-  double b = __builtin_fabs(y), a8 = __builtin_fabs(x);
-  if (!__builtin_isinf(8 * b))
-    a8 = __builtin_fmod(a8, 8 * b);
-  int n = 0;
-  if (a8 >= 4 * b) {
-    a8 -= 4 * b;
-    n += 4;
+#define DEFINE_REMQUO(T, S)                                                    \
+  T remquo##S(T x, T y, int *q) {                                              \
+    *q = 0;                                                                    \
+    if (__builtin_isnan(x) || __builtin_isnan(y))                              \
+      return x + y;                                                            \
+    if (__builtin_isinf(x) || y == 0)                                          \
+      return __builtin_nan##S("");                                             \
+    if (__builtin_isinf(y))                                                    \
+      return x;                                                                \
+    T b = __builtin_fabs##S(y), a8 = __builtin_fabs##S(x);                     \
+    if (!__builtin_isinf(8 * b))                                               \
+      a8 = __builtin_fmod##S(a8, 8 * b);                                       \
+    int n = 0;                                                                 \
+    if (a8 >= 4 * b) {                                                         \
+      a8 -= 4 * b;                                                             \
+      n += 4;                                                                  \
+    }                                                                          \
+    if (a8 >= 2 * b) {                                                         \
+      a8 -= 2 * b;                                                             \
+      n += 2;                                                                  \
+    }                                                                          \
+    if (a8 >= b)                                                               \
+      n += 1;                                                                  \
+    T r = __builtin_fmod##S(x, y), a = __builtin_fabs##S(r);                   \
+    if (a > b - a || (a == b - a && (n & 1))) {                                \
+      r -= __builtin_copysign##S(b, r);                                        \
+      n += 1;                                                                  \
+    }                                                                          \
+    n &= 7;                                                                    \
+    *q = __builtin_signbit(x) != __builtin_signbit(y) ? -n : n;                \
+    return r;                                                                  \
   }
-  if (a8 >= 2 * b) {
-    a8 -= 2 * b;
-    n += 2;
-  }
-  if (a8 >= b)
-    n += 1;
-  double r = __builtin_fmod(x, y), a = __builtin_fabs(r);
-  if (a > b - a || (a == b - a && (n & 1))) {
-    r -= __builtin_copysign(b, r);
-    n += 1;
-  }
-  n &= 7;
-  *q = __builtin_signbit(x) != __builtin_signbit(y) ? -n : n;
-  return r;
-}
+DEFINE_REMQUO(double, /* no suffix */)
 float remquof(float x, float y, int *q) { return remquo(x, y, q); }
-long double remquol(long double x, long double y, int *q) {
-  *q = 0;
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  if (__builtin_isinf(x) || y == 0)
-    return __builtin_nanl("");
-  if (__builtin_isinf(y))
-    return x;
-  long double b = __builtin_fabsl(y), a8 = __builtin_fabsl(x);
-  if (!__builtin_isinf(8 * b))
-    a8 = __builtin_fmodl(a8, 8 * b);
-  int n = 0;
-  if (a8 >= 4 * b) {
-    a8 -= 4 * b;
-    n += 4;
-  }
-  if (a8 >= 2 * b) {
-    a8 -= 2 * b;
-    n += 2;
-  }
-  if (a8 >= b)
-    n += 1;
-  long double r = __builtin_fmodl(x, y), a = __builtin_fabsl(r);
-  if (a > b - a || (a == b - a && (n & 1))) {
-    r -= __builtin_copysignl(b, r);
-    n += 1;
-  }
-  n &= 7;
-  *q = __builtin_signbit(x) != __builtin_signbit(y) ? -n : n;
-  return r;
-}
+DEFINE_REMQUO(long double, l)
+#undef DEFINE_REMQUO
 double remainder(double x, double y) {
   int q;
   return remquo(x, y, &q);
@@ -531,36 +417,34 @@ static long double stepl(long double x, int up) {
   }
   return u.f;
 }
-double nextafter(double x, double y) {
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  return x == y ? y : stepd(x, x < y);
-}
-float nextafterf(float x, float y) {
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  return x == y ? y : stepf(x, x < y);
-}
-long double nextafterl(long double x, long double y) {
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  return x == y ? y : stepl(x, x < y);
-}
-double nexttoward(double x, long double y) {
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  return x == y ? y : stepd(x, x < y);
-}
-float nexttowardf(float x, long double y) {
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  return x == y ? y : stepf(x, x < y);
-}
+#define DEFINE_NEXT(Name, T, Target, Step)                                     \
+  T Name(T x, Target y) {                                                      \
+    if (__builtin_isnan(x) || __builtin_isnan(y))                              \
+      return x + y;                                                            \
+    return x == y ? y : Step(x, x < y);                                        \
+  }
+DEFINE_NEXT(nextafter, double, double, stepd)
+DEFINE_NEXT(nextafterf, float, float, stepf)
+DEFINE_NEXT(nextafterl, long double, long double, stepl)
+DEFINE_NEXT(nexttoward, double, long double, stepd)
+DEFINE_NEXT(nexttowardf, float, long double, stepf)
+#undef DEFINE_NEXT
 long double nexttowardl(long double x, long double y) { return nextafterl(x, y); }
+
 // cbrt is the real cube root (C17 7.12.7.1, F.10.4.1): x scaled by a power
 // of 8 into [1, 8), seven Newton steps in long double, then scaled back
 // exactly; zeros, infinities and NaN come back as they are. cbrtf computes
 // in double.
+#define CBRT_NEWTON(y, m) {                                                    \
+  y = 0.6L + 0.2L * m;                                                         \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+  y = (2 * y + m / (y * y)) / 3;                                               \
+}
 double cbrt(double x) {
   if (x == 0 || !__builtin_isfinite(x))
     return x;
@@ -571,14 +455,8 @@ double cbrt(double x) {
   int q = e >= 0 ? e / 3 : -((2 - e) / 3);
   int r = e - 3 * q;
   u.i = (u.i & 0x000fffffffffffffULL) | ((unsigned long long)(1023 + r) << 52);
-  long double m = u.f, y = 0.6L + 0.2L * m;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
+  long double m = u.f, y;
+  CBRT_NEWTON(y, m);
   union dbits p;
   p.i = (unsigned long long)(1023 + q + k) << 52;
   return __builtin_copysign((double)y * p.f, x);
@@ -594,53 +472,38 @@ long double cbrtl(long double x) {
   int q = e >= 0 ? e / 3 : -((2 - e) / 3);
   int r = e - 3 * q;
   u.i.se = 16383 + r;
-  long double m = u.f, y = 0.6L + 0.2L * m;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
-  y = (2 * y + m / (y * y)) / 3;
+  long double m = u.f, y;
+  CBRT_NEWTON(y, m);
   union lbits p;
   p.i.m = 1ULL << 63;
   p.i.se = 16383 + q + k;
   return __builtin_copysignl(y * p.f, x);
 }
+#undef CBRT_NEWTON
 
 // hypot is sqrt(x^2 + y^2) without undue overflow or underflow (C17
 // 7.12.7.3, F.10.4.3): the larger magnitude is scaled by a power of 2 near 1
 // and the result scaled back; an infinity wins over a NaN. hypotf computes
 // in double, hypotl in long double.
-double hypot(double x, double y) {
-  if (__builtin_isinf(x) || __builtin_isinf(y))
-    return __builtin_inf();
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  double a = __builtin_fabs(x), b = __builtin_fabs(y);
-  if (a < b) { double t = a; a = b; b = t; }
-  if (b == 0)
-    return a;
-  double s = 1;
-  if (a > 0x1p500) { a *= 0x1p-600; b *= 0x1p-600; s = 0x1p600; }
-  else if (a < 0x1p-500) { a *= 0x1p600; b *= 0x1p600; s = 0x1p-600; }
-  return s * __builtin_sqrt(a * a + b * b);
-}
+#define DEFINE_HYPOT(T, S, High, Low, Down, Up)                                \
+  T hypot##S(T x, T y) {                                                       \
+    if (__builtin_isinf(x) || __builtin_isinf(y))                              \
+      return __builtin_inf();                                                  \
+    if (__builtin_isnan(x) || __builtin_isnan(y))                              \
+      return x + y;                                                            \
+    T a = __builtin_fabs##S(x), b = __builtin_fabs##S(y);                      \
+    if (a < b) { T t = a; a = b; b = t; }                                      \
+    if (b == 0)                                                                \
+      return a;                                                                \
+    T s = 1;                                                                   \
+    if (a > High) { a *= Down; b *= Down; s = Up; }                            \
+    else if (a < Low) { a *= Up; b *= Up; s = Down; }                          \
+    return s * __builtin_sqrt##S(a * a + b * b);                               \
+  }
+DEFINE_HYPOT(double, /* no suffix */, 0x1p500, 0x1p-500, 0x1p-600, 0x1p600)
 float hypotf(float x, float y) { return hypot(x, y); }
-long double hypotl(long double x, long double y) {
-  if (__builtin_isinf(x) || __builtin_isinf(y))
-    return __builtin_inf();
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  long double a = __builtin_fabsl(x), b = __builtin_fabsl(y);
-  if (a < b) { long double t = a; a = b; b = t; }
-  if (b == 0)
-    return a;
-  long double s = 1.0L;
-  if (a > 0x1p8000L) { a *= 0x1p-9000L; b *= 0x1p-9000L; s = 0x1p9000L; }
-  else if (a < 0x1p-9000L) { a *= 0x1p9000L; b *= 0x1p9000L; s = 0x1p-9000L; }
-  return s * __builtin_sqrtl(a * a + b * b);
-}
+DEFINE_HYPOT(long double, l, 0x1p8000L, 0x1p-9000L, 0x1p-9000L, 0x1p9000L)
+#undef DEFINE_HYPOT
 
 // pow (C17 7.12.7.4) gives the special values of F.10.4.4. For an integer y
 // below 2^32 it squares and multiplies x over y's bits, left to right: every
@@ -673,67 +536,48 @@ static long double betweenl(long double lo, long double hi) {
 #define POW_STEP8(i)                                                           \
   POW_STEP(i + 7) POW_STEP(i + 6) POW_STEP(i + 5) POW_STEP(i + 4)              \
   POW_STEP(i + 3) POW_STEP(i + 2) POW_STEP(i + 1) POW_STEP(i)
-double pow(double x, double y) {
-  if (y == 0 || x == 1)
-    return 1;
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  double ax = __builtin_fabs(x), ay = __builtin_fabs(y), r;
-  if (__builtin_isinf(y))
-    return ax == 1 ? 1 : (ax > 1) == (y > 0) ? __builtin_inf() : 0;
-  int integer = __builtin_trunc(y) == y;
-  int odd = integer && ay < 0x1p53 && ((unsigned long long)ay & 1);
-  union dbits u = {ax};
-  if (ax == 0 || __builtin_isinf(x)) {
-    r = (ax == 0) == (y < 0) ? __builtin_inf() : 0;
-  } else if (!integer) {
-    if (x < 0)
-      return __builtin_nan("");
-    r = (ax > 1) == (y > 0) ? between(1, __builtin_inf()) : between(0, 1);
-  } else if (u.i << 12 == 0) {
-    int e = (int)(u.i >> 52) - 1023;
-    r = scalbn(1, e * (int)(ay < 4096 ? y : y < 0 ? -4096 : 4096));
-  } else if (ay >= 0x1p32) {
-    r = (ax > 1) == (y > 0) ? between(1, __builtin_inf()) : between(0, 1);
-  } else {
-    unsigned n = ay;
-    double p = 1;
-    POW_STEP8(24) POW_STEP8(16) POW_STEP8(8) POW_STEP8(0)
-    r = y >= 0 ? p : __builtin_isinf(p) ? between(0, 0x1p-1022) : 1 / p;
+// PowerOfTwo and Exponent read the magnitude bits in u. The x87 test
+// drops the explicit integer bit as well as the sign and exponent.
+#define DEFINE_POW(T, S, Bits, OddLimit, PowerOfTwo, Exponent, Cap, MinNormal) \
+  T pow##S(T x, T y) {                                                         \
+    if (y == 0 || x == 1)                                                      \
+      return 1;                                                                \
+    if (__builtin_isnan(x) || __builtin_isnan(y))                              \
+      return x + y;                                                            \
+    T ax = __builtin_fabs##S(x), ay = __builtin_fabs##S(y), r;                 \
+    if (__builtin_isinf(y))                                                    \
+      return ax == 1 ? 1 : (ax > 1) == (y > 0) ? __builtin_inf##S() : 0;       \
+    int integer = __builtin_trunc##S(y) == y;                                  \
+    int odd = integer && ay < OddLimit && ((unsigned long long)ay & 1);        \
+    union Bits u = {ax};                                                       \
+    if (ax == 0 || __builtin_isinf(x)) {                                       \
+      r = (ax == 0) == (y < 0) ? __builtin_inf##S() : 0;                       \
+    } else if (!integer) {                                                     \
+      if (x < 0)                                                               \
+        return __builtin_nan##S("");                                           \
+      r = (ax > 1) == (y > 0)                                                  \
+              ? between##S(1, __builtin_inf##S()) : between##S(0, 1);          \
+    } else if (PowerOfTwo) {                                                   \
+      int e = Exponent;                                                        \
+      r = scalbn##S(1, e * (int)(ay < Cap ? y : y < 0 ? -Cap : Cap));          \
+    } else if (ay >= (T)0x1p32) {                                              \
+      r = (ax > 1) == (y > 0)                                                  \
+              ? between##S(1, __builtin_inf##S()) : between##S(0, 1);          \
+    } else {                                                                   \
+      unsigned n = ay;                                                         \
+      T p = 1;                                                                 \
+      POW_STEP8(24) POW_STEP8(16) POW_STEP8(8) POW_STEP8(0)                    \
+      r = y >= 0 ? p : __builtin_isinf(p)                                      \
+            ? between##S(0, MinNormal) : 1 / p;                                \
+    }                                                                          \
+    return odd ? __builtin_copysign##S(r, x) : r;                              \
   }
-  return odd ? __builtin_copysign(r, x) : r;
-}
+DEFINE_POW(double, /* no suffix */, dbits, 0x1p53, u.i << 12 == 0,
+           (int)(u.i >> 52) - 1023, 4096, 0x1p-1022)
 float powf(float x, float y) { return pow(x, y); }
-long double powl(long double x, long double y) {
-  if (y == 0 || x == 1)
-    return 1;
-  if (__builtin_isnan(x) || __builtin_isnan(y))
-    return x + y;
-  long double ax = __builtin_fabsl(x), ay = __builtin_fabsl(y), r;
-  if (__builtin_isinf(y))
-    return ax == 1 ? 1 : (ax > 1) == (y > 0) ? __builtin_infl() : 0;
-  int integer = __builtin_truncl(y) == y;
-  int odd = integer && ay < 0x1p64L && ((unsigned long long)ay & 1);
-  union lbits u = {ax};
-  if (ax == 0 || __builtin_isinf(x)) {
-    r = (ax == 0) == (y < 0) ? __builtin_infl() : 0;
-  } else if (!integer) {
-    if (x < 0)
-      return __builtin_nanl("");
-    r = (ax > 1) == (y > 0) ? betweenl(1, __builtin_infl()) : betweenl(0, 1);
-  } else if (u.i.m << 1 == 0) {
-    int e = (u.i.se & 0x7fff) - 16383;
-    r = scalbnl(1, e * (int)(ay < 32768 ? y : y < 0 ? -32768 : 32768));
-  } else if (ay >= 0x1p32L) {
-    r = (ax > 1) == (y > 0) ? betweenl(1, __builtin_infl()) : betweenl(0, 1);
-  } else {
-    unsigned n = ay;
-    long double p = 1;
-    POW_STEP8(24) POW_STEP8(16) POW_STEP8(8) POW_STEP8(0)
-    r = y >= 0 ? p : __builtin_isinf(p) ? betweenl(0, 0x1p-16382L) : 1 / p;
-  }
-  return odd ? __builtin_copysignl(r, x) : r;
-}
+DEFINE_POW(long double, l, lbits, 0x1p64L, u.i.m << 1 == 0,
+           (u.i.se & 0x7fff) - 16383, 32768, 0x1p-16382L)
+#undef DEFINE_POW
 #undef POW_STEP8
 #undef POW_STEP
 
@@ -1051,13 +895,6 @@ static double logfLogc(unsigned i) {
                : (i & 1 ? -0x1.2bef0a7c06ddbp-2 : -0x1.57bf7808caadep-2);
 }
 
-// Keep approximation arithmetic nearest-rounded; only the result conversion
-// follows the caller's rounding mode. Isolate the constrained conversion.
-static __attribute__((noinline)) float logf_result(double value) {
-#pragma STDC FENV_ACCESS ON
-  return value;
-}
-
 float logf(float x) {
   if (x != x)
     return x + x;
@@ -1085,7 +922,7 @@ float logf(float x) {
   double r2 = r * r;
   double y = 0x1.5575b0be00b6ap-2 * r - 0x1.ffffef20a4123p-2;
   y = -0x1.00ea348b88334p-2 * r2 + y;
-  return logf_result(y * r2 + (y0 + r));
+  return libm_float_result(y * r2 + (y0 + r));
 }
 
 float log1pf(float x) {

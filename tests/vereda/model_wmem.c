@@ -18,6 +18,9 @@ int main(void) {
   __VERIFIER_assert(wcschr(a, 1) == 0);
   __VERIFIER_assert(wcsrchr(a, x) == &a[3]);
   __VERIFIER_assert(wcsrchr(a, 0) == &a[4]);
+  wchar_t wide[] = {0x100, -1, 0xff, 0};
+  __VERIFIER_assert(wcsrchr(wide, 0x100) == wide);
+  __VERIFIER_assert(wcsrchr(wide, -1) == wide + 1);
   wchar_t b[5] = {10, x, 30, x + 1, 0};
   __VERIFIER_assert(wmemcmp(a, b, 3) == 0);
   __VERIFIER_assert(wmemcmp(a, b, 4) < 0 && wmemcmp(b, a, 4) > 0);

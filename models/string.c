@@ -145,16 +145,6 @@ char *strchr(const char *s, int c) {
   }
 }
 
-// From one match to the next, so that its own loop runs once per match.
-char *strrchr(const char *s, int c) {
-  if (!(char)c)
-    return strchr(s, 0);
-  const char *last = NULL;
-  for (const char *p; (p = strchr(s, c)); s = p + 1)
-    last = p;
-  return (char *)last;
-}
-
 size_t strspn(const char *s, const char *accept) {
   size_t n = 0;
   for (; s[n]; ++n) {
@@ -230,14 +220,6 @@ char *strstr(const char *haystack, const char *needle) {
   return NULL;
 }
 
-char *strdup(const char *s) {
-  size_t n = strlen(s);
-  char *d = malloc(n + 1);
-  if (!d)
-    return NULL;
-  return memcpy(d, s, n + 1);
-}
-
 char *strndup(const char *s, size_t n) {
   size_t m = strnlen(s, n);
   char *d = malloc(m + 1);
@@ -280,14 +262,18 @@ wchar_t *wcsncpy(wchar_t *dst, const wchar_t *src, size_t n) {
   return dst;
 }
 
-// wcsdup (POSIX): strdup for a wide string.
-wchar_t *wcsdup(const wchar_t *s) {
-  size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
-  wchar_t *d = malloc(n);
-  if (!d)
-    return NULL;
-  return memcpy(d, s, n);
+// Both POSIX duplicates copy the terminator and return null on failure.
+#define DEFINE_DUP(NAME, CHAR, LENGTH)                                    \
+CHAR *NAME(const CHAR *s) {                                               \
+  size_t bytes = (LENGTH(s) + 1) * sizeof(CHAR);                          \
+  CHAR *d = malloc(bytes);                                                \
+  if (!d)                                                                 \
+    return NULL;                                                          \
+  return memcpy(d, s, bytes);                                             \
 }
+DEFINE_DUP(strdup, char, strlen)
+DEFINE_DUP(wcsdup, wchar_t, wcslen)
+#undef DEFINE_DUP
 
 // C17 7.29.4: the wide-character counterparts of the functions above. wchar_t
 // is signed on Linux, and the comparisons compare it as wchar_t.
@@ -330,15 +316,20 @@ wchar_t *wcschr(const wchar_t *s, wchar_t c) {
   }
 }
 
-// As strrchr, from one match to the next.
-wchar_t *wcsrchr(const wchar_t *s, wchar_t c) {
-  if (!c)
-    return wcschr(s, 0);
-  const wchar_t *last = NULL;
-  for (const wchar_t *p; (p = wcschr(s, c)); s = p + 1)
-    last = p;
-  return (wchar_t *)last;
+// Search once per match. Convert the needle before checking for zero
+// so an int that narrows to the terminator never advances beyond it.
+#define DEFINE_RCHR(NAME, CHAR, ARG, FIND)                                \
+CHAR *NAME(const CHAR *s, ARG c) {                                        \
+  if (!(CHAR)c)                                                           \
+    return FIND(s, 0);                                                    \
+  const CHAR *last = NULL;                                                \
+  for (const CHAR *p; (p = FIND(s, c)); s = p + 1)                        \
+    last = p;                                                             \
+  return (CHAR *)last;                                                    \
 }
+DEFINE_RCHR(strrchr, char, int, strchr)
+DEFINE_RCHR(wcsrchr, wchar_t, wchar_t, wcschr)
+#undef DEFINE_RCHR
 
 int wcscmp(const wchar_t *a, const wchar_t *b) {
   while (*a && *a == *b) {
@@ -476,57 +467,36 @@ char *strsep(char **sp, const char *delim) {
   return tok;
 }
 
-// The length is known before any byte is copied, so each of these copies
-// with one memcpy, not a second loop over the characters.
-size_t strlcpy(char *dst, const char *src, size_t size) {
-  size_t srclen = strlen(src);
-  if (size > 0) {
-    size_t n = srclen < size - 1 ? srclen : size - 1;
-    memcpy(dst, src, n);
-    dst[n] = 0;
-  }
-  return srclen;
+// Capacities and lengths count characters, including for wmemcpy.
+// Measure once and copy the fitting prefix in a single call.
+#define DEFINE_BOUNDED_COPIES(CHAR, LCPY, LCAT, LENGTH, COPY)             \
+size_t LCPY(CHAR *dst, const CHAR *src, size_t size) {                    \
+  size_t srclen = LENGTH(src);                                            \
+  if (size > 0) {                                                         \
+    size_t n = srclen < size - 1 ? srclen : size - 1;                     \
+    COPY(dst, src, n);                                                    \
+    dst[n] = 0;                                                           \
+  }                                                                       \
+  return srclen;                                                          \
+}                                                                         \
+                                                                          \
+size_t LCAT(CHAR *dst, const CHAR *src, size_t size) {                    \
+  size_t srclen = LENGTH(src);                                            \
+  if (size == 0)                                                          \
+    return srclen;                                                        \
+  size_t dstlen = 0;                                                      \
+  while (dstlen < size && dst[dstlen])                                    \
+    ++dstlen;                                                             \
+  if (dstlen != size) {                                                   \
+    size_t n = srclen < size - dstlen - 1 ? srclen : size - dstlen - 1;   \
+    COPY(dst + dstlen, src, n);                                           \
+    dst[dstlen + n] = 0;                                                  \
+  }                                                                       \
+  return dstlen + srclen;                                                 \
 }
-
-size_t strlcat(char *dst, const char *src, size_t size) {
-  size_t srclen = strlen(src);
-  if (size == 0)
-    return srclen;
-  size_t dstlen = 0;
-  while (dstlen < size && dst[dstlen])
-    ++dstlen;
-  if (dstlen != size) {
-    size_t n = srclen < size - dstlen - 1 ? srclen : size - dstlen - 1;
-    memcpy(dst + dstlen, src, n);
-    dst[dstlen + n] = 0;
-  }
-  return dstlen + srclen;
-}
-
-size_t wcslcpy(wchar_t *dst, const wchar_t *src, size_t size) {
-  size_t srclen = wcslen(src);
-  if (size > 0) {
-    size_t n = srclen < size - 1 ? srclen : size - 1;
-    wmemcpy(dst, src, n);
-    dst[n] = 0;
-  }
-  return srclen;
-}
-
-size_t wcslcat(wchar_t *dst, const wchar_t *src, size_t size) {
-  size_t srclen = wcslen(src);
-  if (size == 0)
-    return srclen;
-  size_t dstlen = 0;
-  while (dstlen < size && dst[dstlen])
-    ++dstlen;
-  if (dstlen != size) {
-    size_t n = srclen < size - dstlen - 1 ? srclen : size - dstlen - 1;
-    wmemcpy(dst + dstlen, src, n);
-    dst[dstlen + n] = 0;
-  }
-  return dstlen + srclen;
-}
+DEFINE_BOUNDED_COPIES(char, strlcpy, strlcat, strlen, memcpy)
+DEFINE_BOUNDED_COPIES(wchar_t, wcslcpy, wcslcat, wcslen, wmemcpy)
+#undef DEFINE_BOUNDED_COPIES
 
 // glibc fortified copies abort before writing beyond the supplied bound.
 void abort(void) __attribute__((noreturn));

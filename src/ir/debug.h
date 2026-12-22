@@ -254,97 +254,6 @@ inline const llvm::DIType *stripTypedefs(const llvm::DIType *ty) {
   return ty;
 }
 
-// The path from a variable of debug type ty to the scalar a store of size
-// bytes at byte offset off writes, as C spells it ("[2][0].x"), and whether
-// that scalar is unsigned. None when no single scalar of that size is there:
-// a bitfield (its store writes the whole unit), a partial or spanning write,
-// an array whose length is not constant but in its outermost dimension (a
-// VLA's, which no index needs) or in one length gives the run's length of.
-// A union member is the first whose
-// size the store matches: members of one size cannot be told apart, as clang
-// addresses them all through the first.
-inline std::optional<std::string>
-memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
-           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length,
-           const llvm::DIType **scalar) {
-  std::string path;
-  isUnsigned = false;
-  for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
-    auto *c = llvm::dyn_cast<llvm::DICompositeType>(ty);
-    if (c && c->getTag() == llvm::dwarf::DW_TAG_array_type) {
-      const llvm::DIType *elem = stripTypedefs(c->getBaseType());
-      uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
-      llvm::SmallVector<uint64_t, 4> counts; // one per dimension, outermost first
-      for (llvm::DINode *n : c->getElements())
-        if (auto *r = llvm::dyn_cast<llvm::DISubrange>(n)) {
-          auto *count = llvm::dyn_cast_if_present<llvm::ConstantInt *>(r->getCount());
-          auto *var = llvm::dyn_cast_if_present<llvm::DIVariable *>(r->getCount());
-          std::optional<uint64_t> n = count ? count->getZExtValue()
-                                      : counts.empty() ? 0 // no index needs it
-                                      : var && length ? length(var)
-                                                      : std::nullopt;
-          if (!n || (!*n && !counts.empty())) // an inner length not known
-            return std::nullopt;
-          counts.push_back(*n);
-        }
-      if (!stride || counts.empty())
-        return std::nullopt;
-      for (size_t d = 0; d < counts.size(); ++d) {
-        uint64_t inner = stride;
-        for (size_t e = d + 1; e < counts.size(); ++e)
-          inner *= counts[e];
-        path += "[" + std::to_string(off / inner) + "]";
-        off %= inner;
-      }
-      ty = elem;
-      continue;
-    }
-    if (c && (c->getTag() == llvm::dwarf::DW_TAG_structure_type ||
-              c->getTag() == llvm::dwarf::DW_TAG_class_type ||
-              c->getTag() == llvm::dwarf::DW_TAG_union_type)) {
-      const llvm::DIDerivedType *member = nullptr;
-      bool exact = false;
-      for (llvm::DINode *n : c->getElements()) {
-        auto *m = llvm::dyn_cast<llvm::DIDerivedType>(n);
-        if (!m || m->getTag() != llvm::dwarf::DW_TAG_member || m->isStaticMember())
-          continue;
-        uint64_t start = m->getOffsetInBits() / 8, bytes = (m->getSizeInBits() + 7) / 8;
-        if (start > off || off + size > start + bytes)
-          continue;
-        if (m->isBitField())
-          return std::nullopt;
-        // Prefer the first member the store fills exactly (a union's int
-        // over its char).
-        bool fills = start == off && bytes == size;
-        if (!member || (fills && !exact)) {
-          member = m;
-          exact = fills;
-        }
-      }
-      if (!member)
-        return std::nullopt;
-      path += "." + member->getName().str();
-      off -= member->getOffsetInBits() / 8;
-      ty = member->getBaseType();
-      continue;
-    }
-    // A scalar: the store must write all of it, except that an x86 long
-    // double's 10 bytes fill the 12 or 16 of its type.
-    auto *b = llvm::dyn_cast<llvm::DIBasicType>(ty);
-    bool x87 = b && b->getEncoding() == llvm::dwarf::DW_ATE_float && size == 10;
-    if (off != 0 || (ty->getSizeInBits() != size * 8 && !x87))
-      return std::nullopt;
-    if (b)
-      isUnsigned = b->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
-                   b->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
-                   b->getEncoding() == llvm::dwarf::DW_ATE_boolean;
-    if (scalar)
-      *scalar = ty;
-    return path;
-  }
-  return std::nullopt;
-}
-
 // The metadata on an alloca naming the variable its declare named before the
 // passes (load.cpp, tagDeclaredAllocas).
 inline constexpr const char *DeclaredVariable = "vereda.declared";
@@ -409,28 +318,36 @@ inline bool sameType(const llvm::DIType *a, const llvm::DIType *b) {
   }
 }
 
-// The path from a variable of debug type ty to the subobject of type target
-// at byte offset off, as C spells its address after the "&" and the name
-// ("[2].x", "" for the variable itself); with no target (void *), the
-// outermost subobject that starts there. None where no such subobject starts
-// there, or an array's length is not constant.
-inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t off,
-                                              const llvm::DIType *target) {
+namespace detail {
+// Stores seek a scalar that covers the whole write. Addresses can stop
+// at any subobject of the requested type, including the aggregate itself.
+// Leave ty at the selected subobject for the store's scalar checks.
+inline std::optional<std::string>
+subobjectPath(const llvm::DIType *&ty, uint64_t off, std::optional<uint64_t> storeSize,
+              const llvm::DIType *target,
+              llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length = {}) {
   std::string path;
   for (ty = stripTypedefs(ty); ty; ty = stripTypedefs(ty)) {
-    if (off == 0 && (!target || sameType(ty, target)))
+    if (!storeSize && off == 0 && (!target || sameType(ty, target)))
       return path;
     auto *c = llvm::dyn_cast<llvm::DICompositeType>(ty);
     if (c && c->getTag() == llvm::dwarf::DW_TAG_array_type) {
       const llvm::DIType *elem = stripTypedefs(c->getBaseType());
       uint64_t stride = elem ? elem->getSizeInBits() / 8 : 0;
-      llvm::SmallVector<uint64_t, 4> counts;
+      llvm::SmallVector<uint64_t, 4> counts; // one per dimension, outermost first
       for (llvm::DINode *n : c->getElements())
         if (auto *r = llvm::dyn_cast<llvm::DISubrange>(n)) {
           auto *count = llvm::dyn_cast_if_present<llvm::ConstantInt *>(r->getCount());
-          if (!count)
+          if (!count && !storeSize) // addresses require constant dimensions
             return std::nullopt;
-          counts.push_back(count->getZExtValue());
+          auto *var = llvm::dyn_cast_if_present<llvm::DIVariable *>(r->getCount());
+          std::optional<uint64_t> n = count ? count->getZExtValue()
+                                      : counts.empty() ? 0 // no index needs it
+                                      : var && length ? length(var)
+                                                      : std::nullopt;
+          if (!n || (!*n && !counts.empty())) // an inner length not known
+            return std::nullopt;
+          counts.push_back(*n);
         }
       if (!stride || counts.empty())
         return std::nullopt;
@@ -447,18 +364,33 @@ inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t o
     if (c && (c->getTag() == llvm::dwarf::DW_TAG_structure_type ||
               c->getTag() == llvm::dwarf::DW_TAG_class_type ||
               c->getTag() == llvm::dwarf::DW_TAG_union_type)) {
-      // A union's member of the target type, else the first that holds off.
       const llvm::DIDerivedType *member = nullptr;
+      bool exact = false;
       for (llvm::DINode *n : c->getElements()) {
         auto *m = llvm::dyn_cast<llvm::DIDerivedType>(n);
-        if (!m || m->getTag() != llvm::dwarf::DW_TAG_member || m->isStaticMember() ||
-            m->isBitField())
+        if (!m || m->getTag() != llvm::dwarf::DW_TAG_member || m->isStaticMember())
           continue;
         uint64_t start = m->getOffsetInBits() / 8, bytes = (m->getSizeInBits() + 7) / 8;
-        if (start > off || off >= start + bytes)
+        if (start > off)
           continue;
-        if (!member || (start == off && sameType(m->getBaseType(), target)))
+        if (!storeSize) {
+          // For a union, prefer a member of the target type.
+          if (!m->isBitField() && off < start + bytes &&
+              (!member || (start == off && sameType(m->getBaseType(), target))))
+            member = m;
+          continue;
+        }
+        if (off + *storeSize > start + bytes)
+          continue;
+        if (m->isBitField())
+          return std::nullopt;
+        // Prefer the first member the store fills exactly (a union's int
+        // over its char).
+        bool fills = start == off && bytes == *storeSize;
+        if (!member || (fills && !exact)) {
           member = m;
+          exact = fills;
+        }
       }
       if (!member)
         return std::nullopt;
@@ -467,9 +399,54 @@ inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t o
       ty = member->getBaseType();
       continue;
     }
+    if (storeSize && off == 0)
+      return path;
     return std::nullopt;
   }
   return std::nullopt;
+}
+} // namespace detail
+
+// The path from a variable of debug type ty to the scalar a store of size
+// bytes at byte offset off writes, as C spells it ("[2][0].x"), and whether
+// that scalar is unsigned. None when no single scalar of that size is there:
+// a bitfield (its store writes the whole unit), a partial or spanning write,
+// an array whose length is not constant but in its outermost dimension (a
+// VLA's, which no index needs) or in one length gives the run's length of.
+// A union member is the first whose
+// size the store matches: members of one size cannot be told apart, as clang
+// addresses them all through the first.
+inline std::optional<std::string>
+memberPath(const llvm::DIType *ty, uint64_t off, uint64_t size, bool &isUnsigned,
+           llvm::function_ref<std::optional<uint64_t>(const llvm::DIVariable *)> length,
+           const llvm::DIType **scalar) {
+  isUnsigned = false;
+  auto path = detail::subobjectPath(ty, off, size, nullptr, length);
+  if (!path)
+    return std::nullopt;
+  // A scalar: the store must write all of it, except that an x86 long
+  // double's 10 bytes fill the 12 or 16 of its type.
+  auto *b = llvm::dyn_cast<llvm::DIBasicType>(ty);
+  bool x87 = b && b->getEncoding() == llvm::dwarf::DW_ATE_float && size == 10;
+  if (ty->getSizeInBits() != size * 8 && !x87)
+    return std::nullopt;
+  if (b)
+    isUnsigned = b->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
+                 b->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
+                 b->getEncoding() == llvm::dwarf::DW_ATE_boolean;
+  if (scalar)
+    *scalar = ty;
+  return path;
+}
+
+// The path from a variable of debug type ty to the subobject of type target
+// at byte offset off, as C spells its address after the "&" and the name
+// ("[2].x", "" for the variable itself); with no target (void *), the
+// outermost subobject that starts there. None where no such subobject starts
+// there, or an array's length is not constant.
+inline std::optional<std::string> addressPath(const llvm::DIType *ty, uint64_t off,
+                                              const llvm::DIType *target) {
+  return detail::subobjectPath(ty, off, std::nullopt, target);
 }
 
 } // namespace vereda::ir
