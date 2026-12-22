@@ -1234,6 +1234,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
                           ArrayRef<const StoreInst *> stores, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   const auto &dl = header->getDataLayout();
+  SlotMerges merges;
   SmallSetVector<const Value *, 8> targets, cells;
   // Bound both the number of checks and the size of each disjunction.
   constexpr unsigned limit = 16;
@@ -1253,7 +1254,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
       auto *load = dyn_cast<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
       if (!load)
         continue;
-      auto slots = globalPointerSlots(*load);
+      auto slots = globalPointerSlots(merges, *load);
       if (slots.empty())
         continue;
       auto hints = graph.hints(load);

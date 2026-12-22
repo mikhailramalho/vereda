@@ -1796,8 +1796,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
     // the cycle of an inner loop. Query its dominating contexts as well. The
     // operand must already be defined there; otherwise a phi from a later
     // iteration would not denote the value constrained at that context.
-    auto rangeAt = [&](const Use &use) {
-      ConstantRange range = lvi.getConstantRangeAtUse(use, false);
+    auto rangeAt = [&](const Use &use, ConstantRange range) {
       auto *at = cast<Instruction>(use.getUser());
       Value *value = use.get();
       if (isa<Constant>(value))
@@ -1814,7 +1813,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       return range;
     };
     SmallVector<WeakVH, 8> settled;
-    SmallVector<WithOverflowInst *, 8> proved;
+    SmallSetVector<WithOverflowInst *, 8> proved;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *bit = dyn_cast<ExtractValueInst>(&i);
       auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
@@ -1827,8 +1826,8 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
                                                         wo->getNoWrapKind()).contains(left);
       };
       if (!left.isEmptySet() && !right.isEmptySet() && !noWrap()) {
-        left = rangeAt(wo->getArgOperandUse(0));
-        right = rangeAt(wo->getArgOperandUse(1));
+        left = rangeAt(wo->getArgOperandUse(0), left);
+        right = rangeAt(wo->getArgOperandUse(1), right);
       }
       // An empty range is code LazyValueInfo holds unreachable; leave it.
       if (left.isEmptySet() || right.isEmptySet() || !noWrap())
@@ -1836,8 +1835,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       for (User *u : bit->users())
         if (auto *br = dyn_cast<CondBrInst>(u))
           settled.push_back(br);
-      if (!is_contained(proved, wo))
-        proved.push_back(wo);
+      proved.insert(wo);
       bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
       bit->eraseFromParent();
     }
