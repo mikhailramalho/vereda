@@ -3606,47 +3606,92 @@ public:
       for (auto [index, site] : eventSites)
         events.events[index].region = eventRegions.getLeaderValue(site);
     auto coverage = concurrency::sequentiallyConsistent(t, events);
+    // Each lifetime obligation only compares uses of one identity.
+    // Keep ledger order within each bucket, including conditional uses.
+    auto usesByIdentity = [&](const auto &uses) {
+      DenseMap<const void *, SmallVector<size_t, 4>> byIdentity;
+      if (any_of(uses, [](const auto &use) { return use.second; }))
+        for (auto [index, init] : uses)
+          byIdentity[events.events[index].object.id()].push_back(index);
+      return byIdentity;
+    };
+    auto syncIndex = usesByIdentity(syncUses);
     for (auto [index, init] : syncUses) {
       if (!init) continue;
       const auto &e = events.events[index];
-      for (auto [other, unused] : syncUses) {
+      for (size_t other : syncIndex[e.object.id()]) {
         const auto &before = events.events[other];
-        if (other != index && before.object == e.object)
+        if (other != index)
           synchronizationInvalid.push_back(t.land(e.guard, t.land(before.guard,
                                                     t.ult(before.clock, e.clock))));
       }
     }
-    for (size_t index : mutexDestructions) {
-      const auto &destroy = events.events[index];
-      for (const auto &use : mutexAttempts) {
-        if (use.identity == destroy.object && use.clock != destroy.clock)
-          synchronizationInvalid.push_back(t.land(destroy.guard, t.land(use.guard,
-              t.lnot(t.ult(use.clock, destroy.clock)))));
+    if (!mutexDestructions.empty()) {
+      DenseMap<const void *, SmallVector<const MutexAttempt *, 4>> attempts;
+      for (const auto &use : mutexAttempts)
+        attempts[use.identity.id()].push_back(&use);
+      for (size_t index : mutexDestructions) {
+        const auto &destroy = events.events[index];
+        for (const auto *use : attempts[destroy.object.id()])
+          if (use->clock != destroy.clock)
+            synchronizationInvalid.push_back(t.land(destroy.guard, t.land(use->guard,
+                t.lnot(t.ult(use->clock, destroy.clock)))));
       }
     }
+    auto mutexIndex = usesByIdentity(mutexUses);
     for (auto [index, init] : mutexUses) {
       if (!init) continue;
       const auto &e = events.events[index];
-      for (auto [other, unused] : mutexUses) {
+      for (size_t other : mutexIndex[e.object.id()]) {
         const auto &before = events.events[other];
         bool orderedAfter = before.thread == e.thread && other > index;
         if (e.thread == 0 && before.thread != 0 &&
             workers[before.thread - 1].create > index)
           orderedAfter = true;
-        if (other != index && before.object == e.object && !orderedAfter)
+        if (other != index && !orderedAfter)
           synchronizationInvalid.push_back(t.land(e.guard, t.land(before.guard,
                                                     t.ult(before.clock, e.clock))));
       }
     }
     // Worker construction order says nothing about allocation order. Resolve
     // the predicates recorded at each instruction against the complete ledger.
+    // A free with a concrete object can only release that object. Merge
+    // the symbolic fallback in event order. Offset and validity checks
+    // still apply to every possible match.
+    DenseMap<const void *, SmallVector<size_t, 2>> freesByObject;
+    SmallVector<size_t, 4> symbolicFrees;
+    for (size_t i = 0; i < threadFrees.size(); ++i) {
+      Term obj = mem.object(threadFrees[i].pointer);
+      if (t.constant(obj))
+        freesByObject[obj.id()].push_back(i);
+      else
+        symbolicFrees.push_back(i);
+    }
     auto released = [&](Term p, Term clock, bool validOnly = false) {
       Term dead = t.boolean(false);
-      for (const auto &f : threadFrees) {
-        if (clock == f.clock) continue;
+      auto consider = [&](size_t i) {
+        const auto &f = threadFrees[i];
+        if (clock == f.clock) return;
         Term match = t.land(f.guard, t.eq(p, f.pointer));
+        if (t.isFalse(match)) return;
         if (validOnly) match = t.land(match, t.lnot(f.invalid));
         dead = t.lor(dead, t.land(match, t.ult(f.clock, clock)));
+      };
+      if (threadFrees.empty()) return dead;
+      Term obj = mem.object(p);
+      if (!t.constant(obj) || freesByObject.empty()) {
+        for (size_t i = 0; i < threadFrees.size(); ++i)
+          consider(i);
+      } else {
+        auto next = symbolicFrees.begin();
+        if (auto it = freesByObject.find(obj.id()); it != freesByObject.end())
+          for (size_t i : it->second) {
+            while (next != symbolicFrees.end() && *next < i)
+              consider(*next++);
+            consider(i);
+          }
+        while (next != symbolicFrees.end())
+          consider(*next++);
       }
       return dead;
     };
@@ -3676,6 +3721,7 @@ public:
       Term valid = mem.equal(f.pointer, mem.null());
       for (const auto &heap : threadHeap) {
         Term matches = t.land(heap.guard, t.eq(heap.pointer, f.pointer));
+        if (t.isFalse(matches)) continue;
         Term live = t.land(t.ult(heap.clock, f.clock),
                            t.lnot(released(heap.pointer, f.clock)));
         valid = t.lor(valid, t.land(matches, live));
