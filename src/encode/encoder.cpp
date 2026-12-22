@@ -640,17 +640,35 @@ Term Encoder::fpBinary(unsigned opcode, Term a, Term b, Type *ty,
 }
 
 Term Encoder::fpMinMax(unsigned id, Term a, Term b, Type *ty, bool nsz) {
+  if (a == b)
+    return a;
   bool min = id == Intrinsic::minnum || id == Intrinsic::minimum || id == Intrinsic::minimumnum;
+  bool nanOut = id == Intrinsic::maximum || id == Intrinsic::minimum;
+  auto ca = constFloat(a, ty), cb = constFloat(b, ty);
+  if (ca && cb) {
+    // Select the original operand, preserving the encoded NaN payload.
+    if (ca->isNaN())
+      return nanOut ? a : b;
+    if (cb->isNaN())
+      return nanOut ? b : a;
+    if (!ca->isZero() || !cb->isZero())
+      return (min ? *ca <= *cb : *ca >= *cb) ? a : b;
+    if (!nsz || ca->isNegative() == cb->isNegative())
+      return ca->isNegative() == min ? a : b;
+  }
   camada::SMTExprRef x = fp(a, ty), y = fp(b, ty);
   Term first = t.fromSolver(min ? s.mkFPLe(x, y) : s.mkFPGe(x, y));
   Term nanA = t.fromSolver(s.mkFPIsNaN(x)), nanB = t.fromSolver(s.mkFPIsNaN(y));
   // Of two zeros, min takes a when a is -0, max when a is +0; under nsz either.
-  Term zeros = t.land(t.fromSolver(s.mkFPIsZero(x)), t.fromSolver(s.mkFPIsZero(y)));
-  Term negA = signBit(a, ty);
-  Term zeroA = nsz ? fresh(Type::getInt1Ty(ty->getContext()), "nsz") : min ? negA : t.lnot(negA);
-  Term takeA = t.ite(zeros, zeroA, first);
-  // minimum/maximum give the NaN operand, the others the other operand.
-  bool nanOut = id == Intrinsic::maximum || id == Intrinsic::minimum;
+  Term takeA = first;
+  if ((!ca || ca->isZero()) && (!cb || cb->isZero())) {
+    Term zeros = t.land(t.fromSolver(s.mkFPIsZero(x)), t.fromSolver(s.mkFPIsZero(y)));
+    if (!t.isFalse(zeros)) {
+      Term zeroA = nsz ? fresh(Type::getInt1Ty(ty->getContext()), "nsz")
+                       : min ? signBit(a, ty) : t.lnot(signBit(a, ty));
+      takeA = t.ite(zeros, zeroA, first);
+    }
+  }
   return t.ite(nanA, nanOut ? a : b, t.ite(nanB, nanOut ? b : a, t.ite(takeA, a, b)));
 }
 
@@ -1590,14 +1608,12 @@ Term Encoder::isTrue(const Value *v) {
     if (auto c = constFloat(v))
       return t.boolean(!c->isZero());
     Type *ty = v->getType();
-    Term zero = fromBits(t.bv(0, ty->getPrimitiveSizeInBits()), ty);
-    camada::SMTExprRef f = fp(v), z = t.solverTerm(zero);
-    if (!useNative(ty)) {
-      if (ty->isX86_FP80Ty())
-        zero = fp80ToIEEE79(zero);
-      z = s.mkBVToIEEEFP(t.solverTerm(zero), fpSort(ty));
-    }
-    return t.lnot(t.fromSolver(s.mkFPEqual(f, z)));
+    Term bits = value(v);
+    if (useNative(ty))
+      return t.lnot(t.fromSolver(s.mkFPIsZero(t.solverTerm(bits))));
+    // Both signed zeros have all non-sign bits clear. In x87 the explicit
+    // integer bit also distinguishes pseudo-denormals from zero.
+    return toBool(t.extract(bits, bits.width() - 2, 0));
   }
   Term t = value(v);
   return v->getType()->isIntegerTy(1) ? t : toBool(t);
@@ -1913,17 +1929,9 @@ bool Encoder::fpIntrinsic(CallBase &c) {
   case Intrinsic::nearbyint:
   case Intrinsic::roundeven: r = integral(arg(0), RoundingMode::NearestTiesToEven); break;
   case Intrinsic::minnum:
-  case Intrinsic::maxnum: { // a NaN operand gives the other; -0 below +0, or either under nsz
-    bool nsz = c.hasNoSignedZeros();
-    if (auto x = constFloat(arg(0)), y = constFloat(arg(1));
-        x && y && !(nsz && x->isZero() && y->isZero() && x->isNegative() != y->isNegative())) {
-      APFloat m = id == Intrinsic::minnum ? minnum(*x, *y) : maxnum(*x, *y);
-      r = value(arg(m.bitwiseIsEqual(*x) ? 0 : 1));
-      break;
-    }
-    r = fpMinMax(id, value(arg(0)), value(arg(1)), arg(0)->getType(), nsz);
+  case Intrinsic::maxnum:
+    r = fpMinMax(id, value(arg(0)), value(arg(1)), arg(0)->getType(), c.hasNoSignedZeros());
     break;
-  }
   case Intrinsic::minimum:
   case Intrinsic::maximum:
   case Intrinsic::minimumnum:
@@ -2031,7 +2039,7 @@ bool Encoder::intrinsic(CallBase &c) {
     if (cast<ConstantInt>(c.getArgOperand(1))->isOne()) {
       auto range = t.range(a);
       if (!range || !range->lo) {
-        Term zero = t.eq(a, t.bv(0, w));
+        Term zero = assuming(t.eq(a, t.bv(0, w)));
         if (!t.isFalse(zero))
           r = t.ite(zero, fresh(c.getType(), "count_zero"), r);
       }
@@ -2136,20 +2144,20 @@ bool Encoder::intrinsic(CallBase &c) {
   case Intrinsic::smax: {
     Term a = value(c.getArgOperand(0)), b = value(c.getArgOperand(1));
     bool min = f->getIntrinsicID() == Intrinsic::umin || f->getIntrinsicID() == Intrinsic::smin;
-    bind(&c, t.ite((t.*less)(a, b), min ? a : b, min ? b : a));
+    bind(&c, t.ite(assuming((t.*less)(a, b)), min ? a : b, min ? b : a));
     return true;
   }
   case Intrinsic::ucmp: less = &Terms::ult; [[fallthrough]];
   case Intrinsic::scmp: { // -1, 0 or 1, in the call's own width
     Term a = value(c.getArgOperand(0)), b = value(c.getArgOperand(1));
     unsigned w = c.getType()->getIntegerBitWidth();
-    bind(&c, t.ite((t.*less)(a, b), t.bv(-1, w),
-                   t.ite((t.*less)(b, a), t.bv(1, w), t.bv(0, w))));
+    bind(&c, t.ite(assuming((t.*less)(a, b)), t.bv(-1, w),
+                   t.ite(assuming((t.*less)(b, a)), t.bv(1, w), t.bv(0, w))));
     return true;
   }
   case Intrinsic::abs: { // the least value wraps to itself, poison or not, as nsw does
     Term a = value(c.getArgOperand(0)), zero = t.bv(0, a.width());
-    bind(&c, t.ite(t.slt(a, zero), t.sub(zero, a), a));
+    bind(&c, t.ite(assuming(t.slt(a, zero)), t.sub(zero, a), a));
     return true;
   }
   default: break;
