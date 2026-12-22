@@ -3068,6 +3068,15 @@ Ref Terms::land(const Ref &a, const Ref &b) {
     const Node *na = node(lhs), *nb = node(rhs);
     if ((na && na->op == Op::Not && na->a == rhs) || (nb && nb->op == Op::Not && nb->a == lhs))
       return boolean(false);
+    // Either arm contradicts the negation of the whole disjunction.
+    auto excludesArm = [&](const Node *n, const Ref &arm) {
+      if (!n || n->op != Op::Not)
+        return false;
+      const Node *disj = node(n->a);
+      return disj && disj->op == Op::Or && (disj->a == arm || disj->b == arm);
+    };
+    if (excludesArm(na, rhs) || excludesArm(nb, lhs))
+      return boolean(false);
     // Absorption keeps a reloaded nullable pointer test equal to its guard.
     if (na && na->op == Op::Or && (na->a == rhs || na->b == rhs))
       return rhs;

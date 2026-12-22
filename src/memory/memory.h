@@ -108,6 +108,10 @@ struct State {
   // No lifetime store can affect an object above this candidate-id bound.
   // Copies and joins retain it alongside the array, including stack lifetimes.
   uint64_t deadThrough = 0;
+  // Only an array built from the all-live initial state and accounted
+  // lifetime stores can use the per-object summary. An arbitrary replacement
+  // array falls back to the exact read.
+  encode::Term trackedDead;
   // Address -> a block has been released here, including zero-byte blocks.
   encode::Term freedStarts;
   // Address -> number of existing, live heap objects starting there.
@@ -818,6 +822,8 @@ private:
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
+    // Monotone across paths and restarts, including non-reusing heaps.
+    bool everDead = false;
     // A reused range can extend beyond the original request.
     encode::Term reused;
     // Stack lifetime snapshot at allocation. Deferred placements can be

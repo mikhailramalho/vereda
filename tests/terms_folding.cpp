@@ -16,6 +16,16 @@ int main() {
   camada::SMTSolver &s = **solver;
   Terms t(s);
 
+  {
+    Term a = t.symbol("arm_a", s.mkBoolSort()), b = t.symbol("arm_b", s.mkBoolSort());
+    Term neither = t.lnot(t.lor(a, b));
+    for (Term arm : {a, b}) {
+      assert(t.isFalse(t.land(arm, neither)));
+      assert(t.isFalse(t.land(neither, arm)));
+    }
+    assert(!t.isFalse(t.land(t.lnot(a), neither)));
+  }
+
   auto equiv = [&](const char *tag, unsigned w, int64_t cv, const Term &folded,
                    const camada::SMTExprRef &ref) {
     auto diff = s.mkXor(t.solverTerm(folded), ref);

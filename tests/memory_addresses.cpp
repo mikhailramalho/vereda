@@ -110,6 +110,43 @@ static void codeBoundaries(unsigned bits) {
 // Keep the independent boundary matrices separate from the deep-choice stress
 // checks so each unit has a small CPU budget under parallel CTest runs.
 static void addressBoundaries(unsigned bits) {
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    mem.trackGarbage = true;
+    Term g = t.symbol("branch", (*solver)->mkBoolSort());
+    Term p = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+    Term q = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+    Term choice = t.ite(g, p, q);
+    auto layout = mem.markLayout();
+    assert(t.isTrue(mem.equal(choice, choice)));
+    Term eq = mem.equal(choice, p);
+    assert(mem.markLayout().laidOut == layout.laidOut);
+    assert(mem.markLayout().bases == layout.bases);
+    auto prove = [&](Term expected) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(expected))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    prove(t.eq(eq, g));
+    Term x = t.symbol("offset", (*solver)->mkBVSort(bits));
+    for (unsigned align : {1u, 2u, 4u, 8u})
+      prove(t.eq(mem.aligned(mem.advance(p, x), align),
+                 t.eq(t.bvand(x, t.bv(align - 1, bits)), t.bv(0, bits))));
+
+    // A symbolic byte of a runtime pointer agrees with a little-endian
+    // shift of the whole word at every position.
+    llvm::LLVMContext ctx;
+    auto state = mem.initial();
+    mem.runtimePointers(state, p, t.bv(16, bits));
+    Term word = mem.load(state, p, llvm::IntegerType::get(ctx, bits));
+    Term byte = mem.load(state, mem.advance(p, x), llvm::Type::getInt8Ty(ctx));
+    Term selected = t.extract(t.lshr(word, t.mul(x, t.bv(8, bits))), 7, 0);
+    prove(t.implies(t.ult(x, t.bv(bits / 8, bits)), t.eq(byte, selected)));
+  }
+
   for (uint64_t align : {1u, 2u, 4u, 16u, 64u})
     for (uint64_t size : {uint64_t(0), uint64_t(1), align - 1, align, align + 1}) {
       auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
