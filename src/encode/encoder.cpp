@@ -1760,6 +1760,11 @@ void Encoder::encode(Instruction &inst) {
       a = mem.address(a);
       b = mem.address(b);
     }
+    // A distance of at least c + 1 bytes exceeds the constant c.
+    auto exceeds = [&](Term d, Term c) {
+      const APInt *k = t.constant(c);
+      return k && !k->isMaxValue() && mem.separatedBy(d, t.bv(*k + 1));
+    };
     bool isBool = cmp->getOperand(0)->getType()->isIntegerTy(1);
     if (isBool && !cmp->isEquality()) {
       // Signed i1 orders true (-1) before false. Normalize to unsigned
@@ -1774,16 +1779,24 @@ void Encoder::encode(Instruction &inst) {
     case CmpInst::ICMP_EQ:  r = t.eq(a, b); break;
     case CmpInst::ICMP_NE:  r = t.lnot(t.eq(a, b)); break;
     case CmpInst::ICMP_UGT:
-      r = mem.separatedBy(b, a) ? t.boolean(false) : t.ugt(a, b);
+      r = mem.separatedBy(b, a) ? t.boolean(false)
+          : exceeds(a, b)       ? t.boolean(true)
+                                : t.ugt(a, b);
       break;
     case CmpInst::ICMP_UGE:
-      r = mem.separatedBy(a, b) ? t.boolean(true) : t.uge(a, b);
+      r = mem.separatedBy(a, b) ? t.boolean(true)
+          : exceeds(b, a)       ? t.boolean(false)
+                                : t.uge(a, b);
       break;
     case CmpInst::ICMP_ULT:
-      r = mem.separatedBy(a, b) ? t.boolean(false) : t.ult(a, b);
+      r = mem.separatedBy(a, b) ? t.boolean(false)
+          : exceeds(b, a)       ? t.boolean(true)
+                                : t.ult(a, b);
       break;
     case CmpInst::ICMP_ULE:
-      r = mem.separatedBy(b, a) ? t.boolean(true) : t.ule(a, b);
+      r = mem.separatedBy(b, a) ? t.boolean(true)
+          : exceeds(a, b)       ? t.boolean(false)
+                                : t.ule(a, b);
       break;
     case CmpInst::ICMP_SGT: r = t.sgt(a, b); break;
     case CmpInst::ICMP_SGE: r = t.sge(a, b); break;
