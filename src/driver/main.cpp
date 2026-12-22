@@ -1009,7 +1009,10 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         sample->reset();
         state.transition.samples.emplace();
       }
-      if (k == 1 && (abstractInner.empty() || sample))
+      // The walker records header samples only at depth one. It also
+      // reports uncovered heap observations through this transition,
+      // including when a retired loop forces a fresh, deeper step.
+      if (k != 1 || abstractInner.empty() || sample)
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
       opts.inductionPath = path;
