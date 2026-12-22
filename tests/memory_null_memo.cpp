@@ -10,6 +10,38 @@ using vereda::encode::Terms;
 
 namespace vereda::memory {
 struct MemoryNullMemoTest {
+  // A shared pair of arms, each referring to the previous pair, takes
+  // linear work and no recursion. Exercise pointer and projected choices.
+  static void deep(unsigned bits) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    llvm::LLVMContext ctx;
+    auto *word = llvm::Type::getInt32Ty(ctx);
+    Term size = t.bv(16, bits), value = t.bv(42, 32);
+    Term x = mem.allocate(size, 8, t.boolean(true));
+    Term y = mem.allocate(size, 8, t.boolean(true));
+    mem.store(st, x, value, word);
+    mem.store(st, y, value, word);
+    constexpr unsigned depth = 16384;
+    for (unsigned i = 0; i < depth; ++i) {
+      Term c = t.symbol("branch" + std::to_string(i), (*solver)->mkBoolSort());
+      Term next = t.ite(c, x, y);
+      x = y;
+      y = next;
+    }
+    mem.trackGarbage = true;
+    assert(mem.size(mem.object(y)) == size);
+    assert(t.isTrue(mem.aligned(y, 8)));
+    assert(t.isFalse(mem.garbage(y)));
+    llvm::DenseMap<const void *, Term> memo;
+    assert(!mem.isNullMemo(y, memo));
+    assert(memo.size() >= depth);
+    assert(mem.load(st, y, word) == value);
+  }
   static void run(unsigned bits, unsigned depth) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
     assert(solver);
@@ -67,6 +99,8 @@ struct MemoryNullMemoTest {
 };
 }
 int main() {
+  for (unsigned bits : {32u, 64u})
+    vereda::memory::MemoryNullMemoTest::deep(bits);
   for (unsigned bits : {32u, 64u})
     for (unsigned depth : {16u, 32u, 64u})
       vereda::memory::MemoryNullMemoTest::run(bits, depth);
