@@ -2,6 +2,7 @@
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
 // EXPECT-NOT: Finite loop state closure
 // EXPECT: Replaying candidate inputs from finite state closure
+// EXPECT: Candidate input replay diverged
 // EXPECT: Checking bound k = 1
 // EXPECT: ^FALSE_REACH$
 // The same call site may produce different values on successive trips.

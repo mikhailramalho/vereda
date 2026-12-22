@@ -9,10 +9,10 @@ struct result { void *p; void *q; };
 static struct result make(void) {
   void *lost = malloc(10);
   memcpy(bytes, &lost, sizeof lost);
+  bytes[0] ^= 1; // no longer the pointer's bytes
   return (struct result){malloc(12), malloc(14)};
 }
 int main(void) {
   struct result r = make();
-  void *p; memcpy(&p, bytes, sizeof p);
-  free(p); free(r.p); free(r.q);
+  free(r.p); free(r.q);
 }

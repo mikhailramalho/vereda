@@ -4194,6 +4194,10 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
+    // A cut inside an allocating prefix must be revisited before the
+    // selected step. Its checkpoint would not restore the assumption mode.
+    if (opts.inductionHeader && !checkingInduction && opts.property == Property::NoOverflow)
+      return false;
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
     return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
@@ -7402,6 +7406,12 @@ private:
         }
         if (!check)
           continue;
+        // An earlier walk of this step proved its preservation under weaker
+        // hypotheses (Candidates::preserved). Only assume it.
+        if (evidence && opts.induction && opts.candidates->preserved.contains(list[n].id)) {
+          (assume ? (*evidence)[n].stepChecked : (*evidence)[n].entryChecked) = true;
+          continue;
+        }
         // An ordinary check even in an assumed iteration.
         bool assuming = std::exchange(assumingIteration, false);
         indices[n] = claimCandidate(loopLocation(l), "loop invariant candidate", violated,
@@ -8376,13 +8386,20 @@ private:
     if (opts.inductionHeader && !innerInvocation(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
-      } else {
+        return;
+      }
+      // In an overflow step a preceding allocation loop can supply the
+      // selected loop's data. Keep its generations distinct by executing
+      // the prefix below. Any open back edge remains a mandatory claim
+      // even while preceding safety properties are assumed.
+      if (opts.property != Property::NoOverflow || !opts.unwindingAssertions ||
+          headerEffects(fi, l).sites.empty()) {
         std::vector<Transition> out;
         transitions = &out;
         transition(frame, fi, l);
         transitions = nullptr;
+        return;
       }
-      return;
     }
     if (header == iterated) {
       transition(frame, fi, l);
@@ -9784,7 +9801,7 @@ private:
       return enc.bound(i);
     };
     SmallVector<memory::Memory::HeaderRange, 4> ranges;
-    bool fixed = !writes.external && !writes.releases && writes.sites.empty() &&
+    bool fixed = !writes.external && !writes.releases() && writes.sites.empty() &&
                  writes.stackSites.empty() && !opts.uninitCheck;
     for (auto [base, offset, bytes] : writes.ranges) {
       auto p = binding(base);
@@ -9802,7 +9819,7 @@ private:
     SmallVector<Term, 4> slots;
     SmallVector<memory::Memory::HeaderStore, 4> stores;
     for (const auto &assignment : writes.assignments) {
-      if (writes.releases || opts.uninitCheck)
+      if (writes.releases() || opts.uninitCheck)
         roots.push_back(enc.value(assignment.base));
       else
         stores.push_back(headerStore(assignment));
@@ -9890,7 +9907,7 @@ private:
         args.append(values);
         return true;
       };
-      if (!writes.releases && (writes.assignments.empty() || !opts.uninitCheck) &&
+      if (!writes.releases() && (writes.assignments.empty() || !opts.uninitCheck) &&
           llvm::all_of(writes.arguments, collect))
         try {
           closure = mem.loopCallObjects(st, args);
@@ -9910,7 +9927,7 @@ private:
     if (historySites.size() > mem.historyCount())
       historySites.resize(mem.historyCount());
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
-                                   writes.releases, slots, ranges, stores, sources,
+                                   writes.releases(), slots, ranges, stores, sources,
                                    writes.stackSites.size());
     for (const CallBase *site : writes.sites)
       historySites.push_back(site);
@@ -9983,7 +10000,7 @@ private:
     SmallVector<memory::Memory::HeaderStore, 4> assignments;
     if (requireLinkRank) {
       const auto &effects = headerEffects(fi, l);
-      if (!effects.unknown && !effects.external && !effects.releases &&
+      if (!effects.unknown && !effects.external && !effects.releases() &&
           !effects.implicitWrites && effects.roots.empty() && effects.slots.empty() &&
           effects.ranges.empty())
         for (const auto &assignment : effects.assignments)
@@ -10921,7 +10938,14 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
-    memory::State st = exitsWithoutMemory(bb) ? arrivals[0].mem : merged(arrivals, guard);
+    // At a bare return from the sequential entry there is no caller to
+    // consume memory. Keep the incoming guards and values for the trace.
+    bool finalReturn = stack.size() == 1 && bb.getParent() == entryFn && !threads &&
+                       !mutexOnly && opts.property == Property::NoOverflow &&
+                       !tracksLeaks() && !cleansLeaks() && bb.size() == 1 &&
+                       isa<ReturnInst>(bb.back());
+    memory::State st = finalReturn || exitsWithoutMemory(bb)
+                           ? arrivals[0].mem : merged(arrivals, guard);
 
     SmallVector<PhiHull, 4> hulls;
     unsigned p = 0;
@@ -11173,14 +11197,13 @@ private:
               util::info() << "Historical callee: " << c->getCalledFunction()->getName() << "\n";
             throw HistoricalObservationRefused{};
           };
-          // Non-reachability properties need per-generation size, lifetime
-          // or contents, which this transition does not carry. An incremental
-          // step can stop immediately; the exact base remains useful.
-          if (incremental && tr && opts.property != Property::UnreachCall)
+          // The remaining properties can need the size, lifetime or
+          // contents of a particular generation. The exact base can
+          // still check them when the step stops here.
+          if (incremental && tr && !scalarHistoryProperty())
             refuse();
-          // Reachability retains the existing feasibility test and all its
-          // covered observations. Once a first hypothesis needs an uncovered
-          // identity, continuing the walk cannot make the step usable.
+          // Scalar properties first test feasibility. A first hypothesis
+          // that needs an uncovered identity cannot support a proof.
           if (tr && opts.induction == 1 && assumingIteration &&
               !tr->missingHistory && std::getenv("VEREDA_TRACE_QUERIES")) {
             auto loc = ir::location(inst);
@@ -11355,6 +11378,12 @@ private:
     return extent.getZExtValue();
   }
 
+  // Both properties check scalar observations. Neither asks whether an
+  // access fits in the object or the generation is still alive.
+  bool scalarHistoryProperty() const {
+    return opts.property == Property::UnreachCall || opts.property == Property::NoOverflow;
+  }
+
   // An old tag may represent multiple allocations. Recover a common size
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
@@ -11395,10 +11424,61 @@ private:
     return std::make_pair(*size, offset.getZExtValue());
   }
 
-  // The selected loop contributes one heap tag per allocation site.
-  // Require the complete history to come from this cut. Every generation
-  // starts live, and no instruction in this loop or a callee can release
-  // it. This says nothing about allocations after leaving the loop.
+  // The header receives null on entry and a fresh allocation or null on
+  // every backedge. If only the old header value can be released, the
+  // replacement stays live even when it is allocated before the release.
+  // Prove this for the SSA value, never for every generation of its tag.
+  bool liveReplacement(const Instruction &inst, const analysis::HeaderWrites &effects) {
+    const Value *address = getLoadStorePointerOperand(&inst);
+    auto *call = dyn_cast<CallBase>(&inst);
+    if (call)
+      address = call->getArgOperand(0);
+    if (!address || !historicalExtent(address, inductionLoop))
+      return false;
+    APInt offset(mem.pointerBits(), 0);
+    auto *phi = dyn_cast<PHINode>(
+        address->stripAndAccumulateConstantOffsets(mem.layout(), offset, true));
+    auto *header = inductionLoop->getHeader();
+    if (!phi || phi->getParent() != header)
+      return false;
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      auto *v = phi->getIncomingValue(i);
+      if (isa<ConstantPointerNull>(v))
+        continue;
+      auto *alloc = dyn_cast<CallBase>(v);
+      if (!inductionLoop->contains(phi->getIncomingBlock(i)) || !alloc ||
+          !effects.sites.contains(alloc))
+        return false;
+    }
+
+    // Stop at the header, where the SSA value changes. Include cycles
+    // through the observation's own block, even for free itself.
+    SmallVector<const BasicBlock *, 8> work;
+    for (auto *release : effects.releaseSites) {
+      auto *f = release->getCalledFunction();
+      if (!inductionLoop->contains(release) || !f || !f->isDeclaration() ||
+          f->getName() != "free" || release->getArgOperand(0) != phi)
+        return false;
+      if (release->getParent() == inst.getParent() && release->comesBefore(&inst))
+        return false;
+      for (auto *next : successors(release->getParent()))
+        work.push_back(next);
+    }
+    SmallPtrSet<const BasicBlock *, 8> seen;
+    while (!work.empty()) {
+      auto *bb = work.pop_back_val();
+      if (bb == header || !inductionLoop->contains(bb) || !seen.insert(bb).second)
+        continue;
+      if (bb == inst.getParent())
+        return false;
+      for (auto *next : successors(bb))
+        work.push_back(next);
+    }
+    return true;
+  }
+
+  // With no releases the entire history stays live. Otherwise require
+  // an individual proof for the pointer observed by this instruction.
   bool liveHistory(const Instruction &inst) {
     if (!inductionLoop || !inductionLoop->contains(&inst) || !mem.hasHistory() ||
         opts.property != Property::ValidMemSafety || threads || opts.sequentialThreadPrefix ||
@@ -11406,9 +11486,21 @@ private:
       return false;
     auto &fi = info(*inductionLoop->getHeader()->getParent());
     const auto &effects = headerEffects(fi, inductionLoop);
-    return !effects.external && !effects.releases && effects.stackSites.empty() &&
+    return !effects.external && effects.stackSites.empty() &&
            effects.sites.size() == mem.historyCount() &&
-           llvm::equal(historySites, effects.sites);
+           llvm::equal(historySites, effects.sites) &&
+           (!effects.releases() || liveReplacement(inst, effects));
+  }
+
+  // Free observes the base itself. A derived address with a nonzero
+  // displacement is never justified by the lifetime proof.
+  bool liveHeaderBase(const CallBase &call) {
+    if (!inductionLoop || call.arg_size() != 1 || call.hasOperandBundles() ||
+        call.isByValArgument(0))
+      return false;
+    auto *phi = dyn_cast<PHINode>(call.getArgOperand(0));
+    return phi && phi->getParent() == inductionLoop->getHeader() && liveHistory(call) &&
+           historicalExtent(phi, inductionLoop).has_value();
   }
 
   bool coversHistory(Instruction &inst) {
@@ -11447,6 +11539,8 @@ private:
         if (!fn || !fn->isDeclaration() || call->hasOperandBundles() || call->arg_empty() ||
             !call->getArgOperand(0)->getType()->isPointerTy())
           return false;
+        if (fn->getName() == "free" || fn->getName() == "__vereda_check_free")
+          return liveHeaderBase(*call);
         if (fn->getName() == "__vereda_check_deref")
           return liveHistory(inst);
         if (fn->getName() == "__vereda_object_size" || fn->getName() == "__vereda_check_access")
@@ -11454,7 +11548,7 @@ private:
       }
       return false;
     }
-    if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
+    if (threads || opts.sequentialThreadPrefix || !scalarHistoryProperty())
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
@@ -11587,6 +11681,18 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
+    // A unique live successor must match the private replay route.
+    if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+        isa<CondBrInst, SwitchInst>(pred->getTerminator())) {
+      auto &probe = *opts.inputProbe;
+      if (probe.nextEdge == probe.edges.size() ||
+          probe.edges[probe.nextEdge] != std::pair{pred->getTerminator(), succ}) {
+        util::info() << "Candidate input replay diverged at "
+                     << ir::location(*pred->getTerminator()).display() << "\n";
+        throw Unsupported("input replay left its proposed edge");
+      }
+      ++probe.nextEdge;
+    }
     // Where every path from succ ends the program, the end inspects memory
     // there (leaks) and nothing comes after, so succ is walked on arrival,
     // against the arriving path's own state and values, its phis taking
@@ -11730,6 +11836,11 @@ private:
             taken[1 - i] = guard;
             edge[1 - i] = Term();
           }
+      // Fixing integer inputs need not fix e.g. the address layout.
+      // When both edges remain possible the walk is no longer a single
+      // route. Keep checking the inputs and let the solver validate it.
+      if (opts.inputProbe && !t.isFalse(taken[0]) && !t.isFalse(taken[1]))
+        opts.inputProbe->edges = {};
       arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
       arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
@@ -11776,6 +11887,11 @@ private:
       Term fallback = enc.assuming(t.lnot(anyCase));
       Term &d = taken[sw->getDefaultDest()];
       d = d ? t.lor(d, fallback) : fallback;
+      if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+          llvm::count_if(taken, [&](const auto &arm) {
+            return !t.isFalse(t.land(guard, arm.second));
+          }) > 1)
+        opts.inputProbe->edges = {};
       for (auto &[succ, to] : taken)
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
@@ -15377,7 +15493,7 @@ private:
         return mem.untracked(goal);
       }
       if (!graph)
-        return mem.untracked(st, roots, stackRoots);
+        return mem.untracked(st, roots, stackRoots, guard);
       return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
     };
     bool returning = !suspended && isa<ReturnInst>(inst);
@@ -16700,6 +16816,10 @@ private:
       Term off = mem.offset(p0);
       Term end = t.add(off, delta);
       Term inRange = t.land(t.uge(end, off), t.ult(end, mem.size(mem.object(p0))));
+      // A summary tag does not give the extent of this generation.
+      // An overflow check can depend on the offset of a returned match.
+      if (opts.property == Property::NoOverflow)
+        inRange = t.lor(mem.historical(p0), inRange);
       if (lib == "memchr") {
         Term n = enc.resize(enc.value(c.getArgOperand(2)), ptrBits, false);
         inRange = t.land(inRange, t.ult(delta, n));
@@ -16851,6 +16971,9 @@ private:
                               opts.property == Property::ValidMemSafety)) {
       const Instruction &at = c.getDebugLoc() || !site ? c : *site;
       memory::Memory::InvalidFree bad = mem.invalidFree(st, p);
+      // A certified header value is either null or a live heap base.
+      if (opts.induction && liveHeaderBase(c))
+        bad.integer = bad.nonHeap = bad.offset = bad.dead = t.boolean(false);
       std::tuple<Term, const char *, checks::Property> reasons[] = {
           {bad.integer, "dereference failure: invalid pointer freed",
            checks::Property::InvalidFree},

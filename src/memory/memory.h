@@ -548,9 +548,12 @@ public:
   // pointers pointers() finds over-approximate those memory holds, so this
   // under-approximates the objects lost: one held only by other lost objects
   // (a cycle, or a list behind a lost head) is not counted. False where
-  // pointers() cannot tell what memory holds.
+  // pointers() cannot tell what memory holds. A caller that conjoins the
+  // result with its path guard passes it, so that the graph is simplified,
+  // or proved rooted, under it as at a deferred exit.
   encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
-                        llvm::ArrayRef<encode::Term> stackRoots);
+                        llvm::ArrayRef<encode::Term> stackRoots,
+                        encode::Term guard = {});
   // A union of mutually exclusive terminal states. Entries keep a closed
   // union and one open run of equal predicates over consecutive arrivals.
   // A singleton keeps its original guard instead of subtracting prefixes.

@@ -1275,12 +1275,14 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
         writes.sites.insert(c);
         // Usually the linked realloc body provides malloc, memcpy and
         // free directly. Cover an unexpanded declaration as well.
-        if (n == "realloc" && f->isDeclaration())
-          writes.releases = writes.unknown = true;
+        if (n == "realloc" && f->isDeclaration()) {
+          writes.releaseSites.insert(c);
+          writes.unknown = true;
+        }
       } else if (n == "free") {
         if (c->arg_size() != 1 || !pointer(0))
           throw Unsupported("malformed free call in induction");
-        writes.releases = true;
+        writes.releaseSites.insert(c);
       } else if (n == "__VERIFIER_nondet_memory" || n == "__vereda_input_memory" ||
                  n == "__vereda_havoc" || n == "memcpy" || n == "memset" || n == "memmove") {
         writes.addsEdges = true;

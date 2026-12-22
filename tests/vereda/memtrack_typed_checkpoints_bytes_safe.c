@@ -1,7 +1,8 @@
 // RUN: -m32 --property-file %S/properties/valid-memsafety.prp
 // RUN: -m64 --property-file %S/properties/valid-memsafety.prp
-// EXPECT: ^FALSE_MEMTRACK$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // #853: return values and independent return checkpoints.
+// The bytes hold the whole pointer: a root, as for LeakSanitizer (#2428).
 #include <stdlib.h>
 #include <string.h>
 static char bytes[sizeof(void *)];

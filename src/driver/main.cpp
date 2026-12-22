@@ -953,8 +953,11 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
     retained.reset();
   };
   struct BaseFinished {};
+  bool keepPreserved = false;
   try {
     for (;;) {
+      if (!std::exchange(keepPreserved, false))
+        candidates.preserved.clear();
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
@@ -1147,11 +1150,15 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       // can keep a candidate that its unrefined one refutes
       // (docs/survey/2026-12-09-batch-candidate-drop.md).
       std::vector<size_t> refuted;
+      // Ids of the candidates whose preservation the last exact decision
+      // proved for this whole walk, checked or already preserved.
+      std::vector<uint64_t> held;
       std::vector<const GlobalVariable *> proposed;
       std::vector<BMCState::EntryBound> rejected;
       auto decideStep = [&](bool exact) {
         proposed.clear();
         rejected.clear();
+        held.clear();
         if (sample)
           sample->reset();
         // If this is an abstract SAT result, the exact retry below
@@ -1204,6 +1211,22 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                 refuted.push_back(n);
         };
         if (abstractInner.empty()) {
+          // An unrolled allocating prefix must close before its consumer
+          // can prove anything. Test these mandatory cuts before solving
+          // properties over the partial heap. Inner cuts are different:
+          // they may still be replaced by a transition below.
+          if (header && property == Property::NoOverflow && state.innerCuts.empty())
+            for (const auto &cut : state.checks) {
+              if (!cut.boundCut || !cut.loopHeader || state.terms.isFalse(cut.violated))
+                continue;
+              vereda::checks::Checks selected{cut};
+              auto prefix = vereda::solver::decide(state.terms, selected, false, false, observe);
+              if (prefix.kind != vereda::solver::Verdict::Safe) {
+                if (prefix.check)
+                  prefix.check = &cut;
+                return prefix;
+              }
+            }
           // Even unchecked hypotheses strengthen the step. If an ordinary
           // property still fails under all of them, no subset can exclude
           // that counterexample. Checking their entry and preservation first
@@ -1225,6 +1248,15 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
             }
           }
           auto result = vereda::solver::decide(state.terms, state.checks, false, false, collect);
+          // A partial walk covers only a fragment of the step. A proof under
+          // the retractable chain order is conditional.
+          if (!state.partialInner && !state.terms.hasDeferredFreeOrder())
+            for (size_t n = 0; n < candidates.list.size(); ++n) {
+              size_t i = n < candidates.checks.size() ? candidates.checks[n] : SIZE_MAX;
+              if (i != SIZE_MAX ? result.status[i] == vereda::solver::Status::Holds
+                                : candidates.preserved.contains(candidates.list[n].id))
+                held.push_back(candidates.list[n].id);
+            }
           // Refute in a batch only on an exact model. The flags are read
           // after the solve, so they cover every term built so far.
           bool exactModel = exact || (!state.terms.hasAbstractDivisions() &&
@@ -1320,6 +1352,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (verdict.kind == vereda::solver::Verdict::Violated &&
           !candidateCheck(verdict.check - state.checks.data()) && !proposed.empty()) {
         candidates.entryGlobals.insert(proposed.begin(), proposed.end());
+        // More entry bounds only strengthen the hypotheses of the same
+        // transition and candidate list, so every preservation proved here
+        // still holds in the next walk.
+        candidates.preserved.insert(held.begin(), held.end());
+        if (!held.empty())
+          stepInfo() << "Keeping " << held.size() << " preserved loop invariant candidates\n";
+        keepPreserved = true;
         retained.reset();
         continue;
       }
@@ -2707,7 +2746,7 @@ static int run(int argc, char **argv) {
       return finish(successful());
     }
     if (!path.inputs.empty() && !vereda::ir::needsThreadModel(*fn->getParent())) {
-      vereda::walker::InputProbe probe{nullptr, path.inputs};
+      vereda::walker::InputProbe probe{nullptr, path.inputs, path.edges};
       progress("Replaying candidate inputs from finite state closure");
       unsigned ignored = 0;
       try {
@@ -2797,7 +2836,7 @@ static int run(int argc, char **argv) {
                 }
               }
     for (const auto &input : floatInputs) {
-      vereda::walker::InputProbe probe{&input, {}};
+      vereda::walker::InputProbe probe{&input, {}, {}};
       unsigned ignored = 0;
       int result;
       try {
