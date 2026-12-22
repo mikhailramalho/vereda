@@ -690,6 +690,15 @@ private:
       return nullptr;
     return nodeById(e.id());
   }
+  // A one-input operation invertible at its original bit width.
+  struct Bijection {
+    Ref input;
+    Op op;
+    const llvm::APInt *k;
+    bool constantLeft;
+    llvm::APInt map(const llvm::APInt &v, bool inverse) const;
+  };
+  std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
   template <typename Project>
   Ref constantProjection(const Node &root, Project project);

@@ -2661,6 +2661,28 @@ std::pair<Ref, APInt> Terms::splitOffset(const Ref &e) const {
   return {e, APInt(e.width(), 0)};
 }
 
+std::optional<Terms::Bijection> Terms::bijection(const Ref &x) const {
+  const Node *n = node(x);
+  if (!n) return {};
+  if (n->op == Op::BVNot)
+    return Bijection{n->a, n->op, nullptr, false};
+  if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor)
+    return {};
+  if (const APInt *k = constant(n->a))
+    return Bijection{n->b, n->op, k, true};
+  if (const APInt *k = constant(n->b))
+    return Bijection{n->a, n->op, k, false};
+  return {};
+}
+
+APInt Terms::Bijection::map(const APInt &v, bool inverse) const {
+  // Complement, XOR and k - x are their own inverses.
+  if (op == Op::BVNot) return ~v;
+  if (op == Op::BVXor) return v ^ *k;
+  if (op == Op::Sub && constantLeft) return *k - v;
+  return (op == Op::Add) != inverse ? v + *k : v - *k;
+}
+
 Ref Terms::eq(const Ref &a0, const Ref &b0) {
   if (a0 == b0) return boolean(true);
   Ref a = a0, b = b0;
@@ -2669,24 +2691,9 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
   if (a.isBV() && b.isBV() && (constant(a) || constant(b))) {
     bool leftConstant = constant(a);
     Ref &x = leftConstant ? b : a, &c = leftConstant ? a : b;
-    while (const Node *n = node(x)) {
-      const APInt &target = *constant(c);
-      if (n->op == Op::BVNot) {
-        c = bv(~target);
-        x = n->a;
-        continue;
-      }
-      if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor)
-        break;
-      const APInt *left = constant(n->a);
-      const APInt *k = left ? left : constant(n->b);
-      if (!k)
-        break;
-      if (n->op == Op::Sub)
-        c = bv(left ? *k - target : target + *k);
-      else
-        c = bv(n->op == Op::Add ? target - *k : target ^ *k);
-      x = left ? n->b : n->a;
+    while (auto step = bijection(x)) {
+      c = bv(step->map(*constant(c), /*inverse=*/true));
+      x = step->input;
     }
   }
   const APInt *ca = constant(a), *cb = constant(b);
@@ -4961,6 +4968,43 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     }
     update(a, ba, na);
   };
+  // eq(f(x), c) records the exclusion on x after inverting f. When
+  // f(x) == g(y), carry each excluded value through f and then g's
+  // inverse. Intervals cannot be transported this way across wraparound.
+  auto shareExclusions = [&](Ref a, Ref b) {
+    if (!known || constant(a) || constant(b))
+      return;
+    using Steps = llvm::SmallVector<Bijection, 4>;
+    auto peel = [&](Ref &x) {
+      Steps steps;
+      while (auto step = bijection(x)) {
+        steps.push_back(*step);
+        x = step->input;
+      }
+      return steps;
+    };
+    Steps left = peel(a), right = peel(b);
+    if (left.empty() && right.empty())
+      return;
+    auto transfer = [&](Ref from, const Steps &out, Ref to, const Steps &in) {
+      auto source = known(from);
+      if (!source || source->excluded.empty())
+        return;
+      Bounds before = now(to), after = before;
+      for (uint64_t value : source->excluded) {
+        APInt v(from.width(), value);
+        for (const auto &step : llvm::reverse(out))
+          v = step.map(v, /*inverse=*/false);
+        for (const auto &step : in)
+          v = step.map(v, /*inverse=*/true);
+        if (!llvm::is_contained(after.excluded, v.getZExtValue()))
+          after.excluded.push_back(v.getZExtValue());
+      }
+      update(to, before, after);
+    };
+    transfer(a, left, b, right);
+    transfer(b, right, a, left);
+  };
   // A disjunction of equalities bounds one term by the constants it can be.
   // Share this extra search budget across all literals of the condition.
   unsigned alternativeBudget = 64;
@@ -5042,6 +5086,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
         Bounds both = intersect(ba, bb);
         update(n.a, ba, both);
         update(n.b, bb, both);
+        shareExclusions(n.a, n.b);
         return;
       }
       // x != c excludes c; update moves an end that is c off it, and keeps

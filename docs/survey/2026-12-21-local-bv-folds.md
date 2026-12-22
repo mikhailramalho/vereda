@@ -69,4 +69,18 @@ The focused 12-test selection passed. The broader 655-test Vereda
 selection had 650 passes and five FUTURE skips. A final selection of the
 three new runs and 15 imported tests had 17 passes and one FUTURE skip.
 
+## Exclusions after folding
+
+The Boolean facts test exposed a lost deduction. Rewriting a + 7 != 5
+records an exclusion on a. A later equality a + 7 == b + 3 relates the
+sums, so intersecting the two sums' bounds alone misses the exclusion.
+For equal expressions built from invertible constant operations, narrowing
+now maps each recorded exclusion out through one expression and back
+through the other at the original bit width. The interval bounds stay
+separate because a wrapping operation need not preserve their order.
+
+The original sum case and a mixed subtraction, XOR and complement case
+pass in both directions. Bitwuzla confirms the mixed case also retains
+an adjacent feasible value.
+
 Follow-up issues: none
