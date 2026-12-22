@@ -524,15 +524,9 @@ struct BMCState {
   void observeOutputs() {
     for (const auto &check : checks)
       terms.observeLayout(check.violated);
-    for (const auto &step : trace) {
-      if (!terms.delayingLayout())
-        return;
-      for (auto term : {step.guard, step.value, step.offset})
-        terms.observeLayout(term);
-    }
-    for (const auto &range : trace.summaryRanges())
-      for (auto term : {range.guard, range.index, range.trips, range.lower})
-        terms.observeLayout(term);
+    trace.observeLayout(terms);
+    if (!terms.delayingLayout())
+      return;
     for (const auto &arrival : reachedHeaders)
       terms.observeLayout(arrival.second);
     for (auto term : checkedLassoCandidates)
