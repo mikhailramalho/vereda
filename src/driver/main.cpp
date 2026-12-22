@@ -2134,6 +2134,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       deferredBound = std::max(deferredBound, bound);
     else if (bound >= deferredBound)
       deferredBound = 0;
+    // Only a plain base walk can carry this proof forward. Publishing a
+    // delayed layout adds constraints, but releasing a speculative chain
+    // order can admit new models. Keep dumps and all-property runs complete.
+    if (state->resumable() && !candidates && !threaded && !multiProperty && !dumpSMTToo &&
+        !verdict.deferred && !terms.chainOrder())
+      for (size_t i = 0; i < checks.size(); ++i)
+        if (verdict.status[i] == Status::Holds)
+          state->walk->dischargeProgramCheck(i);
     // The solver holds the last phase's query; a resumed walk needs it without.
     if (solverUsed) {
       if (state->resumable())

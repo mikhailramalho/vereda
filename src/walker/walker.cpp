@@ -3911,6 +3911,22 @@ public:
   }
 
   bool resumable() const { return stopped.has_value(); }
+
+  void dischargeProgramCheck(size_t index) {
+    // Ordinary BMC keeps its prefix constraints. A step can pop a solver
+    // scope on resume, so its proof need not survive. A suffix can also
+    // add occurrences to this slot after the checkpoint was taken.
+    if (!stopped || opts.induction || stopped->constraints || index >= stopped->checks)
+      return;
+    const auto &check = checks[index];
+    if (check.isUnwinding() || check.baseCandidate != SIZE_MAX ||
+        stopped->violated[index] != check.violated)
+      return;
+    // recordClaim will OR in each new guarded occurrence on resume.
+    // Leave the current result and all trace entries available to witnesses.
+    stopped->violated[index] = t.boolean(false);
+  }
+
   bool foldedContinuation() const { return stopped && stopped->foldedContinuation; }
 
   // Walk the loop headed by header as Transitions into out (walker.h).
@@ -17029,6 +17045,10 @@ Incremental::Incremental(Function &entry, const Options &opts, encode::Encoder &
     : impl(std::make_unique<Impl>(entry, opts, enc, mem, checks, trace)) {}
 
 Incremental::~Incremental() = default;
+
+void Incremental::dischargeProgramCheck(size_t index) {
+  impl->walk.dischargeProgramCheck(index);
+}
 
 bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();
