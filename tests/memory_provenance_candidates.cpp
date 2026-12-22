@@ -10,6 +10,35 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // The same full-pointer provenance array can feed multiple partitions.
+  // Each owner must see its own edges, including a shared-memory owner
+  // when the array also backs the unpartitioned state.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true)); };
+    Term a = allocate(), b = allocate(), c = allocate();
+    Term x = allocate(), y = allocate(), z = allocate();
+    Term prov = t.store(st.prov, a, mem.object(x));
+    prov = t.store(prov, b, mem.object(y));
+    prov = t.store(prov, c, mem.object(z));
+    for (Term owner : {a, b})
+      st.separate.set({t.constant(mem.object(owner))->getZExtValue(), 0}, {st.data, prov});
+    auto check = [&](Term owner, Term target) {
+      auto reachable = mem.loopCallObjects(st, {owner});
+      assert(reachable.size() == 2 && llvm::is_contained(reachable, target));
+    };
+    check(a, x);
+    check(b, y);
+    assert(mem.loopCallObjects(st, {c}).size() == 1);
+    st.prov = prov;
+    check(c, z);
+  }
+
   for (unsigned bits : {32u, 64u})
     for (unsigned shape = 0; shape < 6; ++shape) {
       auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
