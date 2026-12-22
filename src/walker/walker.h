@@ -115,10 +115,12 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &cand
                                                encode::Terms &terms);
 
 // A floating trial fixes one float and uses zero for integer inputs.
-// An integer replay consumes the proposed calls in execution order.
+// An integer replay consumes inputs and conditional edges in execution order.
 struct InputProbe {
   const llvm::APFloat *value;
   llvm::ArrayRef<std::pair<llvm::CallInst *, llvm::ConstantInt *>> inputs;
+  llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
+  size_t nextEdge = 0;
   bool used = false;
 };
 

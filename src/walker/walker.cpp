@@ -11501,6 +11501,19 @@ private:
               const memory::State &st, Term edge = {}) {
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
+    // Only a private integer replay commits to one path. A second live
+    // successor is also a divergence. Never constrain the ordinary walk.
+    if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+        isa<CondBrInst, SwitchInst>(pred->getTerminator())) {
+      auto &probe = *opts.inputProbe;
+      if (probe.nextEdge == probe.edges.size() ||
+          probe.edges[probe.nextEdge] != std::pair{pred->getTerminator(), succ}) {
+        util::info() << "Candidate input replay diverged at "
+                     << ir::location(*pred->getTerminator()).display() << "\n";
+        throw Unsupported("input replay left its proposed edge");
+      }
+      ++probe.nextEdge;
+    }
     // Where every path from succ ends the program, the end inspects memory
     // there (leaks) and nothing comes after, so succ is walked on arrival,
     // against the arriving path's own state and values, its phis taking
