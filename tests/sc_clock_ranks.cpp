@@ -16,7 +16,9 @@ int main() {
   // A symbolic store competes with a whole block in a large byte ledger.
   // The RMW observes the old byte and supplies its replacement only when
   // enabled and later than the block. Compare provenance as well as data.
-  {
+  // Concrete reads make direct comparisons cheap. With a symbolic
+  // permutation of the same reads the two writer histories are shared.
+  for (bool symbolic : {false, true}) {
     camada::BitwuzlaSolver s;
     encode::Terms t(s);
     Events ledger;
@@ -33,12 +35,14 @@ int main() {
                                40, 0, true});
     ledger.events.push_back({Event::RMW, 1, 256, enabled, update, addr, replacement, 40, 0,
                              true, zero, old});
+    auto swap = symbolic ? t.symbol("swap", s.mkBoolSort()) : t.boolean(false);
     auto correct = t.boolean(true);
     for (unsigned i = 0; i < 256; ++i) {
       auto value = t.symbol("read" + std::to_string(i), s.mkBVSort(40));
-      auto at = t.bv(i, 64);
+      auto at = t.ite(swap, t.bv(i ^ 1, 64), t.bv(i, 64));
       ledger.events.push_back({Event::Read, 2, 257 + i, yes, get, at, value, 40, 0, true, zero});
-      auto expected = t.ite(t.ult(put, get), t.bv(256 + i, 40), zero);
+      auto original = t.ite(swap, t.bv(256 + (i ^ 1), 40), t.bv(256 + i, 40));
+      auto expected = t.ite(t.ult(put, get), original, zero);
       auto last = t.land(enabled, t.land(t.ult(update, get),
           t.lor(t.ult(get, put), t.ult(put, update))));
       expected = t.ite(t.land(last, t.eq(at, addr)), replacement, expected);
