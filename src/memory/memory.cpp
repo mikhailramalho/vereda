@@ -6026,12 +6026,23 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     Term lastProv, lastBase;
     llvm::SmallVector<std::pair<uint64_t, Term>, 2> headers;
   };
+  // A provenance with many possible targets often contributes the same
+  // guard to edges that already share a condition. Reuse the last ordered
+  // join across that run, including its implication check.
+  Term previous, incoming, joined;
   auto mergeEdge = [&](PointerBag &bag, uint64_t x, const Term &cond) {
     if (t.isFalse(cond))
       return;
     auto [it, inserted] = bag.edges.try_emplace(x, cond);
-    if (!inserted && !t.isTrue(it->second) && !t.entailsFast(cond, it->second))
-      it->second = t.joinGuards(it->second, cond);
+    if (inserted)
+      return;
+    Term &dst = it->second;
+    if (dst != previous || cond != incoming) {
+      previous = dst;
+      incoming = cond;
+      joined = t.isTrue(dst) || t.entailsFast(cond, dst) ? dst : t.joinGuards(dst, cond);
+    }
+    dst = joined;
   };
   auto mergeRead = [&](PointerBag &bag, const Term &cond) {
     if (t.isFalse(cond) || exposed.empty())
@@ -6085,7 +6096,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     bool small = exact ||
                  t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
     for (uint64_t x : xs)
-      mergeEdge(bag, x, t.land(base, small ? into(prov, x, integers) : t.boolean(true)));
+      mergeEdge(bag, x, small ? t.land(base, into(prov, x, integers)) : base);
     if (read && exact)
       for (uint64_t x : exposed)
         mergeEdge(bag, x, t.land(base, into(prov, x, integers)));

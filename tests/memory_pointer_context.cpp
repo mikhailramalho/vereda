@@ -321,6 +321,17 @@ int main() {
     rs = reach.ite(rg, left, reach.ite(rh, right, empty));
     sameReach(lost(), rt.lnot(rt.lor(rg, rh)));
 
+    // Two targets share the first two paths. Only one is published on
+    // the third, so that edge must get a different guard.
+    Term second = reach.allocate(rt.bv(16, bits), 8, rt.boolean(true), true,
+                                 Memory::Kind::Heap);
+    Term rk = rt.symbol("reach-third-choice", (*reachSolver)->mkBoolSort());
+    auto third = left;
+    reach.store(left, reach.advance(staticNext, unknownOffset), second, ptr);
+    reach.store(right, reach.advance(staticSlot, unknownOffset), second, ptr);
+    rs = reach.ite(rg, left, reach.ite(rh, right, reach.ite(rk, third, empty)));
+    sameReach(lost(), rt.lnot(rt.lor(rg, rh)));
+
     // A projected choice publishes only its possible private objects' rows,
     // leaving an unrelated materialized private address unpublished.
     auto choiceSolver = vereda::solver::create(camada::SolverKind::Bitwuzla);
