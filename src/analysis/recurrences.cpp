@@ -2,6 +2,7 @@
 #include "analysis/andersen.h"
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -14,6 +15,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
+#include <map>
 #include <optional>
 
 using namespace llvm;
@@ -87,13 +89,14 @@ struct GlobalStep {
 
 // Bind pointer formals at each call site, including forwarded arguments.
 using Address = std::pair<GlobalVariable *, uint64_t>;
-using Bindings = DenseMap<Argument *, Address>;
+using Bindings = std::map<Argument *, Address>;
 
 static Address address(Value *p, const DataLayout &dl, const Bindings &bindings) {
   int64_t offset;
   Value *base = GetPointerBaseWithConstantOffset(p, offset, dl)->stripPointerCastsAndAliases();
   if (auto *arg = dyn_cast<Argument>(base)) {
-    auto [global, start] = bindings.lookup(arg);
+    auto it = bindings.find(arg);
+    auto [global, start] = it == bindings.end() ? Address{} : it->second;
     return {global, start + uint64_t(offset)};
   }
   return {dyn_cast<GlobalVariable>(base), uint64_t(offset)};
@@ -114,26 +117,54 @@ static SmallVector<GlobalVariable *, 2> targets(Andersen &graph, Value *pointer,
   return result;
 }
 
+// One immutable IR and points-to graph per recurrenceCandidates invocation.
+// The map keeps references stable while a nested call adds another function.
+struct FunctionAnalysis {
+  DominatorTree dt;
+  LoopInfo li;
+  AssumptionCache ac;
+  TargetLibraryInfoImpl tlii;
+  TargetLibraryInfo tli;
+  ScalarEvolution se;
+  std::map<Bindings, std::vector<GlobalStep>> summaries;
+
+  explicit FunctionAnalysis(Function &f)
+      : dt(f), li(dt), ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii),
+        se(f, tli, ac, dt, li) {}
+};
+
+struct Analyses {
+  std::map<Function *, FunctionAnalysis> functions;
+  SmallPtrSet<Function *, 8> active;
+  unsigned cycles = 0;
+
+  FunctionAnalysis &get(Function &f) { return functions.try_emplace(&f, f).first->second; }
+};
+
 // Follow direct calls, rejecting recursion and unrecognized writes.
 // These are proposals only; the step checks their actual memory effects.
 static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &graph,
-                                           SmallPtrSetImpl<Function *> &active,
+                                           Analyses &cache,
                                            const Bindings &bindings = Bindings{}) {
-  if (!active.insert(&f).second) {
+  if (!cache.active.insert(&f).second) {
+    ++cache.cycles;
     std::vector<GlobalStep> invalid;
     for (GlobalVariable &g : f.getParent()->globals())
       if (g.getValueType()->isIntegerTy())
         invalid.push_back({&g, APInt(g.getValueType()->getIntegerBitWidth(), 0), false});
     return invalid;
   }
-  DominatorTree dt(f);
-  LoopInfo li(dt);
-  AssumptionCache ac(f);
-  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
-  TargetLibraryInfo tli(tlii);
-  ScalarEvolution se(f, tli, ac, dt, li);
-  // The caller's Loop belongs to another LoopInfo. Match it by its header.
-  Loop *scope = outer ? li.getLoopFor(outer->getHeader()) : nullptr;
+  auto &info = cache.get(f);
+  auto &dt = info.dt;
+  auto &li = info.li;
+  auto &se = info.se;
+  unsigned cycles = cache.cycles;
+  if (!outer)
+    if (auto it = info.summaries.find(bindings); it != info.summaries.end()) {
+      cache.active.erase(&f);
+      return it->second;
+    }
+  Loop *scope = outer;
   const DataLayout &dl = f.getDataLayout();
   DenseMap<GlobalVariable *, unsigned> stores;
   std::vector<GlobalStep> out;
@@ -194,7 +225,7 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
         if (actual->getType()->isPointerTy())
           actuals[&arg] = address(actual, dl, bindings);
       }
-      for (auto effect : globalSteps(*callee, nullptr, graph, active, actuals)) {
+      for (auto effect : globalSteps(*callee, nullptr, graph, cache, actuals)) {
         stores[effect.global] += effect.valid ? 1 : 2;
         if (auto *arg = dyn_cast_or_null<Argument>(effect.trip);
             arg && arg->getParent() == callee)
@@ -204,7 +235,7 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
       }
     }
   }
-  active.erase(&f);
+  cache.active.erase(&f);
   // Compose fixed additive effects before returning to the caller. Use
   // the coarsest projection when the stores touch different slices.
   DenseMap<GlobalVariable *, unsigned> first;
@@ -228,6 +259,10 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
     if (!found)
       out.push_back({g, APInt(g->getValueType()->getIntegerBitWidth(), 0), false});
   }
+  // A recursive descent can depend on the caller stack. Only reuse
+  // whole-function summaries that did not encounter a back edge.
+  if (!outer && cycles == cache.cycles)
+    info.summaries.emplace(bindings, out);
   return out;
 }
 
@@ -251,80 +286,75 @@ static void congruence(std::vector<Candidate> &out, BasicBlock *header, Value *v
   out.push_back(std::move(c));
 }
 
-// A conditional increment can merge constants before adding to the phi.
-static bool constants(Value *v, SmallPtrSetImpl<Value *> &active,
-                      SmallVectorImpl<APInt> &out) {
-  if (auto *constant = dyn_cast<ConstantInt>(v)) {
-    out.push_back(constant->getValue());
-    return true;
-  }
-  if (!active.insert(v).second)
-    return false;
-  bool valid = false;
-  if (auto *phi = dyn_cast<PHINode>(v)) {
-    valid = true;
-    for (Value *incoming : phi->incoming_values())
-      if (!constants(incoming, active, out)) {
-        valid = false;
-        break;
-      }
-  } else if (auto *select = dyn_cast<SelectInst>(v)) {
-    valid = constants(select->getTrueValue(), active, out) &&
-            constants(select->getFalseValue(), active, out);
-  }
-  active.erase(v);
-  return valid;
-}
+// Compute distinct offsets relative to one header phi, bottom up. Neither
+// multiplicity nor path order matters for a common step or a remainder.
+// Constant merges have a separate cache since they cannot use the header.
+// An empty entry during descent rejects cycles and stays empty on failure.
+class Offsets {
+  using Choices = SmallSetVector<APInt, 4>;
+  using Memo = std::map<Value *, std::optional<Choices>>;
+  PHINode &phi;
+  Loop &loop;
+  bool single;
+  Memo constants, offsets;
 
-// Enumerate constant offsets from the header phi through conditional merges.
-// An unknown update or a cycle other than the header phi rejects the proposal.
-static bool offsets(Value *v, PHINode &phi, Loop &loop, const APInt &offset,
-                    SmallPtrSetImpl<Value *> &active,
-                    SmallVectorImpl<APInt> &out) {
-  if (v == &phi) {
-    out.push_back(offset);
-    return true;
-  }
-  auto *i = dyn_cast<Instruction>(v);
-  if (!i || !loop.contains(i) || !active.insert(v).second)
-    return false;
-  bool valid = false;
-  if (auto *add = dyn_cast<BinaryOperator>(i)) {
-    Value *base = add->getOperand(0);
-    if (add->getOpcode() == Instruction::Add ||
-        add->getOpcode() == Instruction::Sub) {
-      SmallVector<APInt, 4> steps;
-      SmallPtrSet<Value *, 16> choices;
-      bool known = constants(add->getOperand(1), choices, steps);
-      if (!known && add->getOpcode() == Instruction::Add) {
-        steps.clear();
-        known = constants(base, choices, steps);
-        base = add->getOperand(1);
+  const Choices *collect(Value *v, bool constant) {
+    auto [it, fresh] = (constant ? constants : offsets).try_emplace(v);
+    auto &result = it->second;
+    if (!fresh)
+      return result ? &*result : nullptr;
+    Choices out;
+    auto merge = [&](Value *operand) {
+      auto *part = collect(operand, constant);
+      if (!part)
+        return false;
+      out.insert(part->begin(), part->end());
+      return true;
+    };
+    if (!constant && v == &phi)
+      out.insert(APInt(phi.getType()->getIntegerBitWidth(), 0));
+    else if (constant && isa<ConstantInt>(v))
+      out.insert(cast<ConstantInt>(v)->getValue());
+    else if (!constant && (!isa<Instruction>(v) || !loop.contains(cast<Instruction>(v))))
+      return nullptr;
+    else if (auto *p = dyn_cast<PHINode>(v)) {
+      for (Value *incoming : p->incoming_values())
+        if (!merge(incoming))
+          return nullptr;
+    } else if (auto *select = dyn_cast<SelectInst>(v)) {
+      if (!merge(select->getTrueValue()) || !merge(select->getFalseValue()))
+        return nullptr;
+    } else if (auto *op = dyn_cast<BinaryOperator>(v);
+               !constant && op && (op->getOpcode() == Instruction::Add ||
+                                   op->getOpcode() == Instruction::Sub)) {
+      auto *steps = collect(op->getOperand(1), true);
+      Value *base = op->getOperand(0);
+      if (!steps && op->getOpcode() == Instruction::Add) {
+        steps = collect(base, true);
+        base = op->getOperand(1);
       }
-      valid = known;
-      if (known)
-        for (const APInt &step : steps) {
-          APInt delta = add->getOpcode() == Instruction::Sub ? -step : step;
-          if (!offsets(base, phi, loop, offset + delta, active, out)) {
-            valid = false;
-            break;
-          }
-        }
-    }
-  } else if (auto *merge = dyn_cast<PHINode>(i)) {
-    valid = true;
-    for (Value *incoming : merge->incoming_values())
-      if (!offsets(incoming, phi, loop, offset, active, out)) {
-        valid = false;
-        break;
-      }
-  } else if (auto *select = dyn_cast<SelectInst>(i)) {
-    valid = offsets(select->getTrueValue(), phi, loop, offset, active, out) &&
-            offsets(select->getFalseValue(), phi, loop, offset, active, out);
+      if (!steps)
+        return nullptr;
+      auto *prior = collect(base, false);
+      if (!prior)
+        return nullptr;
+      for (const APInt &step : *steps)
+        for (const APInt &offset : *prior)
+          out.insert(op->getOpcode() == Instruction::Add ? offset + step : offset - step);
+    } else
+      return nullptr;
+    // Union and modular translation cannot collapse two distinct
+    // choices to one. A constant-step query can fail immediately.
+    if (single && out.size() > 1)
+      return nullptr;
+    return &result.emplace(std::move(out));
   }
-  active.erase(v);
-  return valid;
-}
+
+public:
+  Offsets(PHINode &phi, Loop &loop, bool single)
+      : phi(phi), loop(loop), single(single) {}
+  const Choices *get(Value *v) { return collect(v, false); }
+};
 
 struct ExitCounter {
   PHINode *phi;
@@ -372,16 +402,15 @@ static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
 }
 
 std::optional<APInt> constantStep(PHINode &phi, Loop &loop) {
+  Offsets offsets(phi, loop, /*single=*/true);
   std::optional<APInt> step;
   for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
     if (!loop.contains(phi.getIncomingBlock(n)))
       continue;
-    SmallPtrSet<Value *, 16> active;
-    SmallVector<APInt, 4> deltas;
-    if (!offsets(phi.getIncomingValue(n), phi, loop,
-                 APInt(phi.getType()->getIntegerBitWidth(), 0), active, deltas))
+    auto *deltas = offsets.get(phi.getIncomingValue(n));
+    if (!deltas)
       return std::nullopt;
-    for (const APInt &delta : deltas) {
+    for (const APInt &delta : *deltas) {
       if (step && *step != delta)
         return std::nullopt;
       step = delta;
@@ -454,6 +483,7 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
       continue;
     unsigned w = phi.getType()->getIntegerBitWidth();
     Value *start = nullptr;
+    Offsets offsets(phi, loop, /*single=*/false);
     SmallVector<APInt, 4> deltas;
     bool valid = true;
     for (unsigned n = 0; n < phi.getNumIncomingValues(); ++n) {
@@ -463,16 +493,14 @@ static void remainderCandidates(std::vector<Candidate> &out, Loop &loop, ScalarE
           valid = false;
         start = v;
       } else {
-        SmallPtrSet<Value *, 16> active;
-        size_t before = deltas.size();
-        if (!offsets(v, phi, loop, APInt(w, 0), active, deltas)) {
+        if (auto *edge = offsets.get(v))
+          deltas.append(edge->begin(), edge->end());
+        else {
           if (!unitLoop || phi.getType() != counter->phi->getType() ||
               !incrementBound(v, phi, se).isOne()) {
             valid = false;
             break;
           }
-          // Discard any partial enumeration of this incoming edge.
-          deltas.truncate(before);
           deltas.append({APInt(w, 0), APInt(w, 1)});
         }
       }
@@ -739,12 +767,11 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
                                              Andersen *graph) {
   if (f.isDeclaration())
     return {};
-  DominatorTree dt(f);
-  LoopInfo li(dt);
-  AssumptionCache ac(f);
-  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
-  TargetLibraryInfo tli(tlii);
-  ScalarEvolution se(f, tli, ac, dt, li);
+  Analyses cache;
+  auto &info = cache.get(f);
+  auto &dt = info.dt;
+  auto &li = info.li;
+  auto &se = info.se;
   std::vector<Candidate> out;
   Andersen local(f);
   for (Loop *l : li.getLoopsInPreorder()) {
@@ -826,8 +853,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
     }
     if (!additional)
       continue;
-    SmallPtrSet<Function *, 8> active;
-    for (auto &effect : globalSteps(f, l, graph ? *graph : local, active)) {
+    for (auto &effect : globalSteps(f, l, graph ? *graph : local, cache)) {
       if (!effect.valid)
         continue;
       // Initializers are merely proposed starts. Entry checks reject them
