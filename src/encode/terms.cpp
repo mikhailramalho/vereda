@@ -1964,6 +1964,16 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // Multiplication by 2^k + 1 places a second copy k bits above
+    // the first. If they cannot overlap, concatenate their surviving
+    // bits directly, including any truncation of the upper copy.
+    if (const APInt *factor = ca ? ca : cb;
+        factor && (*factor)[0] && factor->popcount() == 2) {
+      unsigned k = factor->getActiveBits() - 1;
+      const Ref &x = ca ? b : a;
+      if (unsignedBits(x) <= k)
+        return concat(extract(x, x.width() - k - 1, 0), extract(x, k - 1, 0));
+    }
     // A product needs the sum of its operands' unsigned widths. Keep the
     // constant regrouping shapes used by division and remainder folds.
     // A prefix select can expose more leading zeros than the store's
