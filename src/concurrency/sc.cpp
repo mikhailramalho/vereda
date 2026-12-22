@@ -171,37 +171,42 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // ends of its thread; balance guarantees the first enabled one closes it.
   // Using any later enabled end is equivalent: program order puts the first
   // closing end before it. No constraint requires a region to complete.
-  std::vector<const Event *> regions;
+  std::vector<size_t> regions;
   std::vector<Term> inside(events.size(), t.boolean(false));
   std::vector<Term> open(clocks.size(), t.boolean(false));
-  size_t occurrence = 0;
-  for (const auto &e : events)
-    if (e.kind == Event::AtomicBegin || e.kind == Event::AtomicEnd) {
-      regions.push_back(&e);
-    }
-  for (const auto &e : events) {
-    inside[occurrence++] = open[e.thread];
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto &e = events[i];
+    if (e.kind == Event::AtomicBegin || e.kind == Event::AtomicEnd)
+      regions.push_back(i);
+    inside[i] = open[e.thread];
     if (e.kind == Event::AtomicBegin)
       open[e.thread] = t.lor(open[e.thread], e.guard);
     if (e.kind == Event::AtomicEnd)
       open[e.thread] = t.land(open[e.thread], t.lnot(e.guard));
   }
-  std::unordered_map<const void *, std::unordered_set<const void *>> checkedClocks;
-  for (const auto &e : events) {
-    if (regions.empty()) break;
-    // Coalesced bytes retain their instruction's clock and guard.
-    bool fresh = checkedClocks[e.clock.id()].insert(e.guard.id()).second;
-    if (e.kind == Event::Local && !fresh) continue;
+  // Even uncoalesced bytes have identical exclusions when their thread,
+  // clock and guard agree. Their read-from choices remain independent.
+  using Exclusions = std::unordered_map<const void *, std::unordered_set<const void *>>;
+  std::vector<Exclusions> checked(clocks.size());
+  for (size_t i = 0; !regions.empty() && i < events.size(); ++i) {
+    const auto &e = events[i];
+    if (!checked[e.thread][e.clock.id()].insert(e.guard.id()).second) continue;
     std::vector<Term> ended(clocks.size(), t.boolean(false));
     for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
-      const auto &region = **it;
+      const auto &region = events[*it];
       if (region.thread == e.thread) continue;
+      // Every use is guarded by both events. Lifecycle order therefore
+      // suffices even for conditional starts and successful joins.
+      if (ordered(i, *it)) continue;
+      auto &closed = ended[region.thread];
+      if (t.isTrue(closed)) continue;
+      bool earlier = ordered(*it, i);
       if (region.kind == Event::AtomicEnd)
-        ended[region.thread] = t.lor(ended[region.thread],
-            t.land(region.guard, precedes(region, e)));
-      if (region.kind == Event::AtomicBegin)
+        closed = t.lor(closed, earlier ? region.guard
+                                      : t.land(region.guard, precedes(region, e)));
+      else
         require(t.land(region.guard, e.guard),
-            t.lor(precedes(e, region), ended[region.thread]));
+                earlier ? closed : t.lor(precedes(e, region), closed));
     }
   }
   auto alias = [&](const Event &a, const Event &b) {
