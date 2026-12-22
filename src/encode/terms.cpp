@@ -5184,7 +5184,7 @@ Ref Terms::assuming(const Ref &e, Known known, unsigned budget, KnownBool truth,
 
 Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   auto key = std::make_pair(cond.id(), unsigned(holds));
-  if (inAssuming || constant(e) || !e.isBV() || noBounds.contains(key))
+  if (inAssuming || constant(e) || !(e.isBV() || e.isBool()) || noBounds.contains(key))
     return e;
   assert(!rangeQueryDepth && "given would disturb an open range query");
   auto it = givenBounds.find(key);
