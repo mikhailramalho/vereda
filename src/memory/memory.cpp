@@ -802,6 +802,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
   decodedAddresses.clear();
+  mixedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
   // Every map keyed by object id must be reset here: a later allocation
   // reuses the ids rolled back, and would otherwise find the old object's
@@ -908,6 +909,15 @@ Term Memory::global(const GlobalValue *g) const {
 Term Memory::globalIfAny(const GlobalValue *g) const {
   auto it = globals.find(g);
   return it == globals.end() ? Term() : it->second;
+}
+
+Term Memory::integerAddress(Term p) {
+  if (auto it = mixedAddresses.find(p.id()); it != mixedAddresses.end()) {
+    // Preserve the base publication and layout effects of address().
+    base(object(p));
+    return it->second.second;
+  }
+  return address(p);
 }
 
 Term Memory::address(Term p) {
@@ -4552,7 +4562,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
           auto it = decodedAddresses.find(conv.id());
           if (it != decodedAddresses.end() && it->second.second == bits &&
               t.choice(r, c, x, y) && c == isInt && x == conv && y == typed)
-            decodedAddresses.try_emplace(r.id(), r, bits);
+            mixedAddresses.try_emplace(r.id(), r, bits);
         }
       }
       // r == null() iff a == 0 and isInt, or bits == 0 and obj == 0: avoids

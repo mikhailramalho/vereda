@@ -1544,8 +1544,8 @@ Term Encoder::castTo(unsigned opcode, const Value *op, Type *dst,
   switch (opcode) {
   case Instruction::PtrToInt:
   case Instruction::PtrToAddr: // a ptrtoint that does not expose the pointer
-    return dst->isIntegerTy(1) ? toBool(resize(mem.address(a), 1, false))
-                               : resize(mem.address(a), dst->getIntegerBitWidth(), false);
+    return dst->isIntegerTy(1) ? toBool(resize(mem.integerAddress(a), 1, false))
+                               : resize(mem.integerAddress(a), dst->getIntegerBitWidth(), false);
   case Instruction::IntToPtr:
     return mem.fromProgramAddress(resize(a, mem.pointerBits(), false));
   case Instruction::BitCast:
