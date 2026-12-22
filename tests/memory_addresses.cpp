@@ -480,6 +480,51 @@ int main(int argc, char **argv) {
                                          t.queryTerm(t.lnot(bad))}) == camada::CheckResult::UNSAT);
     }
 
+  // The same arbitrary address can have no owner on one branch, an
+  // allocation on the sibling, and a conditional owner after the join.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
+    Term live = t.symbol("allocation-guard", (*solver)->mkBoolSort());
+    Term p = mem.allocate(t.bv(8, bits), 1, live);
+    Term x = t.symbol("raw-address", (*solver)->mkBVSort(bits));
+    Term outside = mem.ptr(t.bv(0, mem.object(p).width()), x);
+    Term shared = mem.fromAddress(x);
+    assert(shared != outside);
+    Term fixed = t.bv(8192, bits);
+    Term common = mem.fromProgramAddress(fixed);
+    mem.setContext(t.lnot(live));
+    assert(mem.fromProgramAddress(x) == outside);
+    assert(mem.fromAddress(x) == shared);
+    mem.setContext(t.boolean(true));
+    mem.decideCondition = [&](Term c) { return c == live ? 0 : -1; };
+    assert(mem.fromProgramAddress(x) == outside);
+    assert(mem.fromAddress(x) == shared);
+    assert(mem.fromProgramAddress(fixed) == common);
+
+    // Deferred conversions consult their own event, even when the
+    // current encoder would have excluded the allocation.
+    mem.addressExists = [](uint64_t, Term exists) { return exists; };
+    Term deferred = mem.fromProgramAddress(x);
+    mem.addressExists = {};
+    mem.decideCondition = {};
+    mem.setContext(live);
+    Term sibling = mem.fromProgramAddress(x);
+    mem.setContext(t.boolean(true));
+    Term joined = mem.fromProgramAddress(x);
+    Term off = t.sub(x, mem.address(p));
+    Term inside = t.land(live, t.ule(off, t.bv(8, bits)));
+    Term expected = t.ite(inside, mem.ptr(mem.object(p), off), outside);
+    assert((*solver)->checkSatAssuming({t.queryTerm(live),
+        t.queryTerm(t.lnot(t.eq(sibling, expected)))}) == camada::CheckResult::UNSAT);
+    for (Term result : {deferred, joined})
+      assert((*solver)->checkSatAssuming({t.queryTerm(t.lnot(t.eq(result, expected)))}) ==
+             camada::CheckResult::UNSAT);
+  }
+
   // An absent starting object must leave the one-past owner intact.
   for (unsigned bits : {32u, 64u}) {
     auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);

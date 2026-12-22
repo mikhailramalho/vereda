@@ -335,8 +335,8 @@ public:
   // recheck every answer before reuse; they never assume another path's facts.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
 
-  // A store destination condition decided by the current path facts: 1, 0,
-  // or -1 when undecided. Supplied by the encoder and never cached here.
+  // The encoder's current path decision for a store destination or allocation
+  // guard, 1 or 0 when known and -1 otherwise. Never cached here.
   std::function<int(const encode::Term &)> decideCondition;
 
   // The guard of the code being walked: an access at ite(c, p, q) whose c
@@ -637,6 +637,7 @@ private:
   const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
+  bool programCast = false;
   int addressSide(const encode::Term &condition);
   bool addressEntails(const encode::Term &condition);
   // Set only during one typed-slot scan, whose context and facts stay fixed.
@@ -1009,9 +1010,9 @@ private:
   bool trackInit = false;
   encode::Term context;
   bool initialising = false;
-  // Which side of a split pointer the context picks: 1, 0, or -1 for both.
-  // Byte stores may also use path facts to exclude an impossible destination.
-  int side(const encode::Term &c, bool writing = false);
+  // Whether the context settles a condition, optionally using encoder facts
+  // for byte stores and explicit integer-to-pointer casts.
+  int side(const encode::Term &c, bool useFacts = false);
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);

@@ -1214,8 +1214,10 @@ Term Memory::fromProgramAddress(Term a) {
     }
   }
   bool recovered = bool(r);
-  if (!r)
+  if (!r) {
+    llvm::SaveAndRestore castScope(programCast, true);
     r = fromAddress(a);
+  }
   if (Term o = object(r); recovered || fromInteger.count(o.id()))
     programConverted.try_emplace(o.id(), o);
   return r;
@@ -1452,6 +1454,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     if (known)
       t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
+    // Loads, external inputs and constant addresses often recur across
+    // paths. Keep their selectors shared. Specialize only symbolic program
+    // casts outside event-clock conversions and reusable slot reads.
+    bool prune = programCast && !t.constant(a) && !addressExists && !recordingAddress;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -1461,6 +1467,8 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
+      if (prune && !t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) == 0)
+        continue;
       const APInt *size = t.constant(o.size);
       // Once the final baseOwner lookup is guaranteed, it already handles
       // every exact start of a winning observed object. A one-byte static
@@ -3685,16 +3693,15 @@ std::vector<uint64_t> Memory::candidates(Term p, bool integers, bool *read) {
   return out;
 }
 
-int Memory::side(const Term &c, bool writing) {
+int Memory::side(const Term &c, bool useFacts) {
   if (context) {
     if (t.entails(context, c))
       return 1;
     if (t.entailsNot(context, c))
       return 0;
   }
-  // Facts select an effect's destination, without specializing the pointer
-  // values returned by loads and address conversions to the current path.
-  return writing && decideCondition ? decideCondition(c) : -1;
+  // Only callers whose decisions stay on this path may use encoder facts.
+  return useFacts && decideCondition ? decideCondition(c) : -1;
 }
 
 // Compute the symbolic row before reading the backing byte. Visit only
@@ -3776,7 +3783,7 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
     at = fieldPointer(at);
   Term cond, x, y;
   if (t.split(at, cond, x, y)) { // each side keeps its old byte unless chosen
-    if (int pick = side(cond, /*writing=*/true); pick >= 0) {
+    if (int pick = side(cond, /*useFacts=*/true); pick >= 0) {
       writeByte(st, pick ? x : y, c, projected);
       return;
     }
