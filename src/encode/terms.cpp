@@ -2238,11 +2238,14 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
         unsigned k = mask->countr_one();
         return zext(extract(x, k - 1, 0), a.width() - k);
       }
-      if (n && n->op == Op::Concat && maskDepth < MaxFoldDepth) {
-        // Descend at most one nontrivial half on each step.
+      // Fold a constant half locally. Splitting arbitrary symbolic words
+      // can expose individual byte loads and disrupt sharing in the solver.
+      if (n && n->op == Op::Concat && maskDepth < MaxFoldDepth &&
+          (constant(n->a) || constant(n->b))) {
         APInt high = mask->lshr(n->b.width()).trunc(n->a.width());
         APInt low = mask->trunc(n->b.width());
-        if (high.isZero() || high.isAllOnes() || low.isZero() || low.isAllOnes()) {
+        if ((constant(n->a) && !high.isAllOnes()) ||
+            (constant(n->b) && !low.isAllOnes())) {
           FoldGuard guard(maskDepth);
           return concat(bvand(n->a, bv(high)), bvand(n->b, bv(low)));
         }

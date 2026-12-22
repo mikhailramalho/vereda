@@ -124,6 +124,13 @@ int main() {
   Term tail = t.symbol("symbolic_tail", s.mkBVSort(4));
   Term negative = t.concat(t.bv(11, 4), tail);
   Term positive = t.concat(t.bv(3, 4), tail);
+  Term mask = t.bv(0x37, 8);
+  Term masked = t.bvand(negative, mask);
+  assert(masked == t.concat(t.bv(3, 4), t.bvand(tail, t.bv(7, 4))));
+  same(masked, s.mkBVAnd(raw(negative), raw(mask)));
+  Term tagged = t.concat(tail, t.bv(15, 4));
+  assert(t.bvand(mask, tagged) == t.concat(t.bvand(tail, t.bv(3, 4)), t.bv(7, 4)));
+  same(t.bvand(mask, tagged), s.mkBVAnd(raw(tagged), raw(mask)));
   Term joined = t.ite(g, t.ashr(negative, t.bv(2, 8)), t.ashr(positive, t.bv(2, 8)));
   Term fieldChoice = t.extract(joined, 7, 4);
   assert(fieldChoice == t.ite(g, t.bv(14, 4), t.bv(0, 4)));

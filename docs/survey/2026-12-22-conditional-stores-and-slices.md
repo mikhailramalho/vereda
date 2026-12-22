@@ -78,4 +78,25 @@ equivalence tests exercise slices through 129 bits, shifts up to the
 word width, symbolic divisors including zero, and both guard
 orientations with and without a may-alias store.
 
+## CI mask regression
+
+The first CI comparison against ff7767578 found a solver regression on
+`esbmc-incremental-smt/incremental-26` (58.86 to 80.05 seconds wall)
+and a gain on `esbmc-nonz3/33_s3_srvr_blast_04` (100.81 to 52.75).
+The first differing formula on the regression split a 64-bit mask on
+eight loaded bytes into a mask on one byte and seven unmasked loads.
+The local pair reproduced the slowdown (96 to 132 seconds) and the
+gain (154 to 81 seconds). Both verdicts remained FAILED.
+
+Splitting only when a half was zero still slowed the induction case.
+Restricting the rule to high-bit alignment masks restored the first
+base and step queries there but made the second case slower. Keep
+distribution over a concatenation only when one side is a constant
+with a nontrivial mask. This preserves the original symbolic word
+when both operands are variable. The first base and step dumps of
+the induction case and the first dump of the second case now match
+main byte for byte. This trades away the incidental solver gain on
+the second case. The safe quotient control still needs 12% and 45%
+fewer instructions at 32 and 64 bits respectively.
+
 Follow-up issues: none
