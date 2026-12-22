@@ -118,6 +118,14 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &cand
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &terms);
 
+// A heap join can lose an input value fixed on one incoming path.
+// Remember each proposal once for the lifetime of this symbolic base.
+struct CleanupInputs {
+  std::vector<llvm::CallInst *> sites;
+  std::set<std::pair<llvm::CallInst *, uint64_t>> seen;
+  std::vector<std::pair<llvm::CallInst *, llvm::ConstantInt *>> values;
+};
+
 // A floating trial fixes one float and uses zero for integer inputs.
 // An integer replay consumes inputs and conditional edges in execution order.
 struct InputProbe {
@@ -126,6 +134,7 @@ struct InputProbe {
   llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
   size_t nextEdge = 0;
   bool used = false;
+  bool partial = false; // Leave calls outside the proposed sequence symbolic.
 };
 
 class ModuleCache;
@@ -210,6 +219,7 @@ struct Options {
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
   InputProbe *inputProbe = nullptr;
+  CleanupInputs *cleanupInputs = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
   analysis::WitnessRanges *witnessRanges = nullptr;

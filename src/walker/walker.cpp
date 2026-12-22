@@ -11019,6 +11019,28 @@ private:
                          t.ule(r, t.bv(h.hi, r.width()))), enc.facts);
   }
 
+  // Keep only concrete alternatives the join is about to discard.
+  // The new walk still has to reach an actual violation from entry.
+  void cleanupAlternatives(CleanupInputs &inputs, ArrayRef<Arrival> arrivals) {
+    for (auto *call : inputs.sites) {
+      Term x = enc.bound(call);
+      if (!x || !x.isBV() || x.width() > 64)
+        continue;
+      auto fixed = [&](const encode::Encoder::Facts &facts) -> std::optional<uint64_t> {
+        if (auto *v = t.constant(encode::Encoder::root(facts, x)))
+          return v->getZExtValue();
+        if (auto b = encode::Encoder::known(facts, x); b && b->ulo == b->uhi)
+          return b->ulo;
+        return std::nullopt;
+      };
+      if (fixed(enc.facts))
+        continue;
+      for (const auto &a : arrivals)
+        if (auto v = fixed(a.facts); v && inputs.seen.emplace(call, *v).second)
+          inputs.values.emplace_back(call, ConstantInt::get(cast<IntegerType>(call->getType()), *v));
+    }
+  }
+
   void block(Frame &frame, BasicBlock &bb) {
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
@@ -11027,6 +11049,8 @@ private:
     frame.arrivals.erase(it);
     Term guard = anyGuard(arrivals);
     enc.facts = common(arrivals);
+    if (opts.cleanupInputs && arrivals.size() > 1 && mem.anyHeap() && stack.size() == 1)
+      cleanupAlternatives(*opts.cleanupInputs, arrivals);
     // At a bare return from the sequential entry there is no caller to
     // consume memory. Keep the incoming guards and values for the trace.
     bool finalReturn = stack.size() == 1 && bb.getParent() == entryFn && !threads &&
@@ -13035,22 +13059,28 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      if (opts.inputProbe && !opts.inputProbe->value) {
-        auto &inputs = opts.inputProbe->inputs;
+      // A single-site proposal leaves other inputs, including stand-ins
+      // for uninitialised memory, subject to ordinary symbolic execution.
+      auto *probe = opts.inputProbe;
+      if (probe && probe->partial &&
+          (probe->inputs.empty() || probe->inputs.front().first != &c))
+        probe = nullptr;
+      if (probe && !probe->value) {
+        auto &inputs = probe->inputs;
         if (inputs.empty() || inputs.front().first != &c)
           throw Unsupported("input replay left its proposed path");
         v = enc.value(inputs.front().second);
         inputs = inputs.drop_front();
-      } else if (opts.inputProbe && c.getType()->isFloatingPointTy()) {
+      } else if (probe && c.getType()->isFloatingPointTy()) {
         // Count every substitution, including uninitialised stand-ins and
         // inputs that change a branch before the next call is reached.
-        opts.inputProbe->used = true;
-        auto value = *opts.inputProbe->value;
+        probe->used = true;
+        auto value = *probe->value;
         bool losesInfo;
         value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
                       &losesInfo);
         v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
-      } else if (opts.inputProbe && c.getType()->isIntegerTy()) {
+      } else if (probe && c.getType()->isIntegerTy()) {
         // The encoder represents i1 as Bool, including fixed probe inputs.
         v = enc.value(llvm::ConstantInt::get(c.getType(), 0));
       } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
@@ -13065,6 +13095,13 @@ private:
                                              enc.sort(c.getType()))),
                       summary->index)
                 : enc.fresh(c.getType(), nondet.tag, true);
+      // Outside loops the entry activation visits a site at most once.
+      if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
+          !c.getMetadata("vereda.uninitialised") &&
+          !info(*c.getFunction()).li.getLoopFor(c.getParent()))
+        if (auto *call = dyn_cast<CallInst>(&c);
+            call && !llvm::is_contained(opts.cleanupInputs->sites, call))
+          opts.cleanupInputs->sites.push_back(call);
       enc.bind(&c, v);
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
