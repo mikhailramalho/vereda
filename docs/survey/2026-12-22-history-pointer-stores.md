@@ -51,30 +51,28 @@ stays reachable.
 
 The tasks are the 148 unresolved valid-memsafety TRUE tasks and 148
 solved controls. Each ran for 60 s through `vereda-wrapper.py
---incremental-bmc --k-induction`, two at a time. This change ran on all
-296. Main ran on the 16 unresolved tasks whose result or first refusal
-changed against the nightly. The other 132 unresolved tasks timed out on
-both this change and the nightly. The main control figures come from an
-earlier base run of the same main commit.
+--incremental-bmc --k-induction`, two at a time, after merging #2442.
+This change ran on all 296. Main ran on the controls, on every
+unresolved task this change solved and on the unresolved tasks whose
+first refusal changed. The other 130 unresolved tasks timed out on this
+change, as in the nightly.
 
 | Set | main | this change |
 | --- | --- | --- |
-| Unresolved: TRUE | 12 | 12 |
-| Unresolved: timeout | 136 | 136 |
-| Controls: TRUE / FALSE_MEMTRACK / FALSE_DEREF / FALSE_FREE | 66 / 67 / 9 / 4 | 66 / 67 / 9 / 4 |
-| Controls: timeout | 2 | 2 |
+| Unresolved: TRUE | 18 | 18 |
+| Controls: TRUE / FALSE_MEMTRACK / FALSE_DEREF / FALSE_FREE | 66 / 67 / 10 / 4 | 66 / 67 / 10 / 4 |
+| Controls: timeout | 1 | 1 |
+| Controls: total wall time | 290 s | 296 s |
 | Wrong verdicts | 0 | 0 |
 
-The 12 unresolved TRUE results are the uthash `test7` tasks. Main
-already proves them, so they do not come from this change, and this
-change gives no new verdict. On four Broom tasks (`sll`,
-`sll-shared-after`, `sll-shared-sll-after` and `sll-shared-sll-before`)
-the step no longer meets a historical refusal and runs to the time limit.
-The other Broom list builders store through `now = now->next`. That
-target comes from a pointer load, which has no SSA extent, so those
-stores stay refused. The next step for this family is pointer loads from
-live historical objects. The controls kept their verdicts, in 352 s of
-total wall time against 380 s for the previous base. `32_floppy.c.ll`
-(87 s) and `27_exStbFb.c.ll` (0.9 s) took the same time on both builds.
+The 18 unresolved TRUE results are uthash `test7` and `test9-2` tasks,
+and main proves them too. This change gives no new verdict. On four
+Broom tasks (`sll`, `sll-shared-after`, `sll-shared-sll-after` and
+`sll-shared-sll-before`) the step no longer meets a historical refusal
+and runs to the time limit. The other Broom list builders store through
+`now = now->next`. That target comes from a pointer load, which has no
+SSA extent, so those stores stay refused. The next step for this family
+is pointer loads from live historical objects. `32_floppy.c.ll` (59 s)
+and `27_exStbFb.c.ll` (0.8 s) took the same time on both builds.
 
 Follow-up issues: none
