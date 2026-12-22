@@ -2759,19 +2759,64 @@ APInt Terms::Bijection::map(const APInt &v, bool inverse) const {
   return (op == Op::Add) != inverse ? v + *k : v - *k;
 }
 
+// Both choices select the same pair of values, possibly in reverse.
+// Compare their Boolean selectors in the order of the selected values.
+Ref Terms::compareChoices(Op op, const Node &a, const Node &b) {
+  bool swap = a.b == b.c && a.c == b.b;
+  if (!swap && (a.b != b.b || a.c != b.c))
+    return {};
+  const APInt *x = constant(a.b), *y = constant(a.c);
+  if (!x || !y)
+    return {};
+  Ref left = a.a, right = swap ? lnot(b.a) : b.a;
+  if (op == Op::Eq)
+    return eq(left, right);
+  bool less = op == Op::Slt || op == Op::Sle ? x->slt(*y) : x->ult(*y);
+  if (!less)
+    std::swap(left, right);
+  return op == Op::Ult || op == Op::Slt ? land(left, lnot(right)) : lor(left, lnot(right));
+}
+
 Ref Terms::eq(const Ref &a0, const Ref &b0) {
   if (a0 == b0) return boolean(true);
   Ref a = a0, b = b0;
-  // Peel bijections in the original bit width, including wraparound.
-  // Mixed chains can be deep, so move the constant iteratively.
-  if (a.isBV() && b.isBV() && (constant(a) || constant(b))) {
-    bool leftConstant = constant(a);
-    Ref &x = leftConstant ? b : a, &c = leftConstant ? a : b;
-    while (auto step = bijection(x)) {
-      c = bv(step->map(*constant(c), /*inverse=*/true));
-      x = step->input;
+  // Strip injective operations at the original width, including wrap.
+  // Each step removes a node, so long chains need no recursion.
+  while (a.isBV() && b.isBV()) {
+    if (constant(a) || constant(b)) {
+      Ref &x = constant(a) ? b : a, &c = constant(a) ? a : b;
+      if (auto step = bijection(x)) {
+        c = bv(step->map(*constant(c), /*inverse=*/true));
+        x = step->input;
+        continue;
+      }
+      const Node *n = node(x);
+      if (n && (n->op == Op::Sub || n->op == Op::BVXor) && constant(c)->isZero()) {
+        a = n->a;
+        b = n->b;
+        continue;
+      }
+      break;
+    }
+    const Node *x = node(a), *y = node(b);
+    if (!x || !y || x->op != y->op)
+      break;
+    if ((x->op == Op::Add || x->op == Op::BVXor) && cancelAddend(*x, *y, a, b))
+      continue;
+    if (x->op == Op::BVNot || (x->op == Op::Sub && x->b == y->b)) {
+      a = x->a;
+      b = y->a;
+    } else if (x->op == Op::Sub && x->a == y->a) {
+      a = x->b;
+      b = y->b;
+    } else {
+      if (x->op == Op::Ite)
+        if (Ref r = compareChoices(Op::Eq, *x, *y))
+          return r;
+      break;
     }
   }
+  if (a == b) return boolean(true);
   const APInt *ca = constant(a), *cb = constant(b);
   if (ca && cb) return boolean(*ca == *cb);
   if (a.isBV() && b.isBV()) {
@@ -2879,15 +2924,15 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
         }
       }
 
-      // When one arm is the compared constant, expose the guard only if the
+      // When one arm is constant, expose the guard only if the
       // other arm is small enough that its comparison cannot duplicate a
       // large data term.
       if (choice && choice->op == Op::Ite) {
         Ref guard = choice->a, yes = choice->b, no = choice->c;
-        if (yes == *c && within(no, 32))
-          return lor(guard, eq(no, *c));
-        if (no == *c && within(yes, 32))
-          return lor(lnot(guard), eq(yes, *c));
+        if (constant(yes) && within(no, 32))
+          return yes == *c ? lor(guard, eq(no, *c)) : land(lnot(guard), eq(no, *c));
+        if (constant(no) && within(yes, 32))
+          return no == *c ? lor(lnot(guard), eq(yes, *c)) : land(guard, eq(yes, *c));
       }
     }
   }
@@ -2950,6 +2995,16 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
   };
   const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::Ite && nb->op == Op::Ite)
+    if (Ref r = compareChoices(op, *na, *nb))
+      return r;
+  // A zero extension is nonnegative. Handle negative constants here,
+  // then let the unsigned comparison check fit and narrow the constant.
+  if (sign && ((na && na->op == Op::ZExt && cb) || (nb && nb->op == Op::ZExt && ca))) {
+    if ((ca ? ca : cb)->isNegative())
+      return boolean(ca != nullptr);
+    return inclusive ? ule(a, b) : ult(a, b);
+  }
   if (na && na->op == extension) {
     if (nb && nb->op == extension && na->x == nb->x)
       return compare<op>(na->a, nb->a);
@@ -3380,6 +3435,32 @@ Ref Terms::addCarry(const Ref &a, const Ref &b) {
   return makeComm(Op::UAddO, a, b);
 }
 
+bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
+  unsigned w = a.width();
+  if (op == Op::UAddO)
+    return unsignedBits(a) < w && unsignedBits(b) < w;
+  if (op == Op::UMulO)
+    return uint64_t(unsignedBits(a)) + unsignedBits(b) <= w;
+
+  // Count a sign bit for a signed input, only magnitude bits for an
+  // unsigned one. An unknown sign needs the full operand width.
+  auto width = [&](Ref x) {
+    if (const Node *n = node(x); n && n->op == Op::SExt)
+      return std::pair(n->a.width(), true);
+    unsigned bits = unsignedBits(x);
+    return std::pair(bits, bits == w);
+  };
+  auto [x, sx] = width(a);
+  auto [y, sy] = width(b);
+  if (op == Op::SMulO)
+    return uint64_t(x) + y + (!sx && !sy) <= w;
+  // Two nonnegative signed values can never overflow subtraction.
+  if (op == Op::SSubO && !sx && !sy)
+    return true;
+  // Otherwise both signed widths must leave a spare bit.
+  return x + !sx < w && y + !sy < w;
+}
+
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
@@ -3389,8 +3470,7 @@ Ref Terms::uaddo(const Ref &a, const Ref &b) {
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()) - *c));
   }
-  const Node *na = node(a), *nb = node(b);
-  if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt && na->x >= 1 && nb->x >= 1)
+  if (fitsArithmetic(Op::UAddO, a, b))
     return boolean(false);
   return makeComm(Op::UAddO, a, b);
 }
@@ -3406,8 +3486,7 @@ Ref Terms::saddo(const Ref &a, const Ref &b) {
       return sgt(x, bv(APInt::getSignedMaxValue(w) - *c));
     return slt(x, bv(APInt::getSignedMinValue(w) - *c));
   }
-  const Node *na = node(a), *nb = node(b);
-  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt && na->x >= 1 && nb->x >= 1)
+  if (fitsArithmetic(Op::SAddO, a, b))
     return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
@@ -3432,8 +3511,7 @@ Ref Terms::ssubo(const Ref &a, const Ref &b) {
       return slt(b, bv(*ca - APInt::getSignedMaxValue(w)));
     return sgt(b, bv(*ca - APInt::getSignedMinValue(w)));
   }
-  const Node *na = node(a), *nb = node(b);
-  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt && na->x >= 1 && nb->x >= 1)
+  if (fitsArithmetic(Op::SSubO, a, b))
     return boolean(false);
   return make({Op::SSubO, a, b});
 }
@@ -3446,9 +3524,7 @@ Ref Terms::umulo(const Ref &a, const Ref &b) {
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()).udiv(*c)));
   }
-  const Node *na = node(a), *nb = node(b);
-  if (na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
-      na->a.width() + nb->a.width() <= a.width())
+  if (fitsArithmetic(Op::UMulO, a, b))
     return boolean(false);
   return makeComm(Op::UMulO, a, b);
 }
@@ -3471,9 +3547,7 @@ Ref Terms::smulo(const Ref &a, const Ref &b) {
       return lor(slt(x, bv(smin.sdiv(*c))), sgt(x, bv(smax.sdiv(*c))));
     return lor(slt(x, bv(smax.sdiv(*c))), sgt(x, bv(smin.sdiv(*c))));
   }
-  const Node *na = node(a), *nb = node(b);
-  if (na && nb && na->op == Op::SExt && nb->op == Op::SExt &&
-      na->a.width() + nb->a.width() <= a.width())
+  if (fitsArithmetic(Op::SMulO, a, b))
     return boolean(false);
   return makeComm(Op::SMulO, a, b);
 }
