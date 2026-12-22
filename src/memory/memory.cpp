@@ -552,6 +552,46 @@ Term Memory::base(Term obj) {
   return t.select(bases, obj);
 }
 
+// Choices may share arms and chain once per loop iteration. Visit the
+// left arm first, then the right, without using the C++ call stack.
+// A known identity takes precedence over splitting. A missing optional
+// aborts the walk, whereas an empty Term is a cacheable answer for isNull.
+template <class Memo, class Leaf>
+static Term mapChoiceDAG(
+    encode::Terms &t, Term root, Memo &memo, Leaf leaf,
+    function_ref<bool(Term, Term &, Term &, Term &)> split = nullptr,
+    function_ref<Term(Term)> known = nullptr,
+    function_ref<Term(Term, Term, Term)> join = nullptr) {
+  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
+  while (!work.empty()) {
+    auto [node, ready] = work.pop_back_val();
+    if (memo.contains(node.id()))
+      continue;
+    if (known)
+      if (Term value = known(node)) {
+        memo[node.id()] = value;
+        continue;
+      }
+    Term c, x, y;
+    if (!(split ? split(node, c, x, y) : t.choice(node, c, x, y))) {
+      std::optional<Term> value = leaf(node);
+      if (!value)
+        return {};
+      memo[node.id()] = *value;
+    } else if (!ready) {
+      work.push_back({node, true});
+      if (!memo.contains(y.id()))
+        work.push_back({y, false});
+      if (!memo.contains(x.id()))
+        work.push_back({x, false});
+    } else {
+      memo[node.id()] = join ? join(c, x, y)
+                             : t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
+    }
+  }
+  return memo.lookup(root.id());
+}
+
 Term Memory::size(Term obj) {
   auto row = [this](Term o) {
     if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
@@ -586,31 +626,20 @@ Term Memory::size(Term obj) {
         pinSize(id);
     return t.select(sizes, o);
   };
-  // Through every choice down to constant IDs, as a pointer loaded from a
-  // table at an unknown index has: the size is then the same choice of the
-  // objects' sizes, which folds where they agree and reads the sizes array
-  // at no symbolic index. A worklist, as garbage(): the choices can chain
-  // deeply. An ID that is neither keeps its one read of the array.
+  // Constant leaves fold equal sizes. A single unknown leaf keeps the
+  // original one-row lookup for the entire selector.
   DenseMap<const void *, Term> memo;
-  SmallVector<std::pair<Term, bool>, 16> work{{obj, false}};
-  while (!work.empty()) {
-    auto [o, ready] = work.pop_back_val();
-    if (memo.contains(o.id()))
-      continue;
-    Term c, x, y;
-    if (t.constant(o)) {
-      memo[o.id()] = row(o);
-    } else if (!t.projectedChoice(o, c, x, y)) {
-      return row(obj);
-    } else if (!ready) {
-      work.push_back({o, true});
-      work.push_back({y, false});
-      work.push_back({x, false});
-    } else {
-      memo[o.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
-    }
-  }
-  return memo.lookup(obj.id());
+  auto split = [&](Term o, Term &c, Term &x, Term &y) {
+    return t.projectedChoice(o, c, x, y);
+  };
+  auto leaf = [&](Term o) -> std::optional<Term> {
+    if (!t.constant(o))
+      return std::nullopt;
+    return row(o);
+  };
+  if (Term result = mapChoiceDAG(t, obj, memo, leaf, split))
+    return result;
+  return row(obj);
 }
 
 Term Memory::fits(Term size) {
@@ -919,77 +948,34 @@ Term Memory::address(Term p) {
   return t.add(base(object(p)), offset(p));
 }
 
-Term Memory::alignedMemo(Term root, uint64_t align, DenseMap<const void *, Term> &memo) {
-  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
-  while (!work.empty()) {
-    auto [p, ready] = work.pop_back_val();
-    if (memo.contains(p.id()))
-      continue;
-    Term c, x, y;
-    if (!t.choice(p, c, x, y)) {
-      const APInt *id = t.constant(object(p));
-      bool own = id && !id->isZero() && id->ult(objects.size()) &&
-                 objects[id->getZExtValue()].align >= align;
-      memo[p.id()] = t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)),
-                          t.bv(0, ptrBits));
-      continue;
-    }
-    if (!ready) {
-      work.push_back({p, true});
-      if (!memo.contains(y.id()))
-        work.push_back({y, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, false});
-      continue;
-    }
-    memo[p.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
-  }
-  return memo.lookup(root.id());
+Term Memory::alignedMemo(Term p, uint64_t align, DenseMap<const void *, Term> &memo) {
+  auto leaf = [&](Term at) {
+    const APInt *id = t.constant(object(at));
+    bool own = id && !id->isZero() && id->ult(objects.size()) &&
+               objects[id->getZExtValue()].align >= align;
+    return t.eq(t.bvand(own ? offset(at) : address(at), t.bv(align - 1, ptrBits)),
+                t.bv(0, ptrBits));
+  };
+  Term c, x, y;
+  if (!t.choice(p, c, x, y))
+    return leaf(p);
+  return mapChoiceDAG(t, p, memo, leaf);
 }
 
 Term Memory::aligned(Term p, uint64_t align) {
-  Term c, x, y;
-  if (!t.choice(p, c, x, y)) {
-    const APInt *id = t.constant(object(p));
-    bool own = id && !id->isZero() && id->ult(objects.size()) &&
-               objects[id->getZExtValue()].align >= align;
-    return t.eq(t.bvand(own ? offset(p) : address(p), t.bv(align - 1, ptrBits)),
-                t.bv(0, ptrBits));
-  }
   DenseMap<const void *, Term> memo;
   return alignedMemo(p, align, memo);
 }
 
 Term Memory::isNullMemo(Term root, DenseMap<const void *, Term> &memo) {
-  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
-  while (!work.empty()) {
-    auto [p, ready] = work.pop_back_val();
-    if (memo.contains(p.id()))
-      continue;
-    if (auto it = nullEq.find(p.id()); it != nullEq.end()) {
-      memo[p.id()] = it->second.second;
-      continue;
-    }
-    Term c, x, y;
-    if (!t.choice(p, c, x, y)) {
-      memo[p.id()] = {};
-      continue;
-    }
-    if (!ready) {
-      work.push_back({p, true});
-      if (!memo.contains(y.id()))
-        work.push_back({y, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, false});
-      continue;
-    }
+  auto known = [&](Term p) { return nullEq.lookup(p.id()).second; };
+  auto join = [&](Term c, Term x, Term y) {
     Term lx = memo.lookup(x.id()), ly = memo.lookup(y.id());
-    Term r;
-    if (lx || ly)
-      r = t.ite(c, lx ? lx : t.eq(x, null()), ly ? ly : t.eq(y, null()));
-    memo[p.id()] = r;
-  }
-  return memo.lookup(root.id());
+    if (!lx && !ly)
+      return Term();
+    return t.ite(c, lx ? lx : t.eq(x, null()), ly ? ly : t.eq(y, null()));
+  };
+  return mapChoiceDAG(t, root, memo, [](Term) { return Term(); }, nullptr, known, join);
 }
 
 Term Memory::isNull(Term p) {
@@ -1625,47 +1611,24 @@ Term Memory::garbage(Term p) {
   Term low = firstPage(p);
   // Through every choice, also one under a pointer's object bits (atoi's
   // p + 1 past a sign), down to constants and loaded objects; an unknown
-  // leaf may be garbage. A worklist, as isNullMemo: the choices can chain
-  // once per loop iteration, too deep to recurse through (#852).
+  // leaf may be garbage.
   Term id = t.bv(GarbageProvenance, ObjBits), root = object(p);
-  if (t.constant(root))
-    return t.lor(low, t.boolean(root == id));
-  if (auto it = garbageOf.find(root.id()); it != garbageOf.end())
-    return t.lor(low, it->second.second);
+  auto known = [&](Term o) {
+    if (t.constant(o))
+      return t.boolean(o == id);
+    return garbageOf.lookup(o.id()).second;
+  };
+  if (Term value = known(root))
+    return t.lor(low, value);
+  auto split = [&](Term o, Term &c, Term &x, Term &y) {
+    return t.projectedChoice(o, c, x, y);
+  };
+  auto leaf = [&](Term o) { return t.eq(o, id); };
   Term rc, rx, ry;
-  if (!t.projectedChoice(root, rc, rx, ry))
-    return t.lor(low, t.eq(root, id));
+  if (!split(root, rc, rx, ry))
+    return t.lor(low, leaf(root));
   llvm::SmallDenseMap<const void *, Term, 16> memo;
-  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
-  while (!work.empty()) {
-    auto [o, ready] = work.pop_back_val();
-    if (memo.contains(o.id()))
-      continue;
-    if (t.constant(o)) {
-      memo[o.id()] = t.boolean(o == id);
-      continue;
-    }
-    if (auto it = garbageOf.find(o.id()); it != garbageOf.end()) {
-      memo[o.id()] = it->second.second;
-      continue;
-    }
-    Term c, x, y;
-    if (!t.projectedChoice(o, c, x, y)) {
-      memo[o.id()] = t.eq(o, id);
-      continue;
-    }
-    if (!ready) {
-      work.push_back({o, true});
-      if (!memo.contains(y.id()))
-        work.push_back({y, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, false});
-      continue;
-    }
-    Term r = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
-    memo[o.id()] = r;
-  }
-  return t.lor(low, memo.lookup(root.id()));
+  return t.lor(low, mapChoiceDAG(t, root, memo, leaf, split, known));
 }
 
 Term Memory::firstPage(Term root, bool noObjectOnly) {
@@ -1699,38 +1662,14 @@ Term Memory::firstPage(Term root, bool noObjectOnly) {
     return t.land(t.eq(obj, t.bv(0, ObjBits)),
                   t.ult(t.sub(offset(p), t.bv(1, ptrBits)), t.bv(FirstPage - 1, ptrBits)));
   };
-  if (auto it = loaded.find(root.id()); it != loaded.end())
-    return it->second.second;
+  auto known = [&](Term p) { return loaded.lookup(p.id()).second; };
+  if (Term value = known(root))
+    return value;
   Term rc, rx, ry;
   if (!t.choice(root, rc, rx, ry))
     return leaf(root);
-  // A worklist, as isNullMemo: the choices can chain once per iteration.
   llvm::SmallDenseMap<const void *, Term, 16> memo;
-  SmallVector<std::pair<Term, bool>, 16> work{{root, false}};
-  while (!work.empty()) {
-    auto [p, ready] = work.pop_back_val();
-    if (memo.contains(p.id()))
-      continue;
-    if (auto it = loaded.find(p.id()); it != loaded.end()) {
-      memo[p.id()] = it->second.second;
-      continue;
-    }
-    Term c, x, y;
-    if (!t.choice(p, c, x, y)) {
-      memo[p.id()] = leaf(p);
-      continue;
-    }
-    if (!ready) {
-      work.push_back({p, true});
-      if (!memo.contains(y.id()))
-        work.push_back({y, false});
-      if (!memo.contains(x.id()))
-        work.push_back({x, false});
-      continue;
-    }
-    memo[p.id()] = t.ite(c, memo.lookup(x.id()), memo.lookup(y.id()));
-  }
-  return memo.lookup(root.id());
+  return mapChoiceDAG(t, root, memo, leaf, nullptr, known);
 }
 
 void Memory::rewritten(Term from, Term to) {
@@ -4575,39 +4514,21 @@ Term Memory::load(State &st, Term p, Type *ty) {
   };
   Term choiceCond, choiceLeft, choiceRight;
   if (!ty->isPointerTy() && readChoice(p, choiceCond, choiceLeft, choiceRight)) {
-    auto readKnownChoice = [&]() -> Term {
-      SmallVector<std::pair<Term, bool>, 16> work{{p, false}};
-      llvm::DenseMap<const void *, Term> values;
-      while (!work.empty()) {
-        auto [at, ready] = work.pop_back_val();
-        if (values.contains(at.id()))
-          continue;
-        Term c, x, y;
-        if (readChoice(at, c, x, y)) {
-          if (ready)
-            values[at.id()] = t.ite(c, values.lookup(x.id()), values.lookup(y.id()));
-          else {
-            work.push_back({at, true});
-            work.push_back({y, false});
-            work.push_back({x, false});
-          }
-          continue;
-        }
-        auto k = key(at);
-        if (!k || nonPowerFields(at) || fieldPointer(at, n) != at)
-          return {};
-        Term bits;
-        for (unsigned i = 0; i < n; ++i) {
-          const State::Cell *cell = st.known.find({k->first, (k->second + i) & mask});
-          if (!cell)
-            return {};
-          bits = i ? t.concat(cell->data, bits) : cell->data;
-        }
-        values[at.id()] = bits;
+    auto leaf = [&](Term at) -> std::optional<Term> {
+      auto k = key(at);
+      if (!k || nonPowerFields(at) || fieldPointer(at, n) != at)
+        return std::nullopt;
+      Term bits;
+      for (unsigned i = 0; i < n; ++i) {
+        const State::Cell *cell = st.known.find({k->first, (k->second + i) & mask});
+        if (!cell)
+          return std::nullopt;
+        bits = i ? t.concat(cell->data, bits) : cell->data;
       }
-      return values.lookup(p.id());
+      return bits;
     };
-    if (Term bits = readKnownChoice())
+    llvm::DenseMap<const void *, Term> values;
+    if (Term bits = mapChoiceDAG(t, p, values, leaf, readChoice))
       return finishLoad({}, bits);
   }
   // Fold loads from a known object whose symbolic offset is bounded to a
