@@ -806,6 +806,23 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
+bool Terms::sharedConjunct(llvm::ArrayRef<Ref> claims) const {
+  llvm::DenseMap<const void *, const void *> owner;
+  for (Ref claim : claims) {
+    const Node *n = node(claim);
+    if (!n || n->op != Op::And)
+      continue;
+    // The solver groups identical claims. Repetitions of one group
+    // provide no sibling query that could reuse the common conjunct.
+    for (Ref conjunct : {n->a, n->b}) {
+      auto [it, inserted] = owner.try_emplace(conjunct.id(), claim.id());
+      if (!inserted && it->second != claim.id())
+        return true;
+    }
+  }
+  return false;
+}
+
 bool Terms::oppositeBranches(llvm::ArrayRef<Ref> guards) const {
   // Guards grow as land(parent, condition). A join retains a leading
   // literal only when both incoming guards imply it. Share the traversal

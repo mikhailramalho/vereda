@@ -1786,6 +1786,20 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
+  const bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
+  bool assumeSiblings = false;
+  // Even a final walk can reuse solver work between sibling claims. Check
+  // for a shared guard or failed condition before releasing the term graph.
+  // A retained walk query already has its own first-claim probe.
+  if (!useIncremental && !renewBeforeSolve && !multiProperty &&
+      !terms.hasPreservedQueryState() && solverKind == camada::SolverKind::Bitwuzla) {
+    SmallVector<vereda::encode::Term, 16> claims;
+    for (const auto &c : checks)
+      if (c.baseCandidate == SIZE_MAX && !c.isUnwinding() && !terms.isFalse(c.violated))
+        claims.push_back(c.violated);
+    assumeSiblings = terms.sharedConjunct(claims);
+  }
+
   // Witness replay substitutes concrete indices in summarised trace terms.
   // Their expression graphs must outlive the walk until replay finishes.
   if (!state->resumable() && trace.summaryRanges().empty())
@@ -1893,7 +1907,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       return BoundTooSmall;
     }
   }
-  bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
   // A resumable walk still points into the IR, and an open unwinding check may
   // ask for a larger bound, which walks the IR again.
   if (!state->resumable()) {
@@ -1985,10 +1998,13 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       }
       info() << "Retrying exact base FP checks\n";
     }
-    if (useIncremental)
+    if (useIncremental || assumeSiblings) {
+      // Splitting sibling claims alone must not start a parallel search.
+      bool parallelWitness = useIncremental && !kInductionParallel &&
+                             solverKind == camada::SolverKind::Bitwuzla;
       return vereda::solver::decide(terms, checks, multiProperty, incrementalBMC, onViolated,
-                                    selectViolation, !kInductionParallel &&
-                                                         solverKind == camada::SolverKind::Bitwuzla);
+                                    selectViolation, parallelWitness);
+    }
     return vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
                                                 onViolated, solverUsed, selectViolation);
   };

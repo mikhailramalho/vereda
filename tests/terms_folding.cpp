@@ -16,6 +16,20 @@ int main() {
   camada::SMTSolver &s = **solver;
   Terms t(s);
 
+  // Siblings can share either conjunct, even across operand positions.
+  // A duplicate group alone and a disjunction do not qualify.
+  {
+    Term a = t.symbol("a_guard", s.mkBoolSort());
+    Term b = t.symbol("b_guard", s.mkBoolSort());
+    Term c = t.symbol("c_guard", s.mkBoolSort());
+    Term d = t.symbol("d_guard", s.mkBoolSort());
+    Term ab = t.land(a, b);
+    assert(t.sharedConjunct({ab, t.land(a, c)}));
+    assert(t.sharedConjunct({ab, t.land(c, b)}));
+    assert(t.sharedConjunct({ab, t.land(b, c)}));
+    assert(!t.sharedConjunct({ab, ab, t.lor(a, c), t.land(c, d)}));
+  }
+
   auto equiv = [&](const char *tag, unsigned w, int64_t cv, const Term &folded,
                    const camada::SMTExprRef &ref) {
     auto diff = s.mkXor(t.solverTerm(folded), ref);
