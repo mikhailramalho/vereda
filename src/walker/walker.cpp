@@ -11283,6 +11283,26 @@ private:
     return value;
   }
 
+  // The encoder packs each pointer at the full object-and-offset width.
+  // Inserting, projecting and returning a field preserves the tag, just
+  // as forwarding a scalar pointer does. Check identity and memory only
+  // at a subsequent use of the projection. Keep arrays, vectors and
+  // non-default address spaces out of this rule.
+  static bool historyFields(Type *root) {
+    SmallVector<Type *, 8> fields{root};
+    while (!fields.empty()) {
+      auto *type = fields.pop_back_val();
+      if (auto *record = dyn_cast<StructType>(type)) {
+        if (!record->getNumElements())
+          return false;
+        fields.append(record->element_begin(), record->element_end());
+      } else if (!type->isIntegerTy() &&
+                 !(type->isPointerTy() && !type->getPointerAddressSpace()))
+        return false;
+    }
+    return true;
+  }
+
   bool coversHistory(Instruction &inst) {
     // These carry the tag and update at most the offset. Historical
     // offsets are relative to the tag's base, so the address remains
@@ -11297,8 +11317,13 @@ private:
     // abstracted independently after encoding, since tags merge generations.
     if (auto *cmp = dyn_cast<ICmpInst>(&inst); cmp && cmp->getOperand(0)->getType()->isPointerTy())
       return true;
-    if (auto *ret = dyn_cast<ReturnInst>(&inst))
-      return ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy();
+    if (isa<ExtractValueInst, InsertValueInst>(inst))
+      return historyFields(inst.getOperand(0)->getType());
+    if (auto *ret = dyn_cast<ReturnInst>(&inst)) {
+      auto *v = ret->getReturnValue();
+      return v && (v->getType()->isPointerTy() ||
+                   (v->getType()->isStructTy() && historyFields(v->getType())));
+    }
     if (auto *l = dyn_cast<LoadInst>(&inst))
       return l->getType()->isIntegerTy() || (!l->isAtomic() && l->getType()->isPointerTy());
     if (auto *rmw = dyn_cast<AtomicRMWInst>(&inst))
