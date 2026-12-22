@@ -149,10 +149,46 @@ struct FunctionInfo {
   DenseMap<const Loop *, unsigned> loopNumber; // ESBMC's "loop N", per function
   DenseMap<const Loop *, bool> endlessLoop;
   DenseMap<const Loop *, std::unique_ptr<analysis::HeaderWrites>> headerEffects;
-  DenseMap<const Loop *, bool> restIterated; // iterateRest may stand for l's iterations
-  DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
   std::optional<DenseSet<const DILocalVariable *>> pointerHolders;
 };
+
+struct ObservationFacts {
+  bool intToPtr, indirect, lastPage;
+};
+
+} // namespace
+
+struct ModuleCache::Facts {
+  explicit Facts(const Module &m) : tlii(m.getTargetTriple()) {}
+  // Loops keeps a TargetLibraryInfo referring to this implementation.
+  TargetLibraryInfoImpl tlii;
+  std::optional<ObservationFacts> observation;
+  DenseMap<const Value *, bool> observes;
+  DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
+  DenseMap<const AllocaInst *, bool> stackCaptures;
+  DenseMap<const AllocaInst *, bool> mortals;
+  DenseMap<const Value *, bool> exposes;
+  DenseMap<const Value *, bool> capturedProvenance;
+  std::unique_ptr<analysis::PointsTo> pointsTo;
+};
+
+ModuleCache::ModuleCache() = default;
+ModuleCache::~ModuleCache() = default;
+void ModuleCache::clear() { entries.clear(); }
+
+ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, const Options &opts,
+                                     bool threads) {
+  // Points-to and address observations depend on the root. Summary admission
+  // depends on which failures count and whether threads run. Endless-loop
+  // detection checks initialization, and checked relations can prune paths.
+  auto &facts = entries[{entry, opts.property, opts.assertions, threads, opts.uninitCheck,
+                         opts.pointerCheck, opts.multiProperty}];
+  if (!facts)
+    facts = std::make_unique<Facts>(m);
+  return *facts;
+}
+
+namespace {
 
 // One way into a block: the edge's guard and the values its phis take on it,
 // captured when the edge is taken, since a later iteration rebinds them.
@@ -437,12 +473,14 @@ static bool printedFloat(Type *ty) {
 class Walk {
 public:
   Walk(const Module &m, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
-       checks::Checks &checks, Trace &trace, bool incremental = false)
+       checks::Checks &checks, Trace &trace, bool incremental = false,
+       const Function *entry = nullptr)
       : opts(opts), enc(enc), mem(mem), t(enc.terms()), s(enc.solver()), checks(checks),
-        trace(trace), tlii(m.getTargetTriple()), incremental(incremental) {
-    // A summary writes the whole array at once, which another thread could
-    // see half written.
-    threads = (opts.deadlockCheck || ir::needsThreadModel(m)) && !opts.sequentialThreadPrefix;
+        trace(trace),
+        threads((opts.deadlockCheck || ir::needsThreadModel(m)) && !opts.sequentialThreadPrefix),
+        statics((entry && opts.moduleCache ? *opts.moduleCache : privateCache)
+                    .get(m, entry, opts, threads)),
+        incremental(incremental) {
     mutexOnly = !threads && ir::needsMutexLedger(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
@@ -538,7 +576,7 @@ public:
       // Preserve the established memory model, but do not use its private
       // globals to justify a longer folded extension when a numeric oracle
       // can name a public symbol without an explicit address use.
-      if (observation->intToPtr && isa<GlobalVariable>(g) && !g->isDeclaration() &&
+      if (statics.observation->intToPtr && isa<GlobalVariable>(g) && !g->isDeclaration() &&
           !g->hasLocalLinkage() && !exposed(g))
         opaquePublicAddress = true;
       return g->isDeclaration() || exposed(g);
@@ -4429,7 +4467,7 @@ private:
         return exposed ? Stop : Continue;
       }
     };
-    auto [it, inserted] = exposes.try_emplace(v, true);
+    auto [it, inserted] = statics.exposes.try_emplace(v, true);
     if (inserted) {
       auto *global = dyn_cast<GlobalVariable>(v);
       Tracker tracker(isa<AllocaInst>(v), threads && global && global->isThreadLocal());
@@ -4446,7 +4484,7 @@ private:
 
   // Address bytes can outlive a call without capturing pointer provenance.
   bool capturedStackLocal(const AllocaInst &a) {
-    auto [it, first] = stackCaptures.try_emplace(&a, true);
+    auto [it, first] = statics.stackCaptures.try_emplace(&a, true);
     if (first)
       it->second = !analysis::framePrivateLocal(&a);
     return it->second;
@@ -4470,13 +4508,8 @@ private:
   // Not counted, so as on main: an equality compare between pointers neither
   // of which can be attributed, and a made-up address dereferenced without
   // a compare.
-  struct ObservationFacts {
-    bool intToPtr, indirect, lastPage;
-  };
-  std::optional<ObservationFacts> observation;
   bool prunedRelations = false;
   const Function *entryFunction = nullptr;
-  DenseMap<const Value *, bool> observes;
 
   // Allocation sites a pointer can be attributed to.
   static bool identifiedObject(const Value *root) {
@@ -4702,7 +4735,7 @@ private:
     StringRef name = f.getName();
     return f.isDeclaration() && !f.isIntrinsic() && !name.starts_with("__VERIFIER_") &&
            (!name.starts_with("__vereda") || name.starts_with("__vereda_unknown_target")) &&
-           !tlii.getLibFunc(name, lib);
+           !statics.tlii.getLibFunc(name, lib);
   }
   // A call the walker ends the path at without walking the callee.
   bool endsPath(const CallBase &c) {
@@ -4775,7 +4808,7 @@ private:
     if (unrelated(a, b))
       return false;
     return (identified(a) || identified(b)) &&
-           ((identified(a) && identified(b)) || observation->intToPtr);
+           ((identified(a) && identified(b)) || statics.observation->intToPtr);
   }
   // A function's address: code and data addresses never meet, and a
   // function's address can only equal another function's or null, whatever
@@ -4807,6 +4840,7 @@ private:
     return !prunedRelations || !cmp->getMetadata("vereda.checked-pointer-relation");
   }
   const ObservationFacts &observationFacts(const Module &m) {
+    auto &observation = statics.observation;
     if (observation)
       return *observation;
     ObservationFacts &facts = observation.emplace(ObservationFacts{});
@@ -4947,9 +4981,9 @@ private:
   // An object with no IR value of its own (a thread's copy of a thread-local,
   // a library buffer, a variadic area): observed wherever the program observes
   // addresses it cannot attribute.
-  bool observedUnattributed() const { return observation->indirect; }
+  bool observedUnattributed() const { return statics.observation->indirect; }
   bool observed(const Value *v) {
-    const ObservationFacts &facts = *observation;
+    const ObservationFacts &facts = *statics.observation;
     struct Tracker : CaptureTracker {
       Walk &walk;
       bool observed = false, escaped = false;
@@ -5018,7 +5052,7 @@ private:
         return Continue;
       }
     };
-    auto [it, inserted] = observes.try_emplace(v, true);
+    auto [it, inserted] = statics.observes.try_emplace(v, true);
     if (inserted) {
       Tracker tracker(*this);
       tracker.work.push_back(v);
@@ -5040,7 +5074,7 @@ private:
   // the path's dead array a store at every marker, which on
   // esbmc-unix2/27_exStbFb's loop more than doubled the solve.
   bool mortal(const AllocaInst &a) {
-    auto [it, inserted] = mortals.try_emplace(&a, true);
+    auto [it, inserted] = statics.mortals.try_emplace(&a, true);
     if (!inserted || a.getMetadata(ir::AccessedAfterEnd))
       return it->second;
     SmallVector<const Value *, 8> work{&a};
@@ -5100,7 +5134,7 @@ private:
         return capturedProvenance ? Stop : Continue;
       }
     };
-    auto [it, inserted] = capturedProvenance.try_emplace(v, true);
+    auto [it, inserted] = statics.capturedProvenance.try_emplace(v, true);
     if (inserted) {
       Tracker tracker;
       tracker.work.push_back(v);
@@ -5696,7 +5730,7 @@ private:
   FunctionInfo &info(Function &f) {
     if (proofInfo && proofFunction == &f)
       return *proofInfo;
-    std::unique_ptr<FunctionInfo> &fi = infos[&f];
+    std::unique_ptr<FunctionInfo> &fi = statics.infos[&f];
     if (!fi)
       fi = std::make_unique<FunctionInfo>(f);
     return *fi;
@@ -5705,7 +5739,7 @@ private:
   analysis::Loops &loopsFor(FunctionInfo &fi, Function &f) {
     if (!fi.loops) {
       fi.ownedLoops = std::make_unique<analysis::Loops>(
-          f, fi.dt, fi.li, tlii,
+          f, fi.dt, fi.li, statics.tlii,
           analysis::Counted{opts.assertions && counts(false), counts(true),
                             opts.property == Property::UnreachCall, counts(false)},
           threads);
@@ -5917,7 +5951,7 @@ private:
                             uint64_t &workOut) {
     if (!maxTrips)
       return 0;
-    if (auto it = fi.boundedLoop.find({root, maxTrips}); it != fi.boundedLoop.end()) {
+    if (auto it = boundedLoop.find({root, maxTrips}); it != boundedLoop.end()) {
       if (it->second.first)
         workOut = it->second.second;
       return it->second.first;
@@ -5926,16 +5960,16 @@ private:
     SmallVector<std::pair<Loop *, bool>, 8> work{{root, false}};
     while (!work.empty()) {
       auto [l, ready] = work.pop_back_val();
-      if (fi.boundedLoop.contains({l, maxTrips}))
+      if (boundedLoop.contains({l, maxTrips}))
         continue;
       if (!ready) {
         work.push_back({l, true});
         for (Loop *sub : l->getSubLoops())
-          if (!fi.boundedLoop.contains({sub, maxTrips}))
+          if (!boundedLoop.contains({sub, maxTrips}))
             work.push_back({sub, false});
         continue;
       }
-      auto cache = [&](uint64_t be, uint64_t w) { fi.boundedLoop[{l, maxTrips}] = {be, w}; };
+      auto cache = [&](uint64_t be, uint64_t w) { boundedLoop[{l, maxTrips}] = {be, w}; };
       auto *n = dyn_cast<SCEVConstant>(se.getConstantMaxBackedgeTakenCount(l));
       if (!n || n->getAPInt().isZero() || n->getAPInt().ugt(maxTrips)) {
         cache(0, 0);
@@ -5968,7 +6002,7 @@ private:
       uint64_t bodyWork = insts;
       bool ok = true;
       for (Loop *sub : l->getSubLoops()) {
-        auto [subBe, subWork] = fi.boundedLoop.lookup({sub, maxTrips});
+        auto [subBe, subWork] = boundedLoop.lookup({sub, maxTrips});
         if (!subBe || trips * (subBe + 1) > maxTrips) {
           ok = false;
           break;
@@ -5980,7 +6014,7 @@ private:
       else
         cache(be, trips * bodyWork);
     }
-    auto [be, totalWork] = fi.boundedLoop.lookup({root, maxTrips});
+    auto [be, totalWork] = boundedLoop.lookup({root, maxTrips});
     if (be)
       workOut = totalWork;
     return be;
@@ -9555,6 +9589,7 @@ private:
   const analysis::PointsTo *getPointsTo() {
     if (!entryFn)
       return nullptr;
+    auto &pointsTo = statics.pointsTo;
     if (!pointsTo)
       pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
     return pointsTo.get();
@@ -10317,7 +10352,7 @@ private:
       return false;
     BasicBlock *header = l->getHeader();
     Function &f = *header->getParent();
-    auto [known, inserted] = fi.restIterated.try_emplace(l, false);
+    auto [known, inserted] = restIterated.try_emplace(l, false);
     if (inserted) {
       Function *assume = f.getParent()->getFunction("llvm.assume");
       const SCEV *max = loopsFor(fi, f).scev().getSymbolicMaxBackedgeTakenCount(l);
@@ -13096,7 +13131,7 @@ private:
               mem.load(st, mem.global(stream), stream->getValueType()));
       if (other) {
         LibFunc lib;
-        localeUnknown |= !tlii.getLibFunc(name, lib);
+        localeUnknown |= !statics.tlii.getLibFunc(name, lib);
         for (GlobalVariable *g : externs)
           written.push_back(enc.value(g));
         written.push_back(mem.outside());
@@ -13389,7 +13424,7 @@ private:
     bool libc = callee && callee->isDeclaration() &&
                 callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
                 c.getFunctionType() == callee->getFunctionType() &&
-                callee->getReturnType()->isIntegerTy(32) && tlii.getLibFunc(*callee, lib);
+                callee->getReturnType()->isIntegerTy(32) && statics.tlii.getLibFunc(*callee, lib);
     Term reached = t.land(guard, logged(c, input));
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
@@ -16581,10 +16616,18 @@ private:
   camada::SMTSolver &s;
   checks::Checks &checks;
   Trace &trace;
-  TargetLibraryInfoImpl tlii;
+  // A summary writes the whole array at once, which another thread could
+  // see half written.
+  bool threads;
+  // Scalar transitions and nested frame probes have no entry walk.
+  ModuleCache privateCache;
+  ModuleCache::Facts &statics;
+  // A failed remainder probe depends on this walk. Keep the bound-specific
+  // work estimates here too so the shared cache cannot grow with retries.
+  DenseMap<const Loop *, bool> restIterated;
+  DenseMap<std::pair<const Loop *, unsigned>, std::pair<uint64_t, uint64_t>> boundedLoop;
   bool incremental;
   const Function *entryFn = nullptr;
-  std::unique_ptr<analysis::PointsTo> pointsTo;
   SmallVector<const Value *, 4> historySites;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared logical growth allowance; each loop also has a storage allowance.
@@ -16644,7 +16687,6 @@ private:
   uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
-  bool threads = false;
   bool mutexOnly = false;
   bool abstractSynchronization = false;
   std::vector<Term> abstractSyncObjects;
@@ -16758,13 +16800,8 @@ private:
   bool trackExitRoots = false;
   Function *proofFunction = nullptr;
   FunctionInfo *proofInfo = nullptr;
-  DenseMap<const Function *, std::unique_ptr<FunctionInfo>> infos;
   DenseMap<const Value *, unsigned> owns;       // ownsArrays, per alloca and global
-  DenseMap<const AllocaInst *, bool> stackCaptures;
-  DenseMap<const AllocaInst *, bool> mortals;   // mortal, per alloca
   DenseMap<const Instruction *, bool> renewing; // renews, per lifetime.start
-  DenseMap<const Value *, bool> exposes;  // exposed, per alloca, global and function
-  DenseMap<const Value *, bool> capturedProvenance; // provenanceCaptured, per alloca and global
   DenseMap<const Value *, bool> noPointers;         // holdsNoPointers, per alloca and global
   DenseMap<const Value *, std::optional<FieldLayout>> fieldLayouts;
   DenseMap<const Function *, RustCallInfo> rustCalls;
@@ -16868,7 +16905,7 @@ struct Incremental::Impl {
   bool historicalRefusal = false;
   Impl(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
        checks::Checks &checks, Trace &trace)
-      : entry(entry), walk(*entry.getParent(), opts, enc, mem, checks, trace, true) {}
+      : entry(entry), walk(*entry.getParent(), opts, enc, mem, checks, trace, true, &entry) {}
 };
 
 Incremental::Incremental(Function &entry, const Options &opts, encode::Encoder &enc,
@@ -16940,7 +16977,7 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
            checks::Checks &checks, Trace &trace) {
   try {
-    Walk w(*entry.getParent(), opts, enc, mem, checks, trace);
+    Walk w(*entry.getParent(), opts, enc, mem, checks, trace, false, &entry);
     w.entry(entry);
     w.finishLeaks();
     w.report();
