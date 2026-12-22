@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -86,6 +87,18 @@ def partition(tests, count, stats):
     return plan
 
 
+def prepare_rust_std(build, plan, rustc, clang):
+    # Use the frontend's compiler identity and crate selection. Normally a
+    # shard hits the packed cache. A relocated rustc gets its own cache.
+    frontend = runpy.run_path(str(ROOT / "vereda"))
+    args = argparse.Namespace(bin=str(build / "vereda-bin"), rustc=str(rustc),
+                              rustc_version=plan["rustc_version"], clang=clang)
+    cache = frontend["rust_std_bitcode"](args, subprocess.call)
+    if not cache:
+        raise ValueError("cannot prepare Rust standard library bitcode")
+    return Path(cache)
+
+
 def pack(args):
     build = args.build.resolve()
     tests = inventory(build)
@@ -111,6 +124,7 @@ def pack(args):
     plan["rustc_version"] = subprocess.check_output([str(rustc), "-vV"], text=True)
     clang = (build / "clang-path.txt").read_text().strip()
     plan["clang_version"] = subprocess.check_output([clang, "--version"], text=True)
+    files.add(prepare_rust_std(build, plan, rustc, clang))
     plan["files"] = {}
     scratch = build / "scratch"
     scratch.mkdir(exist_ok=True)
@@ -184,6 +198,7 @@ def restore(args):
     clang = (build / "clang-path.txt").read_text().strip()
     if subprocess.check_output([clang, "--version"], text=True) != plan["clang_version"]:
         raise ValueError("shard LLVM frontend differs from the build")
+    prepare_rust_std(build, plan, rustc, clang)
     print(f"Verified commit, output digests and all {len(expected)} CTest registrations")
 
 
