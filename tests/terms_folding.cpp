@@ -16,6 +16,22 @@ int main() {
   camada::SMTSolver &s = **solver;
   Terms t(s);
 
+  // Siblings can share either conjunct, even across operand positions.
+  // Keep pure conjunctions together and ignore duplicate claims.
+  {
+    Term a = t.symbol("a_guard", s.mkBoolSort());
+    Term b = t.symbol("b_guard", s.mkBoolSort());
+    Term c = t.symbol("c_guard", s.mkBoolSort());
+    Term d = t.symbol("d_guard", s.mkBoolSort());
+    Term ab = t.land(a, b);
+    Term merged = t.lor(a, c);
+    assert(!t.siblingsWithAlternatives({ab, t.land(a, c), t.land(a, d)}));
+    assert(!t.siblingsWithAlternatives({ab, ab, merged, t.land(c, d)}));
+    assert(t.siblingsWithAlternatives({ab, t.land(a, c), merged}));
+    assert(t.siblingsWithAlternatives({ab, merged, t.land(c, b)}));
+    assert(t.siblingsWithAlternatives({merged, ab, t.land(b, c)}));
+  }
+
   auto equiv = [&](const char *tag, unsigned w, int64_t cv, const Term &folded,
                    const camada::SMTExprRef &ref) {
     auto diff = s.mkXor(t.solverTerm(folded), ref);

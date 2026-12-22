@@ -829,6 +829,31 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
+bool Terms::siblingsWithAlternatives(llvm::ArrayRef<Ref> claims) const {
+  // A single query can factor shared guards across simple conjunctions.
+  // Consider splitting only when that query would also include a claim
+  // that already combines alternative paths.
+  if (llvm::none_of(claims, [&](Ref claim) {
+        const Node *n = node(claim);
+        return n && n->op == Op::Or;
+      }))
+    return false;
+  llvm::DenseMap<const void *, const void *> owner;
+  for (Ref claim : claims) {
+    const Node *n = node(claim);
+    if (!n || n->op != Op::And)
+      continue;
+    // The solver groups identical claims. Repetitions of one group
+    // provide no sibling query that could reuse the common conjunct.
+    for (Ref conjunct : {n->a, n->b}) {
+      auto [it, inserted] = owner.try_emplace(conjunct.id(), claim.id());
+      if (!inserted && it->second != claim.id())
+        return true;
+    }
+  }
+  return false;
+}
+
 bool Terms::oppositeBranches(llvm::ArrayRef<Ref> guards) const {
   // Guards grow as land(parent, condition). A join retains a leading
   // literal only when both incoming guards imply it. Share the traversal

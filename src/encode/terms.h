@@ -605,6 +605,8 @@ public:
   // Two sufficient clauses whose disjunction is cond == holds. Only small
   // Boolean connectives are split; forced single-arm choices stay opaque.
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
+  // A disjunctive claim alongside two others that share a conjunct.
+  bool siblingsWithAlternatives(llvm::ArrayRef<Ref> claims) const;
   // Whether every guard starts with the same literal or its negation,
   // with both polarities present, including through path joins.
   bool oppositeBranches(llvm::ArrayRef<Ref> guards) const;
