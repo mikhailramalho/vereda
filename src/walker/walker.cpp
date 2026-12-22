@@ -4110,6 +4110,9 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
+    // An intervening induction step may have edited either candidate list.
+    candidateHeaders.clear();
+    innerHeaders.clear();
     SaveAndRestore scopedHistory(onHistory, history);
     SaveAndRestore scopedCallback(onFold, callback);
     if (opts.unwind != bound) {
@@ -7311,6 +7314,25 @@ private:
     return in;
   }
 
+  using HeaderIndex = DenseMap<const BasicBlock *, SmallVector<size_t, 4>>;
+  HeaderIndex candidateHeaders, innerHeaders;
+
+  ArrayRef<size_t> headerIndices(const BasicBlock *header, bool inner = false) {
+    auto &map = inner ? innerHeaders : candidateHeaders;
+    const auto &list = inner ? opts.candidates->innerBounds : opts.candidates->list;
+    if (map.empty()) {
+#ifndef NDEBUG
+      DenseSet<uint64_t> ids;
+#endif
+      for (size_t i = 0; i < list.size(); ++i) {
+        assert(ids.insert(list[i].id).second && "duplicate candidate id");
+        map[list[i].header].push_back(i);
+      }
+    }
+    auto it = map.find(header);
+    return it == map.end() ? ArrayRef<size_t>() : ArrayRef<size_t>(it->second);
+  }
+
   // The step's candidates on arrivals at l's header (Options::candidates):
   // checked where check is set, then assumed where assume is. Each check
   // takes the arrivals' guards before any candidate is assumed, so it rests
@@ -7366,8 +7388,9 @@ private:
         analysis::CandidateValues constants;
         bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
-        for (const auto &c : opts.candidates->list) {
-          if (c.header != l->getHeader() || !evaluable(c, l, fi))
+        for (size_t n : headerIndices(l->getHeader())) {
+          const auto &c = opts.candidates->list[n];
+          if (!evaluable(c, l, fi))
             continue;
           for (const auto &[value, coefficient] : c.terms) {
             Term x = arrivalValue(c, a, value, false);
@@ -7392,15 +7415,10 @@ private:
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
                        decltype(opts.candidates->evidence) *evidence) {
-#ifndef NDEBUG
-      DenseSet<uint64_t> ids;
-      for (const auto &candidate : list)
-        assert(ids.insert(candidate.id).second && "duplicate candidate id");
-#endif
       indices.resize(list.size(), SIZE_MAX);
       if (evidence)
         evidence->resize(list.size());
-      for (size_t n = 0; n < list.size(); ++n) {
+      for (size_t n : headerIndices(l->getHeader(), !evidence)) {
         if (!evaluable(list[n], l, fi))
           continue;
         Term violated = t.boolean(false);
@@ -7447,12 +7465,11 @@ private:
     if (opts.induction || !opts.candidates)
       return;
     auto &list = opts.candidates->list;
-    for (size_t n = 0; n < list.size(); ++n)
-      if (list[n].header == l->getHeader()) {
-        unsigned idx = claimCandidate(loopLocation(l), "unchecked loop invariant candidate",
-                                      t.boolean(true), list[n], l);
-        checks[idx].baseCandidate = n;
-      }
+    for (size_t n : headerIndices(l->getHeader())) {
+      unsigned idx = claimCandidate(loopLocation(l), "unchecked loop invariant candidate",
+                                    t.boolean(true), list[n], l);
+      checks[idx].baseCandidate = n;
+    }
   }
 
   using BackedgeCheck = std::function<void(SmallVectorImpl<Arrival> &)>;
@@ -8319,9 +8336,10 @@ private:
     // candidate preservation is checked, rather than replacing it with a
     // second array encoding of the same constant stores.
     if (writer && !innerInvocation(l) && opts.candidates &&
-        any_of(opts.candidates->list, [&](const auto &c) {
+        any_of(headerIndices(header), [&](size_t n) {
+          const auto &c = opts.candidates->list[n];
           auto *store = dyn_cast_or_null<StoreInst>(c.prefixStore);
-          return c.header == header && store && isa<ConstantInt>(store->getValueOperand());
+          return store && isa<ConstantInt>(store->getValueOperand());
         }))
       writer = false;
     if (opts.induction && !start && !opts.uninitCheck && (!iterating || writer) &&
@@ -8437,7 +8455,7 @@ private:
     }
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
-        llvm::any_of(opts.candidates->list, [&](const auto &c) { return c.header == header; });
+        !headerIndices(header).empty();
     bool deferredNondetSummary = false;
     if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
         summarise(frame, fi, l, start, &deferredNondetSummary)) {
@@ -11061,6 +11079,7 @@ private:
     memory::State st = finalReturn || exitsWithoutMemory(bb)
                            ? arrivals[0].mem : merged(arrivals, guard);
 
+    SmallVector<Term, 4> pastGuards;
     SmallVector<PhiHull, 4> hulls;
     unsigned p = 0;
     for (PHINode &phi : bb.phis()) {
@@ -11083,8 +11102,11 @@ private:
       // Each arrival's guard past the block's, which holds wherever the
       // phi is read: the whole path guard would repeat in the value, and
       // learning from it would walk the earlier conditions again (#453).
+      if (pastGuards.empty() && arrivals.size() > 1)
+        for (unsigned i = 1; i < arrivals.size(); ++i)
+          pastGuards.push_back(t.past(arrivals[i].guard, guard));
       for (unsigned i = 1; i < arrivals.size(); ++i)
-        r = t.ite(t.past(arrivals[i].guard, guard), arrivals[i].phiValues[p], r);
+        r = t.ite(pastGuards[i - 1], arrivals[i].phiValues[p], r);
       enc.bind(&phi, r);
       recordPhiDefined(phi, defined);
       // Normalize around this iteration's counter, even when its current
@@ -15461,8 +15483,8 @@ private:
       return;
     // Keep the check slot even when path facts prove it safe. Folding before
     // the emission test would renumber subsequent properties.
-    Term null = t.land(guard, mem.equal(p, mem.null()));
-    if (!t.isFalse(null))
+    Term null = mem.equal(p, mem.null());
+    if (!t.isFalse(t.land(guard, null)))
       assertion(inst, t.land(guard, enc.assuming(t.given(null, guard, true))), "dereference failure: NULL pointer", "", &nullCheck[0],
                 checks::Property::NullDereference);
     readChecks(inst, guard, p, n, st);
@@ -15473,12 +15495,12 @@ private:
                   const memory::State &st) {
     if (t.isFalse(guard) || !accessChecked())
       return;
-    Term freed = t.land(guard, mem.freed(st, p));
-    if (!t.isFalse(freed))
+    Term freed = mem.freed(st, p);
+    if (!t.isFalse(t.land(guard, freed)))
       assertion(inst, t.land(guard, enc.assuming(t.given(freed, guard, true))), "dereference failure: invalidated dynamic object", "",
                 &freedCheck[0], checks::Property::UseAfterFree);
-    Term invalid = t.land(guard, mem.garbage(p));
-    if (!t.isFalse(invalid))
+    Term invalid = mem.garbage(p);
+    if (!t.isFalse(t.land(guard, invalid)))
       assertion(inst, t.land(guard, enc.assuming(t.given(invalid, guard, true))), "dereference failure: invalid pointer", "", &invalidCheck[0],
                 checks::Property::InvalidPointer);
     accessChecks(inst, guard, p, Type::getIntNTy(inst.getContext(), 8 * n), st);
@@ -16980,21 +17002,29 @@ private:
     Term ch;
     if (find)
       ch = enc.resize(other, 8, false);
-    Term r = find ? mem.null() : t.bv(0, 32);
-    // From the last byte back, so that the first one that decides is outermost.
-    for (uint64_t i = *bytes; i-- > 0;) {
+    // Scan until the first definite match or difference. Rebuild symbolic
+    // choices backwards so the earliest deciding byte remains outermost.
+    SmallVector<std::pair<Term, Term>, 8> choices;
+    for (uint64_t i = 0; i < *bytes; ++i) {
       Term in = t.ult(t.bv(i, n.width()), n);
+      if (t.isFalse(in))
+        break;
       Term at = mem.advance(a, t.bv(i, mem.pointerBits()));
       Term x = mem.load(st, at, i8);
-      if (find) {
-        r = t.ite(t.land(in, t.eq(x, ch)), at, r);
-        continue;
-      }
-      Term y = mem.load(st, mem.advance(other, t.bv(i, mem.pointerBits())), i8);
-      r = t.ite(t.land(in, t.lnot(t.eq(x, y))),
-                t.sub(enc.resize(x, 32, false), enc.resize(y, 32, false)), r);
+      Term y = find ? ch : mem.load(st, mem.advance(other, t.bv(i, mem.pointerBits())), i8);
+      Term equal = t.eq(x, y);
+      Term decides = find ? equal : t.lnot(equal);
+      Term take = t.land(in, decides);
+      // Unsigned byte differences range from -255 to 255.
+      if (!t.isFalse(take))
+        choices.emplace_back(take, find ? at : t.sub(t.zext(x, 1), t.zext(y, 1)));
+      if (t.isTrue(decides))
+        break;
     }
-    enc.bind(&c, r);
+    Term r = find ? mem.null() : t.bv(0, 9);
+    for (auto &[take, value] : reverse(choices))
+      r = t.ite(take, value, r);
+    enc.bind(&c, find ? r : t.sext(r, 23));
     return true;
   }
 
