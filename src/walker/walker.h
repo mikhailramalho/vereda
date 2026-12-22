@@ -68,6 +68,10 @@ struct Candidates {
   std::vector<size_t> innerChecks;
   std::set<const llvm::GlobalVariable *> entryGlobals;
   std::set<EntryBound> rejectedEntryBounds;
+  // Ids of candidates in list whose step checks all held in an earlier walk
+  // of the same step whose transition and candidate list were the same and
+  // whose hypotheses were weaker. The step assumes them without checking.
+  std::set<uint64_t> preserved;
   std::vector<const llvm::BasicBlock *> boundHeaders;
   std::vector<const llvm::BasicBlock *> comparisonHeaders;
   std::vector<const llvm::BasicBlock *> relationalHeaders;
