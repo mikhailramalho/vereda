@@ -742,11 +742,13 @@ private:
   // byte-by-byte stores: true when done.
   bool copyArray(State &st, encode::Term dst, encode::Term src, uint64_t n,
                  bool backing = false);
+  const char *copyRange(State &st, encode::Term dst, encode::Term src,
+                        llvm::ArrayRef<uint64_t> sources, encode::Term len, uint64_t n = 0);
+  void flushSources(State &st, llvm::ArrayRef<uint64_t> sources);
   // A partial-range lambda over the arrays below for n >= MinSeparate bytes
-  // at p in constant object o: returns true when handled.
+  // at p in constant object o. An empty valueAt requests fresh contents.
   bool applyRange(State &st, uint64_t o, encode::Term p, uint64_t n, const char *name,
-                  const std::function<encode::Term(const encode::Term &j,
-                                                   const encode::Term &d)> &valueAt,
+                  std::function<encode::Term(const encode::Term &, const encode::Term &)> valueAt,
                   encode::Term prov = {});
   bool fillRange(State &st, encode::Term p, encode::Term byte, uint64_t n);
   bool fillElementRange(State &st, encode::Term p, encode::Term elem, uint64_t stride,
@@ -754,6 +756,8 @@ private:
   bool havocRange(State &st, uint64_t o, encode::Term p, uint64_t n, encode::Term prov);
   void fill(State &st, uint64_t object, encode::Term byte);
   void setBytes(State &st, encode::Term p, encode::Term byte, uint64_t n);
+  void writeKnownBytes(State &st, Key start, uint64_t n,
+                       llvm::function_ref<State::Cell(uint64_t)> byte);
   // set for initialisers: no limit, as they were written byte by byte before.
   void fillOrSet(State &st, encode::Term p, encode::Term byte, uint64_t n) {
     if (!fillObject(st, p, byte, n) && !fillRange(st, p, byte, n))
@@ -763,6 +767,9 @@ private:
   encode::Term fieldRemainder(encode::Term off, uint64_t stride);
   struct StructStorage;
   const StructStorage *nonPowerFields(encode::Term p);
+  void visitFields(const StructStorage &storage, encode::Term at,
+                   llvm::function_ref<void()> begin,
+                   llvm::function_ref<void(encode::Term, encode::Term)> visit);
   // The n bytes from p, and writing bytes there: with len, only those below
   // it, the others keeping their value.
   std::vector<State::Cell> readBytes(State &st, encode::Term p, uint64_t n);
@@ -871,6 +878,7 @@ private:
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
   };
+  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources);
   // Factored many-to-many copy provenance: every destination in dests (or the
   // enclosing separate object when dests is empty) may receive pointers from
   // any source in sources. Stored factored instead of as sources x dests edges.
@@ -983,12 +991,15 @@ private:
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);
+  void storeInitBytes(State &st, encode::Term p, uint64_t n,
+                      llvm::function_ref<encode::Term(uint64_t)> byte);
   void writeInitBytes(State &st, encode::Term p, uint64_t n, encode::Term val);
   void writeInitRange(State &st, encode::Term p, uint64_t n, encode::Term val);
   void copyInitBytes(State &st, encode::Term dst, encode::Term src, uint64_t n);
   // The lambdas writeInitRange and copyInitBytes build past MaxBytes, for
   // len bytes, a pointer-width term.
-  void initRange(State &st, encode::Term p, encode::Term len, encode::Term val);
+  void initRange(State &st, encode::Term p, encode::Term len, encode::Term val,
+                 encode::Term src = {});
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
   encode::Term deadAt(const State &st, uint64_t id);

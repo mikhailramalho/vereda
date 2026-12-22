@@ -2515,15 +2515,19 @@ Term Memory::readInitByte(State &st, Term p) {
 void Memory::writeInitBytes(State &st, Term p, uint64_t n, Term val) {
   if (!trackInit || !n)
     return;
+  storeInitBytes(st, p, n, [&](uint64_t) { return val; });
+}
+
+void Memory::storeInitBytes(State &st, Term p, uint64_t n, function_ref<Term(uint64_t)> byte) {
   if (std::optional<Key> k = key(p)) {
     uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
     for (uint64_t i = 0; i < n; ++i)
-      st.knownInit.set({k->first, (k->second + i) & mask}, val);
+      st.knownInit.set({k->first, (k->second + i) & mask}, byte(i));
     return;
   }
   flushInitFor(st, p);
   for (uint64_t i = 0; i < n; ++i)
-    st.init = t.store(st.init, bytePtr(p, i), val);
+    st.init = t.store(st.init, bytePtr(p, i), byte(i));
 }
 
 void Memory::writeInitRange(State &st, Term p, uint64_t n, Term val) {
@@ -2541,18 +2545,24 @@ void Memory::writeInitRange(State &st, Term p, uint64_t n, Term val) {
   initRange(st, p, t.bv(n, ptrBits), val);
 }
 
-void Memory::initRange(State &st, Term p, Term len, Term val) {
+void Memory::initRange(State &st, Term p, Term len, Term val, Term src) {
   flushInitFor(st, p);
   Term prev = st.init, obj = object(p), off = offset(p);
+  auto inRange = [this, obj, off, len](Term j) {
+    Term d = t.sub(offset(j), off);
+    return std::pair{t.land(t.eq(object(j), obj), t.ult(d, len)), d};
+  };
+  // A copy reads the pre-write array even for overlapping ranges.
   st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                      "init#" + std::to_string(fresh++),
-                     [this, obj, off, len, val, prev](const Term &j) {
-                       Term in = t.land(t.eq(object(j), obj), t.ult(t.sub(offset(j), off), len));
-                       return t.isTrue(in) ? val : t.isFalse(in) ? t.select(prev, j)
-                                                             : t.ite(in, val, t.select(prev, j));
-                     }, prev, [this, obj, off, len](const Term &j) {
-                       return t.isFalse(t.land(t.eq(object(j), obj),
-                                               t.ult(t.sub(offset(j), off), len)));
+                     [this, inRange, src, val, prev](const Term &j) {
+                       auto [in, d] = inRange(j);
+                       if (t.isFalse(in))
+                         return t.select(prev, j);
+                       Term value = src ? t.select(prev, advance(src, d)) : val;
+                       return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
+                     }, prev, [this, inRange](const Term &j) {
+                       return t.isFalse(inRange(j).first);
                      });
 }
 
@@ -2568,21 +2578,7 @@ void Memory::copyInitBytes(State &st, Term dst, Term src, uint64_t n) {
 
 void Memory::copyInitRange(State &st, Term dst, Term src, Term len) {
   flushInitFor(st, src);
-  flushInitFor(st, dst);
-  Term prev = st.init, dObj = object(dst), dOff = offset(dst);
-  st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
-                     "init#" + std::to_string(fresh++),
-                     [this, dObj, dOff, src, len, prev](const Term &j) {
-                       Term d = t.sub(offset(j), dOff);
-                       Term in = t.land(t.eq(object(j), dObj), t.ult(d, len));
-                       if (t.isFalse(in))
-                         return t.select(prev, j);
-                       Term value = t.select(prev, advance(src, d));
-                       return t.isTrue(in) ? value : t.ite(in, value, t.select(prev, j));
-                     }, prev, [this, dObj, dOff, len](const Term &j) {
-                       return t.isFalse(t.land(t.eq(object(j), dObj),
-                                               t.ult(t.sub(offset(j), dOff), len)));
-                     });
+  initRange(st, dst, len, {}, src);
 }
 
 std::vector<Term> Memory::initBytes(State &st, Term p, uint64_t n) {
@@ -2594,17 +2590,8 @@ std::vector<Term> Memory::initBytes(State &st, Term p, uint64_t n) {
 }
 
 void Memory::setInitBytes(State &st, Term p, ArrayRef<Term> init) {
-  if (!trackInit)
-    return;
-  if (std::optional<Key> k = key(p)) {
-    uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    for (uint64_t i = 0; i < init.size(); ++i)
-      st.knownInit.set({k->first, (k->second + i) & mask}, init[i]);
-    return;
-  }
-  flushInitFor(st, p);
-  for (uint64_t i = 0; i < init.size(); ++i)
-    st.init = t.store(st.init, bytePtr(p, i), init[i]);
+  if (trackInit)
+    storeInitBytes(st, p, init.size(), [&](uint64_t i) { return init[i]; });
 }
 
 Term Memory::isInitialised(State &st, Term p, uint64_t n) {
@@ -3619,6 +3606,25 @@ int Memory::side(const Term &c, bool writing) {
   return writing && decideCondition ? decideCondition(c) : -1;
 }
 
+// Compute the symbolic row before reading the backing byte. Visit only
+// fields whose columns can contain this residue, in storage order.
+void Memory::visitFields(const StructStorage &storage, Term at, function_ref<void()> begin,
+                         function_ref<void(Term, Term)> visit) {
+  Term off = offset(at), divisor = t.bv(storage.stride, ptrBits);
+  Term residue = fieldRemainder(off, storage.stride);
+  Term index = t.udiv(t.sub(off, residue), divisor);
+  begin();
+  for (const FieldStorage &field : storage.fields) {
+    Term delta = t.sub(residue, t.bv(field.field.offset, ptrBits));
+    Term within = t.ult(delta, t.bv(field.field.bytes, ptrBits));
+    if (t.isFalse(within))
+      continue;
+    Term mapped = ptr(t.bv(field.object, ObjBits),
+                      t.add(t.mul(index, t.bv(field.field.bytes, ptrBits)), delta));
+    visit(mapped, within);
+  }
+}
+
 const Memory::StructStorage *Memory::nonPowerFields(Term p) {
   const APInt *id = t.constant(object(p));
   if (!id)
@@ -3630,21 +3636,13 @@ const Memory::StructStorage *Memory::nonPowerFields(Term p) {
 State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool projected) {
   if (!projected)
     if (const StructStorage *storage = nonPowerFields(at)) {
-      Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
-      Term residue = fieldRemainder(off, storage->stride);
-      Term index = t.udiv(t.sub(off, residue), divisor);
-      State::Cell result = readByte(st, at, withProvenance, true);
-      for (const FieldStorage &field : storage->fields) {
-        Term delta = t.sub(residue, t.bv(field.field.offset, ptrBits));
-        Term within = t.ult(delta, t.bv(field.field.bytes, ptrBits));
-        if (t.isFalse(within))
-          continue;
-        Term mapped = ptr(t.bv(field.object, ObjBits),
-                          t.add(t.mul(index, t.bv(field.field.bytes, ptrBits)), delta));
+      State::Cell result;
+      auto backing = [&] { result = readByte(st, at, withProvenance, true); };
+      visitFields(*storage, at, backing, [&](Term mapped, Term within) {
         State::Cell value = readByte(st, mapped, withProvenance, true);
         result = {t.ite(within, value.data, result.data),
                   withProvenance ? t.ite(within, value.prov, result.prov) : Term()};
-      }
+      });
       return result;
     }
   if (!projected)
@@ -3667,29 +3665,19 @@ void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected)
   invalidateSCForwarding(st, at);
   if (!projected)
     if (const StructStorage *storage = nonPowerFields(at)) {
-      Term off = offset(at), divisor = t.bv(storage->stride, ptrBits);
-      Term residue = fieldRemainder(off, storage->stride);
-      Term index = t.udiv(t.sub(off, residue), divisor);
-      Term backing = t.boolean(true);
-      for (const FieldStorage &field : storage->fields) {
-        Term delta = t.sub(residue, t.bv(field.field.offset, ptrBits));
-        Term within = t.ult(delta, t.bv(field.field.bytes, ptrBits));
-        if (t.isFalse(within))
-          continue;
-        Term mapped = ptr(t.bv(field.object, ObjBits),
-                          t.add(t.mul(index, t.bv(field.field.bytes, ptrBits)), delta));
-        prepare(st, mapped);
-        State::Cell old = readByte(st, mapped, true, true);
-        writeByte(st, mapped, {t.ite(within, c.data, old.data),
-                              t.ite(within, c.prov, old.prov)}, true);
+      Term backing;
+      auto store = [&](Term dest, Term guard) {
+        prepare(st, dest);
+        State::Cell old = readByte(st, dest, true, true);
+        writeByte(st, dest, {t.ite(guard, c.data, old.data),
+                             t.ite(guard, c.prov, old.prov)}, true);
+      };
+      visitFields(*storage, at, [&] { backing = t.boolean(true); }, [&](Term mapped, Term within) {
+        store(mapped, within);
         backing = t.land(backing, t.lnot(within));
-      }
-      if (!t.isFalse(backing)) {
-        prepare(st, at);
-        State::Cell old = readByte(st, at, true, true);
-        writeByte(st, at, {t.ite(backing, c.data, old.data),
-                          t.ite(backing, c.prov, old.prov)}, true);
-      }
+      });
+      if (!t.isFalse(backing))
+        store(at, backing);
       return;
     }
   if (!projected)
@@ -3772,19 +3760,37 @@ static void mergePredicateCounts(vereda::encode::Terms &t, Term c,
   }
 }
 
+// Binary and multi-way joins both reject arithmetic outside strides.
+// Binary joins also require a simple sibling for an arithmetic byte.
+struct ByteStrides {
+  bool arithmetic = false, simple = true;
+
+  bool accept(encode::Terms &t, Term data) {
+    bool arith;
+    bool stride = t.guardStrides(data, false, &arith);
+    arithmetic |= arith;
+    simple &= stride;
+    return !arith || stride;
+  }
+};
+
 State Memory::ite(Term c, const State &a0, const State &b0) {
-  if (a0.known.same(b0.known)) {
-    State r{t.ite(c, a0.data, b0.data), t.ite(c, a0.prov, b0.prov), a0.known,
-            mergeSeparate(c, a0, b0)};
-    mergeInit(c, a0, b0, r);
-    r.scForwardable = intersectSCForwarding(a0, b0);
-    r.dead = t.ite(c, a0.dead, b0.dead);
-    r.freedStarts = t.ite(c, a0.freedStarts, b0.freedStarts);
-    r.heapLive = t.ite(c, a0.heapLive, b0.heapLive);
-    r.deadThrough = std::max(a0.deadThrough, b0.deadThrough);
+  auto finish = [&](const State &a, const State &b, CellMap known, bool trim) {
+    State r{t.ite(c, a.data, b.data), t.ite(c, a.prov, b.prov), std::move(known),
+            mergeSeparate(c, a, b)};
+    mergeInit(c, a, b, r);
+    r.scForwardable = intersectSCForwarding(a, b);
+    r.dead = t.ite(c, a.dead, b.dead);
+    r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
+    r.heapLive = t.ite(c, a.heapLive, b.heapLive);
+    r.deadThrough = std::max(a.deadThrough, b.deadThrough);
+    if (trim)
+      trimKnown(r);
     mergePredicateCounts(t, c, a0, b0, r);
     return r;
-  }
+  };
+  if (a0.known.same(b0.known))
+    return finish(a0, b0, a0.known, false);
   // Arithmetic-bearing byte choices normally go to the arrays on both
   // sides: the solver bit-blasts a stored value only where a read needs it,
   // rather than all values up front (RERS Problem14 ran out of memory).
@@ -3818,16 +3824,12 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     if (moved.count(k.first))
       continue;
     State::Cell xa = x ? *x : readByte(a, ptr(k)), yb = y ? *y : readByte(b, ptr(k));
-    auto keep = [&] {
-      bool ax, ay;
-      bool sx = t.guardStrides(xa.data, false, &ax);
-      if (ax && !sx)
-        return false;
-      bool sy = t.guardStrides(yb.data, false, &ay);
-      return !(ax || ay) || (sx && sy && t.guardStrides(c, true));
-    };
-    if (xa.data != yb.data && !keep())
-      moved.insert(k.first);
+    if (xa.data != yb.data) {
+      ByteStrides strides;
+      if (!strides.accept(t, xa.data) || !strides.accept(t, yb.data) ||
+          (strides.arithmetic && (!strides.simple || !t.guardStrides(c, true))))
+        moved.insert(k.first);
+    }
     sides.push_back({k, {xa, yb}});
   }
   llvm::SmallVector<uint64_t, 8> flushed(moved.begin(), moved.end());
@@ -3841,17 +3843,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     if (!moved.count(key.first))
       known.set(key, {t.ite(c, xy.first.data, xy.second.data),
                       t.ite(c, xy.first.prov, xy.second.prov)});
-  State r{t.ite(c, a.data, b.data), t.ite(c, a.prov, b.prov), std::move(known),
-          mergeSeparate(c, a, b)};
-  mergeInit(c, a, b, r);
-  r.scForwardable = intersectSCForwarding(a, b);
-  r.dead = t.ite(c, a.dead, b.dead);
-  r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
-  r.heapLive = t.ite(c, a.heapLive, b.heapLive);
-  r.deadThrough = std::max(a.deadThrough, b.deadThrough);
-  trimKnown(r);
-  mergePredicateCounts(t, c, a0, b0, r);
-  return r;
+  return finish(a, b, std::move(known), true);
 }
 
 State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
@@ -3952,28 +3944,16 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
     if (hasMissing)
       missingCell = readArrays(base, ptr(k));
     checkedData.clear();
-    bool anyArith = false, keep = true;
-    auto checkCell = [&](const Term &d) {
-      if (!checkedData.insert(d.id()).second)
-        return;
-      bool arith = false;
-      bool stride = t.guardStrides(d, false, &arith);
-      if (arith && !stride)
-        keep = false;
-      anyArith |= arith;
+    ByteStrides strides;
+    auto accept = [&](Term data) {
+      return !checkedData.insert(data.id()).second || strides.accept(t, data);
     };
-    for (const State::Cell *c : cells) {
-      if (c) {
-        checkCell(c->data);
-        if (!keep)
-          break;
-      }
-    }
-    if (keep && hasMissing)
-      checkCell(missingCell.data);
-    if (keep && checkedData.size() > 1 && anyArith && !allCondsStride())
-      keep = false;
-    if (!keep)
+    for (const State::Cell *c : cells)
+      if (c && !accept(c->data))
+        return fallbackPairwise();
+    if (hasMissing && !accept(missingCell.data))
+      return fallbackPairwise();
+    if (checkedData.size() > 1 && strides.arithmetic && !allCondsStride())
       return fallbackPairwise();
     saved.push_back({k, std::move(cells), missingCell, hasMissing});
   }
@@ -4817,7 +4797,7 @@ void Memory::fill(State &st, uint64_t o, Term byte) {
 }
 
 bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *name,
-                        const std::function<Term(const Term &j, const Term &d)> &valueAt,
+                        std::function<Term(const Term &, const Term &)> valueAt,
                         Term prov) {
   using U = unsigned __int128;
   if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
@@ -4830,6 +4810,15 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
   unsigned shift = shifts.lookup(o);
   if (shift && (!k || (k->second & ((1u << shift) - 1)) != 0 || (n & ((1u << shift) - 1)) != 0))
     return false;
+  // Havoc needs a fresh array only after the range checks succeed.
+  // Choose its index sort before flushing or partitioning the object.
+  if (!valueAt) {
+    bool byOffset = st.separate.find({o, 0}) && owned.count(o);
+    SMTSortRef index = !byOffset ? pointerSort() : s.mkBVSort(ptrBits - shift);
+    Term freshArr = t.symbol("havoc#" + std::to_string(fresh++),
+                             s.mkArraySort(index, s.mkBVSort(8u << shift)));
+    valueAt = [this, freshArr](const Term &j, const Term &) { return t.select(freshArr, j); };
+  }
   if (k)
     st.known.eraseRange(o, k->second, k->second + n - 1);
   else
@@ -4978,26 +4967,7 @@ bool Memory::fillElementRange(State &st, Term p, Term elem, uint64_t stride, uin
 
 bool Memory::havocRange(State &st, uint64_t o, Term p, uint64_t n, Term prov) {
   st.predicateCounts.clear();
-  using U = unsigned __int128;
-  if (n < MinSeparate || o == 0 || o >= objects.size() || fieldStorage.count(o))
-    return false;
-  if (ptrBits < 64 && n >= (U(1) << ptrBits))
-    return false;
-  std::optional<Key> k = key(p);
-  if (k && U(k->second) + n > (U(1) << ptrBits))
-    return false;
-  unsigned shift = shifts.lookup(o);
-  if (shift && (!k || (k->second & ((1u << shift) - 1)) != 0 || (n & ((1u << shift) - 1)) != 0))
-    return false;
-  bool byOffset = st.separate.find({o, 0}) && owned.count(o);
-  SMTSortRef index = !byOffset ? pointerSort() : s.mkBVSort(ptrBits - shift);
-  Term freshArr = t.symbol("havoc#" + std::to_string(fresh++),
-                           s.mkArraySort(index, s.mkBVSort(8u << shift)));
-  return applyRange(st, o, p, n, "havoc",
-                    [this, freshArr](const Term &j, const Term &) {
-                      return t.select(freshArr, j);
-                    },
-                    prov);
+  return applyRange(st, o, p, n, "havoc", {}, prov);
 }
 
 void Memory::havoc(State &st, Term p, std::optional<uint64_t> n, bool environment) {
@@ -6407,23 +6377,60 @@ void Memory::set(State &st, Term p, Term byte, uint64_t n) {
   setBytes(st, p, byte, n);
 }
 
+void Memory::writeKnownBytes(State &st, Key start, uint64_t n,
+                             function_ref<State::Cell(uint64_t)> byte) {
+  uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
+  bool hasFields = fieldStorage.count(start.first);
+  for (uint64_t i = 0; i < n; ++i) {
+    Key k{start.first, (start.second + i) & mask};
+    st.known.set(hasFields ? *key(fieldPointer(ptr(k))) : k, byte(i));
+    trimKnown(st);
+  }
+}
+
 void Memory::setBytes(State &st, Term p, Term byte, uint64_t n) {
   st.predicateCounts.clear();
   Term prov = t.bv(IntProvenance, ObjBits);
   if (std::optional<Key> k = key(p)) {
-    uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
-    bool hasFields = fieldStorage.count(k->first);
-    State::Cell cell{byte, prov};
-    for (uint64_t i = 0; i < n; ++i) {
-      Key byteKey{k->first, (k->second + i) & mask};
-      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, cell);
-      trimKnown(st);
-    }
+    writeKnownBytes(st, *k, n, [&](uint64_t) { return State::Cell{byte, prov}; });
     return;
   }
   prepare(st, p);
   for (uint64_t i = 0; i < n; ++i)
     writeByte(st, bytePtr(p, i), {byte, prov});
+}
+
+void Memory::flushSources(State &st, ArrayRef<uint64_t> sources) {
+  for (uint64_t o : sources)
+    flush(st, o);
+}
+
+SmallVector<Memory::ProvEdge, 2> Memory::copyEdges(const State &st, ArrayRef<uint64_t> sources) {
+  SmallVector<ProvEdge, 2> edges;
+  for (uint64_t o : sources) {
+    if (shifts.count(o))
+      continue;
+    const State::Cell *own = st.separate.find({o, 0});
+    Term prov = own ? own->prov : st.prov;
+    if (t.filledWith(prov) != t.bv(IntProvenance, ObjBits))
+      edges.push_back({prov, o, own && owned.count(o)});
+  }
+  return edges;
+}
+
+const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> sources,
+                              Term len, uint64_t n) {
+  if (any_of(sources, [&](uint64_t o) { return fieldStorage.count(o); }))
+    return "from an object of fields";
+  // Snapshot before writing the destination, including overlapping copies.
+  flushSources(st, sources);
+  State before = st;
+  before.known.clear();
+  auto from = copyEdges(before, sources);
+  auto value = [this, before, src](const Term &d, bool withProvenance) {
+    return readArrays(before, advance(src, d), withProvenance);
+  };
+  return writeRange(st, dst, len ? len : t.bv(n, ptrBits), "copy", value, from);
 }
 
 bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) {
@@ -6463,8 +6470,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 
   // Flush all objects src may point into so their arrays are up to date.
   std::vector<uint64_t> srcObjs = candidates(src);
-  for (uint64_t o : srcObjs)
-    flush(st, o);
+  flushSources(st, srcObjs);
 
   Term dstOff = offset(dst);
   const APInt *dstOffC = t.constant(dstOff);
@@ -6609,19 +6615,8 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 
   // If no src candidate can hold a pointer and below.prov holds none (or is
   // overwritten whole), the destination's provenance stays a constant array.
-  llvm::SmallVector<ProvEdge, 2> provEdges;
-  bool srcHasPointers = false;
-  for (uint64_t o : srcObjs) {
-    if (shifts.count(o))
-      continue;
-    const State::Cell *so = srcState.separate.find({o, 0});
-    Term arr = so ? so->prov : srcState.prov;
-    if (t.filledWith(arr) == intProv)
-      continue;
-    srcHasPointers = true;
-    provEdges.push_back({arr, o, so && owned.count(o)});
-  }
-
+  auto provEdges = copyEdges(srcState, srcObjs);
+  bool srcHasPointers = !provEdges.empty();
   Term newProv;
   if (!srcHasPointers && (wholeDst || t.filledWith(below.prov) == intProv)) {
     newProv = t.constArray(indexSort, intProv);
@@ -6681,27 +6676,8 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
     return;
   if (n >= MinSeparate && (ptrBits >= 64 || n < (uint64_t(1) << ptrBits))) {
     Term d = nonNull(dst), s = nonNull(src);
-    std::vector<uint64_t> srcObjs = candidates(s);
-    if (none_of(srcObjs, [&](uint64_t o) { return fieldStorage.count(o); })) {
-      for (uint64_t o : srcObjs)
-        flush(st, o);
-      State before = st;
-      before.known.clear();
-      llvm::SmallVector<ProvEdge, 2> from;
-      for (uint64_t o : srcObjs) {
-        if (shifts.count(o))
-          continue;
-        const State::Cell *own = before.separate.find({o, 0});
-        Term prov = own ? own->prov : before.prov;
-        if (t.filledWith(prov) != t.bv(IntProvenance, ObjBits))
-          from.push_back({prov, o, own && owned.count(o)});
-      }
-      auto value = [this, before, s](const Term &off, bool withProvenance) {
-        return readArrays(before, advance(s, off), withProvenance);
-      };
-      if (!writeRange(st, d, t.bv(n, ptrBits), "copy", value, from))
-        return;
-    }
+    if (!copyRange(st, d, s, candidates(s), {}, n))
+      return;
   }
   if (n > MaxBytes)
     throw Unsupported("a copy of " + std::to_string(n) + " bytes");
@@ -6817,29 +6793,9 @@ void Memory::copy(State &st, Term dst, Term src, Term len, std::optional<uint64_
   if (trackInit)
     copyInitRange(st, dst, src, len);
   std::vector<uint64_t> srcObjs = candidates(src);
-  const char *why = "from an object of fields";
-  if ((!bound || *bound >= MinSeparate) &&
-      none_of(srcObjs, [&](uint64_t o) { return fieldStorage.count(o); })) {
-    // The source as it is before the write, which overlapping ranges need.
-    for (uint64_t o : srcObjs)
-      flush(st, o);
-    State before = st;
-    before.known.clear();
-    llvm::SmallVector<ProvEdge, 2> from;
-    for (uint64_t o : srcObjs) {
-      if (shifts.count(o))
-        continue;
-      const State::Cell *own = before.separate.find({o, 0});
-      Term prov = own ? own->prov : before.prov;
-      if (t.filledWith(prov) != t.bv(IntProvenance, ObjBits))
-        from.push_back({prov, o, own && owned.count(o)});
-    }
-    auto value = [this, before, src](const Term &d, bool withProvenance) {
-      return readArrays(before, advance(src, d), withProvenance);
-    };
-    if (!(why = writeRange(st, dst, len, "copy", value, from)))
-      return;
-  }
+  const char *why = nullptr;
+  if ((!bound || *bound >= MinSeparate) && !(why = copyRange(st, dst, src, srcObjs, len)))
+    return;
   if (!bound || *bound > MaxBytes)
     throw Unsupported(std::string("a copy of a symbolic size ") + why);
   prepare(st, src);
@@ -6989,14 +6945,8 @@ void Memory::writeBytes(State &st, Term p, std::vector<State::Cell> bytes, Term 
       bytes[i] = {t.ite(in, bytes[i].data, old[i].data), t.ite(in, bytes[i].prov, old[i].prov)};
     }
   }
-  uint64_t mask = ptrBits >= 64 ? ~uint64_t(0) : (uint64_t(1) << ptrBits) - 1;
   if (std::optional<Key> k = key(p)) {
-    bool hasFields = fieldStorage.count(k->first);
-    for (uint64_t i = 0; i < bytes.size(); ++i) {
-      Key byteKey{k->first, (k->second + i) & mask};
-      st.known.set(hasFields ? *key(fieldPointer(ptr(byteKey))) : byteKey, bytes[i]);
-      trimKnown(st);
-    }
+    writeKnownBytes(st, *k, bytes.size(), [&](uint64_t i) { return bytes[i]; });
   } else {
     for (uint64_t i = 0; i < bytes.size(); ++i)
       writeByte(st, bytePtr(p, i), bytes[i]);
