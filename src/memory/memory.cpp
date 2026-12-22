@@ -1258,14 +1258,32 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
     return *it->second;
   auto table = std::make_unique<AddressTable>();
   table->array = array; // keep the identity alive, including an empty store chain
+  // A read of a table with no direct bases always uses the generic search.
+  // Reuse that fact for a later store onto the same array. Retain just its
+  // identity until a version needs the full list for distribution.
+  Term below, at, value;
+  while (t.stored(array, below, at, value)) {
+    if (directBase(value)) {
+      table->foldable = true;
+      break;
+    }
+    array = below;
+    if (auto cached = addressTables.find(array.id()); cached != addressTables.end()) {
+      table->foldable = cached->second->foldable;
+      break;
+    }
+  }
+  if (!table->foldable) {
+    it->second = std::move(table);
+    return *it->second;
+  }
+  array = table->array;
   SmallVector<uint64_t, 16> indices;
   bool constantIndices = true;
-  Term below, at, value;
   while (t.stored(array, below, at, value)) {
     table->entries.push_back({at, value});
     bool isBase = bool(directBase(value));
     const APInt *literal = t.constant(value);
-    table->foldable |= isBase;
     table->allBases &= isBase || (literal && literal->isZero());
     if (isBase)
       table->direct.push_back({at, value});
@@ -1280,7 +1298,7 @@ const Memory::AddressTable &Memory::addressTable(Term array) {
     llvm::sort(indices);
     indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
     table->distinct = indices.size() == table->entries.size();
-    if (table->distinct)
+    if (table->distinct && table->allBases)
       for (const auto &entry : table->entries)
         if (entry.second != table->entries.back().second)
           table->choices.push_back(entry);
@@ -1500,14 +1518,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     if (splitTables && t.selected(a, array, index)) {
       const AddressTable &table = addressTable(array);
       if (table.foldable) {
-        bool covered = false;
-        if (table.interval) {
-          auto [lo, hi] = *table.interval;
-          Term within = t.land(t.ule(t.bv(lo, index.width()), index),
-                               t.ule(index, t.bv(hi, index.width())));
-          auto facts = [&](const Term &term) { return known ? known(term) : std::nullopt; };
-          covered = t.isTrue(within) || t.decide(within, facts) == 1 || addressEntails(within);
-        }
         // At distinct constant indices, base entries can be peeled off while
         // every other entry keeps one range test of the original select.
         if (table.distinct && !table.allBases) {
@@ -1516,6 +1526,14 @@ Term Memory::fromAddress(Term root, unsigned &budget,
             result = t.ite(t.eq(index, at), fromAddress(value, budget, memo), result);
           memo[a.id()] = result;
           continue;
+        }
+        bool covered = false;
+        if (table.interval) {
+          auto [lo, hi] = *table.interval;
+          Term within = t.land(t.ule(t.bv(lo, index.width()), index),
+                               t.ule(index, t.bv(hi, index.width())));
+          auto facts = [&](const Term &term) { return known ? known(term) : std::nullopt; };
+          covered = t.isTrue(within) || t.decide(within, facts) == 1 || addressEntails(within);
         }
         // An unreachable default may reuse an entry, avoiding a spurious null
         // arm in later pointer checks. It is never selected by a covered read.
@@ -1998,6 +2016,24 @@ bool Memory::arrayMayBe(Term root, int64_t v) {
 
 Term Memory::matchesObjects(Term p, ArrayRef<uint64_t> kept, ArrayRef<uint64_t> complete) {
   Term obj = object(p);
+  // Candidate IDs are sorted. Compress each consecutive run separately
+  // so an excluded object between runs can never match.
+  auto member = [&](ArrayRef<uint64_t> ids, bool negate) {
+    Term result = t.boolean(negate);
+    while (!ids.empty()) {
+      uint64_t lo = ids.front(), hi = lo;
+      ids = ids.drop_front();
+      while (!ids.empty() && ids.front() == hi + 1) {
+        hi = ids.front();
+        ids = ids.drop_front();
+      }
+      Term start = t.bv(lo, ObjBits);
+      Term match = lo == hi ? t.eq(obj, start)
+                            : t.ule(t.sub(obj, start), t.bv(hi - lo, ObjBits));
+      result = negate ? t.land(result, t.lnot(match)) : t.lor(result, match);
+    }
+    return result;
+  };
   if (kept.size() > 1) {
     // An unresolved read may also yield an id outside the candidate list.
     bool read = false;
@@ -2010,18 +2046,11 @@ Term Memory::matchesObjects(Term p, ArrayRef<uint64_t> kept, ArrayRef<uint64_t> 
       SmallVector<uint64_t, 8> skipped;
       std::set_difference(complete.begin(), complete.end(), kept.begin(), kept.end(),
                           std::back_inserter(skipped));
-      if (skipped.size() < kept.size()) {
-        Term real = t.boolean(true);
-        for (uint64_t o : skipped)
-          real = t.land(real, t.lnot(t.eq(obj, t.bv(o, ObjBits))));
-        return real;
-      }
+      if (skipped.size() < kept.size())
+        return member(skipped, true);
     }
   }
-  Term real = t.boolean(false);
-  for (uint64_t o : kept)
-    real = t.lor(real, t.eq(obj, t.bv(o, ObjBits)));
-  return real;
+  return member(kept, false);
 }
 
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {

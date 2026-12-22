@@ -117,6 +117,43 @@ static void addressBoundaries(unsigned bits) {
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     vereda::memory::Memory mem(t, dl);
+    auto prove = [&](Term claim) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(claim))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    // Two consecutive runs with a private object in the middle. The selector
+    // can also designate null or an ID outside either end of the table.
+    Term first, expected = t.boolean(false);
+    for (unsigned n = 0; n < 7; ++n) {
+      Term p = mem.allocate(t.bv(4, bits), 4, t.boolean(true), n != 3);
+      if (!n)
+        first = p;
+    }
+    unsigned width = mem.object(first).width();
+    Term id = t.symbol("owner", (*solver)->mkBVSort(width));
+    for (unsigned n : {1, 2, 3, 5, 6, 7})
+      expected = t.lor(expected, t.eq(id, t.bv(n, width)));
+    prove(t.eq(mem.checked(mem.ptr(id, t.bv(0, bits))), expected));
+
+    // A suffix containing only integers gains a direct base, then another
+    // integer. Distribution must still find the base in the middle.
+    auto sort = (*solver)->mkBVSort(bits);
+    Term index = t.symbol("index", sort);
+    Term table = t.symbol("table", (*solver)->mkArraySort(sort, sort));
+    for (unsigned n = 0; n < 4; ++n) {
+      Term value = n == 2 ? mem.address(first) : t.bv(n + 1, bits);
+      table = t.store(table, t.bv(n, bits), value);
+      Term decoded = mem.fromAddress(t.select(table, index));
+      if (n >= 2)
+        prove(t.implies(t.eq(index, t.bv(2, bits)), t.eq(decoded, first)));
+    }
+  }
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
     Term size = t.bv(16, bits);
     Term p = mem.allocate(size, 1, t.boolean(true));
     Term q = mem.allocate(size, 1, t.boolean(true));
