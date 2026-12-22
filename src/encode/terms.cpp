@@ -927,6 +927,8 @@ bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
         return v && !v.entry() && !v.deferred() && v.isBV() &&
                v.ref()->getKind() == camada::SMTExprKind::Symbol;
       };
+      if (budget == Budget::NoReads && n->op == Op::Select)
+        return false;
       if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
           ((constant(n->a) && symbol(n->b)) || (constant(n->b) && symbol(n->a))))
         continue;
@@ -2929,10 +2931,16 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
       // large data term.
       if (choice && choice->op == Op::Ite) {
         Ref guard = choice->a, yes = choice->b, no = choice->c;
-        if (constant(yes) && within(no, 32))
-          return yes == *c ? lor(guard, eq(no, *c)) : land(lnot(guard), eq(no, *c));
-        if (constant(no) && within(yes, 32))
-          return no == *c ? lor(lnot(guard), eq(yes, *c)) : land(guard, eq(yes, *c));
+        if (yes == *c && within(no, 32))
+          return lor(guard, eq(no, *c));
+        if (no == *c && within(yes, 32))
+          return lor(lnot(guard), eq(yes, *c));
+        // Comparing a different constant directly with a read can duplicate
+        // work on a shared array choice even when the read has few nodes.
+        if (constant(yes) && within(no, 32, Budget::NoReads))
+          return land(lnot(guard), eq(no, *c));
+        if (constant(no) && within(yes, 32, Budget::NoReads))
+          return land(guard, eq(yes, *c));
       }
     }
   }

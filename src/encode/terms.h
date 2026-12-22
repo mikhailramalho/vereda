@@ -589,9 +589,10 @@ public:
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
   // A failed postcondition on a join that merges symbolic data values.
   bool symbolicJoin(const Ref &claim) const;
-  enum class Budget { Nodes, ComparisonLeaves };
+  enum class Budget { Nodes, ComparisonLeaves, NoReads };
   // Whether e has at most cap distinct nodes, leaves included. ComparisonLeaves
   // counts a bit-vector symbol's equality with a constant as one Boolean literal.
+  // NoReads also rejects an expression containing an array read.
   bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:

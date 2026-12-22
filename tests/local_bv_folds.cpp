@@ -23,6 +23,21 @@ int main() {
   };
   Term g = t.symbol("guard", s.mkBoolSort());
   Term h = t.symbol("other_guard", s.mkBoolSort());
+  // An unequal constant arm exposes the guard on a scalar choice. Keep
+  // the shared choice when the other arm contains an array read.
+  {
+    auto byte = s.mkBVSort(8);
+    Term x = t.symbol("scalar", byte), index = t.symbol("index", byte);
+    Term mem = t.symbol("memory", s.mkArraySort(byte, byte));
+    Term read = t.select(mem, index), one = t.bv(1, 8), two = t.bv(2, 8);
+    assert(t.eq(t.ite(g, x, one), two) == t.land(g, t.eq(x, two)));
+    for (Term arm : {read, t.add(read, one)})
+      for (Term choice : {t.ite(g, arm, one), t.ite(g, one, arm)}) {
+        Term result = t.eq(choice, two);
+        assert(raw(result)->getKind() == camada::SMTExprKind::Equal);
+        same(result, s.mkEqual(raw(choice), raw(two)));
+      }
+  }
   auto compare = [&](Term a, Term b) {
     same(t.eq(a, b), s.mkEqual(raw(a), raw(b)));
     same(t.ult(a, b), s.mkBVUlt(raw(a), raw(b)));
