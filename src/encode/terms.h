@@ -770,6 +770,7 @@ private:
   template <typename Project>
   Ref constantProjection(const Node &root, Project project);
   Ref leftScale(const Node &n, unsigned &shift);
+  bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,

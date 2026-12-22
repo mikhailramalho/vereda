@@ -19,4 +19,25 @@ int main() {
   // 0x02 ++ z never equals 0x01 ++ y: the store is skipped.
   auto other = t.concat(t.bv(2, 8), z);
   assert(t.select(stored, other) == t.select(a, other));
+
+  auto bytes = t.symbol("bytes", s.mkArraySort(s.mkBVSort(96), s.mkBVSort(8)));
+  auto off = t.symbol("off", s.mkBVSort(64));
+  auto obj = t.concat(t.bv(7, 32), off);
+  auto zero = t.bv(0, 96), value = t.bv(99, 8);
+  assert(t.select(t.store(bytes, zero, value), obj) == t.select(bytes, obj));
+  assert(t.select(t.store(bytes, obj, value), zero) == t.select(bytes, zero));
+  auto same = t.concat(t.bv(7, 32), t.bv(0, 64));
+  assert(t.select(t.store(bytes, obj, value), same) != t.select(bytes, same));
+
+  auto mask = t.bv(0xff00ff, 64);
+  auto middle = t.extract(off, 15, 8);
+  assert(t.extract(t.bvand(off, mask), 15, 8) == t.bv(0, 8));
+  assert(t.extract(t.bvor(off, mask), 15, 8) == middle);
+  assert(t.extract(t.bvxor(off, mask), 15, 8) == middle);
+  auto small = t.urem(off, t.bv(13, 64));
+  auto otherMask = t.symbol("otherMask", s.mkBVSort(64));
+  auto bounded = t.range(t.bvand(otherMask, small));
+  assert(bounded && bounded->hi <= 12);
+  auto negated = t.range(t.bvnot(small));
+  assert(negated && negated->lo == UINT64_MAX - 12);
 }
