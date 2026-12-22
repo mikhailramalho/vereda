@@ -2278,12 +2278,6 @@ std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
 
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                          llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
-  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
-  try {
-    to = pointers(st, true, true);
-  } catch (const Unsupported &) {
-    return false;
-  }
   // Only the copy captured by this exit is simplified. The stored root
   // keeps its history for paths on which this exit does not occur.
   encode::Terms::Assumed memo;
@@ -2308,6 +2302,21 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (!inserted)
         it->second = t.lor(it->second, here);
     }
+  }
+  // Inactive stack sources are discarded below, irrespective of their
+  // bytes. Avoid traversing those bytes when constructing the graph.
+  llvm::DenseSet<uint64_t> sources;
+  st.known.forObjects([&](uint64_t o) {
+    uint64_t owner = fieldOwners.count(o) ? fieldOwners.lookup(o) : o;
+    if (owner >= objects.size() || objects[owner].kind != Kind::Stack ||
+        stackActive.contains(owner))
+      sources.insert(o);
+  });
+  llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
+  try {
+    to = pointers(st, true, true, &sources);
+  } catch (const Unsupported &) {
+    return false;
   }
   {
     // Byte provenance is still needed for heap edges and call havoc. For
@@ -2394,6 +2403,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       }
   }
   for (Term r : roots) {
+    // Candidates over-approximate every value of r, including after capture.
+    auto xs = candidates(r);
+    if (llvm::none_of(xs, heap))
+      continue;
     r = captured(r);
     for (uint64_t x : candidates(r))
       if (heap(x))
@@ -6078,7 +6091,8 @@ llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
 
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
-                                                                         bool exact) {
+                                                                         bool exact,
+                                                                         const llvm::DenseSet<uint64_t> *sources) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -6164,11 +6178,35 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   llvm::DenseSet<std::pair<uint64_t, const void *>> added;
   Term envProv = t.bv(EnvProvenance, ObjBits), noObjProv = t.bv(NoObjectProvenance, ObjBits),
        runtimeProv = t.bv(RuntimeProvenance, ObjBits);
-  st.known.forEach([&](Key k, const State::Cell &c) {
+  auto known = [&](Key k, const State::Cell &c) {
     if (c.prov != intProv && c.prov != envProv && c.prov != noObjProv && c.prov != runtimeProv &&
         added.insert({k.first, c.prov.id()}).second)
       add(k.first, c.prov);
-  });
+  };
+  if (sources) {
+    CellMap::diff(leakKnown, st.known,
+                  [&](Key k, const State::Cell *before, const State::Cell *after) {
+      if (!before || !after || before->prov != after->prov)
+        leakKnownProvenance.erase(k.first);
+    });
+    leakKnown = st.known;
+    for (uint64_t o : *sources) {
+      auto [it, inserted] = leakKnownProvenance.try_emplace(o);
+      if (inserted) {
+        llvm::DenseSet<const void *> seen;
+        st.known.forObject(o, [&](Key, const State::Cell &c) {
+          if (seen.insert(c.prov.id()).second)
+            it->second.push_back(c.prov);
+        });
+      }
+      // Only the byte summary is shared. Candidate expansion and selectors
+      // are rebuilt, since address exposure can grow without a memory write.
+      for (Term prov : it->second)
+        known({o, 0}, State::Cell{{}, prov});
+    }
+  } else {
+    st.known.forEach(known);
+  }
   // Summarize each provenance array (array, byOffset) at most once, factoring
   // out source/dest copy fan-out so many-to-many writeRange copies never
   // multiply the array DAG walk (#2245, #2282).

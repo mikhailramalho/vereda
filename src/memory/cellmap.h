@@ -62,6 +62,9 @@ public:
   }
   void clear() { root.reset(); }
 
+  // f(object) once per object, skipping its byte subtree.
+  template <class F> void forObjects(F &&f) const { eachObject(root.get(), f); }
+
   // f(key, cell) in key order.
   template <class F> void forEach(F &&f) const { each(root.get(), f); }
   template <class F> void forObject(uint64_t o, F &&f) const {
@@ -279,6 +282,17 @@ private:
       n = (lo & b->bit()) ? b->right.get() : b->left.get();
     }
     return nullptr;
+  }
+
+  template <class F> static void eachObject(const Node *n, F &&f) {
+    if (!n)
+      return;
+    if (!n->isBranch() || n->bitPos < 64) {
+      f(n->prefixHi);
+      return;
+    }
+    eachObject(asBranch(n)->left.get(), f);
+    eachObject(asBranch(n)->right.get(), f);
   }
 
   template <class F> static void each(const Node *n, F &&f) {

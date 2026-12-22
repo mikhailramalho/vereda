@@ -711,7 +711,8 @@ private:
   // With exact, each condition is kept whole, however large, for the one
   // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
-  pointers(const State &st, bool integers = false, bool exact = false);
+  pointers(const State &st, bool integers = false, bool exact = false,
+           const llvm::DenseSet<uint64_t> *sources = nullptr);
   // The stores in arrays that newer ones wrote over: each at an index a
   // store above it wrote on every path from the top, a join keeping the
   // indices written on all its sides (#764). Up to MaxOverwritten indices
@@ -949,6 +950,11 @@ private:
     uint64_t limit;
   };
   llvm::DenseMap<const void *, HeaderTagEntry> headerTags;
+  // One snapshot and per-source provenance summaries for return leak scans.
+  // Trie differences invalidate only objects whose known bytes changed.
+  CellMap leakKnown;
+  llvm::DenseMap<uint64_t, std::vector<encode::Term>> leakKnownProvenance;
+
   // Object ids whose existence implies death in this immutable array term.
   const llvm::BitVector &surelyDead(encode::Term dead);
   llvm::DenseMap<const void *, llvm::BitVector> surelyDeadSets;

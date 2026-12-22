@@ -23,6 +23,12 @@ static void check(const Map &m, const Ref &r) {
     const int *c = m.find(k);
     assert(c && *c == v);
   }
+  auto objectIt = r.begin();
+  m.forObjects([&](uint64_t o) {
+    assert(objectIt != r.end() && objectIt->first.first == o);
+    objectIt = r.upper_bound({o, ~uint64_t(0)});
+  });
+  assert(objectIt == r.end());
   auto it = r.begin();
   m.forEach([&](Key k, int v) {
     assert(it != r.end() && it->first == k && it->second == v);
