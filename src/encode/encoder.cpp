@@ -1773,10 +1773,18 @@ void Encoder::encode(Instruction &inst) {
     } else switch (cmp->getPredicate()) {
     case CmpInst::ICMP_EQ:  r = t.eq(a, b); break;
     case CmpInst::ICMP_NE:  r = t.lnot(t.eq(a, b)); break;
-    case CmpInst::ICMP_UGT: r = t.ugt(a, b); break;
-    case CmpInst::ICMP_UGE: r = t.uge(a, b); break;
-    case CmpInst::ICMP_ULT: r = t.ult(a, b); break;
-    case CmpInst::ICMP_ULE: r = t.ule(a, b); break;
+    case CmpInst::ICMP_UGT:
+      r = mem.separatedBy(b, a) ? t.boolean(false) : t.ugt(a, b);
+      break;
+    case CmpInst::ICMP_UGE:
+      r = mem.separatedBy(a, b) ? t.boolean(true) : t.uge(a, b);
+      break;
+    case CmpInst::ICMP_ULT:
+      r = mem.separatedBy(a, b) ? t.boolean(false) : t.ult(a, b);
+      break;
+    case CmpInst::ICMP_ULE:
+      r = mem.separatedBy(b, a) ? t.boolean(true) : t.ule(a, b);
+      break;
     case CmpInst::ICMP_SGT: r = t.sgt(a, b); break;
     case CmpInst::ICMP_SGE: r = t.sge(a, b); break;
     case CmpInst::ICMP_SLT: r = t.slt(a, b); break;

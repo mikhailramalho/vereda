@@ -1081,6 +1081,34 @@ Term Memory::isNull(Term p, DenseMap<const void *, Term> &memo) {
   return t.eq(p, null());
 }
 
+bool Memory::separatedBy(Term distance, Term bytes) {
+  const APInt *n = t.constant(bytes);
+  if (!n || n->getBitWidth() != ptrBits)
+    return false;
+  // place() reserves disjoint, nonwrapping ranges for fresh objects.
+  // Thus even modular a - b cannot be smaller than b's size. A wrapped
+  // difference includes the whole suffix from b to the address limit.
+  auto apart = [&](Term d) {
+    Term a, b;
+    if (!t.isSub(d, a, b))
+      return false;
+    auto i = baseToObj.find(a.id()), j = baseToObj.find(b.id());
+    if (i == baseToObj.end() || j == baseToObj.end() || i == j)
+      return false;
+    for (auto id : {i->second, j->second}) {
+      const Object &o = objects[id];
+      const APInt *size = t.constant(o.size);
+      if (!o.laidOut || o.reused || !size || size->ult(*n) ||
+          (!t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) != 1))
+        return false;
+    }
+    return true;
+  };
+  // An absolute difference selects between two directed differences.
+  Term c, x, y;
+  return t.choice(distance, c, x, y) ? apart(x) && apart(y) : apart(distance);
+}
+
 Term Memory::equal(Term p, Term q) {
   if (p == q)
     return t.boolean(true);
