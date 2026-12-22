@@ -14,7 +14,12 @@ definitions. The arena survives releaseWalkTables for later checks and
 witness evaluation. The counting solver unit exercises first use after
 release, a shared subexpression and a discarded join.
 
-## Live memory at matched progress
+## Initial experiment with all joins
+
+The first experiment deferred all conjunctions and disjunctions. The
+final implementation below scopes deferral to Memory::havocCall.
+
+### Live memory at matched progress
 
 Compare release builds at edf1d2eb7 with LLVM 23.1.6, Camada 0.27,
 Bitwuzla 0.11.1 and mimalloc. Run vereda-wrapper.py on ldv-consumption's
@@ -55,7 +60,7 @@ The extra local join records account for the increase in Terms::make.
 A workload that sends every join to the solver can still pay for both
 representations.
 
-## End-to-end checks
+### End-to-end checks
 
 The ordinary run used 5,859,375 KiB of address space and 300 seconds
 wall. Main2 still ran out of memory before solving, at 195.44 versus
@@ -83,5 +88,28 @@ change the order in which the backend encounters expressions.
 The array_fold_count_false violation witnesses matched at both widths
 after removing UUIDs and timestamps. Of 798 focused CTests, 796 passed.
 One FUTURE and one KNOWNBUG case skipped.
+
+## Scope deferral to pointer propagation
+
+The benchmark found a solver regression on incremental_resume_nested_deep
+run 3. Deferred construction changed backend node order even for ordinary
+loop checks that use their joins. Keep the normal order by default and
+opt in while computing the effects of an unknown call, where the pointer
+graph creates many temporary guards. The scope restores the prior mode on
+return, including exceptional exits. Deferred guards that escape the scope
+retain their operands as before.
+
+Run incremental_resume_nested_deep.c with --no-summarize-array-loops
+--incremental-bmc --unlimited-k-steps -DSIZE=2000. CI measured wall time
+16.37 to 23.08 seconds. A local paired run against edf1d2eb7 reproduced
+38.95 to 55.67 seconds. A second paired run of that base and the scoped
+version took 34.14 and 33.64 seconds, with 576,308 and 577,188 KiB peak
+RSS. All four gave SUCCESSFUL.
+
+At the same 9,560,822 entries in graph 60 of main2 the scoped version
+used 3,116 MiB, against 4,027 MiB on base and 3,111 MiB with all joins
+deferred. The counting solver test checks eager construction resumes
+outside the scope. All 230 focused tests passed and the two violation
+witnesses still matched after removing timestamps and UUIDs.
 
 Follow-up issues: none

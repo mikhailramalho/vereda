@@ -1095,7 +1095,7 @@ Ref Terms::make(Node n) {
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
         d->source, n.x - n.y + 1, d->low + n.y, {}}));
-  else if (n.op == Op::And || n.op == Op::Or)
+  else if (deferBooleanJoins && (n.op == Op::And || n.op == Op::Or))
     r = Ref(&joins.emplace_back(Term::Join{n.a, n.b, n.op == Op::And, {}}));
   else
     r = Ref(build(n));

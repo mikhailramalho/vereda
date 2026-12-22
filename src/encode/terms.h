@@ -24,6 +24,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <bit>
 #include <cstdint>
 #include <deque>
@@ -364,6 +365,11 @@ public:
   Ref sgt(const Ref &a, const Ref &b) { return slt(b, a); }
   Ref sge(const Ref &a, const Ref &b) { return sle(b, a); }
 
+  // Defer joins while building speculative reachability guards. Outside
+  // that scope keep the solver's ordinary node creation order.
+  [[nodiscard]] llvm::SaveAndRestore<bool> deferJoins() {
+    return llvm::SaveAndRestore<bool>(deferBooleanJoins, true);
+  }
   Ref land(const Ref &a, const Ref &b);
   Ref lor(const Ref &a, const Ref &b);
   // Merge graph reachability guards with symmetric Or-chain reduction.
@@ -859,6 +865,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::deque<Term::NativeBits> nativeBits;
   std::deque<Term::Deferred> deferred;
   static_assert(alignof(Term::Join) >= 4);
+  bool deferBooleanJoins = false;
   std::deque<Term::Join> joins;
   camada::SMTExprRef materialize(const Term::Join *root);
   llvm::DenseMap<const void *, Ref> floating;
