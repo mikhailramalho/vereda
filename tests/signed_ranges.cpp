@@ -789,6 +789,30 @@ int main() {
   assert(t.decide(t.smulo(ri, minimum), zeroOne) == 0);
   assert(t.decide(t.smulo(minimum, ri), zeroOne) == 0);
 
+  // Identical read bounds can see a different store when its symbolic
+  // index acquires a new path fact. Changing only the read's bounds also
+  // separates two selections from the same constant store chain.
+  {
+    Term j = t.symbol("store_index", word);
+    Term write = t.store(t.constArray(word, t.bv(1, 32)), j, t.bv(20, 32));
+    Term read = t.select(write, ri);
+    auto at = [&](Term value, unsigned i, unsigned k) {
+      auto r = t.range(value, [&](Term x) -> std::optional<Terms::Bounds> {
+        if (x != ri && x != j)
+          return {};
+        unsigned n = x == ri ? i : k;
+        return Terms::Bounds{n, n, n, n};
+      });
+      assert(r && r->lo == r->hi);
+      return r->lo;
+    };
+    assert(at(read, 1, 2) == 1);
+    assert(at(read, 1, 1) == 20);
+    assert(at(value, 1, 0) == 6);
+    assert(at(value, 9, 0) == 40000);
+    assert(at(value, 1, 0) == 6);
+  }
+
   // Cached read hulls cannot change queries outside summary verification.
   t.setReadRanges(false);
   assert(!t.range(t.select(other, ri)));

@@ -476,6 +476,8 @@ public:
     using Edges = llvm::DenseMap<const void *,
                                 llvm::SmallVector<std::pair<const void *, bool>, 2>>;
     Edges unsignedEdges, signedEdges;
+    // Boolean facts that actually contributed an edge or an offset limit.
+    llvm::DenseSet<const void *> premises;
     // x + offset < y - distance, indexed by x and y. Check wrap at use.
     struct Limit {
       uint64_t offset, distance;
@@ -484,6 +486,7 @@ public:
   };
   // Read a Boolean fact by its term id, as persistent fact maps key it.
   void addOrderFact(OrderRelations &relations, const void *id, bool holds) const;
+  bool orderQuery(const Ref &condition) const;
   int orderTruth(const OrderRelations &relations, const Ref &condition, Known known = {}) const;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
@@ -493,6 +496,7 @@ public:
   // Comparisons fold by them.
   struct Range {
     uint64_t lo, hi, stride;
+    bool operator==(const Range &) const = default;
   };
   // Enable read abstraction while proving an array summary. Changing
   // modes invalidates range caches, whose answers depend on this choice.
@@ -787,6 +791,10 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // addressed hash-consing table) and nodes (id -> entry index, and
   // youngestDecision's answer plus one once asked, in the bucket's padding).
   std::deque<Entry> entries;
+  // Witness replay interleaves lookups with new reads. Index just the
+  // append-only prefix scanned so far, in the original observation order.
+  mutable size_t indexedEntries = 0;
+  mutable llvm::DenseMap<const void *, llvm::SmallVector<uint32_t, 1>> readEntries;
   std::vector<MemoBucket> memoBuckets;
   uint32_t memoCount = 0;
   struct Slot {
@@ -902,6 +910,14 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Possible values of a read through stores, array choices and a filled
   // base. An empty list means the range is unknown.
   using ReadValues = llvm::SmallVector<Ref, 8>;
+  // One complete selection over constant store indices, shared across
+  // repeated range queries only when the read's index ranges agree.
+  struct ReadSelection {
+    const Node *read;
+    llvm::SmallVector<std::optional<Range>, 2> index;
+    ReadValues values;
+  };
+  std::optional<ReadSelection> lastSelection;
   ReadValues selectValues(const Node &n, Known known);
 
   // rangeOf: range, with each term also narrowed to the bounds known gives it.
