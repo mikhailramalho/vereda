@@ -4176,6 +4176,11 @@ public:
     Frame frame = std::move(saved.frame);
     FunctionInfo &fi = info(*stack.back());
     if (saved.loop) {
+      // Only a restored checkpoint starts a new measurement span. A
+      // normal return through finishRegion completes the iteration and
+      // must include the work done in the caller and its callees.
+      auto &progress = frame.unrolled[saved.loop];
+      progress.instructionsAtHeader = progress.instructions;
       loop(frame, fi, saved.loop, saved.iteration);
       if (!pendingCall && (!stopped || !stopped->immediate))
         finishRegion(frame, fi, saved.loop->getParentLoop(), saved.loop->getHeader());
@@ -8528,10 +8533,6 @@ private:
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
         frame.unrolled[l].instructions = ownInstructions;
         frame.unrolled[l].storageAtEntry = retainedSize();
-        frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
-      } else if (i == start) {
-        // A resumed header starts a new observation span rather than
-        // crediting work from before suspension to this resumed span.
         frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
       } else if (frame.unrolled[l].extending || opts.inductionStorageStop) {
         auto &progress = frame.unrolled[l];
