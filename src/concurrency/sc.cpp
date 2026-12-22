@@ -3,6 +3,7 @@
 #include "util/unsupported.h"
 #include <algorithm>
 #include <bit>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -58,7 +59,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // The rank of step i in its chain is i plus the number of preceding
   // foreign steps. These gaps never decrease, and any such gaps give strict
   // program order. Without sections each thread has a single slot.
-  struct Clock { Term time; size_t slot; };
+  struct Clock { size_t first, slot; };
   struct Chain {
     std::vector<Clock> clocks;
     size_t steps = 0, longest = 0;
@@ -70,7 +71,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (clocks.size() <= e.thread)
       clocks.resize(e.thread + 1);
     auto &chain = clocks[e.thread];
-    if (!chain.clocks.empty() && chain.clocks.back().time == e.clock) continue;
+    if (!chain.clocks.empty() && events[chain.clocks.back().first].clock == e.clock) continue;
     while (section < ledger.sections.size() && ledger.sections[section].last < i)
       ++section;
     size_t slot = 0;
@@ -81,7 +82,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       ++count;
     }
     chain.longest = std::max(chain.longest, slot + 1);
-    chain.clocks.push_back({e.clock, slot});
+    chain.clocks.push_back({i, slot});
   }
   size_t slots = 0;
   for (const auto &chain : clocks) slots += chain.longest;
@@ -91,12 +92,13 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // Zero denotes initialization and UINT64_MAX denotes the final state.
   if (clockBits >= 64)
     throw Unsupported("SC clock too wide for slot and rank");
+  std::vector<Term> rankOf(events.size()), clockOf(events.size());
   size_t index = 0, base = 0;
   for (const auto &chain : clocks) {
     size_t foreign = count - chain.steps, ordinal = 0;
     unsigned bits = std::bit_width(foreign);
     Term previous, rank;
-    for (auto [time, slot] : chain.clocks) {
+    for (auto [first, slot] : chain.clocks) {
       if (!slot) {
         Term gap = bits ? t.symbol("sc_gap_" + std::to_string(index++), t.solver().mkBVSort(bits))
                         : t.bv(0, rankBits);
@@ -107,63 +109,127 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         rank = t.add(t.bv(++ordinal, rankBits), offset);
       }
       Term clock = slotBits ? t.concat(rank, t.bv(base + slot, slotBits)) : rank;
-      t.addConstraint(t.eq(time, t.zext(clock, 64 - clockBits)));
+      rankOf[first] = rank;
+      clockOf[first] = clock;
+      t.addConstraint(t.eq(events[first].clock, t.zext(clock, 64 - clockBits)));
     }
     base += chain.longest;
     if (bits && previous)
       t.addConstraint(t.ule(previous, t.bv(foreign, bits)));
   }
-  // Event definitions above keep their public 64-bit clocks exact, including
-  // uses outside SC with initialization/final-state sentinels. Only compare
-  // clocks at the width proved sufficient by those definitions.
-  auto clock = [&](Term time) { return t.extract(time, clockBits - 1, 0); };
-  // For events of different threads, slot ranges decide whether equal
-  // ranks satisfy strict clock order. A symbolic source still needs every bit.
-  auto precedes = [&](const Event &a, const Event &b) {
-    Term x = t.extract(a.clock, clockBits - 1, slotBits);
-    Term y = t.extract(b.clock, clockBits - 1, slotBits);
-    return a.thread < b.thread ? t.ule(x, y) : t.ult(x, y);
+  // Keep the public 64-bit clock definitions for prefix checks and replay.
+  // SC uses the narrow terms directly, shared by every byte of an instruction.
+  std::vector<size_t> firstOf(clocks.size());
+  for (size_t i = 0; i < events.size(); ++i) {
+    auto &first = firstOf[events[i].thread];
+    if (rankOf[i])
+      first = i;
+    else {
+      rankOf[i] = rankOf[first];
+      clockOf[i] = clockOf[first];
+    }
+  }
+  auto precedes = [&](size_t a, size_t b) {
+    // Slot ranges break rank ties between threads. Within a collapsed
+    // section the slots of a single thread can also differ.
+    if (events[a].thread == events[b].thread)
+      return t.ult(clockOf[a], clockOf[b]);
+    return events[a].thread < events[b].thread ? t.ule(rankOf[a], rankOf[b])
+                                               : t.ult(rankOf[a], rankOf[b]);
   };
   std::vector<std::vector<Events::Edge>> incoming(clocks.size());
+  std::vector<size_t> representative(events.size(), events.size());
   for (auto edge : ledger.edges) {
     const auto &a = events[edge.from], &b = events[edge.to];
     if (!edge.guard) edge.guard = b.guard;
     require(edge.guard, a.guard);
-    require(edge.guard, precedes(a, b));
+    require(edge.guard, precedes(edge.from, edge.to));
     incoming[b.thread].push_back(edge);
+    representative[edge.to] = edge.to;
   }
-  // Each entry is the last clock of another thread known to precede
-  // this event whenever it runs. Walk back over guarded lifecycle edges.
-  // Reaching the source proves its guard, so another edge can be taken
-  // even across a join followed by a new create. A skipped join proves
-  // nothing, regardless of its position in program order.
-  using Prefix = std::unordered_map<unsigned, size_t>;
-  std::unordered_map<size_t, Prefix> prefixes;
-  auto past = [&](size_t i) -> const Prefix & {
-    auto [it, fresh] = prefixes.try_emplace(i);
-    auto &prefix = it->second;
-    if (!fresh) return prefix;
-    std::vector<size_t> todo{i};
-    while (!todo.empty()) {
-      size_t j = todo.back();
-      todo.pop_back();
-      for (const auto &edge : incoming[events[j].thread]) {
-        if (edge.to > j || !t.entails(events[j].guard, edge.guard)) continue;
-        unsigned thread = events[edge.from].thread;
-        auto [pos, added] = prefix.try_emplace(thread, edge.from);
-        if (!added && pos->second >= edge.from) continue;
-        pos->second = edge.from;
-        todo.push_back(edge.from);
-      }
+  // A prefix is valid under the destination guard. Two successive
+  // events of one thread share it if their guards agree and no incoming
+  // lifecycle edge intervenes. A join marker alone does not prove success.
+  std::vector<size_t> previous(clocks.size(), events.size());
+  std::vector<size_t> parent(events.size(), events.size());
+  for (auto &edges : incoming)
+    std::sort(edges.begin(), edges.end(), [](const auto &a, const auto &b) { return a.to < b.to; });
+  for (size_t i = 0; i < events.size(); ++i) {
+    auto &prev = previous[events[i].thread];
+    if (prev == events.size() || events[prev].guard != events[i].guard)
+      prev = i;
+    else if (representative[i] == i) {
+      // The guard did not change. Extend the preceding prefix with
+      // only the newly arrived edges, even across a long join chain.
+      parent[i] = prev;
+      prev = i;
     }
-    return prefix;
+    representative[i] = prev;
+  }
+  // Exclusive upper bounds allow event zero as a predecessor. Grow
+  // only through the highest thread actually present in the prefix.
+  struct Prefix {
+    llvm::SmallVector<size_t, 4> end;
+    size_t limit(unsigned thread) const { return thread < end.size() ? end[thread] : 0; }
+    void include(unsigned thread, size_t index) {
+      if (thread >= end.size()) end.resize(thread + 1);
+      end[thread] = std::max(end[thread], index + 1);
+    }
+    void merge(const Prefix &other) {
+      if (end.size() < other.end.size()) end.resize(other.end.size());
+      for (size_t i = 0; i < other.end.size(); ++i)
+        end[i] = std::max(end[i], other.end[i]);
+    }
+  };
+  std::vector<std::unique_ptr<Prefix>> prefixes(events.size());
+  auto past = [&](size_t i) -> const Prefix & {
+    size_t root = representative[i];
+    if (prefixes[root]) return *prefixes[root];
+    // An applicable edge forces both the source clock and its guard.
+    // Finish that source's prefix once before merging it. A cycle can
+    // only be reached under an infeasible guard (strict clock order).
+    struct Frame { size_t event, next; };
+    llvm::SmallVector<Frame, 8> todo;
+    auto push = [&](size_t j) {
+      prefixes[j] = std::make_unique<Prefix>();
+      const auto &edges = incoming[events[j].thread];
+      auto end = std::upper_bound(edges.begin(), edges.end(), j,
+                                  [](size_t i, const auto &e) { return i < e.to; });
+      todo.push_back({j, size_t(end - edges.begin())});
+    };
+    push(root);
+    while (!todo.empty()) {
+      auto &[j, next] = todo.back();
+      const auto &edges = incoming[events[j].thread];
+      if (!next || (parent[j] != events.size() && edges[next - 1].to <= parent[j])) {
+        if (parent[j] != events.size()) {
+          if (!prefixes[parent[j]]) {
+            push(parent[j]);
+            continue;
+          }
+          prefixes[j]->merge(*prefixes[parent[j]]);
+        }
+        todo.pop_back();
+        continue;
+      }
+      const auto &edge = edges[next - 1];
+      if (t.entails(events[j].guard, edge.guard)) {
+        size_t source = representative[edge.from];
+        if (!prefixes[source]) {
+          push(source);
+          continue;
+        }
+        prefixes[j]->include(events[edge.from].thread, edge.from);
+        prefixes[j]->merge(*prefixes[source]);
+      }
+      --next;
+    }
+    return *prefixes[root];
   };
   auto ordered = [&](size_t a, size_t b) {
     if (events[a].thread == events[b].thread)
       return a < b && events[a].clock != events[b].clock;
-    const auto &prefix = past(b);
-    auto pos = prefix.find(events[a].thread);
-    return pos != prefix.end() && a <= pos->second;
+    return a < past(b).limit(events[a].thread);
   };
   // A balanced outer begin excludes every other thread until its first
   // enabled outer end. An open prefix has no such end and keeps excluding
@@ -203,10 +269,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       bool earlier = ordered(*it, i);
       if (region.kind == Event::AtomicEnd)
         closed = t.lor(closed, earlier ? region.guard
-                                      : t.land(region.guard, precedes(region, e)));
+                                      : t.land(region.guard, precedes(*it, i)));
       else
         require(t.land(region.guard, e.guard),
-                earlier ? closed : t.lor(precedes(e, region), closed));
+                earlier ? closed : t.lor(precedes(i, *it), closed));
     }
   }
   auto alias = [&](const Event &a, const Event &b) {
@@ -217,10 +283,11 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // symbolic address puts all bytes in one conservative alias class. Opaque
   // synchronization identities always use their own exact namespace.
   struct Cell {
-    std::vector<size_t> accesses;
+    std::vector<size_t> writes;
+    size_t first = SIZE_MAX, last = 0, reads = 0;
     bool shared = false;
     Term written, value, common;
-    size_t stores = 0;
+    bool uniform = true;
   };
   std::unordered_map<const void *, Cell> memory, sync;
   std::vector<Cell *> cells(events.size());
@@ -232,24 +299,28 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (e.kind != Event::Read && e.kind != Event::Write && e.kind != Event::RMW && e.kind != Event::AtomicGate)
       continue;
     auto &cell = cellFor(e);
-    if (cell.accesses.empty())
+    if (cell.first == SIZE_MAX) {
+      cell.first = i;
       cell.shared = e.memory && !concrete;
-    else {
-      const auto &first = events[cell.accesses.front()];
+    } else {
+      const auto &first = events[cell.first];
+      if (e.memory && (e.width != first.width || e.object.width() != first.object.width()))
+        cell.uniform = false;
       // Events at the same instruction clock cannot forward to each other.
       if (first.thread != e.thread || first.width != e.width ||
-          events[cell.accesses.back()].clock == e.clock)
+          events[cell.last].clock == e.clock)
         cell.shared = true;
     }
     if (e.kind == Event::Write || e.kind == Event::RMW) {
-      if (!cell.stores)
+      if (cell.writes.empty())
         cell.common = e.value;
       else if (cell.common != e.value)
         cell.common = {};
-      ++cell.stores;
+      cell.writes.push_back(i);
     }
+    if (e.kind != Event::Write) ++cell.reads;
     cells[i] = &cell;
-    cell.accesses.push_back(i);
+    cell.last = i;
   }
   // A large symbolic byte class can require a comparison and a value
   // match for every read/write pair. Instead, keep each writer's memory
@@ -266,32 +337,26 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   const Cell *history = nullptr;
   size_t pairs = 0;
   for (size_t i = 0; !concrete && i < events.size(); ++i) {
-    if (!cells[i] || !events[i].memory || cells[i]->accesses.front() != i) continue;
+    if (!cells[i] || !events[i].memory || cells[i]->first != i) continue;
     const auto &cell = *cells[i];
-    const auto &first = events[i];
     constexpr size_t MaxPairs = 65536;
-    size_t reads = 0;
-    for (size_t j : cell.accesses)
-      reads += events[j].kind != Event::Write;
-    if (reads && !cell.common && cell.stores > MaxPairs / reads && cell.stores * reads > pairs &&
-        std::all_of(cell.accesses.begin(), cell.accesses.end(), [&](size_t j) {
-          return events[j].width == first.width && events[j].object.width() == first.object.width();
-        })) {
+    size_t reads = cell.reads, writes = cell.writes.size();
+    if (reads && !cell.common && cell.uniform && writes > MaxPairs / reads &&
+        writes * reads > pairs) {
       history = &cell;
-      pairs = cell.stores * reads;
+      pairs = writes * reads;
     }
   }
   if (history) {
-    const auto &first = events[history->accesses.front()];
+    const auto &first = events[history->first];
     histories.resize(clocks.size());
     empty = t.constArray(t.solver().mkBVSort(first.object.width()),
                          t.bv(0, clockBits + first.width));
-    for (size_t i : history->accesses) {
+    for (size_t i : history->writes) {
       const auto &w = events[i];
-      if (w.kind != Event::Write && w.kind != Event::RMW) continue;
       auto &h = histories[w.thread];
       Term before = h.empty() ? empty : h.back().state;
-      Term entry = t.concat(clock(w.clock), w.value);
+      Term entry = t.concat(clockOf[i], w.value);
       Term after = t.ite(w.guard, t.store(before, w.object, entry), before);
       if (!h.empty() && events[h.back().index].clock == w.clock)
         h.back().state = after;
@@ -360,7 +425,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
           }
         } else {
           for (const auto &[j, state] : h)
-            available = t.ite(precedes(events[j], r), state, available);
+            available = t.ite(precedes(j, i), state, available);
         }
         if (available == empty) continue;
         Term candidate = t.select(available, r.object);
@@ -375,7 +440,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // When every store agrees, only the existence of a preceding store
     // matters. A read with no such store must still match initialization.
     // In particular an uninitialized cell cannot supply an arbitrary value.
-    if (cell.stores > 1 && cell.common && cell.common.width() == r.width) {
+    if (cell.writes.size() > 1 && cell.common && cell.common.width() == r.width) {
       Term initial = r.initialValue ? matches(r.initialValue) : t.boolean(false);
       if (!r.memory)
         if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
@@ -387,13 +452,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         continue;
       }
       Term written = t.boolean(false);
-      for (size_t j : cell.accesses) {
+      for (size_t j : cell.writes) {
         const auto &w = events[j];
-        if (w.kind != Event::Write && w.kind != Event::RMW) continue;
         bool local = w.thread == r.thread;
-        if (local && (j >= i || w.clock == r.clock)) continue;
+        if (local ? (j >= i || w.clock == r.clock) : ordered(i, j)) continue;
         Term enabled = t.land(w.guard, alias(r, w));
-        written = t.lor(written, local ? enabled : t.land(enabled, precedes(w, r)));
+        written = t.lor(written, ordered(j, i) ? enabled : t.land(enabled, precedes(j, i)));
       }
       require(r.guard, t.ite(written, matches(cell.common), initial));
       continue;
@@ -403,19 +467,17 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // that thread, and all writes in the store's own prefix, are necessarily
     // overwritten.
     Prefix last, overwritten;
-    if (!ledger.edges.empty() && cell.stores > 0) {
-      for (size_t j : cell.accesses) {
+    if (!ledger.edges.empty() && !cell.writes.empty()) {
+      for (size_t j : cell.writes) {
         const auto &w = events[j];
-        if ((w.kind != Event::Write && w.kind != Event::RMW) ||
-            !t.isTrue(alias(r, w)) || !ordered(j, i)) continue;
+        if (!t.isTrue(alias(r, w)) || !ordered(j, i)) continue;
         if (t.entails(r.guard, w.guard) ||
             (w.thread != r.thread &&
-             t.entails(events[past(i).at(w.thread)].guard, w.guard)))
-          last[w.thread] = j;
+             t.entails(events[past(i).limit(w.thread) - 1].guard, w.guard)))
+          last.include(w.thread, j);
       }
-      for (auto [thread, j] : last)
-        for (auto [other, index] : past(j))
-          overwritten[other] = std::max(overwritten[other], index);
+      for (size_t end : last.end)
+        if (end) overwritten.merge(past(end - 1));
     }
     // Collect the stores that can source this read, as the choices below
     // do. When program and lifecycle order put all of them before the read,
@@ -423,15 +485,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // the initial value, without a source clock. Stores of one instruction
     // share a clock; their order does not matter if their bytes differ.
     llvm::SmallVector<size_t, 8> sources, local;
-    for (size_t j : cell.accesses) {
+    for (size_t j : cell.writes) {
       const auto &w = events[j];
-      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(w.guard) ||
-          t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(w.guard) || t.isFalse(alias(r, w)))
         continue;
       bool same = w.thread == r.thread;
       if (same ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
-      if (auto it = last.find(w.thread); it != last.end() && ordered(j, it->second)) continue;
-      if (auto it = overwritten.find(w.thread); it != overwritten.end() && j <= it->second)
+      if (size_t end = last.limit(w.thread); end && ordered(j, end - 1)) continue;
+      if (j < overwritten.limit(w.thread))
         continue;
       (same ? local : sources).push_back(j);
     }
@@ -481,24 +542,22 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         endIdx = std::lower_bound(ends->begin(), ends->end(), i) - ends->begin();
       }
     }
-    for (size_t k = cell.accesses.size(); k-- > 0;) {
-      size_t j = cell.accesses[k];
+    for (size_t k = cell.writes.size(); k-- > 0;) {
+      size_t j = cell.writes[k];
       while (ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
         endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
       const auto &w = events[j];
-      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(alias(r, w)))
         continue;
       // Program order excludes future local sources. Of the preceding local
       // writes, only the last enabled aliasing one can source the read or supply the
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
       if (local ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
-      // laterLocal already masks older stores by this reader. Keep those
-      // guards and the ordinary clock comparison on surviving foreign
-      // stores, which avoids disturbing the solver on create-only inputs.
-      if (auto it = last.find(w.thread); !local && it != last.end() && ordered(j, it->second))
+      // laterLocal already masks older stores by this reader.
+      if (size_t end = last.limit(w.thread); !local && end && ordered(j, end - 1))
         continue;
-      if (auto it = overwritten.find(w.thread); it != overwritten.end() && j <= it->second)
+      if (j < overwritten.limit(w.thread))
         continue;
       Term enabled = t.land(w.guard, alias(r, w));
       if (local) {
@@ -511,12 +570,13 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         require(t.land(r.guard, t.land(enabled,
                     t.land(inside[j], t.lnot(endedAfter)))), matches(w.value));
       }
-      choices = t.lor(choices, t.land(enabled, t.land(t.eq(source, clock(w.clock)),
+      choices = t.lor(choices, t.land(enabled, t.land(t.eq(source, clockOf[j]),
                                                      matches(w.value))));
       // No intervening write: every write preceding r is no later than its
       // source. This avoids cubic read/source/other-write enumeration.
-      require(t.land(r.guard, t.land(enabled, local ? t.boolean(true) : precedes(w, r))),
-              t.ule(clock(w.clock), source));
+      // Lifecycle order is conditional on r.guard, retained here.
+      Term prior = ordered(j, i) ? enabled : t.land(enabled, precedes(j, i));
+      require(t.land(r.guard, prior), t.ule(clockOf[j], source));
     }
     if (r.initialValue)
       choices = t.lor(choices, t.land(t.lnot(laterLocal),
@@ -527,7 +587,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
           if (init->width == r.width)
             choices = t.lor(choices, t.land(t.lnot(laterLocal),
                 t.land(t.eq(source, t.bv(0, clockBits)), matches(init->value))));
-    require(r.guard, t.land(choices, t.ult(source, clock(r.clock))));
+    require(r.guard, t.land(choices, t.ult(source, clockOf[i])));
   }
   // Rank compression above preserves every order. No round or context cap.
   return ScheduleCoverage::Complete;
