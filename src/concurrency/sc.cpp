@@ -335,8 +335,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term state;
   };
   // A pair of concrete addresses folds immediately. Estimate the remaining
-  // address comparisons against one store per byte and, per read, one
-  // prefix choice per writing instruction and one select per writer.
+  // address comparisons against the snapshot terms built below, including
+  // one prefix choice per writing instruction for each read.
   // Charge local prefixes too as a conservative upper bound. Prefer the
   // region with the largest saving in symbolic operations.
   std::vector<std::vector<Snapshot>> histories;
@@ -360,7 +360,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     size_t pairs = cell.symbolicReads * cell.writes.size() +
                    (cell.reads - cell.symbolicReads) * symbolicWrites;
-    size_t cost = cell.writes.size() + cell.reads * (snapshots + lastClock.size());
+    // Each write concatenates the stamp, stores the byte and guards the
+    // result. Each writer lookup selects, extracts the stamp and value,
+    // compares stamps and updates both the match and the latest stamp.
+    constexpr size_t writeTerms = 3, lookupTerms = 6;
+    size_t cost = writeTerms * cell.writes.size() +
+                  cell.reads * (snapshots + lookupTerms * lastClock.size());
     if (pairs > cost && pairs - cost > saving) {
       history = &cell;
       saving = pairs - cost;

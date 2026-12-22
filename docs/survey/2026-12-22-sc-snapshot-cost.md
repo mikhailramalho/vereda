@@ -5,20 +5,43 @@ equality folds immediately. On a single byte region for safe000_rmo,
 529 reads and 156 writes cross the old limit with 82,524 pairs. Only four
 reads and no writes use symbolic addresses. That leaves 624 comparisons
 against 156 stores and 529 reads over 69 clock runs in four histories
-(38,773 estimated operations). The array prefixes cost far more than the
+(49,665 estimated operations). The array prefixes cost far more than the
 address comparisons they replace.
 
 Count pairs with at least one symbolic address once. For snapshots charge
-one store per write, one prefix choice per writer clock run per read and
-one select per writing thread per read. Adjacent writes sharing the same
+three terms per write (concatenate, store, guard), one prefix choice per
+writer clock run per read and six terms per writer lookup (select, two
+extracts, comparison and two updates). Adjacent writes sharing the same
 clock in a thread share a snapshot. This overcounts local prefixes and
 does not predict simplifications from guards or ordering. Use the eligible
 region with the greatest positive saving, preserving the single history
 region and both read-from encodings.
 
+## Accounting for stamp handling
+
+The first version counted only stores, prefix choices and selects.
+Bench on PR #2417 showed that this sent even a single sequenced writer
+through array snapshots. In sc_sequenced_reads there are 784 symbolic
+pairs, seven clock runs and 56 reads of 28 writes. The full estimate is
+812 terms. On thread_handle_guarded_array at 64 bits four writers with
+eight clock runs give 4,496 terms against 4,288 pairs. Both use the
+existing direct encoding again. No cutoff or measured timing enters
+the choice.
+
+Local user CPU seconds on each RUN, all successful. Concurrent jobs
+on the host varied in speed. The first patch column reproduces the
+bench failures. Main and the revision were run together.
+
+| Case | Main | First patch | Revision |
+|---|---:|---:|---:|
+| thread_handle_guarded_array 64 | 7.51 | 28.89 | 6.11 |
+| thread_handle_guarded_array 32 | 4.42 | 10.88 | 3.12 |
+| sc_sequenced_reads 32 | 5.78 | 5.35 | 4.44 |
+| sc_sequenced_reads 64 | 9.07 | 10.00 | 9.49 |
+
 ## WMM
 
-Release, LLVM 23.1.6, base 3b9d8f354. Run the following from the tree with
+The table records the initial selector experiment. Release, LLVM 23.1.6, base 3b9d8f354. Run the following from the tree with
 VEREDA_TRACE_QUERIES=1 and each binary, substituting the property and stem.
 M is valid-memsafety, O is no-overflow and R is unreach-call.
 
@@ -68,7 +91,7 @@ Run `./vereda --max-k-step 4` on pthread-complex/workstealqueue_mutex-{1,2}.c
 at the default 64 bits with the same clang under
 `timeout -k 2 60 prlimit --as=3500000000 --`. Both classes have 232
 symbolic reads among 1,160 reads and 88 symbolic writes among 720 writes.
-That gives 248,704 pairs against 114,400 snapshot operations
+That gives 248,704 pairs against 133,240 snapshot operations
 (95 clock runs and three writers). Both versions reach base query 34
 and time out. Peak KiB for main and patch were 1,141,796 and 1,141,168
 on queue 1, 1,267,512 and 1,275,612 on queue 2. Disabling histories
@@ -87,5 +110,11 @@ exercising direct and snapshot encodings. CTest with
 `-R "sc_|race|thread|mutex|pthread|atomic" -j6` selected 1,576 tests.
 There were 219 skips and no failures. Both sc_clock_ranks and sc_native
 passed.
+
+With the revised term counts the first three WMM cases took 40.55,
+46.66 and 52.66 seconds. The single-region diagnostic took 29.65,
+52.97 and 54.87 seconds with the same verdicts. Both queues again
+reached query 34 at the 60 s limit, with peaks of 1,079,112 and
+1,266,720 KiB. The expanded sc_clock_ranks passed again.
 
 Follow-up issues: none.
