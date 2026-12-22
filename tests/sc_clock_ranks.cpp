@@ -368,6 +368,39 @@ int main() {
   } while (std::next_permutation(order.begin(), order.end()));
   assert(schedules == 6);
 
+  // A skipped join permits the store to precede the worker. Once the
+  // worker starts, either enabled byte excludes a store inside the region,
+  // even if an earlier byte at the same clock has a different guard.
+  for (bool joined : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    auto start = clock(0), finish = clock(1), put = clock(3);
+    auto yes = t.boolean(true), byte = t.bv(1, 8);
+    auto a = t.symbol("a", s.mkBoolSort()), b = t.symbol("b", s.mkBoolSort());
+    auto addr = t.symbol("addr", s.mkBVSort(64));
+    ledger.events = {
+        {Event::AtomicBegin, 0, 0, yes, start},
+        {Event::AtomicEnd, 0, 1, yes, finish},
+        {Event::Join, 1, 2, yes, clock(2)},
+        {Event::Write, 1, 3, a, put, addr, byte, 8, 0, true},
+        {Event::Write, 1, 4, b, put, t.bv(2, 64), byte, 8, 0, true},
+        {Event::Write, 1, 5, b, put, t.bv(3, 64), byte, 8, 0, true}};
+    ledger.edges = {{1, 2, t.boolean(joined)}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto check = [&](encode::Term condition) {
+      return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+    };
+    auto inside = t.land(t.ult(start, put), t.ult(put, finish));
+    assert(check(t.land(inside, t.lor(a, b))) == camada::CheckResult::UNSAT);
+    assert(check(inside) == (joined ? camada::CheckResult::UNSAT
+                                   : camada::CheckResult::SAT));
+    assert(check(t.land(t.ult(finish, put), t.land(a, b))) == camada::CheckResult::SAT);
+  }
+
   // Two alternative outer ends model branch-specific exits. Either one may
   // close the region, or neither may execute in a stopped prefix. Enumerate
   // all relative orders, including placement of the disabled instructions.
