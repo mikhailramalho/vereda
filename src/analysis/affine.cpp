@@ -10,6 +10,7 @@
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -38,41 +39,54 @@ using namespace integer_rows;
 
 using Row = std::vector<APInt>;
 Row zero(unsigned n) { return Row(n, APInt(2, 0)); }
-using SparseRow = std::map<unsigned, APInt>;
+// Store only nonzero coefficients, ordered by increasing column.
+using SparseRow = SmallVector<std::pair<unsigned, APInt>, 4>;
+auto column(auto &r, unsigned j) {
+  return llvm::lower_bound(r, j, [](const auto &entry, unsigned col) { return entry.first < col; });
+}
 const APInt &rowValue(const SparseRow &r, unsigned j) {
   static const APInt zero(2, 0);
-  auto it = r.find(j);
-  return it == r.end() ? zero : it->second;
+  auto it = column(r, j);
+  return it == r.end() || it->first != j ? zero : it->second;
 }
 void setRowValue(SparseRow &r, unsigned j, APInt value) {
-  if (value.isZero())
-    r.erase(j);
+  auto it = column(r, j);
+  if (it == r.end() || it->first != j) {
+    if (!value.isZero())
+      r.insert(it, {j, std::move(value)});
+  } else if (value.isZero())
+    r.erase(it);
   else
-    r.insert_or_assign(j, std::move(value));
+    it->second = std::move(value);
 }
 void normalize(SparseRow &r) {
-  Row coefficients;
-  coefficients.reserve(r.size());
-  for (const auto &[j, value] : r)
-    coefficients.push_back(value);
-  primitive(coefficients);
-  auto it = r.begin();
-  for (auto &value : coefficients)
-    (it++)->second = std::move(value);
+  primitive(llvm::map_range(r, [](auto &entry) -> APInt & { return entry.second; }));
 }
-unsigned pivot(const SparseRow &r) { return r.begin()->first; }
+unsigned pivot(const SparseRow &r) { return r.front().first; }
 void eliminate(SparseRow &a, const SparseRow &b, unsigned p) {
-  auto found = a.find(p);
-  if (found == a.end())
+  const APInt &k = rowValue(a, p);
+  if (k.isZero())
     return;
-  APInt k = found->second;
-  const APInt &scale = b.at(p);
-  if (!scale.isOne())
-    for (auto &[j, value] : a)
-      value = product(value, scale);
-  for (const auto &[j, value] : b)
-    setRowValue(a, j, sum(rowValue(a, j), negative(product(value, k))));
-  normalize(a);
+  const APInt &scale = b.front().second;
+  SparseRow result;
+  auto i = a.begin();
+  for (const auto &[j, value] : b) {
+    while (i != a.end() && i->first < j) {
+      result.emplace_back(i->first, scale.isOne() ? i->second : product(i->second, scale));
+      ++i;
+    }
+    APInt v = negative(product(value, k));
+    if (i != a.end() && i->first == j) {
+      v = sum(scale.isOne() ? i->second : product(i->second, scale), v);
+      ++i;
+    }
+    if (!v.isZero())
+      result.emplace_back(j, std::move(v));
+  }
+  for (; i != a.end(); ++i)
+    result.emplace_back(i->first, scale.isOne() ? i->second : product(i->second, scale));
+  normalize(result);
+  a = std::move(result);
 }
 // Homogeneous span: points have last coordinate one, directions zero.
 // Empty is bottom. Join is the exact rational affine hull, with no widening.
@@ -92,7 +106,7 @@ struct Space {
     SparseRow sparse;
     for (unsigned j = 0; j < r.size(); ++j)
       if (!r[j].isZero())
-        sparse.emplace(j, std::move(r[j]));
+        sparse.emplace_back(j, std::move(r[j]));
     return insert(std::move(sparse));
   }
   bool insert(SparseRow r) {
@@ -107,9 +121,9 @@ struct Space {
         value = negative(value);
     for (SparseRow &b : rows)
       eliminate(b, r, p);
-    rows.push_back(std::move(r));
-    llvm::sort(rows,
-               [](const SparseRow &a, const SparseRow &b) { return pivot(a) < pivot(b); });
+    auto pos = llvm::lower_bound(rows, p,
+                                 [](const SparseRow &a, unsigned col) { return pivot(a) < col; });
+    rows.insert(pos, std::move(r));
     return true;
   }
   bool join(const Space &other) {
@@ -713,9 +727,10 @@ struct Hull {
   }
   void projectHeader(Space &s) const {
     for (SparseRow &r : s.rows) {
-      auto it = r.lower_bound(externalEnd);
-      while (it != r.end() && it->first < values.size())
-        it = r.erase(it);
+      auto first = column(r, externalEnd), end = column(r, values.size());
+      // SmallVector erases by moving the tail. APInt forbids self-move.
+      if (first != end)
+        r.erase(first, end);
     }
     s.reduced = false;
   }

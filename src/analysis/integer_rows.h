@@ -27,7 +27,7 @@ inline APInt sum(const APInt &a, const APInt &b) {
   unsigned w = std::max(a.getBitWidth(), b.getBitWidth()) + 1;
   return compact(a.sext(w) + b.sext(w));
 }
-inline void primitive(std::vector<APInt> &row) {
+template <class Range> void primitive(Range &&row) {
   unsigned w = 2;
   for (const APInt &x : row)
     w = std::max(w, x.getBitWidth() + 1);
