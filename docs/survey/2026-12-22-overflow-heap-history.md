@@ -89,4 +89,27 @@ passes, 11 skips and no failures in 138.96 seconds. The regression from
 #2424 still requires FALSE_OVERFLOW at both widths. Its earlier expected
 refusal for a covered historical observation is now forbidden.
 
+## Checking the prefix before the consumer
+
+The first CI bench on 7120ee25d found only one regression, the new
+64-bit prefix-cut control. Both binaries spent 0.07 seconds solving
+the base. The step checked the consumer's shift before the prefix cut.
+A failed candidate then triggered another shift query on the partial
+heap. The prefix already had an open back edge.
+
+When a sequential overflow step has neither abstract nor concrete
+inner cuts, test its mandatory loop cuts before its properties.
+An open cut leaves this attempt inconclusive. A closed cut still goes
+through the full verification path. No base query or safety check is
+removed from any successful proof. Inner cuts retain the usual order
+because a transition can refine them.
+
+Three interleaved tests/run.py runs per binary at the fixture's own
+flags gave median process wall times of 0.49 seconds on 02647e069,
+2.40 on 7120ee25d and 0.54 after ordering the cuts first. The first
+fixed run took 1.39 seconds. Peak RSS fell from about 123 to 62 MiB.
+All runs remained UNKNOWN. All 113 targeted history and overflow
+registrations passed, and all 14 historical gains and 44 controls
+remained TRUE.
+
 Follow-up issues: none.

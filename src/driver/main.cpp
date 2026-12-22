@@ -1204,6 +1204,22 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                 refuted.push_back(n);
         };
         if (abstractInner.empty()) {
+          // An unrolled allocating prefix must close before its consumer
+          // can prove anything. Test these mandatory cuts before solving
+          // properties over the partial heap. Inner cuts are different:
+          // they may still be replaced by a transition below.
+          if (header && property == Property::NoOverflow && state.innerCuts.empty())
+            for (const auto &cut : state.checks) {
+              if (!cut.boundCut || !cut.loopHeader || state.terms.isFalse(cut.violated))
+                continue;
+              vereda::checks::Checks selected{cut};
+              auto prefix = vereda::solver::decide(state.terms, selected, false, false, observe);
+              if (prefix.kind != vereda::solver::Verdict::Safe) {
+                if (prefix.check)
+                  prefix.check = &cut;
+                return prefix;
+              }
+            }
           // Even unchecked hypotheses strengthen the step. If an ordinary
           // property still fails under all of them, no subset can exclude
           // that counterexample. Checking their entry and preservation first
