@@ -2358,9 +2358,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     return false;
   }
   {
-    // Byte provenance is still needed for heap edges and call havoc. For
-    // declared variables, read only source-level pointer slots from this
-    // snapshot, so memcpy into character storage cannot create a root.
+    // For declared variables, read source-level pointer slots from this
+    // snapshot, and other words only where every byte keeps one heap
+    // object's provenance (#2428).
     State snapshot = st;
     // The scan does not execute instructions or change context or facts.
     // Its local memo bypasses even certificate validation for repeated bytes.
@@ -2377,19 +2377,20 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (found == to.end() || found->second.empty())
         continue; // no byte points anywhere, so no slot does
       auto &edges = found->second;
-      if (!hasRootPointers(obj.rootType, obj.rootDebugType)) {
-        edges.clear();
-        continue;
-      }
       const APInt *size = t.constant(obj.size);
       if (!size)
         throw Unsupported("memtrack root with a symbolic storage extent");
+      SmallVector<uint64_t, 4> targets;
+      for (const auto &[x, cond] : edges)
+        if (x < objects.size() && objects[x].kind == Kind::Heap)
+          targets.push_back(x);
       edges.clear();
+      uint64_t n = ptrBits / 8;
       DenseSet<uint64_t> seen;
       pointerSlots(obj.rootType, obj.rootDebugType, dl, 0, size->getZExtValue(),
                    [&](uint64_t off) {
         if (!seen.insert(off).second || off > size->getZExtValue() ||
-            ptrBits / 8 > size->getZExtValue() - off)
+            n > size->getZExtValue() - off)
           return;
         llvm::DenseMap<const void *, Term> heapSelectors;
         llvm::SaveAndRestore selectorScope(slotHeapSelectors, &heapSelectors);
@@ -2405,6 +2406,28 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
               it->second = t.lor(it->second, cond);
           }
       });
+      // As LeakSanitizer, any other aligned word of the root holds a
+      // pointer when its bytes rebuild one: every byte has that pointer's
+      // provenance, whatever the declared type of the storage.
+      uint64_t step = dl.getPointerABIAlignment(0).value();
+      for (uint64_t off = 0; !targets.empty() && n <= size->getZExtValue() - off; off += step) {
+        if (seen.contains(off))
+          continue;
+        SmallVector<Term, 8> provs;
+        for (uint64_t i = 0; i < n; ++i)
+          provs.push_back(
+              readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits))).prov);
+        for (uint64_t x : targets) {
+          Term cond = t.boolean(true);
+          for (Term prov : provs)
+            cond = t.land(cond, t.eq(prov, t.bv(x, ObjBits)));
+          if (t.isFalse(cond))
+            continue;
+          auto [it, inserted] = edges.try_emplace(x, cond);
+          if (!inserted)
+            it->second = t.lor(it->second, cond);
+        }
+      }
     }
   }
   auto live = [&](uint64_t o) {
