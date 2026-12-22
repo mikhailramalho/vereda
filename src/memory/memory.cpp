@@ -447,6 +447,14 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   end = t.ite(high, past, end);
 }
 
+void Memory::markPossiblyFreed(uint64_t id) {
+  // A possibly freed start no longer wins at a shared boundary.
+  if (!objects[id].possiblyFreed) {
+    objects[id].possiblyFreed = true;
+    addressScans.clear();
+  }
+}
+
 void Memory::ensureLayout(uint64_t id) {
   if (id == 0 || id >= objects.size() || objects[id].laidOut)
     return;
@@ -652,6 +660,7 @@ Term Memory::fits(Term size) {
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
                       State *freed, Term scheduledReuse, bool freshStack) {
   rootAddressReads.clear();
+  addressScans.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
     throw Unsupported("object identity space exhausted");
   // A saved integer address can reach a replacement local even when that
@@ -797,6 +806,7 @@ Memory::LayoutMark Memory::markLayout() const {
 }
 
 void Memory::rollbackLayout(LayoutMark mark) {
+  addressScans.clear();
   assert(objects.size() == mark.laidOut.size());
   end = mark.end;
   lowEnd = mark.lowEnd;
@@ -830,6 +840,7 @@ void Memory::rollbackLayout(LayoutMark mark) {
 
 void Memory::rollbackObjects(const ObjectMark &mark) {
   rootAddressReads.clear();
+  addressScans.clear();
   decodedAddresses.clear();
   mixedAddresses.clear();
   addressTables.clear(); // base identities removed by rollback must be reclassified
@@ -1433,6 +1444,26 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         continue;
       }
     }
+    // Deferred conversions have their own event clock. A slot read
+    // records its own dependencies and heap selectors.
+    bool reusable = !addressExists && !recordingAddress;
+    bool prune = reusable && programCast && !t.constant(a);
+    AddressScan scan;
+    if (reusable) {
+      auto found = addressScans.find(a.id());
+      if (found != addressScans.end()) {
+        const AddressScan &old = found->second;
+        // A program cast must recheck which allocations to omit. A
+        // general load may reuse a cast only if it omitted nothing.
+        if ((!prune || old.program) && llvm::all_of(old.guards, [&](auto guard) {
+              auto [id, omitted] = guard;
+              return omitted == (prune && side(objects[id].exists, /*useFacts=*/true) == 0);
+            })) {
+          memo[a.id()] = old.result;
+          continue;
+        }
+      }
+    }
     // Test each exposed object created so far. Keep the object selector
     // separate from the offset, so object() remains a choice of constants.
     Term obj = t.bv(0, ObjBits), selectedBase = t.bv(0, ptrBits); // outside the program
@@ -1454,10 +1485,6 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     if (known)
       t.beginDecideBatch();
     Term tmpA, tmpB, tmpC;
-    // Loads, external inputs and constant addresses often recur across
-    // paths. Keep their selectors shared. Specialize only symbolic program
-    // casts outside event-clock conversions and reusable slot reads.
-    bool prune = programCast && !t.constant(a) && !addressExists && !recordingAddress;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
     for (unsigned id = 1; id < objects.size(); ++id) {
@@ -1467,8 +1494,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         ++observedCount;
       ensureLayout(id);
       const Object &o = objects[id];
-      if (prune && !t.isTrue(o.exists) && side(o.exists, /*useFacts=*/true) == 0)
-        continue;
+      if (prune && !t.isTrue(o.exists)) {
+        bool omitted = side(o.exists, /*useFacts=*/true) == 0;
+        if (reusable)
+          scan.guards.emplace_back(id, omitted);
+        if (omitted)
+          continue;
+      }
       const APInt *size = t.constant(o.size);
       // Once the final baseOwner lookup is guaranteed, it already handles
       // every exact start of a winning observed object. A one-byte static
@@ -1502,8 +1534,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         }
         if (known && !t.isTrue(within) && !t.isFalse(within)) {
           int d = t.decideReuse(within, known);
-          if (d >= 0)
+          if (d >= 0) {
+            reusable = false;
             within = t.boolean(d);
+          }
         }
         matchedWithin = within;
       } else {
@@ -1518,8 +1552,10 @@ Term Memory::fromAddress(Term root, unsigned &budget,
         within = t.ule(x, o.size);
         if (known) {
           int d = t.decideReuse(within, known);
-          if (d >= 0)
+          if (d >= 0) {
+            reusable = false;
             within = t.boolean(d);
+          }
         }
         // Preserve the original shortcut's condition and lazy layout order.
         matchedWithin = within;
@@ -1610,6 +1646,12 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     // No allocated object holds address 0, so fromAddress(a) == null() iff a == 0.
     if (!t.constant(r))
       nullEq[r.id()] = {r, t.eq(a, t.bv(0, ptrBits))};
+    if (reusable) {
+      scan.address = a;
+      scan.result = r;
+      scan.program = prune;
+      addressScans[a.id()] = std::move(scan);
+    }
     memo[a.id()] = r;
   }
   return memo.lookup(root.id());
@@ -2447,7 +2489,7 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
       continue;
     through = std::max(through, id);
     if (!live && objects[id].kind == Kind::Stack) {
-      objects[id].possiblyFreed = true;
+      markPossiblyFreed(id);
       if (stackLifetime) {
         expiredStack = true;
         expiredExposedStack |= objects[id].exposed;
@@ -2468,7 +2510,7 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
     st.heapLive = t.store(st.heapLive, base, t.ite(transition, updated, count));
     if (live)
       continue;
-    objects[id].possiblyFreed = true;
+    markPossiblyFreed(id);
     Term old = t.select(st.freedStarts, base);
     st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
   }
@@ -5354,7 +5396,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     history.push_back(objects.size() - 1);
     targets.insert(history.back());
     if (stack) {
-      objects.back().possiblyFreed = true;
+      markPossiblyFreed(objects.size() - 1);
       st.deadThrough = std::max(st.deadThrough, history.back());
       st.dead = t.store(st.dead, t.bv(history.back(), ObjBits), t.boolean(true));
     }
@@ -5363,7 +5405,7 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
     for (uint64_t id = firstHeap; id < objects.size(); ++id) {
       if (objects[id].kind != Kind::Heap)
         continue;
-      objects[id].possiblyFreed = true;
+      markPossiblyFreed(id);
       st.deadThrough = std::max(st.deadThrough, id);
       auto dead = t.symbol("history.dead#" + std::to_string(fresh++), s.mkBoolSort());
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
