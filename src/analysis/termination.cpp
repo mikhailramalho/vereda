@@ -1,5 +1,7 @@
 #include "analysis/termination.h"
 #include "ir/callee.h"
+#include "ir/pass_analyses.h"
+#include "ir/recurrent.h"
 #include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
@@ -20,7 +22,6 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/Verifier.h>
-#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/KnownBits.h>
 #include <llvm/Support/MathExtras.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
@@ -120,15 +121,9 @@ static bool addressTaken(Module &m) {
 // Only this verifier builtin has blocking, rather than C undefined, failure.
 static bool verifierAssume(const CallBase &call) {
   const Function *callee = ir::calledFunction(call);
-  return isa<CallInst>(call) && callee && callee->isDeclaration() &&
-         callee->getName() == "__VERIFIER_assume" &&
-         call.getType()->isVoidTy() && call.arg_size() == 1 &&
-         call.getArgOperand(0)->getType()->isIntegerTy(32) &&
-         !callee->isVarArg() && callee->arg_size() == 1 &&
+  return callee && ir::plainCDeclaration(call, *callee) &&
          callee->getFunctionType() == call.getFunctionType() &&
-         call.getCallingConv() == CallingConv::C &&
-         callee->getCallingConv() == CallingConv::C &&
-         !call.hasOperandBundles();
+         ir::assumeSignature(call, *callee);
 }
 
 // Clang can encode an i32 Boolean as (V & 1) ^ 1. Its nonzero test is
@@ -238,6 +233,14 @@ static void assumeExits(ArrayRef<Function *> functions, const Function &entry, M
     removeUnreachableBlocks(*f);
 }
 
+// Both proof paths require an exact, nonvariadic nondeterministic declaration.
+// The sentinel audit also permits pointer results.
+static bool exactNondet(const CallInst &call, const Function &callee) {
+  return ir::plainCDeclaration(call, callee) && !callee.isVarArg() &&
+         callee.getFunctionType() == call.getFunctionType() &&
+         ir::nondetSignature(call, callee);
+}
+
 // The proof copy may optimize only total integer operations. LLVM's UB
 // reasoning about a load/store, division or poison could otherwise remove an
 // infinite path, even if an inferred assume no longer survives the passes.
@@ -248,46 +251,16 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
     if (!arg.getType()->isIntegerTy())
       return false;
   for (const Instruction &inst : instructions(f)) {
-    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+    if (!ir::integerSSAOperands(inst))
       return false;
-    for (const Value *operand : inst.operands())
-      if (!isa<Instruction, Argument, ConstantInt, BasicBlock, Function>(operand))
+    if (auto *c = dyn_cast<CallInst>(&inst)) {
+      const Function *callee = ir::calledFunction(*c);
+      bool nondet = callee && c->getType()->isIntegerTy() && exactNondet(*c, *callee);
+      bool trusted = origin && c->getIntrinsicID() == Intrinsic::assume &&
+                     c->getMetadata("vereda.verifier.assume") == origin;
+      if (c->isTailCall() || (!trusted && !nondet))
         return false;
-    switch (inst.getOpcode()) {
-    case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
-    case Instruction::Mul: case Instruction::And: case Instruction::Or:
-    case Instruction::Xor: case Instruction::Select:
-    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
-    case Instruction::CondBr: case Instruction::UncondBr: case Instruction::Ret:
-      break;
-    case Instruction::ICmp:
-      if (!inst.getOperand(0)->getType()->isIntegerTy())
-        return false;
-      break;
-    case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
-      auto *count = dyn_cast<ConstantInt>(inst.getOperand(1));
-      if (!count || count->getValue().uge(inst.getOperand(0)->getType()->getIntegerBitWidth()))
-        return false;
-      break;
-    }
-    case Instruction::Call: {
-      auto &call = cast<CallInst>(inst);
-      const Function *callee = ir::calledFunction(call);
-      bool nondet = callee && callee->isDeclaration() &&
-                    callee->getName().starts_with("__VERIFIER_nondet_") &&
-                    call.arg_empty() && call.getType()->isIntegerTy() &&
-                    !callee->isVarArg() && callee->arg_empty() &&
-                    callee->getFunctionType() == call.getFunctionType() &&
-                    call.getCallingConv() == CallingConv::C &&
-                    callee->getCallingConv() == CallingConv::C &&
-                    !call.hasOperandBundles();
-      bool trusted = origin && call.getIntrinsicID() == Intrinsic::assume &&
-                     call.getMetadata("vereda.verifier.assume") == origin;
-      if (call.isTailCall() || (!trusted && !nondet))
-        return false;
-      break;
-    }
-    default:
+    } else if (!isa<ICmpInst>(inst) && !ir::totalIntegerOpcode(inst)) {
       return false;
     }
   }
@@ -769,10 +742,7 @@ static bool sentinelOffset(StoreInst &store, AllocaInst &a) {
 static bool nondetValue(Instruction &i) {
   auto *call = dyn_cast<CallInst>(&i);
   Function *f = call ? call->getCalledFunction() : nullptr;
-  return f && f->isDeclaration() && f->getName().starts_with("__VERIFIER_nondet_") &&
-         call->arg_empty() && !f->isVarArg() && f->getFunctionType() == call->getFunctionType() &&
-         !call->hasOperandBundles() && call->getCallingConv() == CallingConv::C &&
-         f->getCallingConv() == CallingConv::C &&
+  return f && exactNondet(*call, *f) &&
          (call->getType()->isIntegerTy() || call->getType()->isPointerTy());
 }
 
@@ -1493,21 +1463,12 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
   {
     // Simplify the short-circuit condition before SCEV reads assumptions. All
     // analyses below are constructed afresh on this copy, never on walked IR.
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    ir::PassAnalyses analyses;
     FunctionPassManager passes;
     passes.addPass(SimplifyCFGPass());
     passes.addPass(InstCombinePass());
     for (Function *f : reached) {
-      passes.run(*f, fam);
+      passes.run(*f, analyses.functions);
       weakenCopy(*f, origin);
     }
   }

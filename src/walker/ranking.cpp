@@ -1,6 +1,7 @@
 #include "walker/ranking.h"
 #include "walker/synthesis.h"
 #include "ir/callee.h"
+#include "ir/recurrent.h"
 #include "util/assert.h"
 #include "analysis/loops.h"
 #include <llvm/ADT/DenseMap.h>
@@ -1162,50 +1163,20 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   Loop *loop = &target;
   // Total integer SSA with nondet/assume calls, reading nothing else.
   auto total = [](Instruction &inst) {
-    for (const Value *operand : inst.operands())
-      if (!isa<Instruction, Argument, ConstantInt, BasicBlock, Function>(operand))
-        return false;
-    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy())
+    if (!ir::integerSSAOperands(inst))
       return false;
     if (auto *call = dyn_cast<CallBase>(&inst)) {
       Function *f = ir::calledFunction(*call);
-      bool builtin = f && f->isDeclaration() && isa<CallInst>(call) &&
-          !call->hasOperandBundles() &&
-          call->getCallingConv() == CallingConv::C && f->getCallingConv() == CallingConv::C &&
-          ((f->getName().starts_with("__VERIFIER_nondet_") && call->arg_empty() &&
-            call->getType()->isIntegerTy() && f->arg_empty() &&
-            f->getReturnType() == call->getType()) ||
-           (f->getName() == "__VERIFIER_assume" && call->arg_size() == 1 &&
-            !f->isVarArg() && call->getFunctionType() == f->getFunctionType() &&
-            call->getType()->isVoidTy() && call->getArgOperand(0)->getType()->isIntegerTy(32)));
-      if (!builtin)
-        return false;
+      return f && ir::plainCDeclaration(*call, *f) &&
+             ((call->getType()->isIntegerTy() && f->arg_empty() &&
+               ir::nondetSignature(*call, *f)) ||
+              (call->getFunctionType() == f->getFunctionType() &&
+               ir::assumeSignature(*call, *f)));
     }
-    if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-        cmp && !cmp->getOperand(0)->getType()->isIntegerTy())
-      return false;
-    // These instructions are total with poison flags stripped. In
-    // particular, do not reason past a C/LLVM assumption with UB on failure.
-    switch (inst.getOpcode()) {
-    case Instruction::Shl: case Instruction::LShr: case Instruction::AShr: {
-      auto *n = dyn_cast<ConstantInt>(inst.getOperand(1));
-      return n && n->getValue().ult(inst.getType()->getIntegerBitWidth());
-    }
-    case Instruction::SDiv: {
-      auto *d = dyn_cast<ConstantInt>(inst.getOperand(1));
-      return d && !d->isZero() && !d->isMinusOne();
-    }
-    case Instruction::PHI: case Instruction::Add: case Instruction::Sub:
-    case Instruction::Mul: case Instruction::And: case Instruction::Or:
-    case Instruction::Xor: case Instruction::Select: case Instruction::Trunc:
-    case Instruction::ZExt: case Instruction::SExt: case Instruction::ICmp:
-    case Instruction::CondBr: case Instruction::UncondBr: case Instruction::Ret:
-    case Instruction::Call:
-      break;
-    default:
-      return false;
-    }
-    return true;
+    // Poison flags are stripped here. Only signed division is supported.
+    if (inst.getOpcode() == Instruction::SDiv)
+      return ir::totalDivisor(inst);
+    return isa<ICmpInst>(inst) || ir::totalIntegerOpcode(inst);
   };
   if (!byteBase) {
     // A root from a prior dynamic allocation or a call need not be

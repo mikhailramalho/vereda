@@ -6101,38 +6101,6 @@ private:
       case Instruction::GetElementPtr:
       case Instruction::ICmp:
         break; // Checked together by recurrentMemory.
-      case Instruction::SRem:
-      case Instruction::URem:
-      case Instruction::SDiv:
-      case Instruction::UDiv:
-        if (!ir::recurrentDivision(inst))
-          return false;
-        break;
-      case Instruction::Shl:
-      case Instruction::LShr:
-      case Instruction::AShr: {
-        // A constant in-range count makes an unflagged shift total.
-        auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-        if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
-          return false;
-        break;
-      }
-      case Instruction::Add:
-      case Instruction::Sub:
-      case Instruction::Mul:
-      case Instruction::PHI:
-      case Instruction::Select:
-      case Instruction::Trunc:
-      case Instruction::ZExt:
-      case Instruction::SExt:
-      case Instruction::And:
-      case Instruction::Or:
-      case Instruction::Xor:
-      case Instruction::CondBr:
-      case Instruction::UncondBr:
-      case Instruction::Switch:
-      case Instruction::Ret:
-        break;
       case Instruction::ExtractValue:
         if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
           return false;
@@ -6156,21 +6124,13 @@ private:
             return false;
           break;
         }
-        bool nondet = name.starts_with("__VERIFIER_nondet_") &&
-                      c.arg_empty() && c.getType()->isIntegerTy() &&
-                      c.getType() == callee->getReturnType();
-        bool assume = name == "__VERIFIER_assume" && c.arg_size() == 1 &&
-                      c.getType()->isVoidTy() &&
-                      c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-                      !callee->isVarArg() && callee->arg_size() == 1 &&
-                      callee->getReturnType()->isVoidTy() &&
-                      callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
-        if (!nondet && !assume)
+        if (!ir::recurrentBuiltin(c, *callee))
           return false;
         break;
       }
       default:
-        return false;
+        if (!ir::recurrentOpcode(inst))
+          return false;
       }
     }
     return audited[&f] = true;

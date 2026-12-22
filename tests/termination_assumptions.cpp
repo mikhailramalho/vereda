@@ -273,26 +273,36 @@ int main() {
       ret void
     })",
         false, true);
-  check(R"(
-    declare void @__VERIFIER_assume(i32)
-    define void @main(i32 %n) {
-    entry:
-      %even = and i32 %n, 1
-      %ok = icmp eq i32 %even, 0
-      %arg = zext i1 %ok to i32
-      call void @__VERIFIER_assume(i32 %arg)
-      br label %loop
-    loop:
-      %i = phi i32 [0, %entry], [%next, %body]
-      %done = icmp eq i32 %i, %n
-      br i1 %done, label %exit, label %body
-    body:
-      %next = add i32 %i, 2
-      br label %loop
-    exit:
-      ret void
-    })",
-        true);
+  // Only an integer nondeterministic result permits optimization of the
+  // proof copy. A void call with the same prefix cannot be trusted.
+  for (llvm::StringRef type : {"", "i32", "void"}) {
+    std::string decl, call;
+    if (!type.empty()) {
+      std::string nondet = type.str() + " @__VERIFIER_nondet_test()";
+      decl = "declare " + nondet;
+      call = "call " + nondet;
+    }
+    check(decl + R"(
+      declare void @__VERIFIER_assume(i32)
+      define void @main(i32 %n) {
+      entry:
+        )" + call + R"(
+        %even = and i32 %n, 1
+        %ok = icmp eq i32 %even, 0
+        %arg = zext i1 %ok to i32
+        call void @__VERIFIER_assume(i32 %arg)
+        br label %loop
+      loop:
+        %i = phi i32 [0, %entry], [%next, %body]
+        %done = icmp eq i32 %i, %n
+        br i1 %done, label %exit, label %body
+      body:
+        %next = add i32 %i, 2
+        br label %loop
+      exit:
+        ret void
+      })", type != "void");
+  }
   check(R"(
     declare void @__VERIFIER_assume(i32)
     define void @main(i32 %n) {
