@@ -5666,6 +5666,9 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
                        llvm::ArrayRef<Term> read, bool reach, bool independentProvenance) {
   st.predicateCounts.clear();
   st.scForwardable = {}; // An arbitrary effect has no ledger certificate.
+  // Pointer propagation combines many transient path guards. Keep only
+  // the guards that survive merging in the backend.
+  auto deferred = t.deferJoins();
   std::vector<Term> ps(written.begin(), written.end());
   ps.insert(ps.end(), read.begin(), read.end());
   // For each pointer, the objects it may point into, and each object
