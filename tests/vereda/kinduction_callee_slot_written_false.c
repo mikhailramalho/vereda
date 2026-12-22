@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 3
+// RUN: -m32 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // step writes through the pointer global p and also moves p itself, by an
 // integer store into p's bytes. A callee load of p then differs between
 // iterations, so the inductive step must not take p's value at the loop's

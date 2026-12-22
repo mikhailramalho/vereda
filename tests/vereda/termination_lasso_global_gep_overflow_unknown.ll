@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 8
-; RUN: -m64 --property termination --unwind 8
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 @counter = global i32 1, align 4
 define i32 @main() {
 entry:

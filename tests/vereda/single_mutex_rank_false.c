@@ -1,8 +1,8 @@
 // NATIVE: BLOCK
-// RUN: -m32 --property=termination
-// RUN: -m64 --property=termination
-// RUN: -m32 --property=termination --k-induction
-// RUN: -m64 --property=termination --k-induction
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// RUN: -m32 --k-induction --termination --prune-const-writes
+// RUN: -m64 --k-induction --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <pthread.h>
 #include "../concurrency_native.h"

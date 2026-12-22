@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
 // EXPECT: Walking main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // Both select arms must be retained as possible objects.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);

@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --k-induction --max-k-step 3
-// RUN: -m32 --property unreach-call --k-induction --max-k-step 3 --fp2bv
+// RUN: -m32 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m32 --k-induction --max-k-step 3 --fp2bv --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: Base FP abstraction
 // EXPECT-NOT: Retrying exact base FP checks

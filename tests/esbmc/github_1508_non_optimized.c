@@ -15,7 +15,7 @@ main() {
   }
 }
 // Imported from ESBMC regression/esbmc/github_1508_non_optimized
-// RUN: --k-induction --property unreach-call
+// RUN: --k-induction --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // MODE: FUTURE
 // EXPECT: ^VERIFICATION FAILED$
 // Vereda: verdict none

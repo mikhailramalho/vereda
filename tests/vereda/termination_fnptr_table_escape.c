@@ -1,4 +1,4 @@
-// RUN: --property termination --incremental-bmc --k-induction
+// RUN: --incremental-bmc --k-induction --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: call to __vereda_unknown_target
 // The table address crosses a call boundary. Even a defined external
 // function is refused; following its parameter would need another analysis.

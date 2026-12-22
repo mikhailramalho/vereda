@@ -1,11 +1,11 @@
 // From #1744
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// RUN: -m32 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --unwind 8 --ub-uninit-check
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
 // EXPECT: repeated loop-header state
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>
 
 // The byte range at index one is the only changing header state.

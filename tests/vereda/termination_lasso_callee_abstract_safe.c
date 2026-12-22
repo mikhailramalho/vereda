@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 5
-// RUN: -m64 --property termination --unwind 5
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 5 --termination --prune-const-writes
+// RUN: -m64 --unwind 5 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // Havocing the caller phis independently would invent unequal arguments.
 extern unsigned __VERIFIER_nondet_uint(void);
 static void equal(unsigned a, unsigned b) { while (a != b) {} }

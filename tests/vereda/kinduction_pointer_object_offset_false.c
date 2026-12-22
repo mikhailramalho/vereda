@@ -1,5 +1,5 @@
-// RUN: --k-induction -m32 --max-k-step 5 --property unreach-call
-// RUN: --k-induction -m64 --max-k-step 5 --property unreach-call
+// RUN: --k-induction -m32 --max-k-step 5 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: --k-induction -m64 --max-k-step 5 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: @slot in pointer object set
 // EXPECT-NOT: Dropped loop invariant candidate @slot
 // EXPECT: ^VERIFICATION FAILED$

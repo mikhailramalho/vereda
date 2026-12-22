@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --max-k-step 1
-// RUN: -m64 --property termination --max-k-step 1
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
 static unsigned long length(char *s, int stop) {
   unsigned long i = 0;

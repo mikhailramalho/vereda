@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 12 --no-summarize-array-loops --property=valid-free
-// RUN: -m64 --k-induction --max-k-step 12 --no-summarize-array-loops --property=valid-free
+// RUN: -m32 --k-induction --max-k-step 12 --no-summarize-array-loops --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --invalid-free-check --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 12 --no-summarize-array-loops --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --invalid-free-check --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: Inductive step unavailable
 // EXPECT-NOT: VERIFICATION SUCCESSFUL

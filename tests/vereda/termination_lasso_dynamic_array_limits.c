@@ -1,11 +1,11 @@
-// RUN: -m32 -DESCAPE -DLENGTH=4 --property termination --max-k-step 9
-// RUN: -m64 -DESCAPE -DLENGTH=4 --property termination --max-k-step 9
-// RUN: -m32 -DLENGTH=9 --property termination --max-k-step 10
-// RUN: -m64 -DLENGTH=9 --property termination --max-k-step 10
-// RUN: -m32 -DLENGTH=5 --property termination --max-k-step 3
-// RUN: -m64 -DLENGTH=5 --property termination --max-k-step 3
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: FALSE_TERMINATION
+// RUN: -m32 -DESCAPE -DLENGTH=4 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DESCAPE -DLENGTH=4 --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=9 --max-k-step 10 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=9 --max-k-step 10 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=5 --max-k-step 3 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=5 --max-k-step 3 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: FAILED CHECK: non-termination
 #ifdef ESCAPE
 int *escaped;
 #endif

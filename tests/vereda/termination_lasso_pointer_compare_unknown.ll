@@ -1,7 +1,7 @@
-; RUN: --property termination --unwind 2
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
+; RUN: --unwind 2 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; Integer results do not make a pointer comparison an integer transition.
 target datalayout = "e-p:64:64"
 declare void @left()

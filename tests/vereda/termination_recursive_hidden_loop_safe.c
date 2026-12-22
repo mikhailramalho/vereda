@@ -1,4 +1,4 @@
-// RUN: --property termination
+// RUN: --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: ^VERIFICATION UNKNOWN$
 static unsigned a(unsigned n);

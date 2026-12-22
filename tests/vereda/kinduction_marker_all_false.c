@@ -1,7 +1,7 @@
 // RUN: --k-induction --max-k-step 3 --property-file %S/properties/unreach-call.prp --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check -m32
 // RUN: --k-induction --max-k-step 3 --property-file %S/properties/unreach-call.prp --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check -m64
-// RUN: --k-induction --max-k-step 3 --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check --property all -DALL_CHECKS -m32
-// RUN: --k-induction --max-k-step 3 --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check --property all -DALL_CHECKS -m64
+// RUN: --k-induction --max-k-step 3 --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check -DALL_CHECKS -m32
+// RUN: --k-induction --max-k-step 3 --invariant-witness %S/kinduction_marker_all_false.yml --overflow-check -DALL_CHECKS -m64
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: Imported witness entry 1 claim 1
 #define LOOP while

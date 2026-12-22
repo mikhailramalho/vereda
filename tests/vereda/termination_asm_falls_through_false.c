@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Going past an inline asm proves nothing about the loop around it: this one
 // reads 1 on every iteration and never ends (#1368).

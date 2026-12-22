@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 4
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 4 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; The first call violates its call-site noundef/range contract.
 declare { i8, i1 } @llvm.sadd.with.overflow.i8(i8, i8)
 define i32 @main() {

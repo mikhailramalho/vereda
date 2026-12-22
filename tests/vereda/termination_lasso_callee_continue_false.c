@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 12
-// RUN: -m64 --property termination --unwind 12
-// RUN: --property termination --incremental-bmc
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 12 --termination --prune-const-writes
+// RUN: -m64 --unwind 12 --termination --prune-const-writes
+// RUN: --incremental-bmc --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Join the callee's continue and ordinary back edges before loop-simplify.
 static void spin(unsigned n) {
   while (n) {

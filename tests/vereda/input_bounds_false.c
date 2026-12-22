@@ -1,4 +1,4 @@
-// RUN: --property valid-memsafety
+// RUN: --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <assert.h>
 #include <stdint.h>

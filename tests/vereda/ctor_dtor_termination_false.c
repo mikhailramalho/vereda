@@ -1,7 +1,7 @@
-// RUN: -m32 --property=termination
-// RUN: -m64 --property=termination
-// RUN: -m32 -DDTOR --property=termination
-// RUN: -m64 -DDTOR --property=termination
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// RUN: -m32 -DDTOR --termination --prune-const-writes
+// RUN: -m64 -DDTOR --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #ifdef DTOR
 __attribute__((destructor))

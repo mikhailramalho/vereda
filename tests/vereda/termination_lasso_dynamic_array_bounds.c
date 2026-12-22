@@ -1,9 +1,9 @@
-// RUN: -m32 -DLENGTH=0 --property termination --max-k-step 4
-// RUN: -m64 -DLENGTH=0 --property termination --max-k-step 4
-// RUN: -m32 -DLENGTH=3 --property termination --max-k-step 4
-// RUN: -m64 -DLENGTH=3 --property termination --max-k-step 4
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: FALSE_TERMINATION
+// RUN: -m32 -DLENGTH=0 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=0 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m32 -DLENGTH=3 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DLENGTH=3 --max-k-step 4 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: FAILED CHECK: non-termination
 // A write followed by a read just past the allocation must never
 // establish a cycle, even if the index fits the promoted storage.
 extern int __VERIFIER_nondet_int(void);

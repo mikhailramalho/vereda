@@ -1,6 +1,6 @@
-// RUN: --property no-data-race
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
 // EXPECT-NOT: Static race
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // A constant offset alone cannot separate accesses outside an object.
 #include <pthread.h>
 

@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 4
-; EXPECT: ^TRUE$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 4 --termination --prune-const-writes
+; EXPECT: ^VERIFICATION SUCCESSFUL$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Arithmetic right shift is total in LLVM IR, including for negative inputs.
 define i32 @main() {
 entry:

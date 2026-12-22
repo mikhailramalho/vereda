@@ -1,9 +1,9 @@
-// RUN: -m32 --property termination --unwind 1 -DFORM=0
-// RUN: -m64 --property termination --unwind 1 -DFORM=0
-// RUN: -m32 --property termination --unwind 1 -DFORM=1
-// RUN: -m64 --property termination --unwind 1 -DFORM=1
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 #if FORM == 1
 static unsigned long descend(unsigned long n);
 static unsigned long forward(unsigned long n) { return descend(n); }

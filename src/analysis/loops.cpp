@@ -92,7 +92,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
                : f->getIntrinsicID() == Intrinsic::prefetch ||
                      (f->doesNotAccessMemory() && !c.doesNotReturn() &&
                       f->getIntrinsicID() != Intrinsic::returnaddress);
-  if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
+  if ((!counted.errorCall.empty() && (name == counted.errorCall || name == "__vereda_error_label")))
     return true;
   // Reject recursion. The walker must fully expand any callee loops.
   if (!f->isDeclaration()) {
@@ -129,7 +129,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     if (!isErrorCall(c.getPrevNode()))
       return false;
     const Function *pf = callee(c.getPrevNode());
-    if (pf->getName() == "reach_error" && counted.reachError)
+    if (!counted.errorCall.empty() && pf->getName() == counted.errorCall)
       return true;
     return pf->isDeclaration() && counted.assertions;
   }

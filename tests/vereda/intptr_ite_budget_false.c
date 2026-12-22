@@ -1,4 +1,4 @@
-// RUN: --unwind 1 --property unreach-call
+// RUN: --unwind 1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdint.h>
 #include <stddef.h>

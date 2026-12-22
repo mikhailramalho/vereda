@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: -m32 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // A function called from the loop keeps a buffer on its stack. The buffer is
 // made after the arbitrary header state and dies at the return, and its
 // address never leaves the call, so the inductive step takes it.

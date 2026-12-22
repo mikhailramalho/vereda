@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // An inline asm that calls a function of the program runs code no walk
 // follows, here a loop, so termination stays unknown (#1388).

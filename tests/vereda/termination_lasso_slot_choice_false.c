@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // A fresh choice may leave the cycle. Always choosing first repeats it.
 extern unsigned __VERIFIER_nondet_uint(void);
 unsigned first = 1, second;

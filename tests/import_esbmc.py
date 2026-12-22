@@ -20,7 +20,7 @@ __builtin_object_size and __builtin_alloca, __ESBMC_bitcast(tgt, src)
 becomes __builtin_memcpy(tgt, src, sizeof *(tgt)), __ESBMC_unroll(N)
 right before a loop becomes #pragma unroll N+1, the bound ESBMC gives
 it, and --enable-unreachability-intrinsic is dropped. Tests reporting
-errors only through reach_error() select --property unreach-call; mixed
+errors only through reach_error() select unreach-call's flags; mixed
 assertion tests retain their checks. Setting __ESBMC_rounding_mode becomes
 fesetround() where that covers every use of it, and nondet_X becomes
 __VERIFIER_nondet_X. ESBMC flags with a Vereda equivalent are
@@ -65,7 +65,8 @@ import run  # pylint: disable=wrong-import-position
 SAME = {"--ub-data-race-check", "--deadlock-check", "--k-induction", "--k-induction-parallel", "--incremental-bmc", "--multi-property",
         "--force-malloc-success", "--fp2bv", "--unlimited-k-steps",
         "--no-summarize-array-loops", "--no-assertions",
-        "--memory-leak-check", "--no-reachable-memory-leak"}
+        "--memory-leak-check", "--no-reachable-memory-leak",
+        "--no-abnormal-memory-leak", "--termination"}
 SAME_WITH_VALUE = {"--max-k-step", "--k-step", "--max-inductive-step", "--std", "--error-label"}
 # ESBMC's loop bounds, which only Vereda's own tests check: an imported test
 # runs under incremental BMC, so that its verdict is about the program, not
@@ -85,11 +86,15 @@ OVERFLOW = {
     "--unsigned-overflow-check": [SIGNED, "--unsigned-overflow-check", SHIFT],
     "--ub-shift-check": [SIGNED, SHIFT],
 }
-# ESBMC's --no-standard-checks also turns off its bounds, alignment and
-# scanf checks, which Vereda does not have, and its pointer-relation check,
-# which Vereda makes only under the pointer check.
+# The default UB families disabled by ESBMC's --no-standard-checks.
+# Vereda's pointer option also gates bounds, scanf and pointer relations;
+# the other UB families are opt-in.
 NO_STANDARD = ["--ub-pointer-check=false", "--ub-div-by-zero-check=false",
                "--vla-size-check=false"]
+# The flags vereda-wrapper.py gives the binary for unreach-call, minus those
+# that only turn off checks already off by default.
+UNREACH_CALL = ["--runtime-checks=false", "--sanitizer-checks=false", "--ub-pointer-check=false",
+                "--error-call=reach_error", "--prune-const-writes"]
 RENAMED = {
     "--all-witnesses": ["--multi-property"],
     "--unlimited-k-step": ["--unlimited-k-steps"],
@@ -253,10 +258,11 @@ def header(origin, mode, args, expected, test_dir, builtins, reach_only=False):
         name, _, value = flag.partition("=")
         check = name.startswith("--ub-") or name in {
             "--unsigned-overflow-check", "--vla-size-check", "--memory-leak-check",
-            "--no-reachable-memory-leak", "--error-label"}
+            "--no-reachable-memory-leak", "--no-abnormal-memory-leak",
+            "--termination", "--error-label"}
         conflict |= flag.startswith("-D") or (check and value not in ("false", "0"))
     if reach_only and not (missing or builtins or conflict):
-        flags += ["--property", "unreach-call"]
+        flags += UNREACH_CALL
     # These pointer-relation tests rely on ESBMC assuming the symbolic size bound.
     if origin in {"esbmc/ptr_rel_huge_object_alloca", "esbmc/ptr_rel_huge_object_vla"}:
         if "--vla-size-check=false" not in flags:

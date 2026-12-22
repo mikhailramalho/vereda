@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// RUN: --property termination --incremental-bmc --k-induction
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: --incremental-bmc --k-induction --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The reset back edge defeats a strict-counter exclusion; no add overflows.
 int main(void) {
   int x = 0;

@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --k-induction
+// RUN: --k-induction --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: call through a pointer to no function of the program at file .*reach_no_target.c
 // EXPECT: No reachable error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$

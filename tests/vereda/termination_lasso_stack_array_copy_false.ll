@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 8
-; RUN: -m64 --property termination --unwind 8
-; EXPECT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; EXPECT: ^FAILED CHECK: non-termination$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; A constant aggregate initialises the persistent array in the callee.
 ; Only the second word changes. The first word need not be compared.
 @init = private constant [2 x i32] [i32 7, i32 1], align 4

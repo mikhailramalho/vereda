@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // setcontext resumes after getcontext, so this never ends (#1388).
 #include <ucontext.h>

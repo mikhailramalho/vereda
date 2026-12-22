@@ -1034,12 +1034,6 @@ def main():
     if any(i.endswith(IR_EXTS) for i in inputs):
         forwarded += [f"{flag}={'true' if on else 'false'}" for flag, on in checks.items()]
 
-    # Clang can fold a literal zero division before emitting IR. The binary
-    # validates property names; inspect its selection here only for instrumentation.
-    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selection.add_argument("--property", default="all")
-    selection.error = error
-    selected, _ = selection.parse_known_args(forwarded)
     div_by_zero = True
     count_zero = False
     float_cast_overflow = False
@@ -1047,6 +1041,10 @@ def main():
     pointer_check = True
     vla_size = True
     multi_property = False
+    termination_mode = False
+    runtime_checks = True
+    error_call = None
+    data_race = False
     for flag in forwarded:
         name = flag.partition("=")[0]
         if name == "--ub-div-by-zero-check":
@@ -1061,9 +1059,20 @@ def main():
             vla_size = boolean(flag)
         if name == "--ub-alignment-check":
             alignment = boolean(flag)
+        if name == "--termination":
+            termination_mode = boolean(flag)
+        if name == "--runtime-checks":
+            runtime_checks = boolean(flag)
+        if name == "--error-call":
+            error_call = flag.partition("=")[2] or None
+        if name == "--ub-data-race-check":
+            data_race = boolean(flag)
         if name == "--multi-property":
             multi_property = boolean(flag)
-    if any(i.endswith((".c", ".i")) for i in inputs) and selected.property == "all":
+    if termination_mode:
+        runtime_checks = False
+        pointer_check = False
+    if any(i.endswith((".c", ".i")) for i in inputs) and runtime_checks:
         if vla_size:
             flags += ["-fsanitize=vla-bound", "-fsanitize-trap=vla-bound",
                       "-fsanitize-debug-trap-reasons=none"]
@@ -1084,8 +1093,7 @@ def main():
                       "-fno-sanitize-recover=integer-divide-by-zero",
                       "-fsanitize-debug-trap-reasons=none"]
 
-    if (any(i.endswith((".c", ".i")) for i in inputs) and pointer_check
-            and selected.property in ("all", "valid-memsafety")):
+    if any(i.endswith((".c", ".i")) for i in inputs) and pointer_check:
         # Recoverable checks keep both paths: filtering pointer properties must
         # not turn the nonnull contract into an assumption.
         flags += ["-fsanitize=nonnull-attribute", "-fsanitize-recover=nonnull-attribute"]
@@ -1097,7 +1105,7 @@ def main():
     os.environ.pop("VEREDA_WITNESS_DECLS", None)
     args.declarations = None
     names = {a.partition("=")[0] for a in forwarded}
-    args.witness_names = (selected.property == "unreach-call" and "--witness" in names
+    args.witness_names = (error_call and "--witness" in names
                           and bool({"--k-induction", "--k-induction-parallel"} & names))
 
     def run(cmd):
@@ -1131,8 +1139,7 @@ def main():
         args.bin = binary
         args.race_sites = None
         os.environ.pop("VEREDA_RACE_SITES", None)
-        if "--witness" in names and (selected.property == "no-data-race" or
-                                     "--ub-data-race-check" in names):
+        if "--witness" in names and data_race:
             args.race_sites = os.path.join(tmp, "race-sites")
             os.environ["VEREDA_RACE_SITES"] = args.race_sites
         ir = compile_and_link(args, flags, inputs, tmp, run)

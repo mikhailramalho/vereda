@@ -1,5 +1,5 @@
-// RUN: --property unreach-call --k-induction --max-k-step 1 --witness -
-// RUN: --property unreach-call --incremental-bmc --max-k-step 1 --witness -
+// RUN: --k-induction --max-k-step 1 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: --incremental-bmc --max-k-step 1 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Invariant global loads exclude all error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: value: "\(phase == -1LL\)"

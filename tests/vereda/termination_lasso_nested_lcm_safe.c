@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// EXPECT: ^(TRUE|UNKNOWN)$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// EXPECT: ^(VERIFICATION SUCCESSFUL|(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding))$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // Inner-loop exit visits repeat x while the outer-loop live-in y changes.
 extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {

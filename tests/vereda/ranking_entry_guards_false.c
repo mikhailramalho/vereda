@@ -1,6 +1,6 @@
-// RUN: -m32 -DCASE=3 --property termination --max-k-step 2
-// RUN: -m64 -DCASE=3 --property termination --max-k-step 2
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 -DCASE=3 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m64 -DCASE=3 --max-k-step 2 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // k=1, x=0, and y=4 reach a loop over multiples of four, avoiding ULONG_MAX.
 extern long __VERIFIER_nondet_long(void);

@@ -1,7 +1,7 @@
 // Feasible twin of opaque_escape_guarded_safe.c: ext2(d) can run when x == 2,
 // so the later ext() call may rewrite d->fast (#2245).
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 extern void reach_error(void);

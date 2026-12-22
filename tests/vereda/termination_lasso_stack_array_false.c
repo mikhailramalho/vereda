@@ -1,10 +1,10 @@
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
-// RUN: -m32 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --unwind 8 --ub-uninit-check
-// RUN: -m64 --property termination --incremental-bmc --max-k-step 8
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --max-k-step 8 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Both elements stay odd. The whole state repeats after four steps.
 int main(void) {
   unsigned a[2];

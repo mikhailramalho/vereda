@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // Filtering bounds checks must not add a safe-range assumption or clip
 // the huge write to the remaining object capacity.

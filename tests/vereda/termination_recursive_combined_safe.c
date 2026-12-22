@@ -1,16 +1,16 @@
-// RUN: -m32 --property termination --unwind 1 -DFORM=0
-// RUN: -m64 --property termination --unwind 1 -DFORM=0
-// RUN: -m32 --property termination --unwind 1 -DFORM=1
-// RUN: -m64 --property termination --unwind 1 -DFORM=1
-// RUN: -m32 --property termination --unwind 1 -DFORM=2
-// RUN: -m64 --property termination --unwind 1 -DFORM=2
-// RUN: -m32 --property termination --unwind 1 -DFORM=3
-// RUN: -m64 --property termination --unwind 1 -DFORM=3
-// RUN: -m32 --property termination --unwind 1 -DFORM=4
-// RUN: -m64 --property termination --unwind 1 -DFORM=4
-// EXPECT: ^TRUE$
+// RUN: -m32 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^Argument descent bounds recursion and every remaining loop is finite$
-// EXPECT-NOT: ^UNKNOWN$
+// EXPECT-NOT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 
 #if FORM == 2
 typedef long rank_t;

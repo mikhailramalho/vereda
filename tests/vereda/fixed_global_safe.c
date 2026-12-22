@@ -1,7 +1,7 @@
-// RUN: -m32 --property=valid-memsafety --max-k-step=1
-// RUN: -m32 --property=valid-memcleanup --max-k-step=1
-// RUN: -m64 --property=valid-memsafety --max-k-step=1
-// RUN: -m64 --property=valid-memcleanup --max-k-step=1
+// RUN: -m32 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m32 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: -m64 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
+// RUN: -m64 --max-k-step=1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
 // EXPECT: Memory safety follows from fixed stack or local global objects
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION UNKNOWN

@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 6
-; RUN: -m64 --property termination --unwind 6
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 6 --termination --prune-const-writes
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Even a matching store to the flag cannot initialize its padding bits.
 @flag = global i1 false, align 1
 define i32 @main() {

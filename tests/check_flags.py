@@ -7,6 +7,9 @@ import sys
 import tempfile
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(frontend).resolve().parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+properties = Path(frontend).resolve().parent / "tests/vereda/properties"
 command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 
 
@@ -34,8 +37,8 @@ with tempfile.TemporaryDirectory() as directory:
             check(prefix + [str(ir)] + flags, 0, "VERIFICATION SUCCESSFUL")
         check(prefix + [str(ir), "--no-reachable-memory-leak"], 6,
               "requires --memory-leak-check")
-        check(prefix + [str(ir), "--memory-leak-check", "--property=valid-memcleanup"],
-              6, "require --property all")
+    check(command + [str(ir), "--memory-leak-check", "--property-file",
+                     str(properties / "valid-memcleanup.prp")], 6, "explicit leak flags")
 
     source.write_text("#include <assert.h>\nint main(void) { assert(0); }\n")
     check(command + [str(source)], 1, "__assert_fail")
@@ -56,7 +59,7 @@ with tempfile.TemporaryDirectory() as directory:
               0, "VERIFICATION SUCCESSFUL")
         check(prefix + [str(input_file), "--unwind=1", "--no-assertions"],
               1, "VLA array dimension must be greater than zero")
-        check(prefix + [str(input_file), "--unwind=1", "--property=no-overflow"],
+        check(prefix + [str(input_file), "--unwind=1", *profile_flags("no-overflow")],
               0, "VERIFICATION SUCCESSFUL")
 
     # Disabling assertions keeps pointer checks, and vice versa.
@@ -80,21 +83,22 @@ with tempfile.TemporaryDirectory() as directory:
              defaults + ", shift, signed-overflow, unsigned-overflow, alignment, uninit"),
             (["--ub-float-cast-overflow-check", "--ub-count-zero-check"],
              defaults + ", float-cast-overflow, count-zero"),
-            (["--property", "unreach-call", "--ub-shift-check"], "reach-error, unwinding-assertions"),
-            (["--property", "valid-free"], "unwinding-assertions, valid-free"),
+            (["--ub-shift-check", *profile_flags("unreach-call")], "reach-error, unwinding-assertions"),
+            (["--runtime-checks=false", "--sanitizer-checks=false", "--ub-pointer-check=false",
+              "--invalid-free-check"], "unwinding-assertions, valid-free"),
             (["--property-file", str(overflow)], "unwinding-assertions, shift, signed-overflow"),
             # The property only selects failures; check flags add checks.
-            (["--property", "no-overflow"], "unwinding-assertions"),
-            (["--property", "termination"], "unwinding-assertions"),
+            (profile_flags("no-overflow"), "unwinding-assertions"),
+            (["--termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],
              "assertions, error-label ERROR, unwinding-assertions, pointer, pointer-relation, "
              "div-by-zero, vla-size"),
-            (["--error-label", "ERROR", "--property", "unreach-call"],
+            (["--error-label", "ERROR", *profile_flags("unreach-call")],
              "reach-error, error-label ERROR, unwinding-assertions"),
             (["--error-label", "ERROR", "--no-assertions"],
              "unwinding-assertions, pointer, pointer-relation, div-by-zero, vla-size"),
-            (["--error-label", "ERROR", "--property", "termination"], "unwinding-assertions")):
+            (["--error-label", "ERROR", "--termination"], "unwinding-assertions")):
         check(command + [str(source)] + flags, 0, "[INFO] Checks: " + families + "\n")
     ir.write_text("define i32 @main() { ret i32 0 }\n")
     check([binary, str(ir), "--no-assertions", "--no-unwinding-assertions",
@@ -112,7 +116,7 @@ with tempfile.TemporaryDirectory() as directory:
     check([binary, str(kept)], 1, "[INFO] Checks: " + defaults + ", shift, signed-overflow\n")
     check([binary, str(kept), "--sanitized=unsigned-integer-overflow"], 1,
           "[INFO] Checks: " + defaults + ", shift, signed-overflow, unsigned-overflow\n")
-    check([binary, str(kept), "--property", "unreach-call"], 0,
+    check([binary, str(kept), *profile_flags("unreach-call")], 0,
           "[INFO] Checks: reach-error, unwinding-assertions\n")
     source.write_text("int main(int argc, char **argv) { return (unsigned)argc * 3u; }\n")
     check(command + [str(source), "--unsigned-overflow-check", "--keep-ir"], 1, "VERIFICATION FAILED")
@@ -354,15 +358,14 @@ with tempfile.TemporaryDirectory() as directory:
     check(command + [str(source), "--property-file", str(prop)], 1, "FALSE_REACH")
     check(command + [str(source), "--property-file", str(prop), "--no-assertions"], 6, "conflicts")
     ir.write_text("define i32 @main() { ret i32 0 }\n")
-    check([binary, str(ir), "--property=unreach-call", "--no-assertions"], 6, "conflicts")
-    check([binary, str(ir), "--property=valid-free", "--ub-pointer-check=false"], 6, "conflicts")
-    check([binary, str(ir), "--property=termination", "--no-unwinding-assertions"], 6, "conflicts")
+    check([binary, str(ir), "--termination", "--memory-leak-check"], 6, "conflicts")
+    check([binary, str(ir), "--termination", "--no-unwinding-assertions"], 6, "conflicts")
 
     # A divisor that becomes constant after mem2reg must not block summaries.
     source.write_text("unsigned a[1024];\nint main(void) { unsigned d = 2;\n"
                       " for (unsigned i = 0; i < 1024; ++i) a[i] = i / d; return 0; }\n")
     for property_name in ("unreach-call", "no-overflow"):
-        flags = ["--property", property_name]
+        flags = profile_flags(property_name)
         # No-overflow has no check left here, so it answers without a walk (#870).
         output = check(command + [str(source)] + flags, 0,
                        "Summarised 1 array loop(s)" if property_name == "unreach-call"
@@ -374,7 +377,7 @@ with tempfile.TemporaryDirectory() as directory:
     # Null checks go in only where they count: not under unreach-call or no-overflow.
     source.write_text("static int get(int *p) { return *p; }\nint main(void) { return get(0); }\n")
     for property_name in ("unreach-call", "no-overflow"):
-        prepared = check(command + [str(source), "--dump-ir-only", "--property", property_name], 0,
+        prepared = check(command + [str(source), "--dump-ir-only", *profile_flags(property_name)], 0,
                          "define")
         assert "__vereda_check_deref" not in prepared, prepared
     prepared = check(command + [str(source), "--dump-ir-only"], 0, "define")

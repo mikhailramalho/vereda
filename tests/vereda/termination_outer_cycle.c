@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --unwind 4
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // A disabled inner loop leaves the outer state unchanged. Other paths
 // merge checked increments before re-entering the inner loop.
 extern int __VERIFIER_nondet_int(void);

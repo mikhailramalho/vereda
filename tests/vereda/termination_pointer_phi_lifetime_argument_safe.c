@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
 // An argument predates this frame and cannot point into tmp.
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 __attribute__((noinline)) static int walk(char *a, unsigned n) {

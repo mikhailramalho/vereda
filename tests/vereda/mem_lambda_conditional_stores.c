@@ -1,5 +1,5 @@
-// RUN: -m32 --unwind 20001 --property unreach-call
-// RUN: -m64 --unwind 20001 --property unreach-call
+// RUN: -m32 --unwind 20001 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --unwind 20001 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: unwinding assertion loop 1
 // Stop at the second loop bound to measure construction without a large solve.

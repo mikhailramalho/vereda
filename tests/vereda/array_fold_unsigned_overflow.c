@@ -1,5 +1,5 @@
-// RUN: -m32 --unsigned-overflow-check --property no-overflow --incremental-bmc --k-induction --max-k-step 1
-// RUN: -m64 --unsigned-overflow-check --property no-overflow --incremental-bmc --k-induction --max-k-step 1
+// RUN: -m32 --unsigned-overflow-check --incremental-bmc --k-induction --max-k-step 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: -m64 --unsigned-overflow-check --incremental-bmc --k-induction --max-k-step 1 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: VERIFICATION FAILED
 // Checked unsigned folds: two passes over at most 65535 bytes add up to

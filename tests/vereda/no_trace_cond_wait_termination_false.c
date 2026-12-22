@@ -1,5 +1,5 @@
-// RUN: -m32 --property=termination --unwind 1
-// RUN: -m64 --property=termination --unwind 1
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: single thread may remain blocked in pthread_cond_wait
 #include <pthread.h>

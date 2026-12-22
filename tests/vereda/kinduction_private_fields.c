@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 1
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 1
+// RUN: -m32 --k-induction --max-k-step 1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 1 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // An arbitrary pointer read from a loop-written slot can name even the

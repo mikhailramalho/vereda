@@ -1,8 +1,8 @@
-// RUN: -m32 -DTYPE=int --property termination --max-k-step 9
-// RUN: -m64 -DTYPE=int --property termination --max-k-step 9
-// RUN: -m32 -DTYPE=unsigned --property termination --max-k-step 9
-// RUN: -m64 -DTYPE=unsigned --property termination --max-k-step 9
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 -DTYPE=int --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DTYPE=int --max-k-step 9 --termination --prune-const-writes
+// RUN: -m32 -DTYPE=unsigned --max-k-step 9 --termination --prune-const-writes
+// RUN: -m64 -DTYPE=unsigned --max-k-step 9 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT: repeated loop-header state
 extern int __VERIFIER_nondet_int(void);
 int main(void) {

@@ -1,7 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 3
 // RUN: -m64 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 3
+// RUN: -m32 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // The separate initializer keeps the global slot load in the prepared loop.

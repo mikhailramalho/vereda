@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --incremental-bmc --k-induction --max-k-step 4
-// RUN: -m64 --property termination --incremental-bmc --k-induction --max-k-step 4
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 --incremental-bmc --k-induction --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --max-k-step 4 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A CIL-style jump into if (0) leaves disconnected blocks after InstCombine.
 // The prepared-IR audit must ignore their bare unreachable instructions.

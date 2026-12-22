@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --k-induction --max-k-step 3
+// RUN: --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Retrying exact base FP checks
 // EXPECT: ^VERIFICATION FAILED$
 extern float __VERIFIER_nondet_float(void);

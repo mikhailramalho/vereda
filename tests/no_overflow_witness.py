@@ -7,6 +7,9 @@ import sys
 import tempfile
 
 frontend, binary, clang = map(lambda value: str(Path(value).resolve()), sys.argv[1:])
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+UNREACH_CALL = str(Path(__file__).resolve().parent / "vereda/properties/unreach-call.prp")
 property_file = Path(__file__).parent / "vereda/properties/no-overflow.prp"
 no_overflow = "CHECK( init(main()), LTL(G ! overflow) )"
 
@@ -71,7 +74,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert "unwinding assertion" in result.stdout and "UNKNOWN" in result.stdout
         assert not witness.exists()
         result, witness = run("safe", width, ["--witness", "witness.yml"],
-                              property_flags=["--property", "unreach-call"])
+                              property_flags=profile_flags("unreach-call", UNREACH_CALL))
         assert "G ! call(reach_error())" in witness.read_text()
         assert no_overflow not in witness.read_text()
 

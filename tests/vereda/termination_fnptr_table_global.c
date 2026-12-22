@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --incremental-bmc --k-induction
-// RUN: -m64 --property termination --incremental-bmc --k-induction
-// RUN: -DLOCAL_TABLE -m32 --property termination --incremental-bmc --k-induction
-// RUN: -DLOCAL_TABLE -m64 --property termination --incremental-bmc --k-induction
+// RUN: -m32 --incremental-bmc --k-induction --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --termination --prune-const-writes
+// RUN: -DLOCAL_TABLE -m32 --incremental-bmc --k-induction --termination --prune-const-writes
+// RUN: -DLOCAL_TABLE -m64 --incremental-bmc --k-induction --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // A zero-initialized global table filled at runtime, as in cs_stateful-1.
 extern int __VERIFIER_nondet_int(void);

@@ -1,8 +1,8 @@
-// RUN: -m32 --k-induction --max-k-step 5 --property unreach-call
-// RUN: -m64 --k-induction --max-k-step 5 --property unreach-call
+// RUN: -m32 --k-induction --max-k-step 5 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 5 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT-NOT: ^TRUE$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The second call can increment y on three successive iterations. A step
 // preserving y at its initial value would incorrectly prove the assertion.
 extern unsigned __VERIFIER_nondet_uint(void);

@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 6
-; EXPECT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
+; RUN: --unwind 6 --termination --prune-const-writes
+; EXPECT: ^FAILED CHECK: non-termination$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; Both promises hold on every trip; all six checks admit the cycle.
 define i32 @main() {
 entry:

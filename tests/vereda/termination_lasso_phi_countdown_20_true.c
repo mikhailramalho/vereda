@@ -1,6 +1,6 @@
-// RUN: --property termination --incremental-bmc --max-k-step 500
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: --incremental-bmc --max-k-step 500 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // The decrement reaches the latch through a phi; no header state repeats.
 extern int __VERIFIER_nondet_int(void);
 int main(void) {

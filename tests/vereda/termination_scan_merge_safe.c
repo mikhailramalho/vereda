@@ -1,8 +1,8 @@
 // From #1780
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 // The return arm carries an unchanged pointer to a shared cleanup block.
 int main(void) {
   char text[] = "abcde";

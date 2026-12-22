@@ -1,17 +1,17 @@
-// RUN: -m32 --property termination --unwind 1 -DFORM=0
-// RUN: -m64 --property termination --unwind 1 -DFORM=0
-// RUN: -m32 --property termination --unwind 1 -DFORM=1
-// RUN: -m64 --property termination --unwind 1 -DFORM=1
-// RUN: -m32 --property termination --unwind 1 -DFORM=2
-// RUN: -m64 --property termination --unwind 1 -DFORM=2
-// RUN: -m32 --property termination --unwind 1 -DFORM=3
-// RUN: -m64 --property termination --unwind 1 -DFORM=3
-// RUN: -m32 --property termination --unwind 1 -DFORM=4
-// RUN: -m64 --property termination --unwind 1 -DFORM=4
-// RUN: -m32 --property termination --unwind 1 -DFORM=5
-// RUN: -m64 --property termination --unwind 1 -DFORM=5
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=0 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=1 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=2 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=3 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=4 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DFORM=5 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DFORM=5 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 
 extern unsigned int __VERIFIER_nondet_uint(void);
 

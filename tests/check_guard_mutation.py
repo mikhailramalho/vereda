@@ -78,7 +78,7 @@ def main():
     for directory in ("src", "models", "cmake", "tests"):
         shutil.copytree(root / directory, tree / directory,
                         ignore=shutil.ignore_patterns("__pycache__"))
-    for file in ("CMakeLists.txt", "vereda", "vereda-wrapper.py"):
+    for file in ("CMakeLists.txt", "vereda", "vereda-wrapper.py", "vereda_properties.py"):
         shutil.copy2(root / file, tree)
     build = tree / "build"
     temporary = work / "tmp"

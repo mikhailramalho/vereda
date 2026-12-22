@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --k-induction
+// RUN: --k-induction --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdio.h>
 

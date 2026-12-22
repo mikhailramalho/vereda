@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 #include <stdint.h>
 struct __attribute__((packed)) Cell {
   char pad;

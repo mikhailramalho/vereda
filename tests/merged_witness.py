@@ -9,6 +9,9 @@ import sys
 import tempfile
 
 frontend, binary, clang = (str(Path(x).resolve()) for x in sys.argv[1:])
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+UNREACH_CALL = str(Path(__file__).resolve().parent / "vereda/properties/unreach-call.prp")
 fixture = Path(__file__).parent / "vereda/witness_merged_safe.c"
 sanitize = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 
@@ -19,7 +22,7 @@ with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run([
             "prlimit", "--as=8589934592", "--", sys.executable, frontend,
             "--bin", binary, "--clang", clang, f"-m{width}", str(fixture),
-            "--k-induction", "--max-k-step", "4", "--property", "unreach-call",
+            "--k-induction", "--max-k-step", "4", *profile_flags("unreach-call", UNREACH_CALL),
             "--witness", str(witness)], cwd=root, capture_output=True,
             text=True, timeout=60, env={**os.environ, "TMPDIR": str(root)})
         assert result.returncode == 0, result.stdout + result.stderr

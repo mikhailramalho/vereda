@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --k-induction --max-k-step 32
-// RUN: -m64 --property termination --k-induction --max-k-step 32
-// EXPECT: ^TRUE$
+// RUN: -m32 --k-induction --max-k-step 32 --termination --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 32 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // Initialization is possible only once. Every later choice counts down.
 extern int __VERIFIER_nondet_int(void);
 int ready, g;

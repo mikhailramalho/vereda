@@ -1,5 +1,5 @@
-// RUN: -m32 --property termination --unwind 2
-// RUN: -m64 --property termination --incremental-bmc --k-induction
+// RUN: -m32 --unwind 2 --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --termination --prune-const-writes
 // EXPECT: (repeated loop-header state|reachable closed recurrent set)
 // EXPECT: ^VERIFICATION FAILED$
 // Repeatedly bypassing the callback is a concrete infinite execution.

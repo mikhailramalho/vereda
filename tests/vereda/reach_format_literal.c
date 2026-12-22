@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --k-induction
-// RUN: -m64 --property unreach-call --k-induction
+// RUN: -m32 --k-induction --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: No reachable error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdio.h>

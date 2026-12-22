@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --max-k-step 2
-// RUN: -m64 --property termination --max-k-step 2
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: ^FALSE
 // SCEV counts the inner loop, so it needs no ranking of its own.
 extern int __VERIFIER_nondet_int(void);

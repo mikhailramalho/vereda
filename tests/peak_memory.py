@@ -9,12 +9,14 @@ import tempfile
 import run
 
 frontend, binary, clang = sys.argv[1:]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
 with tempfile.TemporaryDirectory() as directory:
     source = Path(directory) / "main.ll"
     source.write_text("define i32 @main() { ret i32 0 }\n")
     for flags, status, verdict in (
-            (["--property", "termination"], 0, "SUCCESSFUL"),
-            (["--property", "no-overflow"], 0, "SUCCESSFUL"),
+            (profile_flags("termination"), 0, "SUCCESSFUL"),
+            (profile_flags("no-overflow"), 0, "SUCCESSFUL"),
             (["--entry", "missing"], 6, None),
             ([], 0, "SUCCESSFUL")):
         result = subprocess.run([binary, str(source), *flags], text=True,

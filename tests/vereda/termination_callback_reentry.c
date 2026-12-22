@@ -1,4 +1,4 @@
-// RUN: --property termination
+// RUN: --termination --prune-const-writes
 // EXPECT: Possible callback re-entry into handler via invoke
 // EXPECT: ^VERIFICATION UNKNOWN: call to install
 // EXPECT-NOT: Possible callback re-entry into main

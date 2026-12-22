@@ -1,4 +1,4 @@
-; RUN: --property=unreach-call
+; RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 ; EXPECT: ^VERIFICATION FAILED$
 ; EXPECT-NOT: null pointer passed as argument
 declare void @contract(ptr nonnull)

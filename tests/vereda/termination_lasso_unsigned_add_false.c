@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 4
-// RUN: -m64 --property termination --unwind 4
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 int main(void) {
   unsigned long x = 1;
   while (x != 0) x = (x + 2UL) & 3UL;

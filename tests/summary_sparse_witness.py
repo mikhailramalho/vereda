@@ -10,6 +10,9 @@ import tempfile
 import yaml
 
 frontend, binary, clang = (str(Path(p).resolve()) for p in sys.argv[1:])
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+UNREACH_CALL = str(Path(__file__).resolve().parent / "vereda/properties/unreach-call.prp")
 fixtures = Path(__file__).parent / "vereda"
 scratch = Path(binary).parent / "scratch"
 scratch.mkdir(exist_ok=True)
@@ -43,7 +46,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
         source = fixtures / (name + ".c")
         witness = root / (name + ".yml")
         result = run([sys.executable, frontend, "--bin", binary, "--clang", clang,
-                      str(source.resolve()), "--unwind", "1", "--property", "unreach-call",
+                      str(source.resolve()), "--unwind", "1", *profile_flags("unreach-call", UNREACH_CALL),
                       "--witness", str(witness)], cwd=root, preexec_fn=limit_verifier,
                      env={**os.environ, "TMPDIR": str(root)})
         assert result.returncode == 1, (name, result.stdout, result.stderr)

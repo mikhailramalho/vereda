@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness -
-// RUN: -m64 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness -
+// RUN: -m32 --k-induction --k-step 2 --max-k-step 10 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --k-step 2 --max-k-step 10 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT: invariant_set

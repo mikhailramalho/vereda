@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
 // EXPECT: Walking main
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // A masked scan forces a walk. The outer loop needs arbitrary pointer
 // offsets after the unwind bound, including its one-past exit state.
 extern unsigned __VERIFIER_nondet_uint(void);

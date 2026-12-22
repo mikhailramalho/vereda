@@ -1,7 +1,7 @@
-// RUN: -m64 --property termination --max-k-step 3 --k-step 2
-// RUN: -m32 --property termination --max-k-step 3 --k-step 2
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m64 --max-k-step 3 --k-step 2 --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 --k-step 2 --termination --prune-const-writes
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 
 extern unsigned __VERIFIER_nondet_uint(void);
 __attribute__((noinline)) static void set(int *p, int v) { *p = v; }

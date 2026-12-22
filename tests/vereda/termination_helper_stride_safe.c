@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --unwind 3
-// RUN: -m64 --property termination --unwind 3
-// EXPECT: ^TRUE$
+// RUN: -m32 --unwind 3 --termination --prune-const-writes
+// RUN: -m64 --unwind 3 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // A stride of four preserves both low bits. The bound can be below
 // the initial value, in which case the unsigned counter wraps.
 extern unsigned __VERIFIER_nondet_uint(void);

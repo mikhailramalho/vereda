@@ -1,5 +1,5 @@
-// RUN: -m32 --property termination --incremental-bmc --k-induction
-// RUN: -m64 --property termination --incremental-bmc --k-induction
+// RUN: -m32 --incremental-bmc --k-induction --termination --prune-const-writes
+// RUN: -m64 --incremental-bmc --k-induction --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 384$
 // EXPECT-NOT: call to __vereda_unknown_target
 // EXPECT-NOT: VERIFICATION SUCCESSFUL

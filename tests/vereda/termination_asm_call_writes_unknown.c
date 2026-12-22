@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // A routine outside the program may write through what it is given, as a
 // bodyless function may. The walker keeps memory across an asm that does not

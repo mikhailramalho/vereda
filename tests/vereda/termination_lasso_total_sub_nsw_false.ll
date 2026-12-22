@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 4
-; EXPECT: ^FALSE_TERMINATION$
-; EXPECT-NOT: ^TRUE$
+; RUN: --unwind 4 --termination --prune-const-writes
+; EXPECT: ^FAILED CHECK: non-termination$
+; EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 ; Checked arithmetic admits this discarded result: neither state overflows.
 define i32 @main() {
 entry:

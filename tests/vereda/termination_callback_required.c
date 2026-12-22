@@ -1,4 +1,4 @@
-// RUN: --property termination --unwind 3
+// RUN: --unwind 3 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: call to __vereda_unknown_target
 // EXPECT-NOT: ^VERIFICATION FAILED$
 // The only back edge goes through the call. Skipping its effects could

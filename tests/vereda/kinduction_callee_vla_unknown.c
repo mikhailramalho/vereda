@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8 --multi-property
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: -m32 --k-induction --max-k-step 8 --multi-property --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // On 32-bit targets LLVM forwards the constant to state. Keep the step visible.
 // Runtime-sized storage allocated once per call uses the ordinary symbolic
 // extent and expires at return, just like a constant-sized callee local.

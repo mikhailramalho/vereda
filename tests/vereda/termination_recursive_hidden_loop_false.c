@@ -1,6 +1,6 @@
-// RUN: --property termination
+// RUN: --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: .*$
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 static unsigned a(unsigned n);
 static unsigned b(unsigned n) { if (n == 3) for (;;) {} return a(n); }

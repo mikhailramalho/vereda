@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 6
-; RUN: -m64 --property termination --unwind 6
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 6 --termination --prune-const-writes
+; RUN: -m64 --unwind 6 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Index 3 forms a one-past pointer that cannot be loaded.
 ; The input audit must run before dead instructions disappear.
 @a = global [3 x i32] zeroinitializer, align 4

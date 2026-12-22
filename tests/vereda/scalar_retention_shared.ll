@@ -1,4 +1,4 @@
-; RUN: --property unreach-call
+; RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 ; EXPECT: ^VERIFICATION FAILED$
 ; LLVM shares this initializer between the retention list and a runtime table.
 @slot = internal global i32 0

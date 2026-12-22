@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 5 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 5 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 5 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 5 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Loop invariant candidate 2\*%\S+ \+ -1\*%\S+ in \[-5,-4\)
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$

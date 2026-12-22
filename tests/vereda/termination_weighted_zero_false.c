@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --max-k-step 4
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 4 --termination --prune-const-writes
 // EXPECT: VERIFICATION (UNKNOWN|FAILED)
-// EXPECT-NOT: ^TRUE$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The else arm can leave the state unchanged forever.
 extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {

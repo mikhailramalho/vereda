@@ -1,5 +1,5 @@
-// RUN: -m32 --property termination
-// RUN: -m64 --property termination
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // A function pointer parameter of a function that only direct calls run
 // holds what those calls pass: here count or skip, through two calls and a

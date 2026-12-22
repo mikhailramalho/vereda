@@ -1,8 +1,8 @@
 // From #1744
-// RUN: -m32 --property termination --unwind 12
-// RUN: -m64 --property termination --unwind 12
+// RUN: -m32 --unwind 12 --termination --prune-const-writes
+// RUN: -m64 --unwind 12 --termination --prune-const-writes
 // EXPECT: repeated loop-header state
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 #include <stdlib.h>
 
 // A three-bit counter. Omitting any one of the three storage kinds

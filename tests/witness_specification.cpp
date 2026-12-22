@@ -13,13 +13,13 @@ int main(int argc, char **argv) {
     std::string text;
     llvm::raw_string_ostream output(text);
     llvm::cantFail(vereda::witness::correctnessWitness(
-        info, "main", output, {invariant}, vereda::witness::Specification::NoOverflow));
+        info, "main", output, {invariant}, "CHECK( init(main()), LTL(G ! overflow) )", false));
     output.flush();
     assert(text.find("LTL(G ! overflow)") != std::string::npos);
     assert(text.find("content: []") != std::string::npos);
     assert(text.find("s == 0ULL") == std::string::npos);
     text.clear();
-    llvm::cantFail(vereda::witness::correctnessWitness(info, "main", output, {invariant}));
+    llvm::cantFail(vereda::witness::correctnessWitness(info, "main", output, {invariant}, "CHECK( init(main()), LTL(G ! call(reach_error())) )"));
     output.flush();
     assert(text.find("LTL(G ! call(reach_error()))") != std::string::npos);
     assert(text.find("value: \"s == 0ULL\"") != std::string::npos);

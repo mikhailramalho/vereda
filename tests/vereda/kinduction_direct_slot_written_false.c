@@ -1,7 +1,7 @@
 // RUN: -m32 --k-induction --max-k-step 3
 // RUN: -m64 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 3
+// RUN: -m32 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 3 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION (FAILED|UNKNOWN)
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern unsigned __VERIFIER_nondet_uint(void);

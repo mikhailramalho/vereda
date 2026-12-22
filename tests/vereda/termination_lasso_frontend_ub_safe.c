@@ -1,4 +1,4 @@
-// RUN: --property termination --unwind 2
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^FALSE_TERMINATION$
+// RUN: --unwind 2 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^FAILED CHECK: non-termination$
 int main(void) { (void)(1 / 1); while (0) {} return 0; }

@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --max-k-step 1
-// RUN: -m64 --property termination --max-k-step 1
-// EXPECT: ^(FALSE_TERMINATION|UNKNOWN)$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 --termination --prune-const-writes
+// EXPECT: ^(FAILED CHECK: non-termination|(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding))$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // A limit of UINT_MAX admits every residue.
 extern unsigned __VERIFIER_nondet_uint(void);
 int main(void) {

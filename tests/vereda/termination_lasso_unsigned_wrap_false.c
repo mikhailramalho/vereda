@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 6
-// RUN: -m64 --property termination --unwind 6
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 6 --termination --prune-const-writes
+// RUN: -m64 --unwind 6 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Unsigned wrapping is defined; each operation crosses its unsigned bound.
 int main(void) {
   unsigned x = 0;

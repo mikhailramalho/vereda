@@ -1,6 +1,6 @@
 // RUN: -m32 --unwind 3
 // RUN: -m64 --unwind 3
-// RUN: -m64 --unwind 3 --property valid-memsafety
+// RUN: -m64 --unwind 3 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: unwinding assertion
 #include <string.h>

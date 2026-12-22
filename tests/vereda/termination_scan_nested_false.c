@@ -1,8 +1,8 @@
 // From #1780
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
-// RUN: -m32 --property termination --unwind 8
-// RUN: -m64 --property termination --unwind 8
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
+// RUN: -m32 --unwind 8 --termination --prune-const-writes
+// RUN: -m64 --unwind 8 --termination --prune-const-writes
 // A reset after a match can repeat the same inner scan forever.
 int main(void) {
   char text[] = "abaac";

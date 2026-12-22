@@ -1,6 +1,6 @@
-// RUN: --property no-data-race
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
 // EXPECT: Static race check
-// EXPECT: ^TRUE$
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // A completed worker and a later instance of it cannot overlap.
 #include <pthread.h>
 

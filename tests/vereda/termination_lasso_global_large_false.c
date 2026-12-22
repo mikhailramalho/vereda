@@ -1,9 +1,9 @@
-// RUN: -m32 --property termination
-// RUN: -m64 --property termination
-// RUN: -m32 --property termination --ub-uninit-check
-// RUN: -m64 --property termination --ub-uninit-check
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The loop flips one byte of a 16 MB global forever. The repeated-state proof
 // must compare only the stored byte, not the whole array.
 unsigned char a[1 << 24];

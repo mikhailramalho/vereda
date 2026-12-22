@@ -1,6 +1,6 @@
 // Settling the pointer choices must preserve reachable violations.
-// RUN: -m32 --property unreach-call --unwind 4
-// RUN: -m64 --property unreach-call --unwind 4
+// RUN: -m32 --unwind 4 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --unwind 4 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 #include <stdlib.h>
 #include <string.h>

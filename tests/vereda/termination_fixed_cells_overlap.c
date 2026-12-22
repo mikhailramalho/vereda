@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 4
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m32 --unwind 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^UNKNOWN$
-// EXPECT-NOT: ^TRUE$
+// EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // On these little-endian targets a byte store resets the counter. The
 // local array prevents a lasso, so only the unwinding assertion fails.
 #ifdef SANITIZER_TEST

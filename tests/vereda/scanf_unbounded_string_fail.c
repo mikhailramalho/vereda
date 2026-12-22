@@ -22,3 +22,4 @@ int main(void) {
 // RUN: --multi-property
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: FAILED .*\[main\.array-bounds-violated\.\d+\]  line 17  dereference failure: array bounds violated by scanf length
+// RUN: --multi-property --property-file %S/properties/valid-memsafety.prp

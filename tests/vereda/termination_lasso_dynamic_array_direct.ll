@@ -1,5 +1,5 @@
-; RUN: -m64 --property termination --max-k-step 4
-; EXPECT: ^FALSE_TERMINATION$
+; RUN: -m64 --max-k-step 4 --termination --prune-const-writes
+; EXPECT: ^FAILED CHECK: non-termination$
 ; EXPECT: (repeated loop-header state|reachable closed recurrent set)
 ; A typed allocation used directly, with an index beyond the first pair.
 target triple = "x86_64-unknown-linux-gnu"

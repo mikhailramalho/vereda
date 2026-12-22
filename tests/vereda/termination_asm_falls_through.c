@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^SCEV bounds every loop and no function recurses$
 // An inline asm of moves and bit tests runs to its end and goes on at the

@@ -11,6 +11,9 @@ import sys
 import tempfile
 
 frontend, binary, clang = (str(Path(x).resolve()) for x in sys.argv[1:])
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from vereda_properties import profile_flags  # pylint: disable=wrong-import-position
+UNREACH_CALL = str(Path(__file__).resolve().parent / "vereda/properties/unreach-call.prp")
 fixture = Path(__file__).parent / "vereda/witness_guarded_safe.c"
 scratch = Path(binary).parent / "scratch"
 scratch.mkdir(exist_ok=True)
@@ -23,7 +26,7 @@ def check_projected(root, width):
     path = root / f"resume-{width}.yml"
     result = subprocess.run([
         sys.executable, frontend, "--bin", binary, "--clang", clang,
-        f"-m{width}", str(source), "--k-induction", "--property", "unreach-call",
+        f"-m{width}", str(source), "--k-induction", *profile_flags("unreach-call", UNREACH_CALL),
         "--witness", str(path)], cwd=root, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     lines = source.read_text().splitlines()
@@ -70,7 +73,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as directory:
         result = subprocess.run([
             sys.executable, frontend,
             "--bin", binary, "--clang", clang, f"-m{width}", str(fixture),
-            "--k-induction", "--max-k-step", "4", "--property", "unreach-call",
+            "--k-induction", "--max-k-step", "4", *profile_flags("unreach-call", UNREACH_CALL),
             "--witness", str(witness)], cwd=root, capture_output=True, text=True,
             timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr

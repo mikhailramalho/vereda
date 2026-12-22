@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT-NOT: ^TRUE$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 static unsigned state;
 static unsigned descend(unsigned n) {
   state = 1;

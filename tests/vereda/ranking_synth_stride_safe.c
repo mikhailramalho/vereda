@@ -1,11 +1,11 @@
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint8_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint16_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint32_t
-// RUN: -m32 --property termination --max-k-step 3 -DT=uint64_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint8_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint16_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint32_t
-// RUN: -m64 --property termination --max-k-step 3 -DT=uint64_t
+// RUN: -m32 --max-k-step 3 -DT=uint8_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint16_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint32_t --termination --prune-const-writes
+// RUN: -m32 --max-k-step 3 -DT=uint64_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint8_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint16_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint32_t --termination --prune-const-writes
+// RUN: -m64 --max-k-step 3 -DT=uint64_t --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: A linear ranking bounds every continuing iteration
 // The final stride may cross 1. No step can underflow.

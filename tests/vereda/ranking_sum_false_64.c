@@ -1,6 +1,6 @@
-// RUN: -m64 --property termination --max-k-step 2
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
+// EXPECT: ^FAILED CHECK: non-termination$
 // Alternating the two branches returns to the starting state.
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 extern int __VERIFIER_nondet_int(void);

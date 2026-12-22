@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // The label an asm calls is all another asm holds, which ir drops as an asm
 // that runs nothing; the loop after it still runs (#1400).

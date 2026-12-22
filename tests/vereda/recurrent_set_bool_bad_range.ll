@@ -1,5 +1,5 @@
-; RUN: --property termination --unwind 2
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 2 --termination --prune-const-writes
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; A Boolean-looking load annotation cannot justify a stored byte of two.
 define i32 @main() {
 entry:

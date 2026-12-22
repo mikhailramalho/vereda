@@ -1,9 +1,9 @@
-// RUN: -m32 --property termination --unwind 1
-// RUN: -m64 --property termination --unwind 1
-// RUN: -m32 --property termination --unwind 1 -DEARLY_RETURN
-// RUN: -m64 --property termination --unwind 1 -DEARLY_RETURN
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^UNKNOWN$
+// RUN: -m32 --unwind 1 --termination --prune-const-writes
+// RUN: -m64 --unwind 1 --termination --prune-const-writes
+// RUN: -m32 --unwind 1 -DEARLY_RETURN --termination --prune-const-writes
+// RUN: -m64 --unwind 1 -DEARLY_RETURN --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // The unsigned loop terminates, and its fixed memory write stays in the
 // proof copy rather than being optimized using undefined behaviour.
 extern unsigned __VERIFIER_nondet_uint(void);

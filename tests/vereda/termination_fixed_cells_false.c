@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --unwind 4
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m32 --unwind 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // On these little-endian targets a byte store resets the counter. The
 // static array lets the walker witness the repeated state.
 #ifdef SANITIZER_TEST

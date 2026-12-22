@@ -39,7 +39,7 @@ int main()
   }
 }
 // Imported from ESBMC regression/k-induction/pointer_write_heap_root
-// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success --property unreach-call
+// RUN: --k-induction --max-k-step 12 --ub-pointer-check=false --force-malloc-success --runtime-checks=false --sanitizer-checks=false --error-call=reach_error
 // MODE: CORE
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Vereda: verdict SUCCESSFUL

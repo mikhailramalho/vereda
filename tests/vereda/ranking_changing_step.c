@@ -1,10 +1,10 @@
-// RUN: -m32 --property termination --max-k-step 1
-// RUN: -m64 --property termination --max-k-step 1
-// RUN: -m32 -DROTATE --property termination --max-k-step 1
-// RUN: -m64 -DROTATE --property termination --max-k-step 1
-// RUN: -m32 -DREVERSE --property termination --max-k-step 1
-// RUN: -m64 -DREVERSE --property termination --max-k-step 1
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 --termination --prune-const-writes
+// RUN: -m32 -DROTATE --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 -DROTATE --max-k-step 1 --termination --prune-const-writes
+// RUN: -m32 -DREVERSE --max-k-step 1 --termination --prune-const-writes
+// RUN: -m64 -DREVERSE --max-k-step 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
 int main(void) {
   int x = __VERIFIER_nondet_int();

@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination --unwind 4
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: unwinding assertion loop 0
 // Going past a repeated string instruction proves nothing about the loop

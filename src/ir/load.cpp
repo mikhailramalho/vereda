@@ -6297,7 +6297,7 @@ static void shareIntegerCalls(ArrayRef<Function *> order) {
 // The step's arbitrary header covers iterations within one invocation: its
 // invariant inputs and object roots still belong to that invocation. Expand
 // repeated call paths instead of sharing that state or its candidate evidence.
-Error separateInductionCalls(Function &entry, bool unreachCall) {
+Error separateInductionCalls(Function &entry, bool unreachCall, StringRef errorCall) {
   SmallPtrSet<Function *, 16> active, done;
   SmallVector<Function *, 16> order;
   DenseMap<Function *, SmallVector<CallBase *, 4>> calls;
@@ -6413,9 +6413,10 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       if (!singleAlloca && (entries[g] < 2 || !needsStep[g]))
         continue;
       // The walker checks these call boundaries even when a body exists.
-      // Inlining must not erase reach_error or a model's whole-range checks.
+      // Inlining must not erase a configured failure call or a model's whole-range checks.
       StringRef name = g->getName();
-      if (name == "reach_error" || name.starts_with("__ubsan_") ||
+      if (name == "reach_error" || (!errorCall.empty() && name == errorCall) ||
+          name.starts_with("__ubsan_") ||
           name.starts_with("__vereda_") || name.starts_with("_R") ||
           name.starts_with("_ZN") ||
           (g->getMetadata("vereda.linked.model") &&

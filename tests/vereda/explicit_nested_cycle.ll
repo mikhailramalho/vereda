@@ -1,6 +1,6 @@
 ; From #1790
-; RUN: --property termination --max-k-step 1
-; EXPECT: ^FALSE_TERMINATION$
+; RUN: --max-k-step 1 --termination --prune-const-writes
+; EXPECT: ^FAILED CHECK: non-termination$
 ; Choosing 2 on every visit returns to the same outer state in one step.
 ; Choosing 1 instead cycles in the inner loop.
 declare i32 @__VERIFIER_nondet_uint()

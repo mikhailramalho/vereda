@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: -m32 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 8 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // The callee's buffer is filled by a function that takes its address and
 // keeps nothing of it.
 // EXPECT: Proved by k-induction

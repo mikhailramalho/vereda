@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // A memory clobber lets the asm write memory, but the counter lives in a
 // register the asm only reads, so the loop ends; the proof takes no fact

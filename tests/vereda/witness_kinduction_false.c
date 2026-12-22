@@ -1,8 +1,8 @@
 // x = 6 - 2k satisfies the inductive step at every k, but the step never
 // answers FALSE and its havocked model is never a witness. The violation
 // witness comes from the base case, whose path starts at main.
-// RUN: -m32 --k-induction --property unreach-call --max-k-step 8 --witness -
-// RUN: -m64 --k-induction --property unreach-call --max-k-step 8 --witness -
+// RUN: -m32 --k-induction --max-k-step 8 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 8 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Inductive step k = 1 inconclusive
 // EXPECT: entry_type: "violation_sequence"
 // EXPECT: type: "target"\n.*\n +location:\n.*\n +line: 19\n

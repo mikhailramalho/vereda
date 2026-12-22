@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 8
-; RUN: -m64 --property termination --unwind 8
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Each iteration ends and starts %t again, then reads it before writing it.
 ; Promotion would give that load the 1 stored before the loop on every
 ; iteration, a repeated state, but after the restart %t holds no value the

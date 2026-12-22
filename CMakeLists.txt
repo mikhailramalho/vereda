@@ -181,6 +181,7 @@ add_subdirectory(tests)
 
 install(TARGETS vereda-bin RUNTIME DESTINATION bin)
 install(PROGRAMS vereda vereda-wrapper.py DESTINATION bin)
+install(FILES vereda_properties.py DESTINATION bin)
 install(FILES "${CMAKE_BINARY_DIR}/models-32.bc" "${CMAKE_BINARY_DIR}/models-64.bc"
               "${CMAKE_BINARY_DIR}/rustc-path.txt" "${CMAKE_BINARY_DIR}/clang-path.txt"
         DESTINATION bin)

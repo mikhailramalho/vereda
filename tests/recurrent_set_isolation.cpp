@@ -67,7 +67,9 @@ static void claimsAcrossBounds(const char *program) {
   checks::Checks checks;
   walker::Trace trace;
   walker::Options options;
-  options.property = walker::Property::Termination;
+  options.selection = {false, false, "", true};
+  options.pointerCheck = false;
+  options.selection.pruneConstWrites = true;
   options.summarise = false;
   options.showIterations = false;
   walker::Incremental walk(*module->getFunction("main"), options, encoder, memory, checks, trace);

@@ -1,6 +1,6 @@
 // Export the callee's loop input even when the initializer differs.
-// RUN: -m32 --k-induction --max-k-step 1 --property unreach-call --witness -
-// RUN: -m64 --incremental-bmc --max-k-step 1 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 1 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
+// RUN: -m64 --incremental-bmc --max-k-step 1 --witness - --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes --witness-specification=%S/properties/unreach-call.prp
 // EXPECT: Invariant global loads exclude all error calls
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: entry_type: "invariant_set"

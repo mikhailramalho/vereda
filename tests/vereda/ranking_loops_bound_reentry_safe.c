@@ -1,5 +1,5 @@
-// RUN: -m32 --property termination --max-k-step 2
-// RUN: -m64 --property termination --max-k-step 2
+// RUN: -m32 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 2 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: A linear ranking bounds every continuing iteration
 extern int __VERIFIER_nondet_int(void);

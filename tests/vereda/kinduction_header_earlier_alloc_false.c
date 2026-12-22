@@ -1,6 +1,6 @@
-// RUN: -m32 --k-induction --max-k-step 6 --property unreach-call --force-malloc-success
-// RUN: -m64 --k-induction --max-k-step 6 --property unreach-call --force-malloc-success
-// EXPECT: ^FALSE_REACH$
+// RUN: -m32 --k-induction --max-k-step 6 --force-malloc-success --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --k-induction --max-k-step 6 --force-malloc-success --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// EXPECT: ^FAILED CHECK: assertion$
 // make() also runs inside the loop. Its earlier result still points to
 // a concrete object, which must change on the iteration before the check.
 #include <stdlib.h>

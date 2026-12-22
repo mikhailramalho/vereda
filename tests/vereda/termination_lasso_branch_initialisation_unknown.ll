@@ -1,6 +1,6 @@
-; RUN: --property termination --unwind 4
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: --unwind 4 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; One branch restarts the lifetime after writing. The merge must not
 ; preserve the written state from the other branch or the old lifetime.
 declare void @llvm.lifetime.start.p0(ptr)

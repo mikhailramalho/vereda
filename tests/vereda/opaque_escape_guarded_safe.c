@@ -1,7 +1,7 @@
 // An opaque call on an infeasible branch does not expose its argument to a
 // later opaque call on the merged path (#2245).
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
+// RUN: -m64 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: ^VERIFICATION FAILED$
 extern void reach_error(void);

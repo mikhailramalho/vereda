@@ -1,5 +1,5 @@
-// RUN: --property termination --unwind 1
-// EXPECT: ^TRUE$
+// RUN: --unwind 1 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 extern int __VERIFIER_nondet_int(void);
 static int forward(char *p) {
   long n = 0;

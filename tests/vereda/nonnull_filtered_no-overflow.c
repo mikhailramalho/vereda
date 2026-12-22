@@ -1,4 +1,4 @@
-// RUN: --property=no-overflow --ub-signed-overflow-check
+// RUN: --ub-signed-overflow-check --runtime-checks=false --ub-pointer-check=false --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: null pointer passed as argument
 #include <stdio.h>

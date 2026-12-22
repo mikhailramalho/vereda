@@ -1,5 +1,5 @@
-// RUN: -m32 --property=termination
-// RUN: -m64 --property=termination
+// RUN: -m32 --termination --prune-const-writes
+// RUN: -m64 --termination --prune-const-writes
 // RUN: -m32 --k-induction --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$

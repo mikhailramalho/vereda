@@ -1,7 +1,7 @@
-; RUN: -m32 --property termination --unwind 8
-; RUN: -m64 --property termination --unwind 8
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Each iteration restarts %t and writes it on one branch only before reading
 ; it, so on the other branch the load reads no value the program wrote:
 ; promotion would give it the 1 of an earlier iteration, a repeated state.

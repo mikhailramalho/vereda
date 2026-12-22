@@ -1,7 +1,7 @@
-// RUN: -m32 --property termination --unwind 4
-// RUN: -m64 --property termination --unwind 4
-// EXPECT: ^FALSE_TERMINATION$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --unwind 4 --termination --prune-const-writes
+// RUN: -m64 --unwind 4 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // The callee's nsw add never overflows; the state recurs after it returns.
 int level;
 static void rise(void) {

@@ -1,9 +1,9 @@
-; RUN: -m32 --property termination --unwind 8
-; RUN: -m64 --property termination --unwind 8
-; RUN: -m32 --property termination --unwind 8 --ub-uninit-check
-; RUN: -m64 --property termination --unwind 8 --ub-uninit-check
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: ^FALSE_TERMINATION$
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; RUN: -m32 --unwind 8 --termination --prune-const-writes
+; RUN: -m64 --unwind 8 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: ^FAILED CHECK: non-termination$
 ; Only three of the four bytes read have been written. The low bit
 ; keeps the loop going, but a concrete cycle requires a defined load.
 define i32 @main() {

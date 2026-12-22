@@ -1,5 +1,5 @@
-// RUN: --property termination
-// EXPECT-NOT: FALSE_TERMINATION
+// RUN: --termination --prune-const-writes
+// EXPECT-NOT: FAILED CHECK: non-termination
 // The program's own toascii counts up, so the loop ends after 300 turns, but
 // InstCombine reads a call to that name as x & 127, under which the loop
 // would repeat its state: a callee with a C library name is not admitted.

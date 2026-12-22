@@ -43,7 +43,7 @@ class Tool(benchexec.tools.template.BaseTool2):
     def program_files(self, executable):
         import os
         root = os.path.dirname(executable)
-        files = [executable, os.path.join(root, "vereda")]
+        files = [executable, os.path.join(root, "vereda"), os.path.join(root, "vereda_properties.py")]
         binary_dir = root
         if not os.path.isfile(os.path.join(root, "vereda-bin")):
             binary_dir = os.path.join(root, "build")

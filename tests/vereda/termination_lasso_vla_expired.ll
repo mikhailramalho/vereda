@@ -1,6 +1,6 @@
-; RUN: -m64 --property termination --max-k-step 9
-; EXPECT: ^UNKNOWN$
-; EXPECT-NOT: FALSE_TERMINATION
+; RUN: -m64 --max-k-step 9 --termination --prune-const-writes
+; EXPECT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
+; EXPECT-NOT: FAILED CHECK: non-termination
 target triple = "x86_64-unknown-linux-gnu"
 declare ptr @llvm.stacksave.p0()
 declare void @llvm.stackrestore.p0(ptr)

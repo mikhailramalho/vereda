@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --incremental-bmc --max-k-step 2
+// RUN: --incremental-bmc --max-k-step 2 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --error-call=reach_error --prune-const-writes
 // EXPECT-NOT: Invariant global loads exclude
 // EXPECT: ^VERIFICATION FAILED$
 extern void reach_error(void);

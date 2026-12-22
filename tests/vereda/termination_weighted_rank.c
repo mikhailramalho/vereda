@@ -1,11 +1,11 @@
-// RUN: -m32 --property termination --max-k-step 4
-// RUN: -m64 --property termination --max-k-step 4
-// RUN: -m32 -DSIGNED --property termination --max-k-step 4
-// RUN: -m64 -DSIGNED --property termination --max-k-step 4
-// RUN: -m32 -DCOEFFICIENT=17 --property termination --max-k-step 4
-// RUN: -m64 -DCOEFFICIENT=17 --property termination --max-k-step 4
-// EXPECT: ^TRUE$
-// EXPECT-NOT: ^UNKNOWN$
+// RUN: -m32 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m32 -DSIGNED --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DSIGNED --max-k-step 4 --termination --prune-const-writes
+// RUN: -m32 -DCOEFFICIENT=17 --max-k-step 4 --termination --prune-const-writes
+// RUN: -m64 -DCOEFFICIENT=17 --max-k-step 4 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT-NOT: ^(?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)$
 // Every continuing iteration decreases COEFFICIENT*x+y by one.
 extern unsigned __VERIFIER_nondet_uint(void);
 #ifdef SIGNED

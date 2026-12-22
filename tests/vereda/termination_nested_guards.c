@@ -1,6 +1,6 @@
-// RUN: -m32 --property termination --unwind 2
-// RUN: -m64 --property termination --unwind 2
-// EXPECT: ^TRUE$
+// RUN: -m32 --unwind 2 --termination --prune-const-writes
+// RUN: -m64 --unwind 2 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // A dominating input guard bounds every re-entry. An assertion helper
 // exits via the real abort and excludes zero on every continuing edge.
 extern int __VERIFIER_nondet_int();

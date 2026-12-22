@@ -35,5 +35,5 @@ int main(void)
   return 0;
 }
 // Imported from ESBMC regression/esbmc-unix/github_4433_calloc_overflow_norace
-// RUN: --ub-div-by-zero-check=false --force-malloc-success --vla-size-check=false -m32 --ub-pointer-check=false --property unreach-call
+// RUN: --force-malloc-success -m32 --ub-pointer-check=false --runtime-checks=false --sanitizer-checks=false --error-call=reach_error
 // EXPECT: ^VERIFICATION SUCCESSFUL$

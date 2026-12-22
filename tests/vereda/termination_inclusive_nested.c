@@ -1,8 +1,8 @@
-// RUN: -m32 --property termination --max-k-step 1 -DSTEP=1
-// RUN: -m64 --property termination --max-k-step 1 -DSTEP=1
-// RUN: -m32 --property termination --max-k-step 1 -DSTEP=3
-// RUN: -m64 --property termination --max-k-step 1 -DSTEP=3
-// EXPECT: ^TRUE$
+// RUN: -m32 --max-k-step 1 -DSTEP=1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 -DSTEP=1 --termination --prune-const-writes
+// RUN: -m32 --max-k-step 1 -DSTEP=3 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 -DSTEP=3 --termination --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // The guarded caller excludes INT_MIN on entry. Subsequent descending
 // steps never start from INT_MIN, so the inner bound cannot be INT_MAX.
 extern int __VERIFIER_nondet_int(void);

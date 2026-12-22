@@ -1,6 +1,6 @@
-// RUN: -m32 -DCASE=0 --property termination --max-k-step 2
-// RUN: -m64 -DCASE=0 --property termination --max-k-step 2
-// EXPECT: ^FALSE_TERMINATION$
+// RUN: -m32 -DCASE=0 --max-k-step 2 --termination --prune-const-writes
+// RUN: -m64 -DCASE=0 --max-k-step 2 --termination --prune-const-writes
+// EXPECT: ^FAILED CHECK: non-termination$
 // EXPECT: repeated loop-header state
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // The step wraps to zero on re-entry, or a different load follows the guard.

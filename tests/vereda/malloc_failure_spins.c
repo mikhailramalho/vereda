@@ -1,5 +1,5 @@
-// RUN: --property valid-memcleanup --unwind 41
-// RUN: --property valid-memsafety --unwind 41
+// RUN: --unwind 41 --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --memory-cleanup-check --prune-const-writes
+// RUN: --unwind 41 --runtime-checks=false --sanitizer-checks=false --memory-event-checks --memory-leak-check --no-reachable-memory-leak --no-abnormal-memory-leak --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT: forgotten memory
 // EXPECT: ^\[INFO\] Walk time: .*, 0 symbols,

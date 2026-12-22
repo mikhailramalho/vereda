@@ -1,5 +1,5 @@
-// RUN: -m32 --unsigned-overflow-check --property no-overflow --incremental-bmc --k-induction --max-k-step 4
-// RUN: -m64 --unsigned-overflow-check --property no-overflow --incremental-bmc --k-induction --max-k-step 4
+// RUN: -m32 --unsigned-overflow-check --incremental-bmc --k-induction --max-k-step 4 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
+// RUN: -m64 --unsigned-overflow-check --incremental-bmc --k-induction --max-k-step 4 --runtime-checks=false --ub-pointer-check=false --prune-const-writes
 // EXPECT: ^VERIFICATION FAILED$
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A total that starts 10 below UINT_MAX overflows on the first byte above 10.

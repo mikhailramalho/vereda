@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN: inline assembly at
 // An inline asm with a jump may loop where no walk sees it, so termination
 // stays unknown even though this jump only goes on (#1368).

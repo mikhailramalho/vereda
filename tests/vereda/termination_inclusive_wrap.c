@@ -1,9 +1,9 @@
-// RUN: -m32 --property termination --max-k-step 1 -DSTEP=1
-// RUN: -m64 --property termination --max-k-step 1 -DSTEP=1
-// RUN: -m32 --property termination --max-k-step 1 -DSTEP=2
-// RUN: -m64 --property termination --max-k-step 1 -DSTEP=2
-// EXPECT: ^(UNKNOWN|FALSE_TERMINATION)$
-// EXPECT-NOT: ^TRUE$
+// RUN: -m32 --max-k-step 1 -DSTEP=1 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 -DSTEP=1 --termination --prune-const-writes
+// RUN: -m32 --max-k-step 1 -DSTEP=2 --termination --prune-const-writes
+// RUN: -m64 --max-k-step 1 -DSTEP=2 --termination --prune-const-writes
+// EXPECT: ^((?:VERIFICATION UNKNOWN.*|FAILED CHECK: unwinding)|FAILED CHECK: non-termination)$
+// EXPECT-NOT: ^VERIFICATION SUCCESSFUL$
 // Zero gives UINT_MAX after subtraction. With an even step a counter
 // starting at zero skips UINT_MAX and can loop at bound UINT_MAX - 1.
 extern unsigned __VERIFIER_nondet_uint(void);

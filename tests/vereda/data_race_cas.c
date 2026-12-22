@@ -1,5 +1,5 @@
-// RUN: --property no-data-race
-// EXPECT: ^TRUE$
+// RUN: --runtime-checks=false --sanitizer-checks=false --ub-pointer-check=false --ub-data-race-check --prune-const-writes
+// EXPECT: ^VERIFICATION SUCCESSFUL$
 // The compare-exchange always fails, so both threads only read.
 #include <pthread.h>
 

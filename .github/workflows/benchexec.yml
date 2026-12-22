@@ -111,7 +111,7 @@ jobs:
           cmake -S . -B build -G Ninja -DDOWNLOAD_DEPENDENCIES=ON
           ninja -C build vereda-bin models
           mkdir tool
-          cp vereda vereda-wrapper.py build/models-32.bc build/models-64.bc tool/
+          cp vereda vereda-wrapper.py vereda_properties.py build/models-32.bc build/models-64.bc tool/
           strip -o tool/vereda-bin build/vereda-bin
           tar -cf vereda.tar tool
 

@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: VERIFICATION SUCCESSFUL
 // A mov is on the list, but this one writes memory through an indirect

@@ -1,4 +1,4 @@
-// RUN: -m64 --property termination
+// RUN: -m64 --termination --prune-const-writes
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: ^SCEV bounds every loop and no function recurses$
 // A repeated string instruction ends once its count register is zero. One
