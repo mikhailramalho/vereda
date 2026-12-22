@@ -38,6 +38,20 @@ int main() {
         assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(actual, expected)))}) ==
                camada::CheckResult::UNSAT);
       };
+      if (!right) {
+        // With a shared fallback, a word store must build the same array
+        // terms as its byte stores. Keep b shared by starting before set.
+        auto span = st, bytes = st;
+        mem.store(span, at, x, word);
+        for (unsigned i = 0; i < 8; ++i)
+          mem.store(bytes, mem.advance(at, t.bv(i, bits)), t.extract(x, 8 * i + 7, 8 * i),
+                    llvm::Type::getInt8Ty(ctx));
+        uint64_t first = t.constant(mem.object(a))->getZExtValue();
+        uint64_t second = t.constant(mem.object(b))->getZExtValue();
+        assert(!span.separate.find({second, 0}));
+        assert(span.data == bytes.data && span.prov == bytes.prov);
+        assert(span.separate.find({first, 0})->data == bytes.separate.find({first, 0})->data);
+      }
       mem.set(st, a, t.bv(0, 8), 32);
       mem.set(st, b, t.bv(0, 8), 32);
       mem.store(st, at, x, word);

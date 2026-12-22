@@ -3779,7 +3779,7 @@ void Memory::writeSpan(State &st, Term p, uint64_t n,
 void Memory::writeSymbolic(State &st, Term p, uint64_t n,
                            llvm::function_ref<State::Cell(uint64_t)> byte, bool projected) {
   // Advancing wraps only the offset. Each candidate therefore takes
-  // every byte or none. Fold stores in order before guarding each array.
+  // every byte or none. Resolve the candidates just once per span.
   struct Target {
     uint64_t id;
     Term guard;
@@ -3795,27 +3795,37 @@ void Memory::writeSymbolic(State &st, Term p, uint64_t n,
       shared = true;
       continue;
     }
-    Term is = ids.size() == 1 ? t.boolean(true) : t.eq(obj, t.bv(o, ObjBits));
-    if (t.isFalse(is))
-      continue;
-    if (!projected && fieldStorage.count(o))
-      throw Unsupported("field array write with an unresolved offset");
-    targets.push_back({o, is, *own, *own});
+    targets.push_back({o, {}, *own, *own});
   }
+  auto choose = [&](Term guard, const State::Cell &stored, const State::Cell &old) {
+    return State::Cell{t.ite(guard, stored.data, old.data), t.ite(guard, stored.prov, old.prov)};
+  };
   for (uint64_t i = 0; i < n; ++i) {
     Term at = bytePtr(p, i);
     State::Cell c = byte(i);
-    for (auto &target : targets)
-      target.updated = storeOwn(target.id, target.updated, at, c);
+    for (auto &target : targets) {
+      if (!target.guard)
+        target.guard = ids.size() == 1 ? t.boolean(true) : t.eq(obj, t.bv(target.id, ObjBits));
+      if (t.isFalse(target.guard))
+        continue;
+      if (!i && !projected && fieldStorage.count(target.id))
+        throw Unsupported("field array write with an unresolved offset");
+      State::Cell stored = storeOwn(target.id, target.updated, at, c);
+      // A shared fallback takes unconditional byte stores. Keep the same
+      // byte order on the separate arms so mixed dispatch retains the
+      // original array structure. Only a complete dispatch can forward
+      // a common suffix of stores on every arm.
+      target.updated = shared ? choose(target.guard, stored, target.updated) : stored;
+    }
     if (shared) {
       st.data = t.store(st.data, at, c.data);
       st.prov = t.store(st.prov, at, c.prov);
     }
   }
   for (const auto &target : targets)
-    st.separate.set({target.id, 0},
-                    {t.ite(target.guard, target.updated.data, target.original.data),
-                     t.ite(target.guard, target.updated.prov, target.original.prov)});
+    if (!t.isFalse(target.guard))
+      st.separate.set({target.id, 0}, shared ? target.updated
+                                             : choose(target.guard, target.updated, target.original));
 }
 
 static void mergePredicateCounts(vereda::encode::Terms &t, Term c,

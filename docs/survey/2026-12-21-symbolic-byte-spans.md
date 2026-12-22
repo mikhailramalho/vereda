@@ -5,9 +5,10 @@ offset and keeps the object. Cache candidates by that object, retaining
 whole pointer choices when traversal must open their arms. The existing
 invalidation paths still handle changes to provenance and integer origins.
 
-For an unresolved write, fold the bytes in order into each candidate
-and guard its final data and provenance arrays once. Shared memory keeps
-the full pointer as its index. Known bytes, split pointers and field
+When every candidate has separate arrays, fold the bytes in order
+into each candidate and guard its final arrays once. In a mixed
+dispatch, keep the byte guards and update shared memory unconditionally
+at the full pointer. Known bytes, split pointers and field
 routing use their existing paths. A load or copy can dispatch arrays
 once for the duration of a read when their index and element layouts
 agree. Offset indexing needs separate storage for every candidate.
@@ -69,5 +70,33 @@ The focused suite covers memory, field layouts, object partitioning,
 pointers, copies and forwarding. Direct memory tests exercise both
 pointer widths, mixed layouts, unaligned spans, overlapping copies,
 fills, untouched arrays and pointer provenance.
+
+## Mixed shared and separate arrays
+
+In the original implementation the CI bench on incremental-26 reported
+43.49 → 62.17 s wall and 37.84 → 51.57 s solve. A local trace through
+bound 8 found that all 380 symbolic writes had a shared fallback.
+That backing takes unconditional stores. Hoisting guards on just the
+separate arms changed the solver's array structure without exposing
+a common store sequence across the dispatch.
+
+For these mixed targets, keep the same byte-level choices and term
+creation order as individual writes, reusing the candidate list and
+guards. A direct test compares the resulting arrays with eight byte
+stores at a symbolic offset. It failed with the original change and
+passed with the correction at both pointer widths.
+
+With CI base 50234438d and local LLVM 23.1.6, all four SMT dumps for
+the base and inductive steps at bounds 1 and 8 were byte-identical
+between base and correction. The first inductive solve took 15.9 s
+on base, 40.6 s before the correction and 14.0 s after it. These are
+phase times only.
+
+With the full test flags and a 300 s external limit both binaries
+returned FAILED and peaked at 910 MB. Wall time was 135.94 s on base
+and 143.01 s after the correction, a 5.2% increase on the shared host.
+User instructions were 298.29 and 298.21 billion respectively. The
+8- and 32-array each-write controls still verified successfully in
+1.64 and 3.00 s end to end.
 
 Follow-up issues: none
