@@ -1,4 +1,5 @@
 #include "analysis/octagons.h"
+#include "analysis/call_slice.h"
 #include "analysis/intervals.h"
 #include "ir/callee.h"
 #include <llvm/ADT/DenseMap.h>
@@ -515,8 +516,7 @@ private:
         }
       }
     SmallVector<const Function *> visit{&entry};
-    DenseMap<const Function *, SmallVector<const CallBase *>> sites;
-    SmallVector<const Function *> targets;
+    CallSlice slice;
     while (!visit.empty()) {
       auto *f = visit.pop_back_val();
       if (f->isDeclaration() || plans.contains(f))
@@ -537,12 +537,12 @@ private:
           if (auto *call = dyn_cast<CallBase>(&i))
             if (auto *callee = ir::calledFunction(*call)) {
               if (endsPath(*call)) {
-                targets.push_back(f);
+                slice.relevant.insert(f);
                 continue;
               }
               if (callee->isDeclaration())
                 continue;
-              sites[callee].push_back(call);
+              slice.sites[callee].push_back(call);
               visit.push_back(callee);
             }
           if (isa<ICmpInst, SwitchInst>(i))
@@ -564,15 +564,9 @@ private:
     // reach the property. Other callees enter through an actual data
     // dependency, such as a result or a write to a tracked cell. A call
     // whose outputs are dead needs no analysis of its private loops.
-    DenseSet<const Function *> relevant;
-    while (!targets.empty()) {
-      auto *f = targets.pop_back_val();
-      if (relevant.insert(f).second)
-        for (auto *site : sites[f])
-          targets.push_back(site->getFunction());
-    }
+    slice.includeCallers();
     for (auto &[f, plan] : plans) {
-      if (!relevant.empty() && !relevant.contains(f))
+      if (!slice.relevant.empty() && !slice.relevant.contains(f))
         continue;
       for (Block b : plan.order) {
         if (plan.headers.contains(b))
@@ -602,16 +596,8 @@ private:
             todo.push_back(l);
       } else if (auto *l = dyn_cast<LoadInst>(v)) {
         todo.push_back(l->getPointerOperand());
-      } else if (auto *arg = dyn_cast<Argument>(v)) {
-        for (auto *c : sites[arg->getParent()])
-          if (V a = ir::calledArgument(*c, *arg))
-            todo.push_back(a);
-      } else if (auto *call = dyn_cast<CallBase>(v)) {
-        if (auto *callee = ir::calledFunction(*call))
-          for (auto &b : *callee)
-            if (auto *r = dyn_cast<ReturnInst>(b.getTerminator());
-                r && r->getReturnValue())
-              todo.push_back(r->getReturnValue());
+      } else if (isa<Argument, CallBase>(v)) {
+        slice.addInputs(v, todo);
       } else if (auto *sel = dyn_cast<SelectInst>(v)) {
         todo.push_back(sel->getTrueValue());
         todo.push_back(sel->getFalseValue());
@@ -636,7 +622,7 @@ private:
         continue;
       Plan &plan = pos->second;
       plan.relevant =
-          any_of(sites[f], [&](auto *call) { return needed.contains(call); });
+          any_of(slice.sites[f], [&](auto *call) { return needed.contains(call); });
       for (auto &i : instructions(f)) {
         plan.relevant |= needed.contains(&i);
         if (auto *call = dyn_cast<CallBase>(&i)) {
@@ -658,7 +644,7 @@ private:
     while (!pending.empty()) {
       auto *callee = pending.pop_back_val();
       const Plan &p = plans.find(callee)->second;
-      for (auto *site : sites[callee]) {
+      for (auto *site : slice.sites[callee]) {
         auto *caller = site->getFunction();
         Plan &q = plans.find(caller)->second;
         bool changed = !q.relevant;
