@@ -1087,6 +1087,19 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
     return t.boolean(true);
   const fltSemantics &sem = *ieee(ty);
   Term r = t.boolean(false);
+  // Keep each representation's sign tests lazy. A two-sign mask only
+  // needs the class predicate.
+  auto signedClasses = [&](auto getNeg, auto getPos) {
+    return [&, getNeg, getPos](unsigned negBit, unsigned posBit, auto pred) {
+      unsigned bits = mask & (negBit | posBit);
+      if (!bits)
+        return;
+      Term p = pred();
+      if (bits != (negBit | posBit))
+        p = t.land(bits == negBit ? getNeg() : getPos(), p);
+      r = t.lor(r, p);
+    };
+  };
   if (useNative(ty)) {
     // The theory has one NaN, so either NaN class means any NaN; the sign
     // of a zero is told by structural equality, which -0 and +0 fail.
@@ -1107,18 +1120,7 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
         pos = t.fromSolver(s.mkFPGt(f, t.solverTerm(getZero())));
       return pos;
     };
-    auto addSigned = [&](unsigned negBit, unsigned posBit, auto &&pred) {
-      unsigned bits = mask & (negBit | posBit);
-      if (!bits)
-        return;
-      Term p = pred();
-      if (bits == (negBit | posBit))
-        r = t.lor(r, p);
-      else if (bits == negBit)
-        r = t.lor(r, t.land(getNeg(), p));
-      else
-        r = t.lor(r, t.land(getPos(), p));
-    };
+    auto addSigned = signedClasses(getNeg, getPos);
     if (mask & fcNan)
       r = t.lor(r, t.fromSolver(s.mkFPIsNaN(f)));
     addSigned(fcNegInf, fcPosInf, [&] { return t.fromSolver(s.mkFPIsInfinite(f)); });
@@ -1167,18 +1169,7 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
       pos = t.lnot(getNeg());
     return pos;
   };
-  auto addSigned = [&](unsigned negBit, unsigned posBit, auto &&pred) {
-    unsigned bits = mask & (negBit | posBit);
-    if (!bits)
-      return;
-    Term p = pred();
-    if (bits == (negBit | posBit))
-      r = t.lor(r, p);
-    else if (bits == negBit)
-      r = t.lor(r, t.land(getNeg(), p));
-    else
-      r = t.lor(r, t.land(getPos(), p));
-  };
+  auto addSigned = signedClasses(getNeg, getPos);
   if (unsigned nanBits = mask & fcNan) {
     Term nan = t.land(getTop(), t.lnot(getNoMant()));
     if (nanBits == fcNan) {
