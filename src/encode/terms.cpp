@@ -120,10 +120,9 @@ uint32_t Terms::hashKey(const Key &k) {
   return static_cast<uint32_t>(h);
 }
 
-Ref Terms::memoFind(const Key &k) const {
+Ref Terms::memoFind(const Key &k, uint32_t h) const {
   if (memoBuckets.empty())
     return {};
-  uint32_t h = hashKey(k);
   size_t mask = memoBuckets.size() - 1;
   for (size_t i = h & mask;; i = (i + 1) & mask) {
     const MemoBucket &b = memoBuckets[i];
@@ -1132,16 +1131,12 @@ Ref Terms::filledWith(const Ref &e) const {
 Ref Terms::make(Node n) {
   Key k{n.op, n.a.id(), n.b.id(), n.c.id(), n.op == Op::Store ? 0 : n.x, n.y};
   uint32_t h = hashKey(k);
-  if (!memoBuckets.empty()) {
-    size_t mask = memoBuckets.size() - 1;
-    for (size_t i = h & mask;; i = (i + 1) & mask) {
-      const MemoBucket &b = memoBuckets[i];
-      if (b.idx == MemoBucket::Empty)
-        break;
-      if (b.hash == h && matches(entries[b.idx].n, k))
-        return entries[b.idx].self;
-    }
-  }
+  if (Ref existing = memoFind(k, h))
+    return existing;
+  return makeNew(std::move(n), h);
+}
+
+Ref Terms::makeNew(Node n, uint32_t h) {
   Ref r;
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
@@ -1413,7 +1408,9 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
     }
     // An already-interned Add was normalised when built (or built directly via
     // make(), in which case returning it skips a fold but remains sound).
-    if (Ref existing = memoFind({Op::Add, a.id(), b.id(), nullptr, 0, 0}))
+    Key k{Op::Add, a.id(), b.id(), nullptr, 0, 0};
+    uint32_t h = hashKey(k);
+    if (Ref existing = memoFind(k, h))
       return existing;
     if (Ref existing = memoFind({Op::Add, b.id(), a.id(), nullptr, 0, 0}))
       return existing;
@@ -1422,10 +1419,13 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
       return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
                    (n->op == Op::Shl && constant(n->b)));
     };
+    // Preserve the original operand order. Both orders missed above.
     if (a != b && !isLinear(a) && !isLinear(b))
-      return makeComm(Op::Add, a, b);
-    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}},
-                  [&] { return makeComm(Op::Add, a, b); });
+      return makeNew({Op::Add, a, b}, h);
+    size_t before = entries.size();
+    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}}, [&] {
+      return entries.size() == before ? makeNew({Op::Add, a, b}, h) : makeComm(Op::Add, a, b);
+    });
   }
 }
 
@@ -3868,9 +3868,10 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
   }
-  bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
+  // Only a newly interned select needs the preservation equations.
+  size_t before = entries.size();
   Ref r = make({Op::Select, arr, index});
-  if (!lambdas.empty() && fresh && under.count(arr.id())) {
+  if (!lambdas.empty() && entries.size() != before && under.count(arr.id())) {
     llvm::SmallVector<Ref, 8> work{arr};
     while (!work.empty()) {
       Ref cur = work.pop_back_val();

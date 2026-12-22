@@ -736,7 +736,8 @@ private:
     return n.op == k.op && n.a.id() == k.a && n.b.id() == k.b && n.c.id() == k.c &&
            (n.op == Op::Store || n.x == k.x) && n.y == k.y;
   }
-  Ref memoFind(const Key &k) const;
+  Ref memoFind(const Key &k) const { return memoFind(k, hashKey(k)); }
+  Ref memoFind(const Key &k, uint32_t hash) const;
   void memoGrow();
   void memoInsert(uint32_t idx, uint32_t h);
 
@@ -780,6 +781,8 @@ private:
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
+  // Only after a miss for this exact key with no intervening insertion.
+  Ref makeNew(Node n, uint32_t hash);
   // Commutative make: reuses an already-interned (op, b, a) node before
   // building (op, a, b), preserving the first-built operand order (#535).
   Ref makeComm(Op op, const Ref &a, const Ref &b);
