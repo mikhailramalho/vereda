@@ -17,17 +17,19 @@ int main() {
   Terms t(s);
 
   // Siblings can share either conjunct, even across operand positions.
-  // A duplicate group alone and a disjunction do not qualify.
+  // Keep pure conjunctions together and ignore duplicate claims.
   {
     Term a = t.symbol("a_guard", s.mkBoolSort());
     Term b = t.symbol("b_guard", s.mkBoolSort());
     Term c = t.symbol("c_guard", s.mkBoolSort());
     Term d = t.symbol("d_guard", s.mkBoolSort());
     Term ab = t.land(a, b);
-    assert(t.sharedConjunct({ab, t.land(a, c)}));
-    assert(t.sharedConjunct({ab, t.land(c, b)}));
-    assert(t.sharedConjunct({ab, t.land(b, c)}));
-    assert(!t.sharedConjunct({ab, ab, t.lor(a, c), t.land(c, d)}));
+    Term merged = t.lor(a, c);
+    assert(!t.siblingsWithAlternatives({ab, t.land(a, c), t.land(a, d)}));
+    assert(!t.siblingsWithAlternatives({ab, ab, merged, t.land(c, d)}));
+    assert(t.siblingsWithAlternatives({ab, t.land(a, c), merged}));
+    assert(t.siblingsWithAlternatives({ab, merged, t.land(c, b)}));
+    assert(t.siblingsWithAlternatives({merged, ab, t.land(b, c)}));
   }
 
   auto equiv = [&](const char *tag, unsigned w, int64_t cv, const Term &folded,

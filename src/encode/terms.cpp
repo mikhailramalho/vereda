@@ -806,7 +806,15 @@ bool Terms::alternatives(const Ref &cond, bool holds, Ref &a, Ref &b) {
   return true;
 }
 
-bool Terms::sharedConjunct(llvm::ArrayRef<Ref> claims) const {
+bool Terms::siblingsWithAlternatives(llvm::ArrayRef<Ref> claims) const {
+  // A single query can factor shared guards across simple conjunctions.
+  // Consider splitting only when that query would also include a claim
+  // that already combines alternative paths.
+  if (llvm::none_of(claims, [&](Ref claim) {
+        const Node *n = node(claim);
+        return n && n->op == Op::Or;
+      }))
+    return false;
   llvm::DenseMap<const void *, const void *> owner;
   for (Ref claim : claims) {
     const Node *n = node(claim);

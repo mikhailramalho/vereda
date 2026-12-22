@@ -1789,7 +1789,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   const bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
   bool assumeSiblings = false;
   // Even a final walk can reuse solver work between sibling claims. Check
-  // for a shared guard or failed condition before releasing the term graph.
+  // for siblings alongside merged claims before releasing the term graph.
   // A retained walk query already has its own first-claim probe.
   if (!useIncremental && !renewBeforeSolve && !multiProperty &&
       !terms.hasPreservedQueryState() && solverKind == camada::SolverKind::Bitwuzla) {
@@ -1797,7 +1797,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     for (const auto &c : checks)
       if (c.baseCandidate == SIZE_MAX && !c.isUnwinding() && !terms.isFalse(c.violated))
         claims.push_back(c.violated);
-    assumeSiblings = terms.sharedConjunct(claims);
+    assumeSiblings = terms.siblingsWithAlternatives(claims);
   }
 
   // Witness replay substitutes concrete indices in summarised trace terms.
