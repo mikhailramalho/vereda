@@ -333,6 +333,9 @@ public:
 
   Ref add(const Ref &a, const Ref &b);
   Ref sub(const Ref &a, const Ref &b);
+  // Strip shared additions, including matching conditional updates, while
+  // preserving lhs - rhs modulo their common bit width.
+  bool cancelConditional(Ref &lhs, Ref &rhs) const;
   Ref mul(const Ref &a, const Ref &b);
   Ref udiv(const Ref &a, const Ref &b);
   Ref sdiv(const Ref &a, const Ref &b);
@@ -774,7 +777,6 @@ private:
   // arms, which the Ite case here covers). A rule added to one goes into both.
   Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
-  bool cancelConditional(Ref &lhs, Ref &rhs) const;
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
   // Commutative make: reuses an already-interned (op, b, a) node before

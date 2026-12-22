@@ -7239,6 +7239,13 @@ private:
     llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
     Term in = t.boolean(false);
     if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+      // Cancel the common update before moving terms to opposite sides of
+      // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
+      // modulo 2^w, even when k is its own negative.
+      for (size_t i = 0; i < terms.size(); ++i)
+        for (size_t j = i + 1; j < terms.size(); ++j)
+          if (terms[i].second == -terms[j].second)
+            t.cancelConditional(terms[i].first, terms[j].first);
       APInt rhsConst = c.allowed[0].getLower() - constantSum;
       auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
       if (terms.empty()) {
