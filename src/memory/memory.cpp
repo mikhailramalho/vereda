@@ -6296,6 +6296,16 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     else if (read && !exposed.empty())
       mergeRead(bag, base);
   };
+  // A separate array indexed by whole pointers can retain stores to many
+  // objects. Only the objects still using that array read its byObj bags.
+  // Index all consumers before summarizing the first one, since several
+  // partitions can share the same provenance root.
+  llvm::DenseSet<std::pair<const void *, uint64_t>> consumers;
+  st.separate.forEach([&](Key k, const State::Cell &c) {
+    if (!shifts.count(k.first) && !owned.count(k.first) && c.prov != st.prov)
+      consumers.insert({c.prov.id(), k.first});
+  });
+
   struct ArraySummary {
     PointerBag allObj; // constArrays, byOffset arrays, or un-attributed copies
     llvm::DenseMap<uint64_t, PointerBag> byObj;
@@ -6332,6 +6342,12 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
     auto resultPtr = std::make_unique<ArraySummary>();
     ArraySummary &res = *resultPtr;
+    // Shared memory emits every bag. A historical copy can read objects
+    // that have since moved to another partition, so keep those bags too.
+    auto used = [&](uint64_t o) {
+      return !filterKnown || rootByOffset || rootArray == st.prov ||
+             consumers.contains({rootArray.id(), o});
+    };
 
     using LocalKey = std::pair<const void *, unsigned>;
     llvm::DenseMap<LocalKey, unsigned> parents;
@@ -6472,6 +6488,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               std::vector<uint64_t> cs = candidates(i);
               bool guarded = exact && cs.size() > 1;
               for (uint64_t o : cs) {
+                if (!used(o))
+                  continue;
                 Term base = guarded ? t.land(path, into(i, o, integers)) : path;
                 addProvToBag(res.byObj[o], v, base);
               }
@@ -6543,7 +6561,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         mergeBag(res.allObj, srcUnion, dc.path);
       } else {
         for (uint64_t d : dc.copy->dests)
-          mergeBag(res.byObj[d], srcUnion, dc.path);
+          if (used(d))
+            mergeBag(res.byObj[d], srcUnion, dc.path);
       }
     }
 
