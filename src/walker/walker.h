@@ -14,6 +14,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace llvm { class APFloat; class CallBase; class DominatorTree; class LoopInfo; }
@@ -120,6 +121,8 @@ struct FloatProbe {
   bool used = false;
 };
 
+class ModuleCache;
+
 struct Options {
 
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable
@@ -225,6 +228,24 @@ struct Options {
   unsigned foldedTermBudget = 1024;
   // An exhausted induction graph cannot justify a proof or a deeper retry.
   std::string *inductionStorageStop = nullptr;
+  ModuleCache *moduleCache = nullptr;
+};
+
+// Shared by sequential walks of one immutable IR module. Clear before
+// discarding the module or editing its IR. Each walk still owns its solver,
+// encoder, memory, visit history and retry decisions.
+class ModuleCache {
+public:
+  struct Facts;
+  ModuleCache();
+  ~ModuleCache();
+  void clear();
+  Facts &get(const llvm::Module &m, const llvm::Function *entry, const Options &opts,
+             bool threads);
+
+private:
+  using Key = std::tuple<const llvm::Function *, Property, bool, bool, bool, bool, bool>;
+  std::map<Key, std::unique_ptr<Facts>> entries;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

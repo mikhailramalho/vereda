@@ -152,6 +152,9 @@ secondexit:
   bool equalityFails = false;
   for (const Claim &c : claims)
     equalityFails |= c.fails && !c.ignored && c.hi == c.lo + 1;
+  // Compare an independently resumed step with fresh walks sharing only
+  // their static analyses across bounds.
+  walker::ModuleCache cache;
   uint64_t expectedEpoch = 0;
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
@@ -163,6 +166,7 @@ secondexit:
     walker::Trace freshTrace;
     walker::Candidates freshCandidates{candidates.list, {}};
     walker::Options freshOpts = opts;
+    freshOpts.moduleCache = &cache;
     freshOpts.induction = k;
     freshOpts.candidates = &freshCandidates;
     error = walker::walk(entry, freshOpts, freshEncoder, freshMemory, freshChecks, freshTrace);
@@ -678,7 +682,49 @@ static void suffixConstraints(bool tablesInPrefix, bool renew) {
   assert(sat(t.land(nine, t.lnot(t.eq(q, word(3))))) == camada::CheckResult::UNSAT);
 }
 
+// A loop containing a direct global load is eligible for endless-loop
+// pruning only when initialization checks are off. Reuse the module across
+// fresh solvers and change the policy in both directions.
+static void cachePolicies() {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"(
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "x86_64-unknown-linux-gnu"
+@g = global i32 0
+define i32 @main() {
+entry:
+  br label %loop
+loop:
+  %value = load i32, ptr @g
+  br label %loop
+}
+)", diagnostic, ctx);
+  assert(module);
+  walker::ModuleCache cache;
+  for (bool check : {false, true, false, true}) {
+    auto solver = solver::create(camada::SolverKind::Bitwuzla, true);
+    assert(solver);
+    encode::Terms terms(**solver);
+    memory::Memory memory(terms, module->getDataLayout(), check);
+    encode::Encoder encoder(terms, memory);
+    checks::Checks claims;
+    walker::Trace trace;
+    walker::Options opts;
+    opts.unwind = 2;
+    opts.showIterations = false;
+    opts.uninitCheck = check;
+    opts.moduleCache = &cache;
+    auto error = walker::walk(*module->getFunction("main"), opts, encoder, memory, claims, trace);
+    assert(!error);
+    assert(llvm::any_of(claims, [](const auto &c) {
+      return c.property == checks::Property::Unwinding;
+    }) == check);
+  }
+}
+
 int main() {
+  cachePolicies();
   for (bool tablesInPrefix : {false, true})
     for (bool renew : {false, true})
       suffixConstraints(tablesInPrefix, renew);
