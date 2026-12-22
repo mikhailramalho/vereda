@@ -758,6 +758,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // combine; false, changing nothing, for any other shape (#708).
   bool regroup(Op op, Ref &a, Ref &b,
                llvm::function_ref<llvm::APInt(const llvm::APInt &, const llvm::APInt &)> combine);
+  size_t reductionVisits = 0;
+  bool sameReduction(Ref a, Ref b);
   // Merge equal or opposite symbolic summands in linear sums (#696).
   static constexpr unsigned MaxLinearOperands = 16;
   Ref linear(llvm::SmallVector<std::pair<Ref, llvm::APInt>, 2> work,
