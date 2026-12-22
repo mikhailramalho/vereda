@@ -4194,6 +4194,10 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
+    // A cut inside an allocating prefix must be revisited before the
+    // selected step. Its checkpoint would not restore the assumption mode.
+    if (opts.inductionHeader && !checkingInduction && opts.property == Property::NoOverflow)
+      return false;
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
     return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
@@ -8382,13 +8386,20 @@ private:
     if (opts.inductionHeader && !innerInvocation(l)) {
       if (checkingInduction) {
         frame.arrivals.erase(header);
-      } else {
+        return;
+      }
+      // In an overflow step a preceding allocation loop can supply the
+      // selected loop's data. Keep its generations distinct by executing
+      // the prefix below. Any open back edge remains a mandatory claim
+      // even while preceding safety properties are assumed.
+      if (opts.property != Property::NoOverflow || !opts.unwindingAssertions ||
+          headerEffects(fi, l).sites.empty()) {
         std::vector<Transition> out;
         transitions = &out;
         transition(frame, fi, l);
         transitions = nullptr;
+        return;
       }
-      return;
     }
     if (header == iterated) {
       transition(frame, fi, l);
@@ -11186,14 +11197,13 @@ private:
               util::info() << "Historical callee: " << c->getCalledFunction()->getName() << "\n";
             throw HistoricalObservationRefused{};
           };
-          // Non-reachability properties need per-generation size, lifetime
-          // or contents, which this transition does not carry. An incremental
-          // step can stop immediately; the exact base remains useful.
-          if (incremental && tr && opts.property != Property::UnreachCall)
+          // The remaining properties can need the size, lifetime or
+          // contents of a particular generation. The exact base can
+          // still check them when the step stops here.
+          if (incremental && tr && !scalarHistoryProperty())
             refuse();
-          // Reachability retains the existing feasibility test and all its
-          // covered observations. Once a first hypothesis needs an uncovered
-          // identity, continuing the walk cannot make the step usable.
+          // Scalar properties first test feasibility. A first hypothesis
+          // that needs an uncovered identity cannot support a proof.
           if (tr && opts.induction == 1 && assumingIteration &&
               !tr->missingHistory && std::getenv("VEREDA_TRACE_QUERIES")) {
             auto loc = ir::location(inst);
@@ -11314,6 +11324,12 @@ private:
     return value;
   }
 
+  // Both properties check scalar observations. Neither asks whether an
+  // access fits in the object or the generation is still alive.
+  bool scalarHistoryProperty() const {
+    return opts.property == Property::UnreachCall || opts.property == Property::NoOverflow;
+  }
+
   // An old tag may represent multiple allocations. Recover a common size
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
@@ -11411,7 +11427,7 @@ private:
       }
       return false;
     }
-    if (threads || opts.sequentialThreadPrefix || opts.property != Property::UnreachCall)
+    if (threads || opts.sequentialThreadPrefix || !scalarHistoryProperty())
       return false;
     if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
@@ -16674,6 +16690,10 @@ private:
       Term off = mem.offset(p0);
       Term end = t.add(off, delta);
       Term inRange = t.land(t.uge(end, off), t.ult(end, mem.size(mem.object(p0))));
+      // A summary tag does not give the extent of this generation.
+      // An overflow check can depend on the offset of a returned match.
+      if (opts.property == Property::NoOverflow)
+        inRange = t.lor(mem.historical(p0), inRange);
       if (lib == "memchr") {
         Term n = enc.resize(enc.value(c.getArgOperand(2)), ptrBits, false);
         inRange = t.land(inRange, t.ult(delta, n));
