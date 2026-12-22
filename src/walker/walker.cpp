@@ -11350,12 +11350,22 @@ private:
                    (containsPointer(arg->getType()) && !arg->getType()->isPointerTy());
           }))
         return true;
+      // These models use ordinary byte loads, stores and padding by
+      // memset. The asm lowering calls a private copy of the port model
+      // when a wrapper owns the public name.
+      auto byteTransfer = [](StringRef name) {
+        if (name == "strncpy" || name == "stpncpy")
+          return true;
+        name.consume_front("__vereda_rep_");
+        return is_contained<StringRef>({"insb", "insw", "insl", "outsb", "outsw", "outsl"}, name);
+      };
       // The linked formatter passes pointer tags through the variadic
       // save area. Its string loads, destination and count stores are
       // ordinary memory operations. Keep checking calls within the model.
       return callee && !callee->isDeclaration() &&
              (!callee->getMetadata("vereda.linked.model") ||
-              callee->getMetadata("vereda.closed.formatter")) &&
+              callee->getMetadata("vereda.closed.formatter") ||
+              byteTransfer(callee->getName())) &&
              !callee->isIntrinsic() && !c->hasOperandBundles() &&
              c->arg_size() >= callee->arg_size() &&
              none_of(c->args(), [&](const Use &arg) {
