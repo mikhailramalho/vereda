@@ -72,6 +72,7 @@
 #include "encode/terms.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
@@ -939,6 +940,9 @@ private:
     uint64_t limit;
   };
   llvm::DenseMap<const void *, HeaderTagEntry> headerTags;
+  // Object ids whose existence implies death in this immutable array term.
+  const llvm::BitVector &surelyDead(encode::Term dead);
+  llvm::DenseMap<const void *, llvm::BitVector> surelyDeadSets;
   struct CandidateSet {
     llvm::SmallVector<uint64_t, 4> ids;
     bool fromMemory = false;
