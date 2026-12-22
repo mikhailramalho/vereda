@@ -604,6 +604,11 @@ bool Terms::entails(const Ref &guard, const Ref &lit) {
     return true;
   const void *gid = guard.id();
   const void *lid = lit.id();
+  // A term is made after its operands, so a node made after guard is not in
+  // its and/or structure: guard does not entail it.
+  if (auto l = nodes.find(lid); l != nodes.end())
+    if (auto g = nodes.find(gid); g != nodes.end() && g->second.idx < l->second.idx)
+      return false;
   for (auto &slot : entailCache) {
     if (slot.guard == gid) {
       slot.stamp = ++entailStamp;
@@ -4024,12 +4029,17 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
       return {};
     bool disjoint = false, same = true;
     for (unsigned part = 0; part < index.size(); ++part) {
+      // Without the read's range in this word, the write's cannot show
+      // either answer: neither extract nor range it.
+      const auto &wanted = index[part];
+      if (!wanted) {
+        same = false;
+        continue;
+      }
       unsigned low = 64 * part;
       auto at = rangeOf(extract(n->b, std::min(low + 63, n->b.width() - 1), low), known);
-      const auto &wanted = index[part];
-      same &= wanted && at && wanted->lo == wanted->hi && at->lo == at->hi &&
-              wanted->lo == at->lo;
-      if (!wanted || !at)
+      same &= at && wanted->lo == wanted->hi && at->lo == at->hi && wanted->lo == at->lo;
+      if (!at)
         continue;
       uint64_t stride = std::gcd(wanted->stride, at->stride);
       disjoint |= wanted->hi < at->lo || at->hi < wanted->lo ||
