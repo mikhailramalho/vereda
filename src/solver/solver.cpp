@@ -836,6 +836,35 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
 }
 } // namespace
 
+bool dischargeDeferred(encode::Terms &t, const checks::Checks &checks, Verdict &v) {
+  if (!v.check || !v.check->boundCut || !t.hasDeferredFreeOrder())
+    return false;
+
+  // The chain already witnesses an open cut. For the checks before it,
+  // dropping the chain assumption without emitting free-order separation
+  // admits every exact layout (and possibly overlapping objects). Only
+  // UNSAT proves anything here. Otherwise replay in the exact layout.
+  SmallVector<size_t, 16> pending;
+  SmallVector<camada::SMTExprRef, 16> claims;
+  for (size_t i = 0; i < checks.size(); ++i) {
+    const auto &c = checks[i];
+    if (c.baseCandidate != SIZE_MAX || v.status[i] != Status::NotChecked ||
+        (c.boundCut && &c > v.check))
+      continue;
+    pending.push_back(i);
+    claims.push_back(t.solverTerm(c.violated));
+  }
+  auto &s = t.solver();
+  if (!claims.empty() &&
+      encode::checked(s, s.checkSatAssuming({disjunction(s, claims)})) !=
+          camada::CheckResult::UNSAT)
+    return false;
+  for (size_t i : pending)
+    v.status[i] = Status::Holds;
+  v.deferred = false;
+  return true;
+}
+
 Verdict decide(encode::Terms &t, const checks::Checks &checks, bool all, bool incrementalBMC,
                function_ref<void(const checks::Check &, Model &)> violated,
                function_ref<size_t(size_t, Model &)> selectViolation, bool parallelWitness) {

@@ -39,6 +39,10 @@ struct Verdict {
   bool deferred = false;
 };
 
+// With the last asserted query removed, try to prove the outstanding
+// obligations of a deferred bound cut without assuming an address order.
+bool dischargeDeferred(encode::Terms &, const checks::Checks &, Verdict &);
+
 // Incremental mode: asks one solver about individual or disjoined checks,
 // assertions before unwinding assertions. Calls violated on each satisfiable
 // one while its model is available, and stops there unless all is set.

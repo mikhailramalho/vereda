@@ -193,6 +193,29 @@ int main() {
     assert(v.status[1] == (all || mode == Excluded ? Status::Fails : Status::NotChecked));
   }
 
+  // A relaxed model may violate a check that only holds in the chain.
+  // It cannot certify the bound or be reported as a counterexample.
+  for (bool incremental : {false, true}) {
+    Counting s;
+    encode::Terms t(s);
+    auto order = t.symbol("order", s.mkBoolSort());
+    t.setChainOrder(order, [&] { t.addConstraint(t.lnot(order)); });
+    checks::Checks checks{{checks::Property::Unwinding, {}, "", "", 1, t.boolean(true)},
+                          {checks::Property::Assertion, {}, "", "", 2, t.lnot(order)}};
+    checks.front().boundCut = true;
+    bool used = false;
+    auto report = [](const checks::Check &, solver::Model &) {};
+    auto v = incremental ? solver::decide(t, checks, false, true, report)
+                         : solver::decideNonIncremental(t, checks, false, true, report, used);
+    if (used)
+      t.renew();
+    assert(v.deferred && !solver::dischargeDeferred(t, checks, v));
+    assert(v.deferred && v.status[1] == Status::NotChecked);
+    t.releaseChainOrder();
+    v = solver::decide(t, checks, false, true, report);
+    assert(v.kind == Verdict::Violated && v.check == &checks[1]);
+  }
+
   // A chain probe may report its first SAT model. After UNSAT or UNKNOWN
   // both temporary assertions must be gone. In particular a later failure
   // in chain order must not hide an earlier failure in exact order.
@@ -241,6 +264,15 @@ int main() {
       assert(used && v.kind == Verdict::Violated && v.deferred && v.check == &checks[2]);
       assert(v.status[0] == Status::NotChecked && v.status[1] == Status::NotChecked);
       assert(s.attempts == 2 && t.hasDeferredFreeOrder());
+      t.renew();
+      s.unknown = true;
+      assert(!solver::dischargeDeferred(t, checks, v));
+      assert(v.deferred && v.status[0] == Status::NotChecked);
+      s.unknown = false;
+      assert(solver::dischargeDeferred(t, checks, v));
+      assert(!v.deferred && t.hasDeferredFreeOrder());
+      assert(v.status[0] == Status::Holds && v.status[1] == Status::Holds);
+      assert(v.status[2] == Status::Fails && v.check == &checks[2]);
       continue;
     }
     assert(used && v.kind == Verdict::Violated && !v.deferred);
