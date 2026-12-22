@@ -3,6 +3,7 @@
 #include "ir/mutex.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
+#include "ir/pass_analyses.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
@@ -58,7 +59,6 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Regex.h>
 #include <llvm/Support/KnownBits.h>
-#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
@@ -1726,16 +1726,7 @@ static void settleOverflowChecks(Module &m) {
         c->removeFnAttrs(callAttrs);
       }
   }
-  LoopAnalysisManager lam;
-  FunctionAnalysisManager fam;
-  CGSCCAnalysisManager cgam;
-  ModuleAnalysisManager mam;
-  PassBuilder pb;
-  pb.registerModuleAnalyses(mam);
-  pb.registerCGSCCAnalyses(cgam);
-  pb.registerFunctionAnalyses(fam);
-  pb.registerLoopAnalyses(lam);
-  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  ir::PassAnalyses analyses;
   FunctionPassManager passes;
   passes.addPass(CorrelatedValuePropagationPass());
   passes.addPass(InstCombinePass(InstCombineOptions().setVerifyFixpoint(false)));
@@ -1887,7 +1878,7 @@ static void settleOverflowChecks(Module &m) {
         cmp->setOperand(0, IRBuilder<>(cmp).CreateCall(keep, {cmp->getOperand(0)}));
         keeps.insert(cast<Function>(keep.getCallee()));
       }
-    passes.run(f, fam);
+    passes.run(f, analyses.functions);
     // The passes delete the calls in the blocks they remove: find the rest
     // through their callee's uses, not through pointers to the calls.
     for (Function *keep : keeps) {
@@ -5369,39 +5360,6 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     case Instruction::GetElementPtr:
     case Instruction::ICmp:
       break; // Checked together by recurrentMemory.
-    case Instruction::SRem:
-    case Instruction::URem:
-    case Instruction::SDiv:
-    case Instruction::UDiv:
-      if (!ir::recurrentDivision(inst))
-        return false;
-      break;
-    case Instruction::Shl:
-    case Instruction::LShr:
-    case Instruction::AShr: {
-      // A constant in-range count makes an unflagged shift total.
-      auto *amount = dyn_cast<ConstantInt>(inst.getOperand(1));
-      if (!amount || amount->getValue().uge(inst.getType()->getIntegerBitWidth()))
-        return false;
-      break;
-    }
-    // Without overflow promises these operations are modulo the integer width.
-    case Instruction::Add:
-    case Instruction::Sub:
-    case Instruction::Mul:
-    case Instruction::PHI:
-    case Instruction::Select:
-    case Instruction::Trunc:
-    case Instruction::ZExt:
-    case Instruction::SExt:
-    case Instruction::And:
-    case Instruction::Or:
-    case Instruction::Xor:
-    case Instruction::CondBr:
-    case Instruction::UncondBr:
-    case Instruction::Switch:
-    case Instruction::Ret:
-      break;
     case Instruction::ExtractValue:
       if (!ir::recurrentOverflowField(inst))
         return false;
@@ -5450,20 +5408,13 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       for (unsigned i = 0; i < callee->arg_size(); ++i)
         if (callee->getAttributes().getParamAttrs(i).hasAttributes())
           return false;
-      bool nondet = callee->getName().starts_with("__VERIFIER_nondet_") &&
-                    c.arg_empty() && c.getType()->isIntegerTy() &&
-                    c.getType() == callee->getReturnType();
-      bool assume = callee->getName() == "__VERIFIER_assume" && c.arg_size() == 1 &&
-                    c.getType()->isVoidTy() && c.getArgOperand(0)->getType()->isIntegerTy(32) &&
-                    !callee->isVarArg() && callee->arg_size() == 1 &&
-                    callee->getReturnType()->isVoidTy() &&
-                    callee->getFunctionType()->getParamType(0)->isIntegerTy(32);
-      if (!nondet && !assume)
+      if (!ir::recurrentBuiltin(c, *callee))
         return false;
       break;
     }
     default:
-      return false;
+      if (!ir::recurrentOpcode(inst))
+        return false;
     }
   }
   return audited[&f] = true;
@@ -6220,20 +6171,11 @@ static void keepAddressCompares(Module &m, bool keep) {
 }
 
 static Error runPipeline(Module &m, StringRef pipeline) {
-  LoopAnalysisManager lam;
-  FunctionAnalysisManager fam;
-  CGSCCAnalysisManager cgam;
-  ModuleAnalysisManager mam;
-  PassBuilder pb;
-  pb.registerModuleAnalyses(mam);
-  pb.registerCGSCCAnalyses(cgam);
-  pb.registerFunctionAnalyses(fam);
-  pb.registerLoopAnalyses(lam);
-  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  ir::PassAnalyses analyses;
   ModulePassManager mpm;
-  if (Error e = pb.parsePassPipeline(mpm, pipeline))
+  if (Error e = analyses.builder.parsePassPipeline(mpm, pipeline))
     return e;
-  mpm.run(m, mam);
+  mpm.run(m, analyses.modules);
   return Error::success();
 }
 
@@ -6529,16 +6471,7 @@ static void eliminateTailRecursion(Module &m) {
       return call && call->getCalledFunction() == &f;
     });
   };
-  LoopAnalysisManager lam;
-  FunctionAnalysisManager fam;
-  CGSCCAnalysisManager cgam;
-  ModuleAnalysisManager mam;
-  PassBuilder pb;
-  pb.registerModuleAnalyses(mam);
-  pb.registerCGSCCAnalyses(cgam);
-  pb.registerFunctionAnalyses(fam);
-  pb.registerLoopAnalyses(lam);
-  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  ir::PassAnalyses analyses;
   FunctionPassManager passes;
   passes.addPass(TailCallElimPass());
   SmallVector<Function *, 16> candidates;
@@ -6552,9 +6485,9 @@ static void eliminateTailRecursion(Module &m) {
       if (auto *call = dyn_cast<CallBase>(&i); call && call->getCalledFunction() == f)
         call->setCalledFunction(probe);
     normalizeRecursiveReturns(*probe);
-    passes.run(*probe, fam);
+    passes.run(*probe, analyses.functions);
     bool complete = !recursive(*probe);
-    fam.clear(*probe, probe->getName());
+    analyses.functions.clear(*probe, probe->getName());
     probe->eraseFromParent();
     if (!complete)
       continue;
@@ -6564,7 +6497,7 @@ static void eliminateTailRecursion(Module &m) {
           call && call->getTailCallKind() == CallInst::TCK_None)
         ordinaryCalls.push_back(call);
     normalizeRecursiveReturns(*f);
-    passes.run(*f, fam);
+    passes.run(*f, analyses.functions);
     // Newly added tail hints on surviving calls block the termination proof
     // copy. Preserve pre-existing annotations, without adding these hints.
     for (WeakVH &handle : ordinaryCalls)
