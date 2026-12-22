@@ -597,6 +597,9 @@ public:
   bool isLibraryHeld(uint64_t object) const;
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
+  // Whether p may point into object o, by the objects candidates() collects
+  // for it: complete for an access at p, as prepare() relies on.
+  bool mayPointInto(encode::Term p, uint64_t o) { return llvm::is_contained(candidates(p), o); }
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t FirstPage = 4096;
   static constexpr uint64_t MinSeparate = 1024;

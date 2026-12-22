@@ -8873,10 +8873,18 @@ private:
       if (store) {
         bad = t.lnot(t.eq(p, here));
       } else {
-        // Modular byte distances cover partial overlap and offset wrap.
+        // The written object is constant here. A read whose candidate
+        // objects leave it out cannot meet it: the candidates cover every
+        // object the read may reach, integer and environment provenance
+        // included, as the loads that prepare() flushes for rely on. A
+        // deferred thread address can still name a later allocation.
+        const APInt *dst = t.constant(mem.object(other));
+        if (dst && !mem.deferAddress && !mem.mayPointInto(p, dst->getZExtValue()))
+          continue;
         Term same = t.eq(mem.object(p), mem.object(other));
         if (t.isFalse(same))
           continue;
+        // Modular byte distances cover partial overlap and offset wrap.
         Term a = mem.offset(p), b = mem.offset(other);
         Term overlap = t.lor(t.ult(t.sub(a, b), t.bv(size, bits)),
                               t.ult(t.sub(b, a), t.bv(bytes, bits)));
