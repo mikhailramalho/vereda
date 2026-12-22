@@ -225,7 +225,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   std::unordered_map<const void *, Cell> memory, sync;
   std::vector<Cell *> cells(events.size());
   auto cellFor = [&](const Event &e) -> Cell & {
-    return e.memory ? memory[concrete ? e.object.id() : nullptr] : sync[e.object.id()];
+    return e.memory ? memory[concrete ? e.object.id() : e.region] : sync[e.object.id()];
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &e = events[i];
@@ -260,34 +260,43 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     size_t index;
     Term state;
   };
+  // Static regions can split the symbolic class; take the largest part.
   std::vector<std::vector<Snapshot>> histories;
   Term empty;
-  if (!concrete && memory.contains(nullptr)) {
-    const auto &cell = memory.at(nullptr);
-    const auto &first = events[cell.accesses.front()];
+  const Cell *history = nullptr;
+  size_t pairs = 0;
+  for (size_t i = 0; !concrete && i < events.size(); ++i) {
+    if (!cells[i] || !events[i].memory || cells[i]->accesses.front() != i) continue;
+    const auto &cell = *cells[i];
+    const auto &first = events[i];
     constexpr size_t MaxPairs = 65536;
     size_t reads = 0;
-    for (size_t i : cell.accesses)
-      reads += events[i].kind != Event::Write;
-    if (reads && !cell.common && cell.stores > MaxPairs / reads &&
-        std::all_of(cell.accesses.begin(), cell.accesses.end(), [&](size_t i) {
-          return events[i].width == first.width && events[i].object.width() == first.object.width();
+    for (size_t j : cell.accesses)
+      reads += events[j].kind != Event::Write;
+    if (reads && !cell.common && cell.stores > MaxPairs / reads && cell.stores * reads > pairs &&
+        std::all_of(cell.accesses.begin(), cell.accesses.end(), [&](size_t j) {
+          return events[j].width == first.width && events[j].object.width() == first.object.width();
         })) {
-      histories.resize(clocks.size());
-      empty = t.constArray(t.solver().mkBVSort(first.object.width()),
-                           t.bv(0, clockBits + first.width));
-      for (size_t i : cell.accesses) {
-        const auto &w = events[i];
-        if (w.kind != Event::Write && w.kind != Event::RMW) continue;
-        auto &h = histories[w.thread];
-        Term before = h.empty() ? empty : h.back().state;
-        Term entry = t.concat(clock(w.clock), w.value);
-        Term after = t.ite(w.guard, t.store(before, w.object, entry), before);
-        if (!h.empty() && events[h.back().index].clock == w.clock)
-          h.back().state = after;
-        else
-          h.push_back({i, after});
-      }
+      history = &cell;
+      pairs = cell.stores * reads;
+    }
+  }
+  if (history) {
+    const auto &first = events[history->accesses.front()];
+    histories.resize(clocks.size());
+    empty = t.constArray(t.solver().mkBVSort(first.object.width()),
+                         t.bv(0, clockBits + first.width));
+    for (size_t i : history->accesses) {
+      const auto &w = events[i];
+      if (w.kind != Event::Write && w.kind != Event::RMW) continue;
+      auto &h = histories[w.thread];
+      Term before = h.empty() ? empty : h.back().state;
+      Term entry = t.concat(clock(w.clock), w.value);
+      Term after = t.ite(w.guard, t.store(before, w.object, entry), before);
+      if (!h.empty() && events[h.back().index].clock == w.clock)
+        h.back().state = after;
+      else
+        h.push_back({i, after});
     }
   }
   llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 4>> atomicEnds;
@@ -335,7 +344,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (r.kind == Event::Write)
       continue;
-    if (r.memory && empty) {
+    if (&cell == history) {
       // The strictly increasing clocks within one thread make its visible
       // writes a prefix. Take the newest byte across the visible prefixes.
       // A read-modify-write must observe the state before its whole clock.
@@ -390,10 +399,11 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       continue;
     }
     // For each thread, keep the latest store known to run before the
-    // read and to alias it. All earlier writes in that thread, and all
-    // writes in the store's own prefix, are necessarily overwritten.
+    // read and to alias it, even a cell's only store. All earlier writes in
+    // that thread, and all writes in the store's own prefix, are necessarily
+    // overwritten.
     Prefix last, overwritten;
-    if (!ledger.edges.empty() && cell.stores > 1) {
+    if (!ledger.edges.empty() && cell.stores > 0) {
       for (size_t j : cell.accesses) {
         const auto &w = events[j];
         if ((w.kind != Event::Write && w.kind != Event::RMW) ||
@@ -406,6 +416,38 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       for (auto [thread, j] : last)
         for (auto [other, index] : past(j))
           overwritten[other] = std::max(overwritten[other], index);
+    }
+    // Collect the stores that can source this read, as the choices below
+    // do. When program and lifecycle order put all of them before the read,
+    // in one sequence, the read observes the last enabled aliasing one, or
+    // the initial value, without a source clock. Stores of one instruction
+    // share a clock; their order does not matter if their bytes differ.
+    llvm::SmallVector<size_t, 8> sources, local;
+    for (size_t j : cell.accesses) {
+      const auto &w = events[j];
+      if (&w == &r || (w.kind != Event::Write && w.kind != Event::RMW) || t.isFalse(w.guard) ||
+          t.isFalse(alias(r, w)))
+        continue;
+      bool same = w.thread == r.thread;
+      if (same ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
+      if (auto it = last.find(w.thread); it != last.end() && ordered(j, it->second)) continue;
+      if (auto it = overwritten.find(w.thread); it != overwritten.end() && j <= it->second)
+        continue;
+      (same ? local : sources).push_back(j);
+    }
+    bool sequence = r.memory && all_of(sources, [&](size_t j) { return ordered(j, i); });
+    sources.append(local);
+    for (size_t k = 1; sequence && k < sources.size(); ++k) {
+      const auto &a = events[sources[k - 1]], &b = events[sources[k]];
+      sequence = ordered(sources[k - 1], sources[k]) ||
+                 (a.thread == b.thread && a.clock == b.clock && t.isFalse(alias(a, b)));
+    }
+    if (sequence) {
+      Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
+      for (size_t j : sources)
+        ok = t.ite(t.land(events[j].guard, alias(r, events[j])), matches(events[j].value), ok);
+      require(r.guard, ok);
+      continue;
     }
     Term source = t.symbol("sc_source_" + std::to_string(i),
                            t.solver().mkBVSort(clockBits));

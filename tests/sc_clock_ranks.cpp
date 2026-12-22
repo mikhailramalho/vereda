@@ -444,4 +444,43 @@ int main() {
              camada::CheckResult::UNSAT);
     } while (std::next_permutation(order.begin(), order.end()));
   }
+  // Main's stores precede the worker's create, and the worker's own store
+  // follows them in program order: the read takes the last enabled aliasing
+  // one without a source clock. A store by a concurrent worker needs one.
+  for (bool concurrent : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto x = t.bv(1, 64), addr = t.symbol("addr", s.mkBVSort(64));
+    auto enabled = t.symbol("enabled", s.mkBoolSort());
+    auto own = t.symbol("own", s.mkBoolSort());
+    auto read = t.symbol("read", s.mkBVSort(8));
+    auto yes = t.boolean(true), zero = t.bv(0, 8);
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    ledger.events = {
+        {Event::Write, 0, 0, yes, clock(0), x, t.bv(1, 8), 8, 0, true},
+        {Event::Write, 0, 1, enabled, clock(1), addr, t.bv(2, 8), 8, 0, true},
+        {Event::Create, 0, 2, yes, clock(2)},
+        {Event::Create, 0, 3, yes, clock(3)},
+        {Event::Local, 1, 4, yes, clock(4)},
+        {Event::Write, 1, 5, own, clock(5), x, t.bv(3, 8), 8, 0, true},
+        {Event::Read, 1, 6, yes, clock(6), x, read, 8, 0, true, zero},
+        {Event::Write, 2, 7, t.boolean(concurrent), clock(7), x, t.bv(4, 8), 8, 0, true}};
+    ledger.edges = {{2, 4}, {3, 7}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    std::string formula;
+    s.dump(formula);
+    assert((formula.find("sc_source") != std::string::npos) == concurrent);
+    auto main = t.ite(t.land(enabled, t.eq(addr, x)), t.bv(2, 8), t.bv(1, 8));
+    auto expected = t.eq(read, t.ite(own, t.bv(3, 8), main));
+    auto check = [&](encode::Term condition) {
+      return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+    };
+    assert(check(expected) == camada::CheckResult::SAT);
+    assert(check(t.lnot(expected)) ==
+           (concurrent ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+    if (concurrent) assert(check(t.eq(read, t.bv(4, 8))) == camada::CheckResult::SAT);
+  }
 }

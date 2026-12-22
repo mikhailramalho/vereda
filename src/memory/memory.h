@@ -291,7 +291,10 @@ public:
 
   // The size in bytes of the object with id obj, a pointer-width term.
   encode::Term size(encode::Term obj);
-  encode::Term address(encode::Term p);   // ptrtoint
+  encode::Term address(encode::Term p);
+  // Explicit pointer-to-integer conversions can reuse the bytes of a
+  // mixed pointer load instead of reconstructing its numeric address.
+  encode::Term integerAddress(encode::Term p);
   // Whether p is a multiple of align (a power of two). Each object a choice
   // of pointers may point to is decided on its own: by the offset alone when
   // the object's alignment already is one, so no base address is needed; a
@@ -333,8 +336,8 @@ public:
   // recheck every answer before reuse; they never assume another path's facts.
   std::function<std::optional<encode::Terms::Bounds>(const encode::Term &)> known;
 
-  // A store destination condition decided by the current path facts: 1, 0,
-  // or -1 when undecided. Supplied by the encoder and never cached here.
+  // The encoder's current path decision for a store destination or allocation
+  // guard, 1 or 0 when known and -1 otherwise. Never cached here.
   std::function<int(const encode::Term &)> decideCondition;
 
   // The guard of the code being walked: an access at ite(c, p, q) whose c
@@ -598,6 +601,9 @@ public:
   bool isLibraryHeld(uint64_t object) const;
   // A pointer into the memory outside the program, for havoc.
   encode::Term outside() { return advance(null(), t.bv(1, ptrBits)); }
+  // Whether p may point into object o, by the objects candidates() collects
+  // for it: complete for an access at p, as prepare() relies on.
+  bool mayPointInto(encode::Term p, uint64_t o) { return llvm::is_contained(candidates(p), o); }
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t FirstPage = 4096;
   static constexpr uint64_t MinSeparate = 1024;
@@ -632,6 +638,7 @@ private:
   const AddressTable &addressTable(encode::Term array);
   llvm::DenseMap<const void *, AddressRead> rootAddressReads;
   AddressRead *recordingAddress = nullptr;
+  bool programCast = false;
   int addressSide(const encode::Term &condition);
   bool addressEntails(const encode::Term &condition);
   // Set only during one typed-slot scan, whose context and facts stay fixed.
@@ -973,6 +980,9 @@ private:
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   // Exact inverse of a completed address-range decode; keep both terms alive.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> decodedAddresses;
+  // Like decodedAddresses, but only for explicit conversions. Stores and
+  // pointer comparisons retain the ordinary object/offset expression.
+  llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> mixedAddresses;
   // The object of a pointer load made (kept alive) -> where it is garbage,
   // which load knows: comparing the object with the garbage id instead
   // makes the solver go through every provenance store before it.
@@ -1004,9 +1014,9 @@ private:
   bool trackInit = false;
   encode::Term context;
   bool initialising = false;
-  // Which side of a split pointer the context picks: 1, 0, or -1 for both.
-  // Byte stores may also use path facts to exclude an impossible destination.
-  int side(const encode::Term &c, bool writing = false);
+  // Whether the context settles a condition, optionally using encoder facts
+  // for byte stores and explicit integer-to-pointer casts.
+  int side(const encode::Term &c, bool useFacts = false);
   void flushInitObject(State &st, uint64_t o);
   void flushInitFor(State &st, encode::Term p);
   encode::Term readInitByte(State &st, encode::Term p);
