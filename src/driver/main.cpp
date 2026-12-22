@@ -851,7 +851,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, ResumeMemory, Retry, Exact };
+enum class BaseYield { Fold, History, ResumeMemory, InnerCut, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -954,14 +954,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   };
   struct BaseFinished {};
   try {
-    bool advance = false;
     for (;;) {
-      // Refining an arbitrary-state transition supplies no base execution.
-      // Give the reachable prefix one bound between retries, retaining every
-      // step obligation. Only a terminal base verdict can end this step early.
-      if (advance && advanceBase && advanceBase(BaseYield::Retry))
-        return false;
-      advance = false;
       if (!retained || !retained->resumable()) {
         candidates.evidence.clear();
         candidates.headers.clear();
@@ -1395,7 +1388,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           stepInfo() << "Reachable inner cut; retrying with its transition in "
                  << cut->second->getParent()->getName() << ":" << cut->second->getName() << "\n";
           retained.reset();
-          advance = true;
+          // A reachable inner cut leaves executions beyond the step's
+          // unrolling. Give the base a chance to explore them before
+          // switching to the abstract transition. Refining hypotheses
+          // on that transition changes only the step. The same checked
+          // base prefix covers its induction depth throughout.
+          if (advanceBase && advanceBase(BaseYield::InnerCut))
+            return false;
           continue;
         }
       }
@@ -1415,7 +1414,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           stepInfo() << "Inconclusive inner transition; retrying with header candidates in "
                  << (*refine)->getParent()->getName() << ":" << (*refine)->getName() << "\n";
           retained.reset();
-          advance = true;
           continue;
         }
         // Conditional updates may defeat SCEV's bounds. Try comparisons only
@@ -1427,7 +1425,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           stepInfo() << "Inconclusive inner transition; retrying with comparison candidates in "
                  << (*compare)->getParent()->getName() << ":" << (*compare)->getName() << "\n";
           retained.reset();
-          advance = true;
           continue;
         }
         // Relations across nested exits also need the enclosing headers.
@@ -1464,7 +1461,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         if (relations) {
           stepInfo() << "Inconclusive inner transition; retrying with relational candidates\n";
           retained.reset();
-          advance = true;
           continue;
         }
         // An arbitrary iteration may need several predecessor visits to
@@ -1474,7 +1470,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           inductInner = true;
           initialQuery = true;
           retained.reset();
-          advance = true;
           continue;
         }
       }
