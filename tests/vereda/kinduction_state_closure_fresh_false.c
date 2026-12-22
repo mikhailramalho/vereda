@@ -1,6 +1,8 @@
 // RUN: -m32 --k-induction --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
 // EXPECT-NOT: Finite loop state closure
+// EXPECT: Replaying candidate inputs from finite state closure
+// EXPECT: Checking bound k = 1
 // EXPECT: ^FALSE_REACH$
 // The same call site may produce different values on successive trips.
 extern int __VERIFIER_nondet_int(void);

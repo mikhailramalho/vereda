@@ -2,6 +2,8 @@
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
 // EXPECT-NOT: Finite loop state closure
 // EXPECT: Loop invariant candidate @left .*@right in .* or
+// EXPECT: Replaying candidate inputs from finite state closure
+// EXPECT: Checking bound k = 1
 // EXPECT: ^FALSE_REACH$
 extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);
@@ -23,7 +25,9 @@ int main(void) {
   for (;;) {
     if ((left == 1 && right != 2) || mirror != tick + 17)
       reach_error();
-    if (__VERIFIER_nondet_int())
+    // Comparing two fresh inputs leaves the replay underconstrained.
+    // The symbolic fallback must still get the closure proposals.
+    if (__VERIFIER_nondet_int() != __VERIFIER_nondet_int())
       advance();
   }
 }
