@@ -7,9 +7,15 @@
 #include <pthread.h>
 #include <stdlib.h>
 
+#ifdef VEREDA_NATIVE
+static int __VERIFIER_nondet_int(void) { return 6; }
+static unsigned __VERIFIER_nondet_uint(void) { return 1; }
+static void __VERIFIER_assert(int c) { if (!c) _Exit(42); }
+#else
 extern int __VERIFIER_nondet_int(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
+#endif
 
 unsigned *A;
 unsigned sum;
