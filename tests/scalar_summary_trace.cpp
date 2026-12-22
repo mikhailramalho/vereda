@@ -8,7 +8,38 @@
 
 using namespace vereda;
 
+// A resumed checkpoint can replace both a step and a summary with the
+// same number of entries. The new offset or lower bound can expose a base.
+static void replacementLayout(bool inSummary) {
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto &s = **created;
+  encode::Terms t(s);
+  t.delayLayout();
+  auto base = t.symbol("base", s.mkBVSort(32));
+  t.layoutBase(base);
+  auto zero = t.bv(0, 32);
+  auto guard = t.boolean(true);
+  walker::Trace trace;
+  auto append = [&](encode::Term offset, encode::Term lower) {
+    auto begin = trace.size();
+    trace.add(walker::Step::Assignment, guard, ir::SourceLoc{}, "x", zero, false, 0,
+              nullptr, offset);
+    trace.summarise(begin, zero, t.bv(4, 32), guard, lower);
+  };
+  append(zero, zero);
+  append(zero, zero);
+  trace.observeLayout(t);
+  assert(t.delayingLayout());
+  trace.truncate(1);
+  append(inSummary ? zero : base, inSummary ? base : zero);
+  trace.observeLayout(t);
+  assert(!t.delayingLayout());
+}
+
 int main() {
+  replacementLayout(false);
+  replacementLayout(true);
   llvm::SmallString<128> path;
   int fd;
   assert(!llvm::sys::fs::createTemporaryFile("scalar-summary-trace", "c", fd, path));
