@@ -9384,6 +9384,8 @@ private:
           return false;
         lanes[pos / bytes] = t.isFalse(replaced[i]) ? Preserve : Replace;
       }
+      if (!is_contained(lanes, Replace))
+        return false;
       lowerTile(plan.tile, mem.ptr(object, t.bv(origin, mem.pointerBits())), bytes, lanes);
       return true;
     };

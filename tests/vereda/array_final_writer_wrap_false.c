@@ -1,6 +1,6 @@
-// RUN: -m32 --unwind 22
-// RUN: -m64 --unwind 22
-// EXPECT-NOT: Summarised
+// RUN: -m32 --unwind 1
+// RUN: -m64 --unwind 1
+// EXPECT: Summarised 1 array loop
 // EXPECT-NOT: unwinding assertion loop
 // EXPECT: ^VERIFICATION FAILED$
 extern void __VERIFIER_assert(int);
