@@ -727,12 +727,6 @@ private:
   pointers(const State &st, bool integers = false, bool exact = false,
            llvm::function_ref<bool(uint64_t)> includeSource = nullptr,
            llvm::DenseMap<uint64_t, uint64_t> *prefixes = nullptr);
-  // The stores in arrays that newer ones wrote over: each at an index a
-  // store above it wrote on every path from the top, a join keeping the
-  // indices written on all its sides (#764). Up to MaxOverwritten indices
-  // are followed per path, so that joins copy little.
-  llvm::DenseSet<const void *> overwritten(const encode::Term &arrays);
-  static constexpr size_t MaxOverwritten = 1024;
   // Moves the known bytes of object into the arrays.
   void flush(State &st, uint64_t object);
   void flushObject(State &st, uint64_t object);

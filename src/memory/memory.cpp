@@ -6393,59 +6393,6 @@ void Memory::havocObject(State &st, uint64_t o, Term prov, bool header) {
                            bytes});
 }
 
-llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
-  // The stores and choices below arrays, with how many of them lead to each.
-  llvm::DenseMap<const void *, unsigned> parents;
-  std::vector<Term> work{arrays};
-  llvm::DenseSet<const void *> seen{arrays.id()};
-  auto children = [&](const Term &e, llvm::SmallVectorImpl<Term> &out) {
-    Term c, a, i, v;
-    if (t.stored(e, a, i, v))
-      out.push_back(a);
-    else if (t.choice(e, c, a, v))
-      out.append({a, v});
-  };
-  while (!work.empty()) {
-    llvm::SmallVector<Term, 2> next;
-    children(work.back(), next);
-    work.pop_back();
-    for (const Term &n : next) {
-      ++parents[n.id()];
-      if (seen.insert(n.id()).second)
-        work.push_back(n);
-    }
-  }
-  llvm::DenseSet<const void *> replaced;
-  llvm::DenseMap<const void *, llvm::DenseSet<const void *>> written{{arrays.id(), {}}};
-  auto meet = [&](const Term &n, llvm::DenseSet<const void *> w) {
-    auto [it, first] = written.try_emplace(n.id(), std::move(w));
-    if (!first)
-      for (const void *i : llvm::make_early_inc_range(it->second))
-        if (!w.count(i))
-          it->second.erase(i);
-    if (--parents[n.id()] == 0)
-      work.push_back(n);
-  };
-  work.push_back(arrays);
-  while (!work.empty()) {
-    Term e = work.back(), c, a, i, v;
-    work.pop_back();
-    llvm::DenseSet<const void *> w = std::move(written[e.id()]);
-    written.erase(e.id());
-    if (t.stored(e, a, i, v)) {
-      if (w.count(i.id()))
-        replaced.insert(e.id());
-      else if (w.size() < MaxOverwritten)
-        w.insert(i.id());
-      meet(a, std::move(w));
-    } else if (t.choice(e, c, a, v)) {
-      meet(a, w);
-      meet(v, std::move(w));
-    }
-  }
-  return replaced;
-}
-
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
                                                                          bool exact,
@@ -6723,9 +6670,17 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       return false;
     };
 
+    // Only an index occurring in two distinct stores can hide an older
+    // provenance. Number those indices densely during DAG discovery. Zero
+    // denotes an index seen just once.
+    llvm::DenseMap<const void *, size_t> repeated;
+    size_t indexCount = 0;
     auto forEachLocalChild = [&](const LocalKey &u, const Term &e, auto &&fn) {
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
+        auto [it, first] = repeated.try_emplace(i.id(), 0);
+        if (!first && !it->second)
+          it->second = ++indexCount;
         fn(a, LocalKey{a.id(), u.second});
       } else if (t.choice(e, c, a, v)) {
         int pick = pickOf(c);
@@ -6757,7 +6712,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
 
     llvm::DenseMap<LocalKey, llvm::SmallVector<Term, 4>> incoming;
-    using Written = llvm::DenseSet<const void *>;
+    // A fork shares the bitmap of newer stores. At a join only stores
+    // present on every live path can shadow an older one (#764). Compare
+    // against a snapshot so updates leave the traversed trie untouched.
+    using Written = Trie<uint64_t>;
     llvm::DenseMap<LocalKey, Written> written;
     std::vector<LocalKey> work;
     incoming[rootKey].push_back(t.boolean(true));
@@ -6765,20 +6723,21 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (!parents.lookup(rootKey))
       work.push_back(rootKey);
 
-    // At a fork, copy the first arm only if it establishes a new set.
-    // Later arrivals intersect in place, and the last arm can move.
     auto deliver = [&](const LocalKey &childKey, const Term &cond,
                        auto &&w) {
       if (!t.isFalse(cond)) {
         incoming[childKey].push_back(cond);
-        if (w.empty()) {
-          written[childKey].clear();
-        } else {
-          auto [wIt, first] = written.try_emplace(childKey, std::forward<decltype(w)>(w));
-          if (!first)
-            for (const void *k : llvm::make_early_inc_range(wIt->second))
-              if (!w.count(k))
-                wIt->second.erase(k);
+        auto [it, first] = written.try_emplace(childKey, std::forward<decltype(w)>(w));
+        if (!first) {
+          Written &common = it->second;
+          Written before = common;
+          Written::diffLeft(before, w, [&](Key k, const uint64_t *a, const uint64_t *b) {
+            uint64_t bits = b ? *a & *b : 0;
+            if (bits)
+              common.set(k, bits);
+            else
+              common.eraseRange(k.first, k.second, k.second);
+          });
         }
       }
       if (--parents[childKey] == 0)
@@ -6811,7 +6770,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         }
         incoming.erase(inIt);
       }
-      llvm::DenseSet<const void *> w;
+      Written w;
       if (auto wIt = written.find(u); wIt != written.end()) {
         w = std::move(wIt->second);
         written.erase(wIt);
@@ -6828,8 +6787,16 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       }
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
-        bool isReplaced = w.count(i.id());
         if (!t.isFalse(path)) {
+          bool isReplaced = false;
+          if (size_t id = repeated.lookup(i.id())) {
+            Key word{0, (id - 1) / 64};
+            uint64_t mask = uint64_t(1) << ((id - 1) % 64);
+            const uint64_t *bits = w.find(word);
+            isReplaced = bits && (*bits & mask);
+            if (!isReplaced)
+              w.set(word, (bits ? *bits : 0) | mask);
+          }
           std::optional<Key> k = u.second ? std::nullopt : key(i);
           if (u.second && knownOwner) {
             if (const APInt *off = t.constant(i))
@@ -6855,8 +6822,6 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
               }
             }
           }
-          if (!isReplaced && w.size() < MaxOverwritten)
-            w.insert(i.id());
         }
         deliver(LocalKey{a.id(), u.second}, path, std::move(w));
       } else if (t.choice(e, c, a, v)) {
