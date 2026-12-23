@@ -1356,7 +1356,7 @@ static void recordSanitizers(Module &m) {
 
 // Clang omits the trap location for parameter VLA bounds. Recover the
 // checked expression before optimization removes its load and debug records.
-static void locateVlaBound(CallBase &call) {
+static void locateVlaBound(CallBase &call, DenseMap<Function *, DebugLoc> &fallbacks) {
   if (call.getDebugLoc())
     return;
   if (BasicBlock *pred = call.getParent()->getSinglePredecessor())
@@ -1371,6 +1371,11 @@ static void locateVlaBound(CallBase &call) {
                 call.setDebugLoc(bound->getDebugLoc());
                 return;
               }
+  auto [slot, fresh] = fallbacks.try_emplace(call.getFunction());
+  if (!fresh) {
+    call.setDebugLoc(slot->second);
+    return;
+  }
   // A parameter line is unambiguous only when all parameter declarations
   // agree. DILocalVariable has no column; do not invent one.
   const DILocalVariable *parameter = nullptr;
@@ -1392,6 +1397,7 @@ static void locateVlaBound(CallBase &call) {
                                    parameter->getScope()));
   else if (sp)
     call.setDebugLoc(DILocation::get(call.getContext(), sp->getLine(), 0, sp));
+  slot->second = call.getDebugLoc();
 }
 
 // Names clang's division-overflow, shift and float-cast checks as ESBMC
@@ -1400,6 +1406,7 @@ static void locateVlaBound(CallBase &call) {
 // reports a non-negative base that loses bits as an arithmetic overflow
 // and the rest as undefined behaviour, so its trap is split in two.
 static void nameSanitizerChecks(Module &m) {
+  DenseMap<Function *, DebugLoc> vlaFallbacks;
   SmallVector<CallBase *, 8> calls;
   for (Function &f : m)
     for (Instruction &i : instructions(f))
@@ -1411,7 +1418,7 @@ static void nameSanitizerChecks(Module &m) {
     StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
     if (code && code->equalsInt(24)) // VLABoundNotPositive
-      locateVlaBound(*c);
+      locateVlaBound(*c, vlaFallbacks);
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
       continue;

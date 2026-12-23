@@ -200,8 +200,10 @@ static void checkBytes(unsigned bits) {
     !0 = !{}
     define void @main() {
       %byte = load i8, ptr @src
+      %again = load i8, ptr @src
       %offset = getelementptr i8, ptr @dst, i32 1
       store i8 %byte, ptr %offset
+      store i8 %again, ptr %offset
       %loaded = load ptr, ptr @dst
       %old = atomicrmw xchg ptr @atomic, i32 0 seq_cst
       %atomicload = load ptr, ptr @atomic
