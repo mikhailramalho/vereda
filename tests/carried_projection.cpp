@@ -22,16 +22,22 @@ int main() {
       %v = phi i8 [0, %entry], [%xn, %body]
       br i1 %choose, label %a, label %body
     body:
+      %bit = and i8 %x, 1
       %xn = add i8 %x, 1
       br i1 %again, label %prior, label %b
     a:
       %acopy = phi i8 [%x, %prior]
+      br i1 %choose, label %left, label %right
+    left: br label %merge
+    right: br label %merge
+    merge:
+      %merged = phi i8 [%acopy, %left], [%acopy, %right]
       br label %exit
     b:
       %bcopy = phi i8 [%x, %body]
       br label %exit
     exit:
-      %copy = phi i8 [%acopy, %a], [%bcopy, %b]
+      %copy = phi i8 [%merged, %merge], [%bcopy, %b]
       br label %later
     later:
       %k = phi i8 [%copy, %exit], [%kn, %later]
@@ -54,6 +60,21 @@ int main() {
   auto *prior = cast<Instruction>(x)->getParent();
   auto *later = cast<Instruction>(k)->getParent();
   APInt one(8, 1), zero(8, 0);
+  // Reusing the same function for multiple headers must retain the order
+  // of the modular subset even on a second request for the same header.
+  WitnessProposals proposals;
+  for (auto *v : {x, k, x}) {
+    auto *header = cast<PHINode>(v)->getParent();
+    HeaderRanges ranges;
+    ranges.try_emplace(v, ConstantRange(zero));
+    auto all = proposals.collect(*header, ranges, false);
+    auto subset = proposals.collect(*header, ranges, true);
+    assert(all.size() > subset.size());
+    if (v == x)
+      assert(!subset.empty());
+    llvm::erase_if(all, [](const Candidate &c) { return !c.modulus; });
+    assert(all == subset);
+  }
   Candidate link{later, {{copy, one}, {k, -one}, {j, -one}}, {ConstantRange(zero)}};
   Candidate first{prior, {{i, one}, {u, -one}, {x, -one}}, {ConstantRange(zero)}};
   Candidate second{prior, {{u, one}, {v, -one}}, {ConstantRange(zero)}};
