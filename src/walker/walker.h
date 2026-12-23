@@ -202,6 +202,9 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // Permit proof-only overapproximations in the sequential base. A walk
+  // using one must be discarded unless it proves all program obligations.
+  bool *boundedReduction = nullptr;
   // A reached arbitrary header below its snapshot can motivate a bound.
   std::vector<std::pair<const llvm::GlobalVariable *, encode::Term>> *entryProbes = nullptr;
   // Local proof obligations belong to this solver, including on resume.
