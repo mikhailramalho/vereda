@@ -90,6 +90,37 @@ int main() {
     equiv("unequal", 16, -1, t.eq(l, r), s.mkEqual(t.solverTerm(l), t.solverTerm(r)));
   }
 
+  // Low slices of aligned operands and matching shift pairs.
+  for (unsigned w : {8u, 17u, 32u, 64u, 129u}) {
+    auto x = t.symbol("slice_x" + std::to_string(w), s.mkBVSort(w));
+    auto y = t.symbol("slice_y" + std::to_string(w), s.mkBVSort(w));
+    auto sx = t.solverTerm(x);
+    auto same = [&](Term actual, const auto &native) {
+      auto differs = s.mkNot(s.mkEqual(t.solverTerm(actual), native));
+      assert(s.checkSatAssuming({differs}) == camada::CheckResult::UNSAT);
+    };
+    for (unsigned k : {1u, w / 2, w - 1}) {
+      Term amount = t.bv(k, w), aligned = t.shl(y, amount);
+      auto shift = t.solverTerm(amount);
+      same(t.shl(t.lshr(x, amount), amount), s.mkBVShl(s.mkBVLshr(sx, shift), shift));
+      same(t.shl(t.ashr(x, amount), amount), s.mkBVShl(s.mkBVAshr(sx, shift), shift));
+      for (Term op : {t.add(aligned, x), t.sub(x, aligned), t.bvor(x, aligned),
+                      t.bvxor(aligned, x), t.bvand(t.bvnot(aligned), x)}) {
+        Term low = t.extract(op, k - 1, 0);
+        assert(low == t.extract(x, k - 1, 0));
+        assert(t.concat(t.extract(op, w - 1, k), low) == op);
+        same(low, s.mkBVExtract(k - 1, 0, t.solverTerm(op)));
+      }
+      assert(t.constant(t.extract(t.bvnot(aligned), k - 1, 0))->isAllOnes());
+    }
+    Term left = t.extract(x, w - 1, w / 2), right = t.extract(x, w / 2 - 1, 0);
+    Term tag = t.bv(3, 5);
+    same(t.concat(t.concat(tag, left), right), s.mkBVConcat(t.solverTerm(tag), sx));
+    same(t.concat(left, t.concat(right, tag)), s.mkBVConcat(sx, t.solverTerm(tag)));
+    assert(t.concat(t.concat(x, tag), tag) == t.concat(x, t.bv(99, 10)));
+    assert(t.concat(tag, t.concat(tag, x)) == t.concat(t.bv(99, 10), x));
+    assert(t.concat(t.bv(0, 5), t.zext(x, 2)) == t.zext(x, 7));
+  }
   // Include both signed minima and the boundary where no width is saved.
   for (unsigned w : {1u, 3u, 5u, 8u}) {
     Term a = t.symbol("signed_l" + std::to_string(w), s.mkBVSort(w));

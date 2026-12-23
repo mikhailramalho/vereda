@@ -143,15 +143,16 @@ secondexit:
     opts.inductionHeader = headers[target];
   }
   walker::Incremental walk(entry, opts, encoder, memory, checks, trace);
-  // The step learns an assumed equality (a one-value range) as a fact, so
-  // the havoc iteration folds to constants; when that equality fails, the
-  // next header's assumption folds to false, no path reaches the last
-  // iteration and the walk keeps no checkpoint from bound 2 on. The driver
-  // drops a failing candidate and starts a fresh step anyway. Any other
-  // candidate keeps the walk resumable.
-  bool equalityFails = false;
+  // The step learns an assumed range as a fact. A failing claim can narrow
+  // to one value (an equality, or a range whose next iterate leaves it, as
+  // x in [0,2) and x+1 in [0,2) give x = 0), so the havoc iteration folds to
+  // constants, the next header's assumption folds to false, no path reaches
+  // the last iteration and the walk keeps no checkpoint from bound 2 on. The
+  // driver drops a failing candidate and starts a fresh step anyway. Any
+  // other candidate keeps the walk resumable.
+  bool claimFails = false;
   for (const Claim &c : claims)
-    equalityFails |= c.fails && !c.ignored && c.hi == c.lo + 1;
+    claimFails |= c.fails && !c.ignored;
   // Compare an independently resumed step with fresh walks sharing only
   // their static analyses across bounds.
   walker::ModuleCache cache;
@@ -159,7 +160,7 @@ secondexit:
   for (unsigned k : {1u, 2u, 4u, 7u}) {
     auto error = walk.advance(k);
     assert(!error);
-    assert(walk.resumable() || (k > 1 && equalityFails));
+    assert(walk.resumable() || (k > 1 && claimFails));
     memory::Memory freshMemory(terms, module->getDataLayout());
     encode::Encoder freshEncoder(terms, freshMemory);
     checks::Checks freshChecks;

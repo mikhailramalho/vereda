@@ -14,10 +14,12 @@ int main(void) {
   unsigned s = __VERIFIER_nondet_uint() & 1;
   // Needs all 200 iterations: s ends at 1434212432 or 7670001. The check in
   // the body keeps the loop cut at the bound, where its folded exit test
-  // would let it run to the end at bound 1 (#1325).
+  // would let it run to the end at bound 1 (#1325). The shift keeps the check
+  // symbolic: an equality on s itself folds back through the odd multiplier
+  // to s's first value.
   for (unsigned i = 0; i < 200; i++) {
     s = s * 3 + 1;
-    check(s != 5);
+    check((s ^ (s >> 7)) != 5);
   }
   check(s != 5);
   int y = 0;

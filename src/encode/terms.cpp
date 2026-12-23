@@ -2270,6 +2270,12 @@ Ref Terms::shl(const Ref &a0, const Ref &b0) {
     unsigned w = a.width();
     if (cb->uge(w)) return bv(0, w);
     const Node *n = node(a);
+    // Both right shifts retain exactly the same bits after the matching
+    // left shift discards their fill.
+    if (n && (n->op == Op::LShr || n->op == Op::AShr) && n->b == b) {
+      unsigned k = cb->getZExtValue();
+      return concat(extract(n->a, w - 1, k), bv(0, k));
+    }
     const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
     b = bv(*c1 + *cb);
@@ -2451,6 +2457,9 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
         if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
           return v;
     }
+    if (!ca && !cb)
+      if (Ref r = joinBits(Op::BVAnd, a, b))
+        return r;
     return makeComm(Op::BVAnd, a, b);
   }
 }
@@ -2458,6 +2467,23 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
 // extension. If the low bits of one operand are zero and the other fits
 // entirely in them, neither operation has overlapping bits to combine.
 Ref Terms::joinBits(Op op, const Ref &a, const Ref &b) {
+  // Only push through matching extensions when the low words cancel.
+  // Rebuilding an arbitrary operation underneath an extension adds a
+  // second node on the common path.
+  auto negatesBits = [&](const Ref &v, const Ref &w) {
+    const Node *nv = node(v), *nw = node(w);
+    return (nv && nv->op == Op::BVNot && nv->a == w) ||
+           (nw && nw->op == Op::BVNot && nw->a == v);
+  };
+  const Node *x = node(a), *y = node(b);
+  if (x && y && (x->op == Op::ZExt || x->op == Op::SExt) &&
+      x->op == y->op && x->x == y->x && negatesBits(x->a, y->a)) {
+    if (op == Op::BVAnd)
+      return bv(0, a.width());
+    return bv(APInt::getLowBitsSet(a.width(), x->op == Op::ZExt ? x->a.width() : a.width()));
+  }
+  if (op == Op::BVAnd)
+    return {};
   auto join = [&](Ref high, Ref low) -> Ref {
     if (const APInt *mask = constant(high)) {
       if (const Node *n = node(low); n && n->op == Op::ZExt) {
@@ -2605,8 +2631,45 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
     return nh->a;
   // x[h:m+1] ++ x[m:l] is x[h:l]: bytes read back from one stored value.
   if (nh && nl && nh->op == Op::Extract && nl->op == Op::Extract &&
-      nh->a == nl->a && nh->y == nl->x + 1)
-    return extract(nh->a, nh->x, nl->y);
+      nh->y == nl->x + 1) {
+    if (nh->a == nl->a)
+      return extract(nh->a, nh->x, nl->y);
+    // A low slice may have dropped an aligned operand. Reassemble the
+    // original word when that same projection explains the lower piece,
+    // so loading a stored base + offset still cancels the base.
+    const Node *n = node(nh->a);
+    if (n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::BVOr ||
+              n->op == Op::BVXor || n->op == Op::BVAnd)) {
+      Ref source = nh->a, result;
+      unsigned high = nl->x, low = nl->y;
+      if (sliceStep(*n, source, high, low, result, false) && source == nl->a)
+        return extract(nh->a, nh->x, nl->y);
+    }
+  }
+  // Preserve object/offset boundaries used by the pointer decoder.
+  auto pointer = [](const Ref &a, const Ref &b) {
+    return a.width() == 32 && (b.width() == 32 || b.width() == 64);
+  };
+  if (!pointer(hi, lo)) {
+    if (ch && ch->isZero() && nl && nl->op == Op::ZExt)
+      return zext(nl->a, nl->x + hi.width());
+    // Only merge a neighbouring pair when doing so removes a node. Do
+    // not rotate arbitrary concatenations or recurse along a deep spine.
+    auto adjacent = [&](const Ref &a, const Ref &b) -> Ref {
+      if (constant(a) && constant(b)) return bv(constant(a)->concat(*constant(b)));
+      const Node *x = node(a), *y = node(b);
+      if (x && y && x->op == Op::Extract && y->op == Op::Extract &&
+          x->a == y->a && x->y == y->x + 1)
+        return extract(x->a, x->x, y->y);
+      return {};
+    };
+    if (nh && nh->op == Op::Concat && !pointer(nh->a, nh->b))
+      if (Ref low = adjacent(nh->b, lo))
+        return make({Op::Concat, nh->a, low});
+    if (nl && nl->op == Op::Concat && !pointer(nl->a, nl->b))
+      if (Ref high = adjacent(hi, nl->a))
+        return make({Op::Concat, high, nl->b});
+  }
   return make({Op::Concat, hi, lo});
 }
 
@@ -2617,10 +2680,52 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
                       Ref &result, bool constants) {
   unsigned shift = 0;
   Ref base = n.a;
+  // A low slice ignores any operand divisible by 2^(hi+1). For
+  // subtraction only the subtrahend can be dropped. zeros walks its
+  // own iterative worklist and never extracts terms.
   switch (n.op) {
+  case Op::BVNot:
+    if (hi < zeros(n.a))
+      result = bv(APInt::getAllOnes(hi - lo + 1));
+    return false;
+  case Op::Sub:
+  case Op::Add:
   case Op::BVAnd:
   case Op::BVOr:
   case Op::BVXor: {
+    if (n.op != Op::BVAnd) {
+      if (hi < zeros(n.b)) {
+        e = n.a;
+        return true;
+      }
+      if (n.op != Op::Sub && hi < zeros(n.a)) {
+        e = n.b;
+        return true;
+      }
+    }
+    // For AND a zero operand is covered by zeros(e). An inverted
+    // aligned value instead leaves the other operand unchanged.
+    if (n.op == Op::BVAnd) {
+      auto ones = [&](const Ref &v) {
+        const Node *x = node(v);
+        return x && x->op == Op::BVNot && hi < zeros(x->a);
+      };
+      if (ones(n.a)) {
+        e = n.b;
+        return true;
+      }
+      if (ones(n.b)) {
+        e = n.a;
+        return true;
+      }
+    }
+    if (n.op == Op::Add) return false;
+    if (n.op == Op::Sub) {
+      // Low address bits are the negative displacement modulo 2^(hi+1).
+      if (const APInt *c = constant(n.b); c && hi < zeros(n.a))
+        result = bv((-*c).extractBits(hi - lo + 1, lo));
+      return false;
+    }
     const APInt *mask = constant(n.b);
     if (!mask) {
       mask = constant(n.a);
@@ -2816,22 +2921,6 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
             return ite(n->a, x, y);
         break;
       }
-      case Op::Add:
-      case Op::Sub: {
-        Ref base = n->a;
-        const APInt *c = constant(n->b);
-        bool subtract = n->op == Op::Sub;
-        if (!c && !subtract) {
-          base = n->b;
-          c = constant(n->a);
-        }
-        // Low address bits are exactly the displacement modulo 2^(hi+1).
-        if (c && hi < zeros(base)) {
-          APInt offset = subtract ? -*c : *c;
-          return bv(offset.extractBits(hi - lo + 1, lo));
-        }
-        break;
-      }
       default: {
         Ref result;
         if (sliceStep(*n, a, hi, lo, result, false))
@@ -2953,17 +3042,19 @@ std::optional<Terms::Bijection> Terms::bijection(const Ref &x) const {
   if (!n) return {};
   if (n->op == Op::BVNot)
     return Bijection{n->a, n->op, nullptr, false};
-  if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor)
+  if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor && n->op != Op::Mul)
     return {};
-  if (const APInt *k = constant(n->a))
+  // Exactly the odd multipliers are units modulo two to the word width.
+  if (const APInt *k = constant(n->a); k && (n->op != Op::Mul || (*k)[0]))
     return Bijection{n->b, n->op, k, true};
-  if (const APInt *k = constant(n->b))
+  if (const APInt *k = constant(n->b); k && (n->op != Op::Mul || (*k)[0]))
     return Bijection{n->a, n->op, k, false};
   return {};
 }
 
 APInt Terms::Bijection::map(const APInt &v, bool inverse) const {
   // Complement, XOR and k - x are their own inverses.
+  if (op == Op::Mul) return v * (inverse ? k->multiplicativeInverse() : *k);
   if (op == Op::BVNot) return ~v;
   if (op == Op::BVXor) return v ^ *k;
   if (op == Op::Sub && constantLeft) return *k - v;
@@ -3058,6 +3149,14 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
     const Node *x = node(a), *y = node(b);
     if (!x || !y || x->op != y->op)
       break;
+    if (x->op == Op::Mul) {
+      auto left = bijection(a), right = bijection(b);
+      if (left && right && *left->k == *right->k) {
+        a = left->input;
+        b = right->input;
+        continue;
+      }
+    }
     if ((x->op == Op::Add || x->op == Op::BVXor) && cancelAddend(*x, *y, a, b))
       continue;
     if (x->op == Op::BVNot || (x->op == Op::Sub && x->b == y->b)) {
@@ -3237,6 +3336,14 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
   };
   const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::Concat && nb->op == Op::Concat &&
+      na->b.width() == nb->b.width() && eqConcatDepth < MaxFoldDepth) {
+    FoldGuard guard(eqConcatDepth);
+    if (na->a == nb->a)
+      return compare<inclusive ? Op::Ule : Op::Ult>(na->b, nb->b);
+    if (na->b == nb->b || (constant(na->a) && constant(nb->a)))
+      return compare<op>(na->a, nb->a);
+  }
   // Different high words decide the order. With matching high words
   // the low words compare unsigned even for a signed whole.
   if (const Node *n = ca ? nb : cb ? na : nullptr; n && n->op == Op::Concat)
@@ -3482,9 +3589,19 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
-    if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
+    if (andA && andB && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
-      return land(na->a, disjoin(na->b, nb->b, symmetricChains));
+      if (na->a == nb->a)
+        return land(na->a, disjoin(na->b, nb->b, symmetricChains));
+      // Keep distinct path prefixes intact when a shared suffix alone
+      // cannot settle the disjunction. Factoring it out can duplicate
+      // work in the solver when those prefixes are also used elsewhere.
+      if (na->b == nb->b && negates(na->a, nb->a, node(nb->a)))
+        return na->b;
+      if (na->a == nb->b)
+        return land(na->a, disjoin(na->b, nb->a, symmetricChains));
+      if (na->b == nb->a)
+        return land(na->b, disjoin(na->a, nb->b, symmetricChains));
     }
     // Disjunction chains from if / else-if / else rejoin when the last two
     // arms collapse to their shared parent guard:
@@ -5295,6 +5412,13 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     std::optional<Range> x = rangeOf(n->a, known), y = rangeOf(n->b, known);
     if (x && y && (x->hi < y->lo || y->hi < x->lo))
       return 0;
+    if (!truth.peeling && x && y) {
+      // Equal values must agree modulo every common divisor of the strides.
+      // A singleton has stride zero and contributes its only residue.
+      uint64_t d = std::gcd(x->stride, y->stride);
+      if (d > 1 && x->lo % d != y->lo % d)
+        return 0;
+    }
     if (x && y && x->lo == x->hi && y->lo == y->hi) // one value each, the same
       return 1;
     // A join can keep Boolean exclusions but only a coarse numeric hull.
@@ -5413,7 +5537,14 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       if (!f || (f->slo <= v && v <= f->shi))
         b.slo = b.shi = v;
     } else {
-      clearScratch(); // set may have moved a bound since the last query
+      // Reuse shared subexpressions only within the same facts generation.
+      // Exhaustion can leave coarse answers in scratch, so a new root
+      // needs a fresh walk then. Each root gets its own traversal budget.
+      if (memo->scratchClears != scratchClears || !knownBudget.nodes || !knownBudget.ites ||
+          !knownSBudget.nodes || !knownSBudget.ites)
+        clearScratch();
+      else
+        resetKnownBudgets();
       if (std::optional<Range> r = rangeOf(e, known ? Known(facts) : Known(), &f))
         b.ulo = r->lo, b.uhi = r->hi;
       if (auto s = srange(e, known ? Known(facts) : Known(), &f))
@@ -5464,6 +5595,35 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
     // zext(x) <= 9 is x <= 9, and sext(x) >= -3 is x >= -3 as signed numbers;
     // zext(x) != 5 is x != 5, and sext(x) != -3 is x != -3.
     const Node *x = node(e);
+    // Undo a constant translation in the bit-vector ring. A circular
+    // interval can cross zero or the sign boundary. In each order only
+    // tighten the hull when its endpoints are still in increasing order.
+    if (x && (x->op == Op::Add || x->op == Op::Sub)) {
+      auto step = bijection(e);
+      if (!step || (step->op == Op::Sub && step->constantLeft))
+        return;
+      auto inverse = [&](uint64_t v) {
+        return step->map(APInt(w, v), true).getZExtValue();
+      };
+      Ref a = step->input;
+      Bounds ba = now(a), na = ba;
+      uint64_t lo = inverse(b.ulo), hi = inverse(b.uhi);
+      if (lo <= hi) {
+        na.ulo = std::max(ba.ulo, lo);
+        na.uhi = std::min(ba.uhi, hi);
+      }
+      if (toSigned(lo, w) <= toSigned(hi, w)) {
+        na.slo = std::max(ba.slo, toSigned(lo, w));
+        na.shi = std::min(ba.shi, toSigned(hi, w));
+      }
+      for (uint64_t v : b.excluded) {
+        uint64_t u = inverse(v);
+        if (!llvm::is_contained(na.excluded, u))
+          na.excluded.push_back(u);
+      }
+      update(a, ba, na);
+      return;
+    }
     // A wrapping signed abs has nonnegative values only after INT_MIN is
     // excluded. Its upper bound then bounds either sign of the same operand.
     if (x && x->op == Op::Ite && e.isBV() && w <= 64) {
@@ -5782,7 +5942,12 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
-      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known, truth);
+      // Reserve stride disjointness for deciding predicates. Peeling extra
+      // stores here can make the same load reach different array prefixes
+      // as facts change or the walk runs out of budget. A guard on the
+      // first read then no longer covers the second.
+      int d = isTrue(same) ? 1 : isFalse(same) ? 0
+                          : decided(same, known, {truth.lookup, truth.orders, true});
       if (d == 1) {
         r = v;
         break;
