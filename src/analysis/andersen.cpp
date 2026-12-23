@@ -256,10 +256,13 @@ struct PointsTo::Graph {
       markUnknown(cell(obj));
     uint64_t end = off + sz;
     auto &ranges = (escape ? escapedRanges : unknownRanges)[obj];
-    bool covered = llvm::any_of(ranges, [&](auto r) {
-      return r.first <= off && end <= r.second;
+    // Count disjoint runs, not individual byte accesses. Joining touching
+    // half-open intervals introduces no new bytes. Existing fields need
+    // only the current access below, while later fields see the union.
+    auto first = llvm::lower_bound(ranges, off, [](auto r, uint64_t pos) {
+      return r.second < pos;
     });
-    if (!covered) {
+    if (first == ranges.end() || end < first->first) {
       if (ranges.size() >= 64) {
         if (escape)
           escapeNode(cell(obj));
@@ -267,7 +270,16 @@ struct PointsTo::Graph {
           collapseObject(obj);
         return;
       }
-      ranges.emplace_back(off, end);
+      ranges.insert(first, {off, end});
+    } else {
+      first->first = std::min(first->first, off);
+      first->second = std::max(first->second, end);
+      auto next = first + 1;
+      while (next != ranges.end() && next->first <= first->second) {
+        first->second = std::max(first->second, next->second);
+        ++next;
+      }
+      ranges.erase(first + 1, next);
     }
     if (auto it = objectFields.find(obj); it != objectFields.end()) {
       auto fields = it->second;
