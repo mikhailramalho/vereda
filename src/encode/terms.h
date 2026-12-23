@@ -704,8 +704,8 @@ private:
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth = 0);
   unsigned decisionBudget = 64;
-  // The entry index plus one of the youngest comparison, overflow test or
-  // select at or below e, 0 for none; a select counts as younger than every
+  // The youngest operation that consults bounds at or below e plus one,
+  // or 0 for none. A select counts as younger than every
   // term, as the walk compares its index with a new equality.
   uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
@@ -715,6 +715,8 @@ private:
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
     Not, Ite, UAddO, SAddO, SSubO, UMulO, SMulO, Select, Store,
   };
+  enum class BoundsUse { None, Predicate, Arithmetic, Select };
+  static BoundsUse boundsUse(Op op);
   struct Node {
     Op op;
     Ref a, b, c;
@@ -777,6 +779,7 @@ private:
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
+  Ref extractLeaf(const Ref &e, unsigned hi, unsigned lo);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
@@ -864,8 +867,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
-  // Updated only in assertion builds. Keep the layout independent of NDEBUG:
-  // unit tests enable their own assertions even with a release library.
+  // Prevent slice folding from starting a nested range query.
   unsigned rangeQueryDepth = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
