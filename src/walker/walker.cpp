@@ -9189,11 +9189,47 @@ private:
     unsigned bytes = 0;
     bool reverse = false;
     unsigned tail = 0;
+    bool opposing = false;
     // For each physical lane residue, periods back to its last replacement.
     // Residues with no replacement in their orbit have no entry.
     SmallVector<std::pair<unsigned, unsigned>, 4> replacements{};
     SmallPtrSet<const Instruction *, 4> copies{};
   };
+
+  // A pair of runs from opposite ends covers [0, 2 * trips). Prove both
+  // writes for every iteration and exclude reads from the output. Even
+  // when offsets wrap, no iteration can observe a previous store.
+  bool proveOpposing(ArrayRef<Access> effects, Term guard, Term k, Term trips,
+                     Term start, uint64_t bytes, Tile &tile) {
+    unsigned bits = mem.pointerBits();
+    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+        bits > 64 || !mem.flatObject(start) ||
+        llvm::count_if(effects, [](const Access &a) { return a.store; }) < 2)
+      return false;
+    Term obj = mem.object(start);
+    Term n = enc.resize(k, bits, false);
+    Term count = enc.resize(trips, bits, false);
+    Term end = t.sub(t.add(count, count), t.bv(1, bits));
+    Term left = mem.ptr(obj, t.mul(n, t.bv(bytes, bits)));
+    Term right = mem.ptr(obj, t.mul(t.sub(end, n), t.bv(bytes, bits)));
+    Term low = t.boolean(false), high = low, bad = low;
+    for (const auto &a : effects) {
+      if (!a.store) {
+        bad = t.lor(bad, t.land(a.guard, t.eq(mem.object(a.address), obj)));
+        continue;
+      }
+      if (a.bytes != bytes)
+        return false;
+      Term l = t.eq(a.address, left), r = t.eq(a.address, right);
+      bad = t.lor(bad, t.land(a.guard, t.lnot(t.lor(l, r))));
+      low = t.lor(low, t.land(a.guard, l));
+      high = t.lor(high, t.land(a.guard, r));
+    }
+    if (!unreachable(t.lor(bad, t.land(guard, t.lnot(t.land(low, high))))))
+      return false;
+    tile = {2, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), false, 0, true};
+    return true;
+  }
 
   // In traversal order iteration k must finish cell k. It can dirty later
   // cells arbitrarily as long as the final iteration finishes the tail.
@@ -9630,8 +9666,9 @@ private:
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
                                      mem.layout().getTypeStoreSize(sum.element), tile)) ||
          (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
-          proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
-                        sum.descending, tile)))) {
+          (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
+                         sum.descending, tile) ||
+           proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile))))) {
       outputs.clear();
       return true;
     }
@@ -9795,7 +9832,7 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+    if (sum.filtered && (!opts.boundedReduction || begin))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
@@ -10204,39 +10241,53 @@ private:
             [&t = t, total, periodBits, wide, k, tile,
              offset = mem.offset(start), target = summary->target,
              value = summary->value](const Term &n) {
-              // Replacement writes observe no previous tile.
-              // The last writer is the largest ordinal below total congruent
-              // to n modulo the number of cells in the pointer address space.
               Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
-              if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
-                Term last = t.sub(total, t.bv(1, wide));
-                Term delta = t.sub(last, index);
-                index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
-                                           wide - periodBits));
-              }
-              if (tile.reverse)
-                index = t.sub(t.sub(total, t.bv(1, wide)), index);
-              if (tile.tail) {
-                Term last = t.sub(total, t.bv(tile.tail + 1, wide));
-                index = t.ite(t.ult(index, last), index, last);
-              }
               Term stored = t.boolean(true);
-              if (!tile.replacements.empty()) {
-                // A copied cell keeps its incoming value unless a previous
-                // pass through the address space already replaced it.
-                Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
-                stored = t.boolean(false);
-                for (auto [slot, back] : tile.replacements) {
-                  if (std::bit_width(back) + periodBits > wide)
-                    continue;
-                  Term delta = t.bv(APInt(wide, back).shl(periodBits));
-                  Term match = t.eq(lane, t.bv(slot, wide));
-                  stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
-                  if (back)
-                    index = t.ite(match, t.sub(last, delta), index);
+              Term iteration;
+              if (tile.opposing) {
+                // Count back from the last iteration. The two runs end
+                // at count-1 and count, so their distances to n modulo
+                // the address period identify the most recent writer.
+                Term count = t.lshr(total, t.bv(1, wide));
+                Term last = t.sub(count, t.bv(1, wide));
+                auto distance = [&](Term d) {
+                  return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
+                };
+                Term l = distance(t.sub(last, index));
+                Term r = distance(t.sub(index, count));
+                iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
+              } else {
+                // Last ordinal below total congruent to n modulo the
+                // number of cells in the pointer address space.
+                if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
+                  Term last = t.sub(total, t.bv(1, wide));
+                  Term delta = t.sub(last, index);
+                  index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                             wide - periodBits));
                 }
+                if (tile.reverse)
+                  index = t.sub(t.sub(total, t.bv(1, wide)), index);
+                if (tile.tail) {
+                  Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+                  index = t.ite(t.ult(index, last), index, last);
+                }
+                if (!tile.replacements.empty()) {
+                  // A copied cell keeps its incoming value unless a previous
+                  // pass through the address space already replaced it.
+                  Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
+                  stored = t.boolean(false);
+                  for (auto [slot, back] : tile.replacements) {
+                    if (std::bit_width(back) + periodBits > wide)
+                      continue;
+                    Term delta = t.bv(APInt(wide, back).shl(periodBits));
+                    Term match = t.eq(lane, t.bv(slot, wide));
+                    stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
+                    if (back)
+                      index = t.ite(match, t.sub(last, delta), index);
+                  }
+                }
+                iteration = t.udiv(index, t.bv(tile.lanes, wide));
               }
-              Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
               iteration = t.extract(iteration, k.width() - 1, 0);
               Term address =
                   t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
@@ -10248,21 +10299,45 @@ private:
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
-      // Filtered summaries require a single unconditional store.
-      if (sum.filtered && outputs.front().written) {
-        Term &stored = outputs.front().written, &bits = outputs.front().value;
-        // Every completed iteration reaches this store. Preserve the exact
-        // value under its guard. On rejected inputs the suffix is unreachable,
-        // so use the same expression at lower endpoints to retain relations
-        // with the index. This image can prove safety but cannot report bugs.
-        Term fallback = bits;
-        auto bounds = inside;
-        enc.learn(stored, bounds);
-        for (Term input : summary->inputs)
-          if (auto b = encode::Encoder::known(bounds, input))
-            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
-        bits = t.ite(stored, bits, fallback);
-        stored = t.boolean(true);
+      if (sum.filtered) {
+        // All outputs must preserve the same nondeterministic inputs on
+        // completed iterations. A rejected input cannot reach the suffix.
+        // Pick one common replacement tuple for these proof-only paths.
+        Term accepted = t.boolean(true);
+        for (const Output &out : outputs)
+          if (out.written)
+            accepted = t.land(accepted, out.written);
+        SmallVector<std::pair<Term, Term>, 4> replacements;
+        if (summary->inputs.size() > 1 && outputs.size() > 1) {
+          // Independent lower endpoints can violate relations between
+          // inputs. Try a common model. It need not satisfy the filter at
+          // another index because only the rejected arm uses these values.
+          if (encode::checked(s, s.checkSatAssuming({t.queryTerm(accepted)})) ==
+              camada::CheckResult::SAT) {
+            solver::Model model(s, t);
+            for (Term input : summary->inputs)
+              if (const auto *v = model.value(input))
+                replacements.emplace_back(input, t.bv(*v));
+          }
+        }
+        if (replacements.empty()) {
+          auto bounds = inside;
+          enc.learn(accepted, bounds);
+          for (Term input : summary->inputs)
+            if (auto b = encode::Encoder::known(bounds, input))
+              replacements.emplace_back(input, t.bv(b->ulo, input.width()));
+        }
+        for (Output &out : outputs) {
+          if (!out.written)
+            continue;
+          Term fallback = out.value;
+          for (auto [input, value] : replacements)
+            fallback = t.substitute(fallback, input, value);
+          // A filter after this store rejects the iteration as well, so
+          // every output switches to the replacement tuple together.
+          out.value = t.ite(accepted, out.value, fallback);
+          out.written = t.boolean(true);
+        }
       }
       summary.reset();
       if (closed) {

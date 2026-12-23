@@ -1706,6 +1706,7 @@ static void reportProperties(vereda::checks::Checks &checks,
 // A scalar summary cannot be reconstructed from its modular model. Look
 // for a concrete witness in the shortest nonempty loop execution instead.
 // This is a private, post-SAT query. Its failure never changes a verdict.
+// The verdict is printed after it, so a hard query may not hold that up.
 static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
                              function_ref<void(vereda::solver::Model &,
                                                const vereda::walker::Trace &,
@@ -1715,6 +1716,7 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
     consumeError(solver.takeError());
     return false;
   }
+  (*solver)->setTimeout(2000); // milliseconds a query; the first unknown ends it
   BMCState replay(std::move(*solver), fn);
   vereda::walker::Options opts;
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
@@ -1871,7 +1873,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
     if (!inputProbe && !threaded && !sequentialThreadPrefix && incrementalBMC &&
-        !multiProperty && !dumpSMTOnly && !dumpSMTToo && property == Property::ValidMemCleanup)
+        !multiProperty && !dumpSMTOnly && !dumpSMTToo &&
+        (property == Property::ValidMemCleanup || property == Property::ValidMemSafety))
       walkOpts.cleanupInputs = &state->cleanupInputs;
     if (inputProbe)
       walkOpts.summarise = false;
@@ -2029,11 +2032,15 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   }
 
   // A join can turn known heap links into symbolic array reads. Replay
-  // the scalar alternatives only when such reads affect a cleanup check.
+  // the scalar alternatives only when such reads affect a leak check.
+  // A fixed object can still have a symbolic lifetime. Reading its flag
+  // by constant ID does not require resolving a symbolic pointer.
   // Keep the original solver untouched. No private result proves safety.
+  using Budget = vereda::encode::Terms::Budget;
+  auto budget = property == Property::ValidMemSafety ? Budget::NoDataReads : Budget::NoReads;
   auto readsMemory = [&](const auto &check) {
     return check.property == vereda::checks::Property::MemoryLeak &&
-           !terms.within(check.violated, UINT_MAX, vereda::encode::Terms::Budget::NoReads);
+           !terms.within(check.violated, UINT_MAX, budget);
   };
   if (inputProbe && inputProbe->partial &&
       (!inputProbe->inputs.empty() || llvm::any_of(checks, readsMemory)))
@@ -2043,7 +2050,10 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     for (auto &value : values) {
       vereda::walker::InputProbe probe{nullptr, ArrayRef(value), {}};
       probe.partial = true;
-      info() << "Replaying cleanup input " << value.second->getZExtValue() << "\n";
+      info() << (property == Property::ValidMemSafety
+                     ? "Replaying memtrack input "
+                     : "Replaying cleanup input ")
+             << value.second->getZExtValue() << "\n";
       unsigned ignored = 0;
       try {
         // Use the same exact finite-loop folding as the incremental base.
@@ -2177,9 +2187,9 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       return BoundTooSmall;
     }
   }
-  // A nondet array prefix can require billions of return waypoints,
-  // all of which would be discarded at a later unreplayed scalar loop.
-  const bool scalarBarrier = witnessInfo && violationWitnesses() && !trace.summaryRanges().empty() &&
+  // An unreplayed scalar loop blocks a violation sequence even without
+  // array ranges. Compact replay starts a fresh walk and needs no such ranges.
+  const bool scalarBarrier = witnessInfo && violationWitnesses() &&
       llvm::any_of(trace, [](const auto &step) {
         return step.kind == vereda::walker::Step::ScalarSummary;
       });
