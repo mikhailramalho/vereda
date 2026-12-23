@@ -328,7 +328,7 @@ public:
            preservedArrays.size() + writtenArrays.size() + sharedWrite.size() +
            inWrite.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
-           scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
+           givenCache.size() + scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
            constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
            pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
@@ -634,6 +634,7 @@ public:
   void bound(const Ref &x, uint64_t limit) {
     if (bounds.try_emplace(x.id(), x, limit).second) {
       ++boundsVersion;
+      givenEpoch += 2;
       noBounds.clear();
       givenBounds.clear();
       boundValues.clear();
@@ -697,6 +698,15 @@ private:
   std::unordered_set<Bounds, BoundsHash> boundValues;
   using GuardBounds = llvm::SmallDenseMap<const void *, const Bounds *, 4>;
   llvm::DenseMap<std::pair<const void *, unsigned>, GuardBounds> givenBounds;
+  // Cache the result of a fresh given walk only at its root. Reusing it
+  // inside another walk would change which operands fit the node budget.
+  // Collisions evict entries. The low bit of the stamp is the polarity.
+  struct GivenResult {
+    Ref input, guard, result;
+    uint64_t stamp = 0;
+  };
+  uint64_t givenEpoch = 0;
+  std::vector<GivenResult> givenCache;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that

@@ -374,6 +374,7 @@ void Terms::pinSelect(const Ref &array, const Ref &index, const Ref &value) {
     return;
   auto key = std::make_pair(array.id(), index.id());
   if (pinnedSelects.try_emplace(key, value).second) {
+    givenEpoch += 2;
     pinnedSelectOrder.push_back(key);
     selects.erase(key);
   }
@@ -389,6 +390,7 @@ Terms::ConstraintMark Terms::markConstraints() {
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
+  givenEpoch += 2;
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
@@ -462,6 +464,7 @@ void Terms::observeLayout(Ref root) {
 }
 
 void Terms::releaseWalkTables() {
+  decltype(givenCache)().swap(givenCache);
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
   decltype(givenBounds)().swap(givenBounds);
@@ -4695,6 +4698,7 @@ static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1)
 void Terms::setReadRanges(bool enabled) {
   if (arrayReadRanges == enabled)
     return;
+  givenEpoch += 2;
   arrayReadRanges = enabled;
   lastSelection.reset();
   ranges.clear();
@@ -6165,7 +6169,24 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(*it->second);
   };
-  return assuming(e, known, 64);
+  if (preserveProductWidth || deferBooleanJoins)
+    return assuming(e, known, 64);
+
+  // Size the index with the walk, up to 2 MiB. The exact same query
+  // always starts with fresh ranges and the same traversal budget.
+  constexpr size_t maxSlots = 65536;
+  if (givenCache.size() < entries.size() && givenCache.size() < maxSlots)
+    givenCache.resize(std::bit_ceil(std::min(maxSlots, entries.size())));
+  size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
+  auto &cached = givenCache[slot];
+  uint64_t stamp = givenEpoch | holds;
+  if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
+    clearScratch();
+    return cached.result;
+  }
+  Ref result = assuming(e, known, 64);
+  cached = {e, cond, result, stamp};
+  return result;
 }
 
 uint32_t Terms::youngestDecision(const Ref &e) {
