@@ -2024,6 +2024,14 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      // Two signed operands fit in the sum of their original widths,
+      // including the product of their most negative values.
+      const Node *left = node(a), *right = node(b);
+      if (left && right && left->op == Op::SExt && right->op == Op::SExt) {
+        k = uint64_t(left->a.width()) + right->a.width();
+        if (k < a.width())
+          return sext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      }
     }
     // In modular arithmetic (x - y) * z = -((y - x) * z), even at
     // signed minima. Reuse a multiplier already built in either order.
