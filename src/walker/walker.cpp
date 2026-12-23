@@ -9197,6 +9197,75 @@ private:
     SmallPtrSet<const Instruction *, 4> copies{};
   };
 
+  // For a cell queried by Memory, identify the iteration supplying its
+  // final data. An absent replacement keeps the incoming value. Whether
+  // integer provenance was written is a separate property of the plan.
+  struct LastWriter {
+    Term iteration, replaces;
+
+    std::pair<Term, Term> bind(encode::Terms &t, Term k, Term value,
+                               Term target = {}, Term address = {}) const {
+      Term v = t.substitute(value, k, iteration);
+      if (target)
+        v = t.substitute(v, target, address);
+      return {replaces, v};
+    }
+  };
+
+  static LastWriter tileWriter(encode::Terms &t, const Tile &tile, Term total,
+                               unsigned periodBits, unsigned width, Term n) {
+    unsigned wide = total.width();
+    Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
+    Term stored = t.boolean(true);
+    Term iteration;
+    if (tile.opposing) {
+      // Count back from the last iteration. The two runs end
+      // at count-1 and count, so their distances to n modulo
+      // the address period identify the most recent writer.
+      Term count = t.lshr(total, t.bv(1, wide));
+      Term last = t.sub(count, t.bv(1, wide));
+      auto distance = [&](Term d) {
+        return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
+      };
+      Term l = distance(t.sub(last, index));
+      Term r = distance(t.sub(index, count));
+      iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
+    } else {
+      // Last ordinal below total congruent to n modulo the
+      // number of cells in the pointer address space.
+      if (width + Log2_32_Ceil(tile.lanes) > periodBits) {
+        Term last = t.sub(total, t.bv(1, wide));
+        Term delta = t.sub(last, index);
+        index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                   wide - periodBits));
+      }
+      if (tile.reverse)
+        index = t.sub(t.sub(total, t.bv(1, wide)), index);
+      if (tile.tail) {
+        Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+        index = t.ite(t.ult(index, last), index, last);
+      }
+      if (!tile.replacements.empty()) {
+        // A copied cell keeps its incoming value unless a previous
+        // pass through the address space already replaced it.
+        Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
+        stored = t.boolean(false);
+        for (auto [slot, back] : tile.replacements) {
+          if (std::bit_width(back) + periodBits > wide)
+            continue;
+          Term delta = t.bv(APInt(wide, back).shl(periodBits));
+          Term match = t.eq(lane, t.bv(slot, wide));
+          stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
+          if (back)
+            index = t.ite(match, t.sub(last, delta), index);
+        }
+      }
+      iteration = t.udiv(index, t.bv(tile.lanes, wide));
+    }
+    iteration = t.extract(iteration, width - 1, 0);
+    return {iteration, stored};
+  }
+
   // A pair of runs from opposite ends covers [0, 2 * trips). Prove both
   // writes for every iteration and exclude reads from the output. Even
   // when offsets wrap, no iteration can observe a previous store.
@@ -10245,62 +10314,12 @@ private:
             enc.resize(t.ite(t.ult(total, period), total, period), bits, false);
         mem.summarise(
             st, start, tile.bytes, sum.element, count,
-            [&t = t, total, periodBits, wide, k, tile,
+            [&t = t, total, periodBits, k, tile,
              offset = mem.offset(start), target = summary->target,
              value = summary->value](const Term &n) {
-              Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
-              Term stored = t.boolean(true);
-              Term iteration;
-              if (tile.opposing) {
-                // Count back from the last iteration. The two runs end
-                // at count-1 and count, so their distances to n modulo
-                // the address period identify the most recent writer.
-                Term count = t.lshr(total, t.bv(1, wide));
-                Term last = t.sub(count, t.bv(1, wide));
-                auto distance = [&](Term d) {
-                  return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
-                };
-                Term l = distance(t.sub(last, index));
-                Term r = distance(t.sub(index, count));
-                iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
-              } else {
-                // Last ordinal below total congruent to n modulo the
-                // number of cells in the pointer address space.
-                if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
-                  Term last = t.sub(total, t.bv(1, wide));
-                  Term delta = t.sub(last, index);
-                  index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
-                                             wide - periodBits));
-                }
-                if (tile.reverse)
-                  index = t.sub(t.sub(total, t.bv(1, wide)), index);
-                if (tile.tail) {
-                  Term last = t.sub(total, t.bv(tile.tail + 1, wide));
-                  index = t.ite(t.ult(index, last), index, last);
-                }
-                if (!tile.replacements.empty()) {
-                  // A copied cell keeps its incoming value unless a previous
-                  // pass through the address space already replaced it.
-                  Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
-                  stored = t.boolean(false);
-                  for (auto [slot, back] : tile.replacements) {
-                    if (std::bit_width(back) + periodBits > wide)
-                      continue;
-                    Term delta = t.bv(APInt(wide, back).shl(periodBits));
-                    Term match = t.eq(lane, t.bv(slot, wide));
-                    stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
-                    if (back)
-                      index = t.ite(match, t.sub(last, delta), index);
-                  }
-                }
-                iteration = t.udiv(index, t.bv(tile.lanes, wide));
-              }
-              iteration = t.extract(iteration, k.width() - 1, 0);
-              Term address =
-                  t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
-              Term v = t.substitute(t.substitute(value, k, iteration), target,
-                                    address);
-              return std::make_pair(stored, v);
+              auto writer = tileWriter(t, tile, total, periodBits, k.width(), n);
+              Term address = t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
+              return writer.bind(t, k, value, target, address);
             }, memory::Memory::ProvenanceWrites::All);
       }
       // Drop the back edge and the iteration's own exit.
@@ -10382,7 +10401,8 @@ private:
                                                          : n;
                         // Memory numbers elements from the suffix start.
                         i = t.add(i, lower);
-                        return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
+                        LastWriter writer{i, t.substitute(stored, k, i)};
+                        return writer.bind(t, k, bits);
                       }, seed ? memory::Memory::ProvenanceWrites::PreserveFirst
                               : memory::Memory::ProvenanceWrites::Stored);
       }
