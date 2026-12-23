@@ -57,6 +57,47 @@ using vereda::Unsupported;
 
 namespace vereda::walker {
 
+Constant *InputProbe::next(CallBase &call) {
+  if (auto *path = std::get_if<Closure>(&policy)) {
+    if (path->inputs.empty() || path->inputs.front().first != &call)
+      throw Unsupported("input replay left its proposed path");
+    auto *value = path->inputs.front().second;
+    path->inputs = path->inputs.drop_front();
+    return value;
+  }
+  if (auto *leak = std::get_if<Leak>(&policy)) {
+    // Fix only the first occurrence of this site, leaving other calls
+    // (including stand-ins for uninitialised memory) symbolic.
+    if (leak->consumed || leak->input.first != &call)
+      return nullptr;
+    leak->consumed = true;
+    return leak->input.second;
+  }
+  auto *type = call.getType();
+  if (auto *model = std::get_if<Model>(&policy)) {
+    auto &bits = model->bits;
+    if (bits.empty() || !type->isFloatingPointTy() ||
+        bits.front().getBitWidth() != type->getPrimitiveSizeInBits())
+      throw Unsupported("floating replay left its proposed path");
+    APFloat value(type->getFltSemantics(), bits.front());
+    bits = bits.drop_front();
+    return ConstantFP::get(call.getContext(), value);
+  }
+  if (type->isIntegerTy())
+    return ConstantInt::get(type, 0);
+  if (!type->isFloatingPointTy())
+    return nullptr;
+  // Count even an uninitialised stand-in that changes control flow before
+  // the next floating input. A different proposal could reach that input.
+  auto &proposal = std::get<Proposal>(policy);
+  proposal.used = true;
+  auto *site = proposal.sites ? proposal.sites->lookup(&call) : nullptr;
+  auto value = site ? site->getValueAPF() : proposal.value;
+  bool losesInfo;
+  value.convert(type->getFltSemantics(), APFloat::rmNearestTiesToEven, &losesInfo);
+  return ConstantFP::get(call.getContext(), value);
+}
+
 namespace {
 struct HistoricalObservationRefused {};
 
@@ -12996,16 +13037,15 @@ private:
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
     // A unique live successor must match the private replay route.
-    if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+    if (auto *path = opts.inputProbe ? opts.inputProbe->route() : nullptr; path &&
         isa<CondBrInst, SwitchInst>(pred->getTerminator())) {
-      auto &probe = *opts.inputProbe;
-      if (probe.nextEdge == probe.edges.size() ||
-          probe.edges[probe.nextEdge] != std::pair{pred->getTerminator(), succ}) {
+      if (path->nextEdge == path->edges.size() ||
+          path->edges[path->nextEdge] != std::pair{pred->getTerminator(), succ}) {
         util::info() << "Candidate input replay diverged at "
                      << ir::location(*pred->getTerminator()).display() << "\n";
         throw Unsupported("input replay left its proposed edge");
       }
-      ++probe.nextEdge;
+      ++path->nextEdge;
     }
     // Where every path from succ ends the program, the end inspects memory
     // there (leaks) and nothing comes after, so succ is walked on arrival,
@@ -13157,7 +13197,8 @@ private:
       // When both edges remain possible the walk is no longer a single
       // route. Keep checking the inputs and let the solver validate it.
       if (opts.inputProbe && !t.isFalse(taken[0]) && !t.isFalse(taken[1]))
-        opts.inputProbe->edges = {};
+        if (auto *path = opts.inputProbe->route())
+          path->edges = {};
       arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
       arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
@@ -13204,11 +13245,11 @@ private:
       Term fallback = enc.assuming(t.lnot(anyCase));
       Term &d = taken[sw->getDefaultDest()];
       d = d ? t.lor(d, fallback) : fallback;
-      if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+      if (auto *path = opts.inputProbe ? opts.inputProbe->route() : nullptr; path &&
           llvm::count_if(taken, [&](const auto &arm) {
             return !t.isFalse(t.land(guard, arm.second));
           }) > 1)
-        opts.inputProbe->edges = {};
+        path->edges = {};
       for (auto &[succ, to] : taken)
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
@@ -14319,41 +14360,9 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      // A single-site proposal leaves other inputs, including stand-ins
-      // for uninitialised memory, subject to ordinary symbolic execution.
-      auto *probe = opts.inputProbe;
-      if (probe && probe->partial &&
-          (probe->inputs.empty() || probe->inputs.front().first != &c))
-        probe = nullptr;
-      if (probe && probe->fpInputs) {
-        auto &inputs = *probe->fpInputs;
-        auto *type = c.getType();
-        if (inputs.empty() || !type->isFloatingPointTy() ||
-            inputs.front().getBitWidth() != type->getPrimitiveSizeInBits())
-          throw Unsupported("floating replay left its proposed path");
-        APFloat value(type->getFltSemantics(), inputs.front());
-        v = enc.value(ConstantFP::get(c.getContext(), value));
-        inputs = inputs.drop_front();
-      } else if (probe && !probe->value) {
-        auto &inputs = probe->inputs;
-        if (inputs.empty() || inputs.front().first != &c)
-          throw Unsupported("input replay left its proposed path");
-        v = enc.value(inputs.front().second);
-        inputs = inputs.drop_front();
-      } else if (probe && c.getType()->isFloatingPointTy()) {
-        // Count every substitution, including uninitialised stand-ins and
-        // inputs that change a branch before the next call is reached.
-        probe->used = true;
-        auto *site = probe->siteValues ? probe->siteValues->lookup(&c) : nullptr;
-        auto value = site ? site->getValueAPF() : *probe->value;
-        bool losesInfo;
-        value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
-                      &losesInfo);
-        v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
-      } else if (probe && c.getType()->isIntegerTy()) {
-        // The encoder represents i1 as Bool, including fixed probe inputs.
-        v = enc.value(llvm::ConstantInt::get(c.getType(), 0));
-      } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+      if (auto *fixed = opts.inputProbe ? opts.inputProbe->next(c) : nullptr)
+        v = enc.value(fixed);
+      else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
         opts.cycleInputs = opts.cycleInputs.drop_front();
       } else
