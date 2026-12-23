@@ -4293,6 +4293,7 @@ public:
     if (opts.induction)
       opts.induction = bound;
     truncatedInner = false;
+    retryFrame = false;
     if (!stopped) {
       entry(f);
       finalizeStopped();
@@ -4378,7 +4379,7 @@ private:
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
     return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
-           !stopped && !truncatedInner && !t.isFalse(guard);
+           !stopped && !truncatedInner && !retryFrame && !t.isFalse(guard);
   }
 
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
@@ -9873,6 +9874,12 @@ private:
       if (limit && be >= limit && sum.finalValues.empty()) {
         if (deferredNondet)
           *deferredNondet = sum.nondet;
+        // A frame or span proof needs the original entry. A checkpoint
+        // inside this loop would permanently bypass that proof, even once
+        // the growing bound covers the entire nested transition.
+        if (incremental && (sum.proveFrame || sum.checkSpan) && !pragma &&
+            set == opts.loopBounds.end() && opts.nextBound && opts.nextBound(limit) > limit)
+          retryFrame = true;
         return false;
       }
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
@@ -18277,6 +18284,7 @@ private:
   SmallVector<Caller, 4> callStack;
   std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
+  bool retryFrame = false;
   // Cuts that stopped a reachable path, for the finished-loop evidence.
   uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
