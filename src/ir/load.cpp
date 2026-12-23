@@ -2630,32 +2630,39 @@ static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
 
 // Disjoint allocations are harmless. Follow direct-call parameters too;
 // an untraceable pointer, including one made from an integer, may alias.
-static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &seen) {
+static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &safe,
+                           SmallPtrSetImpl<Value *> &active) {
   p = p->stripPointerCasts();
   if (p == object)
     return true;
   if (isa<GlobalVariable>(p) || isa<AllocaInst>(p))
     return false;
-  if (!seen.insert(p).second)
+  if (safe.contains(p))
+    return false;
+  if (!active.insert(p).second)
     return true;
-  auto may = [&](Value *v) {
-    SmallPtrSet<Value *, 16> path(seen.begin(), seen.end());
-    return mayWriteObject(v, object, path);
+  auto may = [&](Value *v) { return mayWriteObject(v, object, safe, active); };
+  auto inspect = [&] {
+    if (auto *gep = dyn_cast<GEPOperator>(p))
+      return may(gep->getPointerOperand());
+    if (auto *phi = dyn_cast<PHINode>(p))
+      return any_of(phi->incoming_values(), may);
+    if (auto *select = dyn_cast<SelectInst>(p))
+      return may(select->getTrueValue()) || may(select->getFalseValue());
+    auto *arg = dyn_cast<Argument>(p);
+    if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
+      return true;
+    return any_of(arg->getParent()->users(), [&](User *u) {
+      auto *call = dyn_cast<CallBase>(u);
+      return !call || call->getCalledOperand() != arg->getParent() ||
+             call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
+    });
   };
-  if (auto *gep = dyn_cast<GEPOperator>(p))
-    return may(gep->getPointerOperand());
-  if (auto *phi = dyn_cast<PHINode>(p))
-    return any_of(phi->incoming_values(), may);
-  if (auto *select = dyn_cast<SelectInst>(p))
-    return may(select->getTrueValue()) || may(select->getFalseValue());
-  auto *arg = dyn_cast<Argument>(p);
-  if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
-    return true;
-  return any_of(arg->getParent()->users(), [&](User *u) {
-    auto *call = dyn_cast<CallBase>(u);
-    return !call || call->getCalledOperand() != arg->getParent() ||
-           call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
-  });
+  bool alias = inspect();
+  active.erase(p);
+  if (!alias)
+    safe.insert(p);
+  return alias;
 }
 
 // SROA can select between two addresses of slots in the same allocation.
@@ -2776,6 +2783,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
   }
   // An address derived without using object (for example inttoptr, or a
   // loaded alias) is absent from its use graph. Check every writer as well.
+  SmallPtrSet<Value *, 16> safe, active;
   for (Function &f : *load.getModule())
     for (Instruction *writer : facts.writers(f)) {
       Instruction &i = *writer;
@@ -2792,11 +2800,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
       // than assuming the instruction set contains only the cases above.
       if (i.mayWriteToMemory() && !dest && !isa<CallBase>(i))
         return false;
-      if (dest && !visited.contains(dest)) {
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(dest, object, aliases))
-          return false;
-      }
+      if (dest && !visited.contains(dest) && mayWriteObject(dest, object, safe, active))
+        return false;
       auto *call = dyn_cast<CallBase>(&i);
       Function *callee = call ? calledFunction(*call) : nullptr;
       if (call && call->isInlineAsm())
@@ -2820,8 +2825,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
       for (Value *arg : call->args()) {
         if (!arg->getType()->isPointerTy() || visited.contains(arg))
           continue; // the address-use scan already checked visited arguments
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(arg, object, aliases))
+        if (mayWriteObject(arg, object, safe, active))
           return false;
       }
       // External code can name a visible global without receiving its

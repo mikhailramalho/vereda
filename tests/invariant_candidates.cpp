@@ -1144,7 +1144,41 @@ static void wideSwitchClosure() {
   check(8192, 2, false, -1);
 }
 
+static void sharedRelation() {
+  // Repeated uses double the coefficient, not the number of operands in
+  // the final candidate. The shared phi also appears with opposite sign.
+  std::string body = R"(
+define void @f(i32 %n) {
+entry:
+  br label %header
+header:
+  %v0 = phi i32 [0, %entry], [%next, %header]
+)";
+  for (int i = 1; i <= 20; ++i) {
+    auto in = "%v" + std::to_string(i - 1);
+    body += "  %v" + std::to_string(i) + " = add i32 " + in + ", " + in + "\n";
+  }
+  auto m = parse(body + R"(
+  %diff = sub i32 %v20, %v0
+  %cond = icmp sgt i32 %diff, %n
+  %next = add i32 %v0, 1
+  br i1 %cond, label %header, label %exit
+exit:
+  ret void
+}
+)");
+  auto &header = *m->getFunction("f")->getEntryBlock().getSingleSuccessor();
+  auto rows = relationalCandidates(header);
+  assert(any_of(rows, [&](const Candidate &c) {
+    return c.terms.size() == 2 && c.terms[0].first == &header.front() &&
+           c.terms[0].second == (1u << 20) - 1 &&
+           c.terms[1].first == header.getParent()->getArg(0) &&
+           c.terms[1].second.isAllOnes();
+  }));
+}
+
 int main() {
+  sharedRelation();
   wideSwitchClosure();
   octagons();
   affineHulls();
