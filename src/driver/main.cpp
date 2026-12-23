@@ -28,6 +28,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/CommandLine.h>
@@ -1931,7 +1932,10 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     return BoundTooSmall;
   if (inputProbe && inputProbe->value) {
     SmallString<32> text;
-    inputProbe->value->toString(text);
+    if (inputProbe->siteValues)
+      text = "vector";
+    else
+      inputProbe->value->toString(text);
     info() << "Candidate input " << text << " may reach the error; checking it\n";
   }
 
@@ -2384,6 +2388,85 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   if (kInduction)
     info() << "Proved by base case (complete unwinding) at bound " << bound << "\n";
   return finish(successful());
+}
+
+// Repeating a single value cannot reach disjoint input intervals. Associate
+// comparison endpoints with individual calls, including values read back
+// from a constant offset. These are proposals only. Aliasing or intervening
+// stores can make a proposal useless, but the ordinary replay executes all
+// stores and checks every branch on the substituted values.
+static DenseMap<const CallBase *, const ConstantFP *>
+floatingEndpoints(ArrayRef<const CallInst *> sites, const Module &module) {
+  DenseMap<const CallBase *, const ConstantFP *> result;
+  if (sites.empty())
+    return result;
+  const auto &dl = module.getDataLayout();
+  auto address = [&](const Value *v) {
+    int64_t offset;
+    auto *base = GetPointerBaseWithConstantOffset(v, offset, dl);
+    return std::make_pair(base, offset);
+  };
+  DenseMap<std::pair<const Value *, int64_t>, const CallInst *> stores;
+  for (auto *site : sites) {
+    result[site] = nullptr;
+    for (auto *u : site->users())
+      if (auto *st = dyn_cast<StoreInst>(u))
+        stores[address(st->getPointerOperand())] = site;
+  }
+  DenseMap<const CallBase *, const ConstantFP *> upper;
+  for (auto &fn : module)
+    for (auto &bb : fn)
+      for (auto &i : bb)
+        if (auto *cmp = dyn_cast<FCmpInst>(&i)) {
+          const Value *v = cmp->getOperand(0);
+          const auto *k = dyn_cast<ConstantFP>(cmp->getOperand(1));
+          if (!k) {
+            k = dyn_cast<ConstantFP>(v);
+            v = cmp->getOperand(1);
+          }
+          if (!k || !k->getValueAPF().isFinite())
+            continue;
+          auto *site = dyn_cast<CallInst>(v);
+          if (auto *load = dyn_cast<LoadInst>(v))
+            site = stores.lookup(address(load->getPointerOperand()));
+          if (!site || site->getType() != k->getType())
+            continue;
+          auto it = result.find(site);
+          if (it == result.end())
+            continue;
+          if (!it->second || k->getValueAPF() < it->second->getValueAPF())
+            it->second = k;
+          auto &high = upper[site];
+          if (!high || k->getValueAPF() > high->getValueAPF())
+            high = k;
+        }
+  // Complement endpoint probes by proposing the center of the input
+  // box. Halve first to avoid overflow. Only suggest a single additional
+  // replay, with no Cartesian product of all possible assignments.
+  const ConstantFP *first = nullptr;
+  bool novel = false;
+  for (auto &[site, low] : result) {
+    if (!low)
+      continue;
+    auto *high = upper.lookup(site);
+    if (low != high) {
+      auto half = [](const ConstantFP *v) {
+        return scalbn(v->getValueAPF(), -1, APFloat::rmNearestTiesToEven);
+      };
+      auto mid = half(low);
+      mid.add(half(high), APFloat::rmNearestTiesToEven);
+      if (low->getValueAPF() < mid && mid < high->getValueAPF()) {
+        low = ConstantFP::get(site->getContext(), mid);
+        novel = true;
+      }
+    }
+    if (!first)
+      first = low;
+    novel |= low != first;
+  }
+  if (!novel)
+    result.clear();
+  return result;
 }
 
 static int run(int argc, char **argv) {
@@ -2914,6 +2997,7 @@ static int run(int argc, char **argv) {
   // Restrict probes to scalar numeric nondeterminism. Other input models
   // retain their existing search. Constants include assumed interval ends.
   std::vector<APFloat> floatInputs;
+  SmallVector<const CallInst *> floatSites;
   bool numericInputs = true, hasFloatInput = false;
   std::vector<const fltSemantics *> inputSemantics;
   for (auto &function : *fn->getParent())
@@ -2924,6 +3008,10 @@ static int run(int argc, char **argv) {
             if (callee->getName().starts_with("__VERIFIER_nondet_")) {
               auto *type = call->getType();
               hasFloatInput |= type->isFloatingPointTy();
+              if (type->isFloatingPointTy() &&
+                  !callee->getName().starts_with("__VERIFIER_nondet_uninitialised"))
+                if (auto *site = dyn_cast<CallInst>(call))
+                  floatSites.push_back(site);
               if (type->isFloatingPointTy() &&
                   !llvm::is_contained(inputSemantics, &type->getFltSemantics()))
                 inputSemantics.push_back(&type->getFltSemantics());
@@ -2976,8 +3064,19 @@ static int run(int argc, char **argv) {
                   add(above);
                 }
               }
-    for (const auto &input : floatInputs) {
-      vereda::walker::InputProbe probe{&input, {}, {}};
+    // Keep the existing diagonal probes first. The additional tuple uses
+    // a comparison-derived value at each matched site and zero elsewhere.
+    for (size_t n = 0; n <= floatInputs.size(); ++n) {
+      DenseMap<const CallBase *, const ConstantFP *> endpoints;
+      vereda::walker::InputProbe probe{&floatInputs.front(), {}, {}};
+      if (n < floatInputs.size()) {
+        probe.value = &floatInputs[n];
+      } else {
+        endpoints = floatingEndpoints(floatSites, *fn->getParent());
+        if (endpoints.empty())
+          break;
+        probe.siteValues = &endpoints;
+      }
       unsigned ignored = 0;
       int result;
       try {

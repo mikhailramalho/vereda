@@ -126,7 +126,8 @@ struct CleanupInputs {
   std::vector<std::pair<llvm::CallInst *, llvm::ConstantInt *>> values;
 };
 
-// A floating trial fixes one float and uses zero for integer inputs.
+// Floating trials can override the common value at individual call sites.
+// Integer inputs still use zero in those trials.
 // An integer replay consumes inputs and conditional edges in execution order.
 struct InputProbe {
   const llvm::APFloat *value;
@@ -135,6 +136,7 @@ struct InputProbe {
   size_t nextEdge = 0;
   bool used = false;
   bool partial = false; // Leave calls outside the proposed sequence symbolic.
+  const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *siteValues = nullptr;
 };
 
 class ModuleCache;
