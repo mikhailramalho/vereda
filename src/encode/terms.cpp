@@ -3135,16 +3135,10 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
         const APInt &cv = *constant(*c);
         if (nx->op == Op::BVAnd || nx->op == Op::BVOr) {
           const APInt *mask = constant(nx->b);
-          Ref data = mask ? nx->a : nx->b;
           if (!mask)
             mask = constant(nx->a);
-          if (mask) {
-            if (nx->op == Op::BVAnd ? (cv & *mask) != cv : (cv | *mask) != cv)
-              return boolean(false);
-            unsigned lo, len;
-            if (nx->op == Op::BVAnd && mask->isShiftedMask(lo, len) && len < x.width())
-              return eq(extract(data, lo + len - 1, lo), bv(cv.extractBits(len, lo)));
-          }
+          if (mask && (nx->op == Op::BVAnd ? (cv & *mask) != cv : (cv | *mask) != cv))
+            return boolean(false);
         }
         if ((nx->op == Op::ZExt && cv.getActiveBits() > nx->a.width()) ||
             (nx->op == Op::SExt && !cv.isSignedIntN(nx->a.width())))
