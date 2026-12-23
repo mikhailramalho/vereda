@@ -9332,8 +9332,14 @@ private:
           if (!gep || gep->getFunction() != bb->getParent())
             continue;
           Loop *scan = fi.li.getLoopFor(gep->getParent());
-          if (scan && scan != l && !scan->getExitingBlock() &&
-              any_of(gep->users(), [](User *u) { return isa<LoadInst>(u); }))
+          if (!scan || scan == l || none_of(gep->users(), IsaPred<LoadInst>))
+            continue;
+          // An exit that ends the program is a check, not the scan's result.
+          SmallVector<Loop::Edge, 4> exits;
+          scan->getExitEdges(exits);
+          if (count_if(exits, [](const Loop::Edge &e) {
+                return !isa<UnreachableInst>(e.second->getTerminator());
+              }) > 1)
             return true;
         }
       }
