@@ -11,6 +11,38 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Fixed partial havoc preserves both boundaries in full-pointer, byte
+  // and shifted arrays. Two writes at the same index remain independent.
+  for (unsigned bits : {32u, 64u})
+    for (unsigned width : {0u, 8u, 32u}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      Term a = mem.allocate(t.bv(4096, bits), 8, t.boolean(true));
+      if (width)
+        mem.own(st, a, width);
+      unsigned w = width ? width : 8;
+      auto *ty = llvm::IntegerType::get(ctx, w);
+      Term start = mem.advance(a, t.bv(1024, bits));
+      Term end = mem.advance(a, t.bv(2048, bits));
+      mem.store(st, a, t.bv(17, w), ty);
+      mem.store(st, end, t.bv(31, w), ty);
+      mem.havoc(st, start, 1024);
+      Term first = mem.load(st, start, ty);
+      mem.havoc(st, start, 1024);
+      Term second = mem.load(st, start, ty);
+      Term changed = t.lnot(t.eq(first, second));
+      assert((*solver)->checkSatAssuming({t.solverTerm(changed)}) == camada::CheckResult::SAT);
+      Term same = t.land(t.eq(mem.load(st, a, ty), t.bv(17, w)),
+                         t.eq(mem.load(st, end, ty), t.bv(31, w)));
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) ==
+             camada::CheckResult::UNSAT);
+    }
+
   // A symbolic byte range preserves both its outside bytes and subsequent
   // stores. Independent writes may choose different values at the same index.
   for (unsigned bits : {32u, 64u})
@@ -297,7 +329,13 @@ int main() {
     auto possible = [&](Term condition) {
       return (*solver)->checkSatAssuming({t.solverTerm(condition)});
     };
-    mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}});
+    auto lastByte = st;
+    auto after = st;
+    Term end = mem.heapRange(root, 8 + bits / 8, 1);
+    Term tail = mem.heapRange(root, 7 + bits / 8, 1);
+    assert(mem.havocHeader(after, {a}, false, 0, false, {slot}, {{end, 1}}));
+    assert(!mem.havocHeader(lastByte, {a}, false, 0, false, {slot}, {{tail, 1}}));
+    assert(mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}}));
     assert(possible(t.eq(mem.load(st, field, word), t.bv(7, 32))) == camada::CheckResult::SAT);
     assert(possible(t.lnot(mem.equal(mem.load(st, slot, ptr), a))) == camada::CheckResult::UNSAT);
     Term cross = mem.heapRange(root, 7, 2);
@@ -822,7 +860,13 @@ int main() {
       return (*solver)->checkSatAssuming({t.queryTerm(exists), t.queryTerm(same)});
     };
     assert(collision() == camada::CheckResult::UNSAT);
+    assert(t.separations().front().asserted);
     t.rollbackConstraints(mark);
+    assert(!t.separations().front().asserted);
+    (*solver)->push();
+    assert(collision() == camada::CheckResult::UNSAT);
+    (*solver)->pop();
+    assert(!t.separations().front().asserted);
     assert(collision() == camada::CheckResult::UNSAT);
     // Plain check(), eager dump materialization, and rollback must agree.
     for (bool eager : {false, true}) {
@@ -999,6 +1043,9 @@ int main() {
     auto firstReach = mem.loopCallObjects(st, {first});
     assert(llvm::is_contained(firstReach, priv));
     assert(!llvm::is_contained(firstReach, later));
+    auto both = mem.loopCallObjects(st, {first, second});
+    assert(llvm::is_contained(both, later));
+    assert(llvm::is_contained(both, priv));
     auto secondReach = mem.loopCallObjects(st, {second});
     assert(llvm::is_contained(secondReach, later));
   }
