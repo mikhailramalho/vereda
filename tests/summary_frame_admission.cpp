@@ -1,4 +1,4 @@
-// Distinct cells are refused by analysis, before any walker can run.
+// A tile as well as repeated writes to one cell needs a guarded frame proof.
 #undef NDEBUG
 #include "analysis/loops.h"
 #include <llvm/AsmParser/Parser.h>
@@ -42,9 +42,6 @@ int main() {
                                   {true, true, true, true}, false);
     assert(!li.empty());
     auto *summary = loops.summary(*li.begin());
-    assert(bool(summary) == !distinct);
-    // Repeated writes to one cell still use the full dynamic proof.
-    if (summary)
-      assert(summary->proveFrame);
+    assert(summary && summary->proveFrame && summary->stride == 8);
   }
 }

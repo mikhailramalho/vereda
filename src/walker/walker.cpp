@@ -9144,12 +9144,69 @@ private:
     return true;
   }
 
+  struct Tile {
+    unsigned lanes = 0;
+    Term start;
+    unsigned bytes = 0;
+  };
+
+  // Infer a candidate from the constant offsets at iteration zero. These
+  // samples do not have to be reachable. Prove the complete set of
+  // writes at an arbitrary iteration, including every lane's guard.
+  bool proveTile(ArrayRef<Access> effects, Term guard, Term k, Term start,
+                 uint64_t bytes, Tile &tile) {
+    // At least two bytes per lane leaves room for the complete modular
+    // period in a pointer-width count. A split field may change the stride.
+    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+        mem.pointerBits() > 64 || !mem.flatObject(start))
+      return false;
+    unsigned bits = mem.pointerBits();
+    SmallVector<uint64_t, 8> positions;
+    for (const auto &a : effects) {
+      if (!a.store || a.bytes != bytes)
+        return false;
+      Term off = t.substitute(mem.offset(a.address), k, t.bv(0, k.width()));
+      auto *v = t.constant(off);
+      if (!v || v->getActiveBits() > 64)
+        return false;
+      positions.push_back(v->getZExtValue());
+    }
+    auto offsets = positions;
+    llvm::sort(offsets);
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    if (offsets.size() < 2 || offsets.size() > UINT32_MAX / bytes ||
+        offsets.front() % bytes)
+      return false;
+    for (size_t i = 1; i < offsets.size(); ++i)
+      if (offsets[i] - offsets[i - 1] != bytes)
+        return false;
+    unsigned lanes = offsets.size();
+    Term base = mem.ptr(mem.object(start), t.bv(offsets.front(), bits));
+    Term here = mem.advance(
+        base, t.mul(enc.resize(k, bits, false), t.bv(lanes * bytes, bits)));
+    SmallVector<Term, 8> writes(lanes, t.boolean(false));
+    Term violation = t.boolean(false);
+    for (auto [i, a] : llvm::enumerate(effects)) {
+      unsigned lane = (positions[i] - offsets.front()) / bytes;
+      Term p = mem.advance(here, t.bv(lane * bytes, bits));
+      violation = t.lor(violation, t.land(a.guard, t.lnot(t.eq(p, a.address))));
+      writes[lane] = t.lor(writes[lane], a.guard);
+    }
+    for (Term written : writes)
+      violation = t.lor(violation, t.land(guard, t.lnot(written)));
+    if (!unreachable(violation))
+      return false;
+    tile = {lanes, base, unsigned(bytes)};
+    return true;
+  }
+
   // A first interfering operation would see exactly the entry-state
   // iteration up to that operation. Check its address under the guard
   // BEFORE it reads or writes, including reads driving branches and
   // assertions. Comparing final values would miss unchanged writes.
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
-                   const Arrival &entry, Term k, Term lower, Term trips, Term &start) {
+                   const Arrival &entry, Term k, Term lower, Term trips,
+                   Term &start, Tile &tile) {
     SmallVector<Access, 8> effects;
     if (!probeIteration(fi, l, entry, k, effects))
       return false;
@@ -9186,6 +9243,10 @@ private:
         return false;
     }
     unsigned bits = mem.pointerBits();
+    if (effects.size() > 1 && t.constant(lower)->isZero() &&
+        proveTile(effects, entry.guard, k, start,
+                  mem.layout().getTypeStoreSize(sum.element), tile))
+      return true;
     auto cell = [&](Term i) {
       Term n = enc.resize(t.sub(i, lower), bits, false);
       return mem.advance(start, t.mul(n, t.bv(sum.stride, bits)));
@@ -9446,6 +9507,15 @@ private:
             if (const SCEV *e = se.getSCEV(i); !isa<SCEVConstant>(e))
               if (Term v = enc.bound(i))
                 inputs.try_emplace(e, v);
+    if (auto *div = sum.quotient) {
+      auto *lhs = div->getOperand(0);
+      Term x = isa<Instruction>(lhs) || isa<Argument>(lhs) ? enc.bound(lhs)
+                                                           : enc.value(lhs);
+      if (!x)
+        return false;
+      auto *factor = cast<ConstantInt>(div->getOperand(1));
+      inputs[se.getSCEV(div)] = t.sdiv(x, t.bv(factor->getValue()));
+    }
     Term trips = evaluate(frame, fi, sum.trips, l, {});
     if (!trips)
       return false;
@@ -9571,6 +9641,7 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
+    Tile tile;
     std::optional<memory::State> representative;
     if (sum.reduction && !t.isFalse(body)) {
       Term cell = enc.value(sum.reduction->getPointerOperand());
@@ -9600,20 +9671,23 @@ private:
       mem.store(after, cell, prefix(trips), sum.element);
       st = mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
-      if (sum.checkSpan) {
+      if (sum.proveFrame && !provesFrame(fi, l, sum, {body, first, st, inside},
+                                         k, lower, trips, start, tile))
+        return false;
+      if (!tile.lanes && sum.checkSpan) {
         unsigned bits = mem.pointerBits();
         APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, sum.stride));
         if (max.getActiveBits() < trips.width() &&
             !unreachable(t.land(guard, t.ugt(trips, t.bv(max.zextOrTrunc(trips.width()))))))
           return false;
       }
-      if (sum.proveFrame &&
-          !provesFrame(fi, l, sum, {body, first, st, inside}, k, lower, trips, start))
-        return false;
+      if (tile.lanes)
+        start = tile.start;
       const APInt *object = start ? t.constant(mem.object(start)) : nullptr;
       if (!object || object->isZero() ||
-          !mem.canSummariseFields(start, sum.stride, enc.resize(trips, mem.pointerBits(), false),
-                                 mem.layout().getTypeStoreSize(sum.element)))
+          !mem.canSummariseFields(start, tile.lanes ? tile.bytes : sum.stride,
+                                  enc.resize(trips, mem.pointerBits(), false),
+                                  mem.layout().getTypeStoreSize(sum.element)))
         return false;
     }
     frame.arrivals.erase(header);
@@ -9632,6 +9706,10 @@ private:
       frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
       summary = Summarising{k};
+      if (tile.lanes)
+        summary->target =
+            t.symbol("tile_offset#" + std::to_string(summaryCount),
+                     s.mkBVSort(mem.pointerBits()));
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -9642,6 +9720,40 @@ private:
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
+      if (tile.lanes) {
+        unsigned bits = mem.pointerBits();
+        unsigned periodBits = bits - Log2_32(tile.bytes);
+        unsigned wide =
+            std::max(bits, trips.width() + Log2_32_Ceil(tile.lanes));
+        Term total =
+            t.mul(enc.resize(trips, wide, false), t.bv(tile.lanes, wide));
+        Term period = t.bv(uint64_t(1) << periodBits, wide);
+        Term count =
+            enc.resize(t.ite(t.ult(total, period), total, period), bits, false);
+        mem.summarise(
+            st, start, tile.bytes, sum.element, count,
+            [&t = t, total, periodBits, wide, k, tile,
+             offset = mem.offset(start), target = summary->target,
+             value = summary->value](const Term &n) {
+              // With no loads, even a wrapped write observes no previous tile.
+              // The last writer is the largest ordinal below total congruent
+              // to n modulo the number of cells in the pointer address space.
+              Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
+              if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
+                Term last = t.sub(total, t.bv(1, wide));
+                Term delta = t.sub(last, index);
+                index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                           wide - periodBits));
+              }
+              Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
+              iteration = t.extract(iteration, k.width() - 1, 0);
+              Term address =
+                  t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
+              Term v = t.substitute(t.substitute(value, k, iteration), target,
+                                    address);
+              return std::make_pair(t.boolean(true), v);
+            });
+      }
       auto [stored, bits] = summary->stored;
       summary.reset();
       if (stored && !sum.reduction) {
@@ -16469,7 +16581,13 @@ private:
       // historical bytes and provenance, including overlapping aliases.
       if (opts.induction && liveHistory(inst) && !t.isFalse(mem.historical(p)))
         mem.havocHistory(st, historyPartitions(w->getPointerOperand()));
-      if (summary && !accesses && !unchanged) {
+      if (summary && !accesses && summary->target) {
+        // Every lane has a writer. Select the last matching store in
+        // execution order. The memory lambda binds target on each read.
+        auto &value = summary->value;
+        Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
+        value = value ? t.ite(match, bits, value) : bits;
+      } else if (summary && !accesses && !unchanged) {
         // All stores target the same cell. On each path the last store
         // wins. If none ran, the lambda keeps the original element.
         auto &[written, value] = summary->stored;
@@ -17705,6 +17823,7 @@ private:
   struct Summarising {
     Term index;
     std::pair<Term, Term> stored{};
+    Term target{}, value{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;
