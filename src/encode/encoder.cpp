@@ -656,13 +656,21 @@ Term Encoder::fpMinMax(unsigned id, Term a, Term b, Type *ty, bool nsz) {
     if (!nsz || ca->isNegative() == cb->isNegative())
       return ca->isNegative() == min ? a : b;
   }
-  camada::SMTExprRef x = fp(a, ty), y = fp(b, ty);
+  if (ca && ca->isNaN())
+    return nanOut ? a : b;
+  auto x = fp(a, ty);
+  Term nanA = ca ? t.boolean(false) : t.fromSolver(s.mkFPIsNaN(x));
+  // Preserve operand priority when both values are NaNs.
+  if (cb && cb->isNaN())
+    return t.ite(nanA, nanOut ? a : b, nanOut ? b : a);
+  auto y = fp(b, ty);
+  Term nanB = cb ? t.boolean(false) : t.fromSolver(s.mkFPIsNaN(y));
   Term first = t.fromSolver(min ? s.mkFPLe(x, y) : s.mkFPGe(x, y));
-  Term nanA = t.fromSolver(s.mkFPIsNaN(x)), nanB = t.fromSolver(s.mkFPIsNaN(y));
   // Of two zeros, min takes a when a is -0, max when a is +0; under nsz either.
   Term takeA = first;
   if ((!ca || ca->isZero()) && (!cb || cb->isZero())) {
-    Term zeros = t.land(t.fromSolver(s.mkFPIsZero(x)), t.fromSolver(s.mkFPIsZero(y)));
+    Term zeros = t.land(ca ? t.boolean(true) : t.fromSolver(s.mkFPIsZero(x)),
+                        cb ? t.boolean(true) : t.fromSolver(s.mkFPIsZero(y)));
     if (!t.isFalse(zeros)) {
       Term zeroA = nsz ? fresh(Type::getInt1Ty(ty->getContext()), "nsz")
                        : min ? signBit(a, ty) : t.lnot(signBit(a, ty));
@@ -2170,12 +2178,12 @@ bool Encoder::intrinsic(CallBase &c) {
     bool add = id == Intrinsic::uadd_sat || id == Intrinsic::sadd_sat;
     Term exact = add ? t.add(a, b) : t.sub(a, b);
     if (id == Intrinsic::uadd_sat || id == Intrinsic::usub_sat) {
-      bind(&c, t.ite(add ? t.uaddo(a, b) : t.ult(a, b),
+      bind(&c, t.ite(assuming(add ? t.uaddo(a, b) : t.ult(a, b)),
                      t.bv(add ? APInt::getMaxValue(w) : APInt::getZero(w)), exact));
     } else { // overflow goes past the bound on a's side of zero
       Term past = t.ite(t.slt(a, t.bv(0, w)), t.bv(APInt::getSignedMinValue(w)),
                         t.bv(APInt::getSignedMaxValue(w)));
-      bind(&c, t.ite(add ? t.saddo(a, b) : t.ssubo(a, b), past, exact));
+      bind(&c, t.ite(assuming(add ? t.saddo(a, b) : t.ssubo(a, b)), past, exact));
     }
     return true;
   }
