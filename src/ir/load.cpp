@@ -104,13 +104,20 @@ static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = n
     if (divisions.empty())
       continue;
     DominatorTree dt(f);
+    // Inserting before a dominance query invalidates instruction ordering
+    // and can force LLVM to renumber the entire block for the next query.
+    SmallVector<Instruction *, 16> pending;
     for (Instruction *i : divisions) {
-      IRBuilder<> b(i);
       Value *divisor = i->getOperand(1);
       // Clang's sanitizer or a source branch may already exclude zero here.
       if (isKnownNonZero(divisor, SimplifyQuery(m.getDataLayout(), &dt, nullptr, i,
                                                /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
         continue;
+      pending.push_back(i);
+    }
+    for (Instruction *i : pending) {
+      IRBuilder<> b(i);
+      Value *divisor = i->getOperand(1);
       Value *ok;
       if (auto *vt = dyn_cast<FixedVectorType>(divisor->getType())) {
         ok = b.getTrue();
@@ -508,6 +515,7 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
     Instruction *at;
     Value *p, *length;
     unsigned kind;
+    bool maybeNull = false;
   };
   for (Function &f : m) {
     if (only && !only->contains(&f))
@@ -556,13 +564,14 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p, length, kind] : accesses) {
-      bool maybeNull = false;
-      if (Value *base = derefBase(p, i, &dt, maybeNull)) {
-        IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull),
-                             b.CreateZExtOrTrunc(length, i64), b.getInt32(kind)});
-      }
+    for (auto &access : accesses) {
+      access.p = derefBase(access.p, access.at, &dt, access.maybeNull);
+    }
+    for (const auto &access : accesses) {
+      if (!access.p) continue;
+      IRBuilder<> b(access.at);
+      b.CreateCall(check, {b.CreatePointerCast(access.p, ptr), b.getInt1(access.maybeNull),
+                           b.CreateZExtOrTrunc(access.length, i64), b.getInt32(access.kind)});
     }
   }
   if (fn->use_empty())
@@ -894,6 +903,7 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
     if (calls.empty())
       continue;
     DominatorTree dt(f);
+    SmallVector<IntrinsicInst *, 8> pending;
     for (IntrinsicInst *c : calls) {
       Value *arg = c->getArgOperand(0);
       if (!arg->getType()->isIntegerTy() && !isa<FixedVectorType>(arg->getType()))
@@ -903,6 +913,10 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
       if (isKnownNonZero(arg, SimplifyQuery(m.getDataLayout(), &dt, nullptr, c,
                                            /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
         continue;
+      pending.push_back(c);
+    }
+    for (IntrinsicInst *c : pending) {
+      Value *arg = c->getArgOperand(0);
       IRBuilder<> b(c);
       b.SetCurrentDebugLocation(c->getDebugLoc());
       Value *ok = b.CreateICmpNE(arg, Constant::getNullValue(arg->getType()));

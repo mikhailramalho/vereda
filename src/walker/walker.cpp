@@ -13258,6 +13258,7 @@ private:
     // Only counted checks reach this point in their handlers. In
     // multi-property mode a failure leaves later properties reachable.
     auto countedCheck = [&](Term holds, checks::Property property, const char *comment) {
+      holds = enc.assuming(holds);
       if (t.isTrue(holds))
         return guard;
       assertion(c, t.land(guard, t.lnot(holds)),
@@ -13282,7 +13283,7 @@ private:
       if (!accessChecked())
         return guard;
       Term null = name == "__vereda_check_nonnull"
-                      ? mem.equal(enc.value(c.getArgOperand(0)), mem.null())
+                      ? enc.assuming(mem.equal(enc.value(c.getArgOperand(0)), mem.null()))
                       : t.boolean(true);
       Term violated = t.land(guard, null);
       if (!t.isFalse(violated))
