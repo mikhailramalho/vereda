@@ -14133,7 +14133,7 @@ private:
       if (!n || (input && *n > memory::Memory::MaxBytes)) {
         Term extent = enc.resize(len, mem.pointerBits(), false);
         bound = rangeBound(extent, guard, {p});
-        if (!n && !mem.supportsSymbolicWrite(p, bound))
+        if (!n && !mem.canSkipLengthQuery(p, bound))
           n = single(len, guard, true);
       }
       if (t.isFalse(guard))
@@ -17586,14 +17586,14 @@ private:
   // ESBMC's length checks of memory functions: the n bytes from each of
   // ptrs stay within its object. Object 0, null or memory outside the
   // program, has checks of its own.
-  void lengthCheck(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
-                   const char *comment, checks::Property property) {
+  bool lengthCheck(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                  const char *comment, checks::Property property) {
     if (!opts.pointerCheck || (!counts(false) && opts.property != Property::ValidMemSafety))
-      return;
+      return false;
     Term n = enc.resize(len, mem.pointerBits(), false);
     Term touched = t.lnot(t.eq(n, t.bv(0, n.width())));
     if (t.isFalse(touched) || t.isFalse(guard))
-      return;
+      return false;
     Term fitsAll = t.boolean(true);
     for (const Term &p : ptrs) {
       Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
@@ -17602,9 +17602,11 @@ private:
                              t.land(t.ule(off, size), t.ule(n, t.sub(size, off)))));
     }
     Term violated = t.land(t.land(guard, touched), t.lnot(fitsAll));
-    if (!t.isFalse(violated))
-      assertion(c.getDebugLoc() || !site ? c : *site,
-                t.land(guard, enc.assuming(t.given(violated, guard, true))), comment, "", nullptr, property);
+    if (t.isFalse(violated))
+      return false;
+    assertion(c.getDebugLoc() || !site ? c : *site,
+              t.land(guard, enc.assuming(t.given(violated, guard, true))), comment, "", nullptr, property);
+    return true;
   }
 
   // memcpy, memmove and memset, as intrinsics or library calls.
@@ -17630,10 +17632,11 @@ private:
         }
         observeGrowth(len);
       }
+      bool checkLength = false;
       if (copy)
-        lengthCheck(c, guard, len, {dst, v},
-                    "dereference failure: memcpy length exceeds object bounds",
-                    checks::Property::MemcpyBounds);
+        checkLength = lengthCheck(c, guard, len, {dst, v},
+                                  "dereference failure: memcpy length exceeds object bounds",
+                                  checks::Property::MemcpyBounds);
       else
         lengthCheck(c, guard, len, {dst},
                     "dereference failure: memset length exceeds object bounds",
@@ -17643,7 +17646,9 @@ private:
       if (!n) {
         Term extent = enc.resize(len, mem.pointerBits(), false);
         bound = rangeBound(extent, guard, {dst});
-        if (!mem.supportsSymbolicWrite(dst, bound, copy ? v : Term()))
+        // A pending copy bounds check already needs the guard and length.
+        // Try to settle them before building partial element updates.
+        if (!mem.canSkipLengthQuery(dst, bound, copy ? v : Term(), checkLength))
           n = single(len, guard, true);
       }
       if (t.isFalse(guard))
