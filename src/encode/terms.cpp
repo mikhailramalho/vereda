@@ -489,6 +489,8 @@ void Terms::releaseWalkTables() {
     slot.exact = false;
     slot.stamp = 0;
   }
+  decltype(evictedEntail)().swap(evictedEntail);
+  evictedBytes = 0;
   decltype(entailPairCache)().swap(entailPairCache);
   decltype(arith)().swap(arith);
   decltype(strides)().swap(strides);
@@ -685,6 +687,40 @@ bool Terms::entailsCached(const Ref &guard, const Ref &lit, unsigned depth,
   return ans;
 }
 
+const Terms::EntailCache *Terms::promoteEntail(const Ref &guard) {
+  const void *gid = guard.id();
+  EntailCache *victim = &entailCache[0];
+  for (int i = 1; i < EntailCacheSlots; ++i)
+    if (entailCache[i].stamp < victim->stamp)
+      victim = &entailCache[i];
+  // Consult evicted summaries only at promotion. The hot probe and the
+  // recursive collector still visit just the fixed set of recent guards.
+  EntailCache incoming;
+  if (auto it = evictedEntail.find(gid); it != evictedEntail.end()) {
+    incoming = std::move(it->second);
+    evictedBytes -= incoming.entailed.getMemorySize();
+    evictedEntail.erase(it);
+  }
+  if (victim->guard) {
+    // Bound the extra storage by the pair cache's footprint. One guard
+    // can retain far more literals than another.
+    evictedBytes += victim->entailed.getMemorySize();
+    evictedEntail.try_emplace(victim->guard, std::move(*victim));
+    if (evictedBytes + evictedEntail.getMemorySize() >
+        entailPairCache.size() * sizeof(EntailPairEntry)) {
+      decltype(evictedEntail)().swap(evictedEntail);
+      evictedBytes = 0;
+    }
+  }
+  *victim = std::move(incoming);
+  if (!victim->guard) {
+    buildEntailSet(guard, victim->entailed, victim->exact);
+    victim->guard = gid;
+  }
+  victim->stamp = ++entailStamp;
+  return victim;
+}
+
 bool Terms::entails(const Ref &guard, const Ref &lit) {
   if (guard == lit || isTrue(lit) || isFalse(guard))
     return true;
@@ -775,14 +811,7 @@ bool Terms::entails(const Ref &guard, const Ref &lit) {
   recentEntail[recentEntailCursor++ & 3] = {gid, 1};
 checked_recent:
   if (promote) {
-    EntailCache *victim = &entailCache[0];
-    for (int i = 1; i < EntailCacheSlots; ++i)
-      if (entailCache[i].stamp < victim->stamp)
-        victim = &entailCache[i];
-    victim->guard = nullptr;
-    buildEntailSet(guard, victim->entailed, victim->exact);
-    victim->guard = gid;
-    victim->stamp = ++entailStamp;
+    const auto *victim = promoteEntail(guard);
     if (victim->entailed.contains(lid))
       return true;
     if (victim->exact)

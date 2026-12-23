@@ -85,5 +85,30 @@ int main() {
   Term guard = t.land(shared(p, 3), t.lor(t.land(q, lit()), t.land(lit(), q)));
   assert(t.entails(guard, p) && t.entails(guard, q));
   assert(!t.entails(guard, lit()) && !t.entails(p, guard));
+
+  // Alternate more guards than the hot set holds. Each implies a different
+  // literal, including the last one whose left arm exceeds the summary walk.
+  Term absent = lit(), deep = lit();
+  for (unsigned i = 0; i < 530; ++i)
+    deep = t.land(deep, lit());
+  llvm::SmallVector<std::pair<Term, Term>, 16> guards;
+  for (unsigned i = 0; i < 16; ++i) {
+    Term common = lit();
+    Term lhs = t.land(i == 15 ? deep : lit(), common);
+    guards.emplace_back(t.lor(lhs, t.land(lit(), common)), common);
+  }
+  auto warm = [&](Term g) {
+    for (unsigned i = 0; i < 4; ++i)
+      assert(!t.entails(g, absent));
+  };
+  for (auto [g, common] : guards)
+    warm(g);
+  // The first positive query is after eviction and re-promotion. A miss in
+  // an incomplete summary must still try the two immediate conjunctions.
+  for (auto [g, common] : guards) {
+    warm(g);
+    assert(t.entails(g, common));
+    assert(!t.entails(g, p));
+  }
   return 0;
 }
