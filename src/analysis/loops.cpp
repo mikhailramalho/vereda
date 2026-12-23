@@ -378,7 +378,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     for (Instruction &inst : *bb)
       if (!collect(inst, 0, body))
         return std::nullopt;
-  if (body.filtered) {
+  if (body.filtered && !body.writes.empty()) {
     if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
         body.writes.size() != 1 || !body.reads.empty() ||
         body.writes.front()->getFunction() != header->getParent() ||
@@ -424,10 +424,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-      if (!step || !step->getAPInt().isStrictlyPositive() ||
+      if (step && body.writes.size() > 1 && body.reads.empty() &&
+          step->getAPInt().isNegative() && -step->getAPInt() == size)
+        sum.descending = true;
+      else if (!step || !step->getAPInt().isStrictlyPositive() ||
           step->getAPInt().getActiveBits() > 32 || step->getAPInt().ult(size))
         return std::nullopt;
-      sum.stride = step->getAPInt().getZExtValue();
+      else
+        sum.stride = step->getAPInt().getZExtValue();
     }
     // Increasing addresses occupy disjoint byte ranges even modulo the
     // pointer width, provided the entire span fits.
@@ -499,7 +503,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   // A read-only zero-count diamond. Unlike an unobserved modular fold,
   // this needs a memory-version cardinality certificate in the walker.
-  if (body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
+  if (!body.filtered && body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
     for (PHINode &phi : header->phis()) {
       if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi))) continue;
       auto *next = dyn_cast<PHINode>(phi.getIncomingValueForBlock(l->getLoopLatch()));
@@ -579,6 +583,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
     if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)) ||
         sum.recurrences.contains(&phi))
       continue;
+    if (sum.bounded || sum.fold)
+      return std::nullopt;
     Value *next = phi.getIncomingValueForBlock(l->getLoopLatch());
     Instruction *update = dyn_cast<BinaryOperator>(next);
     Value *lhs = nullptr, *rhs = nullptr;
@@ -600,7 +606,33 @@ std::optional<Summary> Loops::match(const Loop *l) {
         sum.checkSigned = ii->isSigned();
       }
     }
-    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
+    // A read-only scan can have an assumption, a conditional update or
+    // several arithmetic operations between the accumulator and the latch.
+    // Every candidate still needs a proof over the actual transition.
+    if (body.writes.empty() && !body.nondet && !body.reads.empty() &&
+        body.nested.empty() && l->isInnermost() && l->getExitingBlock() == header &&
+        !phi.getType()->isIntegerTy(1) && !sum.checked &&
+        (body.filtered || !update || (lhs != &phi && rhs != &phi))) {
+      sum.bounded = &phi;
+      // A contiguous read proposes an element for a min/max proof.
+      // It need not dominate the latch. The walker checks the relation
+      // even on paths that bypass this load.
+      for (LoadInst *load : body.reads) {
+        if (load->getType() != phi.getType() || load->getFunction() != header->getParent())
+          continue;
+        auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(load->getPointerOperand()));
+        if (!ar || ar->getLoop() != l || !ar->isAffine())
+          continue;
+        auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+        unsigned bytes = dl.getTypeStoreSize(phi.getType());
+        if (step && step->getAPInt() == bytes && phi.getType()->isIntegerTy(bytes * 8)) {
+          sum.scan = ar;
+          break;
+        }
+      }
+      continue;
+    }
+    if (body.filtered || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
         (opcode != Instruction::Add && opcode != Instruction::Sub))
       return std::nullopt;
     Value *addend = rhs;
@@ -641,6 +673,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.addend = addend;
     sum.subtract = opcode == Instruction::Sub;
   }
+  if (body.filtered && body.writes.empty() && !sum.bounded)
+    return std::nullopt;
   return sum;
 }
 

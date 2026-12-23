@@ -41,6 +41,7 @@ struct Summary {
   llvm::Type *element = nullptr;
   const llvm::SCEVAddRecExpr *address = nullptr;
   uint64_t stride = 0;
+  bool descending = false; // requires a separate last-writer proof
   bool checkSpan = false; // prove trips * stride fits at loop entry
   // One private integer cell updated on every iteration. The walker must
   // prove its recurrence before replacing a visit to this loop.
@@ -54,6 +55,10 @@ struct Summary {
   // A modular read-only fold. Only the update and loop-exit values may
   // observe the accumulator; its arbitrary representative is never checked.
   llvm::PHINode *fold = nullptr;
+  // A read-only reduction with a proof of its transition at an arbitrary
+  // index. A scanned element may supply an extremal bound at the exit.
+  llvm::PHINode *bounded = nullptr;
+  const llvm::SCEVAddRecExpr *scan = nullptr;
   llvm::Value *addend = nullptr;
   // A zero count whose intermediate values remain observable. Requires a
   // checked, nonwrapping cardinality certificate for this exact domain.

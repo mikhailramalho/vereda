@@ -1,9 +1,9 @@
 // RUN: -m32 --unwind 14
 // RUN: -m64 --unwind 14
-// EXPECT-NOT: Summarised
+// EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // EXPECT-NOT: unwinding assertion loop
 // EXPECT: ^VERIFICATION FAILED$
-// The final write misses the array element named by the index.
+// The last iteration also finishes the extra cell at the end.
 extern void __VERIFIER_assert(int);
 unsigned a[13];
 int main(void) {
