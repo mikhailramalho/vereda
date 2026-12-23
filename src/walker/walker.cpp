@@ -9151,7 +9151,43 @@ private:
     unsigned bytes = 0;
     bool reverse = false;
     unsigned tail = 0;
+    bool opposing = false;
   };
+
+  // A pair of runs from opposite ends covers [0, 2 * trips). Prove both
+  // writes for every iteration and exclude reads from the output. Even
+  // when offsets wrap, no iteration can observe a previous store.
+  bool proveOpposing(ArrayRef<Access> effects, Term guard, Term k, Term trips,
+                     Term start, uint64_t bytes, Tile &tile) {
+    unsigned bits = mem.pointerBits();
+    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+        bits > 64 || !mem.flatObject(start) ||
+        llvm::count_if(effects, [](const Access &a) { return a.store; }) < 2)
+      return false;
+    Term obj = mem.object(start);
+    Term n = enc.resize(k, bits, false);
+    Term count = enc.resize(trips, bits, false);
+    Term end = t.sub(t.add(count, count), t.bv(1, bits));
+    Term left = mem.ptr(obj, t.mul(n, t.bv(bytes, bits)));
+    Term right = mem.ptr(obj, t.mul(t.sub(end, n), t.bv(bytes, bits)));
+    Term low = t.boolean(false), high = low, bad = low;
+    for (const auto &a : effects) {
+      if (!a.store) {
+        bad = t.lor(bad, t.land(a.guard, t.eq(mem.object(a.address), obj)));
+        continue;
+      }
+      if (a.bytes != bytes)
+        return false;
+      Term l = t.eq(a.address, left), r = t.eq(a.address, right);
+      bad = t.lor(bad, t.land(a.guard, t.lnot(t.lor(l, r))));
+      low = t.lor(low, t.land(a.guard, l));
+      high = t.lor(high, t.land(a.guard, r));
+    }
+    if (!unreachable(t.lor(bad, t.land(guard, t.lnot(t.land(low, high))))))
+      return false;
+    tile = {2, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), false, 0, true};
+    return true;
+  }
 
   // In traversal order iteration k must finish cell k. It can dirty later
   // cells arbitrarily as long as the final iteration finishes the tail.
@@ -9321,8 +9357,9 @@ private:
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
                                      mem.layout().getTypeStoreSize(sum.element), tile)) ||
          (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
-          proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
-                        sum.descending, tile))))
+          (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
+                         sum.descending, tile) ||
+           proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile)))))
       return true;
     if (sum.descending)
       return false;
@@ -9842,23 +9879,37 @@ private:
             [&t = t, total, periodBits, wide, k, tile,
              offset = mem.offset(start), target = summary->target,
              value = summary->value](const Term &n) {
-              // With no loads, even a wrapped write observes no previous tile.
-              // The last writer is the largest ordinal below total congruent
-              // to n modulo the number of cells in the pointer address space.
               Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
-              if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
-                Term last = t.sub(total, t.bv(1, wide));
-                Term delta = t.sub(last, index);
-                index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
-                                           wide - periodBits));
+              Term iteration;
+              if (tile.opposing) {
+                // Count back from the last iteration. The two runs end
+                // at count-1 and count, so their distances to n modulo
+                // the address period identify the most recent writer.
+                Term count = t.lshr(total, t.bv(1, wide));
+                Term last = t.sub(count, t.bv(1, wide));
+                auto distance = [&](Term d) {
+                  return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
+                };
+                Term l = distance(t.sub(last, index));
+                Term r = distance(t.sub(index, count));
+                iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
+              } else {
+                // Last ordinal below total congruent to n modulo the
+                // number of cells in the pointer address space.
+                if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
+                  Term last = t.sub(total, t.bv(1, wide));
+                  Term delta = t.sub(last, index);
+                  index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                             wide - periodBits));
+                }
+                if (tile.reverse)
+                  index = t.sub(t.sub(total, t.bv(1, wide)), index);
+                if (tile.tail) {
+                  Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+                  index = t.ite(t.ult(index, last), index, last);
+                }
+                iteration = t.udiv(index, t.bv(tile.lanes, wide));
               }
-              if (tile.reverse)
-                index = t.sub(t.sub(total, t.bv(1, wide)), index);
-              if (tile.tail) {
-                Term last = t.sub(total, t.bv(tile.tail + 1, wide));
-                index = t.ite(t.ult(index, last), index, last);
-              }
-              Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
               iteration = t.extract(iteration, k.width() - 1, 0);
               Term address =
                   t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
