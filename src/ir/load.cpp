@@ -7470,12 +7470,19 @@ static void restoreWitnessLocals(Module &m, ArrayRef<Function *> observers) {
 // Hide transfer intrinsics from those passes and restore them afterwards.
 static SmallVector<std::pair<Function *, std::string>, 4> keepMemoryTransfers(Module &m) {
   SmallVector<std::pair<Function *, std::string>, 4> saved;
-  for (Function &f : m)
+  for (Function &f : m) {
+    // A plain library call can become a fresh transfer intrinsic during
+    // InstCombine, after the original intrinsics have been hidden.
+    if (f.isDeclaration() && (f.getName() == "memcpy" || f.getName() == "memmove"))
+      for (User *u : f.users())
+        if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f)
+          c->addFnAttr(Attribute::NoBuiltin);
     if (f.getIntrinsicID() == Intrinsic::memcpy || f.getIntrinsicID() == Intrinsic::memmove ||
         f.getIntrinsicID() == Intrinsic::memcpy_inline) {
       saved.push_back({&f, f.getName().str()});
       f.setName("__vereda_keep_" + f.getName());
     }
+  }
   return saved;
 }
 

@@ -9201,6 +9201,11 @@ private:
     return true;
   }
 
+  bool polynomialIdentity(Term guard, Term lhs, Term rhs) {
+    Term proof = t.polynomialCondition(lhs, rhs);
+    return proof && unreachable(t.land(guard, t.lnot(proof)));
+  }
+
   // Find an unsigned upper bound on the modular change after the first
   // update. Probe increasingly wide low-bit masks, then bisect the final
   // interval. A high bit set can mean a decrement. Leave those folds to
@@ -9432,6 +9437,8 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+      return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
       return false;
@@ -9519,6 +9526,9 @@ private:
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();
+    // Keep an array writer's products in the same ring as the reader's.
+    auto keepWidths = t.keepSummaryWidths((sum.element || summaryCount) && !opts.induction &&
+                                          opts.property == Property::UnreachCall);
     if (sum.element)
       t.setReadRanges(true);
     auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
@@ -9691,7 +9701,8 @@ private:
       if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next))
         return false;
       Term limit;
-      if (!unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))) {
+      if (!polynomialIdentity(body, next, t.add(x, delta)) &&
+          !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))) {
         if (!opts.boundedReduction)
           return false;
         // The first store can reset the cell. Bound the change at every
@@ -9723,7 +9734,10 @@ private:
       mem.store(*representative, cell, prefix(k), sum.element);
       auto after = st;
       mem.store(after, cell, prefix(trips), sum.element);
-      st = mem.ite(t.ult(zero, trips), after, st);
+      // Expose the closed form only when the empty path is impossible.
+      st = unreachable(t.land(guard, t.eq(zero, trips)))
+               ? after
+               : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
       if (sum.proveFrame && !provesFrame(fi, l, sum, {body, first, st, inside},
                                          k, lower, trips, start, tile))
@@ -9759,11 +9773,14 @@ private:
       frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
+      if (sum.filtered)
+        *opts.boundedReduction = true;
       summary = Summarising{k};
       if (tile.lanes)
         summary->target =
             t.symbol("tile_offset#" + std::to_string(summaryCount),
                      s.mkBVSort(mem.pointerBits()));
+      summary->filtered = sum.filtered;
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -9809,6 +9826,20 @@ private:
             });
       }
       auto [stored, bits] = summary->stored;
+      if (stored && sum.filtered) {
+        // Every completed iteration reaches this store. Preserve the exact
+        // value under its guard. On rejected inputs the suffix is unreachable,
+        // so use the same expression at lower endpoints to retain relations
+        // with the index. This image can prove safety but cannot report bugs.
+        Term fallback = bits;
+        auto bounds = inside;
+        enc.learn(stored, bounds);
+        for (Term input : summary->inputs)
+          if (auto b = encode::Encoder::known(bounds, input))
+            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
+        bits = t.ite(stored, bits, fallback);
+        stored = t.boolean(true);
+      }
       summary.reset();
       if (stored && !sum.reduction) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
@@ -11841,6 +11872,12 @@ private:
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
           }
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+              summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
+              cmp && cmp->isEquality() &&
+              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst)) &&
+              polynomialIdentity(guard, enc.value(cmp->getOperand(0)), enc.value(cmp->getOperand(1))))
+            enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -13581,6 +13618,9 @@ private:
                                              enc.sort(c.getType()))),
                       summary->index)
                 : enc.fresh(c.getType(), nondet.tag, true);
+      if (summary && summary->filtered && c.getType()->isIntegerTy() &&
+          !c.getType()->isIntegerTy(1) && c.getType()->getIntegerBitWidth() <= 64)
+        summary->inputs.push_back(v);
       // Outside loops the entry activation visits a site at most once.
       if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
           !c.getMetadata("vereda.uninitialised") &&
@@ -17879,6 +17919,8 @@ private:
     Term index;
     std::pair<Term, Term> stored{};
     Term target{}, value{};
+    bool filtered = false;
+    SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;

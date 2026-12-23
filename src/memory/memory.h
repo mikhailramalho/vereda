@@ -1061,6 +1061,7 @@ private:
   void copyInitRange(State &st, encode::Term dst, encode::Term src, encode::Term len);
   void markInitialisedObject(State &st, uint64_t o);
   encode::Term deadMatch(const State &, encode::Term, Kind, std::vector<uint64_t> *);
+  std::optional<encode::Terms::Range> pathRange(encode::Term, bool reuse = false);
   encode::Term decisiveSize(encode::Term, uint64_t, llvm::ArrayRef<uint64_t>);
   encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);

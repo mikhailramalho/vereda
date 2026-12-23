@@ -52,6 +52,20 @@ int main() {
     assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mixed), raw))}) ==
            camada::CheckResult::UNSAT);
   }
+  // Both the chosen frame and the absence of truncation matter.
+  {
+    Term i = t.symbol("index", s.mkBVSort(8));
+    Term written = t.symbol("written", s.mkBoolSort());
+    Term lifted = t.zext(t.extract(i, 3, 0), 4);
+    Term lhs = t.ite(written, t.mul(lifted, lifted), t.bv(7, 8));
+    Term rhs = t.mul(i, i);
+    Term required = t.polynomialCondition(lhs, rhs);
+    assert(required && !t.isFalse(required));
+    auto mismatch = s.mkNot(s.mkEqual(t.solverTerm(lhs), t.solverTerm(rhs)));
+    assert(s.checkSatAssuming({t.solverTerm(required), mismatch}) == camada::CheckResult::UNSAT);
+    assert(s.checkSatAssuming({t.solverTerm(written), mismatch}) == camada::CheckResult::SAT);
+    assert(s.checkSatAssuming({t.solverTerm(t.eq(lifted, i)), mismatch}) == camada::CheckResult::SAT);
+  }
   Term x = t.symbol("limited.x", s.mkBVSort(64));
   Term shifted = t.add(x, t.bv(1, 64)), dense32 = shifted;
   for (unsigned i = 0; i < 5; ++i)
