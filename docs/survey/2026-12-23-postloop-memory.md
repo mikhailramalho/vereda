@@ -42,4 +42,33 @@ cs_fib_longer-1, cs_stack-1 and cs_queue-1. The last base bounds attempted
 were respectively 1, 7, 6 and 2 on #2542 and 1, 7, 6 and 4 here. A single
 timed run under concurrent load does not establish a speedup on the queue.
 
+## Many assertions on one loop
+
+A global int array of 1000 cells starts at zero. Each of 3000 iterations
+chooses j by masking a nondeterministic integer with 511 and assigns
+`x[j] = x[j] / 3 * 3`. After the loop a separate check calls reach_error
+when each of the first N cells exceeds 1000. The unbounded retry checks
+each proposal against the arrival memory. This becomes expensive.
+
+Single 32-bit runs at k = 1, in reported total seconds. The last column
+uses main 5fea9a754 plus the revised cell proposals.
+
+| Checks | #2542 | Uncapped 112b0ef66 | Capped |
+|---:|---:|---:|---:|
+| 31 | 0.038 | 0.752 | 0.736 |
+| 32 | 0.038 | 0.674 | 0.673 |
+| 33 | 0.039 | 0.649 | 0.705 |
+| 200 | 0.084 | 10.635 | 0.822 |
+| 800 | 0.266 | timeout at 25 s | 0.472 |
+
+The baseline returned UNKNOWN throughout. The uncapped branch proved every
+completed case. With the register equality limit applied independently to
+cell proposals per header, 31 and 32 still proved. The other cases returned
+UNKNOWN. This can lose proofs and still costs time compared with #2542.
+
+Only emitted cell proposals consume slots. Two successive loops with 33
+checks each proposed 32 cells apiece. All assertions remain active. With
+a possible exit after 12 iterations and only the omitted cell zero able to
+receive 2000, the result was UNKNOWN at k = 1 and FAILED with a limit of 16.
+
 Follow-up issues: none.
