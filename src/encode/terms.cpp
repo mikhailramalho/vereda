@@ -374,6 +374,7 @@ void Terms::pinSelect(const Ref &array, const Ref &index, const Ref &value) {
     return;
   auto key = std::make_pair(array.id(), index.id());
   if (pinnedSelects.try_emplace(key, value).second) {
+    givenEpoch += 2;
     pinnedSelectOrder.push_back(key);
     selects.erase(key);
   }
@@ -389,6 +390,7 @@ Terms::ConstraintMark Terms::markConstraints() {
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
+  givenEpoch += 2;
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
@@ -462,6 +464,7 @@ void Terms::observeLayout(Ref root) {
 }
 
 void Terms::releaseWalkTables() {
+  decltype(givenCache)().swap(givenCache);
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
   decltype(givenBounds)().swap(givenBounds);
@@ -489,6 +492,8 @@ void Terms::releaseWalkTables() {
     slot.exact = false;
     slot.stamp = 0;
   }
+  decltype(evictedEntail)().swap(evictedEntail);
+  evictedBytes = 0;
   decltype(entailPairCache)().swap(entailPairCache);
   decltype(arith)().swap(arith);
   decltype(strides)().swap(strides);
@@ -685,6 +690,40 @@ bool Terms::entailsCached(const Ref &guard, const Ref &lit, unsigned depth,
   return ans;
 }
 
+const Terms::EntailCache *Terms::promoteEntail(const Ref &guard) {
+  const void *gid = guard.id();
+  EntailCache *victim = &entailCache[0];
+  for (int i = 1; i < EntailCacheSlots; ++i)
+    if (entailCache[i].stamp < victim->stamp)
+      victim = &entailCache[i];
+  // Consult evicted summaries only at promotion. The hot probe and the
+  // recursive collector still visit just the fixed set of recent guards.
+  EntailCache incoming;
+  if (auto it = evictedEntail.find(gid); it != evictedEntail.end()) {
+    incoming = std::move(it->second);
+    evictedBytes -= incoming.entailed.getMemorySize();
+    evictedEntail.erase(it);
+  }
+  if (victim->guard) {
+    // Bound the extra storage by the pair cache's footprint. One guard
+    // can retain far more literals than another.
+    evictedBytes += victim->entailed.getMemorySize();
+    evictedEntail.try_emplace(victim->guard, std::move(*victim));
+    if (evictedBytes + evictedEntail.getMemorySize() >
+        entailPairCache.size() * sizeof(EntailPairEntry)) {
+      decltype(evictedEntail)().swap(evictedEntail);
+      evictedBytes = 0;
+    }
+  }
+  *victim = std::move(incoming);
+  if (!victim->guard) {
+    buildEntailSet(guard, victim->entailed, victim->exact);
+    victim->guard = gid;
+  }
+  victim->stamp = ++entailStamp;
+  return victim;
+}
+
 bool Terms::entails(const Ref &guard, const Ref &lit) {
   if (guard == lit || isTrue(lit) || isFalse(guard))
     return true;
@@ -775,14 +814,7 @@ bool Terms::entails(const Ref &guard, const Ref &lit) {
   recentEntail[recentEntailCursor++ & 3] = {gid, 1};
 checked_recent:
   if (promote) {
-    EntailCache *victim = &entailCache[0];
-    for (int i = 1; i < EntailCacheSlots; ++i)
-      if (entailCache[i].stamp < victim->stamp)
-        victim = &entailCache[i];
-    victim->guard = nullptr;
-    buildEntailSet(guard, victim->entailed, victim->exact);
-    victim->guard = gid;
-    victim->stamp = ++entailStamp;
+    const auto *victim = promoteEntail(guard);
     if (victim->entailed.contains(lid))
       return true;
     if (victim->exact)
@@ -4227,6 +4259,15 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       Ref old = select(rewriteArray(arr, preservedArrays), index);
       return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
+    // Constant indices already share a cached read and native store
+    // lookups. Leave those choices intact for the array solver.
+    if (!constant(index)) {
+      // This symbolic read would constrain every reachable lambda at
+      // this index. Read the joined arrays as scalars instead. Stop once
+      // a single definition suffices, keeping ordinary store chains native.
+      FoldGuard guard(selectDepth);
+      return reduce(arr, index);
+    }
   }
   // Only a newly interned select needs the preservation equations.
   size_t before = entries.size();
@@ -4333,7 +4374,20 @@ Ref Terms::lambda(const camada::SMTSortRef &sort, const std::string &name, Def d
 Ref Terms::reduce(const Ref &l, const Ref &index) {
   if (auto it = reduced.find({l.id(), index.id()}); it != reduced.end())
     return it->second.second;
-  Ref r = lambdas.at(l.id()).def(index);
+  Ref r;
+  if (auto it = lambdas.find(l.id()); it != lambdas.end()) {
+    r = it->second.def(index);
+  } else {
+    const Node n = *node(l);
+    if (n.op == Op::Ite) {
+      Ref yes = select(n.b, index);
+      Ref no = select(n.c, index);
+      r = ite(n.a, yes, no);
+    } else {
+      assert(n.op == Op::Store);
+      r = ite(eq(n.b, index), n.c, select(n.a, index));
+    }
+  }
   reduced.try_emplace({l.id(), index.id()}, index, r);
   return r;
 }
@@ -4695,6 +4749,7 @@ static bool oneSide(uint64_t lo, uint64_t hi, unsigned w) { return lo >> (w - 1)
 void Terms::setReadRanges(bool enabled) {
   if (arrayReadRanges == enabled)
     return;
+  givenEpoch += 2;
   arrayReadRanges = enabled;
   lastSelection.reset();
   ranges.clear();
@@ -6165,7 +6220,24 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(*it->second);
   };
-  return assuming(e, known, 64);
+  if (preserveProductWidth || deferBooleanJoins)
+    return assuming(e, known, 64);
+
+  // Size the index with the walk, up to 2 MiB. The exact same query
+  // always starts with fresh ranges and the same traversal budget.
+  constexpr size_t maxSlots = 65536;
+  if (givenCache.size() < entries.size() && givenCache.size() < maxSlots)
+    givenCache.resize(std::bit_ceil(std::min(maxSlots, entries.size())));
+  size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
+  auto &cached = givenCache[slot];
+  uint64_t stamp = givenEpoch | holds;
+  if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
+    clearScratch();
+    return cached.result;
+  }
+  Ref result = assuming(e, known, 64);
+  cached = {e, cond, result, stamp};
+  return result;
 }
 
 uint32_t Terms::youngestDecision(const Ref &e) {

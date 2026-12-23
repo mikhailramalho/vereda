@@ -328,7 +328,7 @@ public:
            preservedArrays.size() + writtenArrays.size() + sharedWrite.size() +
            inWrite.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
-           scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
+           givenCache.size() + scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
            constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
            pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
@@ -634,6 +634,7 @@ public:
   void bound(const Ref &x, uint64_t limit) {
     if (bounds.try_emplace(x.id(), x, limit).second) {
       ++boundsVersion;
+      givenEpoch += 2;
       noBounds.clear();
       givenBounds.clear();
       boundValues.clear();
@@ -697,6 +698,15 @@ private:
   std::unordered_set<Bounds, BoundsHash> boundValues;
   using GuardBounds = llvm::SmallDenseMap<const void *, const Bounds *, 4>;
   llvm::DenseMap<std::pair<const void *, unsigned>, GuardBounds> givenBounds;
+  // Cache the result of a fresh given walk only at its root. Reusing it
+  // inside another walk would change which operands fit the node budget.
+  // Collisions evict entries. The low bit of the stamp is the polarity.
+  struct GivenResult {
+    Ref input, guard, result;
+    uint64_t stamp = 0;
+  };
+  uint64_t givenEpoch = 0;
+  std::vector<GivenResult> givenCache;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that
@@ -906,7 +916,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // by the new inequality. This is a finite-domain contradiction, independent
   // of the choice guards and of whether different leaves can be equal.
   bool excludesChoice(const Ref &guard, const Ref &inequality) const;
-  // def(index) of the lambda l, once per index.
+  // Read a lambda or a join of several lambdas, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 
   camada::SMTSolver &s;
@@ -998,6 +1008,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static constexpr int EntailCacheSlots = 8;
   EntailCache entailCache[EntailCacheSlots];
   uint64_t entailStamp = 0;
+  llvm::DenseMap<const void *, EntailCache> evictedEntail;
+  size_t evictedBytes = 0;
   struct RecentEntail {
     const void *guard = nullptr;
     uint8_t hits = 0;
@@ -1011,6 +1023,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   static constexpr size_t EntailPairCacheSize = 16384;
   mutable std::vector<EntailPairEntry> entailPairCache;
+  const EntailCache *promoteEntail(const Ref &guard);
   void buildEntailSet(const Ref &guard, llvm::DenseSet<const void *> &out, bool &exact) const;
   bool entailsCached(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget) const;
   llvm::DenseMap<const void *, bool> arith;
@@ -1039,7 +1052,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // (array, index) pairs whose reachable lambdas have already been constrained
   // at index.
   llvm::DenseSet<std::pair<const void *, const void *>> constrained;
-  // Per lambda and index, the index (kept alive) and the definition there.
+  // Per reduced array and index, keep the index and the value there.
   llvm::DenseMap<std::pair<const void *, const void *>, std::pair<Ref, Ref>> reduced;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.

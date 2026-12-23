@@ -3653,23 +3653,39 @@ State::Cell Memory::readOwn(uint64_t object, const State::Cell &own, Term at,
                             bool withProvenance) {
   Term i = index(object, at);
   unsigned shift = shifts.lookup(object);
-  Term elem = t.select(own.data, i);
   if (!shift) {
-    // A constant read can outlive the bounded store walk in Terms::select.
-    // Recover it from the same indexed store prefix used for pointer loads.
-    // A symbolic store stops the index and hides the earlier default.
-    Term array, j, below, atIndex, value;
-    if (const APInt *c = t.constant(i); c && t.selected(elem, array, j) && j == i &&
-        t.stored(array, below, atIndex, value) && t.constant(atIndex)) {
-      auto table = tableBytes(array);
+    const APInt *c = t.constant(i);
+    auto lookup = [&](const TableBytes &table) {
       Key k = i.width() == ptrBits ? Key{0, c->getZExtValue()} : *key(i);
       if (const auto *cell = table.bytes.find(k))
-        elem = cell->data;
-      else if (table.fill)
-        elem = table.fill;
+        return cell->data;
+      return table.fill;
+    };
+    Term elem;
+    if (c && !tableByteCache.empty()) {
+      auto it = tableByteCache.find(own.data.id());
+      if (it != tableByteCache.end())
+        elem = lookup(it->second);
+    }
+    if (!elem) {
+      elem = t.select(own.data, i);
+      // Only index a long concrete store chain once the bounded walk leaves
+      // a select. Key it by the original array so later reads skip the walk.
+      Term array, j, below, atIndex, value;
+      if (c && t.selected(elem, array, j) && j == i && t.stored(array, below, atIndex, value) &&
+          t.constant(atIndex)) {
+        Term byte = lookup(tableBytes(own.data));
+        // The walk can skip a provably disjoint symbolic store. The index
+        // stops there, so keep the residual lookup for that case.
+        if (!byte && array != own.data)
+          byte = lookup(tableBytes(array));
+        if (byte)
+          elem = byte;
+      }
     }
     return {elem, withProvenance ? t.select(own.prov, i) : Term()};
   }
+  Term elem = t.select(own.data, i);
   if (const APInt *j = t.constant(t.extract(offset(at), shift - 1, 0))) {
     unsigned lo = 8 * j->getZExtValue();
     return {t.extract(elem, lo + 7, lo), own.prov};
@@ -7609,7 +7625,8 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   writeBytes(st, dst, readBytes(st, src, n));
 }
 
-bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term src) {
+bool Memory::canSkipLengthQuery(Term dst, std::optional<uint64_t> bound, Term src,
+                                bool checkLength) {
   if ((src && dst == src) || (bound && *bound <= MaxBytes))
     return true;
   if (src) {
@@ -7619,7 +7636,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
   }
   auto to = candidates(dst);
   return !to.empty() && none_of(to, [&](uint64_t o) {
-    return fieldStorage.count(o) || shifts.count(o);
+    return fieldStorage.count(o) || ((!src || checkLength) && shifts.count(o));
   });
 }
 
@@ -7738,14 +7755,19 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   if (any_of(objs, [&](uint64_t o) { return fieldStorage.count(o); }))
     return "into an object of fields";
   Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
-  // An element is replaced only when every byte of it is in the range.
+  // A copy can update individual bytes in an element. The fresh
+  // element encoding for havoc still requires aligned whole elements.
   // Validate all destinations before flushing or changing any of them.
   for (uint64_t o : objs) {
     unsigned shift = shifts.lookup(o);
-    if (shift && (mode == RangeWrite::Bytes || !owned.count(o) ||
-                  !st.separate.find({o, 0}) || !from.empty() ||
-                  !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
-                  !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
+    if (!shift)
+      continue;
+    if (!owned.count(o) || !st.separate.find({o, 0}))
+      return "into an object without element storage";
+    if (mode != RangeWrite::Bytes &&
+        (!from.empty() ||
+         !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
+         !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
       return "into an unaligned or mixed-size object of elements";
   }
   if (const APInt *o = t.constant(dObj))
@@ -7770,6 +7792,29 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
       Term d = t.sub(off, dOff);
       return {t.land(in, t.ult(d, len)), d};
     };
+    if (shift && mode == RangeWrite::Bytes) {
+      // Either end of a byte range can cut an element. Match storeOwn by
+      // updating just the covered bytes and keeping integer provenance.
+      auto element = [=, this](const Term &j) {
+        Term old = t.select(below.data, j);
+        Term selected = t.eq(t.bv(*o, ObjBits), dObj);
+        if (t.isFalse(selected))
+          return old;
+        Term start = t.sub(t.concat(j, t.bv(0, shift)), dOff);
+        Term result;
+        for (unsigned b = 0; b < (1u << shift); ++b) {
+          Term d = t.add(start, t.bv(b, ptrBits));
+          Term in = t.ult(d, len);
+          Term byte = t.extract(old, 8 * b + 7, 8 * b);
+          if (!t.isFalse(in))
+            byte = t.ite(in, value(d, false).data, byte);
+          result = b ? t.concat(byte, result) : byte;
+        }
+        return t.ite(selected, result, old);
+      };
+      return State::Cell{t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)),
+                                  name + ("#" + id), element), below.prov};
+    }
     auto misses = [=, this](const Term &j) { return t.isFalse(inRange(j).first); };
     auto def = [=, this](bool prov) {
       return [=, this](const Term &j) {
@@ -7777,9 +7822,6 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
         if (t.isFalse(in))
           return t.select(prov ? below.prov : below.data, j);
         State::Cell c = value(d, prov);
-        if (!prov)
-          for (unsigned b = 1; b < (1u << shift); ++b)
-            c.data = t.concat(value(t.add(d, t.bv(b, ptrBits)), false).data, c.data);
         Term written = prov ? c.prov : c.data;
         return t.isTrue(in) ? written
                             : t.ite(in, written, t.select(prov ? below.prov : below.data, j));
