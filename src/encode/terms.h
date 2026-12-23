@@ -696,6 +696,7 @@ private:
   struct PathTruth {
     KnownBool lookup;
     KnownOrders orders;
+    bool peeling = false;
     explicit operator bool() const { return bool(lookup); }
     int operator()(const Ref &x) const { return lookup(x); }
   };
