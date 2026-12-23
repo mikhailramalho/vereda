@@ -2,6 +2,7 @@
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
+#include "analysis/state_closure.h"
 #include "analysis/affine.h"
 #include "analysis/integer_rows.h"
 #include "analysis/octagons.h"
@@ -1089,7 +1090,62 @@ head:
   }
 }
 
+// Values with the same destination must still take distinct snapshots.
+// The first arm falls through to the second. The default is reachable
+// exactly when the input range extends beyond the case list.
+static void wideSwitchClosure() {
+  auto check = [](unsigned count, unsigned limit, bool badLast, int expected) {
+    std::string cases;
+    for (unsigned n = 0; n < count; ++n) {
+      const char *dest = badLast && n + 1 == count ? "error" : n % 2 ? "a" : "b";
+      cases += "i32 " + std::to_string(n) + ", label %" + dest + "\n";
+    }
+    auto m = parse(R"(
+      @x = global i32 0
+      @y = global i32 0
+      declare void @reach_error()
+      define i32 @main() {
+      entry:
+        br label %loop
+      loop:
+        %v = call i32 @__VERIFIER_nondet_uint()
+        %ok = icmp ult i32 %v, )" + std::to_string(limit) + R"(
+        br i1 %ok, label %dispatch, label %done
+      dispatch:
+        switch i32 %v, label %error [
+        )" + cases + R"(]
+      a:
+        store i32 1, ptr @x
+        br label %b
+      b:
+        store i32 3, ptr @y
+        br label %loop
+      error:
+        call void @reach_error()
+        unreachable
+      done:
+        ret i32 0
+      }
+    )");
+    std::vector<Candidate> proposals;
+    ClosurePath path;
+    bool proved = stateClosure(*m->getFunction("main"), proposals, path);
+    assert(proved == (expected < 0));
+    if (!proved) {
+      assert(!path.inputs.empty());
+      assert(path.inputs.back().second->equalsInt(expected));
+    }
+  };
+  for (unsigned n : {127u, 128u, 129u}) {
+    check(n, n, false, -1);
+    check(n, n, true, n - 1);
+    check(n, n + 1, false, n);
+  }
+  check(8192, 2, false, -1);
+}
+
 int main() {
+  wideSwitchClosure();
   octagons();
   affineHulls();
   affineCells();
