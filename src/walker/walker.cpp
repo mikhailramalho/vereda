@@ -9497,6 +9497,8 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+      return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
       return false;
@@ -9824,7 +9826,10 @@ private:
       frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
+      if (sum.filtered)
+        *opts.boundedReduction = true;
       summary = Summarising{k};
+      summary->filtered = sum.filtered;
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -9836,6 +9841,20 @@ private:
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
       auto [stored, bits] = summary->stored;
+      if (stored && sum.filtered) {
+        // Every completed iteration reaches this store. Preserve the exact
+        // value under its guard. On rejected inputs the suffix is unreachable,
+        // so use the same expression at lower endpoints to retain relations
+        // with the index. This image can prove safety but cannot report bugs.
+        Term fallback = bits;
+        auto bounds = inside;
+        enc.learn(stored, bounds);
+        for (Term input : summary->inputs)
+          if (auto b = encode::Encoder::known(bounds, input))
+            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
+        bits = t.ite(stored, bits, fallback);
+        stored = t.boolean(true);
+      }
       summary.reset();
       if (closed) {
         stored = t.boolean(true);
@@ -13625,6 +13644,9 @@ private:
                                              enc.sort(c.getType()))),
                       summary->index)
                 : enc.fresh(c.getType(), nondet.tag, true);
+      if (summary && summary->filtered && c.getType()->isIntegerTy() &&
+          !c.getType()->isIntegerTy(1) && c.getType()->getIntegerBitWidth() <= 64)
+        summary->inputs.push_back(v);
       // Outside loops the entry activation visits a site at most once.
       if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
           !c.getMetadata("vereda.uninitialised") &&
@@ -17917,6 +17939,8 @@ private:
   struct Summarising {
     Term index;
     std::pair<Term, Term> stored{};
+    bool filtered = false;
+    SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;

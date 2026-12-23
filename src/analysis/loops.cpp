@@ -1,5 +1,6 @@
 #include "analysis/loops.h"
 #include "ir/callee.h"
+#include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 #include "util/assert.h"
 
@@ -54,7 +55,7 @@ struct Loops::Body {
   SmallVector<StoreInst *, 4> writes;
   DenseMap<const Function *, bool> callees;
   SmallVector<Function *, 2> nested;
-  bool nondet = false;
+  bool nondet = false, filtered = false;
 };
 
 bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
@@ -124,6 +125,11 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
   }
   if (name == "__VERIFIER_assert" || (name == "assert" && c.arg_size() == 1) || isErrorCall(&c))
     return counted.assertions;
+  if (ir::assumeSignature(c, *f) ||
+      (name == "abort" && !isErrorCall(c.getPrevNode()))) {
+    body.filtered = true;
+    return true;
+  }
   // The abort after a violation, which already ended the path.
   if (name == "abort" || name == "exit" || name == "_Exit") {
     if (!isErrorCall(c.getPrevNode()))
@@ -347,6 +353,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
     for (Instruction &inst : *bb)
       if (!collect(inst, 0, body))
         return std::nullopt;
+  if (body.filtered) {
+    if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
+        body.writes.size() != 1 || !body.reads.empty() ||
+        body.writes.front()->getFunction() != header->getParent() ||
+        !dt.dominates(body.writes.front()->getParent(), l->getLoopLatch()))
+      return std::nullopt;
+    sum.filtered = true;
+  }
   sum.nondet = body.nondet;
   sum.nestedCallees = std::move(body.nested);
   if (!body.writes.empty()) {
@@ -459,7 +473,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     for (Instruction &inst : *bb)
       if (!collect(inst, 0, failure))
         return std::nullopt;
-    if (!failure.writes.empty() || !failure.nested.empty() ||
+    if (failure.filtered || !failure.writes.empty() || !failure.nested.empty() ||
         (sum.element && !failure.reads.empty()))
       return std::nullopt;
   }

@@ -43,6 +43,23 @@ int main() {
     auto unknown = mem.ptr(id, t.bv(0, bits));
     equivalent(mem.readable(st, unknown, 8),
                t.lor(t.eq(id, mem.object(p)), t.eq(id, mem.object(q))));
+    // A common size bound can be valid only on the current path. An
+    // unresolved size or offset on a later path must restore the choice.
+    auto len = t.symbol("length", (*solver)->mkBVSort(bits));
+    auto dynamic = mem.allocate(len, 4, t.boolean(true));
+    auto varying = mem.advance(t.ite(g, p, dynamic), off);
+    auto at = mem.offset(varying);
+    mem.known = [&](const encode::Term &x) -> std::optional<encode::Terms::Bounds> {
+      if (x == len)
+        return encode::Terms::Bounds{12, 16, 12, 16};
+      if (x == at)
+        return encode::Terms::Bounds{0, 4, 0, 4};
+      return {};
+    };
+    assert(mem.readable(st, varying, 4) == t.ule(at, t.bv(4, bits)));
+    mem.known = {};
+    auto fits = t.land(t.ule(t.bv(4, bits), len), t.ule(at, t.sub(len, t.bv(4, bits))));
+    equivalent(mem.readable(st, varying, 4), t.ite(g, t.ule(at, t.bv(4, bits)), fits));
     auto raw = mem.fromAddress(t.bv(4096, bits));
     assert(t.isFalse(mem.readable(st, raw, 4)));
     mem.free(st, p);
