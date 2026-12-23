@@ -433,6 +433,10 @@ public:
   // The effect of a loop whose iterations n < count stored a value of type
   // ty at first + n * stride, as iteration(n) says, where first's object is
   // a constant and the stride at least the value's size.
+  bool flatObject(encode::Term p) {
+    const auto *id = t.constant(object(p));
+    return id && !id->isZero() && !fieldStorage.count(id->getZExtValue());
+  }
   // A field summary needs one column and no wrap of source byte offsets.
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
