@@ -340,6 +340,31 @@ std::optional<Summary> Loops::match(const Loop *l) {
   Summary sum;
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
   sum.trips = se.getExitCount(l, header);
+  // For a signed inclusive upper bound, a unit induction can wrap if
+  // the last value is INT_MAX. A quotient by a constant greater than one
+  // excludes this endpoint. max(start, limit+1) - start then fits in an
+  // unsigned count of the original width, even for negative starts.
+  if (isa<SCEVCouldNotCompute>(sum.trips)) {
+    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp || (sum.exit == br->getSuccessor(0)
+                     ? cmp->getInversePredicate()
+                     : cmp->getPredicate()) != ICmpInst::ICMP_SLE)
+      return std::nullopt;
+    auto *div = dyn_cast<BinaryOperator>(cmp->getOperand(1));
+    if (!div || div->getOpcode() != Instruction::SDiv ||
+        !l->isLoopInvariant(div->getOperand(0)) ||
+        isa<UndefValue>(div->getOperand(0)))
+      return std::nullopt;
+    auto *factor = dyn_cast<ConstantInt>(div->getOperand(1));
+    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(cmp->getOperand(0)));
+    if (!factor || !factor->getValue().sgt(1) || !ar || ar->getLoop() != l ||
+        !ar->getStepRecurrence(se)->isOne())
+      return std::nullopt;
+    sum.quotient = div;
+    auto *stop = se.getAddExpr(se.getSCEV(div), se.getOne(div->getType()));
+    sum.trips =
+        se.getMinusSCEV(se.getSMaxExpr(ar->getStart(), stop), ar->getStart());
+  }
   if (isa<SCEVCouldNotCompute>(sum.trips) || se.getTypeSizeInBits(sum.trips->getType()) > 128)
     return std::nullopt;
 
@@ -353,7 +378,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     for (Instruction &inst : *bb)
       if (!collect(inst, 0, body))
         return std::nullopt;
-  if (body.filtered) {
+  if (body.filtered && !body.writes.empty()) {
     if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
         body.writes.empty() || !body.reads.empty())
       return std::nullopt;
@@ -403,41 +428,19 @@ std::optional<Summary> Loops::match(const Loop *l) {
           });
         }))
       sum.reduction = store;
-    // Each iteration has at most one cell per output object. Stores at
-    // distinct constant offsets from the same base cannot both fit it
-    // when every completed iteration executes them.
-    // Unknown and mutually exclusive addresses still go to the frame proof.
-    for (size_t i = 0; i < body.writes.size(); ++i) {
-      auto *a = body.writes[i];
-      // Conditional and callee blocks can be unreachable under the entry
-      // state. Leave them to the guarded trial walk.
-      if (a->getFunction() != header->getParent() ||
-          !dt.dominates(a->getParent(), l->getLoopLatch()))
-        continue;
-      int64_t aOffset;
-      const Value *aBase = GetPointerBaseWithConstantOffset(a->getPointerOperand(), aOffset, dl);
-      for (auto *b : ArrayRef(body.writes).drop_front(i + 1)) {
-        if (a->getParent() != b->getParent())
-          continue;
-        int64_t bOffset;
-        const Value *bBase = GetPointerBaseWithConstantOffset(b->getPointerOperand(), bOffset, dl);
-        if (aBase == bBase && aOffset != bOffset)
-          return std::nullopt;
-        if (a->getFunction() == header->getParent()) {
-          auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(
-              se.getSCEV(a->getPointerOperand()), se.getSCEV(b->getPointerOperand())));
-          if (delta && !delta->getAPInt().isZero())
-            return std::nullopt;
-        }
-      }
-    }
+    // The walker checks distinct stores together. Several cells can
+    // form one contiguous tile of a wider affine recurrence.
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-      if (!step || !step->getAPInt().isStrictlyPositive() ||
+      if (step && body.writes.size() > 1 && body.reads.empty() &&
+          step->getAPInt().isNegative() && -step->getAPInt() == size)
+        sum.descending = true;
+      else if (!step || !step->getAPInt().isStrictlyPositive() ||
           step->getAPInt().getActiveBits() > 32 || step->getAPInt().ult(size))
         return std::nullopt;
-      sum.stride = step->getAPInt().getZExtValue();
+      else
+        sum.stride = step->getAPInt().getZExtValue();
     }
     // Increasing addresses occupy disjoint byte ranges even modulo the
     // pointer width, provided the entire span fits.
@@ -509,7 +512,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
   }
   // A read-only zero-count diamond. Unlike an unobserved modular fold,
   // this needs a memory-version cardinality certificate in the walker.
-  if (body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
+  if (!body.filtered && body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
     for (PHINode &phi : header->phis()) {
       if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi))) continue;
       auto *next = dyn_cast<PHINode>(phi.getIncomingValueForBlock(l->getLoopLatch()));
@@ -589,6 +592,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
     if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)) ||
         sum.recurrences.contains(&phi))
       continue;
+    if (sum.bounded || sum.fold)
+      return std::nullopt;
     Value *next = phi.getIncomingValueForBlock(l->getLoopLatch());
     Instruction *update = dyn_cast<BinaryOperator>(next);
     Value *lhs = nullptr, *rhs = nullptr;
@@ -610,7 +615,33 @@ std::optional<Summary> Loops::match(const Loop *l) {
         sum.checkSigned = ii->isSigned();
       }
     }
-    if (sum.fold || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
+    // A read-only scan can have an assumption, a conditional update or
+    // several arithmetic operations between the accumulator and the latch.
+    // Every candidate still needs a proof over the actual transition.
+    if (body.writes.empty() && !body.nondet && !body.reads.empty() &&
+        body.nested.empty() && l->isInnermost() && l->getExitingBlock() == header &&
+        !phi.getType()->isIntegerTy(1) && !sum.checked &&
+        (body.filtered || !update || (lhs != &phi && rhs != &phi))) {
+      sum.bounded = &phi;
+      // A contiguous read proposes an element for a min/max proof.
+      // It need not dominate the latch. The walker checks the relation
+      // even on paths that bypass this load.
+      for (LoadInst *load : body.reads) {
+        if (load->getType() != phi.getType() || load->getFunction() != header->getParent())
+          continue;
+        auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(load->getPointerOperand()));
+        if (!ar || ar->getLoop() != l || !ar->isAffine())
+          continue;
+        auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+        unsigned bytes = dl.getTypeStoreSize(phi.getType());
+        if (step && step->getAPInt() == bytes && phi.getType()->isIntegerTy(bytes * 8)) {
+          sum.scan = ar;
+          break;
+        }
+      }
+      continue;
+    }
+    if (body.filtered || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
         (opcode != Instruction::Add && opcode != Instruction::Sub))
       return std::nullopt;
     Value *addend = rhs;
@@ -651,6 +682,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.addend = addend;
     sum.subtract = opcode == Instruction::Sub;
   }
+  if (body.filtered && body.writes.empty() && !sum.bounded)
+    return std::nullopt;
   return sum;
 }
 

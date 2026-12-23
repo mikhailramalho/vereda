@@ -13,6 +13,34 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A read with one possible writer gets initialization exactly when
+  // that writer is disabled or later. Without initialization it must
+  // observe the write. A different-width store cannot supply the byte.
+  for (bool initialized : {false, true})
+    for (bool extra : {false, true}) {
+      camada::BitwuzlaSolver s;
+      encode::Terms t(s);
+      Events ledger;
+      auto yes = t.boolean(true), enabled = t.symbol("enabled", s.mkBoolSort());
+      auto addr = t.bv(1, 64), put = t.symbol("put", s.mkBVSort(64));
+      auto get = t.symbol("get", s.mkBVSort(64)), read = t.symbol("read", s.mkBVSort(8));
+      auto zero = t.bv(0, 8), one = t.bv(1, 8);
+      ledger.events = {
+          {Event::Write, 0, 0, enabled, put, addr, one, 8},
+          {Event::Read, 1, 1, yes, get, addr, read, 8}};
+      if (extra)
+        ledger.events.push_back({Event::Write, 1, 2, yes, t.symbol("later", s.mkBVSort(64)),
+                                 addr, t.bv(2, 16), 16});
+      if (initialized)
+        ledger.initial.push_back({addr, zero, 8});
+      concurrency::sequentiallyConsistent(t, ledger);
+      auto written = t.land(enabled, t.ult(put, get));
+      auto ok = t.ite(written, t.eq(read, one), initialized ? t.eq(read, zero) : t.boolean(false));
+      assert(s.checkSatAssuming({t.queryTerm(written)}) == camada::CheckResult::SAT);
+      assert(s.checkSatAssuming({t.queryTerm(t.lnot(written))}) ==
+             (initialized ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+      assert(s.checkSatAssuming({t.queryTerm(t.lnot(ok))}) == camada::CheckResult::UNSAT);
+    }
   // A symbolic store in another region leaves the concrete pair intact.
   // Unknown storage must still be able to overwrite its second byte.
   for (bool unknown : {false, true}) {
