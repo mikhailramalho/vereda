@@ -38,4 +38,28 @@ No run produced a verdict. The independent run confirms that the copy
 change also works without #2555. The two measurements at 180 seconds
 were taken separately, so elapsed time to a given instruction may differ.
 
+## Choosing when to query the length
+
+The initial change made esbmc/github_939 time out at 300 seconds.
+The copy has 18 candidate objects on each side. The old solver-backed
+single-length query proves the guard infeasible and skips the copy.
+Asking only about the guard still exceeded 12 seconds on this test and
+exhausted the 8 GiB address-space limit on sgi-gru with #2555 in 123 s.
+
+Keep the cheap constant and path-range checks first. For an unbounded
+element copy generating a bounds obligation, also try the original
+solver-backed length query. That obligation already requires reasoning
+about the guard and length. If the length remains symbolic, use the
+partial-element encoding. When the walk needs no bounds check, that
+encoding can avoid the query entirely. The native test checks both
+choices of query policy for the same symbolic copy.
+
+With main at 28621a914 merged, github_939 produced the expected FAILED
+in 2.236 seconds. The focused tests including github_939 gave 229 passes,
+12 skips and zero failures.
+
+With #2555 and this query policy, sgi-gru reached the 180-second
+measurement limit in the k=3 base walk at 1,634 MiB peak RSS. There
+was no verdict and no memory exhaustion.
+
 Follow-up issues: none

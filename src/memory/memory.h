@@ -406,10 +406,10 @@ public:
   // Copies and fills can replace part of an integer element. Havoc needs
   // whole elements. Unsupported ranges, including field storage, fall back
   // to byte updates when a bound of at most MaxBytes is available.
-  // Whether the symbolic write has a byte or lambda encoding for these objects.
+  // A pending length check favors an exact length for element copies.
   // A source selects copy; without one this covers fill and havoc.
-  bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
-                             encode::Term src = {});
+  bool canSkipLengthQuery(encode::Term dst, std::optional<uint64_t> bound,
+                          encode::Term src = {}, bool checkLength = false);
   void set(State &st, encode::Term p, encode::Term byte, encode::Term len,
            std::optional<uint64_t> bound);
   void copy(State &st, encode::Term dst, encode::Term src, encode::Term len,

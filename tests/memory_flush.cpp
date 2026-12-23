@@ -28,7 +28,8 @@ static void copyElements(unsigned bits, unsigned width) {
   Term choose = t.symbol("choose", (*solver)->mkBoolSort());
   Term len = t.symbol("len", (*solver)->mkBVSort(bits));
   Term dst = at(t.ite(choose, a, b), 3);
-  assert(mem.supportsSymbolicWrite(dst, std::nullopt, a));
+  assert(mem.canSkipLengthQuery(dst, std::nullopt, a));
+  assert(!mem.canSkipLengthQuery(dst, std::nullopt, a, true));
   mem.copy(st, dst, a, len, std::nullopt);
   Term wrong = t.boolean(false);
   for (Term p : {a, b})

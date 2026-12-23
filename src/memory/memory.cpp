@@ -7419,7 +7419,8 @@ void Memory::copy(State &st, Term dst, Term src, uint64_t n) {
   writeBytes(st, dst, readBytes(st, src, n));
 }
 
-bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term src) {
+bool Memory::canSkipLengthQuery(Term dst, std::optional<uint64_t> bound, Term src,
+                                bool checkLength) {
   if ((src && dst == src) || (bound && *bound <= MaxBytes))
     return true;
   if (src) {
@@ -7429,7 +7430,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
   }
   auto to = candidates(dst);
   return !to.empty() && none_of(to, [&](uint64_t o) {
-    return fieldStorage.count(o) || (!src && shifts.count(o));
+    return fieldStorage.count(o) || ((!src || checkLength) && shifts.count(o));
   });
 }
 
