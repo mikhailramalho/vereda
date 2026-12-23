@@ -1709,6 +1709,83 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   }
 }
 
+// A chain of single-input LCSSA copies names the same register. Do not
+// select one arm of a merge, even when another arm looks unreachable.
+static PHINode *carriedRegister(Value *v, LoopInfo &loops) {
+  SmallPtrSet<PHINode *, 4> path;
+  auto *phi = dyn_cast<PHINode>(v);
+  while (phi && !loops.isLoopHeader(phi->getParent())) {
+    if (phi->getNumIncomingValues() != 1 || !path.insert(phi).second)
+      return nullptr;
+    phi = dyn_cast<PHINode>(phi->getIncomingValue(0));
+  }
+  return phi;
+}
+
+// Re-evaluate the assertion at a header, preserving LLVM widths and the
+// comparison's signedness. Only carried registers and dominating inputs
+// supply values. In particular, never substitute a later load for a cell
+// at the header or a body update for the register on entry.
+static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
+                                 DominatorTree &dt, std::vector<Candidate> &out) {
+  WitnessExpression expr;
+  expr.result = &cmp;
+  expr.negate = !truth;
+  BasicBlock *header = nullptr;
+  SmallPtrSet<Value *, 16> seen;
+  SmallVector<std::pair<Value *, bool>> work{{&cmp, false}};
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (ready) {
+      expr.instructions.push_back(cast<Instruction>(v));
+      continue;
+    }
+    if (!seen.insert(v).second || isa<ConstantInt, ConstantFP>(v))
+      continue;
+    Type *ty = v->getType();
+    if (!ty->isIntegerTy() && !ty->isFloatingPointTy())
+      return;
+    auto *op = dyn_cast<Instruction>(v);
+    // Do not add a product or division to an otherwise cheap induction
+    // query. A precomputed result may still be a dominating input.
+    if (op && ty->isIntegerTy() && op->getOpcode() != Instruction::Mul &&
+        (integerOperation(op) || isa<FCmpInst>(op))) {
+      // Shift poison cannot be modelled by a total bit-vector operation.
+      if (op->isShift()) {
+        auto *n = dyn_cast<ConstantInt>(op->getOperand(1));
+        if (!n || n->getValue().uge(ty->getIntegerBitWidth()))
+          return;
+      }
+      work.emplace_back(v, true);
+      for (Value *arg : op->operands())
+        work.emplace_back(arg, false);
+      continue;
+    }
+    auto *phi = carriedRegister(v, loops);
+    if (phi && !loops.getLoopFor(phi->getParent())->contains(&cmp)) {
+      // Prefer the inner header when another operand is an enclosing phi.
+      if (!header || dt.dominates(header, phi->getParent()))
+        header = phi->getParent();
+      expr.inputs.emplace_back(v, phi);
+    } else if (op || isa<Argument>(v))
+      expr.inputs.emplace_back(v, v);
+    else
+      return;
+  }
+  // Leave a single register against a constant to the range producer.
+  if (!header || (expr.instructions.size() == 1 && expr.inputs.size() == 1))
+    return;
+  for (auto &input : expr.inputs) {
+    auto *i = dyn_cast<Instruction>(input.second);
+    if (i && !(isa<PHINode>(i) && i->getParent() == header) &&
+        !dt.properlyDominates(i->getParent(), header))
+      return;
+  }
+  Candidate c{header, {}, {}};
+  c.witness = std::make_shared<WitnessExpression>(std::move(expr));
+  out.push_back(std::move(c));
+}
+
 // A comparison can expose a useful projection even when the program only
 // tests it intermittently. Try equality at every header and under each
 // enclosing state test. Dominance selects proposals, never assumptions.
@@ -1763,7 +1840,8 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
 // Recover the individual comparisons forced by a successful check, including
 // the short-circuit form in which a failing arm supplies zero to a join.
 // These are proposals only. Entry and preservation must establish each one.
-static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candidate> &out) {
+static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
+                                std::vector<Candidate> &out) {
   if (loops.empty())
     return;
   SmallVector<std::pair<Value *, bool>> work;
@@ -1815,6 +1893,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candid
     auto *cmp = dyn_cast<CmpInst>(i);
     if (!cmp)
       continue;
+    postHeaderExpression(*cmp, truth, loops, dt, out);
     unsigned side = isa<ConstantInt, ConstantFP>(cmp->getOperand(0));
     auto *bound = cmp->getOperand(1 - side);
     auto *value = cmp->getOperand(side);
@@ -1822,11 +1901,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candid
       continue;
     // Strip only single-input exit phis. A calculation after the loop,
     // a merge with another value or a reload is not a carried register.
-    auto *phi = dyn_cast<PHINode>(value);
-    SmallPtrSet<PHINode *, 4> path;
-    while (phi && !loops.isLoopHeader(phi->getParent()) && phi->getNumIncomingValues() == 1 &&
-           path.insert(phi).second)
-      phi = dyn_cast<PHINode>(phi->getIncomingValue(0));
+    auto *phi = carriedRegister(value, loops);
     if (!phi)
       continue;
     Loop *loop = loops.getLoopFor(phi->getParent());
@@ -1931,7 +2006,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       DominatorTree dt(*f);
       LoopInfo loops(dt);
       if (calls.unreachCall)
-        postLoopComparisons(*f, loops, out);
+        postLoopComparisons(*f, loops, dt, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
