@@ -39,6 +39,9 @@ struct Summary {
   const llvm::SCEVAddRecExpr *address = nullptr;
   uint64_t stride = 0;
   bool checkSpan = false; // prove trips * stride fits at loop entry
+  // One private integer cell updated on every iteration. The walker must
+  // prove its recurrence before replacing a visit to this loop.
+  llvm::StoreInst *reduction = nullptr;
   bool proveFrame = false; // the access proof did not fold statically
   llvm::SmallVector<llvm::Function *, 2> nestedCallees;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function

@@ -362,6 +362,24 @@ std::optional<Summary> Loops::match(const Loop *l) {
           sum.address = ar;
       }
     }
+    // A reduction revisits an invariant cell instead of advancing by a
+    // stride. Restrict the probe to a single full-width, always-executed
+    // store and an acyclic body without calls or early exits.
+    auto *store = body.writes.front();
+    auto *cell = dyn_cast<AllocaInst>(store->getPointerOperand());
+    if (body.writes.size() == 1 && cell && cell->isStaticAlloca() &&
+        cell->getFunction() == header->getParent() && l->isInnermost() &&
+        l->getExitingBlock() == header && dt.dominates(store->getParent(), l->getLoopLatch()) &&
+        sum.element->getIntegerBitWidth() == 8 * size &&
+        cell->getAllocationSize(dl) == size &&
+        all_of(body.reads, [](LoadInst *r) { return r->getType()->isIntegerTy(); }) &&
+        any_of(body.reads, [&](LoadInst *r) { return r->getPointerOperand() == cell; }) &&
+        all_of(l->blocks(), [](BasicBlock *bb) {
+          return none_of(*bb, [](const Instruction &i) {
+            return isa<CallBase, FreezeInst, ReturnInst>(i);
+          });
+        }))
+      sum.reduction = store;
     // The frame contract admits just one cell per iteration. Two distinct
     // addresses in a block that dominates the latch cannot both fit it:
     // every completed iteration executes both stores.

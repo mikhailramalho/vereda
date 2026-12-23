@@ -9048,6 +9048,84 @@ private:
   };
   SmallVector<Access, 8> *accesses = nullptr;
 
+  bool probeIteration(FunctionInfo &fi, Loop *l, const Arrival &entry, Term k,
+                      SmallVector<Access, 8> &effects, StoreInst *store = nullptr,
+                      Term *result = nullptr) {
+    // Probe with private arrivals, trace, claims and candidate state.
+    // The effect audit prohibits allocations, lifetime changes, opaque
+    // calls and assumptions. Reuse the header terms but undo SSA binds.
+    auto mark = enc.markBindings();
+    auto facts = enc.facts;
+    Term context = mem.getContext();
+    auto restore = scope_exit([&] {
+      enc.restoreBindings(mark);
+      enc.facts = facts;
+      mem.setContext(context);
+    });
+    checks::Checks scratch;
+    Trace ignored;
+    Function *f = l->getHeader()->getParent();
+    Walk trial(*f->getParent(), opts, enc, mem, scratch, ignored, incremental);
+    // The entry guard already carries the step context. Walk the body
+    // concretely, without selecting a header or publishing inner cuts.
+    trial.opts.induction = 0;
+    trial.opts.inductionHeader = nullptr;
+    trial.opts.abstractInner.clear();
+    trial.opts.innerCuts = nullptr;
+    trial.opts.partialInner = nullptr;
+    trial.opts.witnessRanges = nullptr;
+    trial.opts.showIterations = false;
+    trial.opts.candidates = nullptr;
+    trial.opts.candidateTransition = nullptr;
+    trial.opts.reachedHeaders = nullptr;
+    trial.opts.finishedLoops = nullptr;
+    trial.opts.incomplete = nullptr;
+    trial.proofFunction = f;
+    trial.proofInfo = &fi;
+    trial.stack.push_back(f);
+    trial.summaryCount = summaryCount;
+    trial.summary = Summarising{k};
+    trial.accesses = &effects;
+    Frame frame;
+    frame.arrivals[l->getHeader()].push_back(entry);
+    trial.region(frame, fi, l);
+    trial.drive(frame, l, 0);
+    if (trial.pathCuts || trial.truncatedInner)
+      return false;
+    if (result) {
+      // Require the whole input domain to reach the back edge. A path
+      // killed by an assumption or an unsupported effect cannot certify
+      // the recurrence.
+      auto &back = frame.arrivals[l->getHeader()];
+      if (back.empty() || !unreachable(t.land(entry.guard, t.lnot(anyGuard(back)))))
+        return false;
+      *result = enc.value(store->getValueOperand());
+    }
+    return true;
+  }
+
+  // Use iteration zero to propose a delta. Prove the recurrence from
+  // x to x + delta for arbitrary x and k, so even a nonlinear update
+  // must agree for every cell value before this summary can apply.
+  // The loop only writes this cell, so its entry memory with that prefix
+  // substituted is the complete state needed by iteration k.
+  bool reductionStep(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
+                     const Arrival &entry, Term k, Term &result) {
+    SmallVector<Access, 8> effects;
+    if (!probeIteration(fi, l, entry, k, effects, sum.reduction, &result))
+      return false;
+    Term cell = enc.value(sum.reduction->getPointerOperand());
+    // Any other access must either read the same complete integer or
+    // name another object. In particular no wider read can observe a
+    // partial update or the cell's previous provenance.
+    for (const auto &a : effects)
+      if (!(a.address == cell && a.bytes == sum.stride) &&
+          (a.store || !unreachable(t.land(a.guard,
+                                         t.eq(mem.object(a.address), mem.object(cell))))))
+        return false;
+    return true;
+  }
+
   // A first interfering operation would see exactly the entry-state
   // iteration up to that operation. Check its address under the guard
   // BEFORE it reads or writes, including reads driving branches and
@@ -9055,49 +9133,8 @@ private:
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
                    const Arrival &entry, Term k, Term lower, Term trips, Term &start) {
     SmallVector<Access, 8> effects;
-    {
-      // Probe with private arrivals, trace, claims and candidate state.
-      // The effect audit prohibits allocations, lifetime changes, opaque
-      // calls and assumptions. Reuse the header terms but undo SSA binds.
-      auto mark = enc.markBindings();
-      auto facts = enc.facts;
-      Term context = mem.getContext();
-      auto restore = scope_exit([&] {
-        enc.restoreBindings(mark);
-        enc.facts = facts;
-        mem.setContext(context);
-      });
-      checks::Checks scratch;
-      Trace ignored;
-      Function *f = l->getHeader()->getParent();
-      Walk trial(*f->getParent(), opts, enc, mem, scratch, ignored, incremental);
-      // The entry guard already carries the step context. Walk the body
-      // concretely, without selecting a header or publishing inner cuts.
-      trial.opts.induction = 0;
-      trial.opts.inductionHeader = nullptr;
-      trial.opts.abstractInner.clear();
-      trial.opts.innerCuts = nullptr;
-      trial.opts.partialInner = nullptr;
-      trial.opts.witnessRanges = nullptr;
-      trial.opts.showIterations = false;
-      trial.opts.candidates = nullptr;
-      trial.opts.candidateTransition = nullptr;
-      trial.opts.reachedHeaders = nullptr;
-      trial.opts.finishedLoops = nullptr;
-      trial.opts.incomplete = nullptr;
-      trial.proofFunction = f;
-      trial.proofInfo = &fi;
-      trial.stack.push_back(f);
-      trial.summaryCount = summaryCount;
-      trial.summary = Summarising{k};
-      trial.accesses = &effects;
-      Frame frame;
-      frame.arrivals[l->getHeader()].push_back(entry);
-      trial.region(frame, fi, l);
-      trial.drive(frame, l, 0);
-      if (trial.pathCuts || trial.truncatedInner)
-        return false;
-    }
+    if (!probeIteration(fi, l, entry, k, effects))
+      return false;
 
     auto concreteObject = [&](Term object) {
       const APInt *id = t.constant(object);
@@ -9287,6 +9324,9 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
+                          analysis::selfByteCopy(*sum.reduction)))
+      return false;
     // A preceding writer needs one frame proof per step. Inside the
     // selected loop each visit would need a fresh proof under its guard.
     // Keep the transition there before changing range-analysis caches.
@@ -9513,7 +9553,35 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
-    if (sum.element && !t.isFalse(body)) {
+    std::optional<memory::State> representative;
+    if (sum.reduction && !t.isFalse(body)) {
+      Term cell = enc.value(sum.reduction->getPointerOperand());
+      if (!t.constant(mem.object(cell)) || !t.constant(mem.offset(cell)))
+        return false;
+      Term initial = mem.load(st, cell, sum.element);
+      Term zero = t.bv(0, k.width()), entered = t.land(guard, t.ult(zero, trips));
+      SmallVector<Term, 2> startPhis;
+      for (PHINode &phi : header->phis())
+        startPhis.push_back(enc.value(phi.getIncomingValueForBlock(l->getLoopPreheader())));
+      Term delta, next;
+      memory::State probe = st;
+      mem.store(probe, cell, t.bv(0, initial.width()), sum.element);
+      if (!reductionStep(fi, l, sum, {entered, startPhis, probe, facts}, zero, delta))
+        return false;
+      Term x = enc.fresh(sum.element, "reduction.value");
+      mem.store(probe, cell, x, sum.element);
+      if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next) ||
+          !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta))))))
+        return false;
+      auto prefix = [&](Term n) {
+        return t.add(initial, t.mul(enc.resize(n, initial.width(), false), delta));
+      };
+      representative.emplace(st);
+      mem.store(*representative, cell, prefix(k), sum.element);
+      auto after = st;
+      mem.store(after, cell, prefix(trips), sum.element);
+      st = mem.ite(t.ult(zero, trips), after, st);
+    } else if (sum.element && !t.isFalse(body)) {
       if (sum.checkSpan) {
         unsigned bits = mem.pointerBits();
         APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, sum.stride));
@@ -9543,7 +9611,7 @@ private:
       // Keep exits from the prefix separate from this iteration's exit.
       SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
       frame.arrivals.erase(sum.exit);
-      frame.arrivals[header].push_back({body, first, st, inside});
+      frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
       summary = Summarising{k};
       size_t baseDepth = callStack.size();
@@ -9558,7 +9626,7 @@ private:
       frame.arrivals[sum.exit] = std::move(prefixExits);
       auto [stored, bits] = summary->stored;
       summary.reset();
-      if (stored) {
+      if (stored && !sum.reduction) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
         mem.summarise(st, start, sum.stride, sum.element,
                       enc.resize(remaining, ptrBits, false),
