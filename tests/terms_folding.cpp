@@ -133,6 +133,21 @@ int main() {
     }
   }
 
+  // Signed times unsigned must retain the sign even for the minimum
+  // signed value times an all-ones unsigned value, in either order.
+  for (unsigned w : {2u, 4u, 8u, 13u}) {
+    Term a = t.symbol("mixed_l" + std::to_string(w), s.mkBVSort(w));
+    Term b = t.symbol("mixed_r" + std::to_string(w), s.mkBVSort(w + 1));
+    for (unsigned n : {2 * w + 1, 32u, 64u}) {
+      Term x = t.sext(a, n - w), y = t.zext(b, n - w - 1);
+      auto native = s.mkBVMul(t.solverTerm(x), t.solverTerm(y));
+      for (Term actual : {t.mul(x, y), t.mul(y, x)}) {
+        auto same = s.mkEqual(t.solverTerm(actual), native);
+        assert(s.checkSatAssuming({s.mkNot(same)}) == camada::CheckResult::UNSAT);
+      }
+    }
+  }
+
   // The product contains a copy at bit zero and another at bit k.
   // Check truncation, gaps and overlap against the solver's multiplier.
   for (unsigned w : {3u, 8u, 17u, 64u, 129u}) {
