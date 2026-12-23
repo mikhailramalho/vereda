@@ -21,6 +21,3 @@ int main()
 
 // Imported from ESBMC regression/floats-regression/Double_div
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

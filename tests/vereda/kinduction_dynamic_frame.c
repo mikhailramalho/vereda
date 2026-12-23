@@ -1,7 +1,9 @@
-// RUN: -m32 --incremental-bmc --k-induction --max-k-step 1 --property-file %S/properties/unreach-call.prp
-// RUN: -m64 --incremental-bmc --k-induction --max-k-step 1 --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --incremental-bmc --k-induction --dump-smt-too --max-k-step 1 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --incremental-bmc --k-induction --dump-smt-too --max-k-step 1 --property-file %S/properties/unreach-call.prp
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Dumping requires the exact walk and keeps the step under test even
+// when a bounded reduction could already prove the final flag.
 // Both stores target the same cell. The checker needs the value selected
 // for each input, including the branch that overwrites the first store.
 extern int __VERIFIER_nondet_int(void);

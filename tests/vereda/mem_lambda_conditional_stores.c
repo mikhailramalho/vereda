@@ -1,8 +1,9 @@
-// RUN: -m32 --unwind 20001 --property unreach-call
-// RUN: -m64 --unwind 20001 --property unreach-call
-// EXPECT: ^VERIFICATION FAILED$
-// EXPECT: unwinding assertion loop 1
-// Stop at the second loop bound to measure construction without a large solve.
+// RUN: -m32 --max-k-step 1 --property unreach-call
+// RUN: -m64 --max-k-step 1 --property unreach-call
+// EXPECT: ^VERIFICATION SUCCESSFUL$
+// EXPECT: Summarised 2 array loop
+// Both loops have independent outputs. At index 19999 the second loop
+// either keeps both initial values or writes a correlated pair.
 
 extern short __VERIFIER_nondet_short(void);
 extern unsigned char __VERIFIER_nondet_uchar(void);
