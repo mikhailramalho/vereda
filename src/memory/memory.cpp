@@ -3578,7 +3578,7 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
 }
 
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
-                       Iteration iteration, ProvenanceWrites provenance) {
+                       Iteration iteration, ProvenanceWrites provenance, Touched touched) {
   st.predicateCounts.clear();
   invalidateSCForwarding(st, first);
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
@@ -3645,6 +3645,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     // Integer self-copies preserve the data but still write integer provenance.
     if (!needValue && provenance == ProvenanceWrites::All)
       return {in, {}};
+    if (!needValue && touched)
+      return {t.land(in, touched(n)), {}};
     auto [stored, v] = iteration(n);
     if (provenance == ProvenanceWrites::PreserveFirst && !needValue)
       in = t.land(in, t.lnot(t.eq(n, t.bv(0, ptrBits))));
