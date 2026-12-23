@@ -5,6 +5,8 @@
 #include "util/assert.h"
 #include "analysis/loops.h"
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/ConstantRange.h>
@@ -1138,6 +1140,180 @@ static bool objectOffsetOrbit(Loop &loop, DominatorTree &dt) {
   return false;
 }
 
+// A comparison in the update may choose which coordinate to advance.
+// Match the header terms, so branches, selects and fixed cells use the
+// same projections. The comparison only proposes a pair. Each observation
+// is computed afresh on both sides of the complete transition.
+static void addExtrema(encode::Terms &t, SmallVectorImpl<encode::Term> &pre,
+                       SmallVectorImpl<encode::Term> &post) {
+  using encode::Term;
+  if (pre.size() < 2)
+    return;
+  DenseMap<const void *, unsigned> index;
+  for (unsigned i = 0; i < pre.size(); ++i)
+    index.try_emplace(pre[i].id(), i);
+  struct Pair {
+    unsigned i, j;
+    bool sign;
+  };
+  SmallVector<Pair> pairs;
+  DenseSet<std::pair<unsigned, unsigned>> seen[2];
+  t.comparisons(post, [&](Term x, Term y, bool sign) {
+    auto a = index.find(x.id()), b = index.find(y.id());
+    if (a == index.end() || b == index.end() || a == b)
+      return;
+    auto [i, j] = std::minmax(a->second, b->second);
+    if (seen[sign].insert({i, j}).second)
+      pairs.push_back({i, j, sign});
+  });
+  for (auto [i, j, sign] : pairs) {
+    auto append = [&](SmallVectorImpl<Term> &state) {
+      Term a = state[i], b = state[j];
+      Term less = sign ? t.slt(a, b) : t.ult(a, b);
+      state.push_back(t.ite(less, a, b));
+      state.push_back(t.ite(less, b, a));
+    };
+    append(pre);
+    append(post);
+  }
+}
+
+bool rankAddressOrder(Loop &loop, Value *pointer, SmallVectorImpl<Instruction *> &order,
+                      function_ref<bool(Value *)> input) {
+  SmallVector<std::pair<Value *, bool>, 8> work{{pointer, false}};
+  SmallPtrSet<Value *, 8> seen;
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (ready) {
+      order.push_back(cast<Instruction>(v));
+      continue;
+    }
+    if (!seen.insert(v).second)
+      continue;
+    auto *i = dyn_cast<Instruction>(v);
+    if (!i || !loop.contains(i) || isa<PHINode>(i)) {
+      if (!input(v))
+        return false;
+      continue;
+    }
+    if (!isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BinaryOperator>(i))
+      return false;
+    work.emplace_back(i, true);
+    for (Value *operand : i->operands())
+      work.emplace_back(operand, false);
+  }
+  return true;
+}
+
+// A constant initial interval suggests two independent half-intervals.
+// Only a bound preserved by every continuing edge is a header invariant.
+// In particular, use the actual modular update to check for wraparound.
+static void indexBounds(Loop &loop, PHINode &phi, unsigned i, Transition &tr,
+                        encode::Terms &t, RankQuery query) {
+  using encode::Term;
+  if (!tr.pre[i].isBV())
+    return;
+  const APInt *lo = nullptr, *hi = nullptr;
+  for (unsigned j = 0; j < phi.getNumIncomingValues(); ++j) {
+    if (loop.contains(phi.getIncomingBlock(j)))
+      continue;
+    auto *c = dyn_cast<ConstantInt>(phi.getIncomingValue(j));
+    if (!c)
+      return;
+    const APInt &v = c->getValue();
+    if (!lo || v.slt(*lo))
+      lo = &v;
+    if (!hi || v.sgt(*hi))
+      hi = &v;
+  }
+  if (!lo)
+    return;
+  std::vector<APInt> unused;
+  for (bool lower : {true, false}) {
+    auto inside = [&](Term x) { return lower ? t.sle(t.bv(*lo), x) : t.sle(x, t.bv(*hi)); };
+    Term step = t.land(tr.next, inside(tr.pre[i]));
+    if (query(t.land(step, t.lnot(inside(tr.post[i]))), {}, unused))
+      tr.next = step;
+  }
+}
+
+// Read a static object's integer cells through addresses computed solely
+// from header coordinates. The same expression must be evaluated separately
+// at the two ends. A stale pre-address is not an observation of the successor.
+static void addIndexedCells(Loop &loop, Transition &tr, encode::Encoder &enc,
+                            memory::Memory &mem, SmallVectorImpl<encode::Term> &pre,
+                            SmallVectorImpl<encode::Term> &post, RankQuery query) {
+  using encode::Term;
+  auto &t = enc.terms();
+  DenseMap<PHINode *, unsigned> coordinates;
+  unsigned index = 0;
+  for (PHINode &phi : loop.getHeader()->phis()) {
+    if (phi.getType()->isIntegerTy())
+      coordinates[&phi] = index;
+    ++index;
+  }
+  if (coordinates.empty())
+    return;
+  SmallSetVector<PHINode *, 4> indices;
+  DenseSet<std::pair<const void *, const void *>> observed;
+  SaveAndRestore facts(enc.facts, encode::Encoder::Facts{});
+  mem.setContext(t.boolean(true));
+  auto observe = [&](LoadInst &load) {
+    auto *pointer = dyn_cast<GetElementPtrInst>(load.getPointerOperand());
+    if (!pointer || !load.getType()->isIntegerTy() || load.getType()->isIntegerTy(1))
+      return;
+    Value *root = addressBase(pointer);
+    auto *a = dyn_cast_or_null<AllocaInst>(root);
+    if (!a || !a->isStaticAlloca() || loop.contains(a) || !enc.bound(a))
+      return;
+    auto extent = a->getAllocationSize(mem.layout());
+    uint64_t bytes = mem.layout().getTypeStoreSize(load.getType()).getFixedValue();
+    if (!extent || extent->isScalable() || bytes > extent->getFixedValue())
+      return;
+    SmallVector<Instruction *> order;
+    SmallVector<PHINode *> inputs;
+    auto input = [&](Value *v) {
+      if (v == root || isa<ConstantInt>(v))
+        return true;
+      auto *phi = dyn_cast<PHINode>(v);
+      if (!phi || !coordinates.contains(phi))
+        return false;
+      inputs.push_back(phi);
+      return true;
+    };
+    if (!rankAddressOrder(loop, pointer, order, input) || inputs.empty())
+      return;
+    auto mark = enc.markBindings();
+    auto restore = scope_exit([&] { enc.restoreBindings(mark); });
+    auto read = [&](ArrayRef<Term> values, memory::State &state) {
+      for (auto *phi : inputs)
+        enc.bind(phi, values[coordinates.lookup(phi)]);
+      for (auto *i : order)
+        enc.encode(*i);
+      Term p = enc.value(pointer);
+      // An exiting step can move the index one past the object. Totalize
+      // the observation there without requiring any access in the program.
+      Term off = mem.offset(p);
+      Term valid = t.ule(off, t.bv(extent->getFixedValue() - bytes, off.width()));
+      Term safe = mem.ptr(mem.object(p), t.ite(valid, off, t.bv(0, off.width())));
+      Term value = mem.load(state, safe, load.getType());
+      return t.ite(valid, value, t.bv(0, value.width()));
+    };
+    Term before = read(tr.pre, tr.preMem), after = read(tr.post, tr.postMem);
+    if (before != after && observed.insert({before.id(), after.id()}).second) {
+      indices.insert(inputs.begin(), inputs.end());
+      pre.push_back(before);
+      post.push_back(after);
+    }
+  };
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &i : *bb)
+      if (auto *l = dyn_cast<LoadInst>(&i))
+        observe(*l);
+  for (PHINode *phi : indices)
+    indexBounds(loop, *phi, coordinates.lookup(phi), tr, t, query);
+}
+
 bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
              memory::Memory &mem,
              function_ref<bool(encode::Term, ArrayRef<encode::Term>, std::vector<APInt> &)>
@@ -1357,6 +1533,12 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
     return true;
   // A single alias can undo all memory progress. Check that obstruction
   // before synthesising over the independent symbolic indices.
-  return synthesise(t, tr.next, pre, post, unsatisfiable, byteBase != nullptr);
+  if (synthesise(t, tr.next, pre, post, unsatisfiable, byteBase != nullptr))
+    return true;
+  size_t initial = pre.size();
+  if (!prefix && !byteBase)
+    addIndexedCells(*loop, tr, enc, mem, pre, post, unsatisfiable);
+  addExtrema(t, pre, post);
+  return pre.size() != initial && synthesise(t, tr.next, pre, post, unsatisfiable, true);
 }
 } // namespace vereda::walker
