@@ -175,7 +175,54 @@ static void checkPointsTo() {
 }
 
 // Integer accesses must invalidate even partial and unaligned pointer slots.
+// The first two-byte access touches only the last byte of the first
+// pointer. The second pointer is outside every access.
+static void checkRanges(unsigned bits, unsigned count, unsigned step, bool read) {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string ir = R"(
+    @x = global i8 0
+    @y = global i8 0
+    define void @main() {
+      %obj = alloca [520 x i8], align 8
+      %tail = getelementptr i8, ptr %obj, i32 512
+      store ptr @x, ptr %obj
+      store ptr @y, ptr %tail
+  )";
+  for (unsigned i = 0; i < count; ++i) {
+    // Swap neighboring accesses to exercise insertions bridging two runs.
+    unsigned index = i % 2 ? i - 1 : i + 1 < count ? i + 1 : i;
+    auto p = "%p" + std::to_string(i);
+    ir += p + " = getelementptr i8, ptr %obj, i32 " +
+          std::to_string(bits / 8 - 1 + index * step) + "\n";
+    ir += (read ? "load i16, ptr " : "store i16 1, ptr ") + p + ", align 1\n";
+  }
+  ir += "%head = load ptr, ptr %obj\n%last = load ptr, ptr %tail\nret void\n}\n";
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  auto *entry = module->getFunction("main");
+  PointsTo pt(*entry);
+  assert(pt.valid());
+  auto *vars = entry->getValueSymbolTable();
+  bool precise = step <= 2 || count <= 64;
+  if (read) {
+    assert(pt.escaped(module->getNamedGlobal("x")));
+    assert(pt.escaped(module->getNamedGlobal("y")) == !precise);
+  } else {
+    assert(!pt.targets(vars->lookup("head")).complete);
+    auto tail = pt.targets(vars->lookup("last"));
+    assert(tail.complete == precise);
+    assert(is_contained(tail.objects, module->getNamedGlobal("y")));
+  }
+}
+
 static void checkBytes(unsigned bits) {
+  for (unsigned count : {63, 64, 65})
+    for (unsigned step : {1, 2, 3})
+      for (bool read : {false, true})
+        checkRanges(bits, count, step, read);
+
   LLVMContext context;
   SMDiagnostic error;
   auto module = parseAssemblyString(R"(
