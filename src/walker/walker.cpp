@@ -9149,7 +9149,52 @@ private:
     unsigned lanes = 0;
     Term start;
     unsigned bytes = 0;
+    bool reverse = false;
+    unsigned tail = 0;
   };
+
+  // In traversal order iteration k must finish cell k. It can dirty later
+  // cells arbitrarily as long as the final iteration finishes the tail.
+  bool proveFrontier(ArrayRef<Access> effects, Term guard, Term k, Term trips,
+                     Term start, uint64_t bytes, bool reverse, Tile &tile) {
+    unsigned bits = mem.pointerBits();
+    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+        bits > 64 || !mem.flatObject(start) ||
+        any_of(effects, [&](const Access &a) { return !a.store || a.bytes != bytes; }))
+      return false;
+    unsigned shift = Log2_64(bytes);
+    unsigned wide = std::max(bits, trips.width()) + 1;
+    Term count = enc.resize(trips, wide, false);
+    Term index = enc.resize(k, wide, false);
+    Term last = t.eq(t.add(index, t.bv(1, wide)), count);
+    Term obj = mem.object(start);
+    // Each extra cell needs a distinct store on the last iteration.
+    for (unsigned tail = 0; tail < effects.size(); ++tail) {
+      Term total = t.add(count, t.bv(tail, wide));
+      Term bad = t.land(guard, t.ugt(total, t.bv(uint64_t(1) << (bits - shift), wide)));
+      SmallVector<Term, 8> written(tail + 1, t.boolean(false));
+      for (auto &a : effects) {
+        Term off = mem.offset(a.address);
+        Term cell = enc.resize(t.extract(off, bits - 1, shift), wide, false);
+        Term ordinal = reverse ? t.sub(t.sub(total, t.bv(1, wide)), cell) : cell;
+        Term ok = t.land(t.eq(mem.object(a.address), obj),
+                         t.eq(t.extract(off, shift - 1, 0), t.bv(0, shift)));
+        ok = t.land(ok, t.land(t.ult(cell, total), t.lnot(t.ult(ordinal, index))));
+        bad = t.lor(bad, t.land(a.guard, t.lnot(ok)));
+        for (unsigned j = 0; j <= tail; ++j) {
+          Term match = t.eq(ordinal, t.add(index, t.bv(j, wide)));
+          written[j] = t.lor(written[j], t.land(a.guard, match));
+        }
+      }
+      for (unsigned j = 0; j <= tail; ++j)
+        bad = t.lor(bad, t.land(j ? t.land(guard, last) : guard, t.lnot(written[j])));
+      if (unreachable(bad)) {
+        tile = {1, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), reverse, tail};
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Infer a candidate from the constant offsets at iteration zero. These
   // samples do not have to be reachable. Prove the complete set of
@@ -9259,7 +9304,7 @@ private:
       // Each query checks reachability along the entire path so far.
       // Ask only if the chosen arm can give a concrete non-null object.
       Term offset = mem.offset(start);
-      if (!t.constant(offset))
+      if (!sum.descending && !t.constant(offset))
         return false;
       if (t.projectedChoice(obj, c, x, y)) {
         if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
@@ -9273,9 +9318,14 @@ private:
     }
     unsigned bits = mem.pointerBits();
     if (effects.size() > 1 && t.constant(lower)->isZero() &&
-        proveTile(effects, entry.guard, k, start,
-                  mem.layout().getTypeStoreSize(sum.element), tile))
+        ((!sum.descending && proveTile(effects, entry.guard, k, start,
+                                     mem.layout().getTypeStoreSize(sum.element), tile)) ||
+         (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
+          proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
+                        sum.descending, tile))))
       return true;
+    if (sum.descending)
+      return false;
     auto cell = [&](Term i) {
       Term n = enc.resize(t.sub(i, lower), bits, false);
       return mem.advance(start, t.mul(n, t.bv(sum.stride, bits)));
@@ -9781,6 +9831,9 @@ private:
             std::max(bits, trips.width() + Log2_32_Ceil(tile.lanes));
         Term total =
             t.mul(enc.resize(trips, wide, false), t.bv(tile.lanes, wide));
+        if (tile.tail)
+          total = t.ite(t.eq(total, t.bv(0, wide)), total,
+                        t.add(total, t.bv(tile.tail, wide)));
         Term period = t.bv(uint64_t(1) << periodBits, wide);
         Term count =
             enc.resize(t.ite(t.ult(total, period), total, period), bits, false);
@@ -9798,6 +9851,12 @@ private:
                 Term delta = t.sub(last, index);
                 index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
                                            wide - periodBits));
+              }
+              if (tile.reverse)
+                index = t.sub(t.sub(total, t.bv(1, wide)), index);
+              if (tile.tail) {
+                Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+                index = t.ite(t.ult(index, last), index, last);
               }
               Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
               iteration = t.extract(iteration, k.width() - 1, 0);

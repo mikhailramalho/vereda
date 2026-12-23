@@ -1,9 +1,9 @@
 // RUN: -m32 --unwind 14
 // RUN: -m64 --unwind 14
-// EXPECT-NOT: Summarised
+// EXPECT: ^\[INFO\] Summarised 1 array loop\(s\)$
 // EXPECT-NOT: unwinding assertion loop
 // EXPECT: ^VERIFICATION FAILED$
-// The write that escapes the frame occurs only on the last visit.
+// The helper writes the extra cell only on the last visit.
 extern void __VERIFIER_assert(int);
 unsigned a[13];
 __attribute__((noinline)) void update(unsigned *p, unsigned i) {
