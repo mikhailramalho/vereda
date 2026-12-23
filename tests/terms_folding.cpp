@@ -90,6 +90,46 @@ int main() {
     equiv("unequal", 16, -1, t.eq(l, r), s.mkEqual(t.solverTerm(l), t.solverTerm(r)));
   }
 
+  // A projection may follow 512 exits if each has a constant arm.
+  // Keep distinct high bytes so that the choice itself cannot disappear.
+  {
+    Term chain = t.bv(0x107, 32);
+    for (unsigned i = 1; i <= 513; ++i) {
+      Term g = t.symbol("leaf_chain_" + std::to_string(i), s.mkBoolSort());
+      Term arm = t.bv(((i + 1) << 8) | 7, 32);
+      chain = t.ite(g, arm, chain);
+      if (i == 32 || i == 33)
+        assert(t.isFalse(t.eq(chain, t.bv(0x178, 32))) == (i == 32));
+      if (i >= 512) {
+        Term slice = t.extract(chain, 7, 0);
+        assert((slice == t.bv(7, 8)) == (i == 512));
+        Term masked = t.bvand(chain, t.bv(0xff, 32));
+        assert((masked == t.bv(7, 32)) == (i == 512));
+      }
+    }
+  }
+  // Seven balanced levels have 127 choices. An extra distinct decision
+  // exceeds the comparison state budget, even though the tree is shallow.
+  {
+    unsigned id = 0;
+    auto tree = [&](auto &&self, unsigned depth) -> Term {
+      if (!depth) return t.bv(++id, 16);
+      Term first = self(self, depth - 1), second = self(self, depth - 1);
+      return t.ite(t.symbol("leaf_tree_" + std::to_string(++id), s.mkBoolSort()), first, second);
+    };
+    Term full = tree(tree, 7);
+    Term g = t.symbol("leaf_end", s.mkBoolSort()), end = t.bv(300, 16);
+    Term larger = t.ite(g, full, t.bv(256, 16));
+    Term cond, yes, no, mid = t.bv(100, 16);
+    assert(t.choice(t.ult(full, mid), cond, yes, no));
+    assert(!t.choice(t.ult(larger, mid), cond, yes, no));
+    assert(t.isFalse(t.eq(full, end)) && !t.isFalse(t.eq(larger, end)));
+    Term unknown = t.symbol("leaf_unknown", s.mkBVSort(16));
+    Term partial = t.ite(g, tree(tree, 2), unknown);
+    equiv("partial", 16, 300, t.ult(partial, end),
+          s.mkBVUlt(t.solverTerm(partial), t.solverTerm(end)));
+  }
+
   // Low slices of aligned operands and matching shift pairs.
   for (unsigned w : {8u, 17u, 32u, 64u, 129u}) {
     auto x = t.symbol("slice_x" + std::to_string(w), s.mkBVSort(w));

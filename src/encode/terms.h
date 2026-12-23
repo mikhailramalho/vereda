@@ -782,8 +782,9 @@ private:
   };
   std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
-  template <typename Project>
-  Ref constantProjection(const Node &root, Project project);
+  enum class ChoiceShape { Chain, Dag };
+  template <ChoiceShape shape, typename Visit>
+  Ref foldLeaves(const Ref &x, const Node &root, Visit visit);
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
