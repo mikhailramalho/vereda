@@ -63,10 +63,13 @@ int main() {
     check(t.lor(positive, arbitrary), cmp(CmpInst::FCMP_UNO, 0), -1);
     check(t.ite(arbitrary, positive, negative), cmp(CmpInst::FCMP_UNO, 0), 0);
     check(t.ite(arbitrary, positive, t.boolean(true)), cmp(CmpInst::FCMP_UNO, 0), -1);
-    // Every arm keeps its guard, so absorption cannot shorten the chain.
+    // Every arm keeps its guard, so absorption cannot shorten the chain, and
+    // the arms alternate between two intervals, so no conjunct is shared.
     Term deep = t.land(t.symbol("guard", (*solver)->mkBoolSort()), positive);
     for (unsigned i = 0; i < 40; ++i)
-      deep = t.lor(t.land(t.symbol("guard" + std::to_string(i), (*solver)->mkBoolSort()), positive), deep);
+      deep = t.lor(t.land(t.symbol("guard" + std::to_string(i), (*solver)->mkBoolSort()),
+                          i % 2 ? positive : negative),
+                   deep);
     check(deep, cmp(CmpInst::FCMP_UNO, 0), -1); // bounded fallback
 
     check(t.lor(positive, cmp(CmpInst::FCMP_UEQ, 0)), cmp(CmpInst::FCMP_UNO, 0), -1);
