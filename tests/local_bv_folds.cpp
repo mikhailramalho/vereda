@@ -21,6 +21,36 @@ int main() {
     assert(s.checkSatAssuming({s.mkNot(s.mkEqual(raw(folded), exact))}) ==
            camada::CheckResult::UNSAT);
   };
+  for (unsigned w : {1u, 4u, 8u}) {
+    Term x = t.symbol("div_x" + std::to_string(w), s.mkBVSort(w));
+    Term y = t.symbol("div_y" + std::to_string(w), s.mkBVSort(w));
+    Term a = t.sext(x, 8), b = t.sext(y, 8), u = t.zext(x, 8);
+    Term c = t.bv(3, w + 8), d = t.bv(4, w + 8);
+    same(t.sdiv(a, b), s.mkBVSDiv(raw(a), raw(b)));
+    same(t.srem(a, b), s.mkBVSRem(raw(a), raw(b)));
+    same(t.sdiv(a, c), s.mkBVSDiv(raw(a), raw(c)));
+    same(t.srem(a, c), s.mkBVSRem(raw(a), raw(c)));
+    same(t.udiv(u, c), s.mkBVUDiv(raw(u), raw(c)));
+    same(t.urem(u, c), s.mkBVURem(raw(u), raw(c)));
+    same(t.ashr(a, c), s.mkBVAshr(raw(a), raw(c)));
+    for (auto z : {t.shl(a, c), t.mul(a, d)})
+      same(t.ashr(z, c), s.mkBVAshr(raw(z), raw(c)));
+  }
+  {
+    Term a = t.symbol("path_x", s.mkBVSort(8)), b = t.symbol("path_y", s.mkBVSort(8));
+    auto bounds = [&](Term x) -> std::optional<Terms::Bounds> {
+      if (x == a)
+        return Terms::Bounds{0, 5, 0, 5};
+      if (x == b)
+        return Terms::Bounds{6, 20, 6, 20};
+      return std::nullopt;
+    };
+    assert(t.assuming(t.udiv(a, b), bounds) == t.bv(0, 8));
+    assert(t.assuming(t.urem(a, b), bounds) == a);
+    assert(t.assuming(t.sdiv(a, b), bounds) == t.udiv(a, b));
+    assert(t.assuming(t.srem(a, b), bounds) == t.urem(a, b));
+    assert(t.assuming(t.ashr(a, b), bounds) == t.lshr(a, b));
+  }
   Term g = t.symbol("guard", s.mkBoolSort());
   Term h = t.symbol("other_guard", s.mkBoolSort());
   Term j = t.symbol("third_guard", s.mkBoolSort());

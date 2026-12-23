@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <unordered_map>
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
@@ -167,7 +169,10 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   };
   struct HolderFrame {
     uint32_t invocation;
-    StringMap<Holder> bindings;
+    StringMap<uint64_t> objects;
+    // Keep only live names. Ordered names make the first eligible one
+    // the same lexical minimum as a full scan of the invocation.
+    std::unordered_map<uint64_t, std::map<std::string, Holder>> names;
   };
   std::vector<HolderFrame> holderStack;
   // The last value of each variable, by function, for the length of a VLA
@@ -180,12 +185,19 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   std::vector<const walker::Step *> ordered;
   for (const auto &step : trace)
     ordered.push_back(&step);
-  if (trace.clock)
-    std::stable_sort(ordered.begin(), ordered.end(), [&](const auto *a, const auto *b) {
-      const APInt *x = a->clock ? model.value(a->clock) : nullptr;
-      const APInt *y = b->clock ? model.value(b->clock) : nullptr;
+  if (trace.clock) {
+    using Timed = std::pair<const walker::Step *, const APInt *>;
+    std::vector<Timed> timed;
+    timed.reserve(ordered.size());
+    for (auto *step : ordered)
+      timed.emplace_back(step, step->clock ? model.value(step->clock) : nullptr);
+    std::stable_sort(timed.begin(), timed.end(), [](const Timed &a, const Timed &b) {
+      const APInt *x = a.second, *y = b.second;
       return x && y ? x->ult(*y) : !x && y;
     });
+    for (size_t i = 0; i < timed.size(); ++i)
+      ordered[i] = timed[i].first;
+  }
   unsigned violationThread = 0;
   for (const auto *entry : ordered) {
     const walker::Step &step = *entry;
@@ -238,7 +250,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
         return f.invocation == step.frame;
       });
       if (frame == holderStack.end())
-        holderStack.push_back({step.frame, {}});
+        holderStack.push_back({step.frame, {}, {}});
       else
         holderStack.erase(frame + 1, holderStack.end());
     }
@@ -323,8 +335,14 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     std::optional<std::string> holder;
     const APInt *pointerValue = nullptr;
     if (heapLocal) {
-      auto &holders = holderStack.back().bindings;
-      holders.erase(text);
+      auto &frame = holderStack.back();
+      if (auto binding = frame.objects.find(text); binding != frame.objects.end()) {
+        auto old = frame.names.find(binding->second);
+        old->second.erase(text.str());
+        if (old->second.empty())
+          frame.names.erase(old);
+        frame.objects.erase(binding);
+      }
       pointerValue = model.value(step.value);
       if (pointerValue && pointerValue->getBitWidth() > trace.pointerBits) {
         unsigned bits = trace.pointerBits;
@@ -333,15 +351,17 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
         uint64_t offset = pointerValue->extractBitsAsZExtValue(bits, 0);
         if (trace.isHeapObject(object) && !offset) {
           const DIType *target = ir::pointee(valueType);
-          for (const auto &entry : holders) {
-            const Holder &h = entry.second;
+          auto &holders = frame.names[object];
+          for (const auto &[name, h] : holders) {
             const ir::SourceLoc &at = *h.loc;
             if (h.value == *pointerValue && h.target == target &&
-                at.file == loc.file && at.line < loc.line &&
-                (!holder || entry.first() < *holder))
-              holder = entry.first().str();
+                at.file == loc.file && at.line < loc.line) {
+              holder = name;
+              break;
+            }
           }
-          holders.try_emplace(text, Holder{*pointerValue, target, &loc});
+          frame.objects.try_emplace(text, object);
+          holders.try_emplace(text.str(), Holder{*pointerValue, target, &loc});
         }
       }
     }

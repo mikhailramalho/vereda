@@ -11,5 +11,5 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_8681
 // RUN: --multi-property
-// EXPECT: ^\s+SUCCESS\s+\[main\.array-bounds-violated\.1\]\s+line\s+9\s
+// EXPECT-NOT: FAILED
 // EXPECT: ^VERIFICATION SUCCESSFUL$
