@@ -357,6 +357,8 @@ public:
   Ref bvor(const Ref &a, const Ref &b);
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
+  // Number of low bits proved zero on every path.
+  unsigned zeros(const Ref &e);
   // Count leading or trailing zero bits, returning the width for zero.
   Ref countZeros(const Ref &a, bool leading);
   Ref concat(const Ref &hi, const Ref &lo);
@@ -780,8 +782,9 @@ private:
   };
   std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
-  template <typename Project>
-  Ref constantProjection(const Node &root, Project project);
+  enum class ChoiceShape { Chain, Dag };
+  template <ChoiceShape shape, typename Visit>
+  Ref foldLeaves(const Ref &x, const Node &root, Visit visit);
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
@@ -1097,8 +1100,6 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static bool lookInto(KnownBudget &budget, bool ite, Known known) {
     return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
-  // How many low bits of e, a sum or product, are known to be zero.
-  unsigned zeros(const Ref &e);
   // Bits needed for every unsigned value of e, using only global ranges
   // and structural zero extensions. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);

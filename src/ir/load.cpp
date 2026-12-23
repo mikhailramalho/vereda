@@ -862,17 +862,20 @@ static void settleDerefChecks(Module &m) {
 // Preserve checks even when the result is unused or the operand is constant zero.
 // Clang's defined-zero builtins mask the poison result with a select, sometimes
 // after a cast (clzg/ctzg) or an add (ffs).
-static bool maskedCountZero(Value *root, Value *arg, unsigned budget) {
+// A shared add can occur on exponentially many paths. Its uses depend only
+// on the value and the original argument, so inspect them once per root.
+static bool maskedCountZero(Value *root, Value *arg) {
+  SmallPtrSet<Value *, 8> seen;
   SmallVector<Value *, 8> work{root};
   while (!work.empty()) {
     Value *v = work.pop_back_val();
-    if (!budget || v->use_empty())
+    if (v->use_empty())
       return false;
-    --budget;
     for (User *u : v->users()) {
       auto *op = dyn_cast<BinaryOperator>(u);
       if (isa<CastInst>(u) || (op && op->getOpcode() == Instruction::Add)) {
-        work.push_back(u);
+        if (seen.insert(u).second)
+          work.push_back(u);
         continue;
       }
       auto *sel = dyn_cast<SelectInst>(u);
@@ -908,7 +911,7 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
       Value *arg = c->getArgOperand(0);
       if (!arg->getType()->isIntegerTy() && !isa<FixedVectorType>(arg->getType()))
         continue;
-      if (maskedCountZero(c, arg, 32))
+      if (maskedCountZero(c, arg))
         continue;
       if (isKnownNonZero(arg, SimplifyQuery(m.getDataLayout(), &dt, nullptr, c,
                                            /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
@@ -1634,20 +1637,28 @@ static Function *keepSanitizerContinuations(Module &m) {
 // direct loads and stores. A call can therefore change it only by reaching
 // one of those stores. Use the reaching SSA value for overflow operands
 // across straight-line CFG edges. Other uses keep their original loads.
-static void forwardOverflowInputs(Function &f) {
-  DenseMap<GlobalVariable *, SmallPtrSet<Function *, 4>> writers;
+static void forwardOverflowInputs(Function &f, DominatorTree &dt) {
+  // Index only accesses to queried globals and calls that may change them.
+  // Indirect calls form a shared barrier for all globals.
+  using Events = SmallVector<Instruction *, 4>;
+  DenseMap<std::pair<BasicBlock *, GlobalVariable *>, Events> byBlock;
+  SmallPtrSet<GlobalVariable *, 8> indexed;
+  auto before = [](Instruction *a, Instruction *b) { return a->comesBefore(b); };
   auto eligible = [&](GlobalVariable *g) {
     if (!g || !g->hasInitializer() || !g->getValueType()->isIntegerTy() ||
         g->isThreadLocal() || g->isExternallyInitialized() || g->hasSection() ||
         g->getName().starts_with("__vereda_") ||
         !(g->hasLocalLinkage() || g->hasExternalLinkage()))
       return false;
-    if (writers.contains(g))
+    if (indexed.contains(g))
       return true;
     if (PointerMayBeCaptured(g, true))
       return false;
+    SmallVector<Instruction *, 8> events;
     SmallVector<Function *, 8> work;
     for (User *u : g->users()) {
+      if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == &f)
+        events.push_back(i);
       if (auto *l = dyn_cast<LoadInst>(u); l && l->isSimple() && l->getType() == g->getValueType())
         continue;
       auto *s = dyn_cast<StoreInst>(u);
@@ -1667,44 +1678,56 @@ static void forwardOverflowInputs(Function &f) {
         auto *c = dyn_cast<CallBase>(u.getUser());
         if (!c || !c->isCallee(&u))
           return false;
+        if (c->getFunction() == &f)
+          events.push_back(c);
         work.push_back(c->getFunction());
       }
     }
-    writers.try_emplace(g, std::move(seen));
+    indexed.insert(g);
+    for (Instruction *event : events)
+      byBlock[{event->getParent(), g}].push_back(event);
     return true;
   };
+  SmallVector<Use *, 8> inputs;
   for (Instruction &i : instructions(f)) {
-    auto *wo = dyn_cast<WithOverflowInst>(&i);
-    if (!wo)
-      continue;
-    for (Use &arg : wo->args()) {
-      auto *l = dyn_cast<LoadInst>(arg.get());
-      auto *g = l ? dyn_cast<GlobalVariable>(l->getPointerOperand()) : nullptr;
-      if (!eligible(g))
-        continue;
-      // Bound the local search even on unreachable CFG cycles.
-      auto it = l->getIterator();
-      for (unsigned budget = 32; budget; --budget) {
-        if (it == it->getParent()->begin()) {
-          BasicBlock *pred = it->getParent()->getSinglePredecessor();
-          if (!pred)
-            break;
-          it = pred->end();
-        }
-        Instruction &prev = *--it;
-        if (auto *c = dyn_cast<CallBase>(&prev);
-            c && (!c->getCalledFunction() || writers[g].contains(c->getCalledFunction())))
-          break;
-        if (auto *s = dyn_cast<StoreInst>(&prev); s && s->getPointerOperand() == g) {
-          if (!isa<UndefValue>(s->getValueOperand()))
-            arg.set(s->getValueOperand());
-          break;
-        }
-        if (auto *read = dyn_cast<LoadInst>(&prev); read && read->getPointerOperand() == g) {
-          arg.set(read);
-          break;
-        }
+    if (auto *c = dyn_cast<CallBase>(&i); c && !c->getCalledFunction())
+      byBlock[{i.getParent(), nullptr}].push_back(c);
+    if (auto *wo = dyn_cast<WithOverflowInst>(&i))
+      for (Use &arg : wo->args()) {
+        auto *l = dyn_cast<LoadInst>(arg.get());
+        if (l && dt.isReachableFromEntry(l->getParent()) &&
+            eligible(dyn_cast<GlobalVariable>(l->getPointerOperand())))
+          inputs.push_back(&arg);
       }
+  }
+  for (auto &entry : byBlock)
+    sort(entry.second, before);
+  for (Use *arg : inputs) {
+    auto *load = cast<LoadInst>(arg->get());
+    auto *g = cast<GlobalVariable>(load->getPointerOperand());
+    // A reachable chain of single predecessors cannot contain a cycle.
+    for (BasicBlock *b = load->getParent(); b; b = b->getSinglePredecessor()) {
+      auto last = [&](GlobalVariable *key) -> Instruction * {
+        auto pos = byBlock.find({b, key});
+        if (pos == byBlock.end())
+          return nullptr;
+        auto &events = pos->second;
+        auto it = b == load->getParent() ? llvm::lower_bound(events, load, before)
+                                         : events.end();
+        return it == events.begin() ? nullptr : *std::prev(it);
+      };
+      Instruction *prev = last(g);
+      if (Instruction *barrier = last(nullptr); barrier && (!prev || before(prev, barrier)))
+        break;
+      if (!prev)
+        continue;
+      if (auto *s = dyn_cast<StoreInst>(prev)) {
+        if (!isa<UndefValue>(s->getValueOperand()))
+          arg->set(s->getValueOperand());
+      } else if (isa<LoadInst>(prev)) {
+        arg->set(prev);
+      }
+      break;
     }
   }
 }
@@ -1809,10 +1832,10 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
           }
         }))
       continue;
-    if (forward)
-      forwardOverflowInputs(f);
-    LazyValueInfo lvi(&f, &ac);
     DominatorTree rangeDT(f);
+    if (forward)
+      forwardOverflowInputs(f, rangeDT);
+    LazyValueInfo lvi(&f, &ac);
     // LVI can lose a loop-invariant operand's entry constraint while solving
     // the cycle of an inner loop. Query its dominating contexts as well. The
     // operand must already be defined there; otherwise a phi from a later
@@ -2630,32 +2653,39 @@ static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
 
 // Disjoint allocations are harmless. Follow direct-call parameters too;
 // an untraceable pointer, including one made from an integer, may alias.
-static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &seen) {
+static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &safe,
+                           SmallPtrSetImpl<Value *> &active) {
   p = p->stripPointerCasts();
   if (p == object)
     return true;
   if (isa<GlobalVariable>(p) || isa<AllocaInst>(p))
     return false;
-  if (!seen.insert(p).second)
+  if (safe.contains(p))
+    return false;
+  if (!active.insert(p).second)
     return true;
-  auto may = [&](Value *v) {
-    SmallPtrSet<Value *, 16> path(seen.begin(), seen.end());
-    return mayWriteObject(v, object, path);
+  auto may = [&](Value *v) { return mayWriteObject(v, object, safe, active); };
+  auto inspect = [&] {
+    if (auto *gep = dyn_cast<GEPOperator>(p))
+      return may(gep->getPointerOperand());
+    if (auto *phi = dyn_cast<PHINode>(p))
+      return any_of(phi->incoming_values(), may);
+    if (auto *select = dyn_cast<SelectInst>(p))
+      return may(select->getTrueValue()) || may(select->getFalseValue());
+    auto *arg = dyn_cast<Argument>(p);
+    if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
+      return true;
+    return any_of(arg->getParent()->users(), [&](User *u) {
+      auto *call = dyn_cast<CallBase>(u);
+      return !call || call->getCalledOperand() != arg->getParent() ||
+             call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
+    });
   };
-  if (auto *gep = dyn_cast<GEPOperator>(p))
-    return may(gep->getPointerOperand());
-  if (auto *phi = dyn_cast<PHINode>(p))
-    return any_of(phi->incoming_values(), may);
-  if (auto *select = dyn_cast<SelectInst>(p))
-    return may(select->getTrueValue()) || may(select->getFalseValue());
-  auto *arg = dyn_cast<Argument>(p);
-  if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
-    return true;
-  return any_of(arg->getParent()->users(), [&](User *u) {
-    auto *call = dyn_cast<CallBase>(u);
-    return !call || call->getCalledOperand() != arg->getParent() ||
-           call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
-  });
+  bool alias = inspect();
+  active.erase(p);
+  if (!alias)
+    safe.insert(p);
+  return alias;
 }
 
 // SROA can select between two addresses of slots in the same allocation.
@@ -2776,6 +2806,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
   }
   // An address derived without using object (for example inttoptr, or a
   // loaded alias) is absent from its use graph. Check every writer as well.
+  SmallPtrSet<Value *, 16> safe, active;
   for (Function &f : *load.getModule())
     for (Instruction *writer : facts.writers(f)) {
       Instruction &i = *writer;
@@ -2792,11 +2823,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
       // than assuming the instruction set contains only the cases above.
       if (i.mayWriteToMemory() && !dest && !isa<CallBase>(i))
         return false;
-      if (dest && !visited.contains(dest)) {
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(dest, object, aliases))
-          return false;
-      }
+      if (dest && !visited.contains(dest) && mayWriteObject(dest, object, safe, active))
+        return false;
       auto *call = dyn_cast<CallBase>(&i);
       Function *callee = call ? calledFunction(*call) : nullptr;
       if (call && call->isInlineAsm())
@@ -2820,8 +2848,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
       for (Value *arg : call->args()) {
         if (!arg->getType()->isPointerTy() || visited.contains(arg))
           continue; // the address-use scan already checked visited arguments
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(arg, object, aliases))
+        if (mayWriteObject(arg, object, safe, active))
           return false;
       }
       // External code can name a visible global without receiving its
@@ -8032,7 +8059,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     lowerArrayGuards(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
-  // and writes using single-thread C assumptions. Locals still use mem2reg.
+  // and writes using single-thread C assumptions. Only private stack accesses may
+  // be combined. A captured alloca can be accessed by another thread.
   if (needsThreadModel(*module)) {
     for (Function &f : *module)
       for (Instruction &i : make_early_inc_range(instructions(f)))
@@ -8093,12 +8121,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     for (Function &f : *module) {
       if (f.isDeclaration())
         continue;
+      DenseMap<const AllocaInst *, bool> captured;
+      auto shared = [&](const Value *ptr) {
+        auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(ptr));
+        if (!a) return true;
+        auto [it, inserted] = captured.try_emplace(a);
+        if (inserted)
+          it->second = !isAllocaPromotable(a) && PointerMayBeCaptured(a, true);
+        return it->second;
+      };
       for (Instruction &i : instructions(f)) {
-        if (auto *l = dyn_cast<LoadInst>(&i);
-            l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
+        if (auto *l = dyn_cast<LoadInst>(&i); l && shared(l->getPointerOperand()))
           l->setVolatile(true);
-        if (auto *s = dyn_cast<StoreInst>(&i);
-            s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
+        if (auto *s = dyn_cast<StoreInst>(&i); s && shared(s->getPointerOperand()))
           s->setVolatile(true);
         bool atomic = isa<FenceInst>(i);
         if (auto *a = dyn_cast<AtomicRMWInst>(&i))

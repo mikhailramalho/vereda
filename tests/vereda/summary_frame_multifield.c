@@ -1,6 +1,6 @@
-// RUN: --unwind 9
+// RUN: --unwind 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT-NOT: Summarised
+// EXPECT: Summarised 1 array loop
 extern void __VERIFIER_assert(int);
 struct entry { unsigned offset, size; } entries[8];
 int main(void) {

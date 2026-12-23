@@ -241,6 +241,50 @@ static void globalCellRelations() {
     return c.terms.size() == 2 && isa<GlobalVariable>(c.terms[0].first) &&
            isa<GlobalVariable>(c.terms[1].first);
   }));
+  // Nine cells in total, but only the two i32 cells can be paired.
+  auto widths = parse(R"(
+@x = global i32 0
+@y = global i32 0
+@a = global i8 0
+@b = global i16 0
+@c = global i24 0
+@d = global i40 0
+@e = global i48 0
+@f = global i56 0
+@g = global i64 0
+define void @main() {
+entry:
+  br label %head
+head:
+  store i32 2, ptr @x
+  store i32 2, ptr @y
+  store i8 2, ptr @a
+  store i16 2, ptr @b
+  store i24 2, ptr @c
+  store i40 2, ptr @d
+  store i48 2, ptr @e
+  store i56 2, ptr @f
+  store i64 2, ptr @g
+  br label %head
+}
+)");
+  checkCellRelations(reachableCandidates(*widths->getFunction("main"), true), "head", 5, 2);
+  // Dead carried values cannot consume the two live registers' budget.
+  std::string carried = "define void @main() { entry: br label %head\nhead:\n";
+  for (unsigned n = 0; n < 9; ++n)
+    carried += "%p" + std::to_string(n) + " = phi i32 [0, %entry], [2, %head]\n";
+  carried += R"(
+  %ok0 = icmp ule i32 %p0, 2
+  %ok1 = icmp ule i32 %p1, 2
+  %more = and i1 %ok0, %ok1
+  br i1 %more, label %head, label %exit
+exit:
+  ret void
+}
+)";
+  auto registers = parse(carried);
+  auto claims = described(reachableCandidates(*registers->getFunction("main"), true));
+  assert(is_contained(claims, std::string("%p0 + -2*%p1 in [0,3)")));
   auto mixed = parse(R"(
 @g = global i32 0
 define void @main() {
@@ -310,6 +354,31 @@ exit:
     }
   }
   assert(mixedUsed);
+}
+
+// Mixed-width pairs that share no update must not consume the search
+// before the final narrow and wide registers are compared.
+static void sparseRegisterUpdates() {
+  std::string ir = "define void @main() { entry: br label %head\nhead:\n";
+  for (unsigned n = 0; n < 96; ++n) {
+    std::string ty = n % 2 ? "i16" : "i32";
+    ir += "%x" + std::to_string(n) + " = phi " + ty + " [0, %entry], [1, %body]\n";
+  }
+  ir += R"(
+  %byte = phi i8 [0, %entry], [%low, %body]
+  %word = phi i32 [0, %entry], [%next, %body]
+  br label %body
+body:
+  %next = call i32 @__VERIFIER_nondet_uint()
+  %low = trunc i32 %next to i8
+  br label %head
+}
+)";
+  auto module = parse(ir);
+  auto cs = reachableCandidates(*module->getFunction("main"), true);
+  assert(any_of(cs, [](const Candidate &c) {
+    return c.witness && c.witness->origin == "register update field 0";
+  }));
 }
 
 static void nestedCellRelations() {
@@ -1144,7 +1213,41 @@ static void wideSwitchClosure() {
   check(8192, 2, false, -1);
 }
 
+static void sharedRelation() {
+  // Repeated uses double the coefficient, not the number of operands in
+  // the final candidate. The shared phi also appears with opposite sign.
+  std::string body = R"(
+define void @f(i32 %n) {
+entry:
+  br label %header
+header:
+  %v0 = phi i32 [0, %entry], [%next, %header]
+)";
+  for (int i = 1; i <= 20; ++i) {
+    auto in = "%v" + std::to_string(i - 1);
+    body += "  %v" + std::to_string(i) + " = add i32 " + in + ", " + in + "\n";
+  }
+  auto m = parse(body + R"(
+  %diff = sub i32 %v20, %v0
+  %cond = icmp sgt i32 %diff, %n
+  %next = add i32 %v0, 1
+  br i1 %cond, label %header, label %exit
+exit:
+  ret void
+}
+)");
+  auto &header = *m->getFunction("f")->getEntryBlock().getSingleSuccessor();
+  auto rows = relationalCandidates(header);
+  assert(any_of(rows, [&](const Candidate &c) {
+    return c.terms.size() == 2 && c.terms[0].first == &header.front() &&
+           c.terms[0].second == (1u << 20) - 1 &&
+           c.terms[1].first == header.getParent()->getArg(0) &&
+           c.terms[1].second.isAllOnes();
+  }));
+}
+
 int main() {
+  sharedRelation();
   wideSwitchClosure();
   octagons();
   affineHulls();
@@ -1157,6 +1260,7 @@ int main() {
   affinePropertyRelevance();
   nestedCellRelations();
   globalCellRelations();
+  sparseRegisterUpdates();
   descriptionText();
   conditionalCounterBounds();
   unsignedCountBounds();

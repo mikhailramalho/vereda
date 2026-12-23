@@ -499,6 +499,7 @@ struct BMCState {
   vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
   vereda::analysis::WitnessRanges witnessRanges;
+  bool abstractBaseProof = false;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
@@ -606,13 +607,43 @@ static vereda::analysis::WitnessDeclarations witnessDeclarations() {
   return {};
 }
 
+// A satisfiable arrival in an independent prefix establishes reachability
+// without solving the suffix after a header. Failure gives no evidence.
+static std::unique_ptr<BMCState> witnessPrefix(Function &fn) {
+  try {
+    auto created = vereda::solver::create(solverKind, true);
+    if (!created) {
+      consumeError(created.takeError());
+      return {};
+    }
+    auto state = std::make_unique<BMCState>(std::move(*created), fn);
+    vereda::walker::Options options;
+    options.unwind = 1;
+    options.property = Property::UnreachCall;
+    options.forceMallocSuccess = forceMallocSuccess;
+    options.showIterations = false;
+    options.pragmaBounds = false;
+    options.summarise = false;
+    options.reachedHeaders = &state->reachedHeaders;
+    if (Error e = vereda::walker::walk(fn, options, *state->encoder, *state->memory,
+                                       state->checks, state->trace)) {
+      consumeError(std::move(e));
+      return {};
+    }
+    state->observeOutputs();
+    return state;
+  } catch (const vereda::Unsupported &) {
+    return {};
+  }
+}
+
 static std::vector<vereda::witness::LoopInvariant>
 scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
                  const vereda::ir::WitnessBits &bits) {
   if (facts.empty())
     return {};
   auto declarations = witnessDeclarations();
-  vereda::analysis::LoopCache cache;
+  vereda::analysis::SourceInvariantCache cache;
   std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
   for (const auto &[header, global, value] : facts) {
     vereda::analysis::Candidate candidate{
@@ -627,32 +658,15 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
   // Use a fresh base prefix only for arrival evidence. Failure to obtain
   // evidence omits the annotation without changing the static verdict.
   try {
-    auto created = vereda::solver::create(solverKind, true);
-    if (!created) {
-      consumeError(created.takeError());
+    auto state = witnessPrefix(fn);
+    if (!state)
       return {};
-    }
-    BMCState state(std::move(*created), fn);
-    vereda::walker::Options options;
-    options.unwind = 1;
-    options.property = Property::UnreachCall;
-    options.forceMallocSuccess = forceMallocSuccess;
-    options.showIterations = false;
-    options.pragmaBounds = false;
-    options.summarise = false;
-    options.reachedHeaders = &state.reachedHeaders;
-    if (Error e = vereda::walker::walk(fn, options, *state.encoder, *state.memory,
-                                       state.checks, state.trace)) {
-      consumeError(std::move(e));
-      return {};
-    }
-    state.observeOutputs();
     std::vector<vereda::witness::LoopInvariant> result;
     std::map<const BasicBlock *, bool> reached;
     for (auto &[header, invariant] : mapped) {
       auto [it, inserted] = reached.try_emplace(header);
       if (inserted)
-        it->second = state.reachedHeader(header);
+        it->second = state->reachedHeader(header);
       if (it->second)
         result.push_back(std::move(invariant));
     }
@@ -2271,6 +2285,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // send an abstract model to the witness or reuse it at a later bound.
   auto decideBase = [&] {
     using vereda::solver::Verdict;
+    state->abstractBaseProof = false;
     std::optional<Verdict> trial;
     if (terms.hasAbstractFloatingPoint()) {
       auto attempt = [&] {
@@ -2286,6 +2301,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     if (trial) {
       if (trial->kind == Verdict::Safe ||
           (trial->kind == Verdict::Violated && trial->check->boundCut)) {
+        state->abstractBaseProof = true;
         info() << "Base FP abstraction proved safety checks\n";
         return std::move(*trial);
       }
@@ -3970,14 +3986,22 @@ static int run(int argc, char **argv) {
             witnessReplays.push_back(std::move(replay));
         }
         auto declarationEvidence = witnessDeclarations();
-        vereda::analysis::LoopCache cache;
+        vereda::analysis::SourceInvariantCache cache;
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
+        // The base may have proved safety without solving exact FP equations.
+        // Obtain positive evidence from a fresh, exact prefix first. It can
+        // miss a later visit, so retain the full query as a fallback.
+        std::optional<std::unique_ptr<BMCState>> prefix;
         auto reached = [&](const BasicBlock *header) {
           auto it = witnessReached.find(header);
-          if (it == witnessReached.end())
-            it = witnessReached.emplace(header, retained->reachedHeader(header)).first;
+          if (it == witnessReached.end()) {
+            if (retained->abstractBaseProof && !prefix)
+              prefix = witnessPrefix(*fn);
+            bool early = prefix && *prefix && (*prefix)->reachedHeader(header);
+            it = witnessReached.emplace(header, early || retained->reachedHeader(header)).first;
+          }
           return it->second;
         };
         auto emit = [&](const auto &candidate) {
@@ -4007,24 +4031,27 @@ static int run(int argc, char **argv) {
           collect(cs);
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
+        using SourcePoint = std::tuple<std::string, unsigned, unsigned>;
+        DenseMap<Function *, std::map<SourcePoint, unsigned>> locations;
         for (const auto &source : sourceCongruences) {
           auto *header = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(source.header));
           if (!header)
             continue;
-          auto &loops = cache.get(*header->getParent()).loops;
+          auto &loops = cache.loops.get(*header->getParent()).loops;
           auto *loop = loops.getLoopFor(header);
           if (!loop || loop->getHeader() != header || !loop->getStartLoc())
             continue;
           auto loc = vereda::ir::location(loop->getStartLoc(), header->getParent()->getName());
-          auto ordered = loops.getLoopsInPreorder();
-          bool unique = count_if(ordered, [&](Loop *other) {
-            auto point = other->getStartLoc();
-            if (!point || point.getInlinedAt())
-              return false;
-            auto candidate = vereda::ir::location(point, header->getParent()->getName());
-            return candidate.file == source.location.file &&
-                   candidate.line == source.location.line && candidate.col == source.location.col;
-          }) == 1;
+          auto [it, fresh] = locations.try_emplace(header->getParent());
+          if (fresh)
+            for (Loop *other : loops.getLoopsInPreorder()) {
+              auto point = other->getStartLoc();
+              if (!point || point.getInlinedAt())
+                continue;
+              auto at = vereda::ir::location(point, header->getParent()->getName());
+              ++it->second[{at.file, at.line, at.col}];
+            }
+          bool unique = it->second[{loc.file, loc.line, loc.col}] == 1;
           if (loc.file == source.location.file && loc.line == source.location.line &&
               loc.col == source.location.col && loc.function == source.location.function &&
               !loop->getStartLoc().getInlinedAt() && unique && reached(header))

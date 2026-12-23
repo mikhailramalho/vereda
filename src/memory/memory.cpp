@@ -3210,13 +3210,11 @@ void Memory::flushObject(State &st, uint64_t o) {
       }
       SMTSortRef indexSort = byOffset ? s.mkBVSort(ptrBits - shift) : pointerSort();
       unsigned idxWidth = byOffset ? ptrBits - shift : ptrBits;
-      std::vector<Run> otherRuns;
+      // Each boundary costs one comparison and one choice per symbolic
+      // read. Count the final transition back to the default as well.
+      uint64_t boundaries = runs.size() - 1 + (runs.back().val != dom);
       uint64_t otherElems = numElems - domCount;
-      for (const Run &r : runs)
-        if (r.val != dom)
-          otherRuns.push_back(r);
       Term data;
-      constexpr size_t MaxLambdaRuns = 8;
       constexpr uint64_t MinLambdaElems = 8;
       encode::Terms::Def compact;
       if (byOffset && elemBytes <= 8 && numElems >= MinLambdaElems && domCount != numElems)
@@ -3230,32 +3228,38 @@ void Memory::flushObject(State &st, uint64_t o) {
             [this, compact = std::move(compact), dom, numElems](const Term &j) {
               return t.ite(t.ult(j, t.bv(APInt(j.width(), numElems))), compact(j), dom);
             });
-      } else if (!otherRuns.empty() && otherRuns.size() <= MaxLambdaRuns &&
-          otherElems >= MinLambdaElems && otherElems >= 2 * otherRuns.size()) {
+      } else if (otherElems && 2 * boundaries <= otherElems) {
+        // The sorted runs cover the entire table. Extend the last one
+        // indefinitely if it is the default, or append a default leaf.
+        if (runs.back().val != dom)
+          runs.push_back({numElems, numElems, dom});
         data = t.lambda(
             s.mkArraySort(indexSort, s.mkBVSort(8u << shift)),
             "flush#" + std::to_string(fresh++),
-            [this, byOffset, idxWidth, dom, otherRuns = std::move(otherRuns)](const Term &j) {
+            [this, byOffset, idxWidth, runs = std::move(runs)](const Term &j) {
               Term off = byOffset ? j : offset(j);
-              Term r = dom;
-              for (const Run &run : otherRuns) {
-                Term in;
-                if (run.lo + 1 == run.hi)
-                  in = t.eq(off, t.bv(APInt(idxWidth, run.lo)));
-                else if (run.lo == 0)
-                  in = t.ult(off, t.bv(APInt(idxWidth, run.hi)));
-                else
-                  in = t.land(t.uge(off, t.bv(APInt(idxWidth, run.lo))),
-                              t.ult(off, t.bv(APInt(idxWidth, run.hi))));
-                r = t.ite(in, run.val, r);
-              }
-              return r;
+              auto lookup = [&](auto &&self, size_t lo, size_t hi) -> Term {
+                if (hi - lo == 1)
+                  return runs[lo].val;
+                size_t mid = lo + (hi - lo) / 2;
+                Term left = t.ult(off, t.bv(APInt(idxWidth, runs[mid].lo)));
+                if (t.isTrue(left))
+                  return self(self, lo, mid);
+                if (t.isFalse(left))
+                  return self(self, mid, hi);
+                Term lower = self(self, lo, mid);
+                return t.ite(left, lower, self(self, mid, hi));
+              };
+              return lookup(lookup, 0, runs.size());
             });
       } else {
         data = t.constArray(indexSort, dom);
-        for (const Run &r : otherRuns)
+        for (const Run &r : runs) {
+          if (r.val == dom)
+            continue;
           for (uint64_t e = r.lo; e < r.hi; ++e)
             data = t.store(data, byOffset ? t.bv(APInt(idxWidth, e)) : ptr({o, e << shift}), r.val);
+        }
       }
       Term prov = t.bv(IntProvenance, ObjBits);
       if (!shift) {
