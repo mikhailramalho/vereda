@@ -2270,6 +2270,12 @@ Ref Terms::shl(const Ref &a0, const Ref &b0) {
     unsigned w = a.width();
     if (cb->uge(w)) return bv(0, w);
     const Node *n = node(a);
+    // Both right shifts retain exactly the same bits after the matching
+    // left shift discards their fill.
+    if (n && (n->op == Op::LShr || n->op == Op::AShr) && n->b == b) {
+      unsigned k = cb->getZExtValue();
+      return concat(extract(n->a, w - 1, k), bv(0, k));
+    }
     const APInt *c1 = n && n->op == Op::Shl ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::Shl, a, b});
     b = bv(*c1 + *cb);
@@ -2605,8 +2611,45 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
     return nh->a;
   // x[h:m+1] ++ x[m:l] is x[h:l]: bytes read back from one stored value.
   if (nh && nl && nh->op == Op::Extract && nl->op == Op::Extract &&
-      nh->a == nl->a && nh->y == nl->x + 1)
-    return extract(nh->a, nh->x, nl->y);
+      nh->y == nl->x + 1) {
+    if (nh->a == nl->a)
+      return extract(nh->a, nh->x, nl->y);
+    // A low slice may have dropped an aligned operand. Reassemble the
+    // original word when that same projection explains the lower piece,
+    // so loading a stored base + offset still cancels the base.
+    const Node *n = node(nh->a);
+    if (n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::BVOr ||
+              n->op == Op::BVXor || n->op == Op::BVAnd)) {
+      Ref source = nh->a, result;
+      unsigned high = nl->x, low = nl->y;
+      if (sliceStep(*n, source, high, low, result, false) && source == nl->a)
+        return extract(nh->a, nh->x, nl->y);
+    }
+  }
+  // Preserve object/offset boundaries used by the pointer decoder.
+  auto pointer = [](const Ref &a, const Ref &b) {
+    return a.width() == 32 && (b.width() == 32 || b.width() == 64);
+  };
+  if (!pointer(hi, lo)) {
+    if (ch && ch->isZero() && nl && nl->op == Op::ZExt)
+      return zext(nl->a, nl->x + hi.width());
+    // Only merge a neighbouring pair when doing so removes a node. Do
+    // not rotate arbitrary concatenations or recurse along a deep spine.
+    auto adjacent = [&](const Ref &a, const Ref &b) -> Ref {
+      if (constant(a) && constant(b)) return bv(constant(a)->concat(*constant(b)));
+      const Node *x = node(a), *y = node(b);
+      if (x && y && x->op == Op::Extract && y->op == Op::Extract &&
+          x->a == y->a && x->y == y->x + 1)
+        return extract(x->a, x->x, y->y);
+      return {};
+    };
+    if (nh && nh->op == Op::Concat && !pointer(nh->a, nh->b))
+      if (Ref low = adjacent(nh->b, lo))
+        return make({Op::Concat, nh->a, low});
+    if (nl && nl->op == Op::Concat && !pointer(nl->a, nl->b))
+      if (Ref high = adjacent(hi, nl->a))
+        return make({Op::Concat, high, nl->b});
+  }
   return make({Op::Concat, hi, lo});
 }
 
@@ -2617,10 +2660,52 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
                       Ref &result, bool constants) {
   unsigned shift = 0;
   Ref base = n.a;
+  // A low slice ignores any operand divisible by 2^(hi+1). For
+  // subtraction only the subtrahend can be dropped. zeros walks its
+  // own iterative worklist and never extracts terms.
   switch (n.op) {
+  case Op::BVNot:
+    if (hi < zeros(n.a))
+      result = bv(APInt::getAllOnes(hi - lo + 1));
+    return false;
+  case Op::Sub:
+  case Op::Add:
   case Op::BVAnd:
   case Op::BVOr:
   case Op::BVXor: {
+    if (n.op != Op::BVAnd) {
+      if (hi < zeros(n.b)) {
+        e = n.a;
+        return true;
+      }
+      if (n.op != Op::Sub && hi < zeros(n.a)) {
+        e = n.b;
+        return true;
+      }
+    }
+    // For AND a zero operand is covered by zeros(e). An inverted
+    // aligned value instead leaves the other operand unchanged.
+    if (n.op == Op::BVAnd) {
+      auto ones = [&](const Ref &v) {
+        const Node *x = node(v);
+        return x && x->op == Op::BVNot && hi < zeros(x->a);
+      };
+      if (ones(n.a)) {
+        e = n.b;
+        return true;
+      }
+      if (ones(n.b)) {
+        e = n.a;
+        return true;
+      }
+    }
+    if (n.op == Op::Add) return false;
+    if (n.op == Op::Sub) {
+      // Low address bits are the negative displacement modulo 2^(hi+1).
+      if (const APInt *c = constant(n.b); c && hi < zeros(n.a))
+        result = bv((-*c).extractBits(hi - lo + 1, lo));
+      return false;
+    }
     const APInt *mask = constant(n.b);
     if (!mask) {
       mask = constant(n.a);
@@ -2814,22 +2899,6 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         if (Ref x = extractConst(n->b, hi, lo))
           if (Ref y = extractConst(n->c, hi, lo))
             return ite(n->a, x, y);
-        break;
-      }
-      case Op::Add:
-      case Op::Sub: {
-        Ref base = n->a;
-        const APInt *c = constant(n->b);
-        bool subtract = n->op == Op::Sub;
-        if (!c && !subtract) {
-          base = n->b;
-          c = constant(n->a);
-        }
-        // Low address bits are exactly the displacement modulo 2^(hi+1).
-        if (c && hi < zeros(base)) {
-          APInt offset = subtract ? -*c : *c;
-          return bv(offset.extractBits(hi - lo + 1, lo));
-        }
         break;
       }
       default: {
