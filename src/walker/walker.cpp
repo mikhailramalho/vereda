@@ -4065,6 +4065,8 @@ public:
   // The arrivals already captured their roots and graph predicates. Build
   // one fixpoint after the walk, and replace it when the bound advances.
   void finishLeaks() {
+    if (mem.leakWordsMissed)
+      missed("a heap block of unknown size whose pointers cannot be listed at an exit");
     if (leakGuards.empty())
       return;
     // The deferred exit graph appears only positively in violation
@@ -17631,8 +17633,10 @@ private:
   // A check the walk cannot make exactly, where it would count: the run
   // ends UNKNOWN unless a check fails (Options::incomplete).
   void unchecked(const std::string &why) {
-    if (!accessChecked())
-      return;
+    if (accessChecked())
+      missed(why);
+  }
+  void missed(const std::string &why) {
     if (!opts.incomplete)
       throw Unsupported(why);
     if (opts.incomplete->empty())

@@ -583,6 +583,9 @@ public:
   bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
                   llvm::ArrayRef<encode::Term> roots,
                   llvm::ArrayRef<encode::Term> stackRoots);
+  // Whether some leak graph has more edges than memory holds: a leak it
+  // shows is real, but its absence proves nothing.
+  bool leakWordsMissed = false;
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
   // ExistsLeak is only for a positive query with fresh existential

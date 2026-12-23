@@ -647,5 +647,13 @@
     "replacement": "t.land(fits, same)",
     "test": "tests/vereda/leak_integer_masked_false.c",
     "baseline": "FAILED"
+  },
+  {
+    "name": "leak-words-missed",
+    "file": "src/memory/memory.cpp",
+    "anchor": "leakWordsMissed = true;",
+    "replacement": "(void)0;",
+    "test": "tests/vereda/leak_bytes_heap_fill_unknown.c",
+    "baseline": "UNKNOWN"
   }
 ]

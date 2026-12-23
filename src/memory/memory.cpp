@@ -2546,8 +2546,7 @@ bool Memory::provenanceOffsets(Term array, uint64_t o, SmallVectorImpl<Term> &of
       pending.push_back({below, at.object, at.moved});
       pending.push_back({value, at.object, at.moved});
     } else if (Term fill = t.filledWith(at.array)) {
-      const APInt *id = t.constant(fill);
-      if (!id || fill == t.bv(AddressProvenance, ObjBits) || !provenanceTag(id->getZExtValue()))
+      if (!offHeap(fill))
         return false;
     } else if (auto it = provBelow.find(at.array.id()); it != provBelow.end()) {
       auto follow = [&](const ProvEdge &edge) {
@@ -2653,6 +2652,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           if (x < objects.size() && objects[x].kind == Kind::Heap)
             targets.push_back(x);
       }
+      auto summary = std::move(edges);
       edges.clear();
       uint64_t n = ptrBits / 8;
       DenseSet<uint64_t> seen;
@@ -2752,9 +2752,16 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         });
         for (Term off : offsets)
           scan(off);
+      } else if (!size) {
+        // The words cannot be listed. An edge wherever any byte may belong
+        // to an address leaves every leak found real, but proves nothing.
+        leakWordsMissed = true;
+        Term any = converted ? summary.lookup(uint32_t(AddressProvenance)) : t.boolean(false);
+        for (uint64_t x : targets) {
+          Term cond = summary.lookup(x);
+          edges[x] = cond ? t.lor(cond, any) : any;
+        }
       } else {
-        if (!size)
-          throw Unsupported("memtrack symbolic extent with opaque provenance");
         for (uint64_t off = 0; n <= size->getZExtValue() - off; off += step)
           scan(t.bv(off, ptrBits));
       }
