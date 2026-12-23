@@ -4293,6 +4293,7 @@ public:
     if (opts.induction)
       opts.induction = bound;
     truncatedInner = false;
+    retryFrame = false;
     if (!stopped) {
       entry(f);
       finalizeStopped();
@@ -4378,7 +4379,7 @@ private:
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
     return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
-           !stopped && !truncatedInner && !t.isFalse(guard);
+           !stopped && !truncatedInner && !retryFrame && !t.isFalse(guard);
   }
 
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
@@ -9873,6 +9874,12 @@ private:
       if (limit && be >= limit && sum.finalValues.empty()) {
         if (deferredNondet)
           *deferredNondet = sum.nondet;
+        // A frame or span proof needs the original entry. A checkpoint
+        // inside this loop would permanently bypass that proof, even once
+        // the growing bound covers the entire nested transition.
+        if (incremental && (sum.proveFrame || sum.checkSpan) && !pragma &&
+            set == opts.loopBounds.end() && opts.nextBound && opts.nextBound(limit) > limit)
+          retryFrame = true;
         return false;
       }
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
@@ -14092,7 +14099,16 @@ private:
       if (probe && probe->partial &&
           (probe->inputs.empty() || probe->inputs.front().first != &c))
         probe = nullptr;
-      if (probe && !probe->value) {
+      if (probe && probe->fpInputs) {
+        auto &inputs = *probe->fpInputs;
+        auto *type = c.getType();
+        if (inputs.empty() || !type->isFloatingPointTy() ||
+            inputs.front().getBitWidth() != type->getPrimitiveSizeInBits())
+          throw Unsupported("floating replay left its proposed path");
+        APFloat value(type->getFltSemantics(), inputs.front());
+        v = enc.value(ConstantFP::get(c.getContext(), value));
+        inputs = inputs.drop_front();
+      } else if (probe && !probe->value) {
         auto &inputs = probe->inputs;
         if (inputs.empty() || inputs.front().first != &c)
           throw Unsupported("input replay left its proposed path");
@@ -14138,8 +14154,10 @@ private:
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
       // without the "...", but returns the same type.
-      if (!opts.induction && opts.witness && c.getType() == callee->getReturnType())
-        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v);
+      bool floating = c.getType()->isFloatingPointTy();
+      if (!opts.induction && (opts.witness || (floating && opts.traceFloatInputs)) &&
+          c.getType() == callee->getReturnType())
+        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v, false, 0, nullptr, {}, floating);
       return guard;
     }
     if (name == "__VERIFIER_assume") {
@@ -17391,7 +17409,7 @@ private:
     auto [it, inserted] = nondetSites.try_emplace(&c);
     if (inserted) {
       it->second.tag = name.str() + "@" + ir::location(c).str();
-      if (opts.witness) {
+      if (opts.witness || (opts.traceFloatInputs && c.getType()->isFloatingPointTy())) {
         it->second.locId = internLoc(c);
         it->second.textId = trace.internText(name);
       }
@@ -18266,6 +18284,7 @@ private:
   SmallVector<Caller, 4> callStack;
   std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
+  bool retryFrame = false;
   // Cuts that stopped a reachable path, for the finished-loop evidence.
   uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).

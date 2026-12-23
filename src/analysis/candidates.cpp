@@ -1725,18 +1725,60 @@ static PHINode *carriedRegister(Value *v, LoopInfo &loops) {
   return phi;
 }
 
+// A value that stays unchanged on one arm suggests two phases. Propose
+// the checked comparison on the updating arm and the entry value on the
+// other. Neither direction, nor even a single phase change, is assumed.
+static std::pair<Value *, bool> updateArm(const PHINode &phi, Loop &loop, DominatorTree &dt) {
+  auto *latch = loop.getLoopLatch();
+  if (!latch)
+    return {};
+  auto *back = phi.getIncomingValueForBlock(latch);
+  if (auto *sel = dyn_cast<SelectInst>(back)) {
+    if ((sel->getTrueValue() == &phi) != (sel->getFalseValue() == &phi))
+      return {sel->getCondition(), sel->getFalseValue() == &phi};
+  }
+  auto *merge = dyn_cast<PHINode>(back);
+  if (!merge || merge->getNumIncomingValues() != 2 || merge->getParent() == loop.getHeader())
+    return {};
+  auto *node = dt.getNode(merge->getParent());
+  if (!node || !node->getIDom())
+    return {};
+  auto *br = dyn_cast<CondBrInst>(node->getIDom()->getBlock()->getTerminator());
+  if (!br)
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    if (merge->getIncomingValue(i) != &phi || merge->getIncomingValue(1 - i) == &phi)
+      continue;
+    // Edge dominance includes a direct edge from the branch into the PHI.
+    auto kept = [&](unsigned side) {
+      return dt.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(side)),
+                          merge->getOperandUse(i));
+    };
+    bool yes = kept(0);
+    if (yes != kept(1))
+      return {br->getCondition(), !yes};
+  }
+  return {};
+}
+
 // Re-evaluate the assertion at a header, preserving LLVM widths and the
 // comparison's signedness. Only carried registers and dominating inputs
 // supply values. In particular, never substitute a later load for a cell
 // at the header or a body update for the register on entry.
 static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
-                                 DominatorTree &dt, std::vector<Candidate> &out) {
+                                 DominatorTree &dt, std::vector<Candidate> &out,
+                                 DenseMap<BasicBlock *, unsigned> &counts,
+                                 Value *guard = nullptr, bool polarity = true) {
   WitnessExpression expr;
   expr.result = &cmp;
+  expr.guard = guard;
+  expr.guardValue = polarity;
   expr.negate = !truth;
   BasicBlock *header = nullptr;
   SmallPtrSet<Value *, 16> seen;
   SmallVector<std::pair<Value *, bool>> work{{&cmp, false}};
+  if (guard)
+    work.emplace_back(guard, false);
   while (!work.empty()) {
     auto [v, ready] = work.pop_back_val();
     if (ready) {
@@ -1775,8 +1817,7 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
     else
       return;
   }
-  // Leave a single register against a constant to the range producer.
-  if (!header || (expr.instructions.size() == 1 && expr.inputs.size() == 1))
+  if (!header)
     return;
   for (auto &input : expr.inputs) {
     auto *i = dyn_cast<Instruction>(input.second);
@@ -1784,9 +1825,79 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
         !dt.properlyDominates(i->getParent(), header))
       return;
   }
-  Candidate c{header, {}, {}};
-  c.witness = std::make_shared<WitnessExpression>(std::move(expr));
-  out.push_back(std::move(c));
+  auto propose = [&](WitnessExpression claim) {
+    Candidate c{header, {}, {}};
+    c.witness = std::make_shared<WitnessExpression>(std::move(claim));
+    out.push_back(std::move(c));
+  };
+  if (guard) {
+    if (counts.lookup(header) < MaxProposalsPerHeader) {
+      ++counts[header];
+      propose(std::move(expr));
+    }
+    return;
+  }
+  // The scalar range producer already covers a single register and a constant.
+  if (expr.instructions.size() != 1 || expr.inputs.size() != 1)
+    propose(expr);
+  Loop &loop = *loops.getLoopFor(header);
+  // A short-circuit assertion or a conditional error edge may only need
+  // the comparison on one branch. Rebuild its guard with the same rules.
+  for (auto *n = dt.getNode(cmp.getParent()); n && n->getBlock() != header;) {
+    n = n->getIDom();
+    if (!n || loop.contains(n->getBlock()) || counts.lookup(header) >= MaxProposalsPerHeader)
+      break;
+    auto *br = dyn_cast<CondBrInst>(n->getBlock()->getTerminator());
+    if (!br)
+      continue;
+    auto required = [&](unsigned side) {
+      return dt.dominates(BasicBlockEdge(br->getParent(), br->getSuccessor(side)), cmp.getParent());
+    };
+    bool yes = required(0);
+    if (yes != required(1))
+      postHeaderExpression(cmp, truth, loops, dt, out, counts, br->getCondition(), yes);
+  }
+  if (!loop.getLoopPreheader())
+    return;
+  for (auto &input : expr.inputs) {
+    auto *phi = dyn_cast<PHINode>(input.second);
+    if (!phi || phi->getParent() != header || !phi->getType()->isIntegerTy() ||
+        counts.lookup(header) + 2 > MaxProposalsPerHeader)
+      continue;
+    auto [condition, active] = updateArm(*phi, loop, dt);
+    // A threshold suggests a change of phase. Equality tests such as
+    // masked low bits often alternate, making the entry value unsuitable.
+    auto *threshold = dyn_cast_or_null<ICmpInst>(condition);
+    if (!threshold || threshold->isEquality())
+      continue;
+    auto claim = expr;
+    claim.guard = condition;
+    claim.guardValue = active;
+    if (!registerExpression(condition, header, claim))
+      continue;
+    WitnessExpression kept;
+    kept.guard = condition;
+    kept.guardValue = !active;
+    kept.headerInputs = claim.headerInputs;
+    kept.headerInstructions = claim.headerInstructions;
+    ++counts[header];
+    propose(std::move(claim));
+    auto *start = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(loop.getLoopPreheader()));
+    if (!start)
+      continue;
+    // An unattached leaf avoids changing the register's LLVM use list.
+    auto storage = std::make_shared<ProposalInstructions>();
+    auto leaf = std::make_shared<Argument>(phi->getType());
+    kept.inputs.emplace_back(leaf.get(), phi);
+    kept.result = new ICmpInst(ICmpInst::ICMP_EQ, leaf.get(), start);
+    kept.instructions.push_back(cast<Instruction>(kept.result));
+    storage->values = kept.instructions;
+    storage->inputs.push_back(std::move(leaf));
+    kept.ownedInstructions = std::move(storage);
+    kept.origin = "inactive register";
+    ++counts[header];
+    propose(std::move(kept));
+  }
 }
 
 // A comparison can expose a useful projection even when the program only
@@ -1900,7 +2011,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
   if (loops.empty())
     return;
   // Budget only emitted cell proposals. Keep visiting assertions for other headers.
-  DenseMap<BasicBlock *, unsigned> cellCounts;
+  DenseMap<BasicBlock *, unsigned> cellCounts, guardCounts;
   SmallVector<std::pair<Value *, bool>> work;
   auto avoid = [&](BasicBlock *from, BasicBlock *to) {
     if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
@@ -1950,7 +2061,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
     auto *cmp = dyn_cast<CmpInst>(i);
     if (!cmp)
       continue;
-    postHeaderExpression(*cmp, truth, loops, dt, out);
+    postHeaderExpression(*cmp, truth, loops, dt, out, guardCounts);
     unsigned side = isa<ConstantInt, ConstantFP>(cmp->getOperand(0));
     auto *bound = cmp->getOperand(1 - side);
     auto *value = cmp->getOperand(side);

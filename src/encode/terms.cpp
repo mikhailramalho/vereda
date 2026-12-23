@@ -465,6 +465,7 @@ void Terms::releaseWalkTables() {
   decltype(literalCache)().swap(literalCache);
   decltype(noBounds)().swap(noBounds);
   decltype(givenBounds)().swap(givenBounds);
+  decltype(boundValues)().swap(boundValues);
   lastSelection.reset();
   indexedEntries = 0;
   decltype(readEntries)().swap(readEntries);
@@ -6132,11 +6133,16 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   if (inAssuming || constant(e) || !(e.isBV() || e.isBool()) || noBounds.contains(key))
     return e;
   assert(!rangeQueryDepth && "given would disturb an open range query");
+  uint32_t young = youngestDecision(e);
+  if (!young)
+    return e;
   auto it = givenBounds.find(key);
   if (it == givenBounds.end()) {
-    llvm::SmallDenseMap<const void *, Bounds, 4> got;
+    GuardBounds got;
     inAssuming = true; // narrow's range queries, too
-    narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) { got[x.id()] = b; });
+    narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) {
+      got[x.id()] = &*boundValues.insert(b).first;
+    });
     inAssuming = false;
     if (got.empty()) {
       noBounds.insert(key);
@@ -6148,7 +6154,6 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   // Every operation that consults bounds in assumed is younger than
   // its operands. If every bounded term was made after all of those
   // operations, no bound applies and the walk would give e back.
-  uint32_t young = youngestDecision(e);
   if (llvm::all_of(got, [&](const auto &kv) {
         if (auto n = nodes.find(kv.first); n != nodes.end())
           return young <= n->second.idx;
@@ -6158,7 +6163,7 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     return e;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
-    return it == got.end() ? std::nullopt : std::optional<Bounds>(it->second);
+    return it == got.end() ? std::nullopt : std::optional<Bounds>(*it->second);
   };
   return assuming(e, known, 64);
 }
