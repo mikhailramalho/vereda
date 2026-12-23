@@ -80,6 +80,7 @@ public:
   std::map<Pair, llvm::ConstantRange> pairs;
 
   size_t size() const { return pairs.size(); }
+  bool full() const { return pairs.size() == MaxPairs; }
   bool contains(const Pair &p) const { return pairs.contains(p); }
 
   std::optional<llvm::ConstantRange> find(const Key &a, const Key &b) const {

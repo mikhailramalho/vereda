@@ -304,11 +304,20 @@ struct Summary {
   // as copies of a common arbitrary word plus an offset.
   bool include(const Numbers &incoming) {
     if (!visits++) {
+      // Only facts sharing a width and a symbolic source can have an
+      // exact delta. Preserve insertion order within each class and stop
+      // seeding pairs when the sparse domain can no longer retain them.
+      DenseMap<std::pair<unsigned, Value *>, SmallVector<Value *, 4>> peers;
       for (auto [v, f] : incoming) {
-        for (const auto &[u, r] : ranges)
-          if (width(v) == r.getBitWidth())
-            if (auto d = delta(f, incoming.at(u)))
-              differences.relate(v, u, *d);
+        if (f.offset && !differences.full()) {
+          auto &group = peers[{width(v), f.input}];
+          for (Value *u : group) {
+            differences.relate(v, u, *delta(f, incoming.at(u)));
+            if (differences.full())
+              break;
+          }
+          group.push_back(v);
+        }
         ranges.emplace(v, f.range(width(v)));
       }
       return false;
@@ -362,26 +371,28 @@ void propose(const std::map<Key, Summary> &seen, Module &m, std::vector<Candidat
   for (auto &[key, summary] : seen)
     rows[summary.header].push_back(&key);
   for (auto &[header, keys] : rows) {
-    if (keys.size() < 2 || keys.size() > 64)
+    if (keys.size() < 2)
       continue;
+    // Several states can project to the same control tuple. Collect
+    // columns in one pass over the saved facts rather than searching
+    // every key for every global.
+    DenseMap<Value *, SmallVector<ConstantInt *, 4>> columns;
+    for (const Key *key : keys)
+      for (auto [v, f] : *key)
+        if (isa<GlobalVariable>(v) && f.constant())
+          columns[v].push_back(f.constant());
     std::vector<APInt> tuples(keys.size(), APInt(64, 0));
     Candidate c{header, {}, {}};
     unsigned shift = 0;
     for (auto &g : m.globals()) {
       if (g.isConstant() || !g.getValueType()->isIntegerTy() || width(&g) + shift > 64)
         continue;
-      SmallVector<ConstantInt *> values;
-      for (auto *key : keys) {
-        auto it = llvm::find_if(*key, [&](const auto &p) { return p.first == &g; });
-        if (it == key->end() || !it->second.constant())
-          break;
-        values.push_back(it->second.constant());
-      }
-      if (values.size() != keys.size() || llvm::all_equal(values))
+      auto it = columns.find(&g);
+      if (it == columns.end() || it->second.size() != keys.size() || llvm::all_equal(it->second))
         continue;
       c.terms.emplace_back(&g, APInt::getOneBitSet(64, shift));
       for (size_t n = 0; n < tuples.size(); ++n)
-        tuples[n] |= values[n]->getValue().zextOrTrunc(64).shl(shift);
+        tuples[n] |= it->second[n]->getValue().zextOrTrunc(64).shl(shift);
       shift += width(&g);
     }
     if (c.terms.size() < 2)
@@ -389,6 +400,9 @@ void propose(const std::map<Key, Summary> &seen, Module &m, std::vector<Candidat
     c.zeroExtendTerms = true;
     llvm::sort(tuples, [](const APInt &a, const APInt &b) { return a.ult(b); });
     tuples.erase(std::unique(tuples.begin(), tuples.end()), tuples.end());
+    // Bound the formula size, not the number of states considered.
+    if (tuples.size() > 64)
+      continue;
     for (auto &v : tuples)
       c.allowed.emplace_back(v);
     out.push_back(std::move(c));
@@ -490,6 +504,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   };
   std::vector<Pending> pending;
   pending.emplace_back(std::move(initial), 0);
+  constexpr unsigned MaxSteps = 50000000, MaxPending = 2048;
   unsigned steps = 0;
   size_t saved = 0, copied = 0;
   // Charge the whole live stack before forking, including values we
@@ -517,7 +532,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
     if (successor)
       take(successor);
     while (Instruction *i = s.pc) {
-      if (++steps > 50000000 || pending.size() > 2048 || s.stack.size() > 32)
+      if (++steps > MaxSteps || pending.size() > MaxPending || s.stack.size() > 32)
         return false;
       if (headers.contains(i->getParent()) &&
           i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
@@ -592,9 +607,12 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         }
         key.emplace_back(i, nullptr);
         append(key, s.locals);
-        if (numbers.size() > 64)
-          return false;
         auto &summary = seen[key];
+        if (!summary.visits) {
+          saved += key.size() + numbers.size();
+          if (saved > MaxSavedFacts || seen.size() > 4096)
+            return false;
+        }
         summary.header = i->getParent();
         if (!summary.visits)
           summary.regions = std::move(regions);
@@ -606,10 +624,6 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             return false;
         if (summary.include(numbers))
           break;
-        if (summary.visits == 1)
-          saved += key.size() + numbers.size();
-        if (saved > MaxSavedFacts || seen.size() > 4096)
-          return false;
         summary.restore(s);
       }
       if (auto *b = dyn_cast<UncondBrInst>(i)) {
@@ -649,21 +663,34 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         if (auto *c = s.read(v).constant())
           take(sw->findCaseValue(c)->getCaseSuccessor());
         else {
-          if (sw->getNumCases() > 128 || !affordable(s, sw->getNumCases()))
+          // Charge the scan even when few cases are possible. Only feasible
+          // alternatives need a copy of the caller stack, and cases that
+          // share a successor can still imply different input values.
+          if (sw->getNumCases() > MaxSteps - steps)
             return false;
+          steps += sw->getNumCases();
+          Fact source = s.read(v);
+          auto range = source.range(v->getType()->getIntegerBitWidth());
+          SmallVector<std::pair<ConstantInt *, BasicBlock *>, 8> cases;
           for (auto item : sw->cases()) {
-            auto &other = pending.emplace_back(s, edges.size(), item.getCaseSuccessor()).state;
-            if (!other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
-              pending.pop_back();
+            if (!range.contains(item.getCaseValue()->getValue()))
+              continue;
+            if (pending.size() + cases.size() >= MaxPending)
+              return false;
+            cases.emplace_back(item.getCaseValue(), item.getCaseSuccessor());
+          }
+          if (!affordable(s, cases.size()))
+            return false;
+          for (auto [value, dest] : cases) {
+            auto &other = pending.emplace_back(s, edges.size(), dest).state;
+            other.propagate(v, source, ConstantRange(value->getValue()));
           }
           // Apply exclusions in case order. Only the final default
           // range needs to reach equivalent copies in saved frames.
-          if (sw->getNumCases() && isa<Instruction, Argument>(v)) {
-            Fact source = s.read(v);
-            auto range = source.range(v->getType()->getIntegerBitWidth());
-            for (auto item : sw->cases())
+          if (!cases.empty() && isa<Instruction, Argument>(v)) {
+            for (auto [value, dest] : cases)
               range = range.intersectWith(ConstantRange::makeAllowedICmpRegion(
-                  ICmpInst::ICMP_NE, ConstantRange(item.getCaseValue()->getValue())));
+                  ICmpInst::ICMP_NE, ConstantRange(value->getValue())));
             if (!s.propagate(v, source, range))
               break;
           }
