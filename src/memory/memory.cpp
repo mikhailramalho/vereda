@@ -2373,7 +2373,12 @@ Term Memory::deadMatch(const State &st, Term p, Kind kind, std::vector<uint64_t>
   if (kept.empty())
     return t.boolean(false);
   Term any = matchesObjects(p, kept);
-  return t.land(any, uniform ? common : t.select(st.dead, object(p)));
+  // An unresolved array read still costs a select. Keep its original
+  // object index shared with the other reads from the same pointer.
+  Term array, index;
+  if (uniform && !t.selected(common, array, index))
+    return t.land(any, common);
+  return t.land(any, t.select(st.dead, object(p)));
 }
 
 Term Memory::freed(const State &st, Term p) {
