@@ -2470,6 +2470,57 @@ std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
   return slots;
 }
 
+bool Memory::offHeap(const Term &prov) const {
+  const APInt *id = prov ? t.constant(prov) : nullptr;
+  return id && *id != uint32_t(AddressProvenance) &&
+         (id->uge(objects.size()) || objects[id->getZExtValue()].kind != Kind::Heap);
+}
+
+bool Memory::wholePointers(const State &st, uint64_t o) {
+  auto [it, inserted] = leakWhole.try_emplace(o, true);
+  if (!inserted)
+    return it->second;
+  bool &whole = it->second;
+  const unsigned n = ptrBits / 8;
+  unsigned have = 0;
+  uint64_t next = 0;
+  Term obj, bits;
+  auto into = [&] {
+    if (base(obj) == bits || matchingBases(obj, bits))
+      return true;
+    const APInt *off = t.constant(t.sub(bits, base(obj)));
+    bool read = false;
+    auto ids = candidates(obj, true, &read);
+    return off && !read && llvm::all_of(ids, [&](uint64_t x) {
+      if (x >= objects.size() || objects[x].kind != Kind::Heap)
+        return true;
+      const APInt *size = t.constant(objects[x].size);
+      return size && off->ult(*size);
+    });
+  };
+  st.known.forObject(o, [&](Key k, const State::Cell &c) {
+    if (!whole)
+      return;
+    if (offHeap(c.prov)) {
+      whole = !have;
+      return;
+    }
+    if (have ? k.second != next || c.prov != obj : k.second % n != 0) {
+      whole = false;
+      return;
+    }
+    obj = c.prov;
+    bits = have ? t.concat(c.data, bits) : c.data;
+    next = k.second + 1;
+    if (++have == n) {
+      whole = !mayBe(obj, AddressProvenance) && into();
+      have = 0;
+    }
+  });
+  whole &= !have;
+  return whole;
+}
+
 // Every pointer word needs a first byte, which some store wrote, perhaps
 // before a copy moved it. The caller reads the bytes now at each offset, so
 // an overwritten store or an untaken branch only costs that read.
@@ -2583,6 +2634,11 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (found == to.end() || found->second.empty())
         continue; // no byte points anywhere, so no slot does
       auto &edges = found->second;
+      const auto *own = st.separate.find({o, 0});
+      Term backing = own ? own->prov : st.prov;
+      Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
+      if (obj.kind == Kind::Heap && offHeap(uniform) && wholePointers(st, o))
+        continue;
       const APInt *size = t.constant(obj.size);
       if (!size && obj.kind != Kind::Heap)
         throw Unsupported("memtrack root with a symbolic storage extent");
@@ -2612,9 +2668,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           // Only heap targets are consumed below; do not expand selectors
           // for static and stack targets that would immediately be discarded.
           if (x && x < objects.size() && objects[x].kind == Kind::Heap) {
-            Term cond = t.land(into(p, x, true, &heapSelectors), inside(offset(p), x));
-            if (t.isFalse(cond))
-              continue;
+            Term cond = into(p, x, true, &heapSelectors);
             auto [it, inserted] = edges.try_emplace(x, cond);
             if (!inserted)
               it->second = t.lor(it->second, cond);
@@ -2648,13 +2702,11 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         SmallVector<State::Cell, 8> bytes;
         for (uint64_t i = 0; i < n; ++i) {
           auto byte = readByte(snapshot, bytePtr(first, i));
-          if (const APInt *id = t.constant(byte.prov);
-              id && byte.prov != marker &&
-              (id->uge(objects.size()) || objects[id->getZExtValue()].kind != Kind::Heap))
+          if (offHeap(byte.prov))
             return;
           bytes.push_back(byte);
         }
-        Term bits;
+        Term bits, within;
         for (uint64_t x : targets) {
           Term id = t.bv(x, ObjBits);
           // Reject impossible words before publishing the allocation layout.
@@ -2666,10 +2718,20 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           }
           if (t.isFalse(same))
             continue;
-          if (!bits)
+          if (!bits) {
             for (const auto &byte : bytes)
               bits = bits ? t.concat(byte.data, bits) : byte.data;
-          Term cond = t.land(fits, t.land(inside(t.sub(bits, base(id)), x), same));
+            // The bytes of one stored pointer give its offset back without
+            // the bases of its possible targets, as in a load.
+            Term obj = bytes.front().prov;
+            if (!mayBe(obj, AddressProvenance) && llvm::all_of(bytes, [&](const auto &byte) {
+                  return byte.prov == obj;
+                }))
+              within = base(obj) == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits)
+                                                                      : t.sub(bits, base(obj));
+          }
+          Term at = within ? within : t.sub(bits, base(id));
+          Term cond = t.land(fits, t.land(inside(at, x), same));
           if (t.isFalse(cond))
             continue;
           auto [it, inserted] = edges.try_emplace(x, cond);
@@ -2679,12 +2741,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       };
       // With non-pointer backing, the first byte of every possible heap
       // word must be in the overlay. Projected fields have their own keys.
-      const auto *own = snapshot.separate.find({o, 0});
-      Term backing = own ? own->prov : snapshot.prov;
-      Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
       bool sparse = !fieldStorage.count(o);
       SmallVector<Term, 8> offsets;
-      if (sparse && uniform != t.bv(IntProvenance, ObjBits))
+      if (sparse && !offHeap(uniform))
         sparse = provenanceOffsets(backing, o, offsets);
       if (sparse) {
         snapshot.known.forObject(o, [&](Key k, const State::Cell &) {
@@ -6636,8 +6695,11 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   if (includeSource) {
     CellMap::diff(leakKnown, st.known,
                   [&](Key k, const State::Cell *before, const State::Cell *after) {
-      if (!before || !after || before->prov != after->prov)
+      bool moved = !before || !after || before->prov != after->prov;
+      if (moved)
         leakKnownProvenance.erase(k.first);
+      if (moved || before->data != after->data)
+        leakWhole.erase(k.first);
     });
     leakKnown = st.known;
     llvm::DenseSet<uint64_t> sources;

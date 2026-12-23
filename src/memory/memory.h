@@ -978,6 +978,12 @@ private:
   // Trie differences invalidate only objects whose known bytes changed.
   CellMap leakKnown;
   llvm::DenseMap<uint64_t, std::vector<encode::Term>> leakKnownProvenance;
+  llvm::DenseMap<uint64_t, bool> leakWhole; // wholePointers of leakKnown
+  // Whether each pointer among o's known bytes is there as stored: a whole
+  // aligned word into its target. The provenance alone then tells the edges.
+  bool wholePointers(const State &st, uint64_t o);
+  // Whether a byte of this provenance is known to belong to no heap address.
+  bool offHeap(const encode::Term &prov) const;
 
   // Object ids whose existence implies death in this immutable array term.
   const llvm::BitVector &surelyDead(encode::Term dead);
