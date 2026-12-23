@@ -183,13 +183,11 @@ struct PointsTo::Graph {
   }
 
   void addObj(unsigned id, const Value *obj, unsigned index) {
-    if (!nodes[id].members.test_and_set(index))
+    // Charge each new (node, object) pair to the graph budget. A wide
+    // points-to set can be cheap when few consumers need its members.
+    if (exhausted || !nodes[id].members.test_and_set(index) || limit())
       return;
     nodes[id].objects.push_back(obj);
-    if (limit() || nodes[id].objects.size() > 512) {
-      exhausted = true;
-      return;
-    }
     pendingObjs.push_back({id, index, obj});
   }
 
@@ -1022,12 +1020,19 @@ struct PointsTo::Graph {
             progress = true;
           }
         };
+        // Stop the Cartesian product as soon as the graph is unusable.
         for (size_t i = cur.seenSrc; i < srcSize; ++i)
-          for (size_t j = 0; j < dstSize; ++j)
+          for (size_t j = 0; j < dstSize; ++j) {
             propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+            if (exhausted)
+              return;
+          }
         for (size_t i = 0; i < cur.seenSrc; ++i)
-          for (size_t j = cur.seenDst; j < dstSize; ++j)
+          for (size_t j = cur.seenDst; j < dstSize; ++j) {
             propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+            if (exhausted)
+              return;
+          }
         cur.seenSrc = srcSize;
         cur.seenDst = dstSize;
       }
