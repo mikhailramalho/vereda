@@ -6233,7 +6233,7 @@ void Memory::havocCall(State &st, llvm::ArrayRef<Term> written,
           addCond(reachIn, t.land(compCond, inIt->second));
         if (t.isFalse(reachIn))
           continue;
-        if (!isSuperNode(u)) {
+        if (u < objects.size()) {
           addTarget(u, reachIn);
           hold(u, reachIn);
         }
@@ -6618,6 +6618,16 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     for (const auto &[upTo, cond] : src.headers)
       mergeHeader(dst, upTo, trivial ? cond : t.land(weight, cond));
   };
+  // An opaque call can write one provenance choice to many objects.
+  // Carry its selector as one bag edge through merges and deferred copies.
+  // Exact leak queries still project the selector onto each object.
+  struct Fanout {
+    const HavocProvEntry *choice;
+    SmallVector<std::pair<uint64_t, Term>, 4> sources;
+  };
+  llvm::DenseMap<const void *, unsigned> groups;
+  SmallVector<Fanout, 4> fanouts;
+  constexpr uint64_t firstGroup = uint64_t(1) << ObjBits;
   auto addProvToBag = [&](PointerBag &bag, const Term &prov, const Term &base) {
     // Adjacent bytes of a pointer often contribute the same guarded edges.
     // Each bag belongs to one summary in this walk and only gains edges.
@@ -6626,6 +6636,13 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     bag.lastProv = prov;
     bag.lastBase = base;
     if (auto hIt = havocProv.find(prov.id()); hIt != havocProv.end()) {
+      if (!exact && !prefixes) {
+        auto [group, fresh] = groups.try_emplace(prov.id(), fanouts.size());
+        if (fresh)
+          fanouts.push_back({&hIt->second, {}});
+        mergeEdge(bag, firstGroup + group->second, base);
+        return;
+      }
       for (const HavocProvTarget &target : hIt->second.targets)
         mergeEdge(bag, target.object, t.land(base, exact ? target.exact : target.where));
       return;
@@ -6954,8 +6971,14 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   auto emitBag = [&](uint64_t o, const PointerBag &bag) {
     if (auto owner = fieldOwners.find(o); owner != fieldOwners.end())
       o = owner->second;
-    for (const auto &[x, cond] : bag.edges)
-      edge(o, x, cond);
+    for (const auto &[x, cond] : bag.edges) {
+      if (x < firstGroup)
+        edge(o, x, cond);
+      else {
+        to.try_emplace(o);
+        fanouts[x - firstGroup].sources.emplace_back(o, cond);
+      }
+    }
     if (bag.readCond && !exposed.empty()) {
       if (t.isTrue(bag.readCond)) {
         if (holdsRead.insert(o).second) {
@@ -7022,6 +7045,27 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     for (uint64_t id = 1; id < upTo && id < objects.size(); ++id)
       if (!fieldOwners.count(id))
         edge(node, id, t.boolean(true));
+  }
+  // Only factor edges to sinks. A shared intermediary inside a cycle
+  // could change which incoming guards the SCC propagation combines.
+  // Every source, including those whose only edge is a group, is in to.
+  for (auto [i, fanout] : llvm::enumerate(fanouts)) {
+    if (fanout.sources.empty())
+      continue;
+    uint64_t node = firstGroup + i;
+    bool sinks = false;
+    for (const auto &target : fanout.choice->targets) {
+      if (to.count(target.object)) {
+        for (auto &[o, weight] : fanout.sources)
+          edge(o, target.object, t.land(weight, target.where));
+      } else {
+        edge(node, target.object, target.where);
+        sinks = true;
+      }
+    }
+    if (sinks)
+      for (auto &[o, weight] : fanout.sources)
+        edge(o, node, weight);
   }
   return to;
 }
