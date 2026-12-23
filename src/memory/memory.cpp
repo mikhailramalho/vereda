@@ -2431,12 +2431,19 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       // lies in x. Reordered or shifted bytes of a pointer form another
       // address.
       uint64_t step = dl.getPointerABIAlignment(0).value();
-      for (uint64_t off = 0; !targets.empty() && n <= size->getZExtValue() - off; off += step) {
+      if (targets.empty())
+        continue;
+      auto scan = [&](uint64_t off) {
         if (seen.contains(off))
-          continue;
+          return;
         SmallVector<State::Cell, 8> bytes;
-        for (uint64_t i = 0; i < n; ++i)
-          bytes.push_back(readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits))));
+        for (uint64_t i = 0; i < n; ++i) {
+          auto byte = readByte(snapshot, ptr(t.bv(o, ObjBits), t.bv(off + i, ptrBits)));
+          if (const APInt *id = t.constant(byte.prov);
+              id && (id->uge(objects.size()) || objects[id->getZExtValue()].kind != Kind::Heap))
+            return;
+          bytes.push_back(byte);
+        }
         Term bits;
         for (uint64_t x : targets) {
           Term id = t.bv(x, ObjBits);
@@ -2459,6 +2466,21 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           if (!inserted)
             it->second = t.lor(it->second, cond);
         }
+      };
+      // With non-pointer backing, the first byte of every possible heap
+      // word must be in the overlay. Projected fields have their own keys.
+      const auto *own = snapshot.separate.find({o, 0});
+      Term backing = own ? own->prov : snapshot.prov;
+      Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
+      if (!fieldStorage.count(o) && uniform == t.bv(IntProvenance, ObjBits)) {
+        snapshot.known.forObject(o, [&](Key k, const State::Cell &) {
+          if (k.second % step == 0 && k.second <= size->getZExtValue() &&
+              n <= size->getZExtValue() - k.second)
+            scan(k.second);
+        });
+      } else {
+        for (uint64_t off = 0; n <= size->getZExtValue() - off; off += step)
+          scan(off);
       }
     }
   }
@@ -7535,6 +7557,27 @@ void Memory::storeConstant(State &st, Term p, const Constant *c,
       }
     }
     uint64_t stride = dl.getTypeAllocSize(at->getElementType());
+    // Read dense integer data directly, without materializing LLVM
+    // ConstantInts for the zero tail of a partially initialized array.
+    if (auto *data = dyn_cast<ConstantDataArray>(c);
+        data && at->getElementType()->isIntegerTy() &&
+        stride * 8 == at->getElementType()->getIntegerBitWidth() &&
+        data->getRawDataValues().size() >= MinSeparate) {
+      auto raw = data->getRawDataValues();
+      unsigned zeros = 0;
+      for (char byte : raw) {
+        zeros = byte ? 0 : zeros + 1;
+        if (zeros == MinSeparate)
+          break;
+      }
+      if (zeros == MinSeparate) {
+        fillOrSet(st, p, t.bv(0, 8), raw.size());
+        for (unsigned i = 0; i < data->getNumElements(); ++i)
+          if (uint64_t v = data->getElementAsInteger(i))
+            store(st, bytePtr(p, i * stride), t.bv(v, stride * 8), at->getElementType());
+        return;
+      }
+    }
     for (uint64_t i = 0; i < at->getNumElements(); ++i)
       storeConstant(st, bytePtr(p, i * stride), c->getAggregateElement(i), valueOf);
     return;
