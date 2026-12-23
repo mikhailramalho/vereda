@@ -23,6 +23,10 @@ int main() {
   };
   Term g = t.symbol("guard", s.mkBoolSort());
   Term h = t.symbol("other_guard", s.mkBoolSort());
+  Term j = t.symbol("third_guard", s.mkBoolSort());
+  for (Term left : {t.land(g, h), t.land(h, g)})
+    for (Term right : {t.land(g, j), t.land(j, g)})
+      same(t.lor(left, right), s.mkOr(raw(left), raw(right)));
   // An unequal constant arm exposes the guard on a scalar choice. Keep
   // the shared choice when the other arm contains an array read.
   {
@@ -58,6 +62,26 @@ int main() {
     Term min = t.bv(APInt::getSignedMinValue(w)), ones = t.bv(APInt::getAllOnes(w));
     Term y = t.symbol("y" + std::to_string(w), s.mkBVSort(w));
     Term z = t.symbol("z" + std::to_string(w), s.mkBVSort(w));
+    for (bool sign : {false, true}) {
+      auto extend = [&](Term v) { return sign ? t.sext(v, 7) : t.zext(v, 7); };
+      Term a = extend(x), b = extend(y);
+      same(t.bvand(a, b), s.mkBVAnd(raw(a), raw(b)));
+      same(t.bvor(a, b), s.mkBVOr(raw(a), raw(b)));
+      same(t.bvxor(a, b), s.mkBVXor(raw(a), raw(b)));
+      same(t.bvnot(a), s.mkBVNot(raw(a)));
+      Term opposite = extend(t.bvnot(x));
+      same(t.bvand(a, opposite), s.mkBVAnd(raw(a), raw(opposite)));
+      same(t.bvor(opposite, a), s.mkBVOr(raw(opposite), raw(a)));
+      same(t.bvxor(a, opposite), s.mkBVXor(raw(a), raw(opposite)));
+    }
+    compare(t.concat(x, y), t.concat(x, z));
+    compare(t.concat(x, z), t.concat(y, z));
+    compare(t.concat(min, x), t.concat(c(1), y));
+    for (auto k : {c(6), c(7)}) {
+      Term product = t.mul(x, k);
+      same(t.eq(product, c(13)), s.mkEqual(raw(product), raw(c(13))));
+      same(t.eq(product, t.mul(y, k)), s.mkEqual(raw(product), raw(t.mul(y, k))));
+    }
     same(t.mul(x, ones), s.mkBVMul(raw(x), raw(ones)));
     same(t.sdiv(x, ones), s.mkBVSDiv(raw(x), raw(ones)));
     same(t.srem(x, ones), s.mkBVSRem(raw(x), raw(ones)));

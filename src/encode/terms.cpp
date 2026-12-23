@@ -2358,6 +2358,9 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
         if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
           return v;
     }
+    if (!ca && !cb)
+      if (Ref r = joinBits(Op::BVAnd, a, b))
+        return r;
     return makeComm(Op::BVAnd, a, b);
   }
 }
@@ -2365,6 +2368,23 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
 // extension. If the low bits of one operand are zero and the other fits
 // entirely in them, neither operation has overlapping bits to combine.
 Ref Terms::joinBits(Op op, const Ref &a, const Ref &b) {
+  // Only push through matching extensions when the low words cancel.
+  // Rebuilding an arbitrary operation underneath an extension adds a
+  // second node on the common path.
+  auto negatesBits = [&](const Ref &v, const Ref &w) {
+    const Node *nv = node(v), *nw = node(w);
+    return (nv && nv->op == Op::BVNot && nv->a == w) ||
+           (nw && nw->op == Op::BVNot && nw->a == v);
+  };
+  const Node *x = node(a), *y = node(b);
+  if (x && y && (x->op == Op::ZExt || x->op == Op::SExt) &&
+      x->op == y->op && x->x == y->x && negatesBits(x->a, y->a)) {
+    if (op == Op::BVAnd)
+      return bv(0, a.width());
+    return bv(APInt::getLowBitsSet(a.width(), x->op == Op::ZExt ? x->a.width() : a.width()));
+  }
+  if (op == Op::BVAnd)
+    return {};
   auto join = [&](Ref high, Ref low) -> Ref {
     if (const APInt *mask = constant(high)) {
       if (const Node *n = node(low); n && n->op == Op::ZExt) {
@@ -2860,17 +2880,19 @@ std::optional<Terms::Bijection> Terms::bijection(const Ref &x) const {
   if (!n) return {};
   if (n->op == Op::BVNot)
     return Bijection{n->a, n->op, nullptr, false};
-  if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor)
+  if (n->op != Op::Add && n->op != Op::Sub && n->op != Op::BVXor && n->op != Op::Mul)
     return {};
-  if (const APInt *k = constant(n->a))
+  // Exactly the odd multipliers are units modulo two to the word width.
+  if (const APInt *k = constant(n->a); k && (n->op != Op::Mul || (*k)[0]))
     return Bijection{n->b, n->op, k, true};
-  if (const APInt *k = constant(n->b))
+  if (const APInt *k = constant(n->b); k && (n->op != Op::Mul || (*k)[0]))
     return Bijection{n->a, n->op, k, false};
   return {};
 }
 
 APInt Terms::Bijection::map(const APInt &v, bool inverse) const {
   // Complement, XOR and k - x are their own inverses.
+  if (op == Op::Mul) return v * (inverse ? k->multiplicativeInverse() : *k);
   if (op == Op::BVNot) return ~v;
   if (op == Op::BVXor) return v ^ *k;
   if (op == Op::Sub && constantLeft) return *k - v;
@@ -2919,6 +2941,14 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
     const Node *x = node(a), *y = node(b);
     if (!x || !y || x->op != y->op)
       break;
+    if (x->op == Op::Mul) {
+      auto left = bijection(a), right = bijection(b);
+      if (left && right && *left->k == *right->k) {
+        a = left->input;
+        b = right->input;
+        continue;
+      }
+    }
     if ((x->op == Op::Add || x->op == Op::BVXor) && cancelAddend(*x, *y, a, b))
       continue;
     if (x->op == Op::BVNot || (x->op == Op::Sub && x->b == y->b)) {
@@ -3131,6 +3161,14 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
   };
   const Node *na = node(a), *nb = node(b);
+  if (na && nb && na->op == Op::Concat && nb->op == Op::Concat &&
+      na->b.width() == nb->b.width() && eqConcatDepth < MaxFoldDepth) {
+    FoldGuard guard(eqConcatDepth);
+    if (na->a == nb->a)
+      return compare<inclusive ? Op::Ule : Op::Ult>(na->b, nb->b);
+    if (na->b == nb->b || (constant(na->a) && constant(nb->a)))
+      return compare<op>(na->a, nb->a);
+  }
   // Different high words decide the order. With matching high words
   // the low words compare unsigned even for a signed whole.
   if (const Node *n = ca ? nb : cb ? na : nullptr; n && n->op == Op::Concat)
@@ -3366,9 +3404,16 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
       if (negates(na->a, rhs, nb)) { lhs = na->b; continue; }
       if (negates(na->b, rhs, nb)) { lhs = na->a; continue; }
     }
-    if (andA && andB && na->a == nb->a && lorDepth < MaxFoldDepth) {
+    if (andA && andB && lorDepth < MaxFoldDepth) {
       FoldGuard guard(lorDepth);
-      return land(na->a, disjoin(na->b, nb->b, symmetricChains));
+      if (na->a == nb->a)
+        return land(na->a, disjoin(na->b, nb->b, symmetricChains));
+      if (na->b == nb->b)
+        return land(disjoin(na->a, nb->a, symmetricChains), na->b);
+      if (na->a == nb->b)
+        return land(na->a, disjoin(na->b, nb->a, symmetricChains));
+      if (na->b == nb->a)
+        return land(na->b, disjoin(na->a, nb->b, symmetricChains));
     }
     // Disjunction chains from if / else-if / else rejoin when the last two
     // arms collapse to their shared parent guard:
