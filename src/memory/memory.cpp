@@ -3488,23 +3488,39 @@ State::Cell Memory::readOwn(uint64_t object, const State::Cell &own, Term at,
                             bool withProvenance) {
   Term i = index(object, at);
   unsigned shift = shifts.lookup(object);
-  Term elem = t.select(own.data, i);
   if (!shift) {
-    // A constant read can outlive the bounded store walk in Terms::select.
-    // Recover it from the same indexed store prefix used for pointer loads.
-    // A symbolic store stops the index and hides the earlier default.
-    Term array, j, below, atIndex, value;
-    if (const APInt *c = t.constant(i); c && t.selected(elem, array, j) && j == i &&
-        t.stored(array, below, atIndex, value) && t.constant(atIndex)) {
-      auto table = tableBytes(array);
+    const APInt *c = t.constant(i);
+    auto lookup = [&](const TableBytes &table) {
       Key k = i.width() == ptrBits ? Key{0, c->getZExtValue()} : *key(i);
       if (const auto *cell = table.bytes.find(k))
-        elem = cell->data;
-      else if (table.fill)
-        elem = table.fill;
+        return cell->data;
+      return table.fill;
+    };
+    Term elem;
+    if (c && !tableByteCache.empty()) {
+      auto it = tableByteCache.find(own.data.id());
+      if (it != tableByteCache.end())
+        elem = lookup(it->second);
+    }
+    if (!elem) {
+      elem = t.select(own.data, i);
+      // Only index a long concrete store chain once the bounded walk leaves
+      // a select. Key it by the original array so later reads skip the walk.
+      Term array, j, below, atIndex, value;
+      if (c && t.selected(elem, array, j) && j == i && t.stored(array, below, atIndex, value) &&
+          t.constant(atIndex)) {
+        Term byte = lookup(tableBytes(own.data));
+        // The walk can skip a provably disjoint symbolic store. The index
+        // stops there, so keep the residual lookup for that case.
+        if (!byte && array != own.data)
+          byte = lookup(tableBytes(array));
+        if (byte)
+          elem = byte;
+      }
     }
     return {elem, withProvenance ? t.select(own.prov, i) : Term()};
   }
+  Term elem = t.select(own.data, i);
   if (const APInt *j = t.constant(t.extract(offset(at), shift - 1, 0))) {
     unsigned lo = 8 * j->getZExtValue();
     return {t.extract(elem, lo + 7, lo), own.prov};

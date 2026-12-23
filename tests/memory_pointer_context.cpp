@@ -35,12 +35,33 @@ int main() {
           data = t.store(data, index(i), t.bv(7, 8));
         st.separate.set({t.constant(mem.object(p))->getZExtValue(), 0},
                         {data, t.constArray(sort, t.bv(0, mem.object(p).width()))});
+        return data;
       };
       Term data = t.constArray(sort, t.bv(0, 8));
       data = t.store(data, index(0), t.bv(4, 8));
-      install(data);
+      Term root = install(data);
       assert(load(0) == t.bv(4, 8));
+      // A different read of the same root should not build another residual select.
+      Term tail, pos;
+      assert(t.selected(t.select(root, index(0)), tail, pos));
+      auto reads = t.readIndices(tail);
       assert(load(1) == t.bv(0, 8));
+      assert(t.readIndices(tail) == reads);
+      assert(load(599) == t.bv(7, 8));
+      auto old = st;
+      install(t.store(root, index(0), t.bv(5, 8)));
+      assert(load(1) == t.bv(0, 8));
+      assert(load(0) == t.bv(5, 8));
+      st = old;
+      assert(load(0) == t.bv(4, 8));
+      if (!own) {
+        // A different object stops the byte index but not the select walk.
+        Term other = t.concat(t.bv(123, 32), t.symbol("offset", (*solver)->mkBVSort(bits)));
+        Term changed = t.store(root, other, t.bv(8, 8));
+        st.separate.set({t.constant(mem.object(p))->getZExtValue(), 0},
+                        {changed, t.constArray(sort, t.bv(0, mem.object(p).width()))});
+        assert(load(0) == t.bv(4, 8));
+      }
       Term unknown = t.symbol("unknownIndex", sort);
       data = t.store(data, unknown, t.bv(9, 8));
       install(t.store(data, index(1), t.bv(6, 8)));
