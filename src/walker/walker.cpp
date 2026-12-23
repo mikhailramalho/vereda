@@ -10089,7 +10089,9 @@ private:
           Term fallback = out.value;
           for (auto [input, value] : replacements)
             fallback = t.substitute(fallback, input, value);
-          out.value = t.ite(out.written, out.value, fallback);
+          // A filter after this store rejects the iteration as well, so
+          // every output switches to the replacement tuple together.
+          out.value = t.ite(accepted, out.value, fallback);
           out.written = t.boolean(true);
         }
       }
