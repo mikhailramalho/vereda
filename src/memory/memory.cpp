@@ -6419,6 +6419,35 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     if (!inserted && !t.isTrue(it->second) && !t.entailsFast(cond, it->second))
       it->second = t.joinGuards(it->second, cond);
   };
+  // into() reuses the condition of each pointer choice as a term. Its
+  // size need not count against the cost of projecting the selector onto
+  // each candidate. Keep the original fallback for large array reads and
+  // wide pointer-choice graphs, including selectors left by opaque calls.
+  llvm::DenseMap<const void *, bool> projectable;
+  auto splitProvenance = [&](Term prov) {
+    if (exact || t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves))
+      return true;
+    auto [it, inserted] = projectable.try_emplace(prov.id(), false);
+    if (!inserted)
+      return it->second;
+    llvm::SmallVector<Term, 8> pending{prov};
+    llvm::SmallPtrSet<const void *, MaxReachCondition> seen;
+    while (!pending.empty()) {
+      Term e = pending.pop_back_val(), c, a, b;
+      if (!seen.insert(e.id()).second)
+        continue;
+      if (seen.size() > MaxReachCondition)
+        return false;
+      if (t.constant(e))
+        continue;
+      if (!t.projectedChoice(e, c, a, b))
+        return false;
+      pending.push_back(a);
+      pending.push_back(b);
+    }
+    it->second = true;
+    return true;
+  };
   // Exact, a store at index holds the pointer in o only where index points
   // into o, and a pointer read from memory points to an exposed object only
   // where its provenance is that object (#764).
@@ -6445,12 +6474,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       for (uint64_t x : candidates(prov, integers, &read))
         if (x && x < objects.size()) // not null, nor an integer's
           xs.push_back(x);
-    // Where a byte of prov points to x, while that stays small: a larger
-    // condition costs more to build and solve than the havoc it spares
-    // (#505).
-    // Selector-code equalities cost one literal, like the old Boolean choices.
-    bool small = exact ||
-                 t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
+    bool small = splitProvenance(prov);
     bool guarded = exact && index && in.size() > 1;
     Term active = path ? path : t.boolean(true);
     for (uint64_t o : in) {
@@ -6590,8 +6614,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       for (uint64_t x : candidates(prov, integers, &read))
         if (x && x < objects.size())
           xs.push_back(x);
-    bool small = exact ||
-                 t.within(prov, MaxReachCondition, encode::Terms::Budget::ComparisonLeaves);
+    bool small = splitProvenance(prov);
     for (uint64_t x : xs)
       mergeEdge(bag, x, small ? t.land(base, into(prov, x, integers)) : base);
     if (read && exact)
