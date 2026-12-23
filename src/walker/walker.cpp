@@ -4313,6 +4313,7 @@ public:
     if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      syncHistorySites();
       if (saved.layout)
         mem.rollbackLayout(std::move(*saved.layout));
     }
@@ -7284,19 +7285,24 @@ private:
     return mem.load(st, ptr, cell.getType());
   }
 
+  // A value used as a fixed cell in one proposal may instead name an
+  // immutable SSA input in another. Keep only header positions and actual
+  // memory reads in these short-lived caches.
+  using PhiPositions = DenseMap<const PHINode *, unsigned>;
+  using ArrivalReads = DenseMap<const Value *, Term>;
+
   // Snapshot only values specific to this arrival. An immutable operand
   // can be encoded while checking a candidate, but recording a base visit
   // must not introduce bindings or symbols for it.
   Term arrivalValue(const analysis::Candidate &c, const Arrival &a, const Value *v,
-                    bool encodeImmutable) {
+                    bool encodeImmutable, PhiPositions &positions) {
     if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
-      unsigned p = 0;
-      for (const PHINode &other : c.header->phis()) {
-        if (&other == phi)
-          break;
-        ++p;
+      if (positions.empty()) {
+        unsigned index = 0;
+        for (const PHINode &other : c.header->phis())
+          positions.try_emplace(&other, index++);
       }
-      return a.phiValues[p];
+      return a.phiValues[positions.find(phi)->second];
     }
     if (auto *cell = c.cell(v)) {
       memory::State st = a.mem;
@@ -7319,7 +7325,8 @@ private:
   // path's, which would narrow the candidate's values that are not header
   // phis and so assume more than was checked
   // (docs/survey/2026-12-11-step-candidate-facts.md).
-  Term holds(const analysis::Candidate &c, Arrival &a) {
+  Term holds(const analysis::Candidate &c, Arrival &a, PhiPositions &phiPositions,
+             ArrivalReads &reads) {
     std::swap(enc.facts, a.facts);
     // A preceding prefix visit can also leave a disjoint memory context.
     Term context = mem.getContext();
@@ -7328,7 +7335,14 @@ private:
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
-    auto input = [&](const Value *v) { return arrivalValue(c, a, v, true); };
+    auto input = [&](const Value *v) {
+      if (c.witness || !(isa<GlobalVariable, AllocaInst>(v) || c.cell(v)))
+        return arrivalValue(c, a, v, true, phiPositions);
+      auto [it, fresh] = reads.try_emplace(v);
+      if (fresh)
+        it->second = arrivalValue(c, a, v, true, phiPositions);
+      return it->second;
+    };
     if (c.pointer) {
       auto old = mem.getContext();
       mem.setContext(a.guard);
@@ -7564,6 +7578,7 @@ private:
         (*step->samples)[l->getHeader()].push_back(std::move(sample));
       }
     }
+    PhiPositions positions;
     if (base || (step && assume && opts.induction == 1 && opts.abstractInner.empty())) {
       auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
                           : (check ? step->goals : step->hypotheses)[l->getHeader()];
@@ -7582,7 +7597,9 @@ private:
           if (!evaluable(c, l, fi))
             continue;
           for (const auto &[value, coefficient] : c.terms) {
-            Term x = arrivalValue(c, a, value, false);
+            if (visit.values.contains(value))
+              continue;
+            Term x = arrivalValue(c, a, value, false, positions);
             if (x) {
               visit.values.try_emplace(value, x);
               if (captureConstants)
@@ -7601,6 +7618,8 @@ private:
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
+    // All candidates see the same unmodified arrival until the final learn.
+    SmallVector<ArrivalReads, 2> reads(arrivals.size());
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
                        decltype(opts.candidates->evidence) *evidence) {
@@ -7611,8 +7630,8 @@ private:
         if (!evaluable(list[n], l, fi))
           continue;
         Term violated = t.boolean(false);
-        for (auto [a, h] : zip(arrivals, all)) {
-          Term in = holds(list[n], a);
+        for (auto [a, h, cache] : zip(arrivals, all, reads)) {
+          Term in = holds(list[n], a, positions, cache);
           violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
           h = t.land(h, in);
         }
@@ -10025,33 +10044,63 @@ private:
     return pointsTo.get();
   }
 
-  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
-    const size_t count = mem.historyCount();
-    if (historySites.size() > count)
-      historySites.resize(count);
-    SmallVector<unsigned, 4> partitions;
-    if (!count)
-      return partitions;
-    analysis::PointsTo::Result targets;
-    const auto *pt = getPointsTo();
-    // The rows are appended in the same order as historySites at each cut.
+  // A resumed cut can reuse a row number for another allocation site.
+  // Drop derived data when either appending or rolling back rows.
+  void syncHistorySites() {
+    if (historySites.size() > mem.historyCount()) {
+      historySites.resize(mem.historyCount());
+      historyRows.clear();
+      historical.clear();
+    }
+  }
+
+  analysis::PointsTo::Result historyTargets(const Value *v) {
+    syncHistorySites();
     // A missing association is unknown, never an empty points-to set.
-    if (historySites.size() == count && pt && pt->valid() && v &&
-        v->getType()->isPointerTy())
-      targets = pt->targets(v);
-    for (size_t i = 0; i < count; ++i)
-      if (!targets.complete || llvm::is_contained(targets.objects, historySites[i]))
+    if (historySites.size() != mem.historyCount() || !v || !v->getType()->isPointerTy())
+      return {};
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid())
+      return {};
+    if (historyRows.empty())
+      for (unsigned i = 0; i < historySites.size(); ++i)
+        historyRows[historySites[i]].push_back(i);
+    return pt->targets(v);
+  }
+
+  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
+    SmallVector<unsigned, 4> partitions;
+    if (!mem.historyCount())
+      return partitions;
+    auto targets = historyTargets(v);
+    if (!targets.complete) {
+      for (unsigned i = 0; i < mem.historyCount(); ++i)
         partitions.push_back(i);
+      return partitions;
+    }
+    for (auto *object : targets.objects)
+      if (auto it = historyRows.find(object); it != historyRows.end())
+        partitions.append(it->second);
+    llvm::sort(partitions);
     return partitions;
   }
 
   bool mayBeHistorical(const Value *v) {
-    return !historyPartitions(v).empty();
+    syncHistorySites();
+    if (!mem.historyCount())
+      return false;
+    if (auto it = historical.find(v); it != historical.end())
+      return it->second;
+    auto targets = historyTargets(v);
+    bool possible = !targets.complete || llvm::any_of(targets.objects, [&](auto *o) {
+      return historyRows.contains(o);
+    });
+    historical.try_emplace(v, possible);
+    return possible;
   }
 
   bool opaqueReachesHistory(const CallBase &c) {
-    if (historySites.size() > mem.historyCount())
-      historySites.resize(mem.historyCount());
+    syncHistorySites();
     if (historySites.size() != mem.historyCount())
       return true;
     if (historySites.empty())
@@ -10274,8 +10323,9 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
-    if (historySites.size() > mem.historyCount())
-      historySites.resize(mem.historyCount());
+    syncHistorySites();
+    historyRows.clear();
+    historical.clear();
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
                                    writes.releases(), slots, ranges, stores, sources,
                                    writes.stackSites.size());
@@ -17541,6 +17591,8 @@ private:
   bool incremental;
   const Function *entryFn = nullptr;
   SmallVector<const Value *, 4> historySites;
+  DenseMap<const Value *, SmallVector<unsigned, 2>> historyRows;
+  DenseMap<const Value *, bool> historical;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared logical growth allowance; each loop also has a storage allowance.
   unsigned foldBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
