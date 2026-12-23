@@ -1685,6 +1685,98 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
   }
 }
 
+// An assertion on a value leaving a loop sometimes holds at every visit.
+// Recover the individual comparisons forced by a successful check, including
+// the short-circuit form in which a failing arm supplies zero to a join.
+// These are proposals only. Entry and preservation must establish each one.
+static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candidate> &out) {
+  if (loops.empty())
+    return;
+  SmallVector<std::pair<Value *, bool>> work;
+  auto avoid = [&](BasicBlock *from, BasicBlock *to) {
+    if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
+      if (br->getSuccessor(0) != br->getSuccessor(1))
+        work.emplace_back(br->getCondition(), br->getSuccessor(1) == to);
+  };
+  for (auto &i : instructions(f)) {
+    auto *call = dyn_cast<CallBase>(&i);
+    if (!call || !call->getCalledFunction())
+      continue;
+    auto name = call->getCalledFunction()->getName();
+    if (name == "__VERIFIER_assert" && call->arg_size() == 1)
+      work.emplace_back(call->getArgOperand(0), true);
+    if (name == "reach_error" || name == "__assert_fail")
+      for (auto *pred : predecessors(i.getParent()))
+        avoid(pred, i.getParent());
+  }
+  SmallPtrSet<Value *, 16> seen[2];
+  while (!work.empty()) {
+    auto [v, truth] = work.pop_back_val();
+    auto *i = dyn_cast<Instruction>(v);
+    if (!i || !i->getType()->isIntegerTy() || !seen[truth].insert(v).second)
+      continue;
+    if (isa<ZExtInst, SExtInst>(i)) {
+      work.emplace_back(i->getOperand(0), truth);
+      continue;
+    }
+    if (auto *phi = dyn_cast<PHINode>(i)) {
+      if (loops.isLoopHeader(phi->getParent()))
+        continue;
+      for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n) {
+        auto *arg = phi->getIncomingValue(n);
+        if (auto *c = dyn_cast<ConstantInt>(arg)) {
+          if (c->isZero() == truth)
+            avoid(phi->getIncomingBlock(n), phi->getParent());
+        } else
+          work.emplace_back(arg, truth);
+      }
+      continue;
+    }
+    if (i->getType()->isIntegerTy(1) &&
+        i->getOpcode() == (truth ? Instruction::And : Instruction::Or)) {
+      for (Value *arg : i->operands())
+        work.emplace_back(arg, truth);
+      continue;
+    }
+    auto *cmp = dyn_cast<CmpInst>(i);
+    if (!cmp)
+      continue;
+    unsigned side = isa<ConstantInt, ConstantFP>(cmp->getOperand(0));
+    auto *bound = cmp->getOperand(1 - side);
+    auto *value = cmp->getOperand(side);
+    if (!isa<ConstantInt, ConstantFP>(bound))
+      continue;
+    // Strip only single-input exit phis. A calculation after the loop,
+    // a merge with another value or a reload is not a carried register.
+    auto *phi = dyn_cast<PHINode>(value);
+    SmallPtrSet<PHINode *, 4> path;
+    while (phi && !loops.isLoopHeader(phi->getParent()) && phi->getNumIncomingValues() == 1 &&
+           path.insert(phi).second)
+      phi = dyn_cast<PHINode>(phi->getIncomingValue(0));
+    if (!phi)
+      continue;
+    Loop *loop = loops.getLoopFor(phi->getParent());
+    if (!loop || loop->getHeader() != phi->getParent() || loop->contains(i))
+      continue;
+    Candidate c{loop->getHeader(), {}, {}};
+    if (auto *k = dyn_cast<ConstantInt>(bound)) {
+      auto pred = side ? cmp->getSwappedPredicate() : cmp->getPredicate();
+      if (!truth)
+        pred = CmpInst::getInversePredicate(pred);
+      c.terms.emplace_back(phi, APInt(k->getBitWidth(), 1));
+      c.allowed.push_back(ConstantRange::makeExactICmpRegion(pred, k->getValue()));
+    } else {
+      auto expr = std::make_shared<WitnessExpression>();
+      expr->inputs.emplace_back(value, phi);
+      expr->instructions.push_back(cmp);
+      expr->result = cmp;
+      expr->negate = !truth;
+      c.witness = std::move(expr);
+    }
+    out.push_back(std::move(c));
+  }
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -1764,6 +1856,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // their own header, where entry and preservation can check them.
       DominatorTree dt(*f);
       LoopInfo loops(dt);
+      if (calls.unreachCall)
+        postLoopComparisons(*f, loops, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
