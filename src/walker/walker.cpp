@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "walker/ranking.h"
 #include "ir/load.h"
 #include "ir/mutex.h"
 #include "ir/threads.h"
@@ -4115,28 +4116,14 @@ public:
   // IR is invariant, its path-simplified term need not be repeatable.
   void rankAddress(Loop &loop, LoadInst &load) {
     Value *pointer = load.getPointerOperand();
-    SmallVector<std::pair<Value *, bool>, 8> work{{pointer, false}};
-    SmallPtrSet<Value *, 8> seen;
     SmallVector<Instruction *, 8> order;
-    while (!work.empty()) {
-      auto [v, ready] = work.pop_back_val();
-      if (ready) {
-        order.push_back(cast<Instruction>(v));
-        continue;
-      }
-      if (!seen.insert(v).second)
-        continue;
-      auto *i = dyn_cast<Instruction>(v);
-      if (!i || !loop.contains(i)) {
-        enc.value(v); // Keep the same outside binding for the real walk.
-        continue;
-      }
-      if (!isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BinaryOperator>(i))
-        return;
-      work.emplace_back(i, true);
-      for (Value *operand : i->operands())
-        work.emplace_back(operand, false);
-    }
+    if (!rankAddressOrder(loop, pointer, order, [&](Value *v) {
+          if (auto *i = dyn_cast<Instruction>(v); i && loop.contains(i))
+            return false;
+          enc.value(v); // Keep the same outside binding for the real walk.
+          return true;
+        }))
+      return;
     auto mark = enc.markBindings();
     auto restore = scope_exit([&] { enc.restoreBindings(mark); });
     for (Instruction *i : order)

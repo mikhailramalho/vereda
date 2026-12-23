@@ -4549,7 +4549,8 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   return it != filled.end() ? it->second.second : Ref();
 }
 
-bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
+template <class F>
+bool Terms::allScalarNodes(llvm::ArrayRef<Ref> roots, F accept) const {
   llvm::DenseSet<const void *> seen;
   llvm::SmallVector<Ref, 32> pending(roots.begin(), roots.end());
   while (!pending.empty()) {
@@ -4559,6 +4560,26 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
     const Node *n = node(r);
     if (!n || n->op == Op::Select)
       continue;
+    if (!accept(n))
+      return false;
+    pending.append({n->a, n->b, n->c});
+  }
+  return true;
+}
+
+void Terms::comparisons(llvm::ArrayRef<Ref> roots,
+                        llvm::function_ref<void(Ref, Ref, bool)> visit) const {
+  allScalarNodes(roots, [&](const Node *n) {
+    if (n->op == Op::Slt || n->op == Op::Sle)
+      visit(n->a, n->b, true);
+    if (n->op == Op::Ult || n->op == Op::Ule)
+      visit(n->a, n->b, false);
+    return true;
+  });
+}
+
+bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
+  return allScalarNodes(roots, [&](const Node *n) {
     switch (n->op) {
     case Op::Mul: case Op::UMulO: case Op::SMulO: {
       auto shiftScale = [](const APInt *c) {
@@ -4581,9 +4602,8 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
     default:
       break;
     }
-    pending.append({n->a, n->b, n->c});
-  }
-  return true;
+    return true;
+  });
 }
 
 bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
