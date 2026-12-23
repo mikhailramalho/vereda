@@ -4227,6 +4227,15 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       Ref old = select(rewriteArray(arr, preservedArrays), index);
       return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
+    // Constant indices already share a cached read and native store
+    // lookups. Leave those choices intact for the array solver.
+    if (!constant(index)) {
+      // This symbolic read would constrain every reachable lambda at
+      // this index. Read the joined arrays as scalars instead. Stop once
+      // a single definition suffices, keeping ordinary store chains native.
+      FoldGuard guard(selectDepth);
+      return reduce(arr, index);
+    }
   }
   // Only a newly interned select needs the preservation equations.
   size_t before = entries.size();
@@ -4333,7 +4342,20 @@ Ref Terms::lambda(const camada::SMTSortRef &sort, const std::string &name, Def d
 Ref Terms::reduce(const Ref &l, const Ref &index) {
   if (auto it = reduced.find({l.id(), index.id()}); it != reduced.end())
     return it->second.second;
-  Ref r = lambdas.at(l.id()).def(index);
+  Ref r;
+  if (auto it = lambdas.find(l.id()); it != lambdas.end()) {
+    r = it->second.def(index);
+  } else {
+    const Node n = *node(l);
+    if (n.op == Op::Ite) {
+      Ref yes = select(n.b, index);
+      Ref no = select(n.c, index);
+      r = ite(n.a, yes, no);
+    } else {
+      assert(n.op == Op::Store);
+      r = ite(eq(n.b, index), n.c, select(n.a, index));
+    }
+  }
   reduced.try_emplace({l.id(), index.id()}, index, r);
   return r;
 }
