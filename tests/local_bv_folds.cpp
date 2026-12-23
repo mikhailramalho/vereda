@@ -21,6 +21,36 @@ int main() {
     assert(s.checkSatAssuming({s.mkNot(s.mkEqual(raw(folded), exact))}) ==
            camada::CheckResult::UNSAT);
   };
+  for (unsigned w : {1u, 4u, 8u}) {
+    Term x = t.symbol("div_x" + std::to_string(w), s.mkBVSort(w));
+    Term y = t.symbol("div_y" + std::to_string(w), s.mkBVSort(w));
+    Term a = t.sext(x, 8), b = t.sext(y, 8), u = t.zext(x, 8);
+    Term c = t.bv(3, w + 8), d = t.bv(4, w + 8);
+    same(t.sdiv(a, b), s.mkBVSDiv(raw(a), raw(b)));
+    same(t.srem(a, b), s.mkBVSRem(raw(a), raw(b)));
+    same(t.sdiv(a, c), s.mkBVSDiv(raw(a), raw(c)));
+    same(t.srem(a, c), s.mkBVSRem(raw(a), raw(c)));
+    same(t.udiv(u, c), s.mkBVUDiv(raw(u), raw(c)));
+    same(t.urem(u, c), s.mkBVURem(raw(u), raw(c)));
+    same(t.ashr(a, c), s.mkBVAshr(raw(a), raw(c)));
+    for (auto z : {t.shl(a, c), t.mul(a, d)})
+      same(t.ashr(z, c), s.mkBVAshr(raw(z), raw(c)));
+  }
+  {
+    Term a = t.symbol("path_x", s.mkBVSort(8)), b = t.symbol("path_y", s.mkBVSort(8));
+    auto bounds = [&](Term x) -> std::optional<Terms::Bounds> {
+      if (x == a)
+        return Terms::Bounds{0, 5, 0, 5};
+      if (x == b)
+        return Terms::Bounds{6, 20, 6, 20};
+      return std::nullopt;
+    };
+    assert(t.assuming(t.udiv(a, b), bounds) == t.bv(0, 8));
+    assert(t.assuming(t.urem(a, b), bounds) == a);
+    assert(t.assuming(t.sdiv(a, b), bounds) == t.udiv(a, b));
+    assert(t.assuming(t.srem(a, b), bounds) == t.urem(a, b));
+    assert(t.assuming(t.ashr(a, b), bounds) == t.lshr(a, b));
+  }
   Term g = t.symbol("guard", s.mkBoolSort());
   Term h = t.symbol("other_guard", s.mkBoolSort());
   // An unequal constant arm exposes the guard on a scalar choice. Keep
@@ -58,6 +88,21 @@ int main() {
     Term min = t.bv(APInt::getSignedMinValue(w)), ones = t.bv(APInt::getAllOnes(w));
     Term y = t.symbol("y" + std::to_string(w), s.mkBVSort(w));
     Term z = t.symbol("z" + std::to_string(w), s.mkBVSort(w));
+    same(t.mul(x, ones), s.mkBVMul(raw(x), raw(ones)));
+    same(t.sdiv(x, ones), s.mkBVSDiv(raw(x), raw(ones)));
+    same(t.srem(x, ones), s.mkBVSRem(raw(x), raw(ones)));
+    same(t.udiv(c(0), x), s.mkBVUDiv(raw(c(0)), raw(x)));
+    same(t.urem(c(0), x), s.mkBVURem(raw(c(0)), raw(x)));
+    for (Term k : {c(0), c(1), min, ones, t.add(min, c(1)), t.sub(ones, c(1))}) {
+      compare(x, k);
+      compare(k, x);
+      compare(t.concat(ones, x), t.concat(min, k));
+      compare(t.concat(ones, k), t.concat(ones, x));
+    }
+    Term positive = t.zext(x, 1);
+    assert(t.sext(positive, 1) == t.zext(x, 2));
+    assert(t.ashr(positive, t.zext(y, 1)) == t.lshr(positive, t.zext(y, 1)));
+    assert(t.isFalse(t.eq(t.concat(x, c(0)), t.concat(c(0), c(1)))));
     Term equal = t.eq(x, y);
     for (auto [a, b] : {std::pair(t.add(x, z), t.add(z, y)),
                         std::pair(t.sub(x, z), t.sub(y, z)),

@@ -3,7 +3,7 @@
 #include "analysis/andersen.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
-#include <llvm/Analysis/CFG.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -137,10 +137,27 @@ bool sequentializeThreads(Function &entry, bool memorySafety) {
   // Every store in a worker may overlap another instance of that worker.
   // In main only stores reachable after a create can interfere. Reachability
   // also includes a later iteration of a spawn loop.
+  // Calls were collected in instruction order. In a spawn block only
+  // the suffix after its first create is concurrent, unless a path from
+  // a create reaches the block on entry (including a loop backedge).
+  DenseMap<BasicBlock *, Instruction *> first;
+  SmallPtrSet<BasicBlock *, 16> after;
+  SmallVector<BasicBlock *> work;
+  auto enqueue = [&](BasicBlock *block) {
+    for (auto *next : successors(block))
+      if (after.insert(next).second)
+        work.push_back(next);
+  };
+  for (auto *c : creates)
+    if (first.try_emplace(c->getParent(), c).second)
+      enqueue(c->getParent());
+  while (!work.empty())
+    enqueue(work.pop_back_val());
   auto concurrent = [&](Instruction *i) {
-    if (i->getFunction() != &entry) return true;
-    for (auto *c : creates) if (isPotentiallyReachable(c, i)) return true;
-    return false;
+    auto *block = i->getParent();
+    if (i->getFunction() != &entry || after.contains(block)) return true;
+    auto *spawn = first.lookup(block);
+    return spawn && spawn->comesBefore(i);
   };
   // Shared pointer cells must remain frozen, including through type-punned
   // integer writes. Keep their provenance for every dereference.

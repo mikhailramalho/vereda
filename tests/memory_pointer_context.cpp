@@ -11,6 +11,35 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // The same index can have different bounds on two paths through one table.
+  // Only the bytes, never the path-specific selection, can be reused.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    Term table = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+    Term x = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    Term y = mem.allocate(t.bv(8, bits), 8, t.boolean(true));
+    mem.store(st, table, x, ptr);
+    mem.store(st, mem.advance(table, t.bv(8, bits)), y, ptr);
+    Term off = t.symbol("table-offset", (*solver)->mkBVSort(bits));
+    for (uint64_t pos : {0u, 8u}) {
+      mem.known = [&](const Term &v) -> std::optional<Terms::Bounds> {
+        if (v != off)
+          return std::nullopt;
+        return Terms::Bounds{pos, pos, int64_t(pos), int64_t(pos)};
+      };
+      Term loaded = mem.load(st, mem.advance(table, off), ptr);
+      assert(t.isTrue(mem.equal(loaded, pos ? y : x)));
+      mem.known = {};
+    }
+  }
+
   // A single symbolic object selector serves every byte, even across
   // element boundaries. Check both the destination and the untouched arm.
   for (unsigned bits : {32u, 64u})
@@ -495,5 +524,22 @@ int main() {
     baseMemory.rollbackObjects(objectMark);
     Term replacement = baseMemory.allocate(bt.bv(16, bits), 8, bt.boolean(true), false);
     sameBase(replacement, baseMemory.address(replacement));
+
+    // Rollback can reuse an exposed id for private storage. Root scans
+    // must skip that id, the null sentinel and exposed code addresses.
+    auto exposureSlot = [&](bool exposed, Memory::Kind kind = Memory::Kind::Stack) {
+      return baseMemory.allocate(bt.bv(8, bits), 8, bt.boolean(true), exposed, kind);
+    };
+    Term firstRoot = exposureSlot(true);
+    auto mark = baseMemory.markObjects();
+    exposureSlot(true);
+    baseMemory.rollbackObjects(mark);
+    exposureSlot(false);
+    exposureSlot(true, Memory::Kind::Code);
+    Term lastRoot = exposureSlot(true);
+    llvm::SmallVector<Term, 4> exposedRoots;
+    baseMemory.appendExposedObjects(exposedRoots);
+    assert(exposedRoots.size() == 2 && exposedRoots[0] == firstRoot &&
+           exposedRoots[1] == lastRoot);
   }
 }

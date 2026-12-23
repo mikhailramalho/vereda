@@ -1356,7 +1356,7 @@ static void recordSanitizers(Module &m) {
 
 // Clang omits the trap location for parameter VLA bounds. Recover the
 // checked expression before optimization removes its load and debug records.
-static void locateVlaBound(CallBase &call) {
+static void locateVlaBound(CallBase &call, DenseMap<Function *, DebugLoc> &fallbacks) {
   if (call.getDebugLoc())
     return;
   if (BasicBlock *pred = call.getParent()->getSinglePredecessor())
@@ -1371,6 +1371,11 @@ static void locateVlaBound(CallBase &call) {
                 call.setDebugLoc(bound->getDebugLoc());
                 return;
               }
+  auto [slot, fresh] = fallbacks.try_emplace(call.getFunction());
+  if (!fresh) {
+    call.setDebugLoc(slot->second);
+    return;
+  }
   // A parameter line is unambiguous only when all parameter declarations
   // agree. DILocalVariable has no column; do not invent one.
   const DILocalVariable *parameter = nullptr;
@@ -1392,6 +1397,7 @@ static void locateVlaBound(CallBase &call) {
                                    parameter->getScope()));
   else if (sp)
     call.setDebugLoc(DILocation::get(call.getContext(), sp->getLine(), 0, sp));
+  slot->second = call.getDebugLoc();
 }
 
 // Names clang's division-overflow, shift and float-cast checks as ESBMC
@@ -1400,6 +1406,7 @@ static void locateVlaBound(CallBase &call) {
 // reports a non-negative base that loses bits as an arithmetic overflow
 // and the rest as undefined behaviour, so its trap is split in two.
 static void nameSanitizerChecks(Module &m) {
+  DenseMap<Function *, DebugLoc> vlaFallbacks;
   SmallVector<CallBase *, 8> calls;
   for (Function &f : m)
     for (Instruction &i : instructions(f))
@@ -1411,7 +1418,7 @@ static void nameSanitizerChecks(Module &m) {
     StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
     if (code && code->equalsInt(24)) // VLABoundNotPositive
-      locateVlaBound(*c);
+      locateVlaBound(*c, vlaFallbacks);
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
       continue;
@@ -1796,8 +1803,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
     // the cycle of an inner loop. Query its dominating contexts as well. The
     // operand must already be defined there; otherwise a phi from a later
     // iteration would not denote the value constrained at that context.
-    auto rangeAt = [&](const Use &use) {
-      ConstantRange range = lvi.getConstantRangeAtUse(use, false);
+    auto rangeAt = [&](const Use &use, ConstantRange range) {
       auto *at = cast<Instruction>(use.getUser());
       Value *value = use.get();
       if (isa<Constant>(value))
@@ -1814,7 +1820,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       return range;
     };
     SmallVector<WeakVH, 8> settled;
-    SmallVector<WithOverflowInst *, 8> proved;
+    SmallSetVector<WithOverflowInst *, 8> proved;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *bit = dyn_cast<ExtractValueInst>(&i);
       auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
@@ -1827,8 +1833,8 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
                                                         wo->getNoWrapKind()).contains(left);
       };
       if (!left.isEmptySet() && !right.isEmptySet() && !noWrap()) {
-        left = rangeAt(wo->getArgOperandUse(0));
-        right = rangeAt(wo->getArgOperandUse(1));
+        left = rangeAt(wo->getArgOperandUse(0), left);
+        right = rangeAt(wo->getArgOperandUse(1), right);
       }
       // An empty range is code LazyValueInfo holds unreachable; leave it.
       if (left.isEmptySet() || right.isEmptySet() || !noWrap())
@@ -1836,8 +1842,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       for (User *u : bit->users())
         if (auto *br = dyn_cast<CondBrInst>(u))
           settled.push_back(br);
-      if (!is_contained(proved, wo))
-        proved.push_back(wo);
+      proved.insert(wo);
       bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
       bit->eraseFromParent();
     }
@@ -6220,16 +6225,6 @@ static void keepAddressCompares(Module &m, bool keep) {
     }
     return false;
   };
-  // Whether a call that may free memory can run after from and before to.
-  auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
-    for (Instruction &i : instructions(*to->getFunction())) {
-      auto *c = dyn_cast<CallBase>(&i);
-      if (c && !isa<IntrinsicInst>(c) && !reportsOnly(c) && !c->hasFnAttr(Attribute::NoFree) &&
-          isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to))
-        return true;
-    }
-    return false;
-  };
   // A difference of two fixed offsets from the same SSA pointer cannot
   // reveal its address. The base cancels modulo the pointer width, even
   // after a wrapping GEP. A wider conversion could expose that wrap.
@@ -6281,6 +6276,23 @@ static void keepAddressCompares(Module &m, bool keep) {
           }
         }
     }
+    // Index candidate calls only if a rebuilt pointer needs a lifetime check.
+    std::optional<SmallVector<CallBase *>> mayFree;
+    auto mayFreeBetween = [&](Instruction *from, Instruction *to) {
+      if (!mayFree) {
+        mayFree.emplace();
+        for (Instruction &i : instructions(f))
+          if (auto *c = dyn_cast<CallBase>(&i); c && !isa<IntrinsicInst>(c) && !reportsOnly(c) &&
+              !c->hasFnAttr(Attribute::NoFree))
+            mayFree->push_back(c);
+      }
+      return any_of(*mayFree, [&](CallBase *c) {
+        return isPotentiallyReachable(from, c) && isPotentiallyReachable(c, to);
+      });
+    };
+    // Every reached node in a single-source, PHI-free walk has the same
+    // source. Reuse it when another comparison shares part of the expression.
+    DenseMap<Value *, PtrToIntInst *> single;
     for (User *u : compares) {
       work.assign(u->op_begin(), u->op_end());
       SmallPtrSet<Value *, 16> seen;
@@ -6290,13 +6302,18 @@ static void keepAddressCompares(Module &m, bool keep) {
         Value *v = work.pop_back_val();
         if (!reached.contains(v) || !seen.insert(v).second)
           continue;
-        if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
+        if (auto *source = single.lookup(v)) {
+          from.insert(source);
+        } else if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
           from.insert(pi);
         } else {
           phi |= isa<PHINode>(v);
           append_range(work, cast<Instruction>(v)->operands());
         }
       }
+      if (from.size() == 1 && !phi)
+        for (Value *v : seen)
+          single.try_emplace(v, from.front());
       if (from.size() > 1 || phi ||
           (rebuilt.contains(u) && any_of(from, [&](PtrToIntInst *pi) {
              return mayFreeBetween(pi, cast<Instruction>(u));

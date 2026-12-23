@@ -356,6 +356,8 @@ private:
   DenseMap<const BasicBlock *, Env> in, out;
   DenseMap<const BasicBlock *, unsigned> rank;
   DenseMap<const Value *, unsigned> readRanks;
+  DenseMap<const BasicBlock *, SmallVector<std::pair<const LoadInst *, uint32_t>, 2>>
+      trailingLoads;
 
   // The lowest rank of a block that may read v's entry: its own (a load
   // narrows itself), its users', and, for the comparisons, casts and
@@ -461,12 +463,18 @@ private:
     // A branch's constraint on a load also constrains its cell if nothing
     // could have written memory since that load. Later blocks then reload
     // the narrowed range, as a counter's increment does after its exit test.
-    for (const Instruction &i : *p)
-      if (auto *load = dyn_cast<LoadInst>(&i))
-        if (auto idx = program.indexOf(load->getPointerOperand());
-            idx && none_of(make_range(std::next(load->getIterator()), p->end()),
-                           [](const Instruction &after) { return after.mayWriteToMemory(); }))
-          e.globals.set(*idx, e.globals.get(*idx).intersectWith(get(e, load)));
+    auto [loads, fresh] = trailingLoads.try_emplace(p);
+    if (fresh)
+      for (const Instruction &i : reverse(*p)) {
+        if (auto *load = dyn_cast<LoadInst>(&i))
+          if (auto idx = program.indexOf(load->getPointerOperand()))
+            loads->second.emplace_back(load, *idx);
+        if (i.mayWriteToMemory())
+          break;
+      }
+    // Keep the original intersection order even for wrapped ranges.
+    for (auto [load, idx] : reverse(loads->second))
+      e.globals.set(idx, e.globals.get(idx).intersectWith(get(e, load)));
     return true;
   }
 

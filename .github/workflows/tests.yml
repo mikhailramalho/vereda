@@ -99,7 +99,7 @@ jobs:
           name: regression-build
           compression-level: 0
           path: regression-build.tar.zst
-          retention-days: 7
+          retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -197,6 +197,9 @@ jobs:
     needs: [prepare, build, regression-shard, guard-mutations]
     if: ${{ always() && github.event.action != 'closed' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Require all upstream gates
         env:
@@ -232,6 +235,16 @@ jobs:
           path: regress-stats/
           retention-days: 30
           if-no-files-found: error
+      # The 1.3 GB build archive only feeds the shards. Once every gate has
+      # passed no rerun needs it, and keeping it filled the artifact quota.
+      - name: Delete the build archive
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=regression-build" \
+            -q '.artifacts[].id' | xargs -r -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/{}"
 
   # Catches performance changes across the whole suite. It takes the head's
   # numbers from regression above (each test's time and memory), then the

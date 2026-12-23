@@ -66,6 +66,14 @@ static void checkDiff(const Map &a, const Ref &ra, const Map &b, const Ref &rb) 
     if (!ra.count(k))
       want[k] = {nullptr, &v};
   assert(got.size() == want.size());
+  std::map<uint64_t, unsigned> counts;
+  Map::diffPruned(a, b, [&](uint64_t o) { return counts[o] >= 2; },
+                  [&](Key k, const int *x, const int *y) {
+                    assert(want.count(k));
+                    assert(++counts[k.first] <= 2);
+                  });
+  for (auto [k, xy] : want)
+    assert(counts[k.first] > 0);
   for (const auto &[k, xy] : want) {
     auto g = got.find(k);
     assert(g != got.end());

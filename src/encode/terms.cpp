@@ -7,6 +7,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
 using llvm::APInt;
@@ -57,6 +58,25 @@ void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
     registry.backends[&s].validate = std::move(validate);
 }
 
+// A direct solver pop (or a scope owned by another builder) may discard
+// assertions without passing through this builder's ConstraintMark. Only
+// the owner has an exact undo log position for the scope.
+static thread_local Terms *rollingBack;
+
+void Terms::poppedLayoutScope(camada::SMTSolver &s) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.backends.find(&s);
+  if (it == registry.backends.end()) return;
+  for (Terms *t : it->second.terms) {
+    if (t == rollingBack || t->assertedSeparations.empty()) continue;
+    for (size_t i : t->assertedSeparations)
+      t->pendingSeparations[i].asserted = false;
+    // Preserve log positions of any enclosing marked scope.
+    t->eagerSeparations = false;
+  }
+}
+
 bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
   LayoutBackend backend;
   {
@@ -93,12 +113,20 @@ Terms::Ref Terms::separationConstraint(const Separation &p) {
   return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
 }
 
+void Terms::assertSeparation(size_t index) {
+  auto pair = pendingSeparations[index];
+  if (pair.asserted) return;
+  addConstraint(separationConstraint(pair));
+  pendingSeparations[index].asserted = true;
+  assertedSeparations.push_back(index);
+}
+
 void Terms::flushSeparations() {
   if (eagerSeparations) return;
   eagerSeparations = true;
   if (!pendingSeparations.empty()) publishLayout();
-  for (const Separation &p : pendingSeparations)
-    addLayout(separationConstraint(p));
+  for (size_t i = 0; i < pendingSeparations.size(); ++i)
+    assertSeparation(i);
 }
 
 static uint64_t mixTermKey(uint64_t x) {
@@ -120,10 +148,9 @@ uint32_t Terms::hashKey(const Key &k) {
   return static_cast<uint32_t>(h);
 }
 
-Ref Terms::memoFind(const Key &k) const {
+Ref Terms::memoFind(const Key &k, uint32_t h) const {
   if (memoBuckets.empty())
     return {};
-  uint32_t h = hashKey(k);
   size_t mask = memoBuckets.size() - 1;
   for (size_t i = h & mask;; i = (i + 1) & mask) {
     const MemoBucket &b = memoBuckets[i];
@@ -358,13 +385,17 @@ Terms::ConstraintMark Terms::markConstraints() {
   publishLayout();
   s.push();
   return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
-          pendingSeparations.size(), eagerSeparations};
+          pendingSeparations.size(), assertedSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  while (assertedSeparations.size() > mark.asserted) {
+    pendingSeparations[assertedSeparations.back()].asserted = false;
+    assertedSeparations.pop_back();
+  }
   pendingSeparations.resize(mark.separations);
   eagerSeparations = mark.eagerSeparations;
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
@@ -374,6 +405,7 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
     selects.erase(key);
   }
   if (generation == mark.generation) {
+    llvm::SaveAndRestore<Terms *> owner(rollingBack, this);
     s.pop();
     for (size_t i = mark.definitions; i < definitions.size(); ++i)
       s.addConstraint(definitions[i]);
@@ -1132,16 +1164,12 @@ Ref Terms::filledWith(const Ref &e) const {
 Ref Terms::make(Node n) {
   Key k{n.op, n.a.id(), n.b.id(), n.c.id(), n.op == Op::Store ? 0 : n.x, n.y};
   uint32_t h = hashKey(k);
-  if (!memoBuckets.empty()) {
-    size_t mask = memoBuckets.size() - 1;
-    for (size_t i = h & mask;; i = (i + 1) & mask) {
-      const MemoBucket &b = memoBuckets[i];
-      if (b.idx == MemoBucket::Empty)
-        break;
-      if (b.hash == h && matches(entries[b.idx].n, k))
-        return entries[b.idx].self;
-    }
-  }
+  if (Ref existing = memoFind(k, h))
+    return existing;
+  return makeNew(std::move(n), h);
+}
+
+Ref Terms::makeNew(Node n, uint32_t h) {
   Ref r;
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
@@ -1413,7 +1441,9 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
     }
     // An already-interned Add was normalised when built (or built directly via
     // make(), in which case returning it skips a fold but remains sound).
-    if (Ref existing = memoFind({Op::Add, a.id(), b.id(), nullptr, 0, 0}))
+    Key k{Op::Add, a.id(), b.id(), nullptr, 0, 0};
+    uint32_t h = hashKey(k);
+    if (Ref existing = memoFind(k, h))
       return existing;
     if (Ref existing = memoFind({Op::Add, b.id(), a.id(), nullptr, 0, 0}))
       return existing;
@@ -1422,10 +1452,13 @@ Ref Terms::add(const Ref &a0, const Ref &b0) {
       return n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul ||
                    (n->op == Op::Shl && constant(n->b)));
     };
+    // Preserve the original operand order. Both orders missed above.
     if (a != b && !isLinear(a) && !isLinear(b))
-      return makeComm(Op::Add, a, b);
-    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}},
-                  [&] { return makeComm(Op::Add, a, b); });
+      return makeNew({Op::Add, a, b}, h);
+    size_t before = entries.size();
+    return linear({{a, APInt(a.width(), 1)}, {b, APInt(a.width(), 1)}}, [&] {
+      return entries.size() == before ? makeNew({Op::Add, a, b}, h) : makeComm(Op::Add, a, b);
+    });
   }
 }
 
@@ -1964,6 +1997,15 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // Match a negated operand as a factor of -1 before regrouping.
+    if (ca || cb) {
+      const Node *n = node(ca ? b : a);
+      if (n && n->op == Op::Sub && constant(n->a) && constant(n->a)->isZero()) {
+        a = n->b;
+        b = bv(-(ca ? *ca : *cb));
+        continue;
+      }
+    }
     // Multiplication by 2^k + 1 places a second copy k bits above
     // the first. If they cannot overlap, concatenate their surviving
     // bits directly, including any truncation of the upper copy.
@@ -1982,6 +2024,14 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      // Two signed operands fit in the sum of their original widths,
+      // including the product of their most negative values.
+      const Node *left = node(a), *right = node(b);
+      if (left && right && left->op == Op::SExt && right->op == Op::SExt) {
+        k = uint64_t(left->a.width()) + right->a.width();
+        if (k < a.width())
+          return sext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      }
     }
     // In modular arithmetic (x - y) * z = -((y - x) * z), even at
     // signed minima. Reuse a multiplier already built in either order.
@@ -2003,8 +2053,11 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
       if (product)
         return sub(bv(0, a.width()), product);
     }
-    if (!regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
-      return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
+    if (regroup(Op::Mul, a, b, [](const APInt &x, const APInt &y) { return x * y; }))
+      continue;
+    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
+    if (ca && ca->isAllOnes()) return sub(bv(0, a.width()), b);
+    return ca ? makeComm(Op::Mul, b, a) : makeComm(Op::Mul, a, b);
   }
 }
 
@@ -2040,6 +2093,8 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return udiv(x, y); }))
       return r;
     if (cb && cb->isOne()) return a;
+    if (ca && ca->isZero())
+      return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     // x * c / c is x when x * c does not wrap.
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
       if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -2060,6 +2115,13 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
       // x / 2^k is x >> k (#708).
       if (cb && cb->isPowerOf2())
         return lshr(a, bv(cb->logBase2(), a.width()));
+      if (cb && !cb->isZero()) {
+        unsigned k = std::max(1u, unsignedBits(a));
+        if (cb->getActiveBits() > k)
+          return bv(0, a.width());
+        if (k < a.width())
+          return zext(udiv(extract(a, k - 1, 0), bv(cb->trunc(k))), a.width() - k);
+      }
       return make({Op::UDiv, a, b});
     }
     bool wraps = false;
@@ -2069,6 +2131,31 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     b = bv(product);
     a = n->a;
   }
+}
+
+// A narrowed quotient needs one spare dividend sign bit for MIN / -1
+// if the divisor is symbolic. Signed remainder always fits. Division by
+// zero returns either -1 or 1, so retain at least two bits.
+Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
+  const Node *left = node(a);
+  if (!left || left->op != Op::SExt)
+    return {};
+  unsigned bits = left->a.width();
+  if (const APInt *c = constant(b)) {
+    if (c->isZero() || c->isAllOnes())
+      return {};
+    bits = std::max(bits, c->getSignificantBits());
+  } else {
+    const Node *right = node(b);
+    if (!right || right->op != Op::SExt)
+      return {};
+    bits = std::max(bits + !remainder, right->a.width());
+  }
+  bits = std::max(bits, 2u);
+  if (bits >= a.width())
+    return {};
+  Ref x = extract(a, bits - 1, 0), y = extract(b, bits - 1, 0);
+  return sext(remainder ? srem(x, y) : sdiv(x, y), a.width() - bits);
 }
 
 // x / 1 is x, and (x / c1) / c2 is x / (c1 * c2) for positive c1 and c2
@@ -2082,11 +2169,14 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return sdiv(x, y); }))
       return r;
     if (cb && cb->isOne()) return a;
+    if (cb && cb->isAllOnes()) return sub(bv(0, a.width()), a);
     // SMT division of zero by zero yields all ones, as in udiv.
     if (ca && ca->isZero())
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return udiv(a, b);
+    if (Ref narrow = narrowSignedDivision(a, b, false))
+      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
@@ -2108,6 +2198,7 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
     if (ca && cb && !cb->isZero()) return bv(ca->urem(*cb));
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return urem(x, y); }))
       return r;
+    if (ca && ca->isZero()) return a;
     if (cb && cb->isOne()) return bv(0, a.width());
     if (const Node *n = node(a); n && n->op == Op::Mul && cb && !cb->isZero() && range(a))
       if (const APInt *c = constant(n->b); c && *c == *cb)
@@ -2126,6 +2217,13 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
         unsigned k = cb->logBase2();
         return zext(extract(a, k - 1, 0), a.width() - k);
       }
+      if (cb && !cb->isZero()) {
+        unsigned k = std::max(1u, unsignedBits(a));
+        if (cb->getActiveBits() > k)
+          return a;
+        if (k < a.width())
+          return zext(urem(extract(a, k - 1, 0), bv(cb->trunc(k))), a.width() - k);
+      }
       return make({Op::URem, a, b});
     }
     a = n->a;
@@ -2141,10 +2239,13 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (Ref r = lift(a, b, [this](const Ref &x, const Ref &y) { return srem(x, y); }))
       return r;
     if (cb && cb->isOne()) return bv(0, a.width());
+    if (cb && cb->isAllOnes()) return bv(0, a.width());
     // SMT remainder by zero returns the dividend.
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return urem(a, b);
+    if (Ref narrow = narrowSignedDivision(a, b, true))
+      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
@@ -2250,6 +2351,7 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
       return r;
     if (ca && (ca->isZero() || ca->isAllOnes())) return a;
     if (cb && cb->isZero()) return a;
+    if (unsignedBits(a) < a.width()) return lshr(a, b);
     if (!cb) return make({Op::AShr, a, b});
     unsigned w = a.width();
     if (cb->uge(w)) {
@@ -2257,6 +2359,15 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
       continue;
     }
     const Node *n = node(a);
+    unsigned by = cb->getZExtValue();
+    if (n && n->op == Op::SExt) {
+      unsigned k = n->a.width();
+      return sext(ashr(n->a, bv(std::min(by, k - 1), k)), w - k);
+    }
+    unsigned shift = 0;
+    if (n)
+      if (Ref base = leftScale(*n, shift); base && shift && shift <= by)
+        return sext(extract(base, w - shift - 1, by - shift), by);
     const APInt *c1 = n && n->op == Op::AShr ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::AShr, a, b});
     APInt sum = *c1 + *cb;
@@ -2750,6 +2861,7 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   if (const APInt *ca = constant(a)) return bv(ca->sext(ca->getBitWidth() + n));
   if (Ref r = lift(a, [&](const Ref &x) { return sext(x, n); }))
     return r;
+  if (unsignedBits(a) < a.width()) return zext(a, n);
   if (const Node *z = node(a)) {
     if (z->op == Op::SExt)
       return sext(z->a, z->x + n);
@@ -3096,10 +3208,33 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
       (max && (sign ? max->isMaxSignedValue() : max->isAllOnes())))
     return boolean(inclusive);
 
+  // At a one-value endpoint, the comparison fixes the operand.
+  if (cb) {
+    APInt low = sign ? APInt::getSignedMinValue(a.width()) : APInt(a.width(), 0);
+    if (*cb == (inclusive ? low : low + 1))
+      return eq(a, bv(low));
+  }
+  if (ca) {
+    APInt high = sign ? APInt::getSignedMaxValue(b.width()) : APInt::getAllOnes(b.width());
+    if (*ca == (inclusive ? high : high - 1))
+      return eq(b, bv(high));
+  }
+
   auto fits = [](const APInt &c, unsigned w) {
     return sign ? c.isSignedIntN(w) : c.getActiveBits() <= w;
   };
   const Node *na = node(a), *nb = node(b);
+  // Different high words decide the order. With matching high words
+  // the low words compare unsigned even for a signed whole.
+  if (const Node *n = ca ? nb : cb ? na : nullptr; n && n->op == Op::Concat)
+    if (const APInt *prefix = constant(n->a)) {
+      const APInt &k = ca ? *ca : *cb;
+      APInt high = k.extractBits(prefix->getBitWidth(), n->b.width());
+      if (*prefix != high)
+        return boolean((sign ? prefix->slt(high) : prefix->ult(high)) != bool(ca));
+      Ref low = bv(k.trunc(n->b.width()));
+      return compare<inclusive ? Op::Ule : Op::Ult>(ca ? low : n->b, ca ? n->b : low);
+    }
   if (na && nb && na->op == Op::Ite && nb->op == Op::Ite)
     if (Ref r = compareChoices(op, *na, *nb))
       return r;
@@ -3868,9 +4003,10 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
   }
-  bool fresh = !memoFind({Op::Select, arr.id(), index.id(), nullptr, 0, 0});
+  // Only a newly interned select needs the preservation equations.
+  size_t before = entries.size();
   Ref r = make({Op::Select, arr, index});
-  if (!lambdas.empty() && fresh && under.count(arr.id())) {
+  if (!lambdas.empty() && entries.size() != before && under.count(arr.id())) {
     llvm::SmallVector<Ref, 8> work{arr};
     while (!work.empty()) {
       Ref cur = work.pop_back_val();
@@ -3944,7 +4080,7 @@ Ref Terms::rewriteArray(const Ref &array, llvm::DenseMap<const void *, Ref> &rep
 }
 
 Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
-                 const Ref &below, Def inside) {
+                 const Ref &below, Def inside, std::function<bool(const Ref &)> misses) {
   Ref r(s.mkSymbol(name, sort));
   // The self select is free inside the range. Equating it to this
   // definition constrains only the elements that havoc must preserve.
@@ -3955,7 +4091,8 @@ Ref Terms::havoc(const camada::SMTSortRef &sort, const std::string &name,
     Ref arbitrary = make({Op::Select, r, index});
     return isTrue(in) ? arbitrary : ite(in, arbitrary, select(below, index));
   };
-  auto misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
+  if (!misses)
+    misses = [=, this](const Ref &index) { return isFalse(inside(index)); };
   lambdas.emplace(r.id(), Lambda{std::move(def), below, std::move(misses), std::move(inside)});
   preservedArrays.try_emplace(r.id(), below);
   return r;
@@ -5633,6 +5770,31 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     }
     if (r == x && (arr != a || b != n->b))
       r = select(arr, b);
+    break;
+  }
+  case Op::SDiv:
+  case Op::SRem:
+  case Op::AShr:
+  case Op::UDiv:
+  case Op::URem: {
+    Op op = n->op;
+    auto [p, q] = go2(a, b);
+    auto nonnegative = [&](Ref v) {
+      auto bounds = srange(v, known);
+      return bounds && bounds->first >= 0;
+    };
+    if (op == Op::UDiv || op == Op::URem) {
+      auto left = rangeOf(p, known), right = rangeOf(q, known);
+      if (left && right && left->hi < right->lo) {
+        r = op == Op::UDiv ? bv(0, p.width()) : p;
+        break;
+      }
+    } else if (nonnegative(p) && (op == Op::AShr || nonnegative(q))) {
+      r = op == Op::AShr ? lshr(p, q) : op == Op::SDiv ? udiv(p, q) : urem(p, q);
+      break;
+    }
+    if (p != a || q != b)
+      r = rebuild(*n, p, q, c);
     break;
   }
   case Op::Store: break;

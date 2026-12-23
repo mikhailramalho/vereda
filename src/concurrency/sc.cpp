@@ -14,24 +14,35 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // same instructions touch every byte, so one latest source suffices for
   // the entire span. Symbolic addresses can introduce cuts anywhere.
   std::unordered_set<const void *> starts, ends;
-  bool concrete = true;
+  // Complete points-to regions are disjoint. A symbolic index only
+  // prevents cutting its own region. An unknown region can alias all.
+  std::unordered_set<const void *> symbolic;
+  bool unknown = false;
+  for (const auto &e : events) {
+    if (!e.memory) continue;
+    unknown |= !e.region;
+    if (!t.constant(e.object))
+      symbolic.insert(e.region);
+  }
+  auto concrete = [&](const Event &e) {
+    return symbolic.empty() || (!unknown && !symbolic.contains(e.region));
+  };
+  auto sameAccess = [](const Event &a, const Event &b) {
+    return a.memory && b.memory && a.clock == b.clock && a.region == b.region;
+  };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &e = events[i];
-    if (!e.memory) continue;
-    if (!t.constant(e.object)) {
-      concrete = false;
-      break;
-    }
-    if (!i || !events[i - 1].memory || events[i - 1].clock != e.clock)
+    if (!e.memory || !concrete(e)) continue;
+    if (!i || !sameAccess(events[i - 1], e))
       starts.insert(e.object.id());
-    if (i + 1 == events.size() || !events[i + 1].memory || events[i + 1].clock != e.clock)
+    if (i + 1 == events.size() || !sameAccess(e, events[i + 1]))
       ends.insert(e.object.id());
   }
   // Keep the original clocks and indices even across cuts. Only the
   // read-from choices split, never the load, store or RMW itself.
-  if (concrete)
+  if (!starts.empty())
     for (size_t begin = 0; begin < events.size();) {
-      if (!events[begin].memory) { ++begin; continue; }
+      if (!events[begin].memory || !concrete(events[begin])) { ++begin; continue; }
       size_t end = begin + 1;
       while (end < events.size() && !ends.contains(events[end - 1].object.id()) &&
              !starts.contains(events[end].object.id()))
@@ -279,8 +290,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (a.memory != b.memory || a.width != b.width) return t.boolean(false);
     return a.memory ? t.eq(a.object, b.object) : t.boolean(a.object == b.object);
   };
-  // After cutting, concrete spans are either identical or disjoint. One
-  // symbolic address puts all bytes in one conservative alias class. Opaque
+  // After cutting, concrete spans are either identical or disjoint. A
+  // symbolic region keeps its bytes in a single conservative alias class. Opaque
   // synchronization identities always use their own exact namespace.
   struct Cell {
     std::vector<size_t> writes;
@@ -289,10 +300,12 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     Term written, value, common;
     bool uniform = true;
   };
-  std::unordered_map<const void *, Cell> memory, sync;
+  std::unordered_map<const void *, Cell> memory, regionsByAddress, sync;
   std::vector<Cell *> cells(events.size());
   auto cellFor = [&](const Event &e) -> Cell & {
-    return e.memory ? memory[concrete ? e.object.id() : e.region] : sync[e.object.id()];
+    if (!e.memory) return sync[e.object.id()];
+    if (concrete(e)) return memory[e.object.id()];
+    return regionsByAddress[unknown ? nullptr : e.region];
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &e = events[i];
@@ -301,7 +314,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     auto &cell = cellFor(e);
     if (cell.first == SIZE_MAX) {
       cell.first = i;
-      cell.shared = e.memory && !concrete;
+      cell.shared = e.memory && !concrete(e);
     } else {
       const auto &first = events[cell.first];
       if (e.memory && (e.width != first.width || e.object.width() != first.object.width()))
@@ -320,7 +333,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (e.kind != Event::Write) {
       ++cell.reads;
-      if (e.memory && !concrete && !t.constant(e.object)) ++cell.symbolicReads;
+      if (e.memory && !concrete(e) && !t.constant(e.object)) ++cell.symbolicReads;
     }
     cells[i] = &cell;
     cell.last = i;
@@ -348,8 +361,8 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     std::vector<Writer> writers;
   };
   std::unordered_map<const Cell *, History> histories;
-  for (size_t i = 0; !concrete && i < events.size(); ++i) {
-    if (!cells[i] || !events[i].memory || cells[i]->first != i) continue;
+  for (size_t i = 0; !symbolic.empty() && i < events.size(); ++i) {
+    if (!cells[i] || !events[i].memory || concrete(events[i]) || cells[i]->first != i) continue;
     const auto &cell = *cells[i];
     if (!cell.reads || cell.common || !cell.uniform) continue;
     llvm::SmallDenseMap<unsigned, Term, 4> lastClock;
@@ -402,6 +415,11 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   llvm::DenseMap<const void *, llvm::SmallVector<const Events::Initial *, 2>> initialByObj;
   for (const auto &init : ledger.initial)
     initialByObj[init.object.id()].push_back(&init);
+  struct AliasEntry {
+    size_t reader = SIZE_MAX;
+    Term value;
+  };
+  std::vector<AliasEntry> aliases;
   for (size_t i = 0; i < events.size(); ++i) {
     if (!cells[i]) continue;
     auto &cell = *cells[i];
@@ -459,8 +477,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
             ++next;
           if (next) available = h[next - 1].state;
         } else {
-          for (const auto &[j, state] : h)
-            available = t.ite(precedes(j, i), state, available);
+          for (const auto &[j, state] : h) {
+            // Only the reader guard is assumed. A reverse ordering needs
+            // the writer guard too, since a snapshot includes prior stores.
+            if (ordered(j, i))
+              available = state;
+            else if (!ordered(i, j) || !t.entails(r.guard, events[j].guard))
+              available = t.ite(precedes(j, i), state, available);
+          }
         }
         if (available == empty) continue;
         Term candidate = t.select(available, r.object);
@@ -501,11 +525,21 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // read and to alias it, even a cell's only store. All earlier writes in
     // that thread, and all writes in the store's own prefix, are necessarily
     // overwritten.
+    auto aliasesRead = [&](size_t j) {
+      if (aliases.empty())
+        aliases.resize(events.size());
+      auto &entry = aliases[j];
+      if (entry.reader != i) {
+        entry.reader = i;
+        entry.value = alias(r, events[j]);
+      }
+      return entry.value;
+    };
     Prefix last, overwritten;
     if (!ledger.edges.empty() && !cell.writes.empty()) {
       for (size_t j : cell.writes) {
         const auto &w = events[j];
-        if (!t.isTrue(alias(r, w)) || !ordered(j, i)) continue;
+        if (!t.isTrue(aliasesRead(j)) || !ordered(j, i)) continue;
         if (t.entails(r.guard, w.guard) ||
             (w.thread != r.thread &&
              t.entails(events[past(i).limit(w.thread) - 1].guard, w.guard)))
@@ -522,7 +556,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     llvm::SmallVector<size_t, 8> sources, local;
     for (size_t j : cell.writes) {
       const auto &w = events[j];
-      if (&w == &r || t.isFalse(w.guard) || t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(w.guard) || t.isFalse(aliasesRead(j)))
         continue;
       bool same = w.thread == r.thread;
       if (same ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
@@ -560,7 +594,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (sequence) {
       Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
       for (size_t j : sources)
-        ok = t.ite(t.land(events[j].guard, alias(r, events[j])), matches(events[j].value), ok);
+        ok = t.ite(t.land(events[j].guard, aliasesRead(j)), matches(events[j].value), ok);
       require(r.guard, ok);
       continue;
     }
@@ -582,7 +616,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       while (ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
         endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
       const auto &w = events[j];
-      if (&w == &r || t.isFalse(alias(r, w)))
+      if (&w == &r || t.isFalse(aliasesRead(j)))
         continue;
       // Program order excludes future local sources. Of the preceding local
       // writes, only the last enabled aliasing one can source the read or supply the
@@ -594,10 +628,10 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         continue;
       if (j < overwritten.limit(w.thread))
         continue;
-      Term enabled = t.land(w.guard, alias(r, w));
+      Term enabled = t.land(w.guard, aliasesRead(j));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
-        laterLocal = t.lor(laterLocal, t.land(w.guard, alias(r, w)));
+        laterLocal = t.lor(laterLocal, t.land(w.guard, aliasesRead(j)));
         // A last local write inside an unclosed balanced region must supply
         // this observation: no foreign instruction can intervene. Keep the
         // ordinary SC constraints too; this entailed data equality avoids

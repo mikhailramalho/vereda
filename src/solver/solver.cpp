@@ -30,9 +30,12 @@ bool refineStackLayout(encode::Terms &t, Assumptions *order) {
   if (t.separationsEager() || t.separations().empty()) return false;
   Model model(t.solver(), t);
   SmallVector<size_t, 8> bad;
-  SmallVector<encode::Terms::Separation, 0> pairs(t.separations());
-  for (size_t i = 0; i < pairs.size(); ++i) {
-    const auto &p = pairs[i];
+  size_t count = t.separations().size();
+  size_t checkedPairs = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (t.separations()[i].asserted) continue;
+    auto p = t.separations()[i];
+    ++checkedPairs;
     const APInt *guard = model.value(p.guard);
     if (!guard) {
       t.flushSeparations();
@@ -49,12 +52,12 @@ bool refineStackLayout(encode::Terms &t, Assumptions *order) {
       bad.push_back(i);
   }
   // Finish reading this model before the first assertion invalidates it.
-  if (pairs.size() != t.separations().size()) {
+  if (count != t.separations().size()) {
     t.flushSeparations();
     return true;
   }
   if (std::getenv("VEREDA_TRACE_QUERIES"))
-    outs() << "[INFO] Solver layout pairs: " << pairs.size() << " checked, "
+    outs() << "[INFO] Solver layout pairs: " << checkedPairs << " checked, "
            << bad.size() << " violated\n";
   // Several relaxed stack ranges can receive the same base. If there
   // are more collisions than ranges, try a chain of the ranges under
@@ -67,8 +70,9 @@ bool refineStackLayout(encode::Terms &t, Assumptions *order) {
         ranges.emplace_back(begin, end);
     };
     for (size_t i : bad) {
-      add(pairs[i].otherBegin, pairs[i].otherEnd);
-      add(pairs[i].begin, pairs[i].end);
+      auto pair = t.separations()[i];
+      add(pair.otherBegin, pair.otherEnd);
+      add(pair.begin, pair.end);
     }
     if (ranges.size() > 1 && ranges.size() < bad.size()) {
       for (size_t i = 1; i < ranges.size(); ++i)
@@ -77,7 +81,7 @@ bool refineStackLayout(encode::Terms &t, Assumptions *order) {
     }
   }
   for (size_t i : bad)
-    t.addConstraint(t.separationConstraint(pairs[i]));
+    t.assertSeparation(i);
   return !bad.empty();
 }
 
@@ -106,6 +110,10 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       });
   }
   ~Bitwuzla() override { encode::Terms::setLayoutValidator(*this, {}); }
+  void popImpl(unsigned n) override {
+    BitwuzlaSolver::popImpl(n);
+    encode::Terms::poppedLayoutScope(*this);
+  }
   camada::CheckResult checkLayouts(const Assumptions *inputs) {
     Assumptions order;
     bool triedOrder = false;
@@ -756,13 +764,15 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
         while (lo < hi) {
           size_t mid = lo + (hi - lo + 1) / 2;
           ArrayRef<Group> slice = candidates.slice(lo, mid - lo);
-          s.push();
+          // Model validation may refine deferred pairs in this scope.
+          // Pop their assertion records with the temporary disjunction.
+          auto mark = t.markConstraints();
           s.addConstraint(disjunction(s, expressions(slice)));
           camada::CheckResult earlierResult = encode::checked(s, s.check());
           if (earlierResult == camada::CheckResult::SAT) {
             const Group *earlier = firstViolated(slice);
             if (earlier == slice.end()) {
-              s.pop();
+              t.rollbackConstraints(mark);
               return unknown(pending[0], "the solver's model violates no check");
             }
             first = earlier;
@@ -771,7 +781,7 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
               needModel = false;
               break;
             }
-            s.pop();
+            t.rollbackConstraints(mark);
             needModel = true;
           } else {
             // Unsatisfiable: the disjunction already asserted covers slice,
@@ -779,11 +789,11 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
             if (earlierResult == camada::CheckResult::UNSAT) {
               for (const Group &g : slice)
                 hold(g.indices, usedChain);
-              s.pop();
+              t.rollbackConstraints(mark);
               lo = mid;
               needModel = true;
             } else {
-              s.pop();
+              t.rollbackConstraints(mark);
               needModel = true;
               break;
             }

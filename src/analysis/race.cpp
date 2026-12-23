@@ -29,7 +29,7 @@ using Lock = std::pair<const GlobalVariable *, uint64_t>;
 struct Protection {
   std::set<Lock> locks;
   unsigned depth = 0;
-  bool operator==(const Protection &) const = default;
+  auto operator<=>(const Protection &) const = default;
 };
 
 struct Access {
@@ -40,6 +40,7 @@ struct Access {
   uint64_t begin, end;
   bool write, atomic;
   Protection protection;
+  auto operator<=>(const Access &) const = default;
 };
 
 class Proof {
@@ -50,6 +51,8 @@ class Proof {
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> active;
   std::map<const Value *, std::vector<Access>> accesses;
+  using Context = std::tuple<Function *, CallInst *, Instruction *, Protection>;
+  std::set<Context> completed;
   std::set<Lock> mutexes;
   std::map<Lock, uint64_t> lockWidths;
   std::map<Lock, uint64_t> lockAlignments;
@@ -62,6 +65,10 @@ class Proof {
   // range; otherwise cover the whole object conservatively.
   bool record(CallInst *spawn, Instruction *site, const Protection &state,
               Value *ptr, std::optional<uint64_t> width, bool write, bool atomic) {
+    // Worker ordering depends on the spawn, while the main thread
+    // needs the original site for dominance and reachability.
+    if (spawn)
+      site = nullptr;
     if (!ptr->getType()->isPointerTy())
       return false;
     auto res = pt.targets(ptr);
@@ -344,9 +351,14 @@ class Proof {
   // and back edges. Direct helpers inherit and must restore their caller's
   // state. A helper's accesses occupy its call site in the main thread.
   bool scan(Function &f, CallInst *spawn, Instruction *outer, const Protection &initial) {
-    if (any_of(f.args(), [](Argument &a) { return a.hasByValAttr(); }) ||
-        !active.insert(&f).second)
+    if (active.contains(&f))
       return false;
+    Context context{&f, spawn, spawn ? nullptr : outer, initial};
+    if (completed.contains(context))
+      return true;
+    if (any_of(f.args(), [](Argument &a) { return a.hasByValAttr(); }))
+      return false;
+    active.insert(&f);
     std::map<BasicBlock *, Protection> incoming{{&f.getEntryBlock(), initial}};
     SmallVector<BasicBlock *> pending{&f.getEntryBlock()};
     while (!pending.empty()) {
@@ -400,6 +412,7 @@ class Proof {
       }
     }
     active.erase(&f);
+    completed.insert(std::move(context));
     return true;
   }
 
@@ -475,6 +488,9 @@ public:
           storedLocals.insert(target);
     }
     for (auto &[obj, list] : accesses) {
+      // A repeated spawn is still checked against itself below.
+      llvm::sort(list);
+      list.erase(std::unique(list.begin(), list.end()), list.end());
       // Ordinary accesses must not touch synchronization bytes. Distinct
       // data fields in a structure containing a mutex remain ordinary data.
       for (Lock m : mutexes)

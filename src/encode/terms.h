@@ -152,7 +152,7 @@ public:
   struct ConstraintMark {
     size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
-    size_t separations;
+    size_t separations, asserted;
     bool eagerSeparations;
   };
   ConstraintMark markConstraints();
@@ -168,16 +168,19 @@ public:
   void addLayout(Ref constraint);
   struct Separation {
     Ref guard, begin, end, otherBegin, otherEnd;
+    bool asserted = false;
   };
   // Backends accepting deferred separations validate every SAT model before
   // publishing it. Other backends retain eager constraints.
   using LayoutValidator = std::function<bool(Terms &)>;
   static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
+  static void poppedLayoutScope(camada::SMTSolver &);
   static bool refineSolverLayouts(camada::SMTSolver &);
   bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
   llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
   bool separationsEager() const { return eagerSeparations; }
   Ref separationConstraint(const Separation &);
+  void assertSeparation(size_t index);
   void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
@@ -421,7 +424,7 @@ public:
   // A fresh array, arbitrary where inside(index) holds and equal to below
   // elsewhere.
   Ref havoc(const camada::SMTSortRef &sort, const std::string &name,
-            const Ref &below, Def inside);
+            const Ref &below, Def inside, std::function<bool(const Ref &)> misses = {});
   // e with the symbol from replaced by to, folded again.
   Ref substitute(const Ref &e, const Ref &from, const Ref &to);
   // Copy a scalar DAG using only the supplied leaf map (also within this solver).
@@ -736,7 +739,8 @@ private:
     return n.op == k.op && n.a.id() == k.a && n.b.id() == k.b && n.c.id() == k.c &&
            (n.op == Op::Store || n.x == k.x) && n.y == k.y;
   }
-  Ref memoFind(const Key &k) const;
+  Ref memoFind(const Key &k) const { return memoFind(k, hashKey(k)); }
+  Ref memoFind(const Key &k, uint32_t hash) const;
   void memoGrow();
   void memoInsert(uint32_t idx, uint32_t h);
 
@@ -780,6 +784,9 @@ private:
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
+  Ref narrowSignedDivision(Ref a, Ref b, bool remainder);
+  // Only after a miss for this exact key with no intervening insertion.
+  Ref makeNew(Node n, uint32_t hash);
   // Commutative make: reuses an already-interned (op, b, a) node before
   // building (op, a, b), preserving the first-built operand order (#535).
   Ref makeComm(Op op, const Ref &a, const Ref &b);
@@ -1106,6 +1113,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
   std::vector<Separation> pendingSeparations;
+  std::vector<size_t> assertedSeparations;
   bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;

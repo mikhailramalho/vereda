@@ -13,6 +13,35 @@ using concurrency::Event;
 using concurrency::Events;
 
 int main() {
+  // A symbolic store in another region leaves the concrete pair intact.
+  // Unknown storage must still be able to overwrite its second byte.
+  for (bool unknown : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    int concrete, symbolic;
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    auto yes = t.boolean(true), zero = t.bv(0, 8);
+    auto p = t.bv(1, 64), q = t.bv(2, 64), index = t.symbol("index", s.mkBVSort(64));
+    auto x = t.symbol("x", s.mkBVSort(8)), y = t.symbol("y", s.mkBVSort(8));
+    auto put = clock(0), change = clock(1), get = clock(2);
+    ledger.events = {
+        {Event::Write, 0, 0, yes, put, p, t.bv(11, 8), 8, 0, true},
+        {Event::Write, 0, 1, yes, put, q, t.bv(12, 8), 8, 0, true},
+        {Event::Write, 0, 2, yes, change, index, t.bv(99, 8), 8, 0, true},
+        {Event::Read, 0, 3, yes, get, p, x, 8, 0, true, zero},
+        {Event::Read, 0, 4, yes, get, q, y, 8, 0, true, zero}};
+    for (auto &e : ledger.events)
+      e.region = &concrete;
+    ledger.events[2].region = unknown ? nullptr : &symbolic;
+    concurrency::sequentiallyConsistent(t, ledger);
+    t.addConstraint(t.eq(index, unknown ? q : t.bv(3, 64)));
+    auto expected = t.land(t.eq(x, t.bv(11, 8)), t.eq(y, t.bv(unknown ? 99 : 12, 8)));
+    assert(s.checkSatAssuming({t.queryTerm(expected)}) == camada::CheckResult::SAT);
+    assert(s.checkSatAssuming({t.queryTerm(t.lnot(expected))}) == camada::CheckResult::UNSAT);
+  }
   // A symbolic store competes with a whole block in a large byte ledger.
   // The RMW observes the old byte and supplies its replacement only when
   // enabled and later than the block. Compare provenance as well as data.

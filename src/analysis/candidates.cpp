@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
@@ -669,10 +670,10 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   // This is a CFG/call-graph test, independent of task size or solve time.
   // Mark descendants too: proposing at the inner header would reintroduce
   // the same obligations into its enclosing step.
+  LoopCache cache;
   SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
   for (Function *f : reachable) {
-    DominatorTree dt(*f);
-    LoopInfo li(dt);
+    auto &li = cache.get(*f).loops;
     for (Loop *outer : li) {
       SmallPtrSet<const BasicBlock *, 16> headers;
       for (Loop *loop : outer->getLoopsInPreorder())
@@ -691,8 +692,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         Function *callee = callees.pop_back_val();
         if (!seen.insert(callee).second)
           continue;
-        DominatorTree calleeDT(*callee);
-        LoopInfo calleeLI(calleeDT);
+        auto &calleeLI = cache.get(*callee).loops;
         for (Loop *loop : calleeLI.getLoopsInPreorder())
           headers.insert(loop->getHeader());
         for (const BasicBlock &block : *callee)
@@ -762,6 +762,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       for (const Value *operand : i->operand_values())
         pending.push_back(operand);
   }
+  DenseMap<const Value *, unsigned> cellIndex;
+  for (unsigned n = 0; n < cells.size(); ++n)
+    cellIndex[cells[n].global] = n;
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (Function *f : reachable) {
     SmallVector<unsigned, 8> writes;
@@ -773,9 +776,9 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         continue;
       for (Instruction &i : instructions(callee)) {
         if (auto *store = dyn_cast<StoreInst>(&i))
-          for (unsigned n = 0; n < cells.size(); ++n)
-            if (store->getPointerOperand() == cells[n].global && !is_contained(writes, n))
-              writes.push_back(n);
+          if (auto it = cellIndex.find(store->getPointerOperand());
+              it != cellIndex.end() && !is_contained(writes, it->second))
+            writes.push_back(it->second);
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *target = ir::calledFunction(*call))
             callees.push_back(target);
@@ -831,8 +834,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
     }
   };
   for (Function *f : reachable) {
-    DominatorTree dt(*f);
-    LoopInfo li(dt);
+    auto &li = cache.get(*f).loops;
     for (Loop *loop : li.getLoopsInPreorder()) {
       for (auto [a, b] : pairs)
         propose(loop->getHeader(), cells[a].global, cells[b].global, cells[a].constants);
@@ -1234,6 +1236,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
                           ArrayRef<const StoreInst *> stores, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   const auto &dl = header->getDataLayout();
+  SlotMerges merges;
   SmallSetVector<const Value *, 8> targets, cells;
   // Bound both the number of checks and the size of each disjunction.
   constexpr unsigned limit = 16;
@@ -1253,7 +1256,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
       auto *load = dyn_cast<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
       if (!load)
         continue;
-      auto slots = globalPointerSlots(*load);
+      auto slots = globalPointerSlots(merges, *load);
       if (slots.empty())
         continue;
       auto hints = graph.hints(load);
@@ -1291,6 +1294,7 @@ static void storedObjects(Loop &loop, DominatorTree &dt, Andersen &graph,
 // Constants used to initialise pointers are only hints: the ordinary
 // candidate checks must also cover every alias, call and subsequent store.
 static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
+                        ArrayRef<const StoreInst *> initializers,
                         std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   SmallSetVector<const Value *, 4> values, cells;
@@ -1343,13 +1347,8 @@ static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
   if (cells.empty())
     return;
   const DataLayout &dl = header->getDataLayout();
-  for (const Instruction &i : instructions(header->getParent())) {
-    auto *s = dyn_cast<StoreInst>(&i);
-    if (!s || !s->isSimple() || !isa<GlobalVariable, ConstantPointerNull, SelectInst>(s->getValueOperand()) ||
-        !s->getValueOperand()->getType()->isPointerTy() ||
-        s->getValueOperand()->getType()->getPointerAddressSpace() ||
-        !isa<Constant>(s->getPointerOperand()) || s->getPointerAddressSpace() ||
-        !dt.dominates(s, header))
+  for (const StoreInst *s : initializers) {
+    if (!dt.dominates(s, header))
       continue;
     int64_t off;
     auto *g = dyn_cast<GlobalVariable>(
@@ -1698,38 +1697,37 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
     if (!additionalRecurrences) {
-      DominatorTree countDT(*f);
-      LoopInfo countLoops(countDT);
-      for (Loop *loop : countLoops) predicateCounts(*loop, out);
-    }
-    if (!additionalRecurrences) {
+      DominatorTree dt(*f);
+      LoopInfo loops(dt);
+      for (Loop *loop : loops) predicateCounts(*loop, out);
       // A checked finite pointer set can keep the first symbolic load
       // from expanding into a read at an arbitrary byte of every object.
-      SmallVector<const StoreInst *, 4> stores;
+      SmallVector<const StoreInst *, 4> stores, initializers;
       bool pointerPhi = false, indirectWrite = false;
       for (auto &i : instructions(*f)) {
         pointerPhi |= isa<PHINode>(i) && i.getType()->isPointerTy();
         auto *s = dyn_cast<StoreInst>(&i);
         if (!s)
           continue;
-        // Skip building loop information only if no store can reach
-        // the load query in storedObjects.
+        // Keep function order. Dominance still depends on the selected header.
+        if (s->isSimple() && !s->getPointerAddressSpace() &&
+            isa<Constant>(s->getPointerOperand()) &&
+            isa<GlobalVariable, ConstantPointerNull, SelectInst>(s->getValueOperand()) &&
+            s->getValueOperand()->getType()->isPointerTy() &&
+            !s->getValueOperand()->getType()->getPointerAddressSpace())
+          initializers.push_back(s);
         indirectWrite |= isa<LoadInst>(getUnderlyingObject(s->getPointerOperand()));
         if (s->isSimple() && !s->getPointerAddressSpace() &&
             !isa<Constant>(s->getPointerOperand()) && isa<GlobalVariable>(s->getValueOperand()) &&
             !s->getValueOperand()->getType()->getPointerAddressSpace())
           stores.push_back(s);
       }
-      if (pointerPhi || indirectWrite) {
-        DominatorTree dt(*f);
-        LoopInfo loops(dt);
-        if (pointerPhi)
-          for (Loop *loop : loops)
-            pointerSets(*loop, dt, graph, out);
-        if (indirectWrite)
-          for (Loop *loop : loops.getLoopsInPreorder())
-            storedObjects(*loop, dt, graph, stores, out);
-      }
+      if (pointerPhi)
+        for (Loop *loop : loops)
+          pointerSets(*loop, dt, graph, initializers, out);
+      if (indirectWrite)
+        for (Loop *loop : loops.getLoopsInPreorder())
+          storedObjects(*loop, dt, graph, stores, out);
       if (quotientProducts)
         quotientProductCandidates(*f, out);
       for (auto &c : differenceCandidates(*f))

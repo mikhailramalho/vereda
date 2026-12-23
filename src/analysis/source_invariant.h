@@ -1,8 +1,10 @@
 // Stage analysis: translate a checked header candidate to a C source predicate.
 #pragma once
 #include "analysis/candidates.h"
+#include "analysis/loop_cache.h"
 #include "ir/debug.h"
 #include <optional>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Support/JSON.h>
 
@@ -33,12 +35,21 @@ public:
 // Optional Clang JSON evidence records CU paths, source names, linkage and types.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, const WitnessDeclarations &declarations = {},
-    const ir::WitnessBits *bits = nullptr);
+    const ir::WitnessBits *bits = nullptr, LoopCache *cache = nullptr);
 
 HeaderRanges witnessInputs(llvm::Loop &loop, const llvm::DominatorTree &dt);
 
-// Source-expressible conjectures for a proof with no scalar candidates.
-std::vector<Candidate> witnessCandidates(const llvm::BasicBlock &header, const HeaderRanges &ranges);
+// One replay pass over immutable functions. Keep only modular recurrences,
+// in the same order as the per-function producer.
+class WitnessProposals {
+  LoopCache cache;
+  llvm::SmallPtrSet<llvm::Function *, 4> visited;
+  llvm::DenseMap<const llvm::BasicBlock *, std::vector<Candidate>> recurrences;
+
+public:
+  std::vector<Candidate> collect(const llvm::BasicBlock &header, const HeaderRanges &ranges,
+                                 bool modularOnly);
+};
 
 // Consequences at a later loop of checked, reachable header predicates.
 // Only for source export, never additional hypotheses for the step.
