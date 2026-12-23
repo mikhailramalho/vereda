@@ -8335,7 +8335,11 @@ private:
                 GetElementPtrInst>(&i))
           continue;
         if (auto *store = dyn_cast<StoreInst>(&i)) {
-          if (!store->isSimple() || !isa<AllocaInst>(getUnderlyingObject(store->getPointerOperand())))
+          // IR preparation also marks possibly captured deadline stores
+          // volatile. The SC walker still models private locals as ordinary
+          // memory. A shared stack store would be observable at each wait.
+          auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(store->getPointerOperand()));
+          if (store->isAtomic() || !a || sharedSites.contains(a))
             return nullptr;
           continue;
         }
