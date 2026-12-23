@@ -1988,6 +1988,13 @@ Ref Terms::pointwisePolynomial(Ref value) {
   return visit(value);
 }
 
+Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
+  if (const Node *n = node(x); n && n->op == Op::SExt)
+    return {n->a.width(), true};
+  unsigned bits = signedOnly ? x.width() : unsignedBits(x);
+  return {bits, bits == x.width()};
+}
+
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2021,19 +2028,14 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     // A prefix select can expose more leading zeros than the store's
     // counter. Keep their products in the same uninterpreted function.
     if (!ca && !cb && !preserveProductWidth) {
-      uint64_t ua = unsignedBits(a), ub = unsignedBits(b);
-      uint64_t k = std::max<uint64_t>(1, ua + ub);
-      if (k < a.width())
-        return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
       // For signed m-bit x and unsigned n-bit y, |x*y| is at most
       // 2^(m-1) * (2^n-1), so m+n bits also suffice for mixed products.
-      // For two sign extensions use both original widths as before.
-      const Node *left = node(a), *right = node(b);
-      bool sa = left && left->op == Op::SExt, sb = right && right->op == Op::SExt;
-      if (sa || sb) {
-        k = (sa ? left->a.width() : ua) + (sb ? right->a.width() : ub);
-        if (k < a.width())
-          return sext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      Width x = effectiveWidth(a), y = effectiveWidth(b);
+      uint64_t k = std::max<uint64_t>(1, uint64_t(x.bits) + y.bits);
+      if (k < a.width()) {
+        Ref product = mul(extract(a, k - 1, 0), extract(b, k - 1, 0));
+        return x.hasSign || y.hasSign ? sext(product, a.width() - k)
+                                      : zext(product, a.width() - k);
       }
     }
     // In modular arithmetic (x - y) * z = -((y - x) * z), even at
@@ -2140,19 +2142,15 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
 // if the divisor is symbolic. Signed remainder always fits. Division by
 // zero returns either -1 or 1, so retain at least two bits.
 Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
-  const Node *left = node(a);
-  if (!left || left->op != Op::SExt)
+  unsigned bits = effectiveWidth(a, /*signedOnly=*/true).bits;
+  if (bits >= a.width())
     return {};
-  unsigned bits = left->a.width();
   if (const APInt *c = constant(b)) {
     if (c->isZero() || c->isAllOnes())
       return {};
     bits = std::max(bits, c->getSignificantBits());
   } else {
-    const Node *right = node(b);
-    if (!right || right->op != Op::SExt)
-      return {};
-    bits = std::max(bits + !remainder, right->a.width());
+    bits = std::max(bits + !remainder, effectiveWidth(b, /*signedOnly=*/true).bits);
   }
   bits = std::max(bits, 2u);
   if (bits >= a.width())
@@ -3834,16 +3832,8 @@ bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
   if (op == Op::UMulO)
     return uint64_t(unsignedBits(a)) + unsignedBits(b) <= w;
 
-  // Count a sign bit for a signed input, only magnitude bits for an
-  // unsigned one. An unknown sign needs the full operand width.
-  auto width = [&](Ref x) {
-    if (const Node *n = node(x); n && n->op == Op::SExt)
-      return std::pair(n->a.width(), true);
-    unsigned bits = unsignedBits(x);
-    return std::pair(bits, bits == w);
-  };
-  auto [x, sx] = width(a);
-  auto [y, sy] = width(b);
+  auto [x, sx] = effectiveWidth(a);
+  auto [y, sy] = effectiveWidth(b);
   if (op == Op::SMulO)
     return uint64_t(x) + y + (!sx && !sy) <= w;
   // Two nonnegative signed values can never overflow subtraction.
