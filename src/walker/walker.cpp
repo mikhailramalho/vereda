@@ -7294,6 +7294,8 @@ private:
     SmallVector<std::pair<Term, APInt>, 4> terms;
     unsigned w = c.allowed[0].getBitWidth();
     APInt constantSum(w, 0);
+    const bool wide = c.terms.size() > terms.capacity();
+    DenseMap<const void *, unsigned> positions;
     for (const auto &[v, coefficient] : c.terms) {
       Term x = input(v);
       if (c.zeroExtendTerms)
@@ -7304,11 +7306,20 @@ private:
         constantSum += coefficient * (*k);
         continue;
       }
-      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
-      if (it != terms.end())
-        it->second += coefficient;
-      else
-        terms.emplace_back(x, coefficient);
+      if (wide) {
+        auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
+        if (!inserted) {
+          terms[it->second].second += coefficient;
+          continue;
+        }
+      } else {
+        auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+        if (it != terms.end()) {
+          it->second += coefficient;
+          continue;
+        }
+      }
+      terms.emplace_back(x, coefficient);
     }
     llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
     Term in = t.boolean(false);
@@ -7316,10 +7327,25 @@ private:
       // Cancel the common update before moving terms to opposite sides of
       // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
       // modulo 2^w, even when k is its own negative.
-      for (size_t i = 0; i < terms.size(); ++i)
-        for (size_t j = i + 1; j < terms.size(); ++j)
-          if (terms[i].second == -terms[j].second)
-            t.cancelConditional(terms[i].first, terms[j].first);
+      if (terms.size() <= 4) {
+        for (size_t i = 0; i < terms.size(); ++i)
+          for (size_t j = i + 1; j < terms.size(); ++j)
+            if (terms[i].second == -terms[j].second)
+              t.cancelConditional(terms[i].first, terms[j].first);
+      } else {
+        // Cancellation mutates operands. Preserve the original pair order,
+        // including coefficients that are their own modular negatives.
+        DenseMap<APInt, SmallVector<unsigned, 2>> partners;
+        for (unsigned i = 0; i < terms.size(); ++i)
+          partners[terms[i].second].push_back(i);
+        for (unsigned i = 0; i < terms.size(); ++i) {
+          auto it = partners.find(-terms[i].second);
+          if (it == partners.end()) continue;
+          const auto &indices = it->second;
+          for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
+            t.cancelConditional(terms[i].first, terms[*j].first);
+        }
+      }
       APInt rhsConst = c.allowed[0].getLower() - constantSum;
       auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
       if (terms.empty()) {
@@ -8333,6 +8359,36 @@ private:
     return reads ? 1 : 0;
   }
 
+  // The syntactic read check depends on this walk's thread mode.
+  struct LoopFacts {
+    bool closed = false, observable = false;
+    std::optional<unsigned> reads;
+  };
+  DenseMap<const Loop *, LoopFacts> loopFacts;
+
+  bool staticallyClosed(Loop *l) {
+    // If every CFG exit is statically untaken, this loop cannot finish,
+    // regardless of changing registers, memory, or call results. Extra
+    // folding cannot complete it; keep the ordinary bound schedule, which
+    // still visits its checks and effects. Unlike endless(), this does not
+    // discard the path and therefore needs no audit of the body.
+    for (BasicBlock *bb : l->blocks()) {
+      for (BasicBlock *succ : successors(bb)) {
+        if (l->contains(succ))
+          continue;
+        auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+        Constant *condition = br ? dyn_cast<Constant>(br->getCondition()) : nullptr;
+        if (br && !condition)
+          if (auto *inst = dyn_cast<Instruction>(br->getCondition()))
+            condition = ConstantFoldInstruction(inst, mem.layout());
+        auto *c = dyn_cast_or_null<ConstantInt>(condition);
+        if (!c || !l->contains(br->getSuccessor(c->isZero())))
+          return false;
+      }
+    }
+    return true;
+  }
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.reachedHeaders && !start && !summary && !iterating) {
@@ -8508,30 +8564,20 @@ private:
       uncheckedCandidates(l);
       return;
     }
-    // If every CFG exit is statically untaken, this loop cannot finish,
-    // regardless of changing registers, memory, or call results. Extra
-    // folding cannot complete it; keep the ordinary bound schedule, which
-    // still visits its checks and effects. Unlike endless(), this does not
-    // discard the path and therefore needs no audit of the body.
-    bool closed = true;
-    for (BasicBlock *bb : l->blocks()) {
-      for (BasicBlock *succ : successors(bb)) {
-        if (l->contains(succ))
-          continue;
-        auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-        Constant *condition = br ? dyn_cast<Constant>(br->getCondition()) : nullptr;
-        if (br && !condition)
-          if (auto *inst = dyn_cast<Instruction>(br->getCondition()))
-            condition = ConstantFoldInstruction(inst, mem.layout());
-        auto *c = dyn_cast_or_null<ConstantInt>(condition);
-        if (!c || !l->contains(br->getSuccessor(c->isZero())))
-          closed = false;
-      }
+    auto [cached, fresh] = loopFacts.try_emplace(l);
+    auto &facts = cached->second;
+    if (fresh)
+      facts.closed = staticallyClosed(l);
+    bool closed = facts.closed;
+    unsigned awaitReads = 0;
+    bool observableAwait = false;
+    if (!opts.deadlockCheck && !opts.induction && !summary && !iterating) {
+      if (!facts.reads)
+        facts.reads = noTraceReads(l, facts.observable);
+      awaitReads = *facts.reads;
+      observableAwait = facts.observable;
     }
     unsigned number = fi.loopNumber.lookup(l);
-    bool observableAwait = false;
-    unsigned awaitReads = !opts.deadlockCheck && !opts.induction && !summary && !iterating
-                              ? noTraceReads(l, observableAwait) : 0;
     auto set = opts.loopBounds.find(
         {ir::functionAt(l->getStartLoc(), header->getParent()->getName()).str(), number});
     unsigned unwind = pragma                         ? *pragma
