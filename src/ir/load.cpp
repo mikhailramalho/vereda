@@ -1922,6 +1922,26 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
         keeps.insert(cast<Function>(keep.getCallee()));
       }
     passes.run(f, analyses.functions);
+    // InstCombine can erase a proved sanitizer trap while leaving its
+    // constant guard in a loop header or latch. Fold only literal branches,
+    // without inferring anything from a live unreachable instruction.
+    SmallVector<CondBrInst *> deadGuards;
+    for (BasicBlock &bb : f)
+      if (auto *br = dyn_cast<CondBrInst>(bb.getTerminator());
+          br && br->hasMetadata(LLVMContext::MD_nosanitize) &&
+          isa<ConstantInt>(br->getCondition())) {
+        BasicBlock *dead = br->getSuccessor(cast<ConstantInt>(br->getCondition())->isOne());
+        if (dead->size() == 1 && isa<UnreachableInst>(dead->getTerminator()) &&
+            dead->getSinglePredecessor() && !dead->hasAddressTaken())
+          deadGuards.push_back(br);
+      }
+    for (auto *br : deadGuards) {
+      unsigned taken = cast<ConstantInt>(br->getCondition())->isZero();
+      BasicBlock *cont = br->getSuccessor(taken), *trap = br->getSuccessor(!taken);
+      ConstantFoldTerminator(br->getParent());
+      DeleteDeadBlock(trap);
+      MergeBlockIntoPredecessor(cont);
+    }
     // The passes delete the calls in the blocks they remove: find the rest
     // through their callee's uses, not through pointers to the calls.
     for (Function *keep : keeps) {
@@ -7636,6 +7656,11 @@ static bool closedOverflowCall(const CallBase &call) {
     return true;
   if (f->isIntrinsic())
     return call.hasFnAttr(Attribute::NoCallback) && !n.starts_with("llvm.eh.");
+  // The IR pass marks local arrays with a no-op declaration. It cannot
+  // register callbacks or reach another overflow check.
+  if (n == "__vereda_uninitialised" && call.arg_size() == 1 &&
+      call.getArgOperand(0)->getType()->isPointerTy() && call.getType()->isVoidTy())
+    return true;
   return nondetSignature(call, *f) || assumeSignature(call, *f) ||
          isAssertFail(n, call.arg_size()) ||
          is_contained<StringRef>({"malloc", "free", "calloc", "realloc", "exit", "abort"}, n);
