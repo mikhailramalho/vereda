@@ -8957,21 +8957,21 @@ private:
           pendingGrowth = 0;
           chargedSymbols = t.symbolCount();
           if (cost < foldBudget)
-            cost += t.chargeGrowth(reached, growthTerms, foldBudget - cost, false, true);
+            cost += enc.chargeGrowth(reached, growthTerms, foldBudget - cost);
           for (const Arrival &arrival : it->second)
             for (Term value : arrival.phiValues)
               if (cost < foldBudget)
-                cost += t.chargeGrowth(value, growthTerms, foldBudget - cost, false, true);
+                cost += enc.chargeGrowth(value, growthTerms, foldBudget - cost);
           foldBudget -= std::min(size_t(foldBudget), cost);
           progress.extending = true;
           frame.metered = true;
           if (!progress.growthSeeded) {
             // Existing state is the baseline when observation first starts.
             progress.growthSeeded = true;
-            t.chargeGrowth(reached, growthTerms, foldBudget, false, true);
+            enc.chargeGrowth(reached, growthTerms, foldBudget);
             for (const Arrival &arrival : it->second)
               for (Term value : arrival.phiValues)
-                t.chargeGrowth(value, growthTerms, foldBudget, false, true);
+                enc.chargeGrowth(value, growthTerms, foldBudget);
           }
         }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
@@ -9096,7 +9096,7 @@ private:
 
   bool probeIteration(FunctionInfo &fi, Loop *l, const Arrival &entry, Term k,
                       SmallVector<Access, 8> &effects, StoreInst *store = nullptr,
-                      Term *result = nullptr) {
+                      Term *result = nullptr, Arrival *transition = nullptr) {
     // Probe with private arrivals, trace, claims and candidate state.
     // The effect audit prohibits allocations, lifetime changes, opaque
     // calls and assumptions. Reuse the header terms but undo SSA binds.
@@ -9139,6 +9139,12 @@ private:
     trial.drive(frame, l, 0);
     if (trial.pathCuts || trial.truncatedInner)
       return false;
+    if (transition) {
+      auto &back = frame.arrivals[l->getHeader()];
+      if (back.size() != 1)
+        return false;
+      *transition = std::move(back.front());
+    }
     if (result) {
       // Require the whole input domain to reach the back edge. A path
       // killed by an assumption or an unsupported effect cannot certify
@@ -9343,13 +9349,110 @@ private:
     return t.bv(hi);
   }
 
+  // A scan with a data-dependent exit walks its loads explicitly.
+  // Keep fresh input streams scalar in that case so the scan can share
+  // its equalities directly instead of reasoning about array selects.
+  static bool feedsExplicitScan(FunctionInfo &fi, Loop *l) {
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &inst : *bb) {
+        auto *store = dyn_cast<StoreInst>(&inst);
+        if (!store)
+          continue;
+        auto *call = dyn_cast<CallInst>(store->getValueOperand());
+        if (!call || !call->hasOneUse() || !call->getCalledFunction() ||
+            !call->getCalledFunction()->getName().starts_with("__VERIFIER_nondet_"))
+          continue;
+        Value *array = getUnderlyingObject(store->getPointerOperand());
+        for (User *use : array->users()) {
+          auto *gep = dyn_cast<GetElementPtrInst>(use);
+          if (!gep || gep->getFunction() != bb->getParent())
+            continue;
+          Loop *scan = fi.li.getLoopFor(gep->getParent());
+          if (!scan || scan == l || none_of(gep->users(), IsaPred<LoadInst>))
+            continue;
+          // An exit that ends the program is a check, not the scan's result.
+          SmallVector<Loop::Edge, 4> exits;
+          scan->getExitEdges(exits);
+          if (count_if(exits, [](const Loop::Edge &e) {
+                return !isa<UnreachableInst>(e.second->getTerminator());
+              }) > 1)
+            return true;
+        }
+      }
+    return false;
+  }
+
+  struct Output {
+    Term start, written{}, value{};
+  };
+  using Outputs = SmallVector<Output, 2>;
+
+  struct Scan {
+    Term start, valid;
+  };
+
+  // Bound an SSA reduction on completed iterations only. The regular
+  // representative walk below still checks every prefix, including paths
+  // that violate a property or stop before reaching the latch.
+  Term scanBound(FunctionInfo &fi, Loop *l, const analysis::Summary &sum, Arrival entry,
+                 Term k, Term trips, Term initial, Term partial, Term folded, Term guard,
+                 Scan &scan) {
+    Arrival back;
+    SmallVector<Access, 8> effects;
+    if (!probeIteration(fi, l, entry, k, effects, nullptr, nullptr, &back))
+      return {};
+    auto index = std::distance(l->getHeader()->begin(), sum.bounded->getIterator());
+    Term next = back.phiValues[index];
+    unsigned w = initial.width(), bits = mem.pointerBits();
+    if (Term limit = reductionLimit(back.guard, t.sub(next, partial))) {
+      // The sum of n modular increments can wrap. Its unsigned residue
+      // is still bounded by the product computed without wrapping.
+      return t.ule(t.zext(t.sub(folded, initial), trips.width()),
+                   t.mul(t.zext(trips, w), t.zext(limit, trips.width())));
+    }
+
+    // Use one independent whole object and prove that the scanned
+    // prefix fits. The element at k must still denote the same bytes
+    // when the final value is related to the completed scan.
+    unsigned bytes = w / 8;
+    if (!scan.start || !mem.prefixObject(entry.mem, scan.start, bytes))
+      return {};
+    Term span = t.mul(t.zext(trips, bits), t.bv(bytes, bits + trips.width()));
+    Term size = mem.size(mem.object(scan.start));
+    if (!unreachable(t.land(guard, t.ugt(span, t.zext(size, trips.width())))))
+      return {};
+    Term off = t.mul(enc.resize(k, bits, false), t.bv(bytes, bits));
+    Term v = mem.load(entry.mem, mem.advance(scan.start, off), sum.bounded->getType());
+    auto extreme = [&](bool minimum) {
+      Term choose = minimum ? t.slt(v, partial) : t.sgt(v, partial);
+      Term update = t.ite(choose, v, partial);
+      return unreachable(t.land(back.guard, t.lnot(t.eq(next, update))));
+    };
+    bool minimum = extreme(true);
+    if (!minimum && !extreme(false))
+      return {};
+    auto magnitude = [&](Term x) {
+      Term z = t.bv(0, w);
+      return t.ite(t.slt(x, z), t.sub(z, x), x);
+    };
+    Term bound = reductionLimit(back.guard, magnitude(v));
+    if (!bound)
+      return {};
+    // The exit is either the initial value or an accepted element.
+    // It bounds every scanned element in the same direction.
+    Term ordered = minimum ? t.sle(folded, v) : t.sge(folded, v);
+    scan.valid = t.land(t.ule(magnitude(v), bound), ordered);
+    Term entered = t.ult(t.bv(0, trips.width()), trips);
+    return t.lor(t.eq(folded, initial), t.land(entered, t.ule(magnitude(folded), bound)));
+  }
+
   // A first interfering operation would see exactly the entry-state
   // iteration up to that operation. Check its address under the guard
   // BEFORE it reads or writes, including reads driving branches and
   // assertions. Comparing final values would miss unchanged writes.
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
                    const Arrival &entry, Term k, Term lower, Term trips,
-                   Term &start, Tile &tile) {
+                   Term &start, Tile &tile, Outputs &outputs) {
     SmallVector<Access, 8> effects;
     if (!probeIteration(fi, l, entry, k, effects))
       return false;
@@ -9359,61 +9462,71 @@ private:
       return id && !id->isZero();
     };
 
-    // A callee's element address need not have a recurrence in the
-    // caller. Substitute the first index for a concrete proposal only.
-    // Every reachable write, including that first one, must agree.
-    if (!start || !t.constant(mem.object(start))) {
-      auto first = find_if(effects, [](const Access &a) { return a.store; });
-      if (first == effects.end())
-        return false;
-      start = t.substitute(first->address, k, lower);
+    // Propose at most one advancing cell per object. A callee's
+    // element address need not have a recurrence in the caller, so
+    // substitute the first index to propose missing bases. The proof
+    // below checks every reachable write against the entire set.
+    if (start && concreteObject(mem.object(start)))
+      outputs.push_back({start});
+    for (const Access &access : effects) {
+      if (!access.store)
+        continue;
+      Term base = t.substitute(access.address, k, lower);
       // A successful allocation can still carry its null alternative.
       // Select an object only if the entry guard settles that choice.
-      Term obj = mem.object(start), c, x, y;
+      Term obj = mem.object(base), c, x, y;
       // Each query checks reachability along the entire path so far.
       // Ask only if the chosen arm can give a concrete non-null object.
-      Term offset = mem.offset(start);
+      Term offset = mem.offset(base);
       if (!sum.descending && !t.constant(offset))
-        return false;
+        continue;
       if (t.projectedChoice(obj, c, x, y)) {
         if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
         else if (concreteObject(y) && unreachable(t.land(entry.guard, c)))
           obj = y;
-        start = mem.ptr(obj, offset);
       }
-      if (!concreteObject(obj))
-        return false;
+      if (concreteObject(obj) && none_of(outputs, [&](const Output &out) {
+            return mem.object(out.start) == obj;
+          }))
+        outputs.push_back({mem.ptr(obj, offset)});
     }
+    if (outputs.empty())
+      return false;
     unsigned bits = mem.pointerBits();
-    if (effects.size() > 1 && t.constant(lower)->isZero() &&
+    start = outputs.front().start;
+    if (outputs.size() == 1 && effects.size() > 1 && t.constant(lower)->isZero() &&
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
                                      mem.layout().getTypeStoreSize(sum.element), tile)) ||
          (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
           (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
                          sum.descending, tile) ||
-           proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile)))))
+           proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile))))) {
+      outputs.clear();
       return true;
+    }
     if (sum.descending)
       return false;
-    auto cell = [&](Term i) {
+    auto cell = [&](Term base, Term i) {
       Term n = enc.resize(t.sub(i, lower), bits, false);
-      return mem.advance(start, t.mul(n, t.bv(sum.stride, bits)));
+      return mem.advance(base, t.mul(n, t.bv(sum.stride, bits)));
     };
-    Term here = cell(k);
     Term j = t.symbol("frame_index#" + std::to_string(summaryCount), s.mkBVSort(k.width()));
-    Term other = cell(j);
     Term elsewhere = t.land(t.land(t.lnot(t.ult(j, lower)), t.ult(j, trips)),
                             t.lnot(t.eq(j, k)));
     uint64_t size = mem.layout().getTypeStoreSize(sum.element);
     Term violation = t.boolean(false);
     for (auto &[guard, p, bytes, store] : effects) {
-      if (bytes <= size && t.isTrue(t.eq(p, here)))
-        continue;
-      Term bad;
-      if (store) {
-        bad = t.lnot(t.eq(p, here));
-      } else {
+      Term bad = t.boolean(store);
+      for (const Output &out : outputs) {
+        Term here = cell(out.start, k);
+        if (store) {
+          bad = t.land(bad, t.lnot(t.eq(p, here)));
+          continue;
+        }
+        if (bytes <= size && t.isTrue(t.eq(p, here)))
+          continue;
+        Term other = cell(out.start, j);
         // The written object is constant here. A read whose candidate
         // objects leave it out cannot meet it: the candidates cover every
         // object the read may reach, integer and environment provenance
@@ -9429,7 +9542,7 @@ private:
         Term a = mem.offset(p), b = mem.offset(other);
         Term overlap = t.lor(t.ult(t.sub(a, b), t.bv(size, bits)),
                               t.ult(t.sub(b, a), t.bv(bytes, bits)));
-        bad = t.land(elsewhere, t.land(same, overlap));
+        bad = t.lor(bad, t.land(elsewhere, t.land(same, overlap)));
       }
       violation = t.lor(violation, t.land(guard, bad));
     }
@@ -9556,6 +9669,8 @@ private:
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
+      return false;
+    if (sum.bounded && (!opts.boundedReduction || begin || opts.induction))
       return false;
     // A preceding writer needs one frame proof per step. Inside the
     // selected loop each visit would need a fresh proof under its guard.
@@ -9739,11 +9854,15 @@ private:
         exitBound = moved(folded, trips);
       }
     }
+    if (sum.bounded) {
+      partial = enc.fresh(sum.bounded->getType(), "bounded.partial");
+      folded = enc.fresh(sum.bounded->getType(), "bounded.exit");
+    }
     ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
-      if (v == sum.fold)
+      if (v == sum.fold || v == sum.bounded)
         return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       return se.isSCEVable(v->getType())
                  ? evaluate(frame, fi,
@@ -9795,8 +9914,22 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
+    Outputs outputs;
     Tile tile;
     std::optional<memory::State> representative;
+    Scan scan;
+    if (sum.bounded) {
+      if (t.isFalse(body))
+        return false;
+      Term initial = enc.value(sum.bounded->getIncomingValueForBlock(l->getLoopPreheader()));
+      if (sum.scan)
+        scan.start = evaluate(frame, fi, sum.scan->getStart(), l, {});
+      exitBound = scanBound(fi, l, sum, {body, first, st, inside}, k, trips, initial,
+                            partial, folded, guard, scan);
+      if (!exitBound)
+        return false;
+      *opts.boundedReduction = true;
+    }
     if (sum.reduction && !t.isFalse(body)) {
       Term cell = enc.value(sum.reduction->getPointerOperand());
       if (!t.constant(mem.object(cell)) || !t.constant(mem.offset(cell)))
@@ -9855,7 +9988,7 @@ private:
                : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
       if (sum.proveFrame && !provesFrame(fi, l, sum, {body, first, st, inside},
-                                         k, lower, trips, start, tile))
+                                         k, lower, trips, start, tile, outputs))
         return false;
       if (!tile.lanes && sum.checkSpan) {
         unsigned bits = mem.pointerBits();
@@ -9864,14 +9997,24 @@ private:
             !unreachable(t.land(guard, t.ugt(trips, t.bv(max.zextOrTrunc(trips.width()))))))
           return false;
       }
+      if (outputs.size() > 1 && sum.nondet && !sum.filtered && t.constant(trips) &&
+          feedsExplicitScan(fi, l))
+        return false;
+      if (!sum.proveFrame)
+        outputs.push_back({start});
+      if (tile.lanes && !mem.canSummariseFields(tile.start, tile.bytes,
+                                                enc.resize(trips, mem.pointerBits(), false),
+                                                mem.layout().getTypeStoreSize(sum.element)))
+        return false;
       if (tile.lanes)
         start = tile.start;
-      const APInt *object = start ? t.constant(mem.object(start)) : nullptr;
-      if (!object || object->isZero() ||
-          !mem.canSummariseFields(start, tile.lanes ? tile.bytes : sum.stride,
-                                  enc.resize(trips, mem.pointerBits(), false),
-                                  mem.layout().getTypeStoreSize(sum.element)))
-        return false;
+      for (const Output &out : outputs) {
+        const APInt *object = out.start ? t.constant(mem.object(out.start)) : nullptr;
+        if (!object || object->isZero() ||
+            !mem.canSummariseFields(out.start, sum.stride, enc.resize(trips, mem.pointerBits(), false),
+                                    mem.layout().getTypeStoreSize(sum.element)))
+          return false;
+      }
     }
     frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
@@ -9890,7 +10033,7 @@ private:
       size_t traceBegin = trace.size();
       if (sum.filtered)
         *opts.boundedReduction = true;
-      summary = Summarising{k};
+      summary = Summarising{k, outputs};
       if (tile.lanes)
         summary->target =
             t.symbol("tile_offset#" + std::to_string(summaryCount),
@@ -9903,9 +10046,6 @@ private:
       // a concrete prefix, including when no witness was requested.
       if (!opts.induction && (sum.element || sum.nondet))
         trace.summarise(traceBegin, k, trips, guard, lower);
-      // Drop the back edge and the iteration's own exit.
-      frame.arrivals.erase(header);
-      frame.arrivals[sum.exit] = std::move(prefixExits);
       if (tile.lanes) {
         unsigned bits = mem.pointerBits();
         unsigned periodBits = bits - Log2_32(tile.bytes);
@@ -9963,8 +10103,12 @@ private:
               return std::make_pair(t.boolean(true), v);
             });
       }
-      auto [stored, bits] = summary->stored;
-      if (stored && sum.filtered) {
+      // Drop the back edge and the iteration's own exit.
+      frame.arrivals.erase(header);
+      frame.arrivals[sum.exit] = std::move(prefixExits);
+      // Filtered summaries require a single unconditional store.
+      if (sum.filtered && outputs.front().written) {
+        Term &stored = outputs.front().written, &bits = outputs.front().value;
         // Every completed iteration reaches this store. Preserve the exact
         // value under its guard. On rejected inputs the suffix is unreachable,
         // so use the same expression at lower endpoints to retain relations
@@ -9979,8 +10123,25 @@ private:
         stored = t.boolean(true);
       }
       summary.reset();
-      if (stored && !sum.reduction) {
+      // Capture every value from the same representative execution
+      // before installing any of the output lambdas.
+      for (const Output &out : outputs) {
+        if (!out.written)
+          continue;
+        Term start = out.start, stored = out.written, bits = out.value;
         unsigned width = k.width(), ptrBits = mem.pointerBits();
+        // An unconditional contiguous zero fill needs no indexed lambda. A later concrete
+        // update can otherwise leave the entire computation symbolic.
+        if (outputs.size() > 1 && stored == body && t.constant(bits) &&
+            t.constant(bits)->isZero() && sum.element->getIntegerBitWidth() == 8 * sum.stride &&
+            mem.flatObject(start)) {
+          const APInt *count = t.constant(remaining);
+          if (count && count->getActiveBits() <= 64 &&
+              count->getZExtValue() <= UINT64_MAX / sum.stride) {
+            mem.set(st, start, t.bv(0, 8), count->getZExtValue() * sum.stride);
+            continue;
+          }
+        }
         mem.summarise(st, start, sum.stride, sum.element,
                       enc.resize(remaining, ptrBits, false),
                       [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
@@ -9992,6 +10153,18 @@ private:
                         return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
                       });
       }
+    }
+    if (scan.valid) {
+      // Only change impossible inputs. Every real completed execution
+      // keeps the original bytes and provenance at every scanned index.
+      unsigned bits = mem.pointerBits();
+      mem.summarise(st, scan.start, folded.width() / 8, sum.bounded->getType(),
+                    enc.resize(trips, bits, false),
+                    [&t = t, k, valid = scan.valid, folded](const Term &n) {
+                      Term i = n.width() < k.width() ? t.zext(n, k.width() - n.width())
+                               : n.width() > k.width() ? t.extract(n, k.width() - 1, 0) : n;
+                      return std::make_pair(t.lnot(t.substitute(valid, k, i)), folded);
+                    });
     }
     if (sum.predicateLoad) st.predicateCounts.clear();
     for (auto &[v, term] : last)
@@ -11863,8 +12036,8 @@ private:
 
   void observeGrowth(Term value, bool countUse = true, bool foldValue = true) {
     if (meteringGrowth && incremental && pendingGrowth < foldBudget)
-      pendingGrowth += t.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
-                                      foldBudget - pendingGrowth, countUse, true);
+      pendingGrowth += enc.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
+                                        foldBudget - pendingGrowth, countUse);
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
@@ -16852,11 +17025,16 @@ private:
         Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
         value = value ? t.ite(match, bits, value) : bits;
       } else if (summary && !accesses && !unchanged) {
-        // All stores target the same cell. On each path the last store
-        // wins. If none ran, the lambda keeps the original element.
-        auto &[written, value] = summary->stored;
-        value = written ? t.ite(guard, bits, value) : bits;
-        written = written ? t.lor(written, guard) : guard;
+        // Within each object the last store on this path wins.
+        for (Output &out : summary->outputs) {
+          Term match = summary->outputs.size() == 1
+                           ? guard
+                           : t.land(guard, t.eq(mem.object(p), mem.object(out.start)));
+          if (t.isFalse(match))
+            continue;
+          out.value = out.written ? t.ite(match, bits, out.value) : bits;
+          out.written = out.written ? t.lor(out.written, match) : match;
+        }
       }
       // A source store into a named variable kept in memory (a global, an
       // array, a local whose address is taken) is an assignment to show.
@@ -18088,7 +18266,7 @@ private:
   // The symbolic iteration and its guarded final value.
   struct Summarising {
     Term index;
-    std::pair<Term, Term> stored{};
+    MutableArrayRef<Output> outputs{};
     Term target{}, value{};
     bool filtered = false;
     SmallVector<Term, 2> inputs{};

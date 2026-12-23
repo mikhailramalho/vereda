@@ -666,13 +666,11 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   // only a unary threshold on its partner, not a correlation. Use the same
   // eligibility for globals and phis. These scalar proposals select operands
   // only: they are never assumed here or by the reachable base check.
-  SmallPtrSet<const Value *, 16> bounded;
   std::map<std::pair<const BasicBlock *, const Value *>, const Candidate *> varyingAtHeader;
   for (const Candidate &c : scalarCandidates)
     if (c.terms.size() == 1 && c.terms.front().second.isOne() &&
         !c.modulus && !c.ifSignedLE && !c.allowed.empty() &&
         !c.allowed.front().isFullSet()) {
-      bounded.insert(c.terms.front().first);
       if (c.allowed.size() > 1 || !c.allowed.front().isSingleElement())
         varyingAtHeader.try_emplace({c.header, c.terms.front().first}, &c);
     }
@@ -793,29 +791,43 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       for (const Value *operand : i->operand_values())
         pending.push_back(operand);
   }
+  // Only cells of the same width can participate in a relation. Charge
+  // the writer limit within that family, including its singleton cells.
   DenseMap<const Value *, unsigned> cellIndex;
-  for (unsigned n = 0; n < cells.size(); ++n)
+  DenseMap<Type *, SmallVector<unsigned, 8>> cellsByType;
+  for (unsigned n = 0; n < cells.size(); ++n) {
     cellIndex[cells[n].global] = n;
+    cellsByType[cells[n].global->getValueType()].push_back(n);
+  }
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (Function *f : reachable) {
-    SmallVector<unsigned, 8> writes;
+    DenseMap<Type *, SmallVector<unsigned, 8>> byType;
+    unsigned full = 0;
     SmallPtrSet<Function *, 16> seen;
     SmallVector<Function *, 16> callees{f};
-    while (!callees.empty() && writes.size() <= maxCellsPerWriter) {
+    while (!callees.empty() && full < cellsByType.size()) {
       Function *callee = callees.pop_back_val();
       if (callee->isDeclaration() || !seen.insert(callee).second)
         continue;
-      for (const Value *dest : directStores[callee])
-        if (auto it = cellIndex.find(dest); it != cellIndex.end() && !is_contained(writes, it->second))
-          writes.push_back(it->second);
+      for (const Value *dest : directStores[callee]) {
+        auto it = cellIndex.find(dest);
+        if (it == cellIndex.end())
+          continue;
+        auto &writes = byType[cells[it->second].global->getValueType()];
+        if (writes.size() > maxCellsPerWriter || is_contained(writes, it->second))
+          continue;
+        writes.push_back(it->second);
+        if (writes.size() > maxCellsPerWriter)
+          ++full;
+      }
       append_range(callees, directCalls[callee]);
     }
-    if (writes.size() > maxCellsPerWriter)
-      continue;
-    for (unsigned a : writes)
-      for (unsigned b : writes)
-        if (a != b && cells[a].global->getValueType() == cells[b].global->getValueType())
-          pairs.emplace(a, b);
+    for (const auto &[type, writes] : byType)
+      if (writes.size() <= maxCellsPerWriter)
+        for (unsigned a : writes)
+          for (unsigned b : writes)
+            if (a != b)
+              pairs.emplace(a, b);
   }
   std::vector<Candidate> out;
   std::set<std::tuple<const BasicBlock *, const Value *, const Value *>> exclusions;
@@ -867,14 +879,17 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       // Scalar replacement can turn private global cells into header phis.
       // Keep that representation in the same finite family. Constants on
       // their incoming expressions and comparisons supply the vocabulary.
-      SmallVector<const PHINode *, 8> phis;
+      SmallVector<const PHINode *, 8> eligible;
+      DenseMap<Type *, SmallVector<const PHINode *, 8>> phisByType;
       for (const PHINode &phi : loop->getHeader()->phis())
-        if (phi.getType()->isIntegerTy() && bounded.contains(&phi))
-          phis.push_back(&phi);
-      if (phis.size() > maxCellsPerWriter)
-        continue;
-      for (const PHINode *phi : phis) {
-        if (!live.contains(phi) || !varyingAtHeader.contains({loop->getHeader(), phi}))
+        if (phi.getType()->isIntegerTy() && live.contains(&phi) &&
+            varyingAtHeader.contains({loop->getHeader(), &phi})) {
+          eligible.push_back(&phi);
+          phisByType[phi.getType()].push_back(&phi);
+        }
+      for (const PHINode *phi : eligible) {
+        const auto &phis = phisByType[phi->getType()];
+        if (phis.size() > maxCellsPerWriter)
           continue;
         std::vector<APInt> constants;
         SmallPtrSet<const Value *, 32> seen;
@@ -910,12 +925,13 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         for (const PHINode *other : phis)
           if (other != phi && other->getType() == phi->getType())
             propose(loop->getHeader(), phi, other, constants);
-        if (phis.size() + cells.size() <= maxCellsPerWriter)
-          for (const Cell &cell : cells)
-            if (cell.global->getValueType() == phi->getType()) {
-              propose(loop->getHeader(), phi, cell.global, constants);
-              propose(loop->getHeader(), cell.global, phi, cell.constants);
-            }
+        auto globals = cellsByType.find(phi->getType());
+        if (globals != cellsByType.end() && phis.size() + globals->second.size() <= maxCellsPerWriter)
+          for (unsigned index : globals->second) {
+            const Cell &cell = cells[index];
+            propose(loop->getHeader(), phi, cell.global, constants);
+            propose(loop->getHeader(), cell.global, phi, cell.constants);
+          }
       }
     }
   }
@@ -1481,14 +1497,92 @@ static bool registerExpression(Value *v, BasicBlock *header, WitnessExpression &
 // The resulting claim is still subject to initiation and preservation.
 static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
+  Type *firstType = nullptr;
+  if (none_of(header->phis(), [&](PHINode &phi) {
+        if (!phi.getType()->isIntegerTy())
+          return false;
+        if (!firstType)
+          firstType = phi.getType();
+        return phi.getType() != firstType;
+      }))
+    return;
+  constexpr unsigned maxRoutes = 4, maxDepth = 6;
+  auto pick = [&](Value *v, unsigned route) {
+    for (unsigned depth = 0; depth != 3; ++depth) {
+      auto *p = dyn_cast<PHINode>(v);
+      if (!p || p->getParent() == header || route >= p->getNumIncomingValues())
+        break;
+      v = p->getIncomingValue(route);
+    }
+    return v;
+  };
+  auto projectable = [](Instruction *i) {
+    switch (i->getOpcode()) {
+    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
+    case Instruction::And: case Instruction::Xor:
+      return true;
+    case Instruction::LShr: case Instruction::AShr:
+      return isa<ConstantInt>(i->getOperand(1));
+    default:
+      return false;
+    }
+  };
+  // Every successful projection replaces some node of the left update by
+  // the other register. Index those possible replacements, including the
+  // arms exposed when a validity flag selects a common update.
+  DenseMap<std::pair<BasicBlock *, Value *>, SmallVector<PHINode *, 2>> updates;
+  for (PHINode &phi : header->phis()) {
+    if (!phi.getType()->isIntegerTy())
+      continue;
+    for (unsigned edge = 0; edge < phi.getNumIncomingValues(); ++edge) {
+      auto *block = phi.getIncomingBlock(edge);
+      if (!loop.contains(block))
+        continue;
+      Value *input = phi.getIncomingValue(edge);
+      for (unsigned route = 0; route < (isa<PHINode>(input) ? maxRoutes : 1); ++route) {
+        Value *v = pick(input, route);
+        if (v == &phi || isa<Constant>(v))
+          continue;
+        updates[{block, v}].push_back(&phi);
+        if (auto *sel = dyn_cast<SelectInst>(v)) {
+          updates[{block, sel->getTrueValue()}].push_back(&phi);
+          updates[{block, sel->getFalseValue()}].push_back(&phi);
+        }
+      }
+    }
+  }
   unsigned count = 0, attempts = 0;
   for (auto &narrow : header->phis()) {
     if (!narrow.getType()->isIntegerTy())
       continue;
-    for (auto &wide : header->phis()) {
-      if (!wide.getType()->isIntegerTy() ||
-          wide.getType() == narrow.getType())
+    SmallSetVector<PHINode *, 8> matches;
+    for (unsigned edge = 0; edge < narrow.getNumIncomingValues(); ++edge) {
+      auto *block = narrow.getIncomingBlock(edge);
+      if (!loop.contains(block))
         continue;
+      auto collect = [&](auto &&self, Value *v, unsigned depth) -> void {
+        if (v->getType() != narrow.getType())
+          if (auto it = updates.find({block, v}); it != updates.end())
+            matches.insert(it->second.begin(), it->second.end());
+        auto *i = dyn_cast<Instruction>(v);
+        if (i && depth < maxDepth && projectable(i))
+          for (Value *op : i->operands())
+            self(self, op, depth + 1);
+      };
+      Value *input = narrow.getIncomingValue(edge);
+      for (unsigned route = 0; route < (isa<PHINode>(input) ? maxRoutes : 1); ++route) {
+        Value *v = pick(input, route);
+        if (auto *sel = dyn_cast<SelectInst>(v)) {
+          collect(collect, sel->getTrueValue(), 0);
+          collect(collect, sel->getFalseValue(), 0);
+        } else
+          collect(collect, v, 0);
+      }
+    }
+    auto ordered = matches.takeVector();
+    llvm::sort(ordered, [](PHINode *a, PHINode *b) { return a->comesBefore(b); });
+    for (PHINode *match : ordered) {
+      auto &wide = *match;
       for (unsigned edge = 0; edge < narrow.getNumIncomingValues(); ++edge) {
         auto *block = narrow.getIncomingBlock(edge);
         if (!loop.contains(block))
@@ -1500,22 +1594,11 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
           return;
         auto *join = dyn_cast<PHINode>(narrow.getIncomingValue(edge));
         if (join && join->getParent() == header) join = nullptr;
-        unsigned routes = join ? std::min(4u, join->getNumIncomingValues()) : 1;
+        unsigned routes = join ? std::min(maxRoutes, join->getNumIncomingValues()) : 1;
         for (unsigned route = 0; route < routes; ++route) {
-        auto pick = [&](Value *v) -> Value * {
-          // Merge nodes only select proposal sources. Even unrelated paths
-          // cannot establish a fact: the consumer checks the complete claim.
-          for (unsigned depth = 0; depth != 3; ++depth) {
-            auto *p = dyn_cast<PHINode>(v);
-            if (!p || p->getParent() == header || route >= p->getNumIncomingValues())
-              break;
-            v = p->getIncomingValue(route);
-          }
-          return v;
-        };
         for (unsigned arm = 0; arm != 2; ++arm) {
-          Value *left = pick(narrow.getIncomingValue(edge));
-          Value *right = pick(wide.getIncomingValue(other));
+          Value *left = pick(narrow.getIncomingValue(edge), route);
+          Value *right = pick(wide.getIncomingValue(other), route);
           if (left == &narrow || right == &wide || isa<Constant>(right))
             continue;
           WitnessExpression expr;
@@ -1534,7 +1617,7 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
               for (auto &flag : header->phis()) {
                 int at = flag.getBasicBlockIndex(block);
                 if (at < 0) continue;
-                Value *update = pick(flag.getIncomingValue(at));
+                Value *update = pick(flag.getIncomingValue(at), route);
                 if (auto *ext = dyn_cast<ZExtInst>(update))
                   update = ext->getOperand(0);
                 if (flag.getType()->isIntegerTy() && update == a->getCondition()) {
@@ -1555,17 +1638,8 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
             if (isa<ConstantInt>(v))
               return v;
             auto *i = dyn_cast<Instruction>(v);
-            if (!i || depth == 6)
+            if (!i || depth == maxDepth || !projectable(i))
               return nullptr;
-            switch (i->getOpcode()) {
-            case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
-            case Instruction::And: case Instruction::Xor:
-              break;
-            case Instruction::LShr: case Instruction::AShr:
-              if (!isa<ConstantInt>(i->getOperand(1))) return nullptr;
-              break;
-            default: return nullptr;
-            }
             SmallVector<Value *, 2> operands;
             for (Value *op : i->operands()) {
               Value *mapped = self(self, op, depth + 1);
@@ -1685,6 +1759,98 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
   }
 }
 
+// An assertion on a value leaving a loop sometimes holds at every visit.
+// Recover the individual comparisons forced by a successful check, including
+// the short-circuit form in which a failing arm supplies zero to a join.
+// These are proposals only. Entry and preservation must establish each one.
+static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candidate> &out) {
+  if (loops.empty())
+    return;
+  SmallVector<std::pair<Value *, bool>> work;
+  auto avoid = [&](BasicBlock *from, BasicBlock *to) {
+    if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
+      if (br->getSuccessor(0) != br->getSuccessor(1))
+        work.emplace_back(br->getCondition(), br->getSuccessor(1) == to);
+  };
+  for (auto &i : instructions(f)) {
+    auto *call = dyn_cast<CallBase>(&i);
+    if (!call || !call->getCalledFunction())
+      continue;
+    auto name = call->getCalledFunction()->getName();
+    if (name == "__VERIFIER_assert" && call->arg_size() == 1)
+      work.emplace_back(call->getArgOperand(0), true);
+    if (name == "reach_error" || name == "__assert_fail")
+      for (auto *pred : predecessors(i.getParent()))
+        avoid(pred, i.getParent());
+  }
+  SmallPtrSet<Value *, 16> seen[2];
+  while (!work.empty()) {
+    auto [v, truth] = work.pop_back_val();
+    auto *i = dyn_cast<Instruction>(v);
+    if (!i || !i->getType()->isIntegerTy() || !seen[truth].insert(v).second)
+      continue;
+    if (isa<ZExtInst, SExtInst>(i)) {
+      work.emplace_back(i->getOperand(0), truth);
+      continue;
+    }
+    if (auto *phi = dyn_cast<PHINode>(i)) {
+      if (loops.isLoopHeader(phi->getParent()))
+        continue;
+      for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n) {
+        auto *arg = phi->getIncomingValue(n);
+        if (auto *c = dyn_cast<ConstantInt>(arg)) {
+          if (c->isZero() == truth)
+            avoid(phi->getIncomingBlock(n), phi->getParent());
+        } else
+          work.emplace_back(arg, truth);
+      }
+      continue;
+    }
+    if (i->getType()->isIntegerTy(1) &&
+        i->getOpcode() == (truth ? Instruction::And : Instruction::Or)) {
+      for (Value *arg : i->operands())
+        work.emplace_back(arg, truth);
+      continue;
+    }
+    auto *cmp = dyn_cast<CmpInst>(i);
+    if (!cmp)
+      continue;
+    unsigned side = isa<ConstantInt, ConstantFP>(cmp->getOperand(0));
+    auto *bound = cmp->getOperand(1 - side);
+    auto *value = cmp->getOperand(side);
+    if (!isa<ConstantInt, ConstantFP>(bound))
+      continue;
+    // Strip only single-input exit phis. A calculation after the loop,
+    // a merge with another value or a reload is not a carried register.
+    auto *phi = dyn_cast<PHINode>(value);
+    SmallPtrSet<PHINode *, 4> path;
+    while (phi && !loops.isLoopHeader(phi->getParent()) && phi->getNumIncomingValues() == 1 &&
+           path.insert(phi).second)
+      phi = dyn_cast<PHINode>(phi->getIncomingValue(0));
+    if (!phi)
+      continue;
+    Loop *loop = loops.getLoopFor(phi->getParent());
+    if (!loop || loop->getHeader() != phi->getParent() || loop->contains(i))
+      continue;
+    Candidate c{loop->getHeader(), {}, {}};
+    if (auto *k = dyn_cast<ConstantInt>(bound)) {
+      auto pred = side ? cmp->getSwappedPredicate() : cmp->getPredicate();
+      if (!truth)
+        pred = CmpInst::getInversePredicate(pred);
+      c.terms.emplace_back(phi, APInt(k->getBitWidth(), 1));
+      c.allowed.push_back(ConstantRange::makeExactICmpRegion(pred, k->getValue()));
+    } else {
+      auto expr = std::make_shared<WitnessExpression>();
+      expr->inputs.emplace_back(value, phi);
+      expr->instructions.push_back(cmp);
+      expr->result = cmp;
+      expr->negate = !truth;
+      c.witness = std::move(expr);
+    }
+    out.push_back(std::move(c));
+  }
+}
+
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
                                            CandidateCallOptions calls) {
@@ -1764,6 +1930,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // their own header, where entry and preservation can check them.
       DominatorTree dt(*f);
       LoopInfo loops(dt);
+      if (calls.unreachCall)
+        postLoopComparisons(*f, loops, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
