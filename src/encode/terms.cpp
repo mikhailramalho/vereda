@@ -2933,9 +2933,7 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
 Ref Terms::extractLeaf(const Ref &e, unsigned hi, unsigned lo) {
   if (const APInt *c = constant(e))
     return lo == 0 && hi + 1 == e.width() ? e : bv(c->extractBits(hi - lo + 1, lo));
-  // A range query may itself inspect slices. Never start another range
-  // walk there, or depend on a temporary path fact for an unconditional fold.
-  if (hi < zeros(e) || (lo && e.width() <= 64 && !rangeQueryDepth && lo >= unsignedBits(e)))
+  if (hi < zeros(e))
     return bv(0, hi - lo + 1);
   return {};
 }
@@ -4743,7 +4741,9 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
 std::optional<Terms::Range>
 Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
                const ReadValues *selected) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -4994,7 +4994,9 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 
 std::optional<std::pair<int64_t, int64_t>>
 Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -5149,7 +5151,9 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -5312,7 +5316,9 @@ int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
@@ -5538,7 +5544,9 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set,
                    NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   assert((!memo || version) && "a retained narrow memo needs a facts version");
   NarrowMemo local;
   if (!memo)
@@ -5910,7 +5918,9 @@ Terms::BoundsUse Terms::boundsUse(Op op) {
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
   if (!budget)
