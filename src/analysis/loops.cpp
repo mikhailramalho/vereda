@@ -384,10 +384,19 @@ std::optional<Summary> Loops::match(const Loop *l) {
         return std::nullopt;
   if (body.filtered && !body.writes.empty()) {
     if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
-        body.writes.size() != 1 || !body.reads.empty() ||
-        body.writes.front()->getFunction() != header->getParent() ||
-        !dt.dominates(body.writes.front()->getParent(), l->getLoopLatch()))
+        body.writes.empty() || !body.reads.empty())
       return std::nullopt;
+    // The image replaces a rejected input at every output. Each object
+    // must therefore have a store on every completed iteration.
+    SmallPtrSet<const Value *, 4> destinations;
+    for (StoreInst *store : body.writes) {
+      if (store->getFunction() != header->getParent() ||
+          !dt.dominates(store->getParent(), l->getLoopLatch()))
+        return std::nullopt;
+      auto *destination = base(store->getPointerOperand(), l);
+      if (!destination || !destinations.insert(destination).second)
+        return std::nullopt;
+    }
     sum.filtered = true;
   }
   sum.nondet = body.nondet;
