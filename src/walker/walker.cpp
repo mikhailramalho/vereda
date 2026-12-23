@@ -9266,9 +9266,8 @@ private:
     return {iteration, stored};
   }
 
-  // A left inverse on the enabled stores is enough. The two samples
-  // only propose it. Prove recovery of k on every reachable store before
-  // using the quotient, including with truncation or modular addresses.
+  // A stream proposes one candidate iteration per physical cell. Its
+  // origin may depend on runtime inputs, but never on the queried index.
   struct Stream {
     Term base, distance;
     bool reverse;
@@ -9282,8 +9281,8 @@ private:
   };
   using Streams = SmallVector<Stream, 2>;
 
-  bool proveStreams(ArrayRef<Access> effects, Term k, Term start, uint64_t bytes,
-                    Streams &streams) {
+  bool proveStreams(ArrayRef<Access> effects, Term k, Term trips, Term start,
+                    uint64_t bytes, Streams &streams) {
     // Use the full physical cell range as the lambda domain. It must
     // fit in a pointer-width count, with no split fields or partial cells.
     if (bytes < 2 || !isPowerOf2_64(bytes) || mem.pointerBits() > 64 ||
@@ -9291,12 +9290,10 @@ private:
       return false;
     Term object = mem.object(start);
     Term bad = t.boolean(false);
-    Streams proposed;
-    SmallVector<const Access *, 2> unresolved;
     for (const Access &a : effects) {
       Term same = t.eq(mem.object(a.address), object);
       if (!a.store) {
-        // A read of the output could observe a different iteration.
+        // Even a store overwritten later may affect a read or a check.
         bad = t.lor(bad, t.land(a.guard, same));
         continue;
       }
@@ -9306,22 +9303,41 @@ private:
       unsigned shift = Log2_64(bytes);
       Term aligned = t.eq(t.extract(off, shift - 1, 0), t.bv(0, shift));
       bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(same, aligned))));
+    }
+    if (!unreachable(bad))
+      return false;
+
+    Term missed = t.boolean(false);
+    SmallVector<const Access *, 2> unresolved;
+    Streams proposed;
+    for (const Access &a : effects) {
+      if (!a.store)
+        continue;
+      Term off = mem.offset(a.address);
       Term base = t.substitute(off, k, t.bv(0, k.width()));
       Term next = t.substitute(off, k, t.bv(1, k.width()));
-      auto *step = t.constant(t.sub(next, base));
-      if (!t.constant(base) || !step || step->isZero()) {
+      // Widening a wrapped source index can obscure cancellation of
+      // the runtime origin. Use a fixed step only as a proposal. The
+      // coverage check below proves it on actual enabled addresses.
+      Term guard = a.guard;
+      auto delta = single(t.sub(next, base), guard, !t.constant(base));
+      if (!delta || !*delta) {
         unresolved.push_back(&a);
         continue;
       }
-      Stream stream{base, t.bv(step->abs()), step->isNegative()};
+      APInt step(off.width(), *delta);
+      Stream stream{base, t.bv(step.abs()), step.isNegative()};
       Term recovered = t.eq(k, stream.inverse(t, off, k.width()));
-      bad = t.lor(bad, t.land(a.guard, t.lnot(recovered)));
+      missed = t.lor(missed, t.land(a.guard, t.lnot(recovered)));
       if (none_of(proposed, [&](const Stream &p) {
             return p.base == stream.base && p.distance == stream.distance &&
                    p.reverse == stream.reverse;
           }))
         proposed.push_back(stream);
     }
+    if (proposed.empty())
+      return false;
+
     // A guard can specialize the index to a constant and erase a store's
     // stride. Another stream may already visit that cell at this iteration.
     for (const Access *a : unresolved) {
@@ -9330,10 +9346,24 @@ private:
         Term i = stream.inverse(t, mem.offset(a->address), k.width());
         covered = t.lor(covered, t.eq(k, i));
       }
-      bad = t.lor(bad, t.land(a->guard, t.lnot(covered)));
+      missed = t.lor(missed, t.land(a->guard, t.lnot(covered)));
     }
-    if (proposed.empty() || !unreachable(bad))
-      return false;
+    if (!unreachable(missed)) {
+      // It suffices to cover the final write to each cell. For every
+      // enabled store, prove the selector can find a real write there
+      // at or after k. Applied to the last such store this forces equality.
+      // The probe and representative still execute all intermediate checks.
+      Term target = t.symbol("writer_offset#" + std::to_string(summaryCount),
+                             s.mkBVSort(mem.pointerBits()));
+      Term written = t.boolean(false);
+      for (const Access &a : effects)
+        if (a.store)
+          written = t.lor(written, t.land(a.guard, t.eq(mem.offset(a.address), target)));
+      auto last = streamWriter(t, proposed, k, trips, target, written, target);
+      Term fails = t.lor(t.lnot(last.replaces), t.ult(last.iteration, k));
+      if (!unreachable(t.land(written, fails)))
+        return false;
+    }
     streams = std::move(proposed);
     return true;
   }
@@ -9348,8 +9378,10 @@ private:
     LastWriter last{t.bv(0, k.width()), t.boolean(false)};
     for (const Stream &stream : streams) {
       Term i = stream.inverse(t, address, k.width());
-      Term hit = t.land(t.ult(i, trips),
-                        t.substitute(t.substitute(written, k, i), target, address));
+      Term reaches = t.substitute(written, k, i);
+      if (target != address)
+        reaches = t.substitute(reaches, target, address);
+      Term hit = t.land(t.ult(i, trips), reaches);
       last.iteration = t.ite(t.land(hit, t.ult(last.iteration, i)), i, last.iteration);
       last.replaces = t.lor(last.replaces, hit);
     }
@@ -9793,6 +9825,7 @@ private:
     // element address need not have a recurrence in the caller, so
     // substitute the first index to propose missing bases. The proof
     // below checks every reachable write against the entire set.
+    Term streamObject;
     if (start && concreteObject(mem.object(start)))
       outputs.push_back({start});
     for (const Access &access : effects) {
@@ -9805,8 +9838,11 @@ private:
       // Each query checks reachability along the entire path so far.
       // Ask only if the chosen arm can give a concrete non-null object.
       Term offset = mem.offset(base);
-      if (!sum.descending && !t.constant(offset))
+      if (!sum.descending && !t.constant(offset)) {
+        if (concreteObject(obj))
+          streamObject = obj;
         continue;
+      }
       if (t.projectedChoice(obj, c, x, y)) {
         if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
@@ -9818,9 +9854,23 @@ private:
           }))
         outputs.push_back({mem.ptr(obj, offset)});
     }
-    if (outputs.empty())
-      return false;
     unsigned bits = mem.pointerBits();
+    auto independentStreams = [&] {
+      // A widened runtime index may have no SCEV recurrence and no
+      // constant start. Streams only need a proposed destination object.
+      Term object = outputs.empty() ? streamObject : mem.object(start);
+      if (!object || outputs.size() > 1 || sum.filtered || !t.constant(lower)->isZero())
+        return false;
+      Term origin = mem.ptr(object, t.bv(0, bits));
+      if (!proveStreams(effects, k, trips, origin,
+                        mem.layout().getTypeStoreSize(sum.element), streams))
+        return false;
+      start = origin;
+      outputs.clear();
+      return true;
+    };
+    if (outputs.empty())
+      return independentStreams();
     start = outputs.front().start;
     if (outputs.size() == 1 && effects.size() > 1 && t.constant(lower)->isZero() &&
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
@@ -9832,14 +9882,6 @@ private:
       outputs.clear();
       return true;
     }
-    auto independentStreams = [&] {
-      if (outputs.size() != 1 || sum.filtered || !t.constant(lower)->isZero() ||
-          !proveStreams(effects, k, start, mem.layout().getTypeStoreSize(sum.element), streams))
-        return false;
-      start = mem.ptr(mem.object(start), t.bv(0, bits));
-      outputs.clear();
-      return true;
-    };
     if (sum.descending)
       return independentStreams();
     auto cell = [&](Term base, Term i) {
