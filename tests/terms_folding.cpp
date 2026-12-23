@@ -91,6 +91,7 @@ int main() {
                       t.bvxor(aligned, x), t.bvand(t.bvnot(aligned), x)}) {
         Term low = t.extract(op, k - 1, 0);
         assert(low == t.extract(x, k - 1, 0));
+        assert(t.concat(t.extract(op, w - 1, k), low) == op);
         same(low, s.mkBVExtract(k - 1, 0, t.solverTerm(op)));
       }
       assert(t.constant(t.extract(t.bvnot(aligned), k - 1, 0))->isAllOnes());

@@ -2611,8 +2611,21 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
     return nh->a;
   // x[h:m+1] ++ x[m:l] is x[h:l]: bytes read back from one stored value.
   if (nh && nl && nh->op == Op::Extract && nl->op == Op::Extract &&
-      nh->a == nl->a && nh->y == nl->x + 1)
-    return extract(nh->a, nh->x, nl->y);
+      nh->y == nl->x + 1) {
+    if (nh->a == nl->a)
+      return extract(nh->a, nh->x, nl->y);
+    // A low slice may have dropped an aligned operand. Reassemble the
+    // original word when that same projection explains the lower piece,
+    // so loading a stored base + offset still cancels the base.
+    const Node *n = node(nh->a);
+    if (n && (n->op == Op::Add || n->op == Op::Sub || n->op == Op::BVOr ||
+              n->op == Op::BVXor || n->op == Op::BVAnd)) {
+      Ref source = nh->a, result;
+      unsigned high = nl->x, low = nl->y;
+      if (sliceStep(*n, source, high, low, result, false) && source == nl->a)
+        return extract(nh->a, nh->x, nl->y);
+    }
+  }
   // Preserve object/offset boundaries used by the pointer decoder.
   auto pointer = [](const Ref &a, const Ref &b) {
     return a.width() == 32 && (b.width() == 32 || b.width() == 64);
