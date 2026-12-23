@@ -1,5 +1,4 @@
 // Issue #1812: affine equalities over header phis and fixed cells.
-// MODE: FUTURE
 // RUN: -m32 --incremental-bmc --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --incremental-bmc --k-induction --max-k-step 9 --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION SUCCESSFUL$
@@ -18,5 +17,3 @@ int main(void) {
   if (sum[0] != 7 + 12 * n) reach_error();
   return 0;
 }
-
-// Vereda: verdict UNKNOWN
