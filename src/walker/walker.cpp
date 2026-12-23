@@ -3688,10 +3688,12 @@ public:
         }
     }
     resolveKeys();
-    collapseMutexSections();
+    // Finish the complete points-to partition before either consumer. An
+    // incomplete access leaves all regions unknown for both conflict audits.
     if (!eventRegionsUnknown)
       for (auto [index, site] : eventSites)
         events.events[index].region = eventRegions.getLeaderValue(site);
+    collapseMutexSections();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     // Each lifetime obligation only compares uses of one identity.
     // Keep ledger order within each bucket, including conditional uses.
