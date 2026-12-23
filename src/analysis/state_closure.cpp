@@ -490,6 +490,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   };
   std::vector<Pending> pending;
   pending.emplace_back(std::move(initial), 0);
+  constexpr unsigned MaxSteps = 50000000, MaxPending = 2048;
   unsigned steps = 0;
   size_t saved = 0, copied = 0;
   // Charge the whole live stack before forking, including values we
@@ -517,7 +518,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
     if (successor)
       take(successor);
     while (Instruction *i = s.pc) {
-      if (++steps > 50000000 || pending.size() > 2048 || s.stack.size() > 32)
+      if (++steps > MaxSteps || pending.size() > MaxPending || s.stack.size() > 32)
         return false;
       if (headers.contains(i->getParent()) &&
           i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
@@ -649,21 +650,34 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         if (auto *c = s.read(v).constant())
           take(sw->findCaseValue(c)->getCaseSuccessor());
         else {
-          if (sw->getNumCases() > 128 || !affordable(s, sw->getNumCases()))
+          // Charge the scan even when few cases are possible. Only feasible
+          // alternatives need a copy of the caller stack, and cases that
+          // share a successor can still imply different input values.
+          if (sw->getNumCases() > MaxSteps - steps)
             return false;
+          steps += sw->getNumCases();
+          Fact source = s.read(v);
+          auto range = source.range(v->getType()->getIntegerBitWidth());
+          SmallVector<std::pair<ConstantInt *, BasicBlock *>, 8> cases;
           for (auto item : sw->cases()) {
-            auto &other = pending.emplace_back(s, edges.size(), item.getCaseSuccessor()).state;
-            if (!other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
-              pending.pop_back();
+            if (!range.contains(item.getCaseValue()->getValue()))
+              continue;
+            if (pending.size() + cases.size() >= MaxPending)
+              return false;
+            cases.emplace_back(item.getCaseValue(), item.getCaseSuccessor());
+          }
+          if (!affordable(s, cases.size()))
+            return false;
+          for (auto [value, dest] : cases) {
+            auto &other = pending.emplace_back(s, edges.size(), dest).state;
+            other.propagate(v, source, ConstantRange(value->getValue()));
           }
           // Apply exclusions in case order. Only the final default
           // range needs to reach equivalent copies in saved frames.
-          if (sw->getNumCases() && isa<Instruction, Argument>(v)) {
-            Fact source = s.read(v);
-            auto range = source.range(v->getType()->getIntegerBitWidth());
-            for (auto item : sw->cases())
+          if (!cases.empty() && isa<Instruction, Argument>(v)) {
+            for (auto [value, dest] : cases)
               range = range.intersectWith(ConstantRange::makeAllowedICmpRegion(
-                  ICmpInst::ICMP_NE, ConstantRange(item.getCaseValue()->getValue())));
+                  ICmpInst::ICMP_NE, ConstantRange(value->getValue())));
             if (!s.propagate(v, source, range))
               break;
           }
