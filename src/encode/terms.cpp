@@ -2074,6 +2074,13 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
       // x / 2^k is x >> k (#708).
       if (cb && cb->isPowerOf2())
         return lshr(a, bv(cb->logBase2(), a.width()));
+      if (cb && !cb->isZero()) {
+        unsigned k = std::max(1u, unsignedBits(a));
+        if (cb->getActiveBits() > k)
+          return bv(0, a.width());
+        if (k < a.width())
+          return zext(udiv(extract(a, k - 1, 0), bv(cb->trunc(k))), a.width() - k);
+      }
       return make({Op::UDiv, a, b});
     }
     bool wraps = false;
@@ -2083,6 +2090,31 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
     b = bv(product);
     a = n->a;
   }
+}
+
+// A narrowed quotient needs one spare dividend sign bit for MIN / -1
+// if the divisor is symbolic. Signed remainder always fits. Division by
+// zero returns either -1 or 1, so retain at least two bits.
+Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
+  const Node *left = node(a);
+  if (!left || left->op != Op::SExt)
+    return {};
+  unsigned bits = left->a.width();
+  if (const APInt *c = constant(b)) {
+    if (c->isZero() || c->isAllOnes())
+      return {};
+    bits = std::max(bits, c->getSignificantBits());
+  } else {
+    const Node *right = node(b);
+    if (!right || right->op != Op::SExt)
+      return {};
+    bits = std::max(bits + !remainder, right->a.width());
+  }
+  bits = std::max(bits, 2u);
+  if (bits >= a.width())
+    return {};
+  Ref x = extract(a, bits - 1, 0), y = extract(b, bits - 1, 0);
+  return sext(remainder ? srem(x, y) : sdiv(x, y), a.width() - bits);
 }
 
 // x / 1 is x, and (x / c1) / c2 is x / (c1 * c2) for positive c1 and c2
@@ -2102,6 +2134,8 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return udiv(a, b);
+    if (Ref narrow = narrowSignedDivision(a, b, false))
+      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
@@ -2142,6 +2176,13 @@ Ref Terms::urem(const Ref &a0, const Ref &b0) {
         unsigned k = cb->logBase2();
         return zext(extract(a, k - 1, 0), a.width() - k);
       }
+      if (cb && !cb->isZero()) {
+        unsigned k = std::max(1u, unsignedBits(a));
+        if (cb->getActiveBits() > k)
+          return a;
+        if (k < a.width())
+          return zext(urem(extract(a, k - 1, 0), bv(cb->trunc(k))), a.width() - k);
+      }
       return make({Op::URem, a, b});
     }
     a = n->a;
@@ -2162,6 +2203,8 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return urem(a, b);
+    if (Ref narrow = narrowSignedDivision(a, b, true))
+      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
@@ -2275,6 +2318,15 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
       continue;
     }
     const Node *n = node(a);
+    unsigned by = cb->getZExtValue();
+    if (n && n->op == Op::SExt) {
+      unsigned k = n->a.width();
+      return sext(ashr(n->a, bv(std::min(by, k - 1), k)), w - k);
+    }
+    unsigned shift = 0;
+    if (n)
+      if (Ref base = leftScale(*n, shift); base && shift && shift <= by)
+        return sext(extract(base, w - shift - 1, by - shift), by);
     const APInt *c1 = n && n->op == Op::AShr ? constant(n->b) : nullptr;
     if (!c1 || c1->uge(w)) return make({Op::AShr, a, b});
     APInt sum = *c1 + *cb;
@@ -5677,6 +5729,31 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     }
     if (r == x && (arr != a || b != n->b))
       r = select(arr, b);
+    break;
+  }
+  case Op::SDiv:
+  case Op::SRem:
+  case Op::AShr:
+  case Op::UDiv:
+  case Op::URem: {
+    Op op = n->op;
+    auto [p, q] = go2(a, b);
+    auto nonnegative = [&](Ref v) {
+      auto bounds = srange(v, known);
+      return bounds && bounds->first >= 0;
+    };
+    if (op == Op::UDiv || op == Op::URem) {
+      auto left = rangeOf(p, known), right = rangeOf(q, known);
+      if (left && right && left->hi < right->lo) {
+        r = op == Op::UDiv ? bv(0, p.width()) : p;
+        break;
+      }
+    } else if (nonnegative(p) && (op == Op::AShr || nonnegative(q))) {
+      r = op == Op::AShr ? lshr(p, q) : op == Op::SDiv ? udiv(p, q) : urem(p, q);
+      break;
+    }
+    if (p != a || q != b)
+      r = rebuild(*n, p, q, c);
     break;
   }
   case Op::Store: break;
