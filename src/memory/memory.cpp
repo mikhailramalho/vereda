@@ -3539,7 +3539,7 @@ bool Memory::canSummariseFields(Term first, uint64_t stride, Term count, unsigne
 }
 
 void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term count,
-                       Iteration iteration) {
+                       Iteration iteration, bool preserveFirst) {
   st.predicateCounts.clear();
   invalidateSCForwarding(st, first);
   Term mapped = fieldPointer(first, storeBits(dl, ty) / 8);
@@ -3604,6 +3604,8 @@ void Memory::summarise(State &st, Term first, uint64_t stride, Type *ty, Term co
     if (t.isFalse(in))
       return {in, {}};
     auto [stored, v] = iteration(n);
+    if (preserveFirst && !needValue)
+      in = t.land(in, t.lnot(t.eq(n, t.bv(0, ptrBits))));
     in = t.land(in, stored);
     if (t.isFalse(in) || !needValue)
       return {in, {}};
