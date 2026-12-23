@@ -119,6 +119,16 @@ public:
   static std::optional<Terms::Bounds> known(const Facts &facts, const Term &x);
   // e as the path being walked sees it (Terms::assuming).
   Term assuming(Term e);
+  // Native floating constants can be solver conversions of literal bits.
+  // Count them like the corresponding BV literals in folded loops, without
+  // exempting conversions of symbolic inputs.
+  size_t chargeGrowth(Term value, llvm::DenseSet<uint64_t> &seen, size_t limit,
+                      bool countUse = false) const {
+    if (value && !floatBits.empty() && floatBits.contains(value.id()) &&
+        t.solverTerm(value)->getKind() == camada::SMTExprKind::BVToIEEEFP)
+      return 0;
+    return t.chargeGrowth(value, seen, limit, countUse, /*symbolsCharged=*/true);
+  }
   // The term bound to v, with facts applied, or a constant. Undef and
   // poison are a fresh value per use.
   Term value(const llvm::Value *v);
