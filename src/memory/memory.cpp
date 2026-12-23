@@ -1044,11 +1044,12 @@ bool Memory::offsetsPreserveOrder(Term p, Term q) {
   // Layout forbids wrap through one past the end, but only when the
   // object exists. Outside that interval addition can reverse the order.
   const Object &o = objects[id->getZExtValue()];
-  if (!t.isTrue(o.exists))
+  if (!t.isTrue(o.exists) && !(context && t.entails(context, o.exists)))
     return false;
-  auto size = t.range(o.size);
+  auto bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
+  auto size = t.range(o.size, bounds);
   auto within = [&](Term x) {
-    auto off = t.range(offset(x));
+    auto off = t.range(offset(x), bounds);
     return off && off->hi <= size->lo;
   };
   if (!size || !within(p) || !within(q))
@@ -2801,7 +2802,7 @@ void Memory::markInitialised(State &st, Term p) {
 
 void Memory::flushInitObject(State &st, uint64_t o) {
   if (!st.initFlushed.find({o, 0})) {
-    if (const Term *def = st.objInit.find({o, 0})) {
+    if (const Term *def = st.objInit.find({o, 0}); def && *def != t.filledWith(st.init)) {
       Term prev = st.init, val = *def, objId = t.bv(o, ObjBits);
       st.init = t.lambda(s.mkArraySort(pointerSort(), s.mkBoolSort()),
                          "init#" + std::to_string(fresh++),
@@ -2834,6 +2835,21 @@ void Memory::flushInitFor(State &st, Term p) {
     flushInitObject(st, o);
 }
 
+// A symbolic offset cannot distinguish bytes of an untouched object.
+static Term uniformInit(const State &st, Term obj, encode::Terms &t) {
+  const APInt *id = t.constant(obj);
+  if (!id)
+    return {};
+  uint64_t o = id->getZExtValue();
+  if (st.knownInit.hasObject(o))
+    return {};
+  if (st.initFlushed.find({o, 0}))
+    return t.filledWith(st.init);
+  if (const Term *def = st.objInit.find({o, 0}))
+    return *def;
+  return {};
+}
+
 Term Memory::readInitByte(State &st, Term p) {
   if (!trackInit)
     return t.boolean(true);
@@ -2847,6 +2863,8 @@ Term Memory::readInitByte(State &st, Term p) {
     }
     return t.select(st.init, p);
   }
+  if (Term val = uniformInit(st, object(p), t))
+    return val;
   flushInitFor(st, p);
   return t.select(st.init, p);
 }
@@ -2854,7 +2872,8 @@ Term Memory::readInitByte(State &st, Term p) {
 void Memory::writeInitBytes(State &st, Term p, uint64_t n, Term val) {
   if (!trackInit || !n)
     return;
-  storeInitBytes(st, p, n, [&](uint64_t) { return val; });
+  if (uniformInit(st, object(p), t) != val)
+    storeInitBytes(st, p, n, [&](uint64_t) { return val; });
 }
 
 void Memory::storeInitBytes(State &st, Term p, uint64_t n, function_ref<Term(uint64_t)> byte) {
@@ -2885,6 +2904,8 @@ void Memory::writeInitRange(State &st, Term p, uint64_t n, Term val) {
 }
 
 void Memory::initRange(State &st, Term p, Term len, Term val, Term src) {
+  if (!src && uniformInit(st, object(p), t) == val)
+    return;
   flushInitFor(st, p);
   Term prev = st.init, obj = object(p), off = offset(p);
   auto inRange = [this, obj, off, len](Term j) {
@@ -4237,7 +4258,8 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
   llvm::SmallDenseSet<uint64_t, 8> moved;
   llvm::DenseMap<uint64_t, size_t> differ;
   std::vector<std::tuple<Key, const State::Cell *, const State::Cell *>> diffs;
-  CellMap::diff(a.known, b.known, [&](Key k, const State::Cell *x, const State::Cell *y) {
+  CellMap::diffPruned(a.known, b.known, [&](uint64_t o) { return moved.contains(o); },
+                      [&](Key k, const State::Cell *x, const State::Cell *y) {
     // When just one arm still has the byte and the shared arrays differ,
     // joining byte by byte reads the other array at every such address.
     // Flush the object first so one array choice retains all intervening
@@ -4321,21 +4343,23 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   llvm::DenseMap<uint64_t, size_t> differ;
   llvm::DenseSet<Key> seenKeys;
   std::vector<Key> diffKeys;
+  bool overflow = false;
   for (size_t i = 1; i < arms.size(); ++i) {
     if (arms[i].second->known.same(base.known))
       continue;
-    CellMap::diff(base.known, arms[i].second->known,
+    CellMap::diffPruned(base.known, arms[i].second->known, [&](uint64_t) { return overflow; },
                   [&](Key k, const State::Cell *, const State::Cell *) {
                     if (seenKeys.insert(k).second) {
-                      if (++differ[k.first] == MaxChoices + 1)
+                      if (++differ[k.first] == MaxChoices + 1) {
+                        overflow = true;
                         return;
+                      }
                       diffKeys.push_back(k);
                     }
                   });
-  }
-  for (const auto &[obj, count] : differ)
-    if (count > MaxChoices)
+    if (overflow)
       return fallbackPairwise();
+  }
   llvm::sort(diffKeys);
 
   struct KeyCells {

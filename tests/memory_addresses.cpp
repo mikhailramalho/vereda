@@ -170,6 +170,31 @@ static void addressBoundaries(unsigned bits) {
     assert(!mem.offsetsPreserveOrder(p, q));
     assert(!mem.offsetsPreserveOrder(mem.null(), mem.null()));
     assert(!mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    mem.setContext(g);
+    assert(mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    mem.known = [&](Term x) -> std::optional<Terms::Bounds> {
+      if (x == i)
+        return Terms::Bounds{0, 16, 0, 16};
+      return std::nullopt;
+    };
+    assert(mem.offsetsPreserveOrder(p, mem.advance(p, i)));
+    mem.known = {};
+    mem.setContext({});
+    assert(!mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    assert(!mem.offsetsPreserveOrder(p, mem.advance(p, i)));
+    vereda::memory::Memory tracked(t, dl, true);
+    auto state = tracked.initial();
+    auto root = tracked.allocate(size, 1, t.boolean(true));
+    auto symbolic = tracked.advance(root, i);
+    tracked.markInitialised(state, root);
+    auto backing = state.init;
+    assert(t.isTrue(tracked.initBytes(state, symbolic, 1).front()));
+    assert(state.init == backing);
+    tracked.markUninitialised(state, root);
+    assert(t.isFalse(tracked.initBytes(state, symbolic, 1).front()));
+    assert(state.init == backing);
+    tracked.setInitBytes(state, root, {t.boolean(true)});
+    assert(!t.isFalse(tracked.initBytes(state, symbolic, 1).front()));
     Term less = t.ult(mem.address(within), mem.address(end));
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(less))}) ==
            camada::CheckResult::UNSAT);
