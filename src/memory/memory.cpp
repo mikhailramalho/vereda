@@ -761,6 +761,10 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // Build the endpoint alongside its base, keeping the term order of
   // ordinary layouts independent of the low heap range.
   Term past = t.add(b, size);
+  // A fresh block cannot start at a string already live on entry to main.
+  // Constrain the base even if the first read of the string pointer is later.
+  if (kind == Kind::Heap && runtimeStarts)
+    t.addLayout(t.implies(exists, t.lnot(t.select(runtimeStarts, b))));
   if (kind != Kind::Code)
     for (Term a : codeAddresses)
       t.addConstraint(t.implies(exists,
@@ -7429,12 +7433,18 @@ void Memory::runtimePointers(State &st, Term p, Term len) {
   // Words of a fresh array, each null or past the first page, as a fresh
   // outside pointer is (outsideAddress); its bytes, little-endian.
   unsigned w = ptrBits / 8;
+  // A symbolic set separates runtime and heap starts without enumerating
+  // argc slots. Restrict only the original words, before splitting them into
+  // bytes: copies retain the restriction and program stores replace it.
+  if (!runtimeStarts)
+    runtimeStarts = t.symbol("runtime_starts", s.mkArraySort(s.mkBVSort(ptrBits), s.mkBoolSort()));
   Term words = t.symbol("runtime#" + std::to_string(fresh++),
                         s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ptrBits)));
   Term prov = t.bv(RuntimeProvenance, ObjBits), wb = t.bv(llvm::Log2_32(w), ptrBits);
   auto value = [this, words, prov, wb](const Term &d, bool) {
     Term a = t.select(words, t.lshr(d, wb));
-    a = t.ite(t.ult(a, t.bv(FirstPage, ptrBits)), t.bv(0, ptrBits), a);
+    Term valid = t.land(t.uge(a, t.bv(FirstPage, ptrBits)), t.select(runtimeStarts, a));
+    a = t.ite(valid, a, t.bv(0, ptrBits));
     return State::Cell{elementByte(t, a, d), prov};
   };
   // The whole object, when p is its start: an index past what is written
