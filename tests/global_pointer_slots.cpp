@@ -95,6 +95,7 @@ static void check(unsigned bits) {
   SMDiagnostic error;
   auto module = parseAssemblyString(R"(
     @large = global [128 x ptr] zeroinitializer
+    @room = global [257 x ptr] zeroinitializer
     @table = global [2 x ptr] zeroinitializer
     @packed = global <{i8, ptr}> zeroinitializer, align 1
 
@@ -128,6 +129,24 @@ static void check(unsigned bits) {
       %largeIndex = and i32 %i, 127
       %big = getelementptr ptr, ptr @large, i32 %largeIndex
       %many = load ptr, ptr %big
+      %oneTooMany = urem i32 %i, 129
+      %partial = getelementptr ptr, ptr @large, i32 %oneTooMany
+      %overrun = load ptr, ptr %partial
+      %sixtyFour = and i32 %i, 63
+      %p1 = getelementptr i8, ptr @large, i32 0
+      %p2 = getelementptr i8, ptr %p1, i32 0
+      %p3 = getelementptr i8, ptr %p2, i32 0
+      %p4 = getelementptr i8, ptr %p3, i32 0
+      %chain = getelementptr ptr, ptr %p3, i32 %sixtyFour
+      %viaChain = load ptr, ptr %chain
+      %longer = getelementptr ptr, ptr %p4, i32 %sixtyFour
+      %tooMuchWork = load ptr, ptr %longer
+      %endIndex = urem i32 %i, 256
+      %atEnd = getelementptr ptr, ptr @room, i32 %endIndex
+      %fits = load ptr, ptr %atEnd
+      %overIndex = urem i32 %i, 257
+      %over = getelementptr ptr, ptr @room, i32 %overIndex
+      %tooBig = load ptr, ptr %over
       %wide = and i32 %i, 3
       %outside = getelementptr ptr, ptr @table, i32 %wide
       %past = load ptr, ptr %outside
@@ -163,7 +182,15 @@ static void check(unsigned bits) {
   assert(unaligned.size() == 1 && unaligned.front() == packed);
   auto both = slots("both");
   assert(both.size() == 2 && is_contained(both, packed) && is_contained(both, T(table, 0)));
-  for (auto name : {"maybe", "bad", "many", "past", "before", "dependent", "nested"})
+  auto many = slots("many");
+  assert(many.size() == 128);
+  for (unsigned i = 0; i < 128; ++i)
+    assert(many[i] == T(module->getNamedGlobal("large"), i * (bits / 8)));
+  // Counting terminal globals as work would take 257 pairs here.
+  assert(slots("viaChain").size() == 64);
+  assert(slots("tooMuchWork").empty());
+  assert(slots("fits").size() == 256);
+  for (auto name : {"maybe", "bad", "overrun", "tooBig", "past", "before", "dependent", "nested"})
     assert(slots(name).empty());
 
   // Identical actual, but byval reads a private copy in the callee.
@@ -256,7 +283,12 @@ static void checkPhis(unsigned bits) {
   auto *bad = cast<CallBase>(var("bad"));
   assert(globalPointerSlots(merges, load("read"), {good}) == slots);
   assert(globalPointerSlots(merges, load("read"), {good, bad}).empty());
-  for (auto name : {"atHeader", "missing", "dependent", "recurrence", "many"})
+  auto many = globalPointerSlots(merges, *cast<LoadInst>(var("many")));
+  assert(many.size() == 128);
+  for (auto *g : {module->getNamedGlobal("a"), module->getNamedGlobal("b")})
+    for (unsigned i = 0; i < 64; ++i)
+      assert(is_contained(many, T(g, i * (bits / 8))));
+  for (auto name : {"atHeader", "missing", "dependent", "recurrence"})
     assert(globalPointerSlots(merges, *cast<LoadInst>(var(name))).empty());
   for (auto name : {"irreducible", "unreachablePred"})
     assert(globalPointerSlots(merges, load(name)).empty());

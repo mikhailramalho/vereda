@@ -126,7 +126,8 @@ struct CleanupInputs {
   std::vector<std::pair<llvm::CallInst *, llvm::ConstantInt *>> values;
 };
 
-// A floating trial fixes one float and uses zero for integer inputs.
+// Floating trials can override the common value at individual call sites.
+// Integer inputs still use zero in those trials.
 // An integer replay consumes inputs and conditional edges in execution order.
 struct InputProbe {
   const llvm::APFloat *value;
@@ -135,6 +136,7 @@ struct InputProbe {
   size_t nextEdge = 0;
   bool used = false;
   bool partial = false; // Leave calls outside the proposed sequence symbolic.
+  const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *siteValues = nullptr;
 };
 
 class ModuleCache;
@@ -202,6 +204,9 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // Permit proof-only overapproximations in the sequential base. A walk
+  // using one must be discarded unless it proves all program obligations.
+  bool *boundedReduction = nullptr;
   // A reached arbitrary header below its snapshot can motivate a bound.
   std::vector<std::pair<const llvm::GlobalVariable *, encode::Term>> *entryProbes = nullptr;
   // Local proof obligations belong to this solver, including on resume.

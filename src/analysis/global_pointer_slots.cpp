@@ -17,15 +17,16 @@ using namespace llvm;
 namespace vereda::analysis {
 namespace {
 using Target = std::pair<const Value *, uint64_t>;
-// Never return a partial set when enumeration exceeds either limit.
-constexpr unsigned MaxTargets = 64;
+// The induction queries can spend the traversal budget on a single
+// GEP. A global ends the traversal and adds no worklist entry.
+constexpr unsigned MaxWork = 256;
 using Offsets = SmallVector<uint64_t, 4>;
 
 // Enumerate integer bit patterns without relying on control flow, nowrap
 // flags or poison. Spend a shared visit budget across both arms of selects
 // so a small DAG cannot turn into an exponential search.
 using Indices = SmallVector<APInt, 4>;
-Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
+Indices indices(const Value *v, const CallBase *site, unsigned &budget, unsigned limit) {
   if (!budget || !v->getType()->isIntegerTy())
     return {};
   --budget;
@@ -44,7 +45,7 @@ Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
   if (auto *c = dyn_cast<ConstantInt>(v))
     return {c->getValue().zextOrTrunc(bits)};
   if (isa<ZExtInst, SExtInst>(v)) {
-    auto values = indices(cast<CastInst>(v)->getOperand(0), site, budget);
+    auto values = indices(cast<CastInst>(v)->getOperand(0), site, budget, limit);
     for (auto &i : values)
       i = isa<ZExtInst>(v) ? i.zextOrTrunc(bits) : i.sextOrTrunc(bits);
     return values;
@@ -52,17 +53,17 @@ Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
 
   auto *op = dyn_cast<BinaryOperator>(v);
   auto *rhs = op ? dyn_cast<ConstantInt>(op->getOperand(1)) : nullptr;
-  unsigned count = width <= Log2_32(MaxTargets) ? 1u << width : MaxTargets + 1;
+  unsigned count = width <= Log2_32(limit) ? 1u << width : limit + 1;
   if (rhs && op->getOpcode() == Instruction::And)
-    count = rhs->getValue().getLimitedValue(MaxTargets) + 1;
+    count = rhs->getValue().getLimitedValue(limit) + 1;
   if (rhs && op->getOpcode() == Instruction::URem && !rhs->isZero())
-    count = rhs->getValue().getLimitedValue(MaxTargets + 1);
+    count = rhs->getValue().getLimitedValue(limit + 1);
   if (rhs && op->getOpcode() == Instruction::LShr && rhs->getValue().ult(width)) {
     unsigned remaining = width - rhs->getZExtValue();
-    if (remaining <= Log2_32(MaxTargets))
+    if (remaining <= Log2_32(limit))
       count = 1u << remaining;
   }
-  if (count <= MaxTargets) {
+  if (count <= limit) {
     Indices values;
     for (unsigned i = 0; i < count; ++i)
       values.emplace_back(bits, i);
@@ -70,15 +71,15 @@ Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
   }
 
   if (auto *s = dyn_cast<SelectInst>(v)) {
-    auto values = indices(s->getTrueValue(), site, budget);
+    auto values = indices(s->getTrueValue(), site, budget, limit);
     if (values.empty())
       return {};
-    auto other = indices(s->getFalseValue(), site, budget);
+    auto other = indices(s->getFalseValue(), site, budget, limit);
     if (other.empty())
       return {};
     for (auto &i : other)
       if (!is_contained(values, i)) {
-        if (values.size() == MaxTargets)
+        if (values.size() == limit)
           return {};
         values.push_back(i);
       }
@@ -93,7 +94,7 @@ Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
   auto *c = rhs ? rhs : dyn_cast<ConstantInt>(op->getOperand(0));
   if (!c)
     return {};
-  auto values = indices(op->getOperand(rhs ? 0 : 1), site, budget);
+  auto values = indices(op->getOperand(rhs ? 0 : 1), site, budget, limit);
   APInt k = c->getValue().zextOrTrunc(bits);
   for (auto &i : values) {
     if (op->getOpcode() == Instruction::Add)
@@ -106,11 +107,9 @@ Indices indices(const Value *v, const CallBase *site, unsigned &budget) {
   return values;
 }
 
-} // namespace
-
 // Mirror Encoder::gep, including sign extension of narrow indices. No
 // inbounds flag, dereferenceability attribute or branch fact is assumed.
-Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site) {
+Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site, unsigned limit) {
   unsigned bits = dl.getPointerSizeInBits();
   APInt start(bits, 0);
   SmallMapVector<Value *, APInt, 4> vars;
@@ -120,8 +119,8 @@ Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallB
   Offsets result{start.getZExtValue()};
   for (auto &[index, scale] : vars) {
     unsigned budget = 64;
-    auto values = indices(index, site, budget);
-    if (values.empty() || values.size() > MaxTargets / result.size())
+    auto values = indices(index, site, budget, limit);
+    if (values.empty() || values.size() > limit / result.size())
       return {};
     Offsets next;
     for (uint64_t off : result)
@@ -130,6 +129,13 @@ Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallB
     result = std::move(next);
   }
   return result;
+}
+
+} // namespace
+
+Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site) {
+  // Andersen retains at most 64 precise facts at a node.
+  return offsets(gep, dl, site, 64);
 }
 
 // Induction can enter any loop header with arbitrary PHI values. In a
@@ -154,76 +160,81 @@ bool SlotMerges::contains(const PHINode &phi) {
 
 namespace {
 
-SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site, SlotMerges &merges) {
+using Targets = SmallSetVector<Target, 8>;
+
+// Distinguish unfinished expressions from terminal slots. The latter
+// require no further expansion and are shared across all call sites.
+bool slotsAt(const LoadInst &load, const CallBase *site, SlotMerges &merges, Targets &slots) {
   if (!load.isSimple() || !load.getType()->isPointerTy() ||
       load.getType()->getPointerAddressSpace() || load.getPointerAddressSpace())
-    return {};
+    return false;
   const auto &dl = load.getDataLayout();
   unsigned bits = dl.getPointerSizeInBits();
   if (bits != 32 && bits != 64)
-    return {};
-  SmallSetVector<Target, 8> work;
-  work.insert({load.getPointerOperand(), 0});
-  SmallVector<Target, 4> slots;
+    return false;
+  Targets work;
+  bool reachedGlobal = false;
+  auto add = [&](const Value *v, uint64_t off) {
+    if (auto *g = dyn_cast<GlobalVariable>(v)) {
+      if (g->isDeclaration() || !g->getValueType()->isSized())
+        return false;
+      TypeSize size = dl.getTypeAllocSize(g->getValueType());
+      if (size.isScalable() || off > size.getFixedValue() ||
+          dl.getPointerSize() > size.getFixedValue() - off)
+        return false;
+      reachedGlobal = true;
+      slots.insert({g, off});
+      return slots.size() <= MaxWork;
+    }
+    work.insert({v, off});
+    return work.size() <= MaxWork;
+  };
+  if (!add(load.getPointerOperand(), 0))
+    return false;
   for (unsigned i = 0; i < work.size(); ++i) {
-    if (work.size() > MaxTargets * 4)
-      return {};
     auto [v, off] = work[i];
     if (auto *arg = dyn_cast<Argument>(v);
         site && arg && arg->getParent() == site->getCalledFunction()) {
       auto *actual = ir::calledArgument(*site, *arg);
       if (!actual || arg->hasByValAttr() || site->paramHasAttr(arg->getArgNo(), Attribute::ByVal))
-        return {};
-      work.insert({actual, off});
-    } else if (auto *g = dyn_cast<GlobalVariable>(v)) {
-      if (g->isDeclaration() || !g->getValueType()->isSized())
-        return {};
-      TypeSize size = dl.getTypeAllocSize(g->getValueType());
-      if (size.isScalable() || off > size.getFixedValue() ||
-          dl.getPointerSize() > size.getFixedValue() - off || slots.size() == MaxTargets)
-        return {};
-      slots.emplace_back(g, off);
+        return false;
+      if (!add(actual, off))
+        return false;
     } else if (auto *gep = dyn_cast<GEPOperator>(v)) {
-      auto deltas = pointerOffsets(*gep, dl, site);
+      auto deltas = offsets(*gep, dl, site, MaxWork);
       if (deltas.empty())
-        return {};
+        return false;
       for (uint64_t delta : deltas)
-        work.insert({gep->getPointerOperand(), APInt(64, off + delta).zextOrTrunc(bits).getZExtValue()});
+        if (!add(gep->getPointerOperand(), APInt(64, off + delta).zextOrTrunc(bits).getZExtValue()))
+          return false;
     } else if (auto *s = dyn_cast<SelectInst>(v)) {
-      work.insert({s->getTrueValue(), off});
-      work.insert({s->getFalseValue(), off});
+      if (!add(s->getTrueValue(), off) || !add(s->getFalseValue(), off))
+        return false;
     } else if (auto *phi = dyn_cast<PHINode>(v)) {
       if (!merges.contains(*phi))
-        return {};
-      for (const Value *incoming : phi->incoming_values()) {
-        work.insert({incoming, off});
-        if (work.size() > MaxTargets * 4)
-          return {};
-      }
+        return false;
+      for (const Value *incoming : phi->incoming_values())
+        if (!add(incoming, off))
+          return false;
     } else {
-      return {};
+      return false;
     }
   }
-  return slots;
+  return reachedGlobal;
 }
 
 } // namespace
 
 SmallVector<Target, 4> globalPointerSlots(SlotMerges &merges, const LoadInst &load,
                                             ArrayRef<const CallBase *> calls) {
-  if (calls.empty())
-    return slotsAt(load, nullptr, merges);
-  SmallSetVector<Target, 8> all;
+  Targets all;
+  if (calls.empty() && !slotsAt(load, nullptr, merges, all))
+    return {};
   for (auto *call : calls) {
     if (ir::calledFunction(*call) != load.getFunction())
       continue;
-    if (!call->getCalledFunction() || call->getFunction() == load.getFunction())
-      return {};
-    auto slots = slotsAt(load, call, merges);
-    if (slots.empty())
-      return {};
-    all.insert(slots.begin(), slots.end());
-    if (all.size() > MaxTargets)
+    if (!call->getCalledFunction() || call->getFunction() == load.getFunction() ||
+        !slotsAt(load, call, merges, all))
       return {};
   }
   return {all.begin(), all.end()};

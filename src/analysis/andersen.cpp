@@ -183,13 +183,11 @@ struct PointsTo::Graph {
   }
 
   void addObj(unsigned id, const Value *obj, unsigned index) {
-    if (!nodes[id].members.test_and_set(index))
+    // Charge each new (node, object) pair to the graph budget. A wide
+    // points-to set can be cheap when few consumers need its members.
+    if (exhausted || !nodes[id].members.test_and_set(index) || limit())
       return;
     nodes[id].objects.push_back(obj);
-    if (limit() || nodes[id].objects.size() > 512) {
-      exhausted = true;
-      return;
-    }
     pendingObjs.push_back({id, index, obj});
   }
 
@@ -256,10 +254,13 @@ struct PointsTo::Graph {
       markUnknown(cell(obj));
     uint64_t end = off + sz;
     auto &ranges = (escape ? escapedRanges : unknownRanges)[obj];
-    bool covered = llvm::any_of(ranges, [&](auto r) {
-      return r.first <= off && end <= r.second;
+    // Count disjoint runs, not individual byte accesses. Joining touching
+    // half-open intervals introduces no new bytes. Existing fields need
+    // only the current access below, while later fields see the union.
+    auto first = llvm::lower_bound(ranges, off, [](auto r, uint64_t pos) {
+      return r.second < pos;
     });
-    if (!covered) {
+    if (first == ranges.end() || end < first->first) {
       if (ranges.size() >= 64) {
         if (escape)
           escapeNode(cell(obj));
@@ -267,7 +268,16 @@ struct PointsTo::Graph {
           collapseObject(obj);
         return;
       }
-      ranges.emplace_back(off, end);
+      ranges.insert(first, {off, end});
+    } else {
+      first->first = std::min(first->first, off);
+      first->second = std::max(first->second, end);
+      auto next = first + 1;
+      while (next != ranges.end() && next->first <= first->second) {
+        first->second = std::max(first->second, next->second);
+        ++next;
+      }
+      ranges.erase(first + 1, next);
     }
     if (auto it = objectFields.find(obj); it != objectFields.end()) {
       auto fields = it->second;
@@ -1010,12 +1020,19 @@ struct PointsTo::Graph {
             progress = true;
           }
         };
+        // Stop the Cartesian product as soon as the graph is unusable.
         for (size_t i = cur.seenSrc; i < srcSize; ++i)
-          for (size_t j = 0; j < dstSize; ++j)
+          for (size_t j = 0; j < dstSize; ++j) {
             propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+            if (exhausted)
+              return;
+          }
         for (size_t i = 0; i < cur.seenSrc; ++i)
-          for (size_t j = cur.seenDst; j < dstSize; ++j)
+          for (size_t j = cur.seenDst; j < dstSize; ++j) {
             propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
+            if (exhausted)
+              return;
+          }
         cur.seenSrc = srcSize;
         cur.seenDst = dstSize;
       }

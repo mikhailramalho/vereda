@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "analysis/andersen.h"
 #include "analysis/candidates.h"
+#include "analysis/race.h"
 #include <cassert>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
@@ -175,7 +176,54 @@ static void checkPointsTo() {
 }
 
 // Integer accesses must invalidate even partial and unaligned pointer slots.
+// The first two-byte access touches only the last byte of the first
+// pointer. The second pointer is outside every access.
+static void checkRanges(unsigned bits, unsigned count, unsigned step, bool read) {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string ir = R"(
+    @x = global i8 0
+    @y = global i8 0
+    define void @main() {
+      %obj = alloca [520 x i8], align 8
+      %tail = getelementptr i8, ptr %obj, i32 512
+      store ptr @x, ptr %obj
+      store ptr @y, ptr %tail
+  )";
+  for (unsigned i = 0; i < count; ++i) {
+    // Swap neighboring accesses to exercise insertions bridging two runs.
+    unsigned index = i % 2 ? i - 1 : i + 1 < count ? i + 1 : i;
+    auto p = "%p" + std::to_string(i);
+    ir += p + " = getelementptr i8, ptr %obj, i32 " +
+          std::to_string(bits / 8 - 1 + index * step) + "\n";
+    ir += (read ? "load i16, ptr " : "store i16 1, ptr ") + p + ", align 1\n";
+  }
+  ir += "%head = load ptr, ptr %obj\n%last = load ptr, ptr %tail\nret void\n}\n";
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  auto *entry = module->getFunction("main");
+  PointsTo pt(*entry);
+  assert(pt.valid());
+  auto *vars = entry->getValueSymbolTable();
+  bool precise = step <= 2 || count <= 64;
+  if (read) {
+    assert(pt.escaped(module->getNamedGlobal("x")));
+    assert(pt.escaped(module->getNamedGlobal("y")) == !precise);
+  } else {
+    assert(!pt.targets(vars->lookup("head")).complete);
+    auto tail = pt.targets(vars->lookup("last"));
+    assert(tail.complete == precise);
+    assert(is_contained(tail.objects, module->getNamedGlobal("y")));
+  }
+}
+
 static void checkBytes(unsigned bits) {
+  for (unsigned count : {63, 64, 65})
+    for (unsigned step : {1, 2, 3})
+      for (bool read : {false, true})
+        checkRanges(bits, count, step, read);
+
   LLVMContext context;
   SMDiagnostic error;
   auto module = parseAssemblyString(R"(
@@ -230,16 +278,19 @@ static void checkBytes(unsigned bits) {
 
 // Many overlapping copies cross several bitmap words and outgrow the hint
 // budget. A full object set must still reach loads, until the graph exhausts.
-static void checkObjectLimit(unsigned count) {
+static void checkObjectLimit(unsigned count, unsigned copies = 0) {
   LLVMContext context;
   SMDiagnostic error;
-  std::string ir = "@slot = global ptr null\n";
+  std::string ir = "@slot = global ptr null\n@other = global ptr @g0\n";
   for (unsigned i = 0; i < count; ++i)
     ir += "@g" + std::to_string(i) + " = global i8 0\n";
   ir += "define void @main() {\n";
   for (unsigned i = 0; i < count; ++i)
     ir += "store ptr @g" + std::to_string(i) + ", ptr @slot\n";
-  ir += "%read = load ptr, ptr @slot\nret void\n}\n";
+  ir += "%read = load ptr, ptr @slot\n%one = load ptr, ptr @other\n";
+  for (unsigned i = 0; i < copies; ++i)
+    ir += "%copy" + std::to_string(i) + " = load ptr, ptr @slot\n";
+  ir += "ret void\n}\n";
   auto module = parseAssemblyString(ir, error, context);
   assert(module);
   module->setDataLayout("e-p:64:64");
@@ -248,22 +299,66 @@ static void checkObjectLimit(unsigned count) {
   auto *slot = module->getNamedGlobal("slot");
   PointsTo pt(*entry);
   assert(!pt.singleton(read));
-  if (count > 512) {
+  if (copies) {
     assert(pt.hints(read).empty());
     assert(!pt.valid());
     assert(!pt.targets(read).complete && pt.targets(read).objects.empty());
     assert(!pt.stored(slot).complete && pt.escaped(slot));
     return;
   }
+  auto *one = entry->getValueSymbolTable()->lookup("one");
+  assert(pt.singleton(one) == PointsTo::Target(module->getNamedGlobal("g0"), 0));
+  auto stored = pt.stored(slot);
+  assert(stored.complete && stored.objects.size() == count);
   auto result = pt.targets(read);
   assert(pt.valid() && result.complete && result.objects.size() == count);
   for (unsigned i = 0; i < count; ++i)
     assert(is_contained(result.objects, module->getNamedGlobal("g" + std::to_string(i))));
 }
 
+// A wide target set must neither suppress an independent proof nor lose
+// the last alias that would make that proof unsound.
+static void checkWideRace() {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string ir = R"(
+    @other = global i8 0
+    @slot = global ptr null
+    declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+    define ptr @worker(ptr %arg) {
+      %p = load ptr, ptr @slot
+      store i8 1, ptr %p
+      ret ptr null
+    }
+  )";
+  for (unsigned i = 0; i < 513; ++i)
+    ir += "@g" + std::to_string(i) + " = global i8 0\n";
+  ir += "define void @main() {\n";
+  for (unsigned i = 0; i < 513; ++i)
+    ir += "store ptr @g" + std::to_string(i) + ", ptr @slot\n";
+  ir += R"(
+    %tid = alloca i64
+    call i32 @pthread_create(ptr %tid, ptr null, ptr @worker, ptr null)
+    store i8 2, ptr @other
+    ret void
+  })";
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout("e-p:64:64");
+  auto *entry = module->getFunction("main");
+  assert(vereda::analysis::provesRaceFreedom(*entry));
+  auto *write = cast<StoreInst>(entry->getEntryBlock().getTerminator()->getPrevNode());
+  write->setOperand(1, module->getNamedGlobal("g512"));
+  assert(!vereda::analysis::provesRaceFreedom(*entry));
+}
+
 int main() {
+  checkWideRace();
+  checkObjectLimit(511);
   checkObjectLimit(512);
   checkObjectLimit(513);
+  // More than two million distinct load/target pairs exhaust the graph.
+  checkObjectLimit(1024, 2048);
   check(32);
   check(64);
   checkPointsTo();
