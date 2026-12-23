@@ -73,6 +73,23 @@ int main() {
     }
   };
 
+  {
+    Term g = t.symbol("choose_g", s.mkBoolSort()), h = t.symbol("choose_h", s.mkBoolSort());
+    Term x = t.symbol("mask_x", s.mkBVSort(16)), c = t.bv(24, 16);
+    Term choice = t.ite(g, t.ite(h, t.bv(-1, 16), c), t.bv(7, 16));
+    auto a = t.solverTerm(choice), b = t.solverTerm(c);
+    equiv("choice", 16, 24, t.ult(choice, c), s.mkBVUlt(a, b));
+    equiv("choice", 16, 24, t.sle(c, choice), s.mkBVSle(b, a));
+    Term mask = t.bv(0x78, 16), bits = t.bvand(x, mask);
+    equiv("mask", 16, 24, t.eq(bits, c), s.mkEqual(t.solverTerm(bits), b));
+    assert(t.isFalse(t.eq(bits, t.bv(1, 16))));
+    assert(t.isFalse(t.eq(t.bvor(x, mask), c)));
+    Term p = t.extract(x, 7, 0), q = t.extract(x, 15, 9);
+    Term l = t.sext(p, 8), r = t.sext(q, 9);
+    equiv("unequal", 16, -1, t.slt(l, r), s.mkBVSlt(t.solverTerm(l), t.solverTerm(r)));
+    equiv("unequal", 16, -1, t.eq(l, r), s.mkEqual(t.solverTerm(l), t.solverTerm(r)));
+  }
+
   // Low slices of aligned operands and matching shift pairs.
   for (unsigned w : {8u, 17u, 32u, 64u, 129u}) {
     auto x = t.symbol("slice_x" + std::to_string(w), s.mkBVSort(w));

@@ -840,6 +840,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
     return ite(sa ? ca : cb, f(ax, bx), f(ay, by));
   }
   camada::SMTExprRef build(const Node &n);
+  Ref compareLeaves(const Ref &x, llvm::function_ref<bool(const llvm::APInt &)> predicate);
   Ref compareChoices(Op op, const Node &a, const Node &b);
   template <Op op> Ref compare(const Ref &a, const Ref &b);
   template <bool scalarOnly, typename Resolve, typename Finish>

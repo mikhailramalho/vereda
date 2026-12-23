@@ -3079,6 +3079,52 @@ Ref Terms::compareChoices(Op op, const Node &a, const Node &b) {
   return op == Op::Ult || op == Op::Slt ? land(left, lnot(right)) : lor(left, lnot(right));
 }
 
+Ref Terms::compareLeaves(const Ref &x, llvm::function_ref<bool(const APInt &)> predicate) {
+  const Node *choice = node(x);
+  const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
+  const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
+  if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
+    // A bounded tree of constant choices has a Boolean equivalent with
+    // one comparison at each leaf. Limit both depth and size to keep
+    // expansion linear for chains and bounded for wider DAGs. The
+    // size limit counts (term, depth) pairs, conservatively revisiting
+    // shared subtrees reached at different depths.
+    llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
+    llvm::DenseSet<std::pair<const void *, unsigned>> seen;
+    bool constants = true;
+    while (!work.empty() && constants) {
+      auto [term, depth] = work.pop_back_val();
+      if (constant(term) || !seen.insert({term.id(), depth}).second)
+        continue;
+      const Node *n = node(term);
+      if (!n || n->op != Op::Ite || depth == 32 || seen.size() >= 128) {
+        constants = false;
+        break;
+      }
+      work.emplace_back(n->b, depth + 1);
+      work.emplace_back(n->c, depth + 1);
+    }
+    if (constants) {
+      // Choices can share subtrees. Memoize the comparison so the rewrite
+      // stays linear in the validated DAG rather than its unfolded tree.
+      llvm::DenseMap<const void *, Ref> folded;
+      auto fold = [&](auto &&self, const Ref &term) -> Ref {
+        if (const APInt *value = constant(term))
+          return boolean(predicate(*value));
+        if (auto it = folded.find(term.id()); it != folded.end())
+          return it->second;
+        const Node *n = node(term);
+        Ref guard = n->a, yes = n->b, no = n->c;
+        Ref result = ite(guard, self(self, yes), self(self, no));
+        folded.try_emplace(term.id(), result);
+        return result;
+      };
+      return fold(fold, x);
+    }
+  }
+  return {};
+}
+
 Ref Terms::eq(const Ref &a0, const Ref &b0) {
   if (a0 == b0) return boolean(true);
   Ref a = a0, b = b0;
@@ -3169,10 +3215,10 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
       if (na && nb) {
         if (na->op == nb->op && sameReduction(a, b))
           return boolean(true);
-        if (na->op == Op::ZExt && nb->op == Op::ZExt && na->x == nb->x)
-          return eq(na->a, nb->a);
-        if (na->op == Op::SExt && nb->op == Op::SExt && na->x == nb->x)
-          return eq(na->a, nb->a);
+        if (na->op == nb->op && (na->op == Op::ZExt || na->op == Op::SExt)) {
+          unsigned hi = a.width() - std::min(na->x, nb->x) - 1;
+          return eq(extract(a, hi, 0), extract(b, hi, 0));
+        }
         if (na->op == Op::Sub && nb->op == Op::Sub && na->b == nb->b)
           if (const APInt *c1 = constant(na->a), *c2 = constant(nb->a); c1 && c2)
             return boolean(*c1 == *c2);
@@ -3186,53 +3232,20 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
       // the extracted bits can make the solver rebuild the same test.
       if (const Node *nx = node(x)) {
         const APInt &cv = *constant(*c);
+        if (nx->op == Op::BVAnd || nx->op == Op::BVOr) {
+          const APInt *mask = constant(nx->b);
+          if (!mask)
+            mask = constant(nx->a);
+          if (mask && (nx->op == Op::BVAnd ? (cv & *mask) != cv : (cv | *mask) != cv))
+            return boolean(false);
+        }
         if ((nx->op == Op::ZExt && cv.getActiveBits() > nx->a.width()) ||
             (nx->op == Op::SExt && !cv.isSignedIntN(nx->a.width())))
           return boolean(false);
       }
       const Node *choice = node(x);
-      const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
-      const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
-      if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
-        // A bounded tree of constant choices has a Boolean equivalent with
-        // one comparison at each leaf. Limit both depth and size to keep
-        // expansion linear for chains and bounded for wider DAGs. The
-        // size limit counts (term, depth) pairs, conservatively revisiting
-        // shared subtrees reached at different depths.
-        llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
-        llvm::DenseSet<std::pair<const void *, unsigned>> seen;
-        bool constants = true;
-        while (!work.empty() && constants) {
-          auto [term, depth] = work.pop_back_val();
-          if (constant(term) || !seen.insert({term.id(), depth}).second)
-            continue;
-          const Node *n = node(term);
-          if (!n || n->op != Op::Ite || depth == 32 || seen.size() >= 128) {
-            constants = false;
-            break;
-          }
-          work.emplace_back(n->b, depth + 1);
-          work.emplace_back(n->c, depth + 1);
-        }
-        if (constants) {
-          // Choices can share subtrees. Memoize the comparison so the rewrite
-          // stays linear in the validated DAG rather than its unfolded tree.
-          llvm::DenseMap<const void *, Ref> folded;
-          const APInt target = *constant(*c);
-          auto fold = [&](auto &&self, const Ref &term) -> Ref {
-            if (const APInt *value = constant(term))
-              return boolean(target == *value);
-            if (auto it = folded.find(term.id()); it != folded.end())
-              return it->second;
-            const Node *n = node(term);
-            Ref guard = n->a, yes = n->b, no = n->c;
-            Ref result = ite(guard, self(self, yes), self(self, no));
-            folded.try_emplace(term.id(), result);
-            return result;
-          };
-          return fold(fold, x);
-        }
-      }
+      if (Ref result = compareLeaves(x, [&](const APInt &v) { return v == *constant(*c); }))
+        return result;
 
       // When one arm is constant, expose the guard only if the
       // other arm is small enough that its comparison cannot duplicate a
@@ -3352,9 +3365,19 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
       return boolean(ca != nullptr);
     return inclusive ? ule(a, b) : ult(a, b);
   }
+  if (ca || cb) {
+    const APInt &target = ca ? *ca : *cb;
+    if (Ref folded = compareLeaves(ca ? b : a, [&](const APInt &v) {
+          const APInt &lhs = ca ? target : v, &rhs = ca ? v : target;
+          return (inclusive && lhs == rhs) || (sign ? lhs.slt(rhs) : lhs.ult(rhs));
+        }))
+      return folded;
+  }
   if (na && na->op == extension) {
-    if (nb && nb->op == extension && na->x == nb->x)
-      return compare<op>(na->a, nb->a);
+    if (nb && nb->op == extension) {
+      unsigned hi = a.width() - std::min(na->x, nb->x) - 1;
+      return compare<op>(extract(a, hi, 0), extract(b, hi, 0));
+    }
     if (cb) {
       unsigned w = na->a.width();
       if (!fits(*cb, w)) return boolean(!sign || cb->isNonNegative());
@@ -3365,9 +3388,9 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     if (!fits(*ca, w)) return boolean(sign && ca->isNegative());
     return compare<op>(bv(ca->trunc(w)), nb->a);
   } else if (sign && na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
-             na->x == nb->x && na->x >= 1) {
+             na->x >= 1 && nb->x >= 1) {
     // Both sign bits are zero. The narrow operands are unsigned.
-    return inclusive ? ule(na->a, nb->a) : ult(na->a, nb->a);
+    return inclusive ? ule(a, b) : ult(a, b);
   }
   if (int o = order(a, b, inclusive, sign); o >= 0) return boolean(o);
   if (Ref r = pushed(op, a, b)) return r;
