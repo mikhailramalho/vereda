@@ -2177,9 +2177,9 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       return BoundTooSmall;
     }
   }
-  // A nondet array prefix can require billions of return waypoints,
-  // all of which would be discarded at a later unreplayed scalar loop.
-  const bool scalarBarrier = witnessInfo && violationWitnesses() && !trace.summaryRanges().empty() &&
+  // An unreplayed scalar loop blocks a violation sequence even without
+  // array ranges. Compact replay starts a fresh walk and needs no such ranges.
+  const bool scalarBarrier = witnessInfo && violationWitnesses() &&
       llvm::any_of(trace, [](const auto &step) {
         return step.kind == vereda::walker::Step::ScalarSummary;
       });

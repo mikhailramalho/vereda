@@ -346,9 +346,11 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // unsigned count of the original width, even for negative starts.
   if (isa<SCEVCouldNotCompute>(sum.trips)) {
     auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
-    if (!cmp || (sum.exit == br->getSuccessor(0)
-                     ? cmp->getInversePredicate()
-                     : cmp->getPredicate()) != ICmpInst::ICMP_SLE)
+    if (!cmp)
+      return std::nullopt;
+    auto pred = sum.exit == br->getSuccessor(0) ? cmp->getInversePredicate()
+                                               : cmp->getPredicate();
+    if (pred != ICmpInst::ICMP_SLE && pred != ICmpInst::ICMP_SLT)
       return std::nullopt;
     auto *div = dyn_cast<BinaryOperator>(cmp->getOperand(1));
     if (!div || div->getOpcode() != Instruction::SDiv ||
@@ -361,7 +363,9 @@ std::optional<Summary> Loops::match(const Loop *l) {
         !ar->getStepRecurrence(se)->isOne())
       return std::nullopt;
     sum.quotient = div;
-    auto *stop = se.getAddExpr(se.getSCEV(div), se.getOne(div->getType()));
+    const SCEV *stop = se.getSCEV(div);
+    if (pred == ICmpInst::ICMP_SLE)
+      stop = se.getAddExpr(stop, se.getOne(div->getType()));
     sum.trips =
         se.getMinusSCEV(se.getSMaxExpr(ar->getStart(), stop), ar->getStart());
   }
@@ -424,7 +428,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-      if (step && body.writes.size() > 1 && body.reads.empty() &&
+      if (step && body.writes.size() > 1 &&
           step->getAPInt().isNegative() && -step->getAPInt() == size)
         sum.descending = true;
       else if (!step || !step->getAPInt().isStrictlyPositive() ||
