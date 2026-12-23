@@ -380,9 +380,9 @@ std::optional<Summary> Loops::match(const Loop *l) {
           });
         }))
       sum.reduction = store;
-    // The frame contract admits just one cell per iteration. Two distinct
-    // addresses in a block that dominates the latch cannot both fit it:
-    // every completed iteration executes both stores.
+    // Each iteration has at most one cell per output object. Stores at
+    // distinct constant offsets from the same base cannot both fit it
+    // when every completed iteration executes them.
     // Unknown and mutually exclusive addresses still go to the frame proof.
     for (size_t i = 0; i < body.writes.size(); ++i) {
       auto *a = body.writes[i];

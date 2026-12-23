@@ -3,9 +3,10 @@
 // (esbmc/esbmc#10563). Such a loop exits only at its header, after a number
 // of iterations SCEV computes, or at a block that reports a violation; its
 // header phis have evaluable recurrences. For a writing loop the walker
-// must first prove that each iteration changes only its own element and
-// reads no other iteration's element. Its checks and exact final store
-// then describe every iteration. Unsupported effects keep normal unrolling.
+// must first prove that each iteration changes at most one element per
+// output object and reads no other iteration's element. Its checks and
+// exact final stores then describe every iteration. Unsupported effects
+// keep normal unrolling.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/AssumptionCache.h>

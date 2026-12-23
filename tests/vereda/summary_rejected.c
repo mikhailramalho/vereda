@@ -1,8 +1,11 @@
-// Loops a summary would get wrong are unrolled: one reads an element
-// another iteration wrote, one writes two arrays, and in the last an
-// assumption ends every path part way, so the assertion is unreachable.
+// The first loop reads a previous iteration and the last has an
+// assumption ending every path early. Only the independent writes in
+// the middle loop admit a frame.
 // RUN: --unwind 11
-// EXPECT-NOT: Summarised
+// EXPECT: Unwinding loop 0 iteration 1
+// EXPECT-NOT: Unwinding loop 1 iteration
+// EXPECT: Unwinding loop 2 iteration 1
+// EXPECT: Summarised 1 array loop
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void __VERIFIER_assert(int);
 extern void __VERIFIER_assume(int);
