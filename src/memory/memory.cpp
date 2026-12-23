@@ -3517,8 +3517,8 @@ Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
 }
 
 void Memory::beginSCForwarding(State &st) {
-  auto marked = std::make_shared<State::SCForwarding>();
-  for (uint64_t id = 1; id < objects.size(); ++id) marked->insert(id);
+  auto marked = std::make_shared<State::SCForwarding>(objects.size(), true);
+  marked->reset(0);
   st.scForwardable = std::move(marked);
 }
 
@@ -3527,26 +3527,28 @@ void Memory::invalidateSCForwarding(State &st, Term p) {
   const APInt *id = t.constant(object(p));
   if (!id) {
     st.scForwardable.reset(); // An unresolved write may touch any marked object.
-  } else if (st.scForwardable->contains(id->getZExtValue())) {
-    auto marked = std::make_shared<State::SCForwarding>(*st.scForwardable);
-    marked->erase(id->getZExtValue());
-    st.scForwardable = std::move(marked);
+  } else if (id->getZExtValue() < st.scForwardable->size() &&
+             st.scForwardable->test(id->getZExtValue())) {
+    // Preserve marks on sibling paths. A straight-line prefix owns its
+    // snapshot exclusively after the first write.
+    if (st.scForwardable.use_count() != 1)
+      st.scForwardable = std::make_shared<State::SCForwarding>(*st.scForwardable);
+    st.scForwardable->reset(id->getZExtValue());
   }
 }
 
 bool Memory::scForwarding(const State &st, Term p) {
   const APInt *id = t.constant(object(p));
-  return id && st.scForwardable && st.scForwardable->contains(id->getZExtValue());
+  return id && st.scForwardable && id->getZExtValue() < st.scForwardable->size() &&
+         st.scForwardable->test(id->getZExtValue());
 }
 
-static std::shared_ptr<const State::SCForwarding> intersectSCForwarding(
+static std::shared_ptr<State::SCForwarding> intersectSCForwarding(
     const State &a, const State &b) {
   if (a.scForwardable == b.scForwardable) return a.scForwardable;
   if (!a.scForwardable || !b.scForwardable) return {};
-  auto marked = std::make_shared<State::SCForwarding>();
-  std::set_intersection(a.scForwardable->begin(), a.scForwardable->end(),
-      b.scForwardable->begin(), b.scForwardable->end(),
-      std::inserter(*marked, marked->end()));
+  auto marked = std::make_shared<State::SCForwarding>(*a.scForwardable);
+  *marked &= *b.scForwardable;
   return marked;
 }
 
@@ -5403,7 +5405,11 @@ void Memory::appendExposedObjects(llvm::SmallVectorImpl<Term> &roots) {
 }
 
 llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Term> roots) {
-  auto edges = pointers(st);
+  // Enumerate each prefix only when reached. The guarded SCC analysis
+  // still needs explicit edges for its incoming conditions.
+  llvm::DenseMap<uint64_t, uint64_t> prefixes;
+  auto edges = pointers(st, false, false, nullptr, &prefixes);
+  uint64_t nextObject = 1;
   llvm::DenseSet<uint64_t> seen;
   SmallVector<uint64_t, 8> pending;
   for (Term p : roots)
@@ -5418,6 +5424,12 @@ llvm::SmallVector<Term, 8> Memory::loopCallObjects(const State &st, ArrayRef<Ter
     if (provenanceTag(id))
       continue;
     if (isSuperNode(id)) {
+      if (auto it = prefixes.find(id); it != prefixes.end()) {
+        for (; nextObject < it->second && nextObject < objects.size(); ++nextObject)
+          if (!fieldOwners.count(nextObject) && seen.insert(nextObject).second)
+            pending.push_back(nextObject);
+        continue;
+      }
       if (auto found = edges.find(id); found != edges.end())
         for (const auto &[next, condition] : found->second)
           if (seen.insert(next).second)
@@ -5579,17 +5591,35 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       if (targets.contains(id))
         unknown = true;
   }
+  SmallVector<Key, 8> sources;
   for (Term slot : slots) {
     const APInt *id = t.constant(object(slot));
     if (!id || targets.contains(id->getZExtValue()))
       unknown = true;
-    // Even one overlapping byte can change the next indirect destination.
-    auto src = key(slot);
+    if (!ranges.empty() && !unknown) {
+      if (auto src = key(slot))
+        sources.push_back(*src);
+      else
+        unknown = true;
+    }
+  }
+  if (!unknown && !sources.empty()) {
+    // All slots have pointer width. Find the first slot whose last byte
+    // could touch this write, then test its start against the write end.
+    llvm::sort(sources);
+    const uint64_t last = ptrBits / 8 - 1;
     for (auto [p, bytes] : ranges) {
       auto dst = key(p);
-      if (!src || !dst || (src->first == dst->first &&
-          src->second < dst->second + bytes && dst->second < src->second + ptrBits / 8))
+      if (!dst || bytes > UINT64_MAX - dst->second) {
         unknown = true;
+        break;
+      }
+      auto [id, off] = *dst;
+      auto it = llvm::lower_bound(sources, Key{id, off > last ? off - last : 0});
+      if (it != sources.end() && it->first == id && it->second < off + bytes) {
+        unknown = true;
+        break;
+      }
     }
   }
   // The walker has already enumerated the whole-slot writers of
@@ -6246,7 +6276,8 @@ llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
                                                                          bool exact,
-                                                                         const llvm::DenseSet<uint64_t> *sources) {
+                                                                         const llvm::DenseSet<uint64_t> *sources,
+                                                                         llvm::DenseMap<uint64_t, uint64_t> *prefixes) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
   // A pointer read from memory may point to every exposed object, which
@@ -6792,6 +6823,10 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   for (const auto &[upTo, node] : headerSuperIds) {
     if (!node)
       continue;
+    if (prefixes) {
+      prefixes->try_emplace(node, upTo);
+      continue;
+    }
     for (uint64_t id = 1; id < upTo && id < objects.size(); ++id)
       if (!fieldOwners.count(id))
         edge(node, id, t.boolean(true));

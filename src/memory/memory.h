@@ -68,7 +68,6 @@
 // pointers, sizes and read-only checks still refer to the original object.
 // Its backing arrays retain padding and fields not accessed by the program.
 #pragma once
-#include <set>
 #include "encode/terms.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
@@ -119,10 +118,10 @@ struct State {
   // Only lifetime transitions change it: a repeated free cannot vacate
   // a newer object that took an older object's start.
   encode::Term heapLive;
-  // Concrete SC agreement marks. Copies share an immutable set; semantic
+  // Concrete SC agreement marks. Copies share a bitmap until a write; semantic
   // writes remove objects and path joins intersect the sets.
-  using SCForwarding = std::set<uint64_t>;
-  std::shared_ptr<const SCForwarding> scForwardable;
+  using SCForwarding = llvm::BitVector;
+  std::shared_ptr<SCForwarding> scForwardable;
   // Proof-only cardinality of zero-valued whole elements in [0,end).
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
@@ -723,7 +722,8 @@ private:
   // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
   pointers(const State &st, bool integers = false, bool exact = false,
-           const llvm::DenseSet<uint64_t> *sources = nullptr);
+           const llvm::DenseSet<uint64_t> *sources = nullptr,
+           llvm::DenseMap<uint64_t, uint64_t> *prefixes = nullptr);
   // The stores in arrays that newer ones wrote over: each at an index a
   // store above it wrote on every path from the top, a join keeping the
   // indices written on all its sides (#764). Up to MaxOverwritten indices
