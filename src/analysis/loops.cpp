@@ -424,10 +424,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-      if (!step || !step->getAPInt().isStrictlyPositive() ||
+      if (step && body.writes.size() > 1 && body.reads.empty() &&
+          step->getAPInt().isNegative() && -step->getAPInt() == size)
+        sum.descending = true;
+      else if (!step || !step->getAPInt().isStrictlyPositive() ||
           step->getAPInt().getActiveBits() > 32 || step->getAPInt().ult(size))
         return std::nullopt;
-      sum.stride = step->getAPInt().getZExtValue();
+      else
+        sum.stride = step->getAPInt().getZExtValue();
     }
     // Increasing addresses occupy disjoint byte ranges even modulo the
     // pointer width, provided the entire span fits.

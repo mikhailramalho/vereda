@@ -41,6 +41,7 @@ struct Summary {
   llvm::Type *element = nullptr;
   const llvm::SCEVAddRecExpr *address = nullptr;
   uint64_t stride = 0;
+  bool descending = false; // requires a separate last-writer proof
   bool checkSpan = false; // prove trips * stride fits at loop entry
   // One private integer cell updated on every iteration. The walker must
   // prove its recurrence before replacing a visit to this loop.
