@@ -47,7 +47,7 @@ struct Prover {
   MDNode *verifierOrigin = nullptr;
   function_ref<bool(Loop &, DominatorTree &, LoopInfo &, Loops &, bool)> proveLoop = {};
 
-  void visit(Function &entry);
+  void visit(Function &entry, bool stopOnUnbounded = false);
   void call(CallBase &c, SmallVectorImpl<Function *> &callees);
   static void note(std::string &why, const Twine &reason) {
     if (why.empty())
@@ -1276,9 +1276,11 @@ static bool boundedAlone(Loop &l, Loops &loops) {
   return !isa<SCEVCouldNotCompute>(loops.scev().getSymbolicMaxBackedgeTakenCount(&l));
 }
 
-void Prover::visit(Function &entry) {
+void Prover::visit(Function &entry, bool stopOnUnbounded) {
   SmallVector<std::pair<Function *, bool>, 16> work{{&entry, false}};
   while (!work.empty()) {
+    if (stopOnUnbounded && !result.unbounded.empty())
+      return;
     auto [f, leaving] = work.pop_back_val();
     if (leaving) {
       visited[f] = true;
@@ -1303,9 +1305,12 @@ void Prover::visit(Function &entry) {
       for (Loop *l : li.getLoopsInPreorder())
         if (!boundedAlone(*l, loops) && !orbitRank(*l, dt, entry) &&
             !sentinelScan(*l, dt, entry) &&
-            !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false))))
+            !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false)))) {
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
+          if (stopOnUnbounded)
+            return;
+        }
     }
     SmallVector<Function *, 8> callees;
     for (Instruction &inst : instructions(*f))
@@ -1407,7 +1412,13 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       });
     });
   };
-  if (all_of(reached, definedOperands)) {
+  auto hasStackCell = [](Function *f) {
+    return any_of(f->getEntryBlock(), [](Instruction &i) {
+      auto *a = dyn_cast<AllocaInst>(&i);
+      return a && a->isStaticAlloca() && !a->getAddressSpace();
+    });
+  };
+  if (any_of(reached, hasStackCell) && all_of(reached, definedOperands)) {
     // Promote disjoint invariant stack cells on an independent copy.
     ValueToValueMapTy map;
     auto loopCopy = CloneModule(*copy, map);
@@ -1418,9 +1429,8 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       for (Instruction &inst : instructions(*f))
         if (inst.getMetadata("vereda.verifier.assume") == origin)
           cast<Instruction>(map.lookup(&inst))->setMetadata("vereda.verifier.assume", loopOrigin);
-      copyValid = definedOperands(g);
-      if (copyValid) {
-        loopPromoted |= promoteInvariantCells(*g);
+      if (hasStackCell(g) && promoteInvariantCells(*g)) {
+        loopPromoted = true;
         copyValid = definedOperands(g);
       }
       if (!copyValid)
@@ -1433,7 +1443,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       Prover raw{TargetLibraryInfoImpl(loopCopy->getTargetTriple()), p.callbacks};
       raw.result = p.result;
       raw.verifierOrigin = loopOrigin;
-      raw.visit(*cast<Function>(map.lookup(main)));
+      raw.visit(*cast<Function>(map.lookup(main)), true);
       Prover::note(raw.result.unbounded, raw.result.unseen);
       if (raw.result.unbounded.empty())
         return raw.result;
@@ -1453,7 +1463,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       Prover raw{TargetLibraryInfoImpl(copy->getTargetTriple()), p.callbacks};
       raw.result = p.result;
       raw.verifierOrigin = origin;
-      raw.visit(*main);
+      raw.visit(*main, true);
       Prover::note(raw.result.unbounded, raw.result.unseen);
       if (raw.result.unbounded.empty())
         return raw.result;

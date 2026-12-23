@@ -660,10 +660,20 @@ struct PointsTo::Graph {
     }
   }
 
+  // Effects are monotone. A newly discovered target replays the saved
+  // sizes, and a lost offset propagates through the summary cell.
+  static bool recordSize(SmallVectorImpl<uint64_t> &sizes, uint64_t size) {
+    if (!sizes.empty() && sizes.back() == size)
+      return false;
+    sizes.push_back(size);
+    return true;
+  }
+
   // A byte write can overlap any pointer field within [off, off + size).
   // When the offset or size is unknown, collapse the whole target object.
   void invalidateBytes(unsigned ptr, uint64_t size = 0) {
-    nodes[ptr].byteStores.push_back(size);
+    if (!recordSize(nodes[ptr].byteStores, size))
+      return;
     if (size == 0 || nodes[ptr].unknown || nodes[ptr].unknownOffset) {
       SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
                                          nodes[ptr].objects.end());
@@ -680,7 +690,8 @@ struct PointsTo::Graph {
   // Zero-filling an aligned range of whole pointer slots writes only null.
   // Any unaligned or symbolic offset falls back to byte invalidation.
   void invalidateZeroBytes(unsigned ptr, uint64_t size) {
-    nodes[ptr].zeroByteStores.push_back(size);
+    if (!recordSize(nodes[ptr].zeroByteStores, size))
+      return;
     if (nodes[ptr].unknown || nodes[ptr].unknownOffset) {
       SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
                                          nodes[ptr].objects.end());
@@ -696,7 +707,8 @@ struct PointsTo::Graph {
 
   void readBytes(const Value *address, uint64_t size = 0) {
     unsigned ptr = value(address);
-    nodes[ptr].byteLoads.push_back(size);
+    if (!recordSize(nodes[ptr].byteLoads, size))
+      return;
     if (size == 0 || nodes[ptr].unknown || nodes[ptr].unknownOffset) {
       SmallVector<const Value *, 4> objs(nodes[ptr].objects.begin(),
                                          nodes[ptr].objects.end());
