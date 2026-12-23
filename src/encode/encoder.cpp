@@ -1675,24 +1675,14 @@ Term Encoder::binary(unsigned opcode, const Value *lhs, const Value *rhs,
     case Instruction::FDiv: {
       auto rounding = roundingFor(mode, ty);
       bool divide = opcode == Instruction::FDiv;
-      // The constant fold above may have mutated x for a dynamic mode.
-      // Use identities only when the other operand is symbolic.
-      if (useNative(ty) && (!x || !y)) {
-        const auto &factor = y ? y : x;
-        if (factor && (!divide || y)) {
-          auto operand = y ? a : b;
-          if (factor->isExactlyValue(1.0) || factor->isExactlyValue(-1.0)) {
-            // A native arithmetic NaN must not inherit the payload of
-            // an input bitcast or the sign rule of an LLVM fneg.
-            Term nan = folded(APFloat::getNaN(*ieee(ty)), ty);
-            auto unit = factor->isNegative() ? s.mkFPNeg(operand) : operand;
-            return t.fromSolver(s.mkIte(s.mkFPIsNaN(operand), t.solverTerm(nan), unit));
-          }
-          APFloat inv(*ieee(ty));
-          if (divide && factor->getExactInverse(&inv)) {
-            b = fp(floatValue(inv, ty), ty);
-            divide = false;
-          }
+      // Keep unit products as native multiplication. Replacing them with
+      // an explicit NaN choice adds a branch to every dependent operation.
+      // A normal exact reciprocal changes division to one rounded product.
+      if (divide && useNative(ty) && !x && y) {
+        APFloat inv(*ieee(ty));
+        if (y->getExactInverse(&inv)) {
+          b = fp(floatValue(inv, ty), ty);
+          divide = false;
         }
       }
       // Zero and unit factors need no significand multiplication. Keep
