@@ -12,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -135,6 +136,8 @@ struct InputProbe {
   llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
   size_t nextEdge = 0;
   bool used = false;
+  // Exact IEEE bits of the calls reached by an abstract base model.
+  std::optional<llvm::ArrayRef<llvm::APInt>> fpInputs = std::nullopt;
   bool partial = false; // Leave calls outside the proposed sequence symbolic.
   const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *siteValues = nullptr;
 };
@@ -224,6 +227,7 @@ struct Options {
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
   InputProbe *inputProbe = nullptr;
+  bool traceFloatInputs = false; // Replay an abstract model even without a witness request.
   CleanupInputs *cleanupInputs = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
