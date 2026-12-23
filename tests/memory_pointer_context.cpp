@@ -50,6 +50,40 @@ int main() {
              camada::CheckResult::UNSAT);
     }
 
+  // A repeated table with more than eight nondefault runs should flush
+  // to a compact function. Include a one-byte hole and a nondefault tail.
+  for (unsigned bits : {32u, 64u})
+    for (bool own : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      auto *byte = llvm::Type::getInt8Ty(ctx);
+      Term p = mem.allocate(t.bv(1024, bits), 8, t.boolean(true));
+      if (own)
+        mem.own(st, p);
+      auto at = [&](Term i) { return mem.advance(p, i); };
+      auto value = [](unsigned i) {
+        return i < 1024 && i != 55 && i % 64 >= 48 ? 1 + i / 64 : 22u;
+      };
+      for (unsigned i = 0; i < 1024; ++i)
+        mem.store(st, at(t.bv(i, bits)), t.bv(value(i), 8), byte);
+      Term index = t.symbol("runIndex", (*solver)->mkBVSort(bits));
+      Term v = mem.load(st, at(index), byte);
+      auto *cell = st.separate.find({t.constant(mem.object(p))->getZExtValue(), 0});
+      Term below, where, what;
+      assert(cell && !t.stored(cell->data, below, where, what));
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.ugt(v, t.bv(22, 8)))}) ==
+             camada::CheckResult::UNSAT);
+      for (unsigned i = 0; i <= 1024; ++i)
+        assert(mem.load(st, at(t.bv(i, bits)), byte) == t.bv(value(i), 8));
+      mem.store(st, at(t.bv(1023, bits)), t.bv(42, 8), byte);
+      assert(mem.load(st, at(t.bv(1023, bits)), byte) == t.bv(42, 8));
+    }
+
   // The same index can have different bounds on two paths through one table.
   // Only the bytes, never the path-specific selection, can be reused.
   for (unsigned bits : {32u, 64u}) {
