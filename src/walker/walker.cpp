@@ -9262,6 +9262,33 @@ private:
     return t.bv(hi);
   }
 
+  // A scan with a data-dependent exit walks its loads explicitly.
+  // Keep fresh input streams scalar in that case so the scan can share
+  // its equalities directly instead of reasoning about array selects.
+  static bool feedsExplicitScan(FunctionInfo &fi, Loop *l) {
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &inst : *bb) {
+        auto *store = dyn_cast<StoreInst>(&inst);
+        if (!store)
+          continue;
+        auto *call = dyn_cast<CallInst>(store->getValueOperand());
+        if (!call || !call->hasOneUse() || !call->getCalledFunction() ||
+            !call->getCalledFunction()->getName().starts_with("__VERIFIER_nondet_"))
+          continue;
+        Value *array = getUnderlyingObject(store->getPointerOperand());
+        for (User *use : array->users()) {
+          auto *gep = dyn_cast<GetElementPtrInst>(use);
+          if (!gep || gep->getFunction() != bb->getParent())
+            continue;
+          Loop *scan = fi.li.getLoopFor(gep->getParent());
+          if (scan && scan != l && !scan->getExitingBlock() &&
+              any_of(gep->users(), [](User *u) { return isa<LoadInst>(u); }))
+            return true;
+        }
+      }
+    return false;
+  }
+
   struct Output {
     Term start, written{}, value{};
   };
@@ -9793,6 +9820,9 @@ private:
             !unreachable(t.land(guard, t.ugt(trips, t.bv(max.zextOrTrunc(trips.width()))))))
           return false;
       }
+      if (outputs.size() > 1 && sum.nondet && !sum.filtered && t.constant(trips) &&
+          feedsExplicitScan(fi, l))
+        return false;
       if (!sum.proveFrame)
         outputs.push_back({start});
       if (tile.lanes && !mem.canSummariseFields(tile.start, tile.bytes,
@@ -9839,9 +9869,6 @@ private:
       // a concrete prefix, including when no witness was requested.
       if (!opts.induction && (sum.element || sum.nondet))
         trace.summarise(traceBegin, k, trips, guard, lower);
-      // Drop the back edge and the iteration's own exit.
-      frame.arrivals.erase(header);
-      frame.arrivals[sum.exit] = std::move(prefixExits);
       if (tile.lanes) {
         unsigned bits = mem.pointerBits();
         unsigned periodBits = bits - Log2_32(tile.bytes);
@@ -9876,6 +9903,9 @@ private:
               return std::make_pair(t.boolean(true), v);
             });
       }
+      // Drop the back edge and the iteration's own exit.
+      frame.arrivals.erase(header);
+      frame.arrivals[sum.exit] = std::move(prefixExits);
       // Filtered summaries require a single unconditional store.
       if (sum.filtered && outputs.front().written) {
         Term &stored = outputs.front().written, &bits = outputs.front().value;
@@ -9900,6 +9930,18 @@ private:
           continue;
         Term start = out.start, stored = out.written, bits = out.value;
         unsigned width = k.width(), ptrBits = mem.pointerBits();
+        // An unconditional contiguous zero fill needs no indexed lambda. A later concrete
+        // update can otherwise leave the entire computation symbolic.
+        if (outputs.size() > 1 && stored == body && t.constant(bits) &&
+            t.constant(bits)->isZero() && sum.element->getIntegerBitWidth() == 8 * sum.stride &&
+            mem.flatObject(start)) {
+          const APInt *count = t.constant(remaining);
+          if (count && count->getActiveBits() <= 64 &&
+              count->getZExtValue() <= UINT64_MAX / sum.stride) {
+            mem.set(st, start, t.bv(0, 8), count->getZExtValue() * sum.stride);
+            continue;
+          }
+        }
         mem.summarise(st, start, sum.stride, sum.element,
                       enc.resize(remaining, ptrBits, false),
                       [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
