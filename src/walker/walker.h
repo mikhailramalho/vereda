@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <variant>
 #include <vector>
 
 namespace llvm { class APFloat; class CallInst; class ConstantInt; class CallBase; class DominatorTree; class LoopInfo; }
@@ -127,19 +128,35 @@ struct CleanupInputs {
   std::vector<std::pair<llvm::CallInst *, llvm::ConstantInt *>> values;
 };
 
-// Floating trials can override the common value at individual call sites.
-// Integer inputs still use zero in those trials.
-// An integer replay consumes inputs and conditional edges in execution order.
+// A cursor for one private replay. Each policy borrows the candidate's
+// values for the duration of the walk. Copies advance independently.
 struct InputProbe {
-  const llvm::APFloat *value;
-  llvm::ArrayRef<std::pair<llvm::CallInst *, llvm::ConstantInt *>> inputs;
-  llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
-  size_t nextEdge = 0;
-  bool used = false;
-  // Exact IEEE bits of the calls reached by an abstract base model.
-  std::optional<llvm::ArrayRef<llvm::APInt>> fpInputs = std::nullopt;
-  bool partial = false; // Leave calls outside the proposed sequence symbolic.
-  const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *siteValues = nullptr;
+  using Input = std::pair<llvm::CallInst *, llvm::ConstantInt *>;
+  struct Closure {
+    llvm::ArrayRef<Input> inputs;
+    llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
+    size_t nextEdge = 0;
+  };
+  struct Leak {
+    Input input;
+    bool consumed = false;
+  };
+  struct Model {
+    llvm::ArrayRef<llvm::APInt> bits;
+  };
+  struct Proposal {
+    const llvm::APFloat &value;
+    const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *sites = nullptr;
+    bool used = false;
+  };
+  std::variant<Closure, Leak, Model, Proposal> policy;
+
+  // Return null for an unrestricted input. Reject a divergent exact replay.
+  llvm::Constant *next(llvm::CallBase &call);
+  Closure *route() {
+    auto *path = std::get_if<Closure>(&policy);
+    return path && !path->edges.empty() ? path : nullptr;
+  }
 };
 
 class ModuleCache;
