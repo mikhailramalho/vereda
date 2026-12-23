@@ -18,12 +18,8 @@ namespace vereda::analysis {
 // A defined object's address is private to the memory model until exposed.
 // Only direct, whole-object accesses are allowed. Exclude model state,
 // whose implicit uses need not be LLVM operands.
-static ConstantInt *invariantValue(Value *v, GlobalVariable *&candidate) {
-  if (auto *c = dyn_cast<ConstantInt>(v))
-    return c;
-  auto *load = dyn_cast<LoadInst>(v);
-  auto *g = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
-  if (!g || !g->hasDefinitiveInitializer() || g->getAddressSpace() || g->isThreadLocal() ||
+static ConstantInt *invariantValue(GlobalVariable *g, GlobalVariable *&candidate) {
+  if (!g->hasDefinitiveInitializer() || g->getAddressSpace() || g->isThreadLocal() ||
       g->getName().starts_with("__vereda_") || !g->getValueType()->isIntegerTy() ||
       g->getValueType()->getIntegerBitWidth() % 8)
     return nullptr;
@@ -320,6 +316,11 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
   SmallPtrSet<const Instruction *, 4> warned;
   GlobalVariable *tracked = candidate;
   SmallSetVector<GlobalVariable *, 4> immutable;
+  // Auditing the uses of a global is independent of the load and path.
+  // Cache negative answers too: a widely tested mutable global would
+  // otherwise make the scan quadratic. The first eligible write still
+  // selects the same candidate for the tracked pass.
+  DenseMap<GlobalVariable *, ConstantInt *> invariants;
   DenseMap<Instruction *, ConstantInt *> inputs;
   DenseMap<Function *, ConstantInt *> returns;
   DenseMap<Function *, SmallPtrSet<Instruction *, 4>> continuations;
@@ -400,14 +401,22 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
     }
     if (suspended)
       continue;
-    auto known = [&](Value *operand) {
+    auto known = [&](Value *operand) -> ConstantInt * {
+      if (auto *c = dyn_cast<ConstantInt>(operand))
+        return c;
       if (auto *c = loads.lookup(operand))
         return c;
-      auto *constant = invariantValue(operand, candidate);
-      if (facts && constant)
-        if (auto *load = dyn_cast<LoadInst>(operand))
-          immutable.insert(cast<GlobalVariable>(load->getPointerOperand()));
-      return constant;
+      auto *load = dyn_cast<LoadInst>(operand);
+      auto *g = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
+      if (!g)
+        return nullptr;
+      auto [it, fresh] = invariants.try_emplace(g, nullptr);
+      if (fresh) {
+        it->second = invariantValue(g, candidate);
+        if (facts && it->second)
+          immutable.insert(g);
+      }
+      return it->second;
     };
     if (auto *branch = dyn_cast<CondBrInst>(block->getTerminator())) {
       if (auto *cmp = dyn_cast<ICmpInst>(branch->getCondition())) {
