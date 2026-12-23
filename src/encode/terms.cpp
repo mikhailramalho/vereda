@@ -2439,27 +2439,68 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
   }
 }
 
-// A chain of exits may differ only outside the bits being read. Follow at
-// most one nonconstant arm per choice, without distributing the operation
-// over the DAG. Bound the work even when every new exit reads the chain.
-template <typename Project>
-Ref Terms::constantProjection(const Node &root, Project project) {
-  const Node *n = &root;
+// Check every exit before building terms. Projections only follow a chain
+// with at least one constant arm per choice. Comparisons admit branching,
+// counting a shared subtree again when reached at a different depth.
+template <Terms::ChoiceShape shape, typename Visit>
+Ref Terms::foldLeaves(const Ref &x, const Node &root, Visit visit) {
   std::optional<APInt> bits;
-  for (unsigned depth = 0; depth < 512 && n && n->op == Op::Ite; ++depth) {
-    const APInt *b = constant(n->b), *c = constant(n->c);
-    if (!b && !c)
+  constexpr bool chain = shape == ChoiceShape::Chain;
+  llvm::SmallVector<std::pair<const Node *, unsigned>, 16> work;
+  llvm::DenseSet<std::pair<const Node *, unsigned>> seen;
+  const Node *n = &root;
+  unsigned depth = 0;
+  for (;;) {
+    if (!n || n->op != Op::Ite || depth == (chain ? 512 : 32))
       return {};
-    APInt value = project(b ? *b : *c);
-    if (!bits)
-      bits = std::move(value);
-    else if (*bits != value)
-      return {};
-    if (b && c)
-      return project(*c) == *bits ? bv(*bits) : Ref{};
-    n = node(b ? n->c : n->b);
+    if (chain || seen.insert({n, depth}).second) {
+      if (!chain && seen.size() >= 128)
+        return {};
+      const APInt *b = constant(n->b), *c = constant(n->c);
+      if constexpr (chain) {
+        for (const APInt *v : {b, c}) {
+          if (!v) continue;
+          APInt value = visit(*v);
+          if (!bits)
+            bits = std::move(value);
+          else if (*bits != value)
+            return {};
+        }
+      }
+      if (!b && !c) {
+        if (chain)
+          return {};
+        work.emplace_back(node(n->b), depth + 1);
+      }
+      if (!b || !c) {
+        n = node(c ? n->b : n->c);
+        ++depth;
+        continue;
+      }
+    }
+    if (work.empty())
+      break;
+    std::tie(n, depth) = work.pop_back_val();
   }
-  return {};
+  if constexpr (chain) {
+    return bv(*bits);
+  } else {
+    // Choices can share subtrees. Memoize the comparison so the rewrite
+    // stays linear in the validated DAG rather than its unfolded tree.
+    llvm::DenseMap<const void *, Ref> folded;
+    auto fold = [&](auto &&self, const Ref &term) -> Ref {
+      if (const APInt *value = constant(term))
+        return boolean(visit(*value));
+      if (auto it = folded.find(term.id()); it != folded.end())
+        return it->second;
+      const Node *n = node(term);
+      Ref guard = n->a, yes = n->b, no = n->c;
+      Ref result = ite(guard, self(self, yes), self(self, no));
+      folded.try_emplace(term.id(), result);
+      return result;
+    };
+    return fold(fold, x);
+  }
 }
 
 Ref Terms::bvand(const Ref &a0, const Ref &b0) {
@@ -2511,7 +2552,7 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
         }
       }
       if (n && n->op == Op::Ite)
-        if (Ref v = constantProjection(*n, [&](const APInt &c) { return c & *mask; }))
+        if (Ref v = foldLeaves<ChoiceShape::Chain>(x, *n, [&](const APInt &c) { return c & *mask; }))
           return v;
     }
     if (!ca && !cb)
@@ -2918,7 +2959,7 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
         if (n->op == Op::Ite) {
           const Node *b = node(n->b), *c = node(n->c);
           if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
-            v = constantProjection(*n, [&](const APInt &a) {
+            v = foldLeaves<ChoiceShape::Chain>(e, *n, [&](const APInt &a) {
               return a.extractBits(h - l + 1, l);
             });
           } else {
@@ -3145,46 +3186,9 @@ Ref Terms::compareLeaves(const Ref &x, llvm::function_ref<bool(const APInt &)> p
   const Node *choice = node(x);
   const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
   const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
-  if ((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)) {
-    // A bounded tree of constant choices has a Boolean equivalent with
-    // one comparison at each leaf. Limit both depth and size to keep
-    // expansion linear for chains and bounded for wider DAGs. The
-    // size limit counts (term, depth) pairs, conservatively revisiting
-    // shared subtrees reached at different depths.
-    llvm::SmallVector<std::pair<Ref, unsigned>, 16> work{{x, 0}};
-    llvm::DenseSet<std::pair<const void *, unsigned>> seen;
-    bool constants = true;
-    while (!work.empty() && constants) {
-      auto [term, depth] = work.pop_back_val();
-      if (constant(term) || !seen.insert({term.id(), depth}).second)
-        continue;
-      const Node *n = node(term);
-      if (!n || n->op != Op::Ite || depth == 32 || seen.size() >= 128) {
-        constants = false;
-        break;
-      }
-      work.emplace_back(n->b, depth + 1);
-      work.emplace_back(n->c, depth + 1);
-    }
-    if (constants) {
-      // Choices can share subtrees. Memoize the comparison so the rewrite
-      // stays linear in the validated DAG rather than its unfolded tree.
-      llvm::DenseMap<const void *, Ref> folded;
-      auto fold = [&](auto &&self, const Ref &term) -> Ref {
-        if (const APInt *value = constant(term))
-          return boolean(predicate(*value));
-        if (auto it = folded.find(term.id()); it != folded.end())
-          return it->second;
-        const Node *n = node(term);
-        Ref guard = n->a, yes = n->b, no = n->c;
-        Ref result = ite(guard, self(self, yes), self(self, no));
-        folded.try_emplace(term.id(), result);
-        return result;
-      };
-      return fold(fold, x);
-    }
-  }
-  return {};
+  if (!((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)))
+    return {};
+  return foldLeaves<ChoiceShape::Dag>(x, *choice, predicate);
 }
 
 Ref Terms::eq(const Ref &a0, const Ref &b0) {
