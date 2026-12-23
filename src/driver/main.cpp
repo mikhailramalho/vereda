@@ -1706,6 +1706,7 @@ static void reportProperties(vereda::checks::Checks &checks,
 // A scalar summary cannot be reconstructed from its modular model. Look
 // for a concrete witness in the shortest nonempty loop execution instead.
 // This is a private, post-SAT query. Its failure never changes a verdict.
+// The verdict is printed after it, so a hard query may not hold that up.
 static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
                              function_ref<void(vereda::solver::Model &,
                                                const vereda::walker::Trace &,
@@ -1715,6 +1716,7 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
     consumeError(solver.takeError());
     return false;
   }
+  (*solver)->setTimeout(2000); // milliseconds a query; the first unknown ends it
   BMCState replay(std::move(*solver), fn);
   vereda::walker::Options opts;
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
