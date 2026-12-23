@@ -862,17 +862,20 @@ static void settleDerefChecks(Module &m) {
 // Preserve checks even when the result is unused or the operand is constant zero.
 // Clang's defined-zero builtins mask the poison result with a select, sometimes
 // after a cast (clzg/ctzg) or an add (ffs).
-static bool maskedCountZero(Value *root, Value *arg, unsigned budget) {
+// A shared add can occur on exponentially many paths. Its uses depend only
+// on the value and the original argument, so inspect them once per root.
+static bool maskedCountZero(Value *root, Value *arg) {
+  SmallPtrSet<Value *, 8> seen;
   SmallVector<Value *, 8> work{root};
   while (!work.empty()) {
     Value *v = work.pop_back_val();
-    if (!budget || v->use_empty())
+    if (v->use_empty())
       return false;
-    --budget;
     for (User *u : v->users()) {
       auto *op = dyn_cast<BinaryOperator>(u);
       if (isa<CastInst>(u) || (op && op->getOpcode() == Instruction::Add)) {
-        work.push_back(u);
+        if (seen.insert(u).second)
+          work.push_back(u);
         continue;
       }
       auto *sel = dyn_cast<SelectInst>(u);
@@ -908,7 +911,7 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
       Value *arg = c->getArgOperand(0);
       if (!arg->getType()->isIntegerTy() && !isa<FixedVectorType>(arg->getType()))
         continue;
-      if (maskedCountZero(c, arg, 32))
+      if (maskedCountZero(c, arg))
         continue;
       if (isKnownNonZero(arg, SimplifyQuery(m.getDataLayout(), &dt, nullptr, c,
                                            /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
