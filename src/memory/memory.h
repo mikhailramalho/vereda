@@ -176,17 +176,20 @@ public:
     bool emitted = false;
     bool endpointDisjointness = false;
   };
+  // Only outstanding marks retain the journal. Nested marks share its
+  // append-only suffix, and rolling back consumes just that suffix.
+  struct LayoutJournal {
+    std::vector<uint64_t> bases, sizes, placed;
+  };
   struct LayoutMark {
     encode::Term end, lowEnd, firstHigh, emptyHigh, bases, sizes;
     FreeOrderState freeOrder;
     bool orderInitialized = false;
     bool flexibleOrder = false;
     bool reserveLastPage = true;
-    llvm::DenseSet<uint64_t> baseRows;
-    bool allBaseRows;
-    llvm::DenseSet<uint64_t> sizeRows;
-    bool allSizeRows;
-    std::vector<bool> laidOut;
+    bool allBaseRows, allSizeRows;
+    std::shared_ptr<LayoutJournal> journal;
+    size_t objects, baseCount, sizeCount, placedCount;
   };
   LayoutMark markLayout() const;
   void rollbackLayout(LayoutMark mark);
@@ -723,7 +726,7 @@ private:
   // query untracked makes (havocCall gives up on large ones, #505).
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, encode::Term>>
   pointers(const State &st, bool integers = false, bool exact = false,
-           const llvm::DenseSet<uint64_t> *sources = nullptr);
+           llvm::function_ref<bool(uint64_t)> includeSource = nullptr);
   // The stores in arrays that newer ones wrote over: each at an index a
   // store above it wrote on every path from the top, a join keeping the
   // indices written on all its sides (#764). Up to MaxOverwritten indices
@@ -873,6 +876,7 @@ private:
   std::vector<uint64_t> reusedObjects; // in allocation order, including deferred layouts
   size_t firstHeap = SIZE_MAX; // the lowest heap object id, for anyHeap
   llvm::DenseMap<const void *, uint64_t> baseToObj; // base symbol -> object id
+  mutable std::weak_ptr<LayoutJournal> layoutJournal;
   llvm::DenseSet<uint64_t> baseRows; // rows published for symbolic decodes
   bool allBaseRows = false;        // an opaque ID can also name future objects
   llvm::DenseSet<uint64_t> sizeRows; // size rows published for symbolic size()

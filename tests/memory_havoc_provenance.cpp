@@ -81,6 +81,35 @@ int main() {
            camada::CheckResult::SAT);
   }
 
+  // Only current roots exclude inactive stack storage. A copy in an
+  // active local must still see the original array after its owner ends.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto local = [&] {
+      Term p = mem.allocate(t.bv(128, bits), 8, t.boolean(true));
+      mem.own(st, p);
+      return p;
+    };
+    Term a = local(), b = local();
+    Term heap = mem.allocate(t.bv(8, bits), 8, t.boolean(true), true, Memory::Kind::Heap);
+    mem.store(st, a, heap, llvm::PointerType::get(ctx, 0));
+    mem.copy(st, b, a, t.bv(128, bits), std::nullopt);
+    auto leaks = [&](llvm::ArrayRef<Term> roots) {
+      Memory::LeakGraph graph;
+      assert(mem.trackLeaks(graph, t.boolean(true), st, {}, roots));
+      return (*solver)->checkSatAssuming({t.solverTerm(mem.untracked(graph))});
+    };
+    assert(leaks({}) == camada::CheckResult::SAT);
+    assert(leaks({a}) == camada::CheckResult::UNSAT);
+    assert(leaks({b}) == camada::CheckResult::UNSAT);
+  }
+
   // Equal offsets in two objects are independent even if header havoc
   // shares an array. Check both full-pointer and projected partitions.
   for (unsigned bits : {32u, 64u})

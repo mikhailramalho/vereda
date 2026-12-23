@@ -151,7 +151,7 @@ static void addressBoundaries(unsigned bits) {
     auto layout = mem.markLayout();
     assert(t.isTrue(mem.equal(choice, choice)));
     Term eq = mem.equal(choice, p);
-    assert(mem.markLayout().laidOut == layout.laidOut);
+    assert(mem.markLayout().placedCount == layout.placedCount);
     assert(mem.markLayout().bases == layout.bases);
     auto prove = [&](Term expected) {
       assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(expected))}) ==
@@ -395,7 +395,47 @@ static void mixedOrder(unsigned bits) {
   }
 }
 
+// Publishing rows inside nested checkpoints must not leave a pinned row
+// for an allocation that later reuses the same object number.
+static void layoutRows(unsigned bits) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  vereda::memory::Memory mem(t, dl);
+  auto alloc = [&](unsigned n) { return mem.allocate(t.bv(n, bits), 8, t.boolean(true)); };
+  Term p = alloc(8);
+  Term index = t.symbol("layout_row", (*solver)->mkBVSort(mem.object(p).width()));
+  auto check = [&](Term q, unsigned n) {
+    Term read = mem.size(index);
+    Term bad = t.land(t.eq(index, mem.object(q)), t.lnot(t.eq(read, t.bv(n, bits))));
+    assert((*solver)->checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT);
+  };
+  auto outer = mem.markLayout();
+  auto outerScope = t.markConstraints();
+  check(p, 8);
+  auto inner = mem.markLayout();
+  auto innerScope = t.markConstraints();
+  auto objects = mem.markObjects();
+  Term q = alloc(16);
+  check(q, 16);
+  mem.address(p);
+  t.rollbackConstraints(innerScope);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(inner));
+  Term r = alloc(24);
+  assert(mem.object(r) == mem.object(q));
+  check(r, 24);
+  t.rollbackConstraints(outerScope);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(outer));
+  check(p, 8);
+  check(alloc(32), 32);
+}
+
 int main(int argc, char **argv) {
+  layoutRows(32);
+  layoutRows(64);
   if (argc == 2 || argc == 3) {
     std::string_view width(argv[1]);
     assert(width == "32" || width == "64");
