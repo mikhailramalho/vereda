@@ -3106,8 +3106,12 @@ static int run(int argc, char **argv) {
       unsigned ignored = 0;
       int result;
       try {
+        // Let unlimited probes fold concrete loop prefixes just like the
+        // ordinary incremental walk. Never share state between inputs.
+        std::unique_ptr<BMCState> trial;
+        auto *prefix = incrementalBMC && unlimitedKSteps ? &trial : nullptr;
         result = bmc(*fn, moduleCache, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
-                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
+                     prefix, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
       } catch (const vereda::Unsupported &) {
         continue;
       }
