@@ -9091,6 +9091,7 @@ private:
     trial.opts.abstractInner.clear();
     trial.opts.innerCuts = nullptr;
     trial.opts.partialInner = nullptr;
+    trial.opts.boundedReduction = nullptr;
     trial.opts.witnessRanges = nullptr;
     trial.opts.showIterations = false;
     trial.opts.candidates = nullptr;
@@ -9147,6 +9148,34 @@ private:
   bool polynomialIdentity(Term guard, Term lhs, Term rhs) {
     Term proof = t.polynomialCondition(lhs, rhs);
     return proof && unreachable(t.land(guard, t.lnot(proof)));
+  }
+
+  // Find an unsigned upper bound on the modular change after the first
+  // update. Probe increasingly wide low-bit masks, then bisect the final
+  // interval. A high bit set can mean a decrement. Leave those folds to
+  // the exact walk rather than widening their bound to nearly all values.
+  Term reductionLimit(Term guard, Term change) {
+    unsigned w = change.width();
+    if (!unreachable(t.land(guard, t.slt(change, t.bv(0, w)))))
+      return {};
+    auto covers = [&](const APInt &limit) {
+      return unreachable(t.land(guard, t.ugt(change, t.bv(limit))));
+    };
+    APInt lo(w, 0), hi(w, 0);
+    while (!covers(hi)) {
+      if (hi.isMaxSignedValue())
+        return {};
+      lo = hi + 1;
+      hi = hi.shl(1) + 1;
+    }
+    while (lo != hi) {
+      APInt mid = lo + (hi - lo).lshr(1);
+      if (covers(mid))
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    return t.bv(hi);
   }
 
   // A first interfering operation would see exactly the entry-state
@@ -9596,12 +9625,37 @@ private:
         return false;
       Term x = enc.fresh(sum.element, "reduction.value");
       mem.store(probe, cell, x, sum.element);
-      if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next) ||
-          (!polynomialIdentity(body, next, t.add(x, delta)) &&
-           !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))))
+      if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next))
         return false;
+      Term limit;
+      if (!polynomialIdentity(body, next, t.add(x, delta)) &&
+          !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))) {
+        if (!opts.boundedReduction)
+          return false;
+        // The first store can reset the cell. Bound the change at every
+        // subsequent index and every possible accumulator, then recompute
+        // the first store on the actual incoming value.
+        limit = reductionLimit(t.land(body, t.ult(zero, k)), t.sub(next, x));
+        if (!limit)
+          return false;
+        mem.store(probe, cell, initial, sum.element);
+        if (!reductionStep(fi, l, sum, {entered, startPhis, probe, facts}, zero, delta))
+          return false;
+        *opts.boundedReduction = true;
+      }
       auto prefix = [&](Term n) {
-        return t.add(initial, t.mul(enc.resize(n, initial.width(), false), delta));
+        if (!limit)
+          return t.add(initial, t.mul(enc.resize(n, initial.width(), false), delta));
+        // Each concrete prefix of n >= 1 stores is the first value plus
+        // a modular offset at most (n - 1) * limit. Use a wide product so
+        // wrapping the bound never excludes a real offset. The body and
+        // exit get independent offsets. Zero trips keep the incoming cell.
+        unsigned w = initial.width();
+        Term offset = enc.fresh(sum.element, "reduction.offset");
+        Term count = t.zext(t.sub(n, t.bv(1, n.width())), w);
+        Term extent = t.mul(count, t.zext(limit, n.width()));
+        Term value = t.ite(t.ule(t.zext(offset, n.width()), extent), offset, t.bv(0, w));
+        return t.ite(t.eq(n, zero), initial, t.add(delta, value));
       };
       representative.emplace(st);
       mem.store(*representative, cell, prefix(k), sum.element);
@@ -13412,7 +13466,8 @@ private:
         // Count every substitution, including uninitialised stand-ins and
         // inputs that change a branch before the next call is reached.
         probe->used = true;
-        auto value = *probe->value;
+        auto *site = probe->siteValues ? probe->siteValues->lookup(&c) : nullptr;
+        auto value = site ? site->getValueAPF() : *probe->value;
         bool losesInfo;
         value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
                       &losesInfo);

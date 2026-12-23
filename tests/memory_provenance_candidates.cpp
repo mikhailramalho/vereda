@@ -31,6 +31,38 @@ int main() {
     assert(mem.mayPointInto(t.select(before, index), 8));
   }
 
+  // A later store through the same symbolic index hides the old target
+  // even under a long chain of distinct newer indices. At a join it must
+  // do so on both paths. Exercise multiple bitmap words and partial joins.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(4096, bits), 8, t.boolean(true)); };
+    Term root = allocate(), old = allocate(), other = allocate(), now = allocate();
+    Term index = t.symbol("index", (*solver)->mkBVSort(bits));
+    auto at = [&](unsigned i) { return mem.advance(root, t.add(index, t.bv(i, bits))); };
+    Term initial = st.prov;
+    for (unsigned i = 0; i < 1025; ++i)
+      initial = t.store(initial, at(i), mem.object(old));
+    Term g = t.symbol("guard", (*solver)->mkBoolSort());
+    Term left = t.store(initial, at(0), mem.object(now));
+    Term right = t.store(initial, at(0), mem.object(other));
+    Term both = t.ite(g, left, right), partial = t.ite(g, left, initial);
+    for (Term branch : {left, both, partial}) {
+      st.prov = branch;
+      for (unsigned i = 1; i < 1025; ++i)
+        st.prov = t.store(st.prov, at(i), mem.object(now));
+      auto reachable = mem.loopCallObjects(st, {root});
+      assert(llvm::is_contained(reachable, now));
+      assert(llvm::is_contained(reachable, old) == (branch == partial));
+      assert(llvm::is_contained(reachable, other) == (branch == both));
+    }
+  }
+
   // The same full-pointer provenance array can feed multiple partitions.
   // Each owner must see its own edges, including a shared-memory owner
   // when the array also backs the unpartitioned state.
