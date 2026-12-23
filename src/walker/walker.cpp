@@ -8957,21 +8957,21 @@ private:
           pendingGrowth = 0;
           chargedSymbols = t.symbolCount();
           if (cost < foldBudget)
-            cost += t.chargeGrowth(reached, growthTerms, foldBudget - cost, false, true);
+            cost += enc.chargeGrowth(reached, growthTerms, foldBudget - cost);
           for (const Arrival &arrival : it->second)
             for (Term value : arrival.phiValues)
               if (cost < foldBudget)
-                cost += t.chargeGrowth(value, growthTerms, foldBudget - cost, false, true);
+                cost += enc.chargeGrowth(value, growthTerms, foldBudget - cost);
           foldBudget -= std::min(size_t(foldBudget), cost);
           progress.extending = true;
           frame.metered = true;
           if (!progress.growthSeeded) {
             // Existing state is the baseline when observation first starts.
             progress.growthSeeded = true;
-            t.chargeGrowth(reached, growthTerms, foldBudget, false, true);
+            enc.chargeGrowth(reached, growthTerms, foldBudget);
             for (const Arrival &arrival : it->second)
               for (Term value : arrival.phiValues)
-                t.chargeGrowth(value, growthTerms, foldBudget, false, true);
+                enc.chargeGrowth(value, growthTerms, foldBudget);
           }
         }
         if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
@@ -11641,8 +11641,8 @@ private:
 
   void observeGrowth(Term value, bool countUse = true, bool foldValue = true) {
     if (meteringGrowth && incremental && pendingGrowth < foldBudget)
-      pendingGrowth += t.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
-                                      foldBudget - pendingGrowth, countUse, true);
+      pendingGrowth += enc.chargeGrowth(foldValue ? enc.assuming(value) : value, growthTerms,
+                                        foldBudget - pendingGrowth, countUse);
   }
 
   void walkInstructions(Frame &frame, BasicBlock::iterator from, Term guard, memory::State &st) {
