@@ -32,10 +32,35 @@ struct Thread {
   auto operator<=>(const Thread &) const = default;
 };
 
+// Control keys are copied on each interleaving. Most contain only a
+// few owners and spawn sites. Keep their order independent of scheduling.
+template <class T> struct Bindings {
+  using Entry = std::pair<T *, unsigned>;
+  SmallVector<Entry, 2> entries;
+
+  auto position(T *key) {
+    return llvm::lower_bound(entries, key, [](const Entry &entry, T *key) {
+      return std::less<T *>{}(entry.first, key);
+    });
+  }
+  unsigned lookup(T *key) {
+    auto it = position(key);
+    return it != entries.end() && it->first == key ? it->second : 0;
+  }
+  void insert(T *key, unsigned id) { entries.insert(position(key), Entry{key, id}); }
+  void erase(T *key) { entries.erase(position(key)); }
+  size_t size() const { return entries.size(); }
+  auto operator<=>(const Bindings &other) const {
+    return std::lexicographical_compare_three_way(entries.begin(), entries.end(),
+                                                  other.entries.begin(), other.entries.end());
+  }
+  bool operator==(const Bindings &) const = default;
+};
+
 struct Control {
   std::vector<Thread> threads;
-  std::map<GlobalVariable *, unsigned> owners;
-  std::map<CallInst *, unsigned> children;
+  Bindings<GlobalVariable> owners;
+  Bindings<CallInst> children;
   // The thread inside a __VERIFIER_atomic_begin section, and its nesting.
   unsigned atomic = 0, depth = 0;
   // Exact observations partition the numeric domain instead of joining away
@@ -216,7 +241,7 @@ struct Assertion {
 struct Proof {
   bool race = false, refused = false;
   std::map<GlobalVariable *, std::set<uint64_t>> domains;
-  std::set<Value *> finite;
+  SmallPtrSet<Value *, 16> finite;
   explicit Proof(bool r = false) : race(r) {}
   std::map<Control, Assertion> invariant;
   std::deque<decltype(invariant)::iterator> pending;
@@ -529,10 +554,10 @@ struct Proof {
           (race && (!call->getArgOperand(3)->getType()->isPointerTy() ||
                     worker->arg_size() != 1 || !worker->getArg(0)->getType()->isPointerTy() ||
                     !worker->getReturnType()->isPointerTy())) ||
-          !isa<ConstantPointerNull>(call->getArgOperand(1)) || c.children.contains(call))
+          !isa<ConstantPointerNull>(call->getArgOperand(1)) || c.children.lookup(call))
         return false;
       unsigned child = c.threads.size() + 1;
-      c.children.emplace(call, child);
+      c.children.insert(call, child);
       put(a, call);
       put(i, nullptr);
       t.pc = i->getNextNode();
@@ -542,9 +567,10 @@ struct Proof {
     }
     if (name == "pthread_join" && call->arg_size() == 2) {
       auto *site = get(call->getArgOperand(0)).handle;
-      if (!site || !c.children.contains(site) || !isa<ConstantPointerNull>(call->getArgOperand(1)))
+      unsigned child = site ? c.children.lookup(site) : 0;
+      if (!child || !isa<ConstantPointerNull>(call->getArgOperand(1)))
         return false;
-      return c.threads[c.children.at(site) - 1].pc || advance();
+      return c.threads[child - 1].pc || advance();
     }
     if ((name == "pthread_mutex_init" || name == "pthread_mutex_destroy") &&
         call->arg_size() == 1u + (name == "pthread_mutex_init")) {
@@ -552,7 +578,7 @@ struct Proof {
       // Only a free mutex may be (re)initialized or destroyed.
       if (!m || (race && !ir::defaultMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
           !m->getInitializer()->isNullValue() || !m->getValueType()->isAggregateType() ||
-          c.owners.contains(m) ||
+          c.owners.lookup(m) ||
           (call->arg_size() == 2 && !isa<ConstantPointerNull>(call->getArgOperand(1))))
         return false;
       return advance();
@@ -567,7 +593,7 @@ struct Proof {
           !m->getValueType()->isAggregateType())
         return false;
       if (name == "pthread_mutex_unlock" || (wait && !t.waiting)) {
-        if (!c.owners.contains(m) || c.owners.at(m) != id)
+        if (c.owners.lookup(m) != id)
           return false;
         c.owners.erase(m);
         if (wait) {
@@ -576,9 +602,9 @@ struct Proof {
           return true;
         }
       } else {
-        if (c.owners.contains(m))
+        if (c.owners.lookup(m))
           return true;
-        c.owners[m] = id;
+        c.owners.insert(m, id);
         t.waiting = false;
       }
       return advance();

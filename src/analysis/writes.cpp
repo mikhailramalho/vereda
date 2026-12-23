@@ -544,6 +544,7 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
 }
 
 struct Writes {
+  SlotMerges merges;
   const Loop &l;
   LoopWrites result;
   std::string extendedError;
@@ -621,7 +622,7 @@ struct Writes {
               load && !inCallee && l.contains(load) &&
               isa<Instruction>(load->getPointerOperand()) &&
               l.contains(cast<Instruction>(load->getPointerOperand()))) {
-            auto slots = globalPointerSlots(*load);
+            auto slots = globalPointerSlots(merges, *load);
             if (!slots.empty()) {
               for (auto [object, offset] : slots)
                 result.pointerSlots.push_back({object, offset, load});
@@ -956,7 +957,7 @@ struct Writes {
         if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
           refuse();
         if (load->getFunction() != l.getHeader()->getParent()) {
-          auto fields = globalPointerSlots(*load, callSites);
+          auto fields = globalPointerSlots(merges, *load, callSites);
           if (!fields.empty()) {
             for (auto [object, offset] : fields)
               slots[load].push_back({object, offset, load});
@@ -1509,12 +1510,13 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
     writes.ranges.resize(before);
     roots.push_back(dest);
   }
+  SlotMerges merges;
   auto slots = [&](const LoadInst *load) {
     SmallVector<std::pair<const Value *, uint64_t>, 4> fields;
     if (load->getFunction() == owner)
-      fields = globalPointerSlots(*load);
+      fields = globalPointerSlots(merges, *load);
     else if (auto it = callers.find(load->getFunction()); it != callers.end())
-      fields = globalPointerSlots(*load, it->second);
+      fields = globalPointerSlots(merges, *load, it->second);
     if (!fields.empty()) {
       for (auto [object, offset] : fields)
         writes.slots.push_back({object, offset, load});
