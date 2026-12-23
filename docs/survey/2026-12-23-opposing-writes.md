@@ -53,3 +53,16 @@ values, an in-loop assertion, an odd-length gap and an alias dependency
 at 32 and 64 bits.
 
 Follow-up issues: none.
+
+## Scalar witness replay
+
+The strict quotient rule also summarises the second scalar loop in
+witness_carried_false. Both widths kept the FAILED verdict but lost the
+violation sequence. Compact replay can recover the same target with a
+fresh walk even when the original trace has no array ranges. Allow that
+attempt for scalar-only traces with the existing eligibility and target
+checks. An unsuccessful replay keeps the original witness refusal.
+
+Against main 55f7a352f the witness, opposing, frame, tile and frontier
+selection passed 324 tests with one skip. Both copy tasks still proved
+TRUE at bound one.
