@@ -7385,7 +7385,7 @@ bool Memory::supportsSymbolicWrite(Term dst, std::optional<uint64_t> bound, Term
   }
   auto to = candidates(dst);
   return !to.empty() && none_of(to, [&](uint64_t o) {
-    return fieldStorage.count(o) || shifts.count(o);
+    return fieldStorage.count(o) || (!src && shifts.count(o));
   });
 }
 
@@ -7504,14 +7504,19 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
   if (any_of(objs, [&](uint64_t o) { return fieldStorage.count(o); }))
     return "into an object of fields";
   Term dObj = object(dst), dOff = offset(dst), intProv = t.bv(IntProvenance, ObjBits);
-  // An element is replaced only when every byte of it is in the range.
+  // A copy can update individual bytes in an element. The fresh
+  // element encoding for havoc still requires aligned whole elements.
   // Validate all destinations before flushing or changing any of them.
   for (uint64_t o : objs) {
     unsigned shift = shifts.lookup(o);
-    if (shift && (mode == RangeWrite::Bytes || !owned.count(o) ||
-                  !st.separate.find({o, 0}) || !from.empty() ||
-                  !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
-                  !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
+    if (!shift)
+      continue;
+    if (!owned.count(o) || !st.separate.find({o, 0}))
+      return "into an object without element storage";
+    if (mode != RangeWrite::Bytes &&
+        (!from.empty() ||
+         !t.isTrue(t.eq(t.extract(dOff, shift - 1, 0), t.bv(0, shift))) ||
+         !t.isTrue(t.eq(t.extract(len, shift - 1, 0), t.bv(0, shift)))))
       return "into an unaligned or mixed-size object of elements";
   }
   if (const APInt *o = t.constant(dObj))
@@ -7536,6 +7541,29 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
       Term d = t.sub(off, dOff);
       return {t.land(in, t.ult(d, len)), d};
     };
+    if (shift && mode == RangeWrite::Bytes) {
+      // Either end of a byte range can cut an element. Match storeOwn by
+      // updating just the covered bytes and keeping integer provenance.
+      auto element = [=, this](const Term &j) {
+        Term old = t.select(below.data, j);
+        Term selected = t.eq(t.bv(*o, ObjBits), dObj);
+        if (t.isFalse(selected))
+          return old;
+        Term start = t.sub(t.concat(j, t.bv(0, shift)), dOff);
+        Term result;
+        for (unsigned b = 0; b < (1u << shift); ++b) {
+          Term d = t.add(start, t.bv(b, ptrBits));
+          Term in = t.ult(d, len);
+          Term byte = t.extract(old, 8 * b + 7, 8 * b);
+          if (!t.isFalse(in))
+            byte = t.ite(in, value(d, false).data, byte);
+          result = b ? t.concat(byte, result) : byte;
+        }
+        return t.ite(selected, result, old);
+      };
+      return State::Cell{t.lambda(s.mkArraySort(index, s.mkBVSort(8u << shift)),
+                                  name + ("#" + id), element), below.prov};
+    }
     auto misses = [=, this](const Term &j) { return t.isFalse(inRange(j).first); };
     auto def = [=, this](bool prov) {
       return [=, this](const Term &j) {
@@ -7543,9 +7571,6 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
         if (t.isFalse(in))
           return t.select(prov ? below.prov : below.data, j);
         State::Cell c = value(d, prov);
-        if (!prov)
-          for (unsigned b = 1; b < (1u << shift); ++b)
-            c.data = t.concat(value(t.add(d, t.bv(b, ptrBits)), false).data, c.data);
         Term written = prov ? c.prov : c.data;
         return t.isTrue(in) ? written
                             : t.ite(in, written, t.select(prov ? below.prov : below.data, j));

@@ -6,7 +6,47 @@
 #include <cassert>
 using vereda::encode::Terms;
 using vereda::encode::Term;
+// A partial memmove may target an integer array or an ordinary byte
+// array. Even on the overlapping arm every byte comes from the snapshot.
+static void copyElements(unsigned bits, unsigned width) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::LLVMContext ctx;
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  vereda::memory::Memory mem(t, dl);
+  auto st = mem.initial();
+  auto *byte = llvm::Type::getInt8Ty(ctx);
+  Term a = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+  Term b = mem.allocate(t.bv(16, bits), 8, t.boolean(true));
+  mem.own(st, a, width);
+  auto at = [&](Term p, unsigned i) { return mem.advance(p, t.bv(i, bits)); };
+  for (unsigned i = 0; i < 16; ++i) {
+    mem.store(st, at(a, i), t.bv(i, 8), byte);
+    mem.store(st, at(b, i), t.bv(32 + i, 8), byte);
+  }
+  Term choose = t.symbol("choose", (*solver)->mkBoolSort());
+  Term len = t.symbol("len", (*solver)->mkBVSort(bits));
+  Term dst = at(t.ite(choose, a, b), 3);
+  assert(mem.supportsSymbolicWrite(dst, std::nullopt, a));
+  mem.copy(st, dst, a, len, std::nullopt);
+  Term wrong = t.boolean(false);
+  for (Term p : {a, b})
+    for (unsigned i = 0; i < 16; ++i) {
+      Term expected = t.bv((p == a ? 0 : 32) + i, 8);
+      if (i >= 3) {
+        Term take = t.land(p == a ? choose : t.lnot(choose), t.ult(t.bv(i - 3, bits), len));
+        expected = t.ite(take, t.bv(i - 3, 8), expected);
+      }
+      wrong = t.lor(wrong, t.lnot(t.eq(mem.load(st, at(p, i), byte), expected)));
+    }
+  wrong = t.land(wrong, t.ule(len, t.bv(13, bits)));
+  assert((*solver)->checkSatAssuming({t.solverTerm(wrong)}) == camada::CheckResult::UNSAT);
+}
+
 int main() {
+  copyElements(32, 16);
+  copyElements(64, 64);
   auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
   assert(solver);
   Terms t(**solver);

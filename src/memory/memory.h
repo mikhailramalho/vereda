@@ -403,9 +403,9 @@ public:
   // for a partial fill or copy: an index is in the range where it is in
   // dst's object at a distance from dst below len. A copy reads its source
   // from the arrays as they were before, so the ranges may overlap.
-  // Havoc also uses element indices when its offset and length are aligned.
-  // Other writes into elements or fields go one byte at a time again up to
-  // a bound of at most MaxBytes, and without one are unsupported.
+  // Copies and fills can replace part of an integer element. Havoc needs
+  // whole elements. Unsupported ranges, including field storage, fall back
+  // to byte updates when a bound of at most MaxBytes is available.
   // Whether the symbolic write has a byte or lambda encoding for these objects.
   // A source selects copy; without one this covers fill and havoc.
   bool supportsSymbolicWrite(encode::Term dst, std::optional<uint64_t> bound,
@@ -994,9 +994,8 @@ private:
   enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
-  // from. Null when done, else why it cannot be, having changed nothing: dst
-  // points into no known object, fields, or elements without aligned bounds.
-  // Only havoc and runtime initialization accept aligned element ranges.
+  // from. Null when done, else why it cannot be, having changed nothing.
+  // Only havoc and runtime initialization require aligned element ranges.
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
                          llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
