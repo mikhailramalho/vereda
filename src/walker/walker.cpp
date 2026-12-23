@@ -9388,7 +9388,7 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+    if (sum.filtered && (!opts.boundedReduction || begin))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
@@ -9731,21 +9731,43 @@ private:
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
-      // Filtered summaries require a single unconditional store.
-      if (sum.filtered && outputs.front().written) {
-        Term &stored = outputs.front().written, &bits = outputs.front().value;
-        // Every completed iteration reaches this store. Preserve the exact
-        // value under its guard. On rejected inputs the suffix is unreachable,
-        // so use the same expression at lower endpoints to retain relations
-        // with the index. This image can prove safety but cannot report bugs.
-        Term fallback = bits;
-        auto bounds = inside;
-        enc.learn(stored, bounds);
-        for (Term input : summary->inputs)
-          if (auto b = encode::Encoder::known(bounds, input))
-            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
-        bits = t.ite(stored, bits, fallback);
-        stored = t.boolean(true);
+      if (sum.filtered) {
+        // All outputs must preserve the same nondeterministic inputs on
+        // completed iterations. A rejected input cannot reach the suffix.
+        // Pick one common replacement tuple for these proof-only paths.
+        Term accepted = t.boolean(true);
+        for (const Output &out : outputs)
+          if (out.written)
+            accepted = t.land(accepted, out.written);
+        SmallVector<std::pair<Term, Term>, 4> replacements;
+        if (summary->inputs.size() > 1 && outputs.size() > 1) {
+          // Independent lower endpoints can violate relations between
+          // inputs. Try a common model. It need not satisfy the filter at
+          // another index because only the rejected arm uses these values.
+          if (encode::checked(s, s.checkSatAssuming({t.queryTerm(accepted)})) ==
+              camada::CheckResult::SAT) {
+            solver::Model model(s, t);
+            for (Term input : summary->inputs)
+              if (const auto *v = model.value(input))
+                replacements.emplace_back(input, t.bv(*v));
+          }
+        }
+        if (replacements.empty()) {
+          auto bounds = inside;
+          enc.learn(accepted, bounds);
+          for (Term input : summary->inputs)
+            if (auto b = encode::Encoder::known(bounds, input))
+              replacements.emplace_back(input, t.bv(b->ulo, input.width()));
+        }
+        for (Output &out : outputs) {
+          if (!out.written)
+            continue;
+          Term fallback = out.value;
+          for (auto [input, value] : replacements)
+            fallback = t.substitute(fallback, input, value);
+          out.value = t.ite(out.written, out.value, fallback);
+          out.written = t.boolean(true);
+        }
       }
       summary.reset();
       // Capture every value from the same representative execution
