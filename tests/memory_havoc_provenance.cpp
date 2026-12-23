@@ -300,7 +300,13 @@ int main() {
     auto possible = [&](Term condition) {
       return (*solver)->checkSatAssuming({t.solverTerm(condition)});
     };
-    mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}});
+    auto lastByte = st;
+    auto after = st;
+    Term end = mem.heapRange(root, 8 + bits / 8, 1);
+    Term tail = mem.heapRange(root, 7 + bits / 8, 1);
+    assert(mem.havocHeader(after, {a}, false, 0, false, {slot}, {{end, 1}}));
+    assert(!mem.havocHeader(lastByte, {a}, false, 0, false, {slot}, {{tail, 1}}));
+    assert(mem.havocHeader(st, {a}, false, 0, false, {slot}, {{field, 4}}));
     assert(possible(t.eq(mem.load(st, field, word), t.bv(7, 32))) == camada::CheckResult::SAT);
     assert(possible(t.lnot(mem.equal(mem.load(st, slot, ptr), a))) == camada::CheckResult::UNSAT);
     Term cross = mem.heapRange(root, 7, 2);
@@ -1002,6 +1008,9 @@ int main() {
     auto firstReach = mem.loopCallObjects(st, {first});
     assert(llvm::is_contained(firstReach, priv));
     assert(!llvm::is_contained(firstReach, later));
+    auto both = mem.loopCallObjects(st, {first, second});
+    assert(llvm::is_contained(both, later));
+    assert(llvm::is_contained(both, priv));
     auto secondReach = mem.loopCallObjects(st, {second});
     assert(llvm::is_contained(secondReach, later));
   }

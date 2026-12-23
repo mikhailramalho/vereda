@@ -19,6 +19,7 @@ int main() {
     auto q = mem.allocate(t.bv(8, bits), 4, t.boolean(true));
     mem.beginSCForwarding(st);
     assert(mem.scForwarding(st, p));
+    assert(!mem.scForwarding(st, mem.null()));
     auto initial = st;
     auto fresh = mem.allocate(t.bv(8, bits), 4, t.boolean(true));
     assert(!mem.scForwarding(st, fresh));
@@ -31,6 +32,12 @@ int main() {
     auto joined = mem.ite(branch, st, initial);
     assert(!mem.scForwarding(joined, p));
     assert(mem.scForwarding(joined, q));
+    auto wider = initial;
+    mem.beginSCForwarding(wider);
+    assert(mem.scForwarding(wider, fresh));
+    auto intersected = mem.ite(branch, wider, initial);
+    assert(!mem.scForwarding(intersected, fresh));
+    assert(mem.scForwarding(intersected, p));
     auto index = t.symbol("object", (*solver)->mkBVSort(32));
     assert(!mem.scForwarding(initial, mem.ptr(index, t.bv(0, bits))));
     auto uncertain = initial;
