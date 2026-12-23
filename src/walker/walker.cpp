@@ -2160,26 +2160,14 @@ public:
         if (f && f->getName().starts_with("__VERIFIER_nondet_uninitialised."))
           return t.boolean(false);
       } else if (const auto *load = dyn_cast<LoadInst>(v)) {
-        for (const auto &read : threadReadAdmission)
-          if (read.load == load) defined = t.land(defined, read.initialized);
+        if (auto it = readIndices.find(load); it != readIndices.end())
+          for (size_t i : it->second)
+            defined = t.land(defined, threadReadAdmission[i].initialized);
       } else if (const auto *i = dyn_cast<Instruction>(v)) {
         for (const Value *operand : i->operands()) pending.push_back(operand);
       }
     }
     return defined;
-  }
-
-  Term threadResultAllowed(Instruction &i, Term value) {
-    Term object = mem.object(value);
-    Term allowed = t.eq(object, t.bv(0, object.width()));
-    for (const GlobalVariable &global : i.getModule()->globals())
-      if (!global.isThreadLocal())
-        allowed = t.lor(allowed, t.eq(object, mem.object(mem.global(&global))));
-    for (auto [owner, pointer, global] : tlsCopies)
-      allowed = t.lor(allowed, t.eq(object, mem.object(pointer)));
-    for (const auto &heap : threadHeap)
-      allowed = t.lor(allowed, t.eq(object, mem.object(heap.pointer)));
-    return allowed;
   }
 
   // Key identities are process-wide. Only the guarded value is reset when
@@ -3406,9 +3394,25 @@ public:
                 throw Unsupported("numeric return supplied as pthread handle");
       }
     }
+    // Bucket by the same exact object term used by the overlap audit.
+    DenseMap<const void *, SmallVector<size_t, 1>> storesByObject;
+    DenseMap<const LoadInst *, SmallVector<Term, 1>> addressesByLoad;
+    DenseSet<const void *> initializedGlobals;
+    if (!threadHandles.empty() || !seen.empty() || !lifecycle.empty()) {
+      for (size_t i = 0; i < threadStores.size(); ++i)
+        storesByObject[mem.object(threadStores[i].second).id()].push_back(i);
+      for (auto [load, address] : threadLoads)
+        addressesByLoad[load].push_back(address);
+      for (const GlobalVariable &global : threadMain->getParent()->globals())
+        if (global.hasInitializer())
+          if (Term p = mem.globalIfAny(&global))
+            initializedGlobals.insert(mem.object(p).id());
+    }
     auto auditCell = [&](const LoadInst *load, Term address) {
-      for (auto [store, destination] : threadStores)
-        if (mem.object(destination) == mem.object(address)) {
+      auto id = mem.object(address).id();
+      if (auto it = storesByObject.find(id); it != storesByObject.end())
+        for (size_t i : it->second) {
+          auto [store, destination] = threadStores[i];
           const APInt *left = t.constant(mem.offset(destination));
           const APInt *right = t.constant(mem.offset(address));
           uint64_t stored = mem.layout().getTypeStoreSize(store->getValueOperand()->getType());
@@ -3431,16 +3435,13 @@ public:
               !handleValue(store->getValueOperand()))
             throw Unsupported("pthread handle overwritten numerically");
         }
-      for (const GlobalVariable &global : load->getModule()->globals())
-        if (mem.globalIfAny(&global) &&
-            mem.object(mem.globalIfAny(&global)) == mem.object(address) &&
-            global.hasInitializer()) {
-          Term zero = t.eq(mem.load(threadInitial, address, load->getType()),
-                           t.bv(0, load->getType()->getIntegerBitWidth()));
-          // Initial bytes may remain array reads rather than fold to zero.
-          // Prove the admission condition after all SC constraints are added.
-          if (!t.isTrue(zero)) handleInvalid.push_back(t.lnot(zero));
-        }
+      if (initializedGlobals.contains(id)) {
+        Term zero = t.eq(mem.load(threadInitial, address, load->getType()),
+                         t.bv(0, load->getType()->getIntegerBitWidth()));
+        // Initial bytes may remain array reads rather than fold to zero.
+        // Prove the admission condition after all SC constraints are added.
+        if (!t.isTrue(zero)) handleInvalid.push_back(t.lnot(zero));
+      }
     };
     for (auto [load, address] : threadLoads)
       if (seen.contains(load)) auditCell(load, address);
@@ -3455,26 +3456,23 @@ public:
       if (!load || !load->hasOneUse() || !load->getType()->isIntegerTy(mem.pointerBits()) ||
           indirectHandles.contains(load))
         continue;
-      // A list traversal can load the first node directly and subsequent
-      // nodes through next. Audit every dynamic instance of the same load.
+      auto addresses = addressesByLoad.find(load);
+      ArrayRef<Term> instances;
+      if (addresses != addressesByLoad.end()) instances = addresses->second;
+      // Audit every dynamic instance, including indirect list traversal.
       if (seen.contains(load) &&
-          (threadHeap.empty() || none_of(threadLoads, [&](auto entry) {
-            return entry.first == load && !is_contained(threadHandles, entry.second);
+          (threadHeap.empty() || all_of(instances, [&](Term p) {
+            return is_contained(threadHandles, p);
           })))
         continue;
-      if (any_of(threadLoads, [&](auto entry) {
-            return entry.first == load && any_of(threadLocals, [&](auto local) {
-              return local.second == mem.object(entry.second);
-            });
+      if (any_of(instances, [&](Term p) {
+            return any_of(threadLocals, [&](auto local) { return local.second == mem.object(p); });
           }))
         continue;
       SmallVector<Term, 4> cells;
       for (Term handle : threadHandles)
         if (t.constant(mem.offset(handle)) &&
-            any_of(threadMain->getParent()->globals(), [&](const GlobalVariable &g) {
-              return g.hasInitializer() && mem.globalIfAny(&g) &&
-                     mem.object(mem.globalIfAny(&g)) == mem.object(handle);
-            })) {
+            initializedGlobals.contains(mem.object(handle).id())) {
           auditCell(load, handle);
           cells.push_back(handle);
         }
@@ -3728,6 +3726,33 @@ public:
       }
       t.addConstraint(t.eq(f.invalid, t.lnot(valid)));
     }
+    // Publication accepts different objects than a shared data access.
+    // Keep the full ordered disjunction for any symbolic identity.
+    SmallVector<Term, 16> published;
+    DenseSet<const void *> publishable;
+    bool concrete = true;
+    auto includePublished = [&](Term object) {
+      published.push_back(object);
+      if (t.constant(object)) publishable.insert(object.id());
+      else concrete = false;
+    };
+    if (!workers.empty() || !threadPointers.empty()) {
+      for (const GlobalVariable &global : threadMain->getParent()->globals())
+        if (!global.isThreadLocal()) includePublished(mem.object(mem.global(&global)));
+      for (auto [owner, pointer, global] : tlsCopies)
+        includePublished(mem.object(pointer));
+      for (const auto &heap : threadHeap)
+        includePublished(mem.object(heap.pointer));
+    }
+    auto threadResultAllowed = [&](Term value) {
+      Term object = mem.object(value);
+      Term allowed = t.eq(object, t.bv(0, object.width()));
+      if (concrete && t.constant(object))
+        return publishable.contains(object.id()) ? t.boolean(true) : allowed;
+      for (Term candidate : published)
+        allowed = t.lor(allowed, t.eq(object, candidate));
+      return allowed;
+    };
     // Direct spawn arguments must stay live until their worker ends.
     // Indirect publications are checked at each access below.
     // A join establishes the end clock even when
@@ -3735,7 +3760,7 @@ public:
     for (const auto &worker : workers) {
       const auto &create = events.events[worker.create];
       const auto &end = events.events[worker.end];
-      Term valid = threadResultAllowed(*threadMain->getEntryBlock().begin(), worker.argument);
+      Term valid = threadResultAllowed(worker.argument);
       for (const auto &local : sharedStack) {
         Term same = t.eq(mem.object(worker.argument), mem.object(local.pointer));
         if (t.isFalse(same)) continue;
@@ -3884,7 +3909,7 @@ public:
     }
     std::vector<Term> pointerInvalid;
     for (auto [guard, pointer, clock] : threadPointers) {
-      Term allowed = threadResultAllowed(*threadMain->getEntryBlock().begin(), pointer);
+      Term allowed = threadResultAllowed(pointer);
       // A callback stored in shared memory has a permanent code address.
       // Admit only the exact entry point. Dispatch still checks the target
       // after reads have been linked to writes, and data accesses still
@@ -16144,6 +16169,7 @@ private:
             captureLeakRoots(frame, inst, st, t.land(before, t.lnot(guard)), nullptr, true);
           mem.setContext(guard);
         }
+        if (!t.isTrue(initialized)) readIndices[l].push_back(threadReadAdmission.size());
         threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
       }
       if (accesses)
@@ -17422,6 +17448,7 @@ private:
     Term completed, attempt, initialized;
   };
   std::vector<HandleRead> threadReadAdmission;
+  DenseMap<const LoadInst *, SmallVector<size_t, 1>> readIndices;
   SmallVector<std::pair<unsigned, Term>, 4> threadLocals;
   bool trackExitRoots = false;
   Function *proofFunction = nullptr;
