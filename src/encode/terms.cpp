@@ -5273,6 +5273,31 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
 }
 
+Ref Terms::comparisonEndpoint(Ref condition, bool holds, Ref index) {
+  const Node *n = node(condition);
+  if (!n || (n->a != index && n->b != index))
+    return {};
+  bool left = n->a == index;
+  bool before;
+  switch (n->op) {
+  case Op::Eq:
+    before = !holds;
+    break;
+  case Op::Slt:
+  case Op::Ult:
+  case Op::Sle:
+  case Op::Ule:
+    if (left != holds)
+      return {};
+    before = left == (n->op == Op::Slt || n->op == Op::Ult);
+    break;
+  default:
+    return {};
+  }
+  Ref bound = left ? n->b : n->a;
+  return before ? sub(bound, bv(1, index.width())) : bound;
+}
+
 bool Terms::orderQuery(const Ref &condition) const {
   const Node *n = node(condition);
   if (!n)
