@@ -6,7 +6,8 @@
 #include <llvm/ADT/APInt.h>
 #include <optional>
 #include <algorithm>
-#include <unordered_map>
+#include <deque>
+#include <llvm/ADT/DenseMap.h>
 
 namespace vereda::solver {
 
@@ -24,25 +25,24 @@ public:
   const llvm::APInt *value(const encode::Term &e) {
     if (const llvm::APInt *c = terms.constant(e))
       return c;
-    auto [it, fresh] = values.try_emplace(e.id());
-    if (fresh) {
-      unsigned low;
-      if (auto source = terms.modelSource(e, low)) {
-        auto x = terms.solverTerm(source);
-        if (auto bits = x->isFPSort() ? s.getFPInBin(x) : s.getBVInBin(x))
-          it->second = llvm::APInt(bits.value().size(), bits.value(), 2)
-                           .extractBits(e.width(), low);
-        return it->second ? &*it->second : nullptr;
-      }
-      camada::SMTExprRef x = terms.solverTerm(e);
-      if (x->isBoolSort()) {
-        if (auto b = s.getBool(x))
-          it->second = llvm::APInt(1, b.value());
-      } else if (auto bits = x->isFPSort() ? s.getFPInBin(x) : s.getBVInBin(x)) {
-        it->second = llvm::APInt(bits.value().size(), bits.value(), 2);
-      }
+    auto [it, fresh] = values.try_emplace(e.id(), nullptr);
+    if (!fresh)
+      return it->second;
+    unsigned low;
+    if (auto source = terms.modelSource(e, low)) {
+      // Query the whole source once. Recursive insertion can grow the map.
+      if (const auto *bits = value(source))
+        return values[e.id()] = &storage.emplace_back(bits->extractBits(e.width(), low));
+      return nullptr;
     }
-    return it->second ? &*it->second : nullptr;
+    auto x = terms.solverTerm(e);
+    if (x->isBoolSort()) {
+      if (auto b = s.getBool(x))
+        it->second = &storage.emplace_back(1, b.value());
+    } else if (auto bits = x->isFPSort() ? s.getFPInBin(x) : s.getBVInBin(x)) {
+      it->second = &storage.emplace_back(bits.value().size(), bits.value(), 2);
+    }
+    return it->second;
   }
 
   // Instantiate a summary step at the iteration reached by trace replay.
@@ -67,7 +67,7 @@ public:
   // evaluation of a large violated-check term during trace building.
   void assumeTrue(const encode::Term &e) {
     if (!terms.constant(e))
-      values.insert_or_assign(e.id(), llvm::APInt(1, 1));
+      values[e.id()] = &storage.emplace_back(1, 1);
   }
 
   // Whether the model reaches a step with this guard.
@@ -79,7 +79,9 @@ public:
 private:
   camada::SMTSolver &s;
   encode::Terms &terms;
-  std::unordered_map<const void *, std::optional<llvm::APInt>> values; // by Term id
+  // Callers retain value pointers across subsequent queries.
+  std::deque<llvm::APInt> storage;
+  llvm::DenseMap<const void *, const llvm::APInt *> values;
 };
 
 } // namespace vereda::solver

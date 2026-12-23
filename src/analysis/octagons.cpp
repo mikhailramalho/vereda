@@ -223,6 +223,7 @@ struct State {
     bool operator==(const Row &) const = default;
   };
   DenseMap<Key, Row> pairs;
+  DenseMap<V, SmallDenseSet<V, 4>> adjacent;
 
   static Key key(V x, V y, bool plus) {
     if (std::less<V>{}(y, x))
@@ -232,10 +233,14 @@ struct State {
 
   void store(V x, V y, bool plus, Fact f) {
     Key k = key(x, y, plus);
+    adjacent[x].insert(y);
+    adjacent[y].insert(x);
     pairs.insert_or_assign(k, Row{std::move(f), x != std::get<0>(k)});
   }
 
-  bool operator==(const State &) const = default;
+  bool operator==(const State &other) const {
+    return keys == other.keys && scalar == other.scalar && pairs == other.pairs;
+  }
 
   Fact get(V x) const {
     if (auto *c = dyn_cast<ConstantInt>(x))
@@ -274,26 +279,29 @@ struct State {
   void forget(V x) {
     if (!scalar.erase(x))
       return;
-    // Both endpoints of every row are live dimensions. Include x itself
-    // until the row is gone, so a self relation is removed too.
-    if (!pairs.empty())
-      for (V v : keys) {
+    if (auto it = adjacent.find(x); it != adjacent.end()) {
+      auto neighbors = std::move(it->second);
+      adjacent.erase(it);
+      for (V v : neighbors) {
         pairs.erase(key(x, v, false));
         pairs.erase(key(x, v, true));
+        if (v != x) {
+          auto peer = adjacent.find(v);
+          peer->second.erase(x);
+          if (peer->second.empty())
+            adjacent.erase(peer);
+        }
       }
+    }
     llvm::erase(keys, x);
   }
 
-  void bind(V x, Fact f, function_ref<Fact(V, bool)> projection) {
-    SmallVector<std::tuple<V, bool, Fact>> row;
-    for (const auto &[v, r] : scalar)
-      if (x != v && bits(v) == bits(x))
-        for (bool plus : {false, true})
-          row.emplace_back(v, plus, projection(v, plus));
-    forget(x);
-    add(x, f);
-    for (auto &[v, plus, p] : row)
-      put(x, v, plus, p);
+  // Include the implicit zero difference of a dimension with itself.
+  void neighbors(V x, SmallSetVector<V, 8> &out) const {
+    if (scalar.contains(x))
+      out.insert(x);
+    if (auto it = adjacent.find(x); it != adjacent.end())
+      out.insert(it->second.begin(), it->second.end());
   }
 
   void add(V x, Fact f) {
@@ -306,7 +314,9 @@ struct State {
       return;
     forget(x);
     add(x, get(y));
-    for (V v : keys)
+    SmallSetVector<V, 8> peers;
+    neighbors(y, peers);
+    for (V v : peers)
       if (v != x && bits(v) == bits(x))
         for (bool plus : {false, true})
           if (related(y, v, plus))
@@ -316,11 +326,26 @@ struct State {
   void binary(V x, V a, V b, bool sum) {
     // Associativity in Z/2^w lets either operand carry a relation.
     // For x = a-b, x +/- v = (a +/- v) - b = a - (b -/+ v).
-    bind(x, pair(a, b, sum), [&](V v, bool plus) {
-      return pair(a, v, plus)
-          .combine(get(b), sum)
-          .meet(get(a).combine(pair(b, v, plus == sum), sum));
-    });
+    Fact left = get(a), right = get(b);
+    Fact result = pair(a, b, sum);
+    SmallSetVector<V, 8> peers;
+    // With unit strides both groupings give the independent wrapped arc
+    // for unrelated dimensions. Other strides can round intermediate arcs.
+    if (left.stride == 1 && right.stride == 1) {
+      neighbors(a, peers);
+      neighbors(b, peers);
+    } else
+      peers.insert(keys.begin(), keys.end());
+    SmallVector<std::tuple<V, bool, Fact>> row;
+    for (V v : peers)
+      if (v != x && bits(v) == bits(x))
+        for (bool plus : {false, true})
+          row.emplace_back(v, plus, pair(a, v, plus).combine(right, sum)
+              .meet(left.combine(pair(b, v, plus == sum), sum)));
+    forget(x);
+    add(x, result);
+    for (auto &[v, plus, p] : row)
+      put(x, v, plus, p);
   }
 
   // Project away the dead dimensions and substitute all phis together.
@@ -422,11 +447,13 @@ struct State {
       scalar.insert_or_assign(x, now);
       // Without a stored relation the independent product already
       // allows every value of y with every remaining value of x.
-      if (pairs.empty())
+      auto it = adjacent.find(x);
+      if (it == adjacent.end())
         return true;
-      for (auto &[y, f] : scalar) {
-        if (x == y || (!related(x, y, false) && !related(x, y, true)))
+      for (V y : it->second) {
+        if (x == y)
           continue;
+        Fact &f = scalar.find(y)->second;
         f = f.meet(pair(y, x, false).combine(now, true));
         f = f.meet(pair(y, x, true).combine(now, false));
       }
@@ -646,6 +673,10 @@ private:
           if (auto *cmp = dyn_cast<ICmpInst>(u))
             todo.push_back(cmp->getOperand(cmp->getOperand(0) == v));
     }
+    SmallVector<V> externalCells;
+    for (const auto &g : entry.getParent()->globals())
+      if ((!g.hasInitializer() || g.isExternallyInitialized()) && cells.contains(&g))
+        externalCells.push_back(&g);
     // A callee state includes precisely its transitive scalar footprint.
     // Include opaque writes to cells without a program-owned definition. Joins
     // in an unrelated function need no copy of this Cartesian product.
@@ -655,17 +686,18 @@ private:
       if (pos == plans.end())
         continue;
       Plan &plan = pos->second;
+      bool clobbered = false;
       plan.relevant =
           any_of(slice.sites[f], [&](auto *call) { return needed.contains(call); });
       for (auto &i : instructions(f)) {
         plan.relevant |= needed.contains(&i);
         if (auto *call = dyn_cast<CallBase>(&i)) {
           auto *callee = ir::calledFunction(*call);
-          if ((!callee || callee->isDeclaration()) && !endsPath(*call) &&
-              mayClobber(*call))
-            for (auto &g : entry.getParent()->globals())
-              if ((!g.hasInitializer() || g.isExternallyInitialized()) && cells.contains(&g))
-                plan.used.insert(&g);
+          if (!clobbered && (!callee || callee->isDeclaration()) && !endsPath(*call) &&
+              mayClobber(*call)) {
+            plan.used.insert(externalCells.begin(), externalCells.end());
+            clobbered = true;
+          }
         }
         for (V v : i.operands())
           if (isa<GlobalVariable>(v) && cells.contains(v))

@@ -73,6 +73,18 @@ int main() {
     }
   };
 
+  // Include both signed minima and the boundary where no width is saved.
+  for (unsigned w : {1u, 3u, 5u, 8u}) {
+    Term a = t.symbol("signed_l" + std::to_string(w), s.mkBVSort(w));
+    Term b = t.symbol("signed_r" + std::to_string(w), s.mkBVSort(w + 1));
+    for (unsigned n : {2 * w + 1, 32u, 64u}) {
+      Term x = t.sext(a, n - w), y = t.sext(b, n - w - 1);
+      auto native = s.mkBVMul(t.solverTerm(x), t.solverTerm(y));
+      auto same = s.mkEqual(t.solverTerm(t.mul(x, y)), native);
+      assert(s.checkSatAssuming({s.mkNot(same)}) == camada::CheckResult::UNSAT);
+    }
+  }
+
   // The product contains a copy at bit zero and another at bit k.
   // Check truncation, gaps and overlap against the solver's multiplier.
   for (unsigned w : {3u, 8u, 17u, 64u, 129u}) {

@@ -12,6 +12,7 @@
 #include "encode/terms.h"
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <optional>
 #include <utility>
 
@@ -79,6 +80,11 @@ public:
   // differ, skipping subtrees a and b share.
   template <class F> static void diff(const Trie &a, const Trie &b, F &&f) {
     diffNodes(a.root.get(), b.root.get(), f);
+  }
+  // As diff, but stop visiting an object once skip(object) becomes true.
+  template <class Skip, class F>
+  static void diffPruned(const Trie &a, const Trie &b, Skip skip, F &&f) {
+    diffNodes(a.root.get(), b.root.get(), f, skip);
   }
   // f(key, a's cell, b's cell or null) for each key of a whose cell b lacks
   // or holds otherwise, without visiting the keys only b has: a cost in what
@@ -295,16 +301,24 @@ private:
     eachObject(asBranch(n)->right.get(), f);
   }
 
-  template <class F> static void each(const Node *n, F &&f) {
-    if (!n)
+  template <class Skip> static bool pruned(const Node *n, const Skip &skip) {
+    if constexpr (std::is_same_v<Skip, std::nullptr_t>)
+      return false;
+    else
+      return n && (!n->isBranch() || n->bitPos < 64) && skip(n->prefixHi);
+  }
+
+  template <class F, class Skip = std::nullptr_t>
+  static void each(const Node *n, F &&f, const Skip &skip = nullptr) {
+    if (!n || pruned(n, skip))
       return;
     if (!n->isBranch()) {
       f(unpack(n->prefix()), asLeaf(n)->cell);
       return;
     }
     const Branch *b = asBranch(n);
-    each(b->left.get(), f);
-    each(b->right.get(), f);
+    each(b->left.get(), f, skip);
+    each(b->right.get(), f, skip);
   }
   template <class F> static void range(const Node *n, U lo, U hi, F &&f) {
     if (!n || last(n) < lo || n->prefix() > hi)
@@ -330,16 +344,20 @@ private:
   }
 
   // Both false: only a's keys (diffLeft).
-  template <class F, bool Both = true>
-  static void diffNodes(const Node *a, const Node *b, F &&f) {
+  template <class F, bool Both = true, class Skip = std::nullptr_t>
+  static void diffNodes(const Node *a, const Node *b, F &&f, const Skip &skip = nullptr) {
+    if (pruned(a, skip))
+      a = nullptr;
+    if (pruned(b, skip))
+      b = nullptr;
     if (a == b)
       return;
     auto onlyA = [&](const Node *n) {
-      each(n, [&](Key k, const C &c) { f(k, &c, nullptr); });
+      each(n, [&](Key k, const C &c) { f(k, &c, nullptr); }, skip);
     };
     auto onlyB = [&](const Node *n) {
       if constexpr (Both)
-        each(n, [&](Key k, const C &c) { f(k, nullptr, &c); });
+        each(n, [&](Key k, const C &c) { f(k, nullptr, &c); }, skip);
     };
     if constexpr (!Both)
       if (a && !a->isBranch()) { // one key of a: look it up in b
@@ -365,8 +383,8 @@ private:
           f(kt, &c, nullptr);
         else
           f(kt, nullptr, &c);
-      });
-      if (!other || !(*other == l->cell)) {
+      }, skip);
+      if (!pruned(l, skip) && (!other || !(*other == l->cell))) {
         if (l == a)
           f(k, &l->cell, other);
         else if (Both || other)
@@ -376,22 +394,22 @@ private:
     }
     const Branch *ba = asBranch(a), *bb = asBranch(b);
     if (ba->bitPos == bb->bitPos && ba->prefix() == bb->prefix()) {
-      diffNodes<F, Both>(ba->left.get(), bb->left.get(), f);
-      diffNodes<F, Both>(ba->right.get(), bb->right.get(), f);
+      diffNodes<F, Both>(ba->left.get(), bb->left.get(), f, skip);
+      diffNodes<F, Both>(ba->right.get(), bb->right.get(), f, skip);
     } else if (ba->bitPos > bb->bitPos && inside(bb->prefix(), ba)) { // b within one side of a
       if (bb->prefix() & ba->bit()) {
         onlyA(ba->left.get());
-        diffNodes<F, Both>(ba->right.get(), bb, f);
+        diffNodes<F, Both>(ba->right.get(), bb, f, skip);
       } else {
-        diffNodes<F, Both>(ba->left.get(), bb, f);
+        diffNodes<F, Both>(ba->left.get(), bb, f, skip);
         onlyA(ba->right.get());
       }
     } else if (bb->bitPos > ba->bitPos && inside(ba->prefix(), bb)) {
       if (ba->prefix() & bb->bit()) {
         onlyB(bb->left.get());
-        diffNodes<F, Both>(ba, bb->right.get(), f);
+        diffNodes<F, Both>(ba, bb->right.get(), f, skip);
       } else {
-        diffNodes<F, Both>(ba, bb->left.get(), f);
+        diffNodes<F, Both>(ba, bb->left.get(), f, skip);
         onlyB(bb->right.get());
       }
     } else {

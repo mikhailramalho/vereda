@@ -117,6 +117,10 @@ struct State {
     auto allowed = ConstantRange::makeAllowedICmpRegion(
         pred, ConstantRange(c->getValue()));
     auto narrowed = source.range(c->getBitWidth()).intersectWith(allowed);
+    return propagate(v, source, narrowed);
+  }
+
+  bool propagate(Value *v, Fact source, const ConstantRange &narrowed) {
     if (narrowed.isEmptySet())
       return false;
     auto restrict = [&](Fact &f) {
@@ -124,7 +128,7 @@ struct State {
         return;
       auto shifted = narrowed.add(
           ConstantRange(f.offset->getValue() - source.offset->getValue()));
-      auto range = f.range(c->getBitWidth()).intersectWith(shifted);
+      auto range = f.range(narrowed.getBitWidth()).intersectWith(shifted);
       auto next = Fact::from(v->getContext(), range);
       if (!next.constant()) {
         next.input = f.input;
@@ -438,6 +442,11 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   std::map<Value *, SmallVector<APInt, 8>> cuts;
   for (Function &f : m)
     for (BasicBlock &bb : f)
+      for (PHINode &phi : bb.phis())
+        if (counter(&phi))
+          counters.insert(&phi);
+  for (Function &f : m)
+    for (BasicBlock &bb : f)
       for (Instruction &inst : bb)
         if (auto *cmp = dyn_cast<ICmpInst>(&inst)) {
           Value *value = cmp->getOperand(0);
@@ -453,7 +462,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
             if (scalar(g, load->getType()) && counters.contains(g))
               cell = g;
-          } else if (isa<PHINode>(value) && counter(value))
+          } else if (isa<PHINode>(value) && counters.contains(value))
             cell = value;
           if (!c || !cell)
             continue;
@@ -559,7 +568,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         Numbers numbers;
         auto project = [&](Values &facts, bool current) {
           for (auto &[v, f] : facts) {
-            if (proposals && current && (counters.contains(v) || (isa<PHINode>(v) && counter(v))) &&
+            if (proposals && current && counters.contains(v) &&
                 !isa_and_nonnull<CallInst>(f.input)) {
               numbers.emplace(v, f);
               f = {};
@@ -647,11 +656,17 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             if (!other.assume(v, item.getCaseValue(), ICmpInst::ICMP_EQ))
               pending.pop_back();
           }
-          bool feasible = true;
-          for (auto item : sw->cases())
-            feasible &= s.assume(v, item.getCaseValue(), ICmpInst::ICMP_NE);
-          if (!feasible)
-            break;
+          // Apply exclusions in case order. Only the final default
+          // range needs to reach equivalent copies in saved frames.
+          if (sw->getNumCases() && isa<Instruction, Argument>(v)) {
+            Fact source = s.read(v);
+            auto range = source.range(v->getType()->getIntegerBitWidth());
+            for (auto item : sw->cases())
+              range = range.intersectWith(ConstantRange::makeAllowedICmpRegion(
+                  ICmpInst::ICMP_NE, ConstantRange(item.getCaseValue()->getValue())));
+            if (!s.propagate(v, source, range))
+              break;
+          }
           take(sw->getDefaultDest());
         }
         continue;

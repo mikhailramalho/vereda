@@ -127,6 +127,7 @@ struct FunctionAnalysis {
   TargetLibraryInfo tli;
   ScalarEvolution se;
   std::map<Bindings, std::vector<GlobalStep>> summaries;
+  DenseMap<BasicBlock *, unsigned> order;
 
   explicit FunctionAnalysis(Function &f)
       : dt(f), li(dt), ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii),
@@ -137,6 +138,7 @@ struct Analyses {
   std::map<Function *, FunctionAnalysis> functions;
   SmallPtrSet<Function *, 8> active;
   unsigned cycles = 0;
+  DenseMap<Function *, DenseMap<GlobalVariable *, Value *>> initializers;
 
   FunctionAnalysis &get(Function &f) { return functions.try_emplace(&f, f).first->second; }
 };
@@ -168,70 +170,85 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
   const DataLayout &dl = f.getDataLayout();
   DenseMap<GlobalVariable *, unsigned> stores;
   std::vector<GlobalStep> out;
-  for (Instruction &i : instructions(f)) {
-    if (scope && !scope->contains(&i))
-      continue;
-    if (auto *store = dyn_cast<StoreInst>(&i)) {
-      auto [g, offset] = address(store->getPointerOperand(), dl, bindings);
-      SmallVector<GlobalVariable *, 2> alternatives;
-      if (!g && isa<BinaryOperator>(store->getValueOperand()) &&
-          store->getValueOperand()->getType()->isIntegerTy()) {
-        alternatives = targets(graph, store->getPointerOperand(), store->getValueOperand()->getType());
-        if (!alternatives.empty()) {
-          g = alternatives.pop_back_val();
-          offset = 0;
+  // Keep function order for composed proposals. Only blocks in scope
+  // can contribute an effect to an outer loop.
+  SmallVector<BasicBlock *, 16> blocks;
+  if (scope) {
+    blocks.append(scope->block_begin(), scope->block_end());
+    if (info.order.empty())
+      for (BasicBlock &bb : f)
+        info.order.try_emplace(&bb, info.order.size());
+    llvm::sort(blocks, [&](auto *a, auto *b) {
+      return info.order.lookup(a) < info.order.lookup(b);
+    });
+  } else {
+    for (BasicBlock &bb : f)
+      blocks.push_back(&bb);
+  }
+  for (auto *bb : blocks) {
+    for (Instruction &i : *bb) {
+      if (auto *store = dyn_cast<StoreInst>(&i)) {
+        auto [g, offset] = address(store->getPointerOperand(), dl, bindings);
+        SmallVector<GlobalVariable *, 2> alternatives;
+        if (!g && isa<BinaryOperator>(store->getValueOperand()) &&
+            store->getValueOperand()->getType()->isIntegerTy()) {
+          alternatives = targets(graph, store->getPointerOperand(), store->getValueOperand()->getType());
+          if (!alternatives.empty()) {
+            g = alternatives.pop_back_val();
+            offset = 0;
+          }
         }
-      }
-      if (!g || !g->getValueType()->isIntegerTy())
-        continue;
-      ++stores[g];
-      if (!store->getValueOperand()->getType()->isIntegerTy())
-        continue;
-      auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
-      if (!add || add->getOpcode() != Instruction::Add || store->isVolatile() || store->isAtomic())
-        continue;
-      auto *load = dyn_cast<LoadInst>(add->getOperand(0));
-      auto *constant = dyn_cast<ConstantInt>(add->getOperand(1));
-      if (!load || !constant) {
-        load = dyn_cast<LoadInst>(add->getOperand(1));
-        constant = dyn_cast<ConstantInt>(add->getOperand(0));
-      }
-      if (!load || !constant || load->isVolatile() || load->isAtomic() ||
-          (load->getPointerOperand() != store->getPointerOperand() &&
-           address(load->getPointerOperand(), dl, bindings) != Address(g, offset)))
-        continue;
-      unsigned w = g->getValueType()->getIntegerBitWidth();
-      unsigned bits = constant->getBitWidth();
-      if (bits > w || offset > (w - bits) / 8 ||
-          (bits != w && (bits % 8 || w % 8)))
-        continue;
-      // Adding d to bits [lo, lo+bits) adds d*2^lo to the cell modulo
-      // 2^(lo+bits). A carry out of the slice never reaches higher bytes.
-      unsigned lo = dl.isLittleEndian() ? offset * 8 : w - bits - offset * 8;
-      GlobalStep effect{g, constant->getValue().zextOrTrunc(w) << lo};
-      effect.discard = w - bits - lo;
-      effect.others = std::move(alternatives);
-      effect.repeat(i, scope, li, dt, se);
-      out.push_back(std::move(effect));
-    } else if (auto *call = dyn_cast<CallBase>(&i)) {
-      Function *callee = ir::calledFunction(*call);
-      if (!callee || callee->isDeclaration())
-        continue;
-      Bindings actuals;
-      for (Argument &arg : callee->args()) {
-        if (!arg.getType()->isPointerTy() || arg.getArgNo() >= call->arg_size())
+        if (!g || !g->getValueType()->isIntegerTy())
           continue;
-        Value *actual = call->getArgOperand(arg.getArgNo());
-        if (actual->getType()->isPointerTy())
-          actuals[&arg] = address(actual, dl, bindings);
-      }
-      for (auto effect : globalSteps(*callee, nullptr, graph, cache, actuals)) {
-        stores[effect.global] += effect.valid ? 1 : 2;
-        if (auto *arg = dyn_cast_or_null<Argument>(effect.trip);
-            arg && arg->getParent() == callee)
-          effect.trip = ir::calledArgument(*call, *arg);
+        ++stores[g];
+        if (!store->getValueOperand()->getType()->isIntegerTy())
+          continue;
+        auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
+        if (!add || add->getOpcode() != Instruction::Add || store->isVolatile() || store->isAtomic())
+          continue;
+        auto *load = dyn_cast<LoadInst>(add->getOperand(0));
+        auto *constant = dyn_cast<ConstantInt>(add->getOperand(1));
+        if (!load || !constant) {
+          load = dyn_cast<LoadInst>(add->getOperand(1));
+          constant = dyn_cast<ConstantInt>(add->getOperand(0));
+        }
+        if (!load || !constant || load->isVolatile() || load->isAtomic() ||
+            (load->getPointerOperand() != store->getPointerOperand() &&
+             address(load->getPointerOperand(), dl, bindings) != Address(g, offset)))
+          continue;
+        unsigned w = g->getValueType()->getIntegerBitWidth();
+        unsigned bits = constant->getBitWidth();
+        if (bits > w || offset > (w - bits) / 8 ||
+            (bits != w && (bits % 8 || w % 8)))
+          continue;
+        // Adding d to bits [lo, lo+bits) adds d*2^lo to the cell modulo
+        // 2^(lo+bits). A carry out of the slice never reaches higher bytes.
+        unsigned lo = dl.isLittleEndian() ? offset * 8 : w - bits - offset * 8;
+        GlobalStep effect{g, constant->getValue().zextOrTrunc(w) << lo};
+        effect.discard = w - bits - lo;
+        effect.others = std::move(alternatives);
         effect.repeat(i, scope, li, dt, se);
         out.push_back(std::move(effect));
+      } else if (auto *call = dyn_cast<CallBase>(&i)) {
+        Function *callee = ir::calledFunction(*call);
+        if (!callee || callee->isDeclaration())
+          continue;
+        Bindings actuals;
+        for (Argument &arg : callee->args()) {
+          if (!arg.getType()->isPointerTy() || arg.getArgNo() >= call->arg_size())
+            continue;
+          Value *actual = call->getArgOperand(arg.getArgNo());
+          if (actual->getType()->isPointerTy())
+            actuals[&arg] = address(actual, dl, bindings);
+        }
+        for (auto effect : globalSteps(*callee, nullptr, graph, cache, actuals)) {
+          stores[effect.global] += effect.valid ? 1 : 2;
+          if (auto *arg = dyn_cast_or_null<Argument>(effect.trip);
+              arg && arg->getParent() == callee)
+            effect.trip = ir::calledArgument(*call, *arg);
+          effect.repeat(i, scope, li, dt, se);
+          out.push_back(std::move(effect));
+        }
       }
     }
   }
@@ -744,23 +761,25 @@ static void correlatedSteps(std::vector<Candidate> &out, Loop &loop,
 
 // Resolve an initializer's store in the calling frame. Other stores or
 // paths that bypass the assignment are handled by the entry check.
-static Value *storedByCall(CallBase &call, GlobalVariable *global) {
+static Value *storedByCall(CallBase &call, GlobalVariable *global, Analyses &cache) {
   Function *callee = ir::calledFunction(call);
   if (!callee || callee->isDeclaration())
     return nullptr;
-  for (Instruction &i : instructions(*callee)) {
-    auto *store = dyn_cast<StoreInst>(&i);
-    if (!store || store->getPointerOperand()->stripPointerCasts() != global)
-      continue;
-    Value *value = store->getValueOperand();
-    if (value->getType() != global->getValueType())
-      continue;
-    if (auto *arg = dyn_cast<Argument>(value))
-      return ir::calledArgument(call, *arg);
-    if (isa<ConstantInt>(value))
-      return value;
-  }
-  return nullptr;
+  auto [it, fresh] = cache.initializers.try_emplace(callee);
+  if (fresh)
+    for (Instruction &i : instructions(*callee)) {
+      auto *store = dyn_cast<StoreInst>(&i);
+      if (!store)
+        continue;
+      auto *g = dyn_cast<GlobalVariable>(store->getPointerOperand()->stripPointerCasts());
+      auto *value = store->getValueOperand();
+      if (g && value->getType() == g->getValueType() && isa<Argument, ConstantInt>(value))
+        it->second.try_emplace(g, value);
+    }
+  Value *value = it->second.lookup(global);
+  if (auto *arg = dyn_cast_or_null<Argument>(value))
+    return ir::calledArgument(call, *arg);
+  return value;
 }
 
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
@@ -773,6 +792,21 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
   auto &li = info.li;
   auto &se = info.se;
   std::vector<Candidate> out;
+  DenseMap<GlobalVariable *, SmallVector<Instruction *, 4>> accesses;
+  SmallVector<CallBase *, 8> calls;
+  if (additional && !li.empty())
+    for (Instruction &i : instructions(f)) {
+      Value *ptr = nullptr;
+      if (auto *load = dyn_cast<LoadInst>(&i))
+        ptr = load->getPointerOperand();
+      else if (auto *store = dyn_cast<StoreInst>(&i))
+        ptr = store->getPointerOperand();
+      else if (auto *call = dyn_cast<CallBase>(&i))
+        calls.push_back(call);
+      if (ptr)
+        if (auto *g = dyn_cast<GlobalVariable>(ptr->stripPointerCasts()))
+          accesses[g].push_back(&i);
+    }
   Andersen local(f);
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional) {
@@ -866,26 +900,22 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
       LoadInst *snapshot = nullptr;
       CallBase *initializer = nullptr;
       Value *assigned = nullptr;
-      for (Instruction &i : instructions(f)) {
-        if (auto *call = dyn_cast<CallBase>(&i);
-            call && dt.dominates(call, &l->getHeader()->front()) &&
+      for (auto *call : calls)
+        if (dt.dominates(call, &l->getHeader()->front()) &&
             (!initializer || dt.dominates(initializer, call)))
-          if (Value *v = storedByCall(*call, effect.global)) {
+          if (Value *v = storedByCall(*call, effect.global, cache)) {
             initializer = call;
             assigned = v;
           }
-        if (auto *load = dyn_cast<LoadInst>(&i);
-            load && load->getPointerOperand()->stripPointerCasts() == effect.global &&
-            load->getType() == effect.global->getValueType() &&
-            dt.dominates(load, &l->getHeader()->front()) &&
-            (!snapshot || dt.dominates(snapshot, load)))
-          snapshot = load;
-        auto *store = dyn_cast<StoreInst>(&i);
-        if (!store || store->getPointerOperand()->stripPointerCasts() != effect.global ||
-            !dt.dominates(store, &l->getHeader()->front()))
+      for (auto *access : accesses[effect.global]) {
+        if (!dt.dominates(access, &l->getHeader()->front()))
           continue;
-        if (!latest || dt.dominates(latest, store))
-          latest = store;
+        if (auto *load = dyn_cast<LoadInst>(access)) {
+          if (load->getType() == effect.global->getValueType() &&
+              (!snapshot || dt.dominates(snapshot, load)))
+            snapshot = load;
+        } else if (!latest || dt.dominates(latest, access))
+          latest = cast<StoreInst>(access);
       }
       if (latest)
         start = latest->getValueOperand()->getType() == effect.global->getValueType()
