@@ -12,15 +12,14 @@
 #include <set>
 using namespace llvm;
 namespace vereda::analysis {
-bool sequentializeThreads(Function &entry, bool memorySafety) {
+static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   Module &m = *entry.getParent();
   if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
       m.getNamedGlobal("llvm.global_dtors")) return false;
   // A sequential invocation cannot stand for a distinct TLS instance.
   for (const auto &g : m.globals())
     if (g.isThreadLocal() && !g.use_empty()) return false;
-  PointsTo pt(entry);
-  if (!pt.valid() || !entry.getReturnType()->isIntegerTy())
+  if (!entry.getReturnType()->isIntegerTy())
     return false;
   SmallVector<Function *> functions{&entry};
   SmallPtrSet<Function *, 16> seen;
@@ -99,6 +98,9 @@ bool sequentializeThreads(Function &entry, bool memorySafety) {
     }
   }
   if (creates.empty()) return false;
+  if (inspectOnly) return true;
+  PointsTo pt(entry);
+  if (!pt.valid()) return false;
   // PointsTo::escaped denotes escape to opaque code, not publication to
   // another thread. Only an address rooted directly in this invocation's
   // own alloca is private. Indirect stack accesses (including checks whose
@@ -283,5 +285,13 @@ bool sequentializeThreads(Function &entry, bool memorySafety) {
     c->eraseFromParent();
   }
   return true;
+}
+
+bool maySequentializeThreads(Function &entry, bool memorySafety) {
+  return run(entry, memorySafety, true);
+}
+
+bool sequentializeThreads(Function &entry, bool memorySafety) {
+  return run(entry, memorySafety, false);
 }
 } // namespace vereda::analysis
