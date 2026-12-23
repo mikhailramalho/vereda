@@ -524,6 +524,8 @@ void Memory::ensureLayout(uint64_t id) {
   if (id == 0 || id >= objects.size() || objects[id].laidOut)
     return;
   Object &o = objects[id];
+  if (auto log = layoutJournal.lock())
+    log->placed.push_back(id);
   o.laidOut = true;
   place(o);
   if (allBaseRows)
@@ -532,6 +534,8 @@ void Memory::ensureLayout(uint64_t id) {
 
 void Memory::pinBase(uint64_t id) {
   if (baseRows.insert(id).second) {
+    if (auto log = layoutJournal.lock())
+      log->bases.push_back(id);
     Term b = id == uint32_t(GarbageProvenance) ? objects[0].base : objects[id].base;
     Term k = t.bv(id, ObjBits);
     t.addConstraint(t.eq(t.select(bases, k), b));
@@ -541,6 +545,8 @@ void Memory::pinBase(uint64_t id) {
 
 void Memory::pinSize(uint64_t id) {
   if (sizeRows.insert(id).second) {
+    if (auto log = layoutJournal.lock())
+      log->sizes.push_back(id);
     Term sz = objects[id].size;
     Term k = t.bv(id, ObjBits);
     t.addConstraint(t.eq(t.select(sizes, k), sz));
@@ -668,11 +674,25 @@ Term Memory::size(Term obj) {
   auto row = [this](Term o) {
     if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
       return objects[id->getZExtValue()].size;
+    // Borrow a cached candidate list only until we have decided whether a
+    // uniform size folds this read. Publishing a complete table makes any
+    // remaining candidates irrelevant as soon as uniformity fails.
     bool unknown = false;
-    auto ids = candidates(o, true, &unknown);
+    SmallVector<uint64_t, 4> collected;
+    ArrayRef<uint64_t> ids;
+    auto cached = pointerCandidates[true].find(o.id());
+    if (cached != pointerCandidates[true].end()) {
+      ids = cached->second.ids;
+      unknown = cached->second.fromMemory;
+    } else {
+      collected = candidates(o, true, &unknown);
+      ids = collected;
+    }
     Term commonSize;
     bool uniform = !unknown && !ids.empty();
     for (uint64_t id : ids) {
+      if (allSizeRows && !uniform)
+        return t.select(sizes, o);
       if (id >= objects.size()) {
         uniform = false;
         if (!provenanceTag(id))
@@ -693,9 +713,10 @@ Term Memory::size(Term obj) {
       for (unsigned id = 0; id < objects.size(); ++id)
         pinSize(id);
     }
-    for (uint64_t id : ids)
-      if (id < objects.size())
-        pinSize(id);
+    if (!allSizeRows)
+      for (uint64_t id : ids)
+        if (id < objects.size())
+          pinSize(id);
     return t.select(sizes, o);
   };
   // Constant leaves fold equal sizes. A single unknown leaf keeps the
@@ -861,17 +882,18 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
 }
 
 Memory::LayoutMark Memory::markLayout() const {
-  LayoutMark mark{end, lowEnd, firstHigh, emptyHigh, bases, sizes,
-                  *freeOrder, orderInitialized, flexibleOrder, reserveLastPage,
-                  baseRows, allBaseRows, sizeRows, allSizeRows, {}};
-  for (const Object &o : objects)
-    mark.laidOut.push_back(o.laidOut);
-  return mark;
+  auto log = layoutJournal.lock();
+  if (!log)
+    layoutJournal = log = std::make_shared<LayoutJournal>();
+  return {end, lowEnd, firstHigh, emptyHigh, bases, sizes,
+          *freeOrder, orderInitialized, flexibleOrder, reserveLastPage,
+          allBaseRows, allSizeRows, log, objects.size(),
+          log->bases.size(), log->sizes.size(), log->placed.size()};
 }
 
 void Memory::rollbackLayout(LayoutMark mark) {
   addressScans.clear();
-  assert(objects.size() == mark.laidOut.size());
+  assert(objects.size() == mark.objects);
   end = mark.end;
   lowEnd = mark.lowEnd;
   firstHigh = mark.firstHigh;
@@ -892,12 +914,23 @@ void Memory::rollbackLayout(LayoutMark mark) {
   }
   bases = mark.bases;
   sizes = mark.sizes;
-  baseRows = std::move(mark.baseRows);
+  // rollbackObjects already dropped new allocations. Rows and placements
+  // published for older objects need to be undone as well.
+  auto undo = [](auto &changes, size_t count, auto remove) {
+    assert(changes.size() >= count);
+    while (changes.size() > count) {
+      remove(changes.back());
+      changes.pop_back();
+    }
+  };
+  undo(mark.journal->bases, mark.baseCount, [&](uint64_t id) { baseRows.erase(id); });
+  undo(mark.journal->sizes, mark.sizeCount, [&](uint64_t id) { sizeRows.erase(id); });
+  undo(mark.journal->placed, mark.placedCount, [&](uint64_t id) {
+    if (id < objects.size())
+      objects[id].laidOut = false;
+  });
   allBaseRows = mark.allBaseRows;
-  sizeRows = std::move(mark.sizeRows);
   allSizeRows = mark.allSizeRows;
-  for (size_t i = 0; i < objects.size(); ++i)
-    objects[i].laidOut = mark.laidOut[i];
   nullEq.clear();
   garbageOf.clear();
 }
@@ -2393,16 +2426,14 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   }
   // Inactive stack sources are discarded below, irrespective of their
   // bytes. Avoid traversing those bytes when constructing the graph.
-  llvm::DenseSet<uint64_t> sources;
-  st.known.forObjects([&](uint64_t o) {
+  auto includeSource = [&](uint64_t o) {
     uint64_t owner = fieldOwners.count(o) ? fieldOwners.lookup(o) : o;
-    if (owner >= objects.size() || objects[owner].kind != Kind::Stack ||
-        stackActive.contains(owner))
-      sources.insert(o);
-  });
+    return owner >= objects.size() || objects[owner].kind != Kind::Stack ||
+           stackActive.contains(owner);
+  };
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
-    to = pointers(st, true, true, &sources);
+    to = pointers(st, true, true, includeSource);
   } catch (const Unsupported &) {
     return false;
   }
@@ -6362,7 +6393,7 @@ llvm::DenseSet<const void *> Memory::overwritten(const Term &arrays) {
 llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const State &st,
                                                                          bool integers,
                                                                          bool exact,
-                                                                         const llvm::DenseSet<uint64_t> *sources,
+                                                                         llvm::function_ref<bool(uint64_t)> includeSource,
                                                                          llvm::DenseMap<uint64_t, uint64_t> *prefixes) {
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   Term intProv = t.bv(IntProvenance, ObjBits);
@@ -6451,14 +6482,19 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
         added.insert({k.first, c.prov.id()}).second)
       add(k.first, c.prov);
   };
-  if (sources) {
+  if (includeSource) {
     CellMap::diff(leakKnown, st.known,
                   [&](Key k, const State::Cell *before, const State::Cell *after) {
       if (!before || !after || before->prov != after->prov)
         leakKnownProvenance.erase(k.first);
     });
     leakKnown = st.known;
-    for (uint64_t o : *sources) {
+    llvm::DenseSet<uint64_t> sources;
+    st.known.forObjects([&](uint64_t o) {
+      if (includeSource(o))
+        sources.insert(o);
+    });
+    for (uint64_t o : sources) {
       auto [it, inserted] = leakKnownProvenance.try_emplace(o);
       if (inserted) {
         llvm::DenseSet<const void *> seen;
@@ -6892,7 +6928,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     emitBag(o, bag);
 
   st.separate.forEach([&](Key k, const State::Cell &c) {
-    if (shifts.count(k.first))
+    // Only filter current roots. A historical copy can still reference
+    // the contents of an inactive stack array through summarize().
+    if (shifts.count(k.first) || (includeSource && !includeSource(k.first)))
       return;
     bool byOff = owned.count(k.first) != 0;
     const ArraySummary &sepSum = summarize(
