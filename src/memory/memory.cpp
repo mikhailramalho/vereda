@@ -65,6 +65,7 @@ Memory::Memory(encode::Terms &t, const DataLayout &dl, bool trackInit)
   end = t.bv(FirstPage - 1, ptrBits);
   lowEnd = firstHigh = t.bv(0, ptrBits);
   emptyHigh = t.boolean(true);
+  leakWordsMissed = t.boolean(false);
 }
 
 SMTSortRef Memory::pointerSort() { return s.mkBVSort(ObjBits + ptrBits); }
@@ -2604,6 +2605,14 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     return owner >= objects.size() || objects[owner].kind != Kind::Stack ||
            stackActive.contains(owner);
   };
+  auto live = [&](uint64_t o) {
+    return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
+  };
+  struct Missed {
+    uint64_t source, target;
+    Term where;
+  };
+  SmallVector<Missed, 4> missed;
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
     to = pointers(st, true, true, includeSource);
@@ -2754,12 +2763,15 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           scan(off);
       } else if (!size) {
         // The words cannot be listed. An edge wherever any byte may belong
-        // to an address leaves every leak found real, but proves nothing.
-        leakWordsMissed = true;
+        // to an address leaves every leak found real, but proves nothing
+        // where both blocks are live and no root refers to the target.
         Term any = converted ? summary.lookup(uint32_t(AddressProvenance)) : t.boolean(false);
         for (uint64_t x : targets) {
           Term cond = summary.lookup(x);
-          edges[x] = cond ? t.lor(cond, any) : any;
+          cond = cond ? t.lor(cond, any) : any;
+          edges[x] = cond;
+          if (x != o && !objects[x].libraryHeld)
+            missed.push_back({o, x, t.land(t.land(guard, cond), t.land(live(o), live(x)))});
         }
       } else {
         for (uint64_t off = 0; n <= size->getZExtValue() - off; off += step)
@@ -2767,9 +2779,6 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       }
     }
   }
-  auto live = [&](uint64_t o) {
-    return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
-  };
   // Where something off the heap (a static object, a local when stack is
   // active, a root) points to each heap object, and which heap objects may.
   llvm::DenseMap<uint64_t, Term> rooted;
@@ -2810,6 +2819,17 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     for (uint64_t x : candidates(r))
       if (heap(x))
         root(x, t.eq(object(r), t.bv(x, ObjBits)));
+  }
+  // A block the library holds is itself a root: where its words could not
+  // be listed, the roots of its targets are no certainty either.
+  DenseSet<uint64_t> uncertain;
+  for (const Missed &m : missed)
+    if (objects[m.source].libraryHeld)
+      uncertain.insert(m.target);
+  for (const Missed &m : missed) {
+    Term where = rooted.lookup(m.target);
+    leakWordsMissed = t.lor(leakWordsMissed, where && !uncertain.contains(m.target)
+                                                 ? t.land(m.where, t.lnot(where)) : m.where);
   }
   // A root and a chain of live edges known at this exit certify reachability
   // without any fixpoint variables. Never seed a cycle from its own edges.

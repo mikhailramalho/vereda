@@ -4065,7 +4065,9 @@ public:
   // The arrivals already captured their roots and graph predicates. Build
   // one fixpoint after the walk, and replace it when the bound advances.
   void finishLeaks() {
-    if (mem.leakWordsMissed)
+    if (!t.isFalse(mem.leakWordsMissed) &&
+        (opts.induction || encode::checked(s, s.checkSatAssuming({t.queryTerm(mem.leakWordsMissed)})) !=
+                               camada::CheckResult::UNSAT))
       missed("a heap block of unknown size whose pointers cannot be listed at an exit");
     if (leakGuards.empty())
       return;

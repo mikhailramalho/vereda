@@ -651,8 +651,8 @@
   {
     "name": "leak-words-missed",
     "file": "src/memory/memory.cpp",
-    "anchor": "leakWordsMissed = true;",
-    "replacement": "(void)0;",
+    "anchor": "missed.push_back({o, x,",
+    "replacement": "(void)Missed({o, x,",
     "test": "tests/vereda/leak_bytes_heap_fill_unknown.c",
     "baseline": "UNKNOWN"
   }
