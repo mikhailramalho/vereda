@@ -810,7 +810,6 @@ private:
   struct StructStorage;
   const StructStorage *nonPowerFields(encode::Term p);
   void visitFields(const StructStorage &storage, encode::Term at,
-                   llvm::function_ref<void()> begin,
                    llvm::function_ref<void(encode::Term, encode::Term)> visit);
   // The n bytes from p, and writing bytes there: with len, only those below
   // it, the others keeping their value.
@@ -976,7 +975,8 @@ private:
     bool fromMemory = false;
   };
   // Index-independent results, before expanding the current exposed set.
-  llvm::DenseMap<const void *, CandidateSet> arrayCandidates[2]; // indexed by integers
+  static constexpr size_t CandidateCacheSize = 1u << 16;
+  llvm::DenseMap<const void *, std::shared_ptr<const CandidateSet>> arrayCandidates[2];
   llvm::DenseMap<const void *, CandidateSet> pointerCandidates[2]; // indexed by integers
   llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
   void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
