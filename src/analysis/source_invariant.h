@@ -30,12 +30,25 @@ public:
   const llvm::json::Array *records() const { return value ? value->getAsArray() : nullptr; }
 };
 
+// One immutable export pass with a single set of declaration evidence.
+// The header fixes dominance, scope and the annotation location.
+struct SourceInvariantCache {
+  struct Variable {
+    std::string name;
+    bool isUnsigned;
+    const llvm::DIVariable *declaration;
+  };
+  LoopCache loops;
+  using Key = std::tuple<const llvm::BasicBlock *, const llvm::Value *, unsigned, unsigned>;
+  llvm::DenseMap<Key, std::optional<Variable>> bindings;
+};
+
 // Integer predicates and exact pointer sets over named static objects.
 // No expression when debug information cannot name the header state exactly.
 // Optional Clang JSON evidence records CU paths, source names, linkage and types.
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &candidate, const WitnessDeclarations &declarations = {},
-    const ir::WitnessBits *bits = nullptr, LoopCache *cache = nullptr);
+    const ir::WitnessBits *bits = nullptr, SourceInvariantCache *cache = nullptr);
 
 HeaderRanges witnessInputs(llvm::Loop &loop, const llvm::DominatorTree &dt);
 

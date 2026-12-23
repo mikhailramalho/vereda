@@ -25,11 +25,7 @@ WitnessDeclarations::WitnessDeclarations(StringRef text) {
 namespace {
 enum class NameUse { Integer, Pointer, Object };
 
-struct Variable {
-  std::string name;
-  bool isUnsigned;
-  const DIVariable *declaration;
-};
+using Variable = SourceInvariantCache::Variable;
 
 // LCSSA can leave the source variable's last debug assignment at the old
 // header. A phi whose incoming operands are all identical copies precisely
@@ -235,7 +231,7 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
   return Variable{var->getName().str(), uns, var};
 }
 
-std::optional<Variable> variable(const Value *value, const Candidate &c,
+std::optional<Variable> findVariable(const Value *value, const Candidate &c,
                                  const DILocation *point, unsigned width,
                                  const DominatorTree &dt,
                                  const WitnessDeclarations &declarations, NameUse use = NameUse::Integer) {
@@ -357,8 +353,21 @@ std::optional<Variable> variable(const Value *value, const Candidate &c,
   if (!var)
     if (auto *load = dyn_cast<LoadInst>(value))
       if (auto *cell = stableCell(*load, c.header))
-        return variable(cell, c, point, width, dt, declarations, use);
+        return findVariable(cell, c, point, width, dt, declarations, use);
   return checkedName(var, f, point, width, use);
+}
+
+// Cache failures as well as successful bindings. Candidate proofs often
+// reuse one variable across many ranges and projected expressions.
+std::optional<Variable> variable(const Value *value, const Candidate &c,
+                                 const DILocation *point, unsigned width,
+                                 const DominatorTree &dt, const WitnessDeclarations &declarations,
+                                 SourceInvariantCache &cache, NameUse use = NameUse::Integer) {
+  SourceInvariantCache::Key key{c.header, value, width, unsigned(use)};
+  auto [it, fresh] = cache.bindings.try_emplace(key);
+  if (fresh)
+    it->second = findVariable(value, c, point, width, dt, declarations, use);
+  return it->second;
 }
 
 std::string number(const APInt &x, bool uns) {
@@ -373,12 +382,13 @@ std::string number(const APInt &x, bool uns) {
 
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits,
-    LoopCache *cache) {
+    SourceInvariantCache *cache) {
   if (!c.memoryTerms.empty() || !c.header || c.positiveProduct || c.prefixStore || c.witness)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
-  LoopCache local;
-  auto &[dt, loops] = (cache ? *cache : local).get(f);
+  SourceInvariantCache local;
+  auto &facts = cache ? *cache : local;
+  auto &[dt, loops] = facts.loops.get(f);
   Loop *loop = loops.getLoopFor(c.header);
   if (!loop || loop->getHeader() != c.header)
     return std::nullopt;
@@ -395,7 +405,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     if (width != 32 && width != 64)
       return std::nullopt;
     auto pointer = variable(c.pointer, c, point.get(), width, dt, declarations,
-                            NameUse::Pointer);
+                            facts, NameUse::Pointer);
     if (!pointer)
       return std::nullopt;
     if (auto *g = dyn_cast<GlobalVariable>(c.pointer))
@@ -420,7 +430,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
         auto *global = dyn_cast<GlobalVariable>(base);
         if (!global || global->getAddressSpace() || !global->getValueType()->isSized())
           return std::nullopt;
-        auto object = variable(global, c, point.get(), 0, dt, declarations, NameUse::Object);
+        auto object = variable(global, c, point.get(), 0, dt, declarations, facts, NameUse::Object);
         if (!object)
           return std::nullopt;
         auto size = dl.getTypeAllocSize(global->getValueType());
@@ -474,7 +484,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
           return std::nullopt;
         operandWidth = ty->getIntegerBitWidth();
       }
-      auto var = variable(v, c, point.get(), operandWidth, dt, declarations);
+      auto var = variable(v, c, point.get(), operandWidth, dt, declarations, facts);
       if (!var)
         return std::nullopt;
       // A factor of 2^n shifts out the top n bits of this operand.
@@ -554,7 +564,7 @@ std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
       // Global cells are range operands, not loop-invariant guard values.
       if (isa<GlobalVariable, AllocaInst>(v))
         return std::nullopt;
-      auto var = variable(v, c, point.get(), width, dt, declarations);
+      auto var = variable(v, c, point.get(), width, dt, declarations, facts);
       if (!var || retained(*var, width) != width)
         return std::nullopt;
       if (!var->isUnsigned)
@@ -583,19 +593,19 @@ std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
   for (Function &f : module) {
     if (f.isDeclaration())
       continue;
-    LoopCache cache;
-    auto &[dt, loops] = cache.get(f);
+    SourceInvariantCache cache;
+    auto &[dt, loops] = cache.loops.get(f);
     auto ordered = loops.getLoopsInPreorder();
+    DenseMap<std::tuple<const DIFile *, unsigned, unsigned>, unsigned> counts;
+    for (Loop *loop : ordered)
+      if (auto loc = loop->getStartLoc())
+        ++counts[{loc->getFile(), loc.getLine(), loc.getCol()}];
     for (Loop *loop : ordered) {
       auto point = loop->getStartLoc();
       if (!point || point.getInlinedAt())
         continue;
       // One source annotation must denote exactly one loop in this function.
-      if (count_if(ordered, [&](Loop *other) {
-            auto loc = other->getStartLoc();
-            return loc && loc->getFile() == point->getFile() &&
-                   loc.getLine() == point.getLine() && loc.getCol() == point.getCol();
-          }) != 1)
+      if (counts.lookup({point->getFile(), point.getLine(), point.getCol()}) != 1)
         continue;
       for (PHINode &phi : loop->getHeader()->phis()) {
         auto *type = dyn_cast<IntegerType>(phi.getType());
@@ -655,7 +665,7 @@ std::vector<CheckedSourceCongruence> checkedSourceCongruences(Module &module) {
         // Restrict source export to an exact unsigned debug binding.
         Candidate c{loop->getHeader(), {{&phi, APInt(width, 1)}},
                     {ConstantRange(residue)}, modulus};
-        auto name = variable(&phi, c, point.get(), width, dt, {});
+        auto name = variable(&phi, c, point.get(), width, dt, {}, cache);
         if (!name || !name->isUnsigned)
           continue;
         if (auto source = sourceInvariant(c, {}, nullptr, &cache))
@@ -890,7 +900,7 @@ HeaderRanges witnessInputs(Loop &loop, const DominatorTree &dt) {
     if (w != 8 && w != 16 && w != 32 && w != 64)
       return;
     Candidate c{header, {{v, APInt(w, 1)}}, {}};
-    if (variable(v, c, point.get(), w, dt, {}))
+    if (findVariable(v, c, point.get(), w, dt, {}))
       ranges.try_emplace(v, ConstantRange::getEmpty(w));
   };
   for (PHINode &phi : header->phis())
