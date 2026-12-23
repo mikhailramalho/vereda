@@ -1951,7 +1951,7 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
   cancelConditional(left, right);
   unsigned w = left.width();
   Ref guard = boolean(true);
-  bool product = false;
+  llvm::DenseSet<const void *> products;
   llvm::DenseMap<const void *, Ref> done;
   llvm::SmallVector<Ref, 16> work{left, right};
   while (!work.empty()) {
@@ -1964,6 +1964,13 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     Ref result = x;
     if (source) {
       Node n = *source;
+      // Clang lowers multiplication by a power of two to a shift.
+      if (n.op == Op::Shl) {
+        if (const APInt *amount = constant(n.b); amount && amount->ult(w)) {
+          n.op = Op::Mul;
+          n.b = bv(APInt::getOneBitSet(w, amount->getZExtValue()));
+        }
+      }
       if (n.op == Op::Ite) {
         if (!done.count(n.b.id())) {
           work.push_back(n.b);
@@ -1976,9 +1983,10 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
           work.push_back(done.count(n.a.id()) ? n.b : n.a);
           continue;
         }
-        product |= n.op == Op::Mul;
         Ref a = done.lookup(n.a.id()), b = done.lookup(n.b.id());
         result = make({n.op, a, b, {}});
+        if (n.op == Op::Mul || products.contains(a.id()) || products.contains(b.id()))
+          products.insert(result.id());
       } else if (n.op == Op::ZExt || n.op == Op::SExt) {
         const Node *part = node(n.a);
         if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
@@ -1995,10 +2003,28 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     done.try_emplace(x.id(), result);
     work.pop_back();
   }
-  if (!product)
+  if (products.empty())
     return {};
-  Ref diff = polynomialBinary(done.lookup(left.id()), done.lookup(right.id()), Op::Sub);
-  return diff && constant(diff) && constant(diff)->isZero() ? guard : Ref();
+  Ref lhs = done.lookup(left.id()), rhs = done.lookup(right.id());
+  Ref diff = polynomialBinary(lhs, rhs, Op::Sub);
+  if (diff && constant(diff) && constant(diff)->isZero())
+    return guard;
+  // A symbolic seed need not be a polynomial in the counter. If the
+  // polynomial parts differ by a constant, prove the residual equality
+  // separately in the same bit-vector ring.
+  auto *a = node(lhs), *b = node(rhs);
+  if (!a || !b || a->op != Op::Add || b->op != Op::Add)
+    return {};
+  Node x = *a, y = *b;
+  for (Node *sum : {&x, &y}) {
+    if (!products.contains(sum->a.id()))
+      std::swap(sum->a, sum->b);
+    if (!products.contains(sum->a.id()) || products.contains(sum->b.id()))
+      return {};
+  }
+  if (Ref delta = polynomialBinary(x.a, y.a, Op::Sub); delta && constant(delta))
+    return land(guard, eq(add(x.b, delta), y.b));
+  return {};
 }
 
 // A composed byte load can have a frame choice around its polynomial.
@@ -2933,9 +2959,7 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
 Ref Terms::extractLeaf(const Ref &e, unsigned hi, unsigned lo) {
   if (const APInt *c = constant(e))
     return lo == 0 && hi + 1 == e.width() ? e : bv(c->extractBits(hi - lo + 1, lo));
-  // A range query may itself inspect slices. Never start another range
-  // walk there, or depend on a temporary path fact for an unconditional fold.
-  if (hi < zeros(e) || (lo && e.width() <= 64 && !rangeQueryDepth && lo >= unsignedBits(e)))
+  if (hi < zeros(e))
     return bv(0, hi - lo + 1);
   return {};
 }
@@ -4743,7 +4767,9 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
 std::optional<Terms::Range>
 Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
                const ReadValues *selected) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -4994,7 +5020,9 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 
 std::optional<std::pair<int64_t, int64_t>>
 Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -5149,7 +5177,9 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -5312,7 +5342,9 @@ int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
@@ -5538,7 +5570,9 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set,
                    NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   assert((!memo || version) && "a retained narrow memo needs a facts version");
   NarrowMemo local;
   if (!memo)
@@ -5910,7 +5944,9 @@ Terms::BoundsUse Terms::boundsUse(Op op) {
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
+#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
+#endif
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
   if (!budget)

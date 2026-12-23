@@ -23,7 +23,3 @@ int main(void) {
     reach_error();
   return 0;
 }
-
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

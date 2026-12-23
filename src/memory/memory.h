@@ -439,8 +439,11 @@ public:
   }
   // A field summary needs one column and no wrap of source byte offsets.
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
+  // A seed included in the data formula keeps its original provenance.
+  enum class ProvenanceWrites { Stored, PreserveFirst, All };
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
-                 encode::Term count, Iteration iteration, bool fullProvenance = false);
+                 encode::Term count, Iteration iteration,
+                 ProvenanceWrites provenance = ProvenanceWrites::Stored);
   // Install only the data of a proposed summary, or compare it at an
   // arbitrary offset. Never narrow provenance or initialization flags.
   bool prefixObject(State &st, encode::Term p, unsigned bytes);
@@ -1004,6 +1007,8 @@ private:
   // Object selectors of fromProgramAddress results.
   llvm::DenseMap<const void *, encode::Term> programConverted;
   std::vector<encode::Term> codeAddresses;
+  // Addresses available to the runtime's original argv and envp strings.
+  encode::Term runtimeStarts;
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;

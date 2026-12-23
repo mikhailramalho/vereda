@@ -629,9 +629,6 @@ int main() {
     assert(t.given(t.ashr(x, three), positive, true) == t.lshr(x, three));
     assert(t.given(t.udiv(x, three), small, true) == zero);
     assert(t.given(t.urem(x, three), small, true) == x);
-    Term mod = t.urem(x, t.bv(5, bits));
-    assert(t.extract(mod, bits - 1, 3) == t.bv(0, bits - 3));
-    assert(!t.constant(t.extract(mod, bits - 1, 2)));
 
     // The unsigned hull of [-5,5] loses both endpoints. Translating
     // across the signed boundary, in contrast, must leave it open.

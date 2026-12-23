@@ -883,7 +883,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
-  // Prevent slice folding from starting a nested range query.
+  // Updated only in assertion builds. Keep the layout independent of NDEBUG:
+  // unit tests enable their own assertions even with a release library.
   unsigned rangeQueryDepth = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
