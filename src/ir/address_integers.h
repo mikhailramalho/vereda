@@ -52,7 +52,7 @@ public:
         }
         auto *call = llvm::dyn_cast<llvm::CallBase>(user);
         if (!call || llvm::isa<llvm::IntrinsicInst>(call)) {
-          if (!user->mayReadFromMemory())
+          if (!user->mayReadFromMemory() && !isDistance(*user))
             push(user);
           continue;
         }
@@ -122,6 +122,18 @@ public:
   }
 
 private:
+  // The difference of two pointers is an offset. Adding it to a pointer
+  // again gives an address, found from that pointer's own conversion.
+  static bool isDistance(const llvm::Instruction &i) {
+    return i.getOpcode() == llvm::Instruction::Sub &&
+           llvm::all_of(i.operands(), [](const llvm::Value *v) {
+             auto *c = llvm::dyn_cast<llvm::CastInst>(v);
+             return llvm::isa_and_nonnull<llvm::PtrToIntInst, llvm::PtrToAddrInst>(c) &&
+                    !llvm::isa<llvm::IntToPtrInst, llvm::Constant>(
+                        llvm::getUnderlyingObject(c->getOperand(0), 0));
+           });
+  }
+
   llvm::DenseSet<const llvm::Value *> held;
 };
 

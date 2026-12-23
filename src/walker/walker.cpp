@@ -5777,9 +5777,13 @@ private:
   bool mayBeAddress(const Value *v) {
     if (!tracksLeaks() || threads || !v->getType()->isIntegerTy())
       return false;
+    return addresses().contains(v);
+  }
+
+  ir::AddressIntegers &addresses() {
     if (!statics.addresses)
       statics.addresses.emplace(statics.module);
-    return statics.addresses->contains(v);
+    return *statics.addresses;
   }
 
   // The same before the walk knows what any load reads, to choose storage
@@ -5799,8 +5803,12 @@ private:
 
   // The integer that i reads at p carries on an address the memory holds.
   void readsAddress(const Instruction &i, const memory::State &st, Term p, Type *ty) {
-    if (tracksLeaks() && !i.use_empty() && !mayBeAddress(&i) && holdsAddress(st, p, ty))
-      statics.addresses->add(&i);
+    // The provenance of the bytes may be known less well than what the
+    // module ever stores there.
+    if (isa<LoadInst>(i) && !couldBeAddress(&i))
+      return;
+    if (!i.use_empty() && !mayBeAddress(&i) && holdsAddress(st, p, ty))
+      addresses().add(&i);
   }
 
   // N for N = 16, 32 or 64 when every use of v and of the getelementptrs
