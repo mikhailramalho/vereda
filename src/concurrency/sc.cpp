@@ -499,13 +499,17 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     // When every store agrees, only the existence of a preceding store
     // matters. A read with no such store must still match initialization.
     // In particular an uninitialized cell cannot supply an arbitrary value.
-    if (cell.writes.size() > 1 && cell.common && cell.common.width() == r.width) {
+    auto initialMatch = [&] {
       Term initial = r.initialValue ? matches(r.initialValue) : t.boolean(false);
       if (!r.memory)
         if (auto it = initialByObj.find(r.object.id()); it != initialByObj.end())
           for (const Events::Initial *init : it->second)
             if (init->width == r.width)
               initial = t.lor(initial, matches(init->value));
+      return initial;
+    };
+    if (cell.common && cell.common.width() == r.width) {
+      Term initial = initialMatch();
       if (initial == matches(cell.common)) {
         require(r.guard, initial);
         continue;
@@ -591,10 +595,16 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       }
       if (!seen) priorWriters.push_back(j);
     }
-    if (sequence) {
-      Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
-      for (size_t j : sources)
-        ok = t.ite(t.land(events[j].guard, aliasesRead(j)), matches(events[j].value), ok);
+    // With at most one possible writer there is no intervening write.
+    // For an unordered writer, its clock decides between it and initialization.
+    if (sequence || sources.size() <= 1) {
+      Term ok = initialMatch();
+      for (size_t j : sources) {
+        Term enabled = t.land(events[j].guard, aliasesRead(j));
+        if (!sequence && !ordered(j, i))
+          enabled = t.land(enabled, precedes(j, i));
+        ok = t.ite(enabled, matches(events[j].value), ok);
+      }
       require(r.guard, ok);
       continue;
     }

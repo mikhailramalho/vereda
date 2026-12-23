@@ -340,6 +340,31 @@ std::optional<Summary> Loops::match(const Loop *l) {
   Summary sum;
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
   sum.trips = se.getExitCount(l, header);
+  // For a signed inclusive upper bound, a unit induction can wrap if
+  // the last value is INT_MAX. A quotient by a constant greater than one
+  // excludes this endpoint. max(start, limit+1) - start then fits in an
+  // unsigned count of the original width, even for negative starts.
+  if (isa<SCEVCouldNotCompute>(sum.trips)) {
+    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+    if (!cmp || (sum.exit == br->getSuccessor(0)
+                     ? cmp->getInversePredicate()
+                     : cmp->getPredicate()) != ICmpInst::ICMP_SLE)
+      return std::nullopt;
+    auto *div = dyn_cast<BinaryOperator>(cmp->getOperand(1));
+    if (!div || div->getOpcode() != Instruction::SDiv ||
+        !l->isLoopInvariant(div->getOperand(0)) ||
+        isa<UndefValue>(div->getOperand(0)))
+      return std::nullopt;
+    auto *factor = dyn_cast<ConstantInt>(div->getOperand(1));
+    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(cmp->getOperand(0)));
+    if (!factor || !factor->getValue().sgt(1) || !ar || ar->getLoop() != l ||
+        !ar->getStepRecurrence(se)->isOne())
+      return std::nullopt;
+    sum.quotient = div;
+    auto *stop = se.getAddExpr(se.getSCEV(div), se.getOne(div->getType()));
+    sum.trips =
+        se.getMinusSCEV(se.getSMaxExpr(ar->getStart(), stop), ar->getStart());
+  }
   if (isa<SCEVCouldNotCompute>(sum.trips) || se.getTypeSizeInBits(sum.trips->getType()) > 128)
     return std::nullopt;
 
@@ -394,34 +419,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
           });
         }))
       sum.reduction = store;
-    // Each iteration has at most one cell per output object. Stores at
-    // distinct constant offsets from the same base cannot both fit it
-    // when every completed iteration executes them.
-    // Unknown and mutually exclusive addresses still go to the frame proof.
-    for (size_t i = 0; i < body.writes.size(); ++i) {
-      auto *a = body.writes[i];
-      // Conditional and callee blocks can be unreachable under the entry
-      // state. Leave them to the guarded trial walk.
-      if (a->getFunction() != header->getParent() ||
-          !dt.dominates(a->getParent(), l->getLoopLatch()))
-        continue;
-      int64_t aOffset;
-      const Value *aBase = GetPointerBaseWithConstantOffset(a->getPointerOperand(), aOffset, dl);
-      for (auto *b : ArrayRef(body.writes).drop_front(i + 1)) {
-        if (a->getParent() != b->getParent())
-          continue;
-        int64_t bOffset;
-        const Value *bBase = GetPointerBaseWithConstantOffset(b->getPointerOperand(), bOffset, dl);
-        if (aBase == bBase && aOffset != bOffset)
-          return std::nullopt;
-        if (a->getFunction() == header->getParent()) {
-          auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(
-              se.getSCEV(a->getPointerOperand()), se.getSCEV(b->getPointerOperand())));
-          if (delta && !delta->getAPInt().isZero())
-            return std::nullopt;
-        }
-      }
-    }
+    // The walker checks distinct stores together. Several cells can
+    // form one contiguous tile of a wider affine recurrence.
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));

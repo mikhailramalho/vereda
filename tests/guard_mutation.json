@@ -452,16 +452,18 @@
   {
     "name": "pointer-set-preservation",
     "file": "src/walker/walker.cpp",
-    "anchor": "Term in = holds(list[n], a);",
-    "replacement": "Term in = check && list[n].pointer ? t.boolean(true) : holds(list[n], a);",
-    "test": "tests/vereda/kinduction_havoc_checked_set_false.c"
+    "anchor": "Term in = holds(list[n], a, positions, cache);",
+    "replacement": "Term in = check && list[n].pointer ? t.boolean(true) : holds(list[n], a, positions, cache);",
+    "test": "tests/vereda/kinduction_pointer_set_preservation_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "pointer-set-initiation",
     "file": "src/walker/walker.cpp",
-    "anchor": "Term in = holds(list[n], a);",
-    "replacement": "Term in = check && !assume && list[n].pointer ? t.boolean(true) : holds(list[n], a);",
-    "test": "tests/vereda/kinduction_havoc_checked_set_false.c"
+    "anchor": "Term in = holds(list[n], a, positions, cache);",
+    "replacement": "Term in = check && !assume && list[n].pointer ? t.boolean(true) : holds(list[n], a, positions, cache);",
+    "test": "tests/vereda/kinduction_pointer_set_initiation_false.c",
+    "baseline": "FAILED"
   },
   {
     "name": "header-release",

@@ -3,10 +3,10 @@
 // (esbmc/esbmc#10563). Such a loop exits only at its header, after a number
 // of iterations SCEV computes, or at a block that reports a violation; its
 // header phis have evaluable recurrences. For a writing loop the walker
-// must first prove that each iteration changes at most one element per
-// output object and reads no other iteration's element. Its checks and
-// exact final stores then describe every iteration. Unsupported effects
-// keep normal unrolling.
+// must first prove that each iteration changes its own element or tile and
+// reads no other iteration's element. A complete write-only tile can wrap
+// because only the final writer matters. Its checks and exact final store
+// then describe every iteration. Unsupported effects keep normal unrolling.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -34,6 +34,8 @@ struct Summary {
   static constexpr uint64_t UnrolledChecks = 256;
   const llvm::SCEV *trips; // iterations of the body: the header's exit count
   llvm::BasicBlock *exit;  // where the header leaves the loop
+  // SCEV treats a signed quotient evaluated in the header as unknown.
+  llvm::BinaryOperator *quotient = nullptr;
   // All writes must use this integer type. An affine address gives a
   // proposed element layout. Otherwise derive it from the symbolic walk.
   llvm::Type *element = nullptr;

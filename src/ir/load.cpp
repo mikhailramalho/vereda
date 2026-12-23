@@ -8036,7 +8036,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     lowerArrayGuards(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
-  // and writes using single-thread C assumptions. Locals still use mem2reg.
+  // and writes using single-thread C assumptions. Only private stack accesses may
+  // be combined. A captured alloca can be accessed by another thread.
   if (needsThreadModel(*module)) {
     for (Function &f : *module)
       for (Instruction &i : make_early_inc_range(instructions(f)))
@@ -8097,12 +8098,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     for (Function &f : *module) {
       if (f.isDeclaration())
         continue;
+      DenseMap<const AllocaInst *, bool> captured;
+      auto shared = [&](const Value *ptr) {
+        auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(ptr));
+        if (!a) return true;
+        auto [it, inserted] = captured.try_emplace(a);
+        if (inserted)
+          it->second = !isAllocaPromotable(a) && PointerMayBeCaptured(a, true);
+        return it->second;
+      };
       for (Instruction &i : instructions(f)) {
-        if (auto *l = dyn_cast<LoadInst>(&i);
-            l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
+        if (auto *l = dyn_cast<LoadInst>(&i); l && shared(l->getPointerOperand()))
           l->setVolatile(true);
-        if (auto *s = dyn_cast<StoreInst>(&i);
-            s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
+        if (auto *s = dyn_cast<StoreInst>(&i); s && shared(s->getPointerOperand()))
           s->setVolatile(true);
         bool atomic = isa<FenceInst>(i);
         if (auto *a = dyn_cast<AtomicRMWInst>(&i))
