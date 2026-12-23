@@ -48,6 +48,21 @@ int main() {
     assert(t.given(first, other, false) == (i == 1 ? t.boolean(false) : first));
   }
   assert(t.given(first, first, false) == t.boolean(false));
+  // A guarded read folds to a constant index. An answer obtained with a
+  // pinned value must not escape the solver scope that supplied it.
+  Term small = t.ult(z, t.bv(10, 32)), one = t.bv(1, 32), two = t.bv(2, 32);
+  Term array = t.symbol("a", (*solver)->mkArraySort(word, word));
+  Term read = t.select(array, t.ite(small, one, two));
+  Term left = t.select(array, one), right = t.select(array, two);
+  assert(t.given(read, small, true) == left);
+  assert(t.given(read, small, false) == right);
+  auto mark = t.markConstraints();
+  t.pinSelect(array, one, two);
+  assert(t.given(read, small, true) == two);
+  assert(t.given(read, small, false) == right);
+  t.rollbackConstraints(mark);
+  assert(t.given(read, small, true) == left);
+  assert(t.given(read, small, false) == right);
   t.releaseWalkTables();
   return 0;
 }
