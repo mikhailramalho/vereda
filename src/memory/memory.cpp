@@ -2470,6 +2470,56 @@ std::vector<Term> Memory::rootSlots(Term base, Type *fallback) {
   return slots;
 }
 
+// Every pointer word needs a first byte, which some store wrote, perhaps
+// before a copy moved it. The caller reads the bytes now at each offset, so
+// an overwritten store or an untaken branch only costs that read.
+bool Memory::provenanceOffsets(Term array, uint64_t o, SmallVectorImpl<Term> &offsets) {
+  struct Source {
+    Term array;
+    uint64_t object;
+    Term moved;
+  };
+  SmallVector<Source, 8> pending{{array, o, t.bv(0, ptrBits)}};
+  DenseSet<std::pair<std::pair<const void *, const void *>, uint64_t>> done;
+  while (!pending.empty()) {
+    Source at = pending.pop_back_val();
+    if (!done.insert({{at.array.id(), at.moved.id()}, at.object}).second)
+      continue;
+    Term below, index, value;
+    if (t.stored(at.array, below, index, value)) {
+      pending.push_back({below, at.object, at.moved});
+      bool byOffset = index.width() == ptrBits;
+      if (value != t.bv(IntProvenance, ObjBits) && (byOffset || mayBe(object(index), at.object)))
+        offsets.push_back(t.add(byOffset ? index : offset(index), at.moved));
+    } else if (t.choice(at.array, index, below, value)) {
+      pending.push_back({below, at.object, at.moved});
+      pending.push_back({value, at.object, at.moved});
+    } else if (Term fill = t.filledWith(at.array)) {
+      const APInt *id = t.constant(fill);
+      if (!id || fill == t.bv(AddressProvenance, ObjBits) || !provenanceTag(id->getZExtValue()))
+        return false;
+    } else if (auto it = provBelow.find(at.array.id()); it != provBelow.end()) {
+      auto follow = [&](const ProvEdge &edge) {
+        if (edge.speculative)
+          return true;
+        if (edge.fromObject && !edge.moved)
+          return false;
+        pending.push_back({edge.array, edge.fromObject.value_or(at.object),
+                           edge.fromObject ? t.add(at.moved, edge.moved) : at.moved});
+        return true;
+      };
+      if (!llvm::all_of(it->second.edges, follow))
+        return false;
+      for (const ProvCopy &copy : it->second.copies)
+        if (!llvm::all_of(copy.sources, follow))
+          return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                          llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
   // Only the copy captured by this exit is simplified. The stored root
@@ -2634,34 +2684,8 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
       bool sparse = !fieldStorage.count(o);
       SmallVector<Term, 8> offsets;
-      if (sparse && uniform != t.bv(IntProvenance, ObjBits)) {
-        // Every pointer word needs a first byte. Enumerate the backing
-        // stores even for symbolic extents, then read the current snapshot
-        // so overwritten stores and untaken branches cannot retain a block.
-        SmallVector<Term, 8> pending{backing};
-        DenseSet<const void *> done;
-        while (!pending.empty()) {
-          Term array = pending.pop_back_val(), below, index, value;
-          if (!done.insert(array.id()).second)
-            continue;
-          if (t.stored(array, below, index, value)) {
-            pending.push_back(below);
-            if (value != t.bv(IntProvenance, ObjBits) &&
-                (index.width() == ptrBits || mayBe(object(index), o)))
-              offsets.push_back(index.width() == ptrBits ? index : offset(index));
-          } else if (t.choice(array, index, below, value)) {
-            pending.push_back(below);
-            pending.push_back(value);
-          } else {
-            Term fill = t.filledWith(array);
-            if (!fill || !t.constant(fill) || fill == marker ||
-                !provenanceTag(t.constant(fill)->getZExtValue())) {
-              sparse = false;
-              break;
-            }
-          }
-        }
-      }
+      if (sparse && uniform != t.bv(IntProvenance, ObjBits))
+        sparse = provenanceOffsets(backing, o, offsets);
       if (sparse) {
         snapshot.known.forObject(o, [&](Key k, const State::Cell &) {
           if (k.second % step == 0)
@@ -7012,7 +7036,8 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       } else {
         for (uint64_t d : dc.copy->dests)
           if (used(d))
-            mergeBag(res.byObj[d], srcUnion, dc.path);
+            mergeBag(res.byObj[d], srcUnion,
+                     exact ? t.land(dc.path, t.eq(dc.copy->to, t.bv(d, ObjBits))) : dc.path);
       }
     }
 
@@ -7154,7 +7179,8 @@ void Memory::flushSources(State &st, ArrayRef<uint64_t> sources) {
     flush(st, o);
 }
 
-SmallVector<Memory::ProvEdge, 2> Memory::copyEdges(const State &st, ArrayRef<uint64_t> sources) {
+SmallVector<Memory::ProvEdge, 2> Memory::copyEdges(const State &st, ArrayRef<uint64_t> sources,
+                                                         Term moved) {
   SmallVector<ProvEdge, 2> edges;
   for (uint64_t o : sources) {
     if (shifts.count(o))
@@ -7162,7 +7188,7 @@ SmallVector<Memory::ProvEdge, 2> Memory::copyEdges(const State &st, ArrayRef<uin
     const State::Cell *own = st.separate.find({o, 0});
     Term prov = own ? own->prov : st.prov;
     if (t.filledWith(prov) != t.bv(IntProvenance, ObjBits))
-      edges.push_back({prov, o, own && owned.count(o)});
+      edges.push_back({prov, o, own && owned.count(o), std::nullopt, false, moved});
   }
   return edges;
 }
@@ -7175,7 +7201,7 @@ const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> 
   flushSources(st, sources);
   State before = st;
   before.known.clear();
-  auto from = copyEdges(before, sources);
+  auto from = copyEdges(before, sources, t.sub(offset(dst), offset(src)));
   auto value = [this, before, src](const Term &d, bool withProvenance) {
     return readArrays(before, advance(src, d), withProvenance);
   };
@@ -7364,7 +7390,7 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
 
   // If no src candidate can hold a pointer and below.prov holds none (or is
   // overwritten whole), the destination's provenance stays a constant array.
-  auto provEdges = copyEdges(srcState, srcObjs);
+  auto provEdges = copyEdges(srcState, srcObjs, t.sub(dstOff, offset(src)));
   bool srcHasPointers = !provEdges.empty();
   Term newProv;
   if (!srcHasPointers && (wholeDst || t.filledWith(below.prov) == intProv)) {
@@ -7654,6 +7680,7 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
       if (!from.empty()) {
         ProvCopy cp;
         cp.sources.assign(from.begin(), from.end());
+        cp.to = dObj;
         if (!o) {
           for (uint64_t to : objs)
             if (!st.separate.find({to, 0}))

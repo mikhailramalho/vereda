@@ -926,14 +926,21 @@ private:
     bool byOffset;
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
+    encode::Term moved{};     // what a copy adds to the offset of each byte
   };
-  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources);
+  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources,
+                                           encode::Term moved);
+  // The offsets in object o whose bytes in array may carry a provenance, or
+  // false when only reading every offset would tell.
+  bool provenanceOffsets(encode::Term array, uint64_t o,
+                         llvm::SmallVectorImpl<encode::Term> &offsets);
   // Factored many-to-many copy provenance: every destination in dests (or the
   // enclosing separate object when dests is empty) may receive pointers from
   // any source in sources. Stored factored instead of as sources x dests edges.
   struct ProvCopy {
     llvm::SmallVector<ProvEdge, 2> sources;
     llvm::SmallVector<uint64_t, 4> dests;
+    encode::Term to{}; // the object written, one of dests
   };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
