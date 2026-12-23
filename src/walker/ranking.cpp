@@ -253,6 +253,8 @@ static bool separatedStores(SmallVectorImpl<Value *> &work) {
   return true;
 }
 
+} // namespace
+
 // A finite dataflow proof over SSA definitions. A bit denotes a possible
 // sign of *any* dynamic instance, including later enclosing iterations.
 // Start with no instances and add signs until every incoming edge and
@@ -270,7 +272,8 @@ class EntrySigns {
     SmallVector<StoreInst *> stores;
     SmallVector<LoadInst *> loads;
     unsigned mask = 0;
-    bool initializedAtHeader = true;
+    // A pre-store path disqualifies just the headers it reaches.
+    SmallPtrSet<BasicBlock *, 2> unwrittenHeaders;
   };
   SmallVector<Cell> cells;
   DenseMap<LoadInst *, unsigned> loadCell;
@@ -289,7 +292,7 @@ class EntrySigns {
   // executed yet. A store cuts off that path, even if a different store
   // cuts off another path into the same join. A load in the cut block
   // still needs to follow the first store in instruction order.
-  static bool initialized(Cell &cell, BasicBlock *entry, BasicBlock *header) {
+  static bool initialized(Cell &cell, BasicBlock *entry, LoopInfo &li) {
     DenseMap<BasicBlock *, StoreInst *> first;
     for (StoreInst *s : cell.stores) {
       auto &store = first[s->getParent()];
@@ -304,7 +307,9 @@ class EntrySigns {
         continue;
       work.append(succ_begin(block), succ_end(block));
     }
-    cell.initializedAtHeader = !unwritten.contains(header);
+    for (auto *block : unwritten)
+      if (li.isLoopHeader(block))
+        cell.unwrittenHeaders.insert(block);
     return all_of(cell.loads, [&](LoadInst *l) {
       auto *block = l->getParent();
       auto *s = first.lookup(block);
@@ -316,7 +321,7 @@ class EntrySigns {
   // integer cell is admitted; every derived address must have offset zero.
   // Any escape, overlapping access, atomic operation or callee store declines
   // the object. This is deliberately independent of alias-analysis guesses.
-  void discover(Function &f, BasicBlock *header, function_ref<bool(Instruction &)> total) {
+  void discover(Function &f, LoopInfo &li, function_ref<bool(Instruction &)> total) {
     const DataLayout &dl = f.getDataLayout();
     if (!f.getParent()->getModuleInlineAsm().empty())
       return;
@@ -352,7 +357,7 @@ class EntrySigns {
       if (auto *a = dyn_cast<AllocaInst>(&i); a && a->isStaticAlloca())
         roots.push_back(a);
     for (Value *root : roots) {
-      Cell cell{root, nullptr, {}, {}};
+      Cell cell{root, nullptr, {}, {}, 0, {}};
       SmallVector<Value *> work{root};
       SmallPtrSet<Value *, 8> seen;
       bool valid = !root->getType()->getPointerAddressSpace();
@@ -410,7 +415,7 @@ class EntrySigns {
       } else {
         auto *a = cast<AllocaInst>(root);
         if (a->getAllocationSize(dl) != std::optional<TypeSize>(bytes) ||
-            !initialized(cell, &f.getEntryBlock(), header))
+            !initialized(cell, &f.getEntryBlock(), li))
           continue;
       }
       for (LoadInst *l : cell.loads)
@@ -531,9 +536,9 @@ class EntrySigns {
   }
 
 public:
-  EntrySigns(DominatorTree &dt, BasicBlock *header, function_ref<bool(Instruction &)> total)
+  EntrySigns(DominatorTree &dt, LoopInfo &li, function_ref<bool(Instruction &)> total)
       : dt(dt) {
-    discover(*dt.getRoot()->getParent(), header, total);
+    discover(*dt.getRoot()->getParent(), li, total);
     // Preserve the guard audit through the full dependency graph, including
     // phi cycles. Simple loads remain audited roots; tracked cells additionally
     // require the whole-object audit above.
@@ -607,7 +612,7 @@ public:
     // allocated or initialized inside the target are not pre-state facts.
     for (const Cell &cell : cells) {
       if (auto *a = dyn_cast<AllocaInst>(cell.root))
-        if (!dt.dominates(a, header) || !cell.initializedAtHeader)
+        if (!dt.dominates(a, header) || cell.unwrittenHeaders.contains(header))
           continue;
       auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root)) :
                                               enc.bound(cell.root);
@@ -637,6 +642,7 @@ public:
   }
 };
 
+namespace {
 static bool sameObject(ICmpInst *cmp) {
   // Do not let an order chosen for laying out unrelated allocations
   // become an invariant of the program. Require one fixed object for
@@ -1235,19 +1241,26 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (!analysis->totalFunction)
     analysis->totalFunction = all_of(instructions(entry), total);
   bool totalFunction = *analysis->totalFunction;
-  SmallVector<Function *> pure;
+  // Only the prefix audit walks the complete function. Byte roots and
+  // loop-local support still depend on the target loop.
+  auto supportedPrefix = [&] {
+    if (!analysis->supportedPrefix)
+      analysis->supportedPrefix = totalFunction ||
+          supportedBody(target, entry, nullptr, total, &analysis->pureHelpers);
+    return *analysis->supportedPrefix;
+  };
   bool prefix = !unusedPointer && loop->isInnermost() && li.getTopLevelLoops().size() == 1 &&
                 li.getTopLevelLoops().front()->getHeader() == loop->getHeader() && !byteBase &&
-                (totalFunction || supportedBody(target, entry, nullptr, total, &pure));
+                supportedPrefix();
   if (!prefix && !supportedBody(target, entry, byteBase, total))
     return false;
   // scalarIteration imports only dominating edges outside every loop.
   // Such edges constrain inner re-entries too. Audit the whole function
   // before reusing their integer operands across helper calls.
   bool entryGuards = !prefix && !byteBase &&
-                     (totalFunction || supportedBody(target, entry, nullptr, total, &pure));
+                     supportedPrefix();
   if (Error e = prefix ? transitions(entry, *loop->getHeader(), opts, enc, mem, checks, trace,
-                                    relations, analysis->transition.get(), pure)
+                                    relations, analysis->transition.get(), analysis->pureHelpers)
                        : scalarLoopTransition(*loop->getHeader(), opts, enc, mem, checks, trace,
                                               relations, entryGuards, analysis->transition.get(),
                                               byteBase)) {
@@ -1257,8 +1270,9 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   if (relations.size() != 1)
     return false;
   auto &tr = relations.front();
-  EntrySigns(analysis->dt, target.getHeader(), total)
-      .constrain(target, tr, enc, mem, prefix, total);
+  if (!analysis->signs)
+    analysis->signs = std::make_shared<EntrySigns>(analysis->dt, li, total);
+  analysis->signs->constrain(target, tr, enc, mem, prefix, total);
   auto &t = enc.terms();
   SmallVector<encode::Term> pre, post;
   auto observe = [&](encode::Term x, encode::Term y) {

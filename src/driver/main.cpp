@@ -2524,7 +2524,9 @@ static int run(int argc, char **argv) {
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
       (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
-      threadedInput) {
+      threadedInput && (*module)->getFunction(entry) &&
+      vereda::analysis::maySequentializeThreads(*(*module)->getFunction(entry),
+                                               property == Property::ValidMemSafety)) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
     if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
@@ -3699,6 +3701,7 @@ static int run(int argc, char **argv) {
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
         std::vector<vereda::walker::Candidates> witnessReplays;
+        vereda::analysis::WitnessProposals proposals;
         // A proof with candidates already supplies witness evidence. Only
         // supplement it with missing congruences: retaining a full-width phi
         // can leave checked ranges without its previously exported low bits.
@@ -3713,10 +3716,8 @@ static int run(int argc, char **argv) {
           for (const auto &[header, ranges] : retained->witnessRanges) {
             if (stepHeaders[j] && header != stepHeaders[j])
               continue;
-            auto proposals = vereda::analysis::witnessCandidates(*header, ranges);
-            for (auto &c : proposals)
-              if (!hasProofCandidates || c.modulus)
-                replay.list.push_back(std::move(c));
+            for (auto &c : proposals.collect(*header, ranges, hasProofCandidates))
+              replay.list.push_back(std::move(c));
           }
           if (replay.list.empty())
             continue;

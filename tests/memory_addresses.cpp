@@ -117,6 +117,43 @@ static void addressBoundaries(unsigned bits) {
     Terms t(**solver);
     llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
     vereda::memory::Memory mem(t, dl);
+    auto prove = [&](Term claim) {
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(claim))}) ==
+             camada::CheckResult::UNSAT);
+    };
+    // Two consecutive runs with a private object in the middle. The selector
+    // can also designate null or an ID outside either end of the table.
+    Term first, expected = t.boolean(false);
+    for (unsigned n = 0; n < 7; ++n) {
+      Term p = mem.allocate(t.bv(4, bits), 4, t.boolean(true), n != 3);
+      if (!n)
+        first = p;
+    }
+    unsigned width = mem.object(first).width();
+    Term id = t.symbol("owner", (*solver)->mkBVSort(width));
+    for (unsigned n : {1, 2, 3, 5, 6, 7})
+      expected = t.lor(expected, t.eq(id, t.bv(n, width)));
+    prove(t.eq(mem.checked(mem.ptr(id, t.bv(0, bits))), expected));
+
+    // A suffix containing only integers gains a direct base, then another
+    // integer. Distribution must still find the base in the middle.
+    auto sort = (*solver)->mkBVSort(bits);
+    Term index = t.symbol("index", sort);
+    Term table = t.symbol("table", (*solver)->mkArraySort(sort, sort));
+    for (unsigned n = 0; n < 4; ++n) {
+      Term value = n == 2 ? mem.address(first) : t.bv(n + 1, bits);
+      table = t.store(table, t.bv(n, bits), value);
+      Term decoded = mem.fromAddress(t.select(table, index));
+      if (n >= 2)
+        prove(t.implies(t.eq(index, t.bv(2, bits)), t.eq(decoded, first)));
+    }
+  }
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    vereda::memory::Memory mem(t, dl);
     Term size = t.bv(16, bits);
     Term p = mem.allocate(size, 1, t.boolean(true));
     Term q = mem.allocate(size, 1, t.boolean(true));
@@ -133,6 +170,31 @@ static void addressBoundaries(unsigned bits) {
     assert(!mem.offsetsPreserveOrder(p, q));
     assert(!mem.offsetsPreserveOrder(mem.null(), mem.null()));
     assert(!mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    mem.setContext(g);
+    assert(mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    mem.known = [&](Term x) -> std::optional<Terms::Bounds> {
+      if (x == i)
+        return Terms::Bounds{0, 16, 0, 16};
+      return std::nullopt;
+    };
+    assert(mem.offsetsPreserveOrder(p, mem.advance(p, i)));
+    mem.known = {};
+    mem.setContext({});
+    assert(!mem.offsetsPreserveOrder(optional, mem.advance(optional, size)));
+    assert(!mem.offsetsPreserveOrder(p, mem.advance(p, i)));
+    vereda::memory::Memory tracked(t, dl, true);
+    auto state = tracked.initial();
+    auto root = tracked.allocate(size, 1, t.boolean(true));
+    auto symbolic = tracked.advance(root, i);
+    tracked.markInitialised(state, root);
+    auto backing = state.init;
+    assert(t.isTrue(tracked.initBytes(state, symbolic, 1).front()));
+    assert(state.init == backing);
+    tracked.markUninitialised(state, root);
+    assert(t.isFalse(tracked.initBytes(state, symbolic, 1).front()));
+    assert(state.init == backing);
+    tracked.setInitBytes(state, root, {t.boolean(true)});
+    assert(!t.isFalse(tracked.initBytes(state, symbolic, 1).front()));
     Term less = t.ult(mem.address(within), mem.address(end));
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(less))}) ==
            camada::CheckResult::UNSAT);
@@ -151,7 +213,7 @@ static void addressBoundaries(unsigned bits) {
     auto layout = mem.markLayout();
     assert(t.isTrue(mem.equal(choice, choice)));
     Term eq = mem.equal(choice, p);
-    assert(mem.markLayout().laidOut == layout.laidOut);
+    assert(mem.markLayout().placedCount == layout.placedCount);
     assert(mem.markLayout().bases == layout.bases);
     auto prove = [&](Term expected) {
       assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(expected))}) ==
@@ -395,7 +457,47 @@ static void mixedOrder(unsigned bits) {
   }
 }
 
+// Publishing rows inside nested checkpoints must not leave a pinned row
+// for an allocation that later reuses the same object number.
+static void layoutRows(unsigned bits) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  vereda::memory::Memory mem(t, dl);
+  auto alloc = [&](unsigned n) { return mem.allocate(t.bv(n, bits), 8, t.boolean(true)); };
+  Term p = alloc(8);
+  Term index = t.symbol("layout_row", (*solver)->mkBVSort(mem.object(p).width()));
+  auto check = [&](Term q, unsigned n) {
+    Term read = mem.size(index);
+    Term bad = t.land(t.eq(index, mem.object(q)), t.lnot(t.eq(read, t.bv(n, bits))));
+    assert((*solver)->checkSatAssuming({t.solverTerm(bad)}) == camada::CheckResult::UNSAT);
+  };
+  auto outer = mem.markLayout();
+  auto outerScope = t.markConstraints();
+  check(p, 8);
+  auto inner = mem.markLayout();
+  auto innerScope = t.markConstraints();
+  auto objects = mem.markObjects();
+  Term q = alloc(16);
+  check(q, 16);
+  mem.address(p);
+  t.rollbackConstraints(innerScope);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(inner));
+  Term r = alloc(24);
+  assert(mem.object(r) == mem.object(q));
+  check(r, 24);
+  t.rollbackConstraints(outerScope);
+  mem.rollbackObjects(objects);
+  mem.rollbackLayout(std::move(outer));
+  check(p, 8);
+  check(alloc(32), 32);
+}
+
 int main(int argc, char **argv) {
+  layoutRows(32);
+  layoutRows(64);
   if (argc == 2 || argc == 3) {
     std::string_view width(argv[1]);
     assert(width == "32" || width == "64");

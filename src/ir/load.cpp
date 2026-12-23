@@ -104,13 +104,20 @@ static void checkDivisors(Module &m, const SmallPtrSetImpl<Function *> *only = n
     if (divisions.empty())
       continue;
     DominatorTree dt(f);
+    // Inserting before a dominance query invalidates instruction ordering
+    // and can force LLVM to renumber the entire block for the next query.
+    SmallVector<Instruction *, 16> pending;
     for (Instruction *i : divisions) {
-      IRBuilder<> b(i);
       Value *divisor = i->getOperand(1);
       // Clang's sanitizer or a source branch may already exclude zero here.
       if (isKnownNonZero(divisor, SimplifyQuery(m.getDataLayout(), &dt, nullptr, i,
                                                /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
         continue;
+      pending.push_back(i);
+    }
+    for (Instruction *i : pending) {
+      IRBuilder<> b(i);
+      Value *divisor = i->getOperand(1);
       Value *ok;
       if (auto *vt = dyn_cast<FixedVectorType>(divisor->getType())) {
         ok = b.getTrue();
@@ -508,6 +515,7 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
     Instruction *at;
     Value *p, *length;
     unsigned kind;
+    bool maybeNull = false;
   };
   for (Function &f : m) {
     if (only && !only->contains(&f))
@@ -556,13 +564,14 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
     if (accesses.empty())
       continue;
     DominatorTree dt(f);
-    for (auto [i, p, length, kind] : accesses) {
-      bool maybeNull = false;
-      if (Value *base = derefBase(p, i, &dt, maybeNull)) {
-        IRBuilder<> b(i);
-        b.CreateCall(check, {b.CreatePointerCast(base, ptr), b.getInt1(maybeNull),
-                             b.CreateZExtOrTrunc(length, i64), b.getInt32(kind)});
-      }
+    for (auto &access : accesses) {
+      access.p = derefBase(access.p, access.at, &dt, access.maybeNull);
+    }
+    for (const auto &access : accesses) {
+      if (!access.p) continue;
+      IRBuilder<> b(access.at);
+      b.CreateCall(check, {b.CreatePointerCast(access.p, ptr), b.getInt1(access.maybeNull),
+                           b.CreateZExtOrTrunc(access.length, i64), b.getInt32(access.kind)});
     }
   }
   if (fn->use_empty())
@@ -894,6 +903,7 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
     if (calls.empty())
       continue;
     DominatorTree dt(f);
+    SmallVector<IntrinsicInst *, 8> pending;
     for (IntrinsicInst *c : calls) {
       Value *arg = c->getArgOperand(0);
       if (!arg->getType()->isIntegerTy() && !isa<FixedVectorType>(arg->getType()))
@@ -903,6 +913,10 @@ static void checkCountZeros(Module &m, const SmallPtrSetImpl<Function *> *only =
       if (isKnownNonZero(arg, SimplifyQuery(m.getDataLayout(), &dt, nullptr, c,
                                            /*UseInstrInfo=*/false, /*CanUseUndef=*/false)))
         continue;
+      pending.push_back(c);
+    }
+    for (IntrinsicInst *c : pending) {
+      Value *arg = c->getArgOperand(0);
       IRBuilder<> b(c);
       b.SetCurrentDebugLocation(c->getDebugLoc());
       Value *ok = b.CreateICmpNE(arg, Constant::getNullValue(arg->getType()));
@@ -1356,7 +1370,7 @@ static void recordSanitizers(Module &m) {
 
 // Clang omits the trap location for parameter VLA bounds. Recover the
 // checked expression before optimization removes its load and debug records.
-static void locateVlaBound(CallBase &call) {
+static void locateVlaBound(CallBase &call, DenseMap<Function *, DebugLoc> &fallbacks) {
   if (call.getDebugLoc())
     return;
   if (BasicBlock *pred = call.getParent()->getSinglePredecessor())
@@ -1371,6 +1385,11 @@ static void locateVlaBound(CallBase &call) {
                 call.setDebugLoc(bound->getDebugLoc());
                 return;
               }
+  auto [slot, fresh] = fallbacks.try_emplace(call.getFunction());
+  if (!fresh) {
+    call.setDebugLoc(slot->second);
+    return;
+  }
   // A parameter line is unambiguous only when all parameter declarations
   // agree. DILocalVariable has no column; do not invent one.
   const DILocalVariable *parameter = nullptr;
@@ -1392,6 +1411,7 @@ static void locateVlaBound(CallBase &call) {
                                    parameter->getScope()));
   else if (sp)
     call.setDebugLoc(DILocation::get(call.getContext(), sp->getLine(), 0, sp));
+  slot->second = call.getDebugLoc();
 }
 
 // Names clang's division-overflow, shift and float-cast checks as ESBMC
@@ -1400,6 +1420,7 @@ static void locateVlaBound(CallBase &call) {
 // reports a non-negative base that loses bits as an arithmetic overflow
 // and the rest as undefined behaviour, so its trap is split in two.
 static void nameSanitizerChecks(Module &m) {
+  DenseMap<Function *, DebugLoc> vlaFallbacks;
   SmallVector<CallBase *, 8> calls;
   for (Function &f : m)
     for (Instruction &i : instructions(f))
@@ -1411,7 +1432,7 @@ static void nameSanitizerChecks(Module &m) {
     StringRef callee = calledFunction(*c)->getName();
     auto *code = callee == "llvm.ubsantrap" ? cast<ConstantInt>(c->getArgOperand(0)) : nullptr;
     if (code && code->equalsInt(24)) // VLABoundNotPositive
-      locateVlaBound(*c);
+      locateVlaBound(*c, vlaFallbacks);
     if (code && code->equalsInt(13) && guardsAbs(*c)) { // NegateOverflow
       nameCheck(*c, "arithmetic overflow on abs");
       continue;
@@ -1796,8 +1817,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
     // the cycle of an inner loop. Query its dominating contexts as well. The
     // operand must already be defined there; otherwise a phi from a later
     // iteration would not denote the value constrained at that context.
-    auto rangeAt = [&](const Use &use) {
-      ConstantRange range = lvi.getConstantRangeAtUse(use, false);
+    auto rangeAt = [&](const Use &use, ConstantRange range) {
       auto *at = cast<Instruction>(use.getUser());
       Value *value = use.get();
       if (isa<Constant>(value))
@@ -1814,7 +1834,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       return range;
     };
     SmallVector<WeakVH, 8> settled;
-    SmallVector<WithOverflowInst *, 8> proved;
+    SmallSetVector<WithOverflowInst *, 8> proved;
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *bit = dyn_cast<ExtractValueInst>(&i);
       auto *wo = bit ? dyn_cast<WithOverflowInst>(bit->getAggregateOperand()) : nullptr;
@@ -1827,8 +1847,8 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
                                                         wo->getNoWrapKind()).contains(left);
       };
       if (!left.isEmptySet() && !right.isEmptySet() && !noWrap()) {
-        left = rangeAt(wo->getArgOperandUse(0));
-        right = rangeAt(wo->getArgOperandUse(1));
+        left = rangeAt(wo->getArgOperandUse(0), left);
+        right = rangeAt(wo->getArgOperandUse(1), right);
       }
       // An empty range is code LazyValueInfo holds unreachable; leave it.
       if (left.isEmptySet() || right.isEmptySet() || !noWrap())
@@ -1836,8 +1856,7 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
       for (User *u : bit->users())
         if (auto *br = dyn_cast<CondBrInst>(u))
           settled.push_back(br);
-      if (!is_contained(proved, wo))
-        proved.push_back(wo);
+      proved.insert(wo);
       bit->replaceAllUsesWith(ConstantInt::getFalse(m.getContext()));
       bit->eraseFromParent();
     }
