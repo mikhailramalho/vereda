@@ -9144,6 +9144,11 @@ private:
     return true;
   }
 
+  bool polynomialIdentity(Term guard, Term lhs, Term rhs) {
+    Term proof = t.polynomialCondition(lhs, rhs);
+    return proof && unreachable(t.land(guard, t.lnot(proof)));
+  }
+
   // A first interfering operation would see exactly the entry-state
   // iteration up to that operation. Check its address under the guard
   // BEFORE it reads or writes, including reads driving branches and
@@ -9429,6 +9434,9 @@ private:
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();
+    // Keep an array writer's products in the same ring as the reader's.
+    auto keepWidths = t.keepSummaryWidths((sum.element || summaryCount) && !opts.induction &&
+                                          opts.property == Property::UnreachCall);
     if (sum.element)
       t.setReadRanges(true);
     auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
@@ -9589,7 +9597,8 @@ private:
       Term x = enc.fresh(sum.element, "reduction.value");
       mem.store(probe, cell, x, sum.element);
       if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next) ||
-          !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta))))))
+          (!polynomialIdentity(body, next, t.add(x, delta)) &&
+           !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))))
         return false;
       auto prefix = [&](Term n) {
         return t.add(initial, t.mul(enc.resize(n, initial.width(), false), delta));
@@ -9598,7 +9607,10 @@ private:
       mem.store(*representative, cell, prefix(k), sum.element);
       auto after = st;
       mem.store(after, cell, prefix(trips), sum.element);
-      st = mem.ite(t.ult(zero, trips), after, st);
+      // Expose the closed form only when the empty path is impossible.
+      st = unreachable(t.land(guard, t.eq(zero, trips)))
+               ? after
+               : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
       if (sum.checkSpan) {
         unsigned bits = mem.pointerBits();
@@ -11675,6 +11687,12 @@ private:
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
           }
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+              summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
+              cmp && cmp->isEquality() &&
+              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst)) &&
+              polynomialIdentity(guard, enc.value(cmp->getOperand(0)), enc.value(cmp->getOperand(1))))
+            enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }

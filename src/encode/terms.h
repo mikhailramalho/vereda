@@ -233,6 +233,9 @@ public:
   // Keep the claim and its reader's products at the same original width.
   // This does not enable expansion in the ordinary arithmetic builders.
   void preserveProductWidths() { preserveProductWidth = true; }
+  auto keepSummaryWidths(bool enable) {
+    return llvm::SaveAndRestore<bool>(preserveProductWidth, preserveProductWidth || enable);
+  }
   void polynomialVariable(Ref value) {
     if (preserveProductWidth && value.isBV())
       polynomialVariables.insert(value.id());
@@ -242,6 +245,9 @@ public:
   // expressions retain their exact unexpanded operations. Current counters
   // stay atomic even when their values name the preceding iteration plus one.
   Ref pointwisePolynomial(Ref value);
+  // Sufficient condition for a modular polynomial identity after selecting
+  // the written arm of array loads and lifting narrower index arithmetic.
+  Ref polynomialCondition(Ref left, Ref right);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }

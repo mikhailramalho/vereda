@@ -1945,6 +1945,62 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
   return result;
 }
 
+Ref Terms::polynomialCondition(Ref left, Ref right) {
+  if (left == right || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return {};
+  cancelConditional(left, right);
+  unsigned w = left.width();
+  Ref guard = boolean(true);
+  bool product = false;
+  llvm::DenseMap<const void *, Ref> done;
+  llvm::SmallVector<Ref, 16> work{left, right};
+  while (!work.empty()) {
+    Ref x = work.back();
+    if (done.count(x.id())) {
+      work.pop_back();
+      continue;
+    }
+    const Node *source = node(x);
+    Ref result = x;
+    if (source) {
+      Node n = *source;
+      if (n.op == Op::Ite) {
+        if (!done.count(n.b.id())) {
+          work.push_back(n.b);
+          continue;
+        }
+        guard = land(guard, n.a);
+        result = done.lookup(n.b.id());
+      } else if (n.op == Op::Add || n.op == Op::Sub || n.op == Op::Mul) {
+        if (!done.count(n.a.id()) || !done.count(n.b.id())) {
+          work.push_back(done.count(n.a.id()) ? n.b : n.a);
+          continue;
+        }
+        product |= n.op == Op::Mul;
+        Ref a = done.lookup(n.a.id()), b = done.lookup(n.b.id());
+        result = make({n.op, a, b, {}});
+      } else if (n.op == Op::ZExt || n.op == Op::SExt) {
+        const Node *part = node(n.a);
+        if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
+          result = part->a;
+        else if (part && (part->op == Op::Add || part->op == Op::Sub)) {
+          Node inner = *part;
+          Ref a = zext(inner.a, n.x), b = zext(inner.b, n.x);
+          result = inner.op == Op::Add ? add(a, b) : sub(a, b);
+        } else
+          result = zext(n.a, n.x);
+        guard = land(guard, eq(result, x));
+      }
+    }
+    done.try_emplace(x.id(), result);
+    work.pop_back();
+  }
+  if (!product)
+    return {};
+  Ref diff = polynomialBinary(done.lookup(left.id()), done.lookup(right.id()), Op::Sub);
+  return diff && constant(diff) && constant(diff)->isZero() ? guard : Ref();
+}
+
 // A composed byte load can have a frame choice around its polynomial.
 // Normalize independently on each arm, retaining every frame condition and
 // every unsupported value. Equal choices are paired rather than multiplied.
