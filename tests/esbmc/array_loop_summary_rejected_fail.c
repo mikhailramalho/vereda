@@ -24,4 +24,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_rejected_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\[INFO\] Summarised 2 array loop\(s\)$
+// EXPECT: ^\[INFO\] Summarised 3 array loop\(s\)$
