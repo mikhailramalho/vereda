@@ -36,8 +36,8 @@ public:
 
 // Each pair names a global and a byte offset. An empty result means
 // coverage is unknown. The caller must still prove the contents stable.
-// Allow 64 offsets per GEP, 64 slots across calls and 256 distinct
-// (value, byte offset) pairs per traversal. Exceeding a limit returns
+// Bound intermediate (value, offset) pairs per traversal and distinct
+// terminal slots across calls separately. Exceeding either budget returns
 // an empty result, never a partial set.
 // For a callee, pass every direct call in the transition after excluding
 // recursion. An unplaceable actual cancels the whole set.
