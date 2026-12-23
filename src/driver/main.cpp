@@ -612,7 +612,7 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
   if (facts.empty())
     return {};
   auto declarations = witnessDeclarations();
-  vereda::analysis::LoopCache cache;
+  vereda::analysis::SourceInvariantCache cache;
   std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
   for (const auto &[header, global, value] : facts) {
     vereda::analysis::Candidate candidate{
@@ -1689,6 +1689,55 @@ static void reportProperties(vereda::checks::Checks &checks,
   outs() << "\n";
 }
 
+// A scalar summary cannot be reconstructed from its modular model. Look
+// for a concrete witness in the shortest nonempty loop execution instead.
+// This is a private, post-SAT query. Its failure never changes a verdict.
+static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
+                             function_ref<void(vereda::solver::Model &,
+                                               const vereda::walker::Trace &,
+                                               const vereda::checks::Checks &, size_t)> emit) {
+  auto solver = vereda::solver::create(solverKind, true);
+  if (!solver) {
+    consumeError(solver.takeError());
+    return false;
+  }
+  BMCState replay(std::move(*solver), fn);
+  vereda::walker::Options opts;
+  opts.unwind = 2; // One header visit to enter the body, one to take the exit.
+  opts.unwindingAssertions = false;
+  opts.forceMallocSuccess = forceMallocSuccess;
+  opts.property = Property::UnreachCall;
+  opts.pointerCheck = ubPointerCheck;
+  opts.vlaSizeCheck = vlaSizeCheck;
+  opts.pragmaBounds = false;
+  opts.assertions = !noAssertions;
+  opts.showIterations = false;
+  opts.summarise = false;
+  opts.witness = true;
+  std::string refusal;
+  opts.incomplete = &refusal;
+  if (auto err = vereda::walker::walk(fn, opts, *replay.encoder, *replay.memory,
+                                      replay.checks, replay.trace)) {
+    consumeError(std::move(err));
+    return false;
+  }
+  if (!refusal.empty())
+    return false;
+  replay.observeOutputs();
+  bool found = false;
+  vereda::solver::decide(replay.terms, replay.checks, false, true,
+      [&](const vereda::checks::Check &c, vereda::solver::Model &model) {
+        if (c.property != goal.property || c.comment != goal.comment ||
+            c.loc.file != goal.loc.file || c.loc.function != goal.loc.function ||
+            c.loc.line != goal.loc.line || c.loc.col != goal.loc.col)
+          return;
+        model.assumeTrue(c.violated);
+        emit(model, replay.trace, replay.checks, &c - replay.checks.data());
+        found = true;
+      });
+  return found;
+}
+
 // Walks fn with the given bound, solves and prints the verdict; returns the
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
@@ -2114,11 +2163,20 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       return BoundTooSmall;
     }
   }
-  // A resumable walk still points into the IR, and an open unwinding check may
-  // ask for a larger bound, which walks the IR again.
+  // A nondet array prefix can require billions of return waypoints,
+  // all of which would be discarded at a later unreplayed scalar loop.
+  const bool scalarBarrier = witnessInfo && violationWitnesses() && !trace.summaryRanges().empty() &&
+      llvm::any_of(trace, [](const auto &step) {
+        return step.kind == vereda::walker::Step::ScalarSummary;
+      });
+  const bool mayReplay = scalarBarrier && property == Property::UnreachCall &&
+      !threaded && !sequentialThreadPrefix && !multiProperty && incrementalBMC &&
+      loopBounds.empty();
+  // Only release the IR when neither another bound nor a witness replay
+  // can require another walk.
   if (!state->resumable()) {
     trace.releaseInternTables();
-    if (releaseModule && (!incrementalBMC || !hasOpenUnwind) &&
+    if (releaseModule && !mayReplay && (!incrementalBMC || !hasOpenUnwind) &&
         !(threadProof && !incomplete.empty())) {
       cache.clear();
       releaseModule->reset();
@@ -2151,29 +2209,57 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     // One reader per solver answer, shared by every check it violates and by
     // the witness, so no value is asked of the solver twice.
     model.assumeTrue(c.violated);
-    vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
+    auto emit = [&](vereda::solver::Model &model, const vereda::walker::Trace &trace,
+                    const vereda::checks::Checks &checks, size_t idx) {
+      vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
-    if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
-      errs() << "vereda: no witness: non-termination needs a lasso witness\n";
-    else if (witnessInfo && !violationWitnesses() && !c.isUnwinding())
-      errs() << "vereda: no witness: a violation witness needs a call to reach_error as its target\n";
-    if (witnessInfo && violationWitnesses() && !witnessWritten &&
-        c.property != vereda::checks::Property::NonTermination) {
-      outs().flush(); // the file may be standard output too
-      Error err = vereda::witness::violationWitness(
-          model, trace, checks, idx, *witnessInfo, entry,
-          [&](function_ref<void(raw_ostream &)> write) {
-            witnessWritten = true;
-            std::error_code ec;
-            raw_fd_ostream os(witnessFile, ec);
-            if (ec)
-              errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
-            else
-              write(os);
-          }, specification().value_or(vereda::witness::Specification::UnreachCall));
-      if (err)
-        errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
+      if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
+        errs() << "vereda: no witness: non-termination needs a lasso witness\n";
+      else if (witnessInfo && !violationWitnesses() && !c.isUnwinding())
+        errs() << "vereda: no witness: a violation witness needs a call to reach_error as its target\n";
+      if (witnessInfo && violationWitnesses() && !witnessWritten &&
+          c.property != vereda::checks::Property::NonTermination) {
+        outs().flush(); // the file may be standard output too
+        Error err = vereda::witness::violationWitness(
+            model, trace, checks, idx, *witnessInfo, entry,
+            [&](function_ref<void(raw_ostream &)> write) {
+              witnessWritten = true;
+              std::error_code ec;
+              raw_fd_ostream os(witnessFile, ec);
+              if (ec)
+                errs() << "vereda: cannot write " << witnessFile << ": " << ec.message() << "\n";
+              else
+                write(os);
+            }, specification().value_or(vereda::witness::Specification::UnreachCall));
+        if (err)
+          errs() << "vereda: no witness: " << toString(std::move(err)) << "\n";
+      }
+    };
+    if (scalarBarrier && !witnessWritten) {
+      // Stop at the first possible target, even inside a symbolic range.
+      for (const auto &step : trace) {
+        if (step.kind == vereda::walker::Step::Check && step.check == idx)
+          break;
+        if (step.kind != vereda::walker::Step::ScalarSummary)
+          continue;
+        // Match violationWitness, which also refuses an unknown guard.
+        if (auto *entered = model.value(step.guard); entered && entered->isZero())
+          continue;
+        if (mayReplay) {
+          try {
+            if (compactViolation(fn, c, emit))
+              return;
+          } catch (const vereda::Unsupported &) {
+            // Retain the original trace and the scalar witness refusal.
+          }
+        }
+        vereda::witness::printCounterexample(model, trace, checks, idx, outs(), showLibraryStates);
+        errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
+                  "scalar loop summary at " << trace.loc(step).display() << "\n";
+        return;
+      }
     }
+    emit(model, trace, checks, idx);
   };
   auto selectViolation = [&](size_t solved, vereda::solver::Model &model) {
     return vereda::witness::firstViolation(model, trace, checks, solved);
@@ -3106,8 +3192,12 @@ static int run(int argc, char **argv) {
       unsigned ignored = 0;
       int result;
       try {
+        // Let unlimited probes fold concrete loop prefixes just like the
+        // ordinary incremental walk. Never share state between inputs.
+        std::unique_ptr<BMCState> trial;
+        auto *prefix = incrementalBMC && unlimitedKSteps ? &trial : nullptr;
         result = bmc(*fn, moduleCache, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
-                     nullptr, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
+                     prefix, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
       } catch (const vereda::Unsupported &) {
         continue;
       }
@@ -3880,7 +3970,7 @@ static int run(int argc, char **argv) {
             witnessReplays.push_back(std::move(replay));
         }
         auto declarationEvidence = witnessDeclarations();
-        vereda::analysis::LoopCache cache;
+        vereda::analysis::SourceInvariantCache cache;
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -3917,24 +4007,27 @@ static int run(int argc, char **argv) {
           collect(cs);
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
+        using SourcePoint = std::tuple<std::string, unsigned, unsigned>;
+        DenseMap<Function *, std::map<SourcePoint, unsigned>> locations;
         for (const auto &source : sourceCongruences) {
           auto *header = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(source.header));
           if (!header)
             continue;
-          auto &loops = cache.get(*header->getParent()).loops;
+          auto &loops = cache.loops.get(*header->getParent()).loops;
           auto *loop = loops.getLoopFor(header);
           if (!loop || loop->getHeader() != header || !loop->getStartLoc())
             continue;
           auto loc = vereda::ir::location(loop->getStartLoc(), header->getParent()->getName());
-          auto ordered = loops.getLoopsInPreorder();
-          bool unique = count_if(ordered, [&](Loop *other) {
-            auto point = other->getStartLoc();
-            if (!point || point.getInlinedAt())
-              return false;
-            auto candidate = vereda::ir::location(point, header->getParent()->getName());
-            return candidate.file == source.location.file &&
-                   candidate.line == source.location.line && candidate.col == source.location.col;
-          }) == 1;
+          auto [it, fresh] = locations.try_emplace(header->getParent());
+          if (fresh)
+            for (Loop *other : loops.getLoopsInPreorder()) {
+              auto point = other->getStartLoc();
+              if (!point || point.getInlinedAt())
+                continue;
+              auto at = vereda::ir::location(point, header->getParent()->getName());
+              ++it->second[{at.file, at.line, at.col}];
+            }
+          bool unique = it->second[{loc.file, loc.line, loc.col}] == 1;
           if (loc.file == source.location.file && loc.line == source.location.line &&
               loc.col == source.location.col && loc.function == source.location.function &&
               !loop->getStartLoc().getInlinedAt() && unique && reached(header))

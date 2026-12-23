@@ -3084,7 +3084,7 @@ public:
 
     // Accesses are appended in event order. Every marker and byte of
     // one operation has the same preceding distinct clock.
-    struct AccessInfo { Term object, offset, startClock; };
+    struct AccessInfo { Term object, offset, startClock; bool aligned; };
     uint64_t widest = 1;
     std::vector<AccessInfo> info;
     info.reserve(accesses.size());
@@ -3100,7 +3100,10 @@ public:
           start = log[next - 1].clock;
         ++next;
       }
-      info.push_back({mem.object(access.pointer), mem.offset(access.pointer), start});
+      Term offset = mem.offset(access.pointer);
+      bool aligned = std::has_single_bit(access.bytes) &&
+                     (access.bytes == 1 || t.zeros(offset) >= unsigned(std::countr_zero(access.bytes)));
+      info.push_back({mem.object(access.pointer), offset, start, aligned});
       widest = std::max(widest, access.bytes);
     }
 
@@ -3203,7 +3206,9 @@ public:
         Term x = info[i].offset, y = info[j].offset;
         unsigned w = x.width();
         Term overlap;
-        if (a.bytes == 1 && b.bytes == 1) {
+        // Equal-size aligned intervals are identical or disjoint, including
+        // at the modular boundary of the offset domain.
+        if (a.bytes == b.bytes && info[i].aligned && info[j].aligned) {
           overlap = t.eq(x, y);
         } else if (a.bytes > 0 && b.bytes > 0 && a.bytes <= UINT64_MAX - b.bytes &&
                    (w >= 64 || a.bytes + b.bytes - 1 < (uint64_t(1) << w))) {
@@ -4313,6 +4318,7 @@ public:
     if (!saved.immediate && (saved.layout || mem.objectCount() > saved.memMark.objects)) {
       trace.truncateObjects(saved.memMark.objects, mem.objectCount());
       mem.rollbackObjects(saved.memMark);
+      syncHistorySites();
       if (saved.layout)
         mem.rollbackLayout(std::move(*saved.layout));
     }
@@ -7284,19 +7290,24 @@ private:
     return mem.load(st, ptr, cell.getType());
   }
 
+  // A value used as a fixed cell in one proposal may instead name an
+  // immutable SSA input in another. Keep only header positions and actual
+  // memory reads in these short-lived caches.
+  using PhiPositions = DenseMap<const PHINode *, unsigned>;
+  using ArrivalReads = DenseMap<const Value *, Term>;
+
   // Snapshot only values specific to this arrival. An immutable operand
   // can be encoded while checking a candidate, but recording a base visit
   // must not introduce bindings or symbols for it.
   Term arrivalValue(const analysis::Candidate &c, const Arrival &a, const Value *v,
-                    bool encodeImmutable) {
+                    bool encodeImmutable, PhiPositions &positions) {
     if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() == c.header) {
-      unsigned p = 0;
-      for (const PHINode &other : c.header->phis()) {
-        if (&other == phi)
-          break;
-        ++p;
+      if (positions.empty()) {
+        unsigned index = 0;
+        for (const PHINode &other : c.header->phis())
+          positions.try_emplace(&other, index++);
       }
-      return a.phiValues[p];
+      return a.phiValues[positions.find(phi)->second];
     }
     if (auto *cell = c.cell(v)) {
       memory::State st = a.mem;
@@ -7319,7 +7330,8 @@ private:
   // path's, which would narrow the candidate's values that are not header
   // phis and so assume more than was checked
   // (docs/survey/2026-12-11-step-candidate-facts.md).
-  Term holds(const analysis::Candidate &c, Arrival &a) {
+  Term holds(const analysis::Candidate &c, Arrival &a, PhiPositions &phiPositions,
+             ArrivalReads &reads) {
     std::swap(enc.facts, a.facts);
     // A preceding prefix visit can also leave a disjoint memory context.
     Term context = mem.getContext();
@@ -7328,7 +7340,14 @@ private:
       mem.setContext(context);
       std::swap(enc.facts, a.facts);
     });
-    auto input = [&](const Value *v) { return arrivalValue(c, a, v, true); };
+    auto input = [&](const Value *v) {
+      if (c.witness || !(isa<GlobalVariable, AllocaInst>(v) || c.cell(v)))
+        return arrivalValue(c, a, v, true, phiPositions);
+      auto [it, fresh] = reads.try_emplace(v);
+      if (fresh)
+        it->second = arrivalValue(c, a, v, true, phiPositions);
+      return it->second;
+    };
     if (c.pointer) {
       auto old = mem.getContext();
       mem.setContext(a.guard);
@@ -7564,6 +7583,7 @@ private:
         (*step->samples)[l->getHeader()].push_back(std::move(sample));
       }
     }
+    PhiPositions positions;
     if (base || (step && assume && opts.induction == 1 && opts.abstractInner.empty())) {
       auto &visits = base ? opts.candidates->baseVisits[l->getHeader()]
                           : (check ? step->goals : step->hypotheses)[l->getHeader()];
@@ -7582,7 +7602,9 @@ private:
           if (!evaluable(c, l, fi))
             continue;
           for (const auto &[value, coefficient] : c.terms) {
-            Term x = arrivalValue(c, a, value, false);
+            if (visit.values.contains(value))
+              continue;
+            Term x = arrivalValue(c, a, value, false, positions);
             if (x) {
               visit.values.try_emplace(value, x);
               if (captureConstants)
@@ -7601,6 +7623,8 @@ private:
     if (!is_contained(opts.candidates->headers, l->getHeader()))
       opts.candidates->headers.push_back(l->getHeader());
     SmallVector<Term, 2> all(arrivals.size(), t.boolean(true));
+    // All candidates see the same unmodified arrival until the final learn.
+    SmallVector<ArrivalReads, 2> reads(arrivals.size());
     // Only the ordinary candidates keep evidence, for witness invariants.
     auto collect = [&](const auto &list, auto &indices,
                        decltype(opts.candidates->evidence) *evidence) {
@@ -7611,8 +7635,8 @@ private:
         if (!evaluable(list[n], l, fi))
           continue;
         Term violated = t.boolean(false);
-        for (auto [a, h] : zip(arrivals, all)) {
-          Term in = holds(list[n], a);
+        for (auto [a, h, cache] : zip(arrivals, all, reads)) {
+          Term in = holds(list[n], a, positions, cache);
           violated = t.lor(violated, t.land(a.guard, t.lnot(in)));
           h = t.land(h, in);
         }
@@ -8335,7 +8359,11 @@ private:
                 GetElementPtrInst>(&i))
           continue;
         if (auto *store = dyn_cast<StoreInst>(&i)) {
-          if (!store->isSimple() || !isa<AllocaInst>(getUnderlyingObject(store->getPointerOperand())))
+          // IR preparation also marks possibly captured deadline stores
+          // volatile. The SC walker still models private locals as ordinary
+          // memory. A shared stack store would be observable at each wait.
+          auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(store->getPointerOperand()));
+          if (store->isAtomic() || !a || sharedSites.contains(a))
             return nullptr;
           continue;
         }
@@ -9282,6 +9310,11 @@ private:
     return true;
   }
 
+  bool polynomialIdentity(Term guard, Term lhs, Term rhs) {
+    Term proof = t.polynomialCondition(lhs, rhs);
+    return proof && unreachable(t.land(guard, t.lnot(proof)));
+  }
+
   // Find an unsigned upper bound on the modular change after the first
   // update. Probe increasingly wide low-bit masks, then bisect the final
   // interval. A high bit set can mean a decrement. Leave those folds to
@@ -9519,6 +9552,8 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+      return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
       return false;
@@ -9606,6 +9641,9 @@ private:
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
     }
     bool readRanges = t.readRanges();
+    // Keep an array writer's products in the same ring as the reader's.
+    auto keepWidths = t.keepSummaryWidths((sum.element || summaryCount) && !opts.induction &&
+                                          opts.property == Property::UnreachCall);
     if (sum.element)
       t.setReadRanges(true);
     auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
@@ -9778,7 +9816,8 @@ private:
       if (!reductionStep(fi, l, sum, {body, first, probe, inside}, k, next))
         return false;
       Term limit;
-      if (!unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))) {
+      if (!polynomialIdentity(body, next, t.add(x, delta)) &&
+          !unreachable(t.land(body, t.lnot(t.eq(next, t.add(x, delta)))))) {
         if (!opts.boundedReduction)
           return false;
         // The first store can reset the cell. Bound the change at every
@@ -9810,7 +9849,10 @@ private:
       mem.store(*representative, cell, prefix(k), sum.element);
       auto after = st;
       mem.store(after, cell, prefix(trips), sum.element);
-      st = mem.ite(t.ult(zero, trips), after, st);
+      // Expose the closed form only when the empty path is impossible.
+      st = unreachable(t.land(guard, t.eq(zero, trips)))
+               ? after
+               : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
       if (sum.proveFrame && !provesFrame(fi, l, sum, {body, first, st, inside},
                                          k, lower, trips, start, tile))
@@ -9846,11 +9888,14 @@ private:
       frame.arrivals.erase(sum.exit);
       frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
+      if (sum.filtered)
+        *opts.boundedReduction = true;
       summary = Summarising{k};
       if (tile.lanes)
         summary->target =
             t.symbol("tile_offset#" + std::to_string(summaryCount),
                      s.mkBVSort(mem.pointerBits()));
+      summary->filtered = sum.filtered;
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -9919,6 +9964,20 @@ private:
             });
       }
       auto [stored, bits] = summary->stored;
+      if (stored && sum.filtered) {
+        // Every completed iteration reaches this store. Preserve the exact
+        // value under its guard. On rejected inputs the suffix is unreachable,
+        // so use the same expression at lower endpoints to retain relations
+        // with the index. This image can prove safety but cannot report bugs.
+        Term fallback = bits;
+        auto bounds = inside;
+        enc.learn(stored, bounds);
+        for (Term input : summary->inputs)
+          if (auto b = encode::Encoder::known(bounds, input))
+            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
+        bits = t.ite(stored, bits, fallback);
+        stored = t.boolean(true);
+      }
       summary.reset();
       if (stored && !sum.reduction) {
         unsigned width = k.width(), ptrBits = mem.pointerBits();
@@ -10247,33 +10306,63 @@ private:
     return pointsTo.get();
   }
 
-  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
-    const size_t count = mem.historyCount();
-    if (historySites.size() > count)
-      historySites.resize(count);
-    SmallVector<unsigned, 4> partitions;
-    if (!count)
-      return partitions;
-    analysis::PointsTo::Result targets;
-    const auto *pt = getPointsTo();
-    // The rows are appended in the same order as historySites at each cut.
+  // A resumed cut can reuse a row number for another allocation site.
+  // Drop derived data when either appending or rolling back rows.
+  void syncHistorySites() {
+    if (historySites.size() > mem.historyCount()) {
+      historySites.resize(mem.historyCount());
+      historyRows.clear();
+      historical.clear();
+    }
+  }
+
+  analysis::PointsTo::Result historyTargets(const Value *v) {
+    syncHistorySites();
     // A missing association is unknown, never an empty points-to set.
-    if (historySites.size() == count && pt && pt->valid() && v &&
-        v->getType()->isPointerTy())
-      targets = pt->targets(v);
-    for (size_t i = 0; i < count; ++i)
-      if (!targets.complete || llvm::is_contained(targets.objects, historySites[i]))
+    if (historySites.size() != mem.historyCount() || !v || !v->getType()->isPointerTy())
+      return {};
+    const auto *pt = getPointsTo();
+    if (!pt || !pt->valid())
+      return {};
+    if (historyRows.empty())
+      for (unsigned i = 0; i < historySites.size(); ++i)
+        historyRows[historySites[i]].push_back(i);
+    return pt->targets(v);
+  }
+
+  SmallVector<unsigned, 4> historyPartitions(const Value *v) {
+    SmallVector<unsigned, 4> partitions;
+    if (!mem.historyCount())
+      return partitions;
+    auto targets = historyTargets(v);
+    if (!targets.complete) {
+      for (unsigned i = 0; i < mem.historyCount(); ++i)
         partitions.push_back(i);
+      return partitions;
+    }
+    for (auto *object : targets.objects)
+      if (auto it = historyRows.find(object); it != historyRows.end())
+        partitions.append(it->second);
+    llvm::sort(partitions);
     return partitions;
   }
 
   bool mayBeHistorical(const Value *v) {
-    return !historyPartitions(v).empty();
+    syncHistorySites();
+    if (!mem.historyCount())
+      return false;
+    if (auto it = historical.find(v); it != historical.end())
+      return it->second;
+    auto targets = historyTargets(v);
+    bool possible = !targets.complete || llvm::any_of(targets.objects, [&](auto *o) {
+      return historyRows.contains(o);
+    });
+    historical.try_emplace(v, possible);
+    return possible;
   }
 
   bool opaqueReachesHistory(const CallBase &c) {
-    if (historySites.size() > mem.historyCount())
-      historySites.resize(mem.historyCount());
+    syncHistorySites();
     if (historySites.size() != mem.historyCount())
       return true;
     if (historySites.empty())
@@ -10496,8 +10585,9 @@ private:
       if (errnoObject)
         roots.push_back(enc.value(errnoObject));
     }
-    if (historySites.size() > mem.historyCount())
-      historySites.resize(mem.historyCount());
+    syncHistorySites();
+    historyRows.clear();
+    historical.clear();
     bool precise = mem.havocHeader(st, roots, writes.unknown || opaque, writes.sites.size(),
                                    writes.releases(), slots, ranges, stores, sources,
                                    writes.stackSites.size());
@@ -11951,6 +12041,12 @@ private:
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
           }
+          if (auto *cmp = dyn_cast<ICmpInst>(&inst);
+              summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
+              cmp && cmp->isEquality() &&
+              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst)) &&
+              polynomialIdentity(guard, enc.value(cmp->getOperand(0)), enc.value(cmp->getOperand(1))))
+            enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -13691,6 +13787,9 @@ private:
                                              enc.sort(c.getType()))),
                       summary->index)
                 : enc.fresh(c.getType(), nondet.tag, true);
+      if (summary && summary->filtered && c.getType()->isIntegerTy() &&
+          !c.getType()->isIntegerTy(1) && c.getType()->getIntegerBitWidth() <= 64)
+        summary->inputs.push_back(v);
       // Outside loops the entry activation visits a site at most once.
       if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
           !c.getMetadata("vereda.uninitialised") &&
@@ -17769,6 +17868,8 @@ private:
   bool incremental;
   const Function *entryFn = nullptr;
   SmallVector<const Value *, 4> historySites;
+  DenseMap<const Value *, SmallVector<unsigned, 2>> historyRows;
+  DenseMap<const Value *, bool> historical;
   size_t openClaims = 0; // claims made whose violation did not fold to false
   // Shared logical growth allowance; each loop also has a storage allowance.
   unsigned foldBudget = std::min(opts.maxBoundedUnroll, opts.foldedTermBudget);
@@ -17989,6 +18090,8 @@ private:
     Term index;
     std::pair<Term, Term> stored{};
     Term target{}, value{};
+    bool filtered = false;
+    SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;

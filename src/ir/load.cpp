@@ -2630,32 +2630,39 @@ static bool onlyFunctions(Value *, StringRef, SmallSetVector<Function *, 4> &,
 
 // Disjoint allocations are harmless. Follow direct-call parameters too;
 // an untraceable pointer, including one made from an integer, may alias.
-static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &seen) {
+static bool mayWriteObject(Value *p, Value *object, SmallPtrSetImpl<Value *> &safe,
+                           SmallPtrSetImpl<Value *> &active) {
   p = p->stripPointerCasts();
   if (p == object)
     return true;
   if (isa<GlobalVariable>(p) || isa<AllocaInst>(p))
     return false;
-  if (!seen.insert(p).second)
+  if (safe.contains(p))
+    return false;
+  if (!active.insert(p).second)
     return true;
-  auto may = [&](Value *v) {
-    SmallPtrSet<Value *, 16> path(seen.begin(), seen.end());
-    return mayWriteObject(v, object, path);
+  auto may = [&](Value *v) { return mayWriteObject(v, object, safe, active); };
+  auto inspect = [&] {
+    if (auto *gep = dyn_cast<GEPOperator>(p))
+      return may(gep->getPointerOperand());
+    if (auto *phi = dyn_cast<PHINode>(p))
+      return any_of(phi->incoming_values(), may);
+    if (auto *select = dyn_cast<SelectInst>(p))
+      return may(select->getTrueValue()) || may(select->getFalseValue());
+    auto *arg = dyn_cast<Argument>(p);
+    if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
+      return true;
+    return any_of(arg->getParent()->users(), [&](User *u) {
+      auto *call = dyn_cast<CallBase>(u);
+      return !call || call->getCalledOperand() != arg->getParent() ||
+             call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
+    });
   };
-  if (auto *gep = dyn_cast<GEPOperator>(p))
-    return may(gep->getPointerOperand());
-  if (auto *phi = dyn_cast<PHINode>(p))
-    return any_of(phi->incoming_values(), may);
-  if (auto *select = dyn_cast<SelectInst>(p))
-    return may(select->getTrueValue()) || may(select->getFalseValue());
-  auto *arg = dyn_cast<Argument>(p);
-  if (!arg || arg->getParent()->hasAddressTaken() || arg->getParent()->use_empty())
-    return true;
-  return any_of(arg->getParent()->users(), [&](User *u) {
-    auto *call = dyn_cast<CallBase>(u);
-    return !call || call->getCalledOperand() != arg->getParent() ||
-           call->arg_size() <= arg->getArgNo() || may(call->getArgOperand(arg->getArgNo()));
-  });
+  bool alias = inspect();
+  active.erase(p);
+  if (!alias)
+    safe.insert(p);
+  return alias;
 }
 
 // SROA can select between two addresses of slots in the same allocation.
@@ -2776,6 +2783,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
   }
   // An address derived without using object (for example inttoptr, or a
   // loaded alias) is absent from its use graph. Check every writer as well.
+  SmallPtrSet<Value *, 16> safe, active;
   for (Function &f : *load.getModule())
     for (Instruction *writer : facts.writers(f)) {
       Instruction &i = *writer;
@@ -2792,11 +2800,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
       // than assuming the instruction set contains only the cases above.
       if (i.mayWriteToMemory() && !dest && !isa<CallBase>(i))
         return false;
-      if (dest && !visited.contains(dest)) {
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(dest, object, aliases))
-          return false;
-      }
+      if (dest && !visited.contains(dest) && mayWriteObject(dest, object, safe, active))
+        return false;
       auto *call = dyn_cast<CallBase>(&i);
       Function *callee = call ? calledFunction(*call) : nullptr;
       if (call && call->isInlineAsm())
@@ -2820,8 +2825,7 @@ static bool functionObject(LoadInst &load, StringRef entry,
       for (Value *arg : call->args()) {
         if (!arg->getType()->isPointerTy() || visited.contains(arg))
           continue; // the address-use scan already checked visited arguments
-        SmallPtrSet<Value *, 16> aliases;
-        if (mayWriteObject(arg, object, aliases))
+        if (mayWriteObject(arg, object, safe, active))
           return false;
       }
       // External code can name a visible global without receiving its
@@ -7470,12 +7474,19 @@ static void restoreWitnessLocals(Module &m, ArrayRef<Function *> observers) {
 // Hide transfer intrinsics from those passes and restore them afterwards.
 static SmallVector<std::pair<Function *, std::string>, 4> keepMemoryTransfers(Module &m) {
   SmallVector<std::pair<Function *, std::string>, 4> saved;
-  for (Function &f : m)
+  for (Function &f : m) {
+    // A plain library call can become a fresh transfer intrinsic during
+    // InstCombine, after the original intrinsics have been hidden.
+    if (f.isDeclaration() && (f.getName() == "memcpy" || f.getName() == "memmove"))
+      for (User *u : f.users())
+        if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f)
+          c->addFnAttr(Attribute::NoBuiltin);
     if (f.getIntrinsicID() == Intrinsic::memcpy || f.getIntrinsicID() == Intrinsic::memmove ||
         f.getIntrinsicID() == Intrinsic::memcpy_inline) {
       saved.push_back({&f, f.getName().str()});
       f.setName("__vereda_keep_" + f.getName());
     }
+  }
   return saved;
 }
 
@@ -8025,7 +8036,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     lowerArrayGuards(*module, derefCheck);
   // Ordinary shared accesses belong to the SC dialect. Preserve observations
   // across combining passes, which otherwise forward/coalesce adjacent reads
-  // and writes using single-thread C assumptions. Locals still use mem2reg.
+  // and writes using single-thread C assumptions. Only private stack accesses may
+  // be combined. A captured alloca can be accessed by another thread.
   if (needsThreadModel(*module)) {
     for (Function &f : *module)
       for (Instruction &i : make_early_inc_range(instructions(f)))
@@ -8086,12 +8098,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     for (Function &f : *module) {
       if (f.isDeclaration())
         continue;
+      DenseMap<const AllocaInst *, bool> captured;
+      auto shared = [&](const Value *ptr) {
+        auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(ptr));
+        if (!a) return true;
+        auto [it, inserted] = captured.try_emplace(a);
+        if (inserted)
+          it->second = !isAllocaPromotable(a) && PointerMayBeCaptured(a, true);
+        return it->second;
+      };
       for (Instruction &i : instructions(f)) {
-        if (auto *l = dyn_cast<LoadInst>(&i);
-            l && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand())))
+        if (auto *l = dyn_cast<LoadInst>(&i); l && shared(l->getPointerOperand()))
           l->setVolatile(true);
-        if (auto *s = dyn_cast<StoreInst>(&i);
-            s && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand())))
+        if (auto *s = dyn_cast<StoreInst>(&i); s && shared(s->getPointerOperand()))
           s->setVolatile(true);
         bool atomic = isa<FenceInst>(i);
         if (auto *a = dyn_cast<AtomicRMWInst>(&i))

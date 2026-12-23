@@ -233,6 +233,9 @@ public:
   // Keep the claim and its reader's products at the same original width.
   // This does not enable expansion in the ordinary arithmetic builders.
   void preserveProductWidths() { preserveProductWidth = true; }
+  auto keepSummaryWidths(bool enable) {
+    return llvm::SaveAndRestore<bool>(preserveProductWidth, preserveProductWidth || enable);
+  }
   void polynomialVariable(Ref value) {
     if (preserveProductWidth && value.isBV())
       polynomialVariables.insert(value.id());
@@ -242,6 +245,9 @@ public:
   // expressions retain their exact unexpanded operations. Current counters
   // stay atomic even when their values name the preceding iteration plus one.
   Ref pointwisePolynomial(Ref value);
+  // Sufficient condition for a modular polynomial identity after selecting
+  // the written arm of array loads and lifting narrower index arithmetic.
+  Ref polynomialCondition(Ref left, Ref right);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -351,6 +357,8 @@ public:
   Ref bvor(const Ref &a, const Ref &b);
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
+  // Number of low bits proved zero on every path.
+  unsigned zeros(const Ref &e);
   // Count leading or trailing zero bits, returning the width for zero.
   Ref countZeros(const Ref &a, bool leading);
   Ref concat(const Ref &hi, const Ref &lo);
@@ -704,8 +712,8 @@ private:
   // decide without clearing scratch, for queries under one known.
   int decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth = 0);
   unsigned decisionBudget = 64;
-  // The entry index plus one of the youngest comparison, overflow test or
-  // select at or below e, 0 for none; a select counts as younger than every
+  // The youngest operation that consults bounds at or below e plus one,
+  // or 0 for none. A select counts as younger than every
   // term, as the walk compares its index with a new equality.
   uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
@@ -715,6 +723,8 @@ private:
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
     Not, Ite, UAddO, SAddO, SSubO, UMulO, SMulO, Select, Store,
   };
+  enum class BoundsUse { None, Predicate, Arithmetic, Select };
+  static BoundsUse boundsUse(Op op);
   struct Node {
     Op op;
     Ref a, b, c;
@@ -777,6 +787,7 @@ private:
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
+  Ref extractLeaf(const Ref &e, unsigned hi, unsigned lo);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
@@ -785,6 +796,13 @@ private:
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
+  // The bit count includes a sign bit for a signed value. Unknown
+  // signedness requires the original width including its sign bit.
+  struct Width {
+    unsigned bits;
+    bool hasSign;
+  };
+  Width effectiveWidth(Ref x, bool signedOnly = false);
   Ref narrowSignedDivision(Ref a, Ref b, bool remainder);
   // Only after a miss for this exact key with no intervening insertion.
   Ref makeNew(Node n, uint32_t hash);
@@ -864,8 +882,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
-  // Updated only in assertion builds. Keep the layout independent of NDEBUG:
-  // unit tests enable their own assertions even with a release library.
+  // Prevent slice folding from starting a nested range query.
   unsigned rangeQueryDepth = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
@@ -1082,8 +1099,6 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static bool lookInto(KnownBudget &budget, bool ite, Known known) {
     return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
-  // How many low bits of e, a sum or product, are known to be zero.
-  unsigned zeros(const Ref &e);
   // Bits needed for every unsigned value of e, using only global ranges
   // and structural zero extensions. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
