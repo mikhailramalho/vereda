@@ -2608,11 +2608,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
-  struct Missed {
-    uint64_t source, target;
-    Term where;
-  };
-  SmallVector<Missed, 4> missed;
+  SmallVector<std::pair<uint64_t, Term>, 4> missed; // edges that may not be there
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
     to = pointers(st, true, true, includeSource);
@@ -2645,7 +2641,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       const auto *own = st.separate.find({o, 0});
       Term backing = own ? own->prov : st.prov;
       Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
-      if (obj.kind == Kind::Heap && offHeap(uniform) && wholePointers(st, o))
+      // The words of a block the library holds are not the program's to
+      // lay out: its models and calls without a body fill them.
+      if (obj.libraryHeld ||
+          (obj.kind == Kind::Heap && offHeap(uniform) && wholePointers(st, o)))
         continue;
       const APInt *size = t.constant(obj.size);
       if (!size && obj.kind != Kind::Heap)
@@ -2771,7 +2770,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           cond = cond ? t.lor(cond, any) : any;
           edges[x] = cond;
           if (x != o && !objects[x].libraryHeld)
-            missed.push_back({o, x, t.land(t.land(guard, cond), t.land(live(o), live(x)))});
+            missed.push_back({x, t.land(t.land(guard, cond), t.land(live(o), live(x)))});
         }
       } else {
         for (uint64_t off = 0; n <= size->getZExtValue() - off; off += step)
@@ -2820,16 +2819,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       if (heap(x))
         root(x, t.eq(object(r), t.bv(x, ObjBits)));
   }
-  // A block the library holds is itself a root: where its words could not
-  // be listed, the roots of its targets are no certainty either.
-  DenseSet<uint64_t> uncertain;
-  for (const Missed &m : missed)
-    if (objects[m.source].libraryHeld)
-      uncertain.insert(m.target);
-  for (const Missed &m : missed) {
-    Term where = rooted.lookup(m.target);
-    leakWordsMissed = t.lor(leakWordsMissed, where && !uncertain.contains(m.target)
-                                                 ? t.land(m.where, t.lnot(where)) : m.where);
+  for (const auto &[x, where] : missed) {
+    Term root = rooted.lookup(x);
+    leakWordsMissed = t.lor(leakWordsMissed, root ? t.land(where, t.lnot(root)) : where);
   }
   // A root and a chain of live edges known at this exit certify reachability
   // without any fixpoint variables. Never seed a cycle from its own edges.
