@@ -3501,8 +3501,11 @@ Ref Terms::disjoin(const Ref &a, const Ref &b, bool symmetricChains) {
       FoldGuard guard(lorDepth);
       if (na->a == nb->a)
         return land(na->a, disjoin(na->b, nb->b, symmetricChains));
-      if (na->b == nb->b)
-        return land(disjoin(na->a, nb->a, symmetricChains), na->b);
+      // Keep distinct path prefixes intact when a shared suffix alone
+      // cannot settle the disjunction. Factoring it out can duplicate
+      // work in the solver when those prefixes are also used elsewhere.
+      if (na->b == nb->b && negates(na->a, nb->a, node(nb->a)))
+        return na->b;
       if (na->a == nb->b)
         return land(na->a, disjoin(na->b, nb->a, symmetricChains));
       if (na->b == nb->a)

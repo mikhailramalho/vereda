@@ -54,6 +54,7 @@ int main() {
   Term g = t.symbol("guard", s.mkBoolSort());
   Term h = t.symbol("other_guard", s.mkBoolSort());
   Term j = t.symbol("third_guard", s.mkBoolSort());
+  assert(t.lor(t.land(h, g), t.land(t.lnot(h), g)) == g);
   for (Term left : {t.land(g, h), t.land(h, g)})
     for (Term right : {t.land(g, j), t.land(j, g)})
       same(t.lor(left, right), s.mkOr(raw(left), raw(right)));
