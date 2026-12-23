@@ -350,12 +350,17 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
   // A pair of concrete addresses folds immediately. Estimate the remaining
   // address comparisons against the snapshot terms built below, including
   // one prefix choice per writing instruction for each read.
-  // Charge local prefixes too as a conservative upper bound. Prefer the
-  // region with the largest saving in symbolic operations.
-  std::vector<std::vector<Snapshot>> histories;
-  Term empty;
-  const Cell *history = nullptr;
-  size_t saving = 0;
+  // Charge local prefixes too as a conservative upper bound. Each
+  // disjoint symbolic region can use its own snapshot representation.
+  struct Writer {
+    std::vector<Snapshot> snapshots;
+    size_t localPrefix = 0;
+  };
+  struct History {
+    Term empty;
+    std::vector<Writer> writers;
+  };
+  std::unordered_map<const Cell *, History> histories;
   for (size_t i = 0; !symbolic.empty() && i < events.size(); ++i) {
     if (!cells[i] || !events[i].memory || concrete(events[i]) || cells[i]->first != i) continue;
     const auto &cell = *cells[i];
@@ -379,28 +384,27 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     constexpr size_t writeTerms = 3, lookupTerms = 6;
     size_t cost = writeTerms * cell.writes.size() +
                   cell.reads * (snapshots + lookupTerms * lastClock.size());
-    if (pairs > cost && pairs - cost > saving) {
-      history = &cell;
-      saving = pairs - cost;
-    }
-  }
-  std::vector<size_t> localPrefix;
-  if (history) {
-    localPrefix.resize(clocks.size());
-    const auto &first = events[history->first];
-    histories.resize(clocks.size());
-    empty = t.constArray(t.solver().mkBVSort(first.object.width()),
-                         t.bv(0, clockBits + first.width));
-    for (size_t i : history->writes) {
-      const auto &w = events[i];
-      auto &h = histories[w.thread];
-      Term before = h.empty() ? empty : h.back().state;
-      Term entry = t.concat(clockOf[i], w.value);
+    if (pairs <= cost) continue;
+    auto &history = histories[&cell];
+    const auto &first = events[cell.first];
+    history.empty = t.constArray(t.solver().mkBVSort(first.object.width()),
+                                 t.bv(0, clockBits + first.width));
+    // Allocate only active writers, keeping the original thread order.
+    llvm::SmallVector<unsigned, 4> threads;
+    for (const auto &entry : lastClock) threads.push_back(entry.first);
+    llvm::sort(threads);
+    history.writers.resize(threads.size());
+    for (size_t j : cell.writes) {
+      const auto &w = events[j];
+      auto slot = llvm::lower_bound(threads, w.thread) - threads.begin();
+      auto &h = history.writers[slot].snapshots;
+      Term before = h.empty() ? history.empty : h.back().state;
+      Term entry = t.concat(clockOf[j], w.value);
       Term after = t.ite(w.guard, t.store(before, w.object, entry), before);
       if (!h.empty() && events[h.back().index].clock == w.clock)
         h.back().state = after;
       else
-        h.push_back({i, after});
+        h.push_back({j, after});
     }
   }
   llvm::DenseMap<uint64_t, llvm::SmallVector<size_t, 4>> atomicEnds;
@@ -453,19 +457,21 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     }
     if (r.kind == Event::Write)
       continue;
-    if (&cell == history) {
+    if (auto it = histories.find(&cell); it != histories.end()) {
+      auto &history = it->second;
+      Term empty = history.empty;
       // The strictly increasing clocks within one thread make its visible
       // writes a prefix. Take the newest byte across the visible prefixes.
       // A read-modify-write must observe the state before its whole clock.
       Term latest = t.bv(0, clockBits);
       Term ok = r.initialValue ? matches(r.initialValue) : t.boolean(false);
-      for (const auto &h : histories) {
-        if (h.empty()) continue;
+      for (auto &writer : history.writers) {
+        const auto &h = writer.snapshots;
         Term available = empty;
         if (events[h.front().index].thread == r.thread) {
           // Reads advance in ledger order. Keep the first snapshot not
           // yet visible, excluding all writes at this instruction's clock.
-          auto &next = localPrefix[r.thread];
+          auto &next = writer.localPrefix;
           while (next < h.size() && h[next].index < i &&
                  events[h[next].index].clock != r.clock)
             ++next;

@@ -603,15 +603,18 @@ int main() {
     Events ledger;
     auto addr = t.symbol("addr", s.mkBVSort(64));
     auto correct = t.boolean(true);
-    for (unsigned i = 0; i < 8; ++i) {
-      auto clock = t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
-      for (unsigned j = 0; j < 4; ++j) {
-        unsigned n = i * 4 + j;
-        auto old = t.symbol("old_" + std::to_string(n), s.mkBVSort(40));
-        auto at = t.add(addr, t.bv(j, 64));
-        ledger.events.push_back({Event::RMW, 0, n, t.boolean(true), clock, at,
-                                 t.bv(n + 4, 40), 40, 0, true, t.bv(j, 40), old});
-        correct = t.land(correct, t.eq(old, t.bv(n, 40)));
+    int regions[2];
+    for (unsigned region = 0; region < 2; ++region) {
+      for (unsigned i = 0; i < 8; ++i) {
+        auto clock = t.symbol("clock_" + std::to_string(i + region * 8), s.mkBVSort(64));
+        for (unsigned j = 0; j < 4; ++j) {
+          unsigned n = i * 4 + j + region * 32;
+          auto old = t.symbol("old_" + std::to_string(n), s.mkBVSort(40));
+          auto at = t.add(addr, t.bv(j, 64));
+          ledger.events.push_back({Event::RMW, 0, n, t.boolean(true), clock, at,
+                                   t.bv(n + 4, 40), 40, 0, true, t.bv(j + region * 32, 40), old, &regions[region]});
+          correct = t.land(correct, t.eq(old, t.bv(n, 40)));
+        }
       }
     }
     concurrency::sequentiallyConsistent(t, ledger);
