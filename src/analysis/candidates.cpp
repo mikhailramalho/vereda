@@ -2,6 +2,7 @@
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
+#include "analysis/writes.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
 #include "analysis/differences.h"
@@ -1446,6 +1447,8 @@ static void stackCells(Loop &loop, DominatorTree &dt, std::vector<Candidate> &ou
                          {ConstantRange(c->getValue())}});
 }
 
+static constexpr unsigned MaxProposalsPerHeader = 32;
+
 // Re-evaluate a small integer expression from the current arrival. Only
 // constants and this header's registers may be leaves. In particular a
 // nondeterministic input of the current iteration is never a state guard.
@@ -1733,7 +1736,7 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
         ++count;
       };
       propose(expr);
-      if (count == 32)
+      if (count == MaxProposalsPerHeader)
         return;
       for (auto *n = dt.getNode(block); n && n->getBlock() != header;) {
         n = n->getIDom();
@@ -1752,20 +1755,75 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
         if (!registerExpression(guarded.guard, header, guarded))
           continue;
         propose(std::move(guarded));
-        if (count == 32)
+        if (count == MaxProposalsPerHeader)
           return;
       }
     }
   }
 }
 
+// A reload has no header phi to identify its loop. Propose the comparison
+// at the nearest enclosing header on the dominator path that has been
+// exited before the load. Nothing assumes the exit value is the value on
+// entry: holds() evaluates the load in each arrival snapshot, including
+// validity, alignment and initialisation, before checking the comparison.
+static void postLoopCell(LoadInst &load, CmpInst &cmp, bool truth, LoopInfo &loops,
+                         DominatorTree &dt, std::vector<Candidate> &out,
+                         DenseMap<BasicBlock *, unsigned> &counts) {
+  if (!load.isSimple() || load.getPointerAddressSpace())
+    return;
+  BasicBlock *header = nullptr;
+  for (auto *n = dt.getNode(load.getParent()); n; n = n->getIDom()) {
+    auto *loop = loops.getLoopFor(n->getBlock());
+    if (loop && loop->getHeader() == n->getBlock() && !loop->contains(&load)) {
+      header = loop->getHeader();
+      break;
+    }
+  }
+  if (!header || counts.lookup(header) >= MaxProposalsPerHeader)
+    return;
+
+  // Rebuild only fixed addresses. In particular a post-loop index or a
+  // pointer loaded at the exit cannot serve as a header input.
+  SmallVector<Instruction *, 4> path;
+  Value *base = load.getPointerOperand();
+  while (auto *gep = dyn_cast<GEPOperator>(base)) {
+    if (!gep->hasAllConstantIndices())
+      return;
+    if (auto *inst = dyn_cast<Instruction>(base))
+      path.push_back(inst);
+    base = gep->getPointerOperand();
+  }
+  if (auto *g = dyn_cast<GlobalVariable>(base)) {
+    if (!g->hasInitializer() || g->isThreadLocal() || g->isConstant())
+      return;
+  } else {
+    auto *a = dyn_cast<AllocaInst>(base);
+    if (!a || !dt.dominates(a, header) || !framePrivateLocal(a))
+      return;
+  }
+  auto expr = std::make_shared<WitnessExpression>();
+  expr->instructions.assign(path.rbegin(), path.rend());
+  expr->instructions.push_back(&load);
+  expr->instructions.push_back(&cmp);
+  expr->result = &cmp;
+  expr->negate = !truth;
+  Candidate c{header, {}, {}};
+  c.witness = std::move(expr);
+  out.push_back(std::move(c));
+  ++counts[header];
+}
+
 // An assertion on a value leaving a loop sometimes holds at every visit.
 // Recover the individual comparisons forced by a successful check, including
 // the short-circuit form in which a failing arm supplies zero to a join.
 // These are proposals only. Entry and preservation must establish each one.
-static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candidate> &out) {
+static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
+                                std::vector<Candidate> &out) {
   if (loops.empty())
     return;
+  // Budget only emitted cell proposals. Keep visiting assertions for other headers.
+  DenseMap<BasicBlock *, unsigned> cellCounts;
   SmallVector<std::pair<Value *, bool>> work;
   auto avoid = [&](BasicBlock *from, BasicBlock *to) {
     if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
@@ -1820,6 +1878,10 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, std::vector<Candid
     auto *value = cmp->getOperand(side);
     if (!isa<ConstantInt, ConstantFP>(bound))
       continue;
+    if (auto *load = dyn_cast<LoadInst>(value)) {
+      postLoopCell(*load, *cmp, truth, loops, dt, out, cellCounts);
+      continue;
+    }
     // Strip only single-input exit phis. A calculation after the loop,
     // a merge with another value or a reload is not a carried register.
     auto *phi = dyn_cast<PHINode>(value);
@@ -1931,7 +1993,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       DominatorTree dt(*f);
       LoopInfo loops(dt);
       if (calls.unreachCall)
-        postLoopComparisons(*f, loops, out);
+        postLoopComparisons(*f, loops, dt, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))

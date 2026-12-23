@@ -7404,7 +7404,8 @@ private:
           if (t.isFalse(valid))
             return valid;
           try {
-            enc.bind(load, mem.load(snapshot, p, load->getType()));
+            Term bits = mem.load(snapshot, p, load->getType());
+            enc.bind(load, enc.fromBits(bits, load->getType()));
           } catch (const Unsupported &) {
             // A detached expression that the memory representation cannot
             // evaluate is unusable evidence, not a limitation of the program.
