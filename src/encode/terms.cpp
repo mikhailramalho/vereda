@@ -1951,7 +1951,7 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
   cancelConditional(left, right);
   unsigned w = left.width();
   Ref guard = boolean(true);
-  bool product = false;
+  llvm::DenseSet<const void *> products;
   llvm::DenseMap<const void *, Ref> done;
   llvm::SmallVector<Ref, 16> work{left, right};
   while (!work.empty()) {
@@ -1964,6 +1964,13 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     Ref result = x;
     if (source) {
       Node n = *source;
+      // Clang lowers multiplication by a power of two to a shift.
+      if (n.op == Op::Shl) {
+        if (const APInt *amount = constant(n.b); amount && amount->ult(w)) {
+          n.op = Op::Mul;
+          n.b = bv(APInt::getOneBitSet(w, amount->getZExtValue()));
+        }
+      }
       if (n.op == Op::Ite) {
         if (!done.count(n.b.id())) {
           work.push_back(n.b);
@@ -1976,9 +1983,10 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
           work.push_back(done.count(n.a.id()) ? n.b : n.a);
           continue;
         }
-        product |= n.op == Op::Mul;
         Ref a = done.lookup(n.a.id()), b = done.lookup(n.b.id());
         result = make({n.op, a, b, {}});
+        if (n.op == Op::Mul || products.contains(a.id()) || products.contains(b.id()))
+          products.insert(result.id());
       } else if (n.op == Op::ZExt || n.op == Op::SExt) {
         const Node *part = node(n.a);
         if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
@@ -1995,10 +2003,28 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     done.try_emplace(x.id(), result);
     work.pop_back();
   }
-  if (!product)
+  if (products.empty())
     return {};
-  Ref diff = polynomialBinary(done.lookup(left.id()), done.lookup(right.id()), Op::Sub);
-  return diff && constant(diff) && constant(diff)->isZero() ? guard : Ref();
+  Ref lhs = done.lookup(left.id()), rhs = done.lookup(right.id());
+  Ref diff = polynomialBinary(lhs, rhs, Op::Sub);
+  if (diff && constant(diff) && constant(diff)->isZero())
+    return guard;
+  // A symbolic seed need not be a polynomial in the counter. If the
+  // polynomial parts differ by a constant, prove the residual equality
+  // separately in the same bit-vector ring.
+  auto *a = node(lhs), *b = node(rhs);
+  if (!a || !b || a->op != Op::Add || b->op != Op::Add)
+    return {};
+  Node x = *a, y = *b;
+  for (Node *sum : {&x, &y}) {
+    if (!products.contains(sum->a.id()))
+      std::swap(sum->a, sum->b);
+    if (!products.contains(sum->a.id()) || products.contains(sum->b.id()))
+      return {};
+  }
+  if (Ref delta = polynomialBinary(x.a, y.a, Op::Sub); delta && constant(delta))
+    return land(guard, eq(add(x.b, delta), y.b));
+  return {};
 }
 
 // A composed byte load can have a frame choice around its polynomial.
