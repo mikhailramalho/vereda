@@ -62,8 +62,8 @@ public:
       }
   }
 
-  // Adds each load that could read an address, without knowing the memory:
-  // any but one of a variable that is only loaded and stored to by name and
+  // Adds each read that could find an address, without knowing the memory:
+  // every atomic update, and any load but one of a variable that is only loaded and stored to by name and
   // never receives a pointer or one of these integers.
   void addLoads(const llvm::Module &m) {
     struct Variable {
@@ -104,6 +104,8 @@ public:
             it->second = variable(root);
           if (!it->second)
             add(l);
+        } else if (llvm::isa<llvm::AtomicRMWInst, llvm::AtomicCmpXchgInst>(&i)) {
+          add(&i);
         }
     for (bool changed = true; changed;) {
       changed = false;
