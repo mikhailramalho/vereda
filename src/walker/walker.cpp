@@ -9096,7 +9096,7 @@ private:
 
   bool probeIteration(FunctionInfo &fi, Loop *l, const Arrival &entry, Term k,
                       SmallVector<Access, 8> &effects, StoreInst *store = nullptr,
-                      Term *result = nullptr) {
+                      Term *result = nullptr, Arrival *transition = nullptr) {
     // Probe with private arrivals, trace, claims and candidate state.
     // The effect audit prohibits allocations, lifetime changes, opaque
     // calls and assumptions. Reuse the header terms but undo SSA binds.
@@ -9139,6 +9139,12 @@ private:
     trial.drive(frame, l, 0);
     if (trial.pathCuts || trial.truncatedInner)
       return false;
+    if (transition) {
+      auto &back = frame.arrivals[l->getHeader()];
+      if (back.size() != 1)
+        return false;
+      *transition = std::move(back.front());
+    }
     if (result) {
       // Require the whole input domain to reach the back edge. A path
       // killed by an assumption or an unsupported effect cannot certify
@@ -9305,6 +9311,65 @@ private:
         lo = mid + 1;
     }
     return t.bv(hi);
+  }
+
+  struct Scan {
+    Term start, valid;
+  };
+
+  // Bound an SSA reduction on completed iterations only. The regular
+  // representative walk below still checks every prefix, including paths
+  // that violate a property or stop before reaching the latch.
+  Term scanBound(FunctionInfo &fi, Loop *l, const analysis::Summary &sum, Arrival entry,
+                 Term k, Term trips, Term initial, Term partial, Term folded, Term guard,
+                 Scan &scan) {
+    Arrival back;
+    SmallVector<Access, 8> effects;
+    if (!probeIteration(fi, l, entry, k, effects, nullptr, nullptr, &back))
+      return {};
+    auto index = std::distance(l->getHeader()->begin(), sum.bounded->getIterator());
+    Term next = back.phiValues[index];
+    unsigned w = initial.width(), bits = mem.pointerBits();
+    if (Term limit = reductionLimit(back.guard, t.sub(next, partial))) {
+      // The sum of n modular increments can wrap. Its unsigned residue
+      // is still bounded by the product computed without wrapping.
+      return t.ule(t.zext(t.sub(folded, initial), trips.width()),
+                   t.mul(t.zext(trips, w), t.zext(limit, trips.width())));
+    }
+
+    // Use one independent whole object and prove that the scanned
+    // prefix fits. The element at k must still denote the same bytes
+    // when the final value is related to the completed scan.
+    unsigned bytes = w / 8;
+    if (!scan.start || !mem.prefixObject(entry.mem, scan.start, bytes))
+      return {};
+    Term span = t.mul(t.zext(trips, bits), t.bv(bytes, bits + trips.width()));
+    Term size = mem.size(mem.object(scan.start));
+    if (!unreachable(t.land(guard, t.ugt(span, t.zext(size, trips.width())))))
+      return {};
+    Term off = t.mul(enc.resize(k, bits, false), t.bv(bytes, bits));
+    Term v = mem.load(entry.mem, mem.advance(scan.start, off), sum.bounded->getType());
+    auto extreme = [&](bool minimum) {
+      Term choose = minimum ? t.slt(v, partial) : t.sgt(v, partial);
+      Term update = t.ite(choose, v, partial);
+      return unreachable(t.land(back.guard, t.lnot(t.eq(next, update))));
+    };
+    bool minimum = extreme(true);
+    if (!minimum && !extreme(false))
+      return {};
+    auto magnitude = [&](Term x) {
+      Term z = t.bv(0, w);
+      return t.ite(t.slt(x, z), t.sub(z, x), x);
+    };
+    Term bound = reductionLimit(back.guard, magnitude(v));
+    if (!bound)
+      return {};
+    // The exit is either the initial value or an accepted element.
+    // It bounds every scanned element in the same direction.
+    Term ordered = minimum ? t.sle(folded, v) : t.sge(folded, v);
+    scan.valid = t.land(t.ule(magnitude(v), bound), ordered);
+    Term entered = t.ult(t.bv(0, trips.width()), trips);
+    return t.lor(t.eq(folded, initial), t.land(entered, t.ule(magnitude(folded), bound)));
   }
 
   // A first interfering operation would see exactly the entry-state
@@ -9515,6 +9580,8 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (sum.bounded && (!opts.boundedReduction || begin || opts.induction))
+      return false;
     if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
@@ -9702,11 +9769,15 @@ private:
         exitBound = moved(folded, trips);
       }
     }
+    if (sum.bounded) {
+      partial = enc.fresh(sum.bounded->getType(), "bounded.partial");
+      folded = enc.fresh(sum.bounded->getType(), "bounded.exit");
+    }
     ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
-      if (v == sum.fold)
+      if (v == sum.fold || v == sum.bounded)
         return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       return se.isSCEVable(v->getType())
                  ? evaluate(frame, fi,
@@ -9760,6 +9831,19 @@ private:
     }
     Tile tile;
     std::optional<memory::State> representative;
+    Scan scan;
+    if (sum.bounded) {
+      if (t.isFalse(body))
+        return false;
+      Term initial = enc.value(sum.bounded->getIncomingValueForBlock(l->getLoopPreheader()));
+      if (sum.scan)
+        scan.start = evaluate(frame, fi, sum.scan->getStart(), l, {});
+      exitBound = scanBound(fi, l, sum, {body, first, st, inside}, k, trips, initial,
+                            partial, folded, guard, scan);
+      if (!exitBound)
+        return false;
+      *opts.boundedReduction = true;
+    }
     if (sum.reduction && !t.isFalse(body)) {
       Term cell = enc.value(sum.reduction->getPointerOperand());
       if (!t.constant(mem.object(cell)) || !t.constant(mem.offset(cell)))
@@ -9941,6 +10025,18 @@ private:
                         return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
                       });
       }
+    }
+    if (scan.valid) {
+      // Only change impossible inputs. Every real completed execution
+      // keeps the original bytes and provenance at every scanned index.
+      unsigned bits = mem.pointerBits();
+      mem.summarise(st, scan.start, folded.width() / 8, sum.bounded->getType(),
+                    enc.resize(trips, bits, false),
+                    [&t = t, k, valid = scan.valid, folded](const Term &n) {
+                      Term i = n.width() < k.width() ? t.zext(n, k.width() - n.width())
+                               : n.width() > k.width() ? t.extract(n, k.width() - 1, 0) : n;
+                      return std::make_pair(t.lnot(t.substitute(valid, k, i)), folded);
+                    });
     }
     if (sum.predicateLoad) st.predicateCounts.clear();
     for (auto &[v, term] : last)
