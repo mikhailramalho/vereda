@@ -253,17 +253,26 @@ class Configurations(unittest.TestCase):
         self.assertFalse(bench.slower(12, 12 * 1.1))
         self.assertFalse(bench.slower(9, 9 * 1.3))
         self.test.write_text("// RUN: --unwind 1\n")
-        ref = {"suite/sample": result(12), "suite/gone": result(12)}
-        cur = {"suite/sample": result(12 * 1.2), "suite/gone": result(20)}
-        self.assertEqual(len(drift.drifted(ref, cur, self.root, self.root)), 1)
-        self.assertEqual(drift.drifted(ref, {"suite/sample": result(12 * 1.1)},
-                                       self.root, self.root), [])
-        self.assertEqual(drift.drifted(ref, {"suite/sample": result(20, "FAILED")},
-                                       self.root, self.root), [])
+        def runs(*walls, verdict="SUCCESSFUL"):
+            return [{"suite/sample": result(wall, verdict), "suite/gone": result(wall)}
+                    for wall in walls]
+        def drifted(cur, ref_root=self.root):
+            return drift.drifted(runs(11, 12, 20), cur, ref_root, self.root)
+        slow = runs(14, 15, 13)
+        self.assertEqual(len(drifted(slow)), 1)
+        self.assertIn("| 12.00 | 14.00 |", drifted(slow)[0])
+        self.assertEqual(drifted(runs(13, 13, 13)), [])
+        # One slow run, or one as fast as before, is noise.
+        self.assertEqual(drifted(runs(12, 12, 40)), [])
+        self.assertEqual(drifted(runs(20, 20, 11)), [])
+        self.assertEqual(drifted(runs(20, 20, 20, verdict="FAILED")), [])
+        # Memory hardly varies, so it counts whatever the times are.
+        more = [{"suite/sample": (11, 0.1, 0.1, 400, "SUCCESSFUL")}] * 3
+        self.assertIn("memory", drifted(more)[0])
         other = self.root / "ref"
         (other / "tests" / "suite").mkdir(parents=True)
         (other / "tests" / "suite" / "sample.c").write_text("// RUN: --unwind 2\n")
-        self.assertEqual(drift.drifted(ref, cur, other, self.root), [])
+        self.assertEqual(drifted(slow, other), [])
 
     def benchmark(self, name):
         base = self.root / "base"

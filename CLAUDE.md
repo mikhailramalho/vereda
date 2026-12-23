@@ -105,9 +105,10 @@ base takes 10 s or more). `tests.yml`'s `bench` job, which starts once `regressi
 has passed on a pull request, takes the base's numbers from the Tests run on main
 (running the base's suite itself when main has none), the head's from `regression`, and
 comments only the tests that got better or worse. Small steps that each pass add up on main, so
-the `Drift` workflow (`drift.yml`), after each Tests run on main, compares its numbers
-with the main run a week earlier by the same margins (`tests/drift.py <ref-stats>
-<cur-stats> [--ref-root <tree>]`, same verdict and fixture only) and keeps one open
+the `Drift` workflow (`drift.yml`), after each Tests run on main, compares the medians of
+the last 7 runs with those of the 7 runs up to a week earlier by the same margins
+(`tests/drift.py <ref-dir> <cur-dir> [--ref-root <tree>]`, each directory holding one stats
+directory per run; same verdict and fixture only) and keeps one open
 `perf-drift` issue listing the tests that drifted.
 
 ## Architecture

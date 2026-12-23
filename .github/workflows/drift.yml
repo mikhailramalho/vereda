@@ -2,10 +2,10 @@ name: Drift
 
 # Each pull request is benchmarked only against its own base, so small
 # slowdowns can add up on main unseen. After each Tests run on main, compare
-# its numbers with those of the main run a week earlier (the oldest one
-# younger than that when there is none) by bench.py's margins (tests/drift.py)
-# and keep one open issue, labelled perf-drift, listing the tests that got
-# slower or use more memory. Nothing flagged leaves the issue alone.
+# the medians of the last 7 runs with those of the 7 runs up to a week earlier
+# by bench.py's margins (tests/drift.py) and keep one open issue, labelled
+# perf-drift, listing the tests that got slower or use more memory. One run
+# against one mostly finds noise. Nothing flagged leaves the issue alone.
 on:
   workflow_run:
     workflows: [Tests]
@@ -40,19 +40,22 @@ jobs:
       - name: Get the numbers
         id: stats
         run: |
-          gh run download "$RUN_ID" -n regress-stats -D cur-stats
           week=$(date -u -d "$CREATED - 7 days" +%Y-%m-%dT%H:%M:%SZ)
           list() {
             gh run list --workflow tests.yml --branch main --event push --status success \
               --created "$1" --limit "$2" --json databaseId,headSha,createdAt
           }
-          ref=$(list "<=$week" 1 | jq -c '.[0] // empty')
-          [ -n "$ref" ] || ref=$(list ">$week" 1000 | jq -c --arg id "$RUN_ID" \
-            '[.[] | select(.databaseId != ($id | tonumber))] | last // empty')
-          if [ -z "$ref" ] ||
-             ! gh run download "$(jq -r .databaseId <<< "$ref")" -n regress-stats -D ref-stats ||
+          # fetch <dir>: the numbers of the runs whose ids are on stdin.
+          fetch() {
+            xargs -P 4 -I{} gh run download {} -n regress-stats -D "$1/{}"
+          }
+          refs=$(list "<=$week" 7)
+          ref=$(jq -c '.[0] // empty' <<< "$refs")
+          if [ "$(jq length <<< "$refs")" -lt 7 ] ||
+             ! jq '.[].databaseId' <<< "$refs" | fetch ref-stats ||
+             ! { echo "$RUN_ID"; list "<$CREATED" 6 | jq '.[].databaseId'; } | fetch cur-stats ||
              ! git cat-file -e "$(jq -r .headSha <<< "$ref")^{commit}"; then
-            echo "::notice::no reference numbers from a week earlier; drift not checked"
+            echo "::notice::numbers missing for some of the runs; drift not checked"
             exit 0
           fi
           echo "sha=$(jq -r .headSha <<< "$ref")" >> "$GITHUB_OUTPUT"
@@ -72,11 +75,12 @@ jobs:
           REF_DATE: ${{ steps.stats.outputs.date }}
         run: |
           { echo "Tests on main that got slower or use more memory than a week earlier, by"
-            echo "tests/bench.py's margins, with the same verdict and fixture. Updated by the"
+            echo "tests/bench.py's margins, with the same verdict and fixture. The numbers are"
+            echo "medians of 7 runs, and every current run was slower. Updated by the"
             echo "Drift workflow after each Tests run on main; close it once handled."
             echo
-            echo "Reference: $REF_SHA (Tests run of $REF_DATE)."
-            echo "Current: $SHA (Tests run of $CREATED, run $RUN_ID)."
+            echo "Reference: the 7 runs up to $REF_SHA (Tests run of $REF_DATE)."
+            echo "Current: the 7 runs up to $SHA (Tests run of $CREATED, run $RUN_ID)."
             echo
             cat drift.md; } > body.md
           cat drift.md >> "$GITHUB_STEP_SUMMARY"
