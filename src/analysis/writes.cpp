@@ -1538,7 +1538,10 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
   };
   // A static alloca identity may name a live ancestor frame. Only
   // descendants that cannot call the owner are absent from the pre-state.
+  DenseMap<const Function *, bool> reaches;
   auto reachesOwner = [&](const Function *start) {
+    if (auto it = reaches.find(start); it != reaches.end())
+      return it->second;
     SmallVector<const Function *, 8> pending{start};
     SmallPtrSet<const Function *, 16> seenFunctions;
     while (!pending.empty()) {
@@ -1548,12 +1551,16 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
       for (const Instruction &i : instructions(f))
         if (auto *call = dyn_cast<CallBase>(&i)) {
           const Function *next = ir::calledFunction(*call);
-          if (!next || next == owner)
-            return true;
-          if (!next->isDeclaration())
+          if (!next || next == owner || reaches.lookup(next))
+            return reaches[start] = true;
+          if (!next->isDeclaration() && !reaches.contains(next))
             pending.push_back(next);
         }
     }
+    // A complete negative traversal proves every visited function safe,
+    // even in a cycle. A positive traversal proves only its own root.
+    for (auto *f : seenFunctions)
+      reaches[f] = false;
     return false;
   };
   const bool recursiveOwner = reachesOwner(owner);

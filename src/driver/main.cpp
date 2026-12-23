@@ -612,7 +612,7 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
   if (facts.empty())
     return {};
   auto declarations = witnessDeclarations();
-  vereda::analysis::LoopCache cache;
+  vereda::analysis::SourceInvariantCache cache;
   std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
   for (const auto &[header, global, value] : facts) {
     vereda::analysis::Candidate candidate{
@@ -3970,7 +3970,7 @@ static int run(int argc, char **argv) {
             witnessReplays.push_back(std::move(replay));
         }
         auto declarationEvidence = witnessDeclarations();
-        vereda::analysis::LoopCache cache;
+        vereda::analysis::SourceInvariantCache cache;
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
@@ -4007,24 +4007,27 @@ static int run(int argc, char **argv) {
           collect(cs);
         for (const auto &derived : vereda::analysis::carriedInvariants(checked))
           emit(derived);
+        using SourcePoint = std::tuple<std::string, unsigned, unsigned>;
+        DenseMap<Function *, std::map<SourcePoint, unsigned>> locations;
         for (const auto &source : sourceCongruences) {
           auto *header = dyn_cast_or_null<BasicBlock>(static_cast<Value *>(source.header));
           if (!header)
             continue;
-          auto &loops = cache.get(*header->getParent()).loops;
+          auto &loops = cache.loops.get(*header->getParent()).loops;
           auto *loop = loops.getLoopFor(header);
           if (!loop || loop->getHeader() != header || !loop->getStartLoc())
             continue;
           auto loc = vereda::ir::location(loop->getStartLoc(), header->getParent()->getName());
-          auto ordered = loops.getLoopsInPreorder();
-          bool unique = count_if(ordered, [&](Loop *other) {
-            auto point = other->getStartLoc();
-            if (!point || point.getInlinedAt())
-              return false;
-            auto candidate = vereda::ir::location(point, header->getParent()->getName());
-            return candidate.file == source.location.file &&
-                   candidate.line == source.location.line && candidate.col == source.location.col;
-          }) == 1;
+          auto [it, fresh] = locations.try_emplace(header->getParent());
+          if (fresh)
+            for (Loop *other : loops.getLoopsInPreorder()) {
+              auto point = other->getStartLoc();
+              if (!point || point.getInlinedAt())
+                continue;
+              auto at = vereda::ir::location(point, header->getParent()->getName());
+              ++it->second[{at.file, at.line, at.col}];
+            }
+          bool unique = it->second[{loc.file, loc.line, loc.col}] == 1;
           if (loc.file == source.location.file && loc.line == source.location.line &&
               loc.col == source.location.col && loc.function == source.location.function &&
               !loop->getStartLoc().getInlinedAt() && unique && reached(header))

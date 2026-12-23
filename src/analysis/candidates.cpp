@@ -394,10 +394,8 @@ std::vector<Candidate> comparisonCandidates(const BasicBlock &selected) {
 // Follow carried phis through nested exits. Resets on a nested loop's entry
 // do not identify its counter with the enclosing carried value. These links
 // select proposal operands only; they do not establish an equality.
-static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
-  Function &f = *const_cast<Function *>(selected.getParent());
-  DominatorTree dt(f);
-  LoopInfo li(dt);
+static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected,
+                                                  const DominatorTree &dt, const LoopInfo &li) {
   Loop *selectedLoop = li.getLoopFor(&selected);
   if (!selectedLoop || selectedLoop->getHeader() != &selected)
     return {};
@@ -444,28 +442,33 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
     unsigned width = left->getType()->getIntegerBitWidth();
     Candidate c{&selected, {}, {}};
     APInt offset(width, 0), one(width, 1);
-    auto expand = [&](auto &&self, const Value *v, APInt scale) -> bool {
+    // Discover leaves in the original left-to-right order. Then propagate
+    // each accumulated coefficient once down the shared expression DAG.
+    SmallVector<const BinaryOperator *, 16> postorder;
+    DenseMap<const Value *, APInt> weights;
+    DenseMap<const Value *, unsigned> leaves;
+    auto expand = [&](auto &&self, const Value *v) -> bool {
       if (!v->getType()->isIntegerTy(width))
         return false;
-      if (auto *constant = dyn_cast<ConstantInt>(v)) {
-        offset += scale * constant->getValue();
+      if (!weights.try_emplace(v, width, 0).second || isa<ConstantInt>(v))
         return true;
-      }
       if (auto *op = dyn_cast<BinaryOperator>(v)) {
-        if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub)
-          return self(self, op->getOperand(0), scale) &&
-                 self(self, op->getOperand(1), op->getOpcode() == Instruction::Sub ? -scale : scale);
+        if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub) {
+          if (!self(self, op->getOperand(0)) || !self(self, op->getOperand(1)))
+            return false;
+          postorder.push_back(op);
+          return true;
+        }
         if (op->getOpcode() == Instruction::Mul || op->getOpcode() == Instruction::Shl)
           if (auto *constant = dyn_cast<ConstantInt>(op->getOperand(1))) {
-            APInt factor = constant->getValue();
-            if (op->getOpcode() == Instruction::Shl) {
-              if (factor.uge(width))
-                return false;
-              factor = one.shl(factor.getZExtValue());
-            }
-            return self(self, op->getOperand(0), scale * factor);
+            if ((op->getOpcode() == Instruction::Shl && constant->getValue().uge(width)) ||
+                !self(self, op->getOperand(0)))
+              return false;
+            postorder.push_back(op);
+            return true;
           }
       }
+      const Value *term = v;
       if (auto *inst = dyn_cast<Instruction>(v)) {
         bool available = (inst->getParent() == &selected && isa<PHINode>(inst)) ||
                          (inst->getParent() != &selected && dt.dominates(inst->getParent(), &selected));
@@ -473,19 +476,38 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
           auto it = carried.find(v);
           if (it == carried.end() || ambiguous.contains(v))
             return false;
-          v = it->second;
+          term = it->second;
         }
       } else if (!isa<Argument>(v))
         return false;
-      auto it = llvm::find_if(c.terms, [&](const auto &term) { return term.first == v; });
-      if (it == c.terms.end())
-        c.terms.push_back({v, scale});
-      else
-        it->second += scale;
+      auto [it, fresh] = leaves.try_emplace(term, c.terms.size());
+      if (fresh)
+        c.terms.emplace_back(term, APInt(width, 0));
+      if (term != v)
+        leaves[v] = unsigned(it->second);
       return true;
     };
-    if (!expand(expand, left, one) || !expand(expand, right, -one))
+    if (!expand(expand, left) || !expand(expand, right))
       return;
+    weights[left] += one;
+    weights[right] -= one;
+    for (auto *op : reverse(postorder)) {
+      APInt scale = weights.lookup(op);
+      if (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub) {
+        weights[op->getOperand(0)] += scale;
+        weights[op->getOperand(1)] += op->getOpcode() == Instruction::Sub ? -scale : scale;
+      } else {
+        APInt factor = cast<ConstantInt>(op->getOperand(1))->getValue();
+        if (op->getOpcode() == Instruction::Shl)
+          factor = one.shl(factor.getZExtValue());
+        weights[op->getOperand(0)] += scale * factor;
+      }
+    }
+    for (const auto &[v, scale] : weights)
+      if (auto *constant = dyn_cast<ConstantInt>(v))
+        offset += scale * constant->getValue();
+      else if (auto it = leaves.find(v); it != leaves.end())
+        c.terms[it->second].second += scale;
     llvm::erase_if(c.terms, [](const auto &term) { return term.second.isZero(); });
     if (!llvm::any_of(c.terms, [&](const auto &term) {
           auto *phi = dyn_cast<PHINode>(term.first);
@@ -501,12 +523,14 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
   // Initial values of enclosing counters supply constant lower-bound
   // proposals for derived starts such as j = 2*i and k = j. Modular
   // differences alone admit negative aliases and cannot express signed order.
-  SmallPtrSet<const Value *, 16> visiting;
+  DenseMap<Value *, ConstantInt *> starts;
   auto initial = [&](auto &&self, Value *value) -> ConstantInt * {
     if (auto *constant = dyn_cast<ConstantInt>(value))
       return constant;
-    if (!visiting.insert(value).second)
-      return nullptr;
+    // Leave a null result while following a cycle.
+    auto [it, fresh] = starts.try_emplace(value, nullptr);
+    if (!fresh)
+      return it->second;
     ConstantInt *result = nullptr;
     if (auto *phi = dyn_cast<PHINode>(value)) {
       Loop *owner = li.getLoopFor(phi->getParent());
@@ -522,7 +546,7 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected) {
           result = dyn_cast_or_null<ConstantInt>(ConstantExpr::get(op->getOpcode(), left, right));
       }
     }
-    visiting.erase(value);
+    starts[value] = result;
     return result;
   };
   for (BasicBlock *block : selectedLoop->blocks()) {
@@ -619,7 +643,7 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
   LoopInfo li(dt);
   std::vector<Candidate> out;
   for (Loop *loop = li.getLoopFor(&selected); loop; loop = loop->getParentLoop())
-    for (auto &candidate : relationalAtHeader(*loop->getHeader()))
+    for (auto &candidate : relationalAtHeader(*loop->getHeader(), dt, li))
       out.push_back(std::move(candidate));
   return out;
 }
@@ -652,16 +676,24 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       if (c.allowed.size() > 1 || !c.allowed.front().isSingleElement())
         varyingAtHeader.try_emplace({c.header, c.terms.front().first}, &c);
     }
+  DenseMap<Function *, SmallVector<Function *, 4>> directCalls;
+  DenseMap<Function *, SmallVector<const Value *, 4>> directStores;
   SmallPtrSet<Function *, 16> reachable;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
     Function *f = work.pop_back_val();
     if (f->isDeclaration() || !reachable.insert(f).second)
       continue;
-    for (Instruction &i : instructions(f))
+    for (Instruction &i : instructions(f)) {
+      if (auto *store = dyn_cast<StoreInst>(&i))
+        if (isa<GlobalVariable>(store->getPointerOperand()))
+          directStores[f].push_back(store->getPointerOperand());
       if (auto *call = dyn_cast<CallBase>(&i))
-        if (Function *callee = ir::calledFunction(*call))
+        if (Function *callee = ir::calledFunction(*call); callee && !callee->isDeclaration()) {
+          directCalls[f].push_back(callee);
           work.push_back(callee);
+        }
+    }
   }
   // This family uses one-iteration checks. A nested loop (also through a
   // call) instead needs an exit relation: assuming header correlations
@@ -695,8 +727,7 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
         auto &calleeLI = cache.get(*callee).loops;
         for (Loop *loop : calleeLI.getLoopsInPreorder())
           headers.insert(loop->getHeader());
-        for (const BasicBlock &block : *callee)
-          callsIn(block);
+        append_range(callees, directCalls[callee]);
       }
       if (headers.size() > 1 || seen.contains(f))
         nestedHeaders.insert(headers.begin(), headers.end());
@@ -774,15 +805,10 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
       Function *callee = callees.pop_back_val();
       if (callee->isDeclaration() || !seen.insert(callee).second)
         continue;
-      for (Instruction &i : instructions(callee)) {
-        if (auto *store = dyn_cast<StoreInst>(&i))
-          if (auto it = cellIndex.find(store->getPointerOperand());
-              it != cellIndex.end() && !is_contained(writes, it->second))
-            writes.push_back(it->second);
-        if (auto *call = dyn_cast<CallBase>(&i))
-          if (Function *target = ir::calledFunction(*call))
-            callees.push_back(target);
-      }
+      for (const Value *dest : directStores[callee])
+        if (auto it = cellIndex.find(dest); it != cellIndex.end() && !is_contained(writes, it->second))
+          writes.push_back(it->second);
+      append_range(callees, directCalls[callee]);
     }
     if (writes.size() > maxCellsPerWriter)
       continue;
