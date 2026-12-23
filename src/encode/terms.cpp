@@ -5272,7 +5272,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     std::optional<Range> x = rangeOf(n->a, known), y = rangeOf(n->b, known);
     if (x && y && (x->hi < y->lo || y->hi < x->lo))
       return 0;
-    if (x && y) {
+    if (!truth.peeling && x && y) {
       // Equal values must agree modulo every common divisor of the strides.
       // A singleton has stride zero and contributes its only residue.
       uint64_t d = std::gcd(x->stride, y->stride);
@@ -5802,7 +5802,12 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
-      int d = isTrue(same) ? 1 : isFalse(same) ? 0 : decided(same, known, truth);
+      // Reserve stride disjointness for deciding predicates. Peeling extra
+      // stores here can make the same load reach different array prefixes
+      // as facts change or the walk runs out of budget. A guard on the
+      // first read then no longer covers the second.
+      int d = isTrue(same) ? 1 : isFalse(same) ? 0
+                          : decided(same, known, {truth.lookup, truth.orders, true});
       if (d == 1) {
         r = v;
         break;

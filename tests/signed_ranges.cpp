@@ -637,6 +637,11 @@ int main() {
     Term six = multiple(a, 6), nine = multiple(b, 9);
     assert(t.decide(t.eq(six, t.add(nine, t.bv(1, 32))), {}) == 0);
     assert(t.decide(t.eq(six, t.add(nine, t.bv(3, 32))), {}) == -1);
+    // The same incongruent indices should preserve a load used in a guard.
+    Term bytes = t.symbol("residue_bytes", (*solver)->mkArraySort(word, byte));
+    Term written = t.store(bytes, t.add(nine, t.bv(1, 32)), t.bv(0, 8));
+    Term read = t.select(written, six);
+    assert(t.assuming(read, {}) == read);
   }
   // Repeated root queries have identical fresh-query budgets. Facts (including
   // absent facts) are fetched once per version, and a set inside narrow must
