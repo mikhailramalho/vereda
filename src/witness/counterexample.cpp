@@ -180,12 +180,19 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   std::vector<const walker::Step *> ordered;
   for (const auto &step : trace)
     ordered.push_back(&step);
-  if (trace.clock)
-    std::stable_sort(ordered.begin(), ordered.end(), [&](const auto *a, const auto *b) {
-      const APInt *x = a->clock ? model.value(a->clock) : nullptr;
-      const APInt *y = b->clock ? model.value(b->clock) : nullptr;
+  if (trace.clock) {
+    using Timed = std::pair<const walker::Step *, const APInt *>;
+    std::vector<Timed> timed;
+    timed.reserve(ordered.size());
+    for (auto *step : ordered)
+      timed.emplace_back(step, step->clock ? model.value(step->clock) : nullptr);
+    std::stable_sort(timed.begin(), timed.end(), [](const Timed &a, const Timed &b) {
+      const APInt *x = a.second, *y = b.second;
       return x && y ? x->ult(*y) : !x && y;
     });
+    for (size_t i = 0; i < timed.size(); ++i)
+      ordered[i] = timed[i].first;
+  }
   unsigned violationThread = 0;
   for (const auto *entry : ordered) {
     const walker::Step &step = *entry;
