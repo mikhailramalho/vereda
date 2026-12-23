@@ -1004,6 +1004,8 @@ private:
   // Object selectors of fromProgramAddress results.
   llvm::DenseMap<const void *, encode::Term> programConverted;
   std::vector<encode::Term> codeAddresses;
+  // Addresses available to the runtime's original argv and envp strings.
+  encode::Term runtimeStarts;
   // Pointers whose null comparison simplifies without expanding fromAddress()
   // or reading bases: pointer (kept alive) -> equivalent (p == null()).
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
