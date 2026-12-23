@@ -1781,6 +1781,26 @@ public:
   };
   DenseSet<const AllocaInst *> sharedSites;
   std::vector<ThreadStack> sharedStack;
+  // A concrete access can skip other concrete objects. Keep the complete
+  // original order whenever either side may denote more than one object.
+  struct ObjectIndex {
+    DenseMap<const void *, SmallVector<size_t, 1>> byId;
+    SmallVector<size_t> all;
+    bool symbolic = false;
+    void add(Term id, bool concrete) {
+      symbolic |= !concrete;
+      size_t i = all.size();
+      all.push_back(i);
+      byId[id.id()].push_back(i);
+    }
+    ArrayRef<size_t> candidates(const void *id) const {
+      if (!id || symbolic) return all;
+      auto it = byId.find(id);
+      if (it == byId.end()) return {};
+      return it->second;
+    }
+  };
+  ObjectIndex stackIndex;
   std::vector<std::pair<Term, uint64_t>> mutexRanges, stackConditions;
 
   // Walk publication sources before any initializer is encoded.
@@ -1872,9 +1892,11 @@ public:
   }
 
   void endStack(Term p, Term guard) {
-    for (auto &local : sharedStack)
-      if (local.pointer == p)
-        local.ends.emplace_back(guard, trace.clock);
+    auto it = stackIndex.byId.find(mem.object(p).id());
+    if (it == stackIndex.byId.end()) return;
+    for (size_t i : it->second)
+      if (sharedStack[i].pointer == p)
+        sharedStack[i].ends.emplace_back(guard, trace.clock);
   }
 
   void threadAccessCheck(Instruction &i, Term p, uint64_t n, bool write, Term guard) {
@@ -3784,6 +3806,28 @@ public:
     // Other properties still require proof of safe access for admission.
     std::vector<Term> heapInvalid;
     auto &accessInvalid = threadHeap.empty() ? synchronizationInvalid : heapInvalid;
+    auto index = [&](const auto &entries, auto objectOf) {
+      ObjectIndex result;
+      if (!threadMemoryAdmission.empty()) {
+        for (const auto &entry : entries) {
+          Term id = objectOf(entry);
+          result.add(id, t.constant(id) != nullptr);
+        }
+      }
+      return result;
+    };
+    bool reads = any_of(threadMemoryAdmission, [](const auto &access) { return !access.write; });
+    SmallVector<std::pair<Term, bool>> globals;
+    if (!threadMemoryAdmission.empty())
+      for (const GlobalVariable &g : threadMain->getParent()->globals())
+        if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
+            (reads || !g.isConstant()) && !mutexType(g.getValueType()))
+          globals.emplace_back(mem.global(&g), g.isConstant());
+    auto ownerId = [&](const auto &entry) { return mem.object(entry.pointer); };
+    auto globalIndex = index(globals, [&](auto entry) { return mem.object(entry.first); });
+    auto tlsIndex = index(tlsCopies, ownerId);
+    auto heapIndex = index(threadHeap, ownerId);
+    auto privateIndex = index(threadLocals, [](auto entry) { return entry.second; });
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
       Term object = mem.object(access.pointer);
@@ -3802,11 +3846,12 @@ public:
         fits = t.land(fits, t.lnot(dead));
         valid = t.lor(valid, t.land(matches, fits));
       };
-      for (const GlobalVariable &g : threadMain->getParent()->globals())
-        if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
-            (!access.write || !g.isConstant()) && !mutexType(g.getValueType()))
-          include(mem.global(&g), t.boolean(true));
-      for (auto [owner, pointer, global] : tlsCopies) {
+      const void *idKey = t.constant(object) ? object.id() : nullptr;
+      for (size_t i : globalIndex.candidates(idKey))
+        if (!access.write || !globals[i].second)
+          include(globals[i].first, t.boolean(true));
+      for (size_t i : tlsIndex.candidates(idKey)) {
+        auto [owner, pointer, global] = tlsCopies[i];
         if (t.isFalse(t.eq(object, mem.object(pointer)))) continue;
         Term live = t.boolean(true);
         if (owner) {
@@ -3823,18 +3868,23 @@ public:
         if (access.invalid)
           admitted = t.lor(admitted, t.eq(object, mem.object(pointer)));
       }
-      for (const auto &heap : threadHeap)
+      for (size_t i : heapIndex.candidates(idKey)) {
+        const auto &heap = threadHeap[i];
         if (!t.isFalse(t.eq(object, mem.object(heap.pointer))))
           include(heap.pointer, t.land(heap.guard, t.ult(heap.clock, access.clock)));
-      for (const auto &local : sharedStack)
+      }
+      for (size_t i : stackIndex.candidates(idKey)) {
+        const auto &local = sharedStack[i];
         if (!t.isFalse(t.eq(object, mem.object(local.pointer))))
           include(local.pointer, stackLive(local, access.clock));
+      }
       if (access.invalid) {
         t.addConstraint(t.eq(access.invalid, t.lnot(valid)));
         // A worker's private objects are dead by the time its result
         // can be read. Admit the expired identity for the property check
         // without making any of its bytes valid shared storage.
-        for (auto [owner, id] : threadLocals) {
+        for (size_t i : privateIndex.candidates(idKey)) {
+          auto [owner, id] = threadLocals[i];
           if (!owner) continue;
           const auto &end = events.events[workers[owner - 1].end];
           admitted = t.lor(admitted, t.land(t.eq(object, id),
@@ -15977,6 +16027,7 @@ private:
                           memory::Memory::Kind::Stack, &st);
     if (threads || mutexOnly) collectSyncFields(a.getAllocatedType(), p);
     if (threads && sharedSites.contains(&a)) {
+      stackIndex.add(mem.object(p), t.constant(mem.object(p)) != nullptr);
       sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
       mem.markGarbage(threadInitial, p);
     } else if (threads || mutexOnly)
@@ -16194,7 +16245,7 @@ private:
       // The synthetic nondeterministic leaf stores are already represented
       // by the allocation's initial bytes, including opaque record fields.
       if (threads && threadUninitialized(v) && isa<Instruction>(v) &&
-          any_of(sharedStack, [&](const auto &local) { return mem.object(local.pointer) == mem.object(p); }))
+          stackIndex.byId.contains(mem.object(p).id()))
         return true;
       if (threads) threadStores.emplace_back(w, p);
       if ((threads || mutexOnly) && mutexStorage(w->getPointerOperand(), p)) {
