@@ -5,13 +5,16 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Analysis/LoopInfo.h>
 namespace vereda::walker {
+class EntrySigns;
 // Reused only while the prover's analyses of this unchanged function live.
 struct RankingAnalysis {
   llvm::DominatorTree &dt;
   llvm::LoopInfo &li;
   analysis::Loops &loops;
   std::shared_ptr<TransitionAnalysis> transition;
-  std::optional<bool> totalFunction;
+  std::optional<bool> totalFunction, supportedPrefix;
+  llvm::SmallVector<llvm::Function *> pureHelpers;
+  std::shared_ptr<const EntrySigns> signs;
   // The last successful call used a structural orbit certificate, not a rank.
   bool objectOrbit = false;
   RankingAnalysis(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,

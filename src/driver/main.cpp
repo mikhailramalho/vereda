@@ -2524,7 +2524,9 @@ static int run(int argc, char **argv) {
       !dumpIROnly && !dumpIRToo && !dumpSMTOnly && !dumpSMTToo &&
       !noUnwindingAssertions &&
       (property == Property::NoOverflow || property == Property::ValidMemSafety) &&
-      threadedInput) {
+      threadedInput && (*module)->getFunction(entry) &&
+      vereda::analysis::maySequentializeThreads(*(*module)->getFunction(entry),
+                                               property == Property::ValidMemSafety)) {
     auto proof = CloneModule(**module);
     auto *f = proof->getFunction(entry);
     if (f && vereda::analysis::sequentializeThreads(*f, property == Property::ValidMemSafety)) {
