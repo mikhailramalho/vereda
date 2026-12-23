@@ -752,6 +752,7 @@ bool sameProjection(const Candidate &a, const Candidate &b) {
 
 std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
   std::vector<Candidate> result;
+  LoopCache cache;
   for (const Candidate *link : checked) {
     for (const auto &[v, coefficient] : link->terms) {
       // Each edge must identify a header snapshot whose checked facts hold
@@ -763,15 +764,18 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
       auto snapshot = solveFor(*link, copy);
       if (!snapshot)
         continue;
-      DominatorTree dt(*const_cast<Function *>(link->header->getParent()));
-      LoopInfo loops(dt);
+      auto &[dt, loops] = cache.get(*const_cast<Function *>(link->header->getParent()));
       if (!dt.dominates(copy->getParent(), link->header))
         continue;
       // LCSSA often inserts a copy on each exit before the merge. Walk
       // those copy/merge phis too; every leaf must be a loop-header value.
       std::vector<std::pair<const PHINode *, const BasicBlock *>> snapshots;
-      SmallPtrSet<const PHINode *, 16> active;
+      SmallPtrSet<const PHINode *, 16> active, done;
       auto collect = [&](auto &&self, const PHINode *phi) -> bool {
+        // A completed copy has already contributed all of its incoming
+        // edges. Revisit active nodes only to reject cycles.
+        if (done.contains(phi))
+          return true;
         if (!phi->getNumIncomingValues() || !active.insert(phi).second)
           return false;
         for (unsigned e = 0; e < phi->getNumIncomingValues(); ++e) {
@@ -785,6 +789,7 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
             return false;
         }
         active.erase(phi);
+        done.insert(phi);
         return true;
       };
       if (!collect(collect, copy) || snapshots.empty())
@@ -930,11 +935,10 @@ HeaderRanges witnessInputs(Loop &loop, const DominatorTree &dt) {
 // or even on every path to the comparison. Try its two regions only as
 // conjectures about header values. The step also checks a global load's
 // conjecture against the actual cell, even if a store preceded the load.
-std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderRanges &ranges) {
+std::vector<Candidate> WitnessProposals::collect(const BasicBlock &header, const HeaderRanges &ranges,
+                                                  bool modularOnly) {
   Function &f = *const_cast<Function *>(header.getParent());
-  DominatorTree dt(f);
-  LoopInfo loops(dt);
-  Loop *loop = loops.getLoopFor(&header);
+  Loop *loop = cache.get(f).loops.getLoopFor(&header);
   std::vector<Candidate> result;
   if (!loop || loop->getHeader() != &header)
     return result;
@@ -1000,6 +1004,8 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
         continue;
       Value *v = cmp->getOperand(0);
       auto mod = remainder(v);
+      if (modularOnly && !mod)
+        continue;
       if (mod)
         v = cast<BinaryOperator>(v)->getOperand(0);
       for (auto pred : {cmp->getPredicate(), cmp->getInversePredicate()}) {
@@ -1016,28 +1022,33 @@ std::vector<Candidate> witnessCandidates(const BasicBlock &header, const HeaderR
         propose(v, region, mod);
       }
     }
-  for (const auto &[value, range] : ranges)
-    propose(value, range);
-  for (const auto &difference : ranges.differences) {
-    if (difference.uninformative())
-      continue;
-    unsigned w = difference.width;
-    Candidate c{&header, {{difference.left, APInt(w, 1)},
-                         {difference.right, APInt::getAllOnes(w)}}, {}};
-    difference.forEach([&](const ConstantRange &range) { c.allowed.push_back(range); });
-    c.zeroExtendTerms = true;
-    result.push_back(std::move(c));
+  if (!modularOnly) {
+    for (const auto &[value, range] : ranges)
+      propose(value, range);
+    for (const auto &difference : ranges.differences) {
+      if (difference.uninformative())
+        continue;
+      unsigned w = difference.width;
+      Candidate c{&header, {{difference.left, APInt(w, 1)},
+                           {difference.right, APInt::getAllOnes(w)}}, {}};
+      difference.forEach([&](const ConstantRange &range) { c.allowed.push_back(range); });
+      c.zeroExtendTerms = true;
+      result.push_back(std::move(c));
+    }
   }
   // The property expression may already be constant even though its source
   // recurrence was retained. Reuse the recurrence producer's congruences;
   // an observed interval cannot express parity. These are proposals for the
   // same fresh initiation/preservation replay as the comparisons above.
-  for (auto &c : recurrenceCandidates(f, /*additional=*/true))
-    if (c.header == &header && c.modulus &&
-        llvm::all_of(c.terms, [&](const auto &term) {
+  if (visited.insert(&f).second)
+    for (auto &c : recurrenceCandidates(f, /*additional=*/true))
+      if (c.modulus)
+        recurrences[c.header].push_back(std::move(c));
+  for (const auto &c : recurrences[&header])
+    if (llvm::all_of(c.terms, [&](const auto &term) {
           return isa<ConstantInt>(term.first) || ranges.contains(term.first);
         }) && !is_contained(result, c))
-      result.push_back(std::move(c));
+      result.push_back(c);
   return result;
 }
 

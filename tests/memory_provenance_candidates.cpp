@@ -10,6 +10,27 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Extending a cached provenance array must not widen older prefixes.
+  {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl("e-p:64:64");
+    Memory mem(t, dl);
+    auto sort = (*solver)->mkBVSort(64);
+    Term index = t.symbol("idx", sort);
+    Term ar = t.constArray(sort, t.bv(0, 32));
+    for (unsigned i = 0; i < 8; ++i)
+      ar = t.store(ar, t.bv(i, 64), t.bv(i + 1, 32));
+    assert(mem.mayPointInto(t.select(ar, index), 8));
+    Term before = t.store(ar, t.bv(8, 64), t.bv(2, 32));
+    Term after = t.store(before, t.bv(9, 64), t.bv(9, 32));
+    after = t.store(after, t.bv(10, 64), t.bv(9, 32));
+    assert(mem.mayPointInto(t.select(after, index), 9));
+    assert(!mem.mayPointInto(t.select(before, index), 9));
+    assert(mem.mayPointInto(t.select(before, index), 8));
+  }
+
   // The same full-pointer provenance array can feed multiple partitions.
   // Each owner must see its own edges, including a shared-memory owner
   // when the array also backs the unpartitioned state.

@@ -90,6 +90,7 @@ static void checkIndices(unsigned bits) {
 }
 
 static void check(unsigned bits) {
+  vereda::analysis::SlotMerges merges;
   LLVMContext context;
   SMDiagnostic error;
   auto module = parseAssemblyString(R"(
@@ -149,7 +150,7 @@ static void check(unsigned bits) {
   assert(!verifyModule(*module, &errs()));
   auto *test = module->getFunction("test");
   auto var = [&](StringRef name) { return test->getValueSymbolTable()->lookup(name); };
-  auto slots = [&](StringRef name) { return globalPointerSlots(*cast<LoadInst>(var(name))); };
+  auto slots = [&](StringRef name) { return globalPointerSlots(merges, *cast<LoadInst>(var(name))); };
   using T = std::pair<const Value *, uint64_t>;
   auto *table = module->getNamedGlobal("table");
   auto wrapped = slots("wrapped");
@@ -169,7 +170,7 @@ static void check(unsigned bits) {
   auto through = [&](StringRef name) {
     const auto *call = cast<CallBase>(var(name));
     auto &load = cast<LoadInst>(call->getCalledFunction()->getEntryBlock().front());
-    return globalPointerSlots(load, {call});
+    return globalPointerSlots(merges, load, {call});
   };
   auto direct = through("direct");
   assert(direct.size() == 1 && direct.front() == T(table, 0));
@@ -177,6 +178,7 @@ static void check(unsigned bits) {
 }
 
 static void checkPhis(unsigned bits) {
+  vereda::analysis::SlotMerges merges;
   LLVMContext context;
   SMDiagnostic error;
   auto module = parseAssemblyString(R"(
@@ -246,18 +248,18 @@ static void checkPhis(unsigned bits) {
   auto load = [&](StringRef function) -> const LoadInst & {
     return *cast<LoadInst>(module->getFunction(function)->getValueSymbolTable()->lookup("value"));
   };
-  auto slots = globalPointerSlots(*cast<LoadInst>(var("merged")));
+  auto slots = globalPointerSlots(merges, *cast<LoadInst>(var("merged")));
   using T = std::pair<const Value *, uint64_t>;
   assert(slots.size() == 2 && is_contained(slots, T(module->getNamedGlobal("a"), bits / 8)) &&
          is_contained(slots, T(module->getNamedGlobal("b"), bits / 8)));
   auto *good = cast<CallBase>(var("good"));
   auto *bad = cast<CallBase>(var("bad"));
-  assert(globalPointerSlots(load("read"), {good}) == slots);
-  assert(globalPointerSlots(load("read"), {good, bad}).empty());
+  assert(globalPointerSlots(merges, load("read"), {good}) == slots);
+  assert(globalPointerSlots(merges, load("read"), {good, bad}).empty());
   for (auto name : {"atHeader", "missing", "dependent", "recurrence", "many"})
-    assert(globalPointerSlots(*cast<LoadInst>(var(name))).empty());
+    assert(globalPointerSlots(merges, *cast<LoadInst>(var(name))).empty());
   for (auto name : {"irreducible", "unreachablePred"})
-    assert(globalPointerSlots(load(name)).empty());
+    assert(globalPointerSlots(merges, load(name)).empty());
 }
 
 int main() {
