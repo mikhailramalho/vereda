@@ -35,6 +35,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vereda::encode {
@@ -635,6 +636,7 @@ public:
       ++boundsVersion;
       noBounds.clear();
       givenBounds.clear();
+      boundValues.clear();
     }
   }
   // Two sufficient clauses whose disjunction is cond == holds. Only small
@@ -650,10 +652,11 @@ public:
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
   // A failed postcondition on a join that merges symbolic data values.
   bool symbolicJoin(const Ref &claim) const;
-  enum class Budget { Nodes, ComparisonLeaves, NoReads };
+  enum class Budget { Nodes, ComparisonLeaves, NoReads, NoDataReads };
   // Whether e has at most cap distinct nodes, leaves included. ComparisonLeaves
   // counts a bit-vector symbol's equality with a constant as one Boolean literal.
   // NoReads also rejects an expression containing an array read.
+  // NoDataReads permits constant-indexed reads of Boolean flags.
   bool within(const Ref &e, unsigned cap, Budget budget = Budget::Nodes) const;
 
 private:
@@ -683,8 +686,17 @@ private:
   llvm::DenseSet<std::pair<const void *, unsigned>> noBounds;
   // Nonempty bounds narrow derives from a condition and polarity. Like
   // noBounds, these depend on global bounds, but not on the value given.
-  llvm::DenseMap<std::pair<const void *, unsigned>,
-                 llvm::SmallDenseMap<const void *, Bounds, 4>> givenBounds;
+  // Many different guards impose the same intervals. Intern their values
+  // separately so each fact and each empty map slot costs just two pointers.
+  struct BoundsHash {
+    size_t operator()(const Bounds &b) const {
+      return llvm::hash_combine(b.ulo, b.uhi, b.slo, b.shi,
+                                llvm::hash_combine_range(b.excluded.begin(), b.excluded.end()));
+    }
+  };
+  std::unordered_set<Bounds, BoundsHash> boundValues;
+  using GuardBounds = llvm::SmallDenseMap<const void *, const Bounds *, 4>;
+  llvm::DenseMap<std::pair<const void *, unsigned>, GuardBounds> givenBounds;
   // The value at constant index i of arr, past stores at other constant
   // indices, which arr moves over, and through joins whose two sides hold
   // the same value there (as a stream pointer does after a branch that

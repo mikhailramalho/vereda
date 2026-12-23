@@ -11,6 +11,42 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Two owners share an opaque call's provenance. A later call can reach
+  // the leaf either directly or through another object with outgoing edges.
+  // Both the source guard and the destination guard must hold.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto object = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true), true); };
+    Term a = object(), b = object(), link = object(), leaf = object();
+    auto *byte = llvm::Type::getInt8Ty(ctx);
+    mem.store(st, leaf, t.bv(37, 8), byte);
+    mem.store(st, link, leaf, llvm::PointerType::get(ctx, 0));
+    auto flag = [&](const char *name) { return t.symbol(name, (*solver)->mkBoolSort()); };
+    Term left = flag("left"), right = flag("right");
+    Term direct = flag("direct"), indirect = flag("indirect");
+    mem.havocCall(st, {a, b}, {t.ite(direct, leaf, mem.null()),
+                               t.ite(indirect, link, mem.null())}, false);
+    mem.havocCall(st, {t.ite(left, a, mem.null()), t.ite(right, b, mem.null())}, {}, true);
+    Term changed = t.lnot(t.eq(mem.load(st, leaf, byte), t.bv(37, 8)));
+    for (unsigned i = 0; i < 16; ++i) {
+      Term guard = t.boolean(true);
+      unsigned mask = 1;
+      for (Term f : {left, right, direct, indirect}) {
+        guard = t.land(guard, (i & mask) ? f : t.lnot(f));
+        mask <<= 1;
+      }
+      bool reached = (i & 3) && (i & 12);
+      auto expected = reached ? camada::CheckResult::SAT : camada::CheckResult::UNSAT;
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.land(guard, changed))}) == expected);
+    }
+  }
+
   // Unrelated data stays unchanged when an opaque call gets only a null
   // pointer. Retain the guard on both known bytes and separate arrays.
   for (unsigned bits : {32u, 64u})

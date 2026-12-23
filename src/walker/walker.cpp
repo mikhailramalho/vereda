@@ -4300,6 +4300,7 @@ public:
     if (opts.induction)
       opts.induction = bound;
     truncatedInner = false;
+    retryFrame = false;
     if (!stopped) {
       entry(f);
       finalizeStopped();
@@ -4385,7 +4386,7 @@ private:
     // A larger induction bound also deepens every inner unrolling. Rebuild
     // nested steps so no hypothesis or cut retains the old inner bound.
     return incremental && !threads && !mutexOnly && !(opts.induction && !inductionInnerLoops.empty()) && !summary &&
-           !stopped && !truncatedInner && !t.isFalse(guard);
+           !stopped && !truncatedInner && !retryFrame && !t.isFalse(guard);
   }
 
   void checkpoint(const Frame &frame, Loop *l, unsigned iteration,
@@ -9132,12 +9133,14 @@ private:
     Term guard, address;
     uint64_t bytes;
     bool store;
+    const Instruction *site;
+    Term value{};
   };
   SmallVector<Access, 8> *accesses = nullptr;
 
   bool probeIteration(FunctionInfo &fi, Loop *l, const Arrival &entry, Term k,
                       SmallVector<Access, 8> &effects, StoreInst *store = nullptr,
-                      Term *result = nullptr, Arrival *transition = nullptr) {
+                      Term *result = nullptr, Arrival *transition = nullptr, bool full = false) {
     // Probe with private arrivals, trace, claims and candidate state.
     // The effect audit prohibits allocations, lifetime changes, opaque
     // calls and assumptions. Reuse the header terms but undo SSA binds.
@@ -9180,20 +9183,21 @@ private:
     trial.drive(frame, l, 0);
     if (trial.pathCuts || trial.truncatedInner)
       return false;
-    if (transition) {
-      auto &back = frame.arrivals[l->getHeader()];
-      if (back.size() != 1)
-        return false;
-      *transition = std::move(back.front());
-    }
-    if (result) {
+    if (result || full) {
       // Require the whole input domain to reach the back edge. A path
       // killed by an assumption or an unsupported effect cannot certify
       // the recurrence.
       auto &back = frame.arrivals[l->getHeader()];
       if (back.empty() || !unreachable(t.land(entry.guard, t.lnot(anyGuard(back)))))
         return false;
-      *result = enc.value(store->getValueOperand());
+      if (result)
+        *result = enc.value(store->getValueOperand());
+    }
+    if (transition) {
+      auto &back = frame.arrivals[l->getHeader()];
+      if (back.size() != 1)
+        return false;
+      *transition = std::move(back.front());
     }
     return true;
   }
@@ -9226,7 +9230,47 @@ private:
     unsigned bytes = 0;
     bool reverse = false;
     unsigned tail = 0;
+    bool opposing = false;
+    // For each physical lane residue, periods back to its last replacement.
+    // Residues with no replacement in their orbit have no entry.
+    SmallVector<std::pair<unsigned, unsigned>, 4> replacements{};
+    SmallPtrSet<const Instruction *, 4> copies{};
   };
+
+  // A pair of runs from opposite ends covers [0, 2 * trips). Prove both
+  // writes for every iteration and exclude reads from the output. Even
+  // when offsets wrap, no iteration can observe a previous store.
+  bool proveOpposing(ArrayRef<Access> effects, Term guard, Term k, Term trips,
+                     Term start, uint64_t bytes, Tile &tile) {
+    unsigned bits = mem.pointerBits();
+    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+        bits > 64 || !mem.flatObject(start) ||
+        llvm::count_if(effects, [](const Access &a) { return a.store; }) < 2)
+      return false;
+    Term obj = mem.object(start);
+    Term n = enc.resize(k, bits, false);
+    Term count = enc.resize(trips, bits, false);
+    Term end = t.sub(t.add(count, count), t.bv(1, bits));
+    Term left = mem.ptr(obj, t.mul(n, t.bv(bytes, bits)));
+    Term right = mem.ptr(obj, t.mul(t.sub(end, n), t.bv(bytes, bits)));
+    Term low = t.boolean(false), high = low, bad = low;
+    for (const auto &a : effects) {
+      if (!a.store) {
+        bad = t.lor(bad, t.land(a.guard, t.eq(mem.object(a.address), obj)));
+        continue;
+      }
+      if (a.bytes != bytes)
+        return false;
+      Term l = t.eq(a.address, left), r = t.eq(a.address, right);
+      bad = t.lor(bad, t.land(a.guard, t.lnot(t.lor(l, r))));
+      low = t.lor(low, t.land(a.guard, l));
+      high = t.lor(high, t.land(a.guard, r));
+    }
+    if (!unreachable(t.lor(bad, t.land(guard, t.lnot(t.land(low, high))))))
+      return false;
+    tile = {2, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), false, 0, true};
+    return true;
+  }
 
   // In traversal order iteration k must finish cell k. It can dirty later
   // cells arbitrarily as long as the final iteration finishes the tail.
@@ -9283,9 +9327,24 @@ private:
       return false;
     unsigned bits = mem.pointerBits();
     SmallVector<uint64_t, 8> positions;
-    for (const auto &a : effects) {
-      if (!a.store || a.bytes != bytes)
+    SmallPtrSet<const Instruction *, 4> copies;
+    for (auto [i, a] : llvm::enumerate(effects)) {
+      if (a.bytes != bytes)
         return false;
+      // An isolated read immediately stored back to the same cell cannot
+      // influence control, checks or another cell. Keep both access checks.
+      if (!a.store) {
+        auto *r = cast<LoadInst>(a.site);
+        if (!r->hasOneUse() || !r->getType()->isIntegerTy(bytes * 8) ||
+            i + 1 == effects.size())
+          return false;
+        const Access &next = effects[i + 1];
+        auto *w = dyn_cast<StoreInst>(next.site);
+        if (!w || w->getValueOperand() != r || w->getParent() != r->getParent() ||
+            a.address != next.address || a.guard != next.guard)
+          return false;
+        copies.insert(w);
+      }
       Term off = t.substitute(mem.offset(a.address), k, t.bv(0, k.width()));
       auto *v = t.constant(off);
       if (!v || v->getActiveBits() > 64)
@@ -9306,24 +9365,168 @@ private:
     Term here = mem.advance(
         base, t.mul(enc.resize(k, bits, false), t.bv(lanes * bytes, bits)));
     SmallVector<Term, 8> writes(lanes, t.boolean(false));
+    enum { Preserve = 1, Replace = 2 };
+    SmallVector<unsigned, 8> kinds(lanes, 0);
     Term violation = t.boolean(false);
     for (auto [i, a] : llvm::enumerate(effects)) {
       unsigned lane = (positions[i] - offsets.front()) / bytes;
       Term p = mem.advance(here, t.bv(lane * bytes, bits));
       violation = t.lor(violation, t.land(a.guard, t.lnot(t.eq(p, a.address))));
-      writes[lane] = t.lor(writes[lane], a.guard);
+      if (a.store) {
+        writes[lane] = t.lor(writes[lane], a.guard);
+        kinds[lane] |= copies.contains(a.site) ? Preserve : Replace;
+      }
     }
     for (Term written : writes)
       violation = t.lor(violation, t.land(guard, t.lnot(written)));
     if (!unreachable(violation))
       return false;
+    // Each lane has a fixed effect on every iteration, even if several
+    // branches supply its value. Mixed effects need a separate proof.
+    if (is_contained(kinds, Preserve | Replace) || !is_contained(kinds, Replace))
+      return false;
     tile = {lanes, base, unsigned(bytes)};
+    if (!copies.empty()) {
+      tile.copies = std::move(copies);
+      // One address period later, the same cell appears in another lane.
+      // Start at each replacement and mark consecutive identity writes
+      // until the next replacement. Each lane is visited at most once.
+      uint64_t period = uint64_t(1) << (bits - Log2_64(bytes));
+      for (unsigned lane = 0; lane < lanes; ++lane) {
+        if (kinds[lane] != Replace)
+          continue;
+        unsigned slot = lane, back = 0;
+        do {
+          tile.replacements.emplace_back(slot, back++);
+          slot = (slot + period) % lanes;
+        } while (kinds[slot] == Preserve);
+      }
+    }
     return true;
   }
 
   bool polynomialIdentity(Term guard, Term lhs, Term rhs) {
     Term proof = t.polynomialCondition(lhs, rhs);
     return proof && unreachable(t.land(guard, t.lnot(proof)));
+  }
+
+  // For a forward recurrence the previous cell is the only part of
+  // the written object a later iteration may read. Check this frame
+  // for arbitrary predecessor values, independently of the proposed
+  // closed form. The first iteration sees the original memory.
+  bool carried(FunctionInfo &fi, Loop *l, const analysis::Summary &sum, const Arrival &entry,
+               Term start, Term k, Term &closed, bool &seed,
+               std::optional<memory::State> &representative) {
+    const auto *first = t.constant(mem.offset(start));
+    unsigned bits = mem.pointerBits(), width = sum.element->getIntegerBitWidth();
+    if (!first || !l->isInnermost() || sum.nondet || width < 8 || width != sum.stride * 8 ||
+        l->getExitingBlock() != l->getHeader() ||
+        any_of(
+            l->blocks(),
+            [](BasicBlock *bb) {
+              return any_of(*bb, [](Instruction &inst) {
+                if (auto *store = dyn_cast<StoreInst>(&inst);
+                    store && analysis::selfByteCopy(*store))
+                  return true;
+                if (auto *load = dyn_cast<LoadInst>(&inst); load && !load->getType()->isIntegerTy())
+                  return true;
+                return isa<CallBase, FreezeInst, ReturnInst>(inst) ||
+                       any_of(inst.operands(), [](Value *v) { return isa<UndefValue>(v); });
+              });
+            }))
+      return false;
+    auto at = [&](Term n) {
+      return mem.advance(start, t.mul(enc.resize(n, bits, false), t.bv(sum.stride, bits)));
+    };
+    auto probe = [&](Term n, Term prev, Term &value) {
+      Arrival trial = entry;
+      bool sample = n != k;
+      if (sample) {
+        trial.guard = t.substitute(entry.guard, k, n);
+        for (auto &v : trial.phiValues)
+          v = t.substitute(v, k, n);
+        trial.facts = {};
+      }
+      Term zero = t.bv(0, k.width());
+      if (prev) {
+        trial.guard = t.land(trial.guard, t.lnot(t.eq(n, zero)));
+        mem.store(trial.mem, at(t.sub(n, t.bv(1, k.width()))), prev, sum.element);
+      }
+      if (sample && t.isFalse(trial.guard))
+        return false;
+      SmallVector<Access, 8> effects;
+      if (!probeIteration(fi, l, trial, n, effects, nullptr, nullptr, nullptr, true))
+        return false;
+      Term here = at(n), before = at(t.sub(n, t.bv(1, k.width())));
+      Term written = t.boolean(false), bad = t.boolean(false);
+      for (const auto &a : effects) {
+        if (a.store) {
+          bad = t.lor(bad, t.land(a.guard, t.lnot(t.eq(a.address, here))));
+          written = t.lor(written, a.guard);
+          value = value ? t.ite(a.guard, a.value, value) : a.value;
+        } else if (prev) {
+          Term clash = t.eq(mem.object(a.address), mem.object(start));
+          if (a.bytes == sum.stride)
+            clash = t.land(clash, t.lnot(t.eq(a.address, before)));
+          bad = t.lor(bad, t.land(a.guard, clash));
+        }
+      }
+      return value && unreachable(t.lor(bad, t.land(trial.guard, t.lnot(written))));
+    };
+    Term base, d, next, result;
+    Term one = t.bv(1, k.width());
+    if (!probe(t.bv(0, k.width()), {}, base) || !probe(one, t.bv(0, width), d) ||
+        !probe(t.bv(2, k.width()), t.bv(0, width), next))
+      return false;
+    Term x = enc.fresh(sum.element, "predecessor.value");
+    if (!probe(k, x, result))
+      return false;
+    // Choose the true arms of conditional reads to propose differences
+    // from earlier summaries. Only the universal check below can admit
+    // this proposal. A different branch may refute it.
+    auto proposal = [&](Term v) {
+      return t.assuming(
+          v, [](const Term &) { return std::nullopt; }, ~0u, [](const Term &) { return 1; });
+    };
+    d = proposal(d);
+    next = proposal(next);
+    Term second = t.sub(next, d);
+    auto *c = t.constant(second);
+    if (!c || (*c)[0])
+      return false;
+    Term half = t.bv(c->lshr(1));
+    Term n = enc.resize(k, width, false);
+    Term delta = t.add(d, t.mul(t.sub(n, t.bv(1, width)), second));
+    Term positive = t.land(entry.guard, t.lnot(t.eq(k, t.bv(0, k.width()))));
+    if (!unreachable(t.land(positive, t.lnot(t.eq(result, t.add(x, delta))))))
+      return false;
+    // If the first difference at k=1 is d and the second difference
+    // is 2*h, f(k) = f(0) + (d-h)*k + h*k*k modulo the element width.
+    auto polynomial = [&](Term index) {
+      return t.add(base, t.add(t.mul(t.sub(d, half), index), t.mul(half, t.mul(index, index))));
+    };
+    closed = polynomial(n);
+    // A preceding seed can join the same data lambda if extending the
+    // polynomial back one step proves its value. The seed keeps its
+    // original provenance. The span proof leaves room in count for this
+    // extra cell for strides greater than one.
+    if (first->getZExtValue() == sum.stride && sum.stride > 1) {
+      auto before = entry.mem;
+      Term origin = mem.ptr(mem.object(start), t.bv(0, bits));
+      if (mem.canSummariseFields(origin, sum.stride, t.bv(1, bits), sum.stride)) {
+        Term initial = mem.load(before, origin, sum.element);
+        Term step = t.sub(d, second);
+        Term firstGuard = t.substitute(entry.guard, k, t.bv(0, k.width()));
+        if (unreachable(t.land(firstGuard, t.lnot(t.eq(base, t.add(initial, step)))))) {
+          seed = true;
+          closed = t.add(initial, t.add(t.mul(t.sub(step, half), n), t.mul(half, t.mul(n, n))));
+        }
+      }
+    }
+    memory::State after = entry.mem;
+    mem.store(after, at(t.sub(k, one)), polynomial(t.sub(n, t.bv(1, width))), sum.element);
+    representative = mem.ite(t.eq(k, t.bv(0, k.width())), entry.mem, after);
+    return true;
   }
 
   // Find an unsigned upper bound on the modular change after the first
@@ -9504,8 +9707,9 @@ private:
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
                                      mem.layout().getTypeStoreSize(sum.element), tile)) ||
          (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
-          proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
-                        sum.descending, tile)))) {
+          (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
+                         sum.descending, tile) ||
+           proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile))))) {
       outputs.clear();
       return true;
     }
@@ -9520,7 +9724,7 @@ private:
                             t.lnot(t.eq(j, k)));
     uint64_t size = mem.layout().getTypeStoreSize(sum.element);
     Term violation = t.boolean(false);
-    for (auto &[guard, p, bytes, store] : effects) {
+    for (auto &[guard, p, bytes, store, site, value] : effects) {
       Term bad = t.boolean(store);
       for (const Output &out : outputs) {
         Term here = cell(out.start, k);
@@ -9669,7 +9873,7 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
+    if (sum.filtered && (!opts.boundedReduction || begin))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
@@ -9755,6 +9959,12 @@ private:
       if (limit && be >= limit && sum.finalValues.empty()) {
         if (deferredNondet)
           *deferredNondet = sum.nondet;
+        // A frame or span proof needs the original entry. A checkpoint
+        // inside this loop would permanently bypass that proof, even once
+        // the growing bound covers the entire nested transition.
+        if (incremental && (sum.proveFrame || sum.checkSpan) && !pragma &&
+            set == opts.loopBounds.end() && opts.nextBound && opts.nextBound(limit) > limit)
+          retryFrame = true;
         return false;
       }
       nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
@@ -9918,6 +10128,8 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
+    Term closed;
+    bool seed = false;
     Outputs outputs;
     Tile tile;
     std::optional<memory::State> representative;
@@ -9993,15 +10205,22 @@ private:
                ? after
                : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
-      if (sum.proveFrame && !provesFrame(fi, l, sum, {body, first, st, inside},
-                                         k, lower, trips, start, tile, outputs))
-        return false;
+      bool frameOK = !sum.proveFrame || provesFrame(fi, l, sum, {body, first, st, inside},
+                                                     k, lower, trips, start, tile, outputs);
       if (!tile.lanes && sum.checkSpan) {
         unsigned bits = mem.pointerBits();
         APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, sum.stride));
         if (max.getActiveBits() < trips.width() &&
             !unreachable(t.land(guard, t.ugt(trips, t.bv(max.zextOrTrunc(trips.width()))))))
           return false;
+      }
+      if (!frameOK) {
+        if (begin || opts.induction || opts.property != Property::UnreachCall || !start ||
+            !t.constant(mem.object(start)) || t.constant(mem.object(start))->isZero() ||
+            !carried(fi, l, sum, {body, first, st, inside}, start, k, closed, seed, representative))
+          return false;
+        outputs.clear();
+        outputs.push_back({start});
       }
       if (outputs.size() > 1 && sum.nondet && !sum.filtered && t.constant(trips) &&
           feedsExplicitScan(fi, l))
@@ -10040,6 +10259,7 @@ private:
       if (sum.filtered)
         *opts.boundedReduction = true;
       summary = Summarising{k, outputs};
+      summary->copies = std::move(tile.copies);
       if (tile.lanes)
         summary->target =
             t.symbol("tile_offset#" + std::to_string(summaryCount),
@@ -10070,53 +10290,110 @@ private:
             [&t = t, total, periodBits, wide, k, tile,
              offset = mem.offset(start), target = summary->target,
              value = summary->value](const Term &n) {
-              // With no loads, even a wrapped write observes no previous tile.
-              // The last writer is the largest ordinal below total congruent
-              // to n modulo the number of cells in the pointer address space.
               Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
-              if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
-                Term last = t.sub(total, t.bv(1, wide));
-                Term delta = t.sub(last, index);
-                index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
-                                           wide - periodBits));
+              Term stored = t.boolean(true);
+              Term iteration;
+              if (tile.opposing) {
+                // Count back from the last iteration. The two runs end
+                // at count-1 and count, so their distances to n modulo
+                // the address period identify the most recent writer.
+                Term count = t.lshr(total, t.bv(1, wide));
+                Term last = t.sub(count, t.bv(1, wide));
+                auto distance = [&](Term d) {
+                  return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
+                };
+                Term l = distance(t.sub(last, index));
+                Term r = distance(t.sub(index, count));
+                iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
+              } else {
+                // Last ordinal below total congruent to n modulo the
+                // number of cells in the pointer address space.
+                if (k.width() + Log2_32_Ceil(tile.lanes) > periodBits) {
+                  Term last = t.sub(total, t.bv(1, wide));
+                  Term delta = t.sub(last, index);
+                  index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                             wide - periodBits));
+                }
+                if (tile.reverse)
+                  index = t.sub(t.sub(total, t.bv(1, wide)), index);
+                if (tile.tail) {
+                  Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+                  index = t.ite(t.ult(index, last), index, last);
+                }
+                if (!tile.replacements.empty()) {
+                  // A copied cell keeps its incoming value unless a previous
+                  // pass through the address space already replaced it.
+                  Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
+                  stored = t.boolean(false);
+                  for (auto [slot, back] : tile.replacements) {
+                    if (std::bit_width(back) + periodBits > wide)
+                      continue;
+                    Term delta = t.bv(APInt(wide, back).shl(periodBits));
+                    Term match = t.eq(lane, t.bv(slot, wide));
+                    stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
+                    if (back)
+                      index = t.ite(match, t.sub(last, delta), index);
+                  }
+                }
+                iteration = t.udiv(index, t.bv(tile.lanes, wide));
               }
-              if (tile.reverse)
-                index = t.sub(t.sub(total, t.bv(1, wide)), index);
-              if (tile.tail) {
-                Term last = t.sub(total, t.bv(tile.tail + 1, wide));
-                index = t.ite(t.ult(index, last), index, last);
-              }
-              Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
               iteration = t.extract(iteration, k.width() - 1, 0);
               Term address =
                   t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
               Term v = t.substitute(t.substitute(value, k, iteration), target,
                                     address);
-              return std::make_pair(t.boolean(true), v);
-            },
-            summary->address);
+              return std::make_pair(stored, v);
+            }, memory::Memory::ProvenanceWrites::All, summary->address);
       }
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
       frame.arrivals[sum.exit] = std::move(prefixExits);
-      // Filtered summaries require a single unconditional store.
-      if (sum.filtered && outputs.front().written) {
-        Term &stored = outputs.front().written, &bits = outputs.front().value;
-        // Every completed iteration reaches this store. Preserve the exact
-        // value under its guard. On rejected inputs the suffix is unreachable,
-        // so use the same expression at lower endpoints to retain relations
-        // with the index. This image can prove safety but cannot report bugs.
-        Term fallback = bits;
-        auto bounds = inside;
-        enc.learn(stored, bounds);
-        for (Term input : summary->inputs)
-          if (auto b = encode::Encoder::known(bounds, input))
-            fallback = t.substitute(fallback, input, t.bv(b->ulo, input.width()));
-        bits = t.ite(stored, bits, fallback);
-        stored = t.boolean(true);
+      if (sum.filtered) {
+        // All outputs must preserve the same nondeterministic inputs on
+        // completed iterations. A rejected input cannot reach the suffix.
+        // Pick one common replacement tuple for these proof-only paths.
+        Term accepted = t.boolean(true);
+        for (const Output &out : outputs)
+          if (out.written)
+            accepted = t.land(accepted, out.written);
+        SmallVector<std::pair<Term, Term>, 4> replacements;
+        if (summary->inputs.size() > 1 && outputs.size() > 1) {
+          // Independent lower endpoints can violate relations between
+          // inputs. Try a common model. It need not satisfy the filter at
+          // another index because only the rejected arm uses these values.
+          if (encode::checked(s, s.checkSatAssuming({t.queryTerm(accepted)})) ==
+              camada::CheckResult::SAT) {
+            solver::Model model(s, t);
+            for (Term input : summary->inputs)
+              if (const auto *v = model.value(input))
+                replacements.emplace_back(input, t.bv(*v));
+          }
+        }
+        if (replacements.empty()) {
+          auto bounds = inside;
+          enc.learn(accepted, bounds);
+          for (Term input : summary->inputs)
+            if (auto b = encode::Encoder::known(bounds, input))
+              replacements.emplace_back(input, t.bv(b->ulo, input.width()));
+        }
+        for (Output &out : outputs) {
+          if (!out.written)
+            continue;
+          Term fallback = out.value;
+          for (auto [input, value] : replacements)
+            fallback = t.substitute(fallback, input, value);
+          // A filter after this store rejects the iteration as well, so
+          // every output switches to the replacement tuple together.
+          out.value = t.ite(accepted, out.value, fallback);
+          out.written = t.boolean(true);
+        }
       }
       bool address = summary->address;
       summary.reset();
+      if (closed) {
+        outputs.front().written = t.boolean(true);
+        outputs.front().value = closed;
+      }
       // Capture every value from the same representative execution
       // before installing any of the output lambdas.
       for (const Output &out : outputs) {
@@ -10136,8 +10413,12 @@ private:
             continue;
           }
         }
-        mem.summarise(st, start, sum.stride, sum.element,
-                      enc.resize(remaining, ptrBits, false),
+        Term count = enc.resize(remaining, ptrBits, false);
+        if (seed) {
+          start = mem.ptr(mem.object(start), t.bv(0, ptrBits));
+          count = t.add(count, t.bv(1, ptrBits));
+        }
+        mem.summarise(st, start, sum.stride, sum.element, count,
                       [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
                         Term i = width < ptrBits   ? t.extract(n, width - 1, 0)
                                        : width > ptrBits ? t.zext(n, width - ptrBits)
@@ -10145,8 +10426,8 @@ private:
                         // Memory numbers elements from the suffix start.
                         i = t.add(i, lower);
                         return std::make_pair(t.substitute(stored, k, i), t.substitute(bits, k, i));
-                      },
-                      address);
+                      }, seed ? memory::Memory::ProvenanceWrites::PreserveFirst
+                              : memory::Memory::ProvenanceWrites::Stored, address);
       }
     }
     if (scan.valid) {
@@ -13924,7 +14205,16 @@ private:
       if (probe && probe->partial &&
           (probe->inputs.empty() || probe->inputs.front().first != &c))
         probe = nullptr;
-      if (probe && !probe->value) {
+      if (probe && probe->fpInputs) {
+        auto &inputs = *probe->fpInputs;
+        auto *type = c.getType();
+        if (inputs.empty() || !type->isFloatingPointTy() ||
+            inputs.front().getBitWidth() != type->getPrimitiveSizeInBits())
+          throw Unsupported("floating replay left its proposed path");
+        APFloat value(type->getFltSemantics(), inputs.front());
+        v = enc.value(ConstantFP::get(c.getContext(), value));
+        inputs = inputs.drop_front();
+      } else if (probe && !probe->value) {
         auto &inputs = probe->inputs;
         if (inputs.empty() || inputs.front().first != &c)
           throw Unsupported("input replay left its proposed path");
@@ -13970,8 +14260,10 @@ private:
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
       // without the "...", but returns the same type.
-      if (!opts.induction && opts.witness && c.getType() == callee->getReturnType())
-        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v);
+      bool floating = c.getType()->isFloatingPointTy();
+      if (!opts.induction && (opts.witness || (floating && opts.traceFloatInputs)) &&
+          c.getType() == callee->getReturnType())
+        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v, false, 0, nullptr, {}, floating);
       return guard;
     }
     if (name == "__VERIFIER_assume") {
@@ -16926,7 +17218,7 @@ private:
         threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
       }
       if (accesses)
-        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false, l});
       accessChecks(inst, guard, p, l->getType(), st);
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
@@ -16992,7 +17284,8 @@ private:
       if (shared)
         threadAccess(inst, p, v->getType(), enc.toBits(enc.value(v), v->getType()), true, guard, st);
       if (accesses)
-        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true});
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true, w,
+                             enc.toBits(enc.value(v), v->getType())});
       else
         writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
@@ -17021,9 +17314,11 @@ private:
       if (summary && !accesses && summary->target) {
         // Every lane has a writer. Select the last matching store in
         // execution order. The memory lambda binds target on each read.
-        auto &value = summary->value;
-        Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
-        value = value ? t.ite(match, bits, value) : bits;
+        if (!summary->copies.contains(&inst)) {
+          auto &value = summary->value;
+          Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
+          value = value ? t.ite(match, bits, value) : bits;
+        }
       } else if (summary && !accesses && !unchanged) {
         // Within each object the last store on this path wins.
         for (Output &out : summary->outputs) {
@@ -17231,7 +17526,7 @@ private:
     auto [it, inserted] = nondetSites.try_emplace(&c);
     if (inserted) {
       it->second.tag = name.str() + "@" + ir::location(c).str();
-      if (opts.witness) {
+      if (opts.witness || (opts.traceFloatInputs && c.getType()->isFloatingPointTy())) {
         it->second.locId = internLoc(c);
         it->second.textId = trace.internText(name);
       }
@@ -18112,6 +18407,7 @@ private:
   SmallVector<Caller, 4> callStack;
   std::optional<PendingCall> pendingCall;
   bool truncatedInner = false;
+  bool retryFrame = false;
   // Cuts that stopped a reachable path, for the finished-loop evidence.
   uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
@@ -18278,6 +18574,7 @@ private:
     Term index;
     MutableArrayRef<Output> outputs{};
     Term target{}, value{};
+    SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
     bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};

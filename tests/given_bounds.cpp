@@ -39,6 +39,15 @@ int main() {
          t.boolean(true));
   assert(t.given(t.ult(z, t.bv(5, 32)), t.ule(t.bv(5, 32), z), true) ==
          t.boolean(false));
+  // Equal intervals with different excluded values must remain distinct.
+  // Revisit the first guard after growing the pool and the guard maps.
+  auto first = t.eq(z, t.bv(1, 32));
+  for (unsigned i = 1; i <= 512; ++i) {
+    auto other = t.eq(z, t.bv(i, 32));
+    assert(t.given(z, other, false) == z);
+    assert(t.given(first, other, false) == (i == 1 ? t.boolean(false) : first));
+  }
+  assert(t.given(first, first, false) == t.boolean(false));
   t.releaseWalkTables();
   return 0;
 }
