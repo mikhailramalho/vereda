@@ -2082,6 +2082,29 @@ Term Memory::matchesObjects(Term p, ArrayRef<uint64_t> kept, ArrayRef<uint64_t> 
   return member(kept, false);
 }
 
+// For a fixed offset and access length, fitting is monotone in the size.
+// Use one representative only when the whole envelope agrees.
+Term Memory::decisiveSize(Term p, uint64_t n, ArrayRef<uint64_t> ids) {
+  if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
+    return {};
+  uint64_t lo = UINT64_MAX, hi = 0;
+  for (auto id : ids) {
+    auto *size = t.constant(objects[id].size);
+    if (!size)
+      return {};
+    lo = std::min(lo, size->getZExtValue());
+    hi = std::max(hi, size->getZExtValue());
+  }
+  if (n > hi)
+    return t.bv(hi, ptrBits);
+  auto range = t.range(offset(p));
+  if (range && range->lo > hi - n)
+    return t.bv(hi, ptrBits);
+  if (range && n <= lo && range->hi <= lo - n)
+    return t.bv(lo, ptrBits);
+  return {};
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term obj = object(p);
   heap = scalar = true;
@@ -2117,7 +2140,9 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     return t.boolean(false);
   }
   Term real = matchesObjects(p, kept, converted && !read ? ArrayRef(ids) : ArrayRef<uint64_t>());
-  Term size = uniformSize ? commonSize : this->size(obj);
+  Term size = uniformSize ? commonSize : decisiveSize(p, n, kept);
+  if (!size)
+    size = this->size(obj);
   Term fits = n == 1 ? t.ult(offset(p), size)
                      : t.land(t.ule(t.bv(n, ptrBits), size),
                               t.ule(offset(p), t.sub(size, t.bv(n, ptrBits))));
@@ -2159,6 +2184,10 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
     return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
   };
   Term known = t.boolean(false);
+  if (!uniformSize) {
+    commonSize = decisiveSize(p, n, kept);
+    uniformSize = bool(commonSize);
+  }
   if (uniformSize && uniformExists) {
     known = t.land(matchesObjects(p, kept), commonExists);
   } else {
@@ -2356,16 +2385,37 @@ Term Memory::deadAt(const State &st, uint64_t id) {
                              : t.select(st.dead, t.bv(id, ObjBits));
 }
 
-Term Memory::freed(const State &st, Term p) {
+Term Memory::deadMatch(const State &st, Term p, Kind kind, std::vector<uint64_t> *locals) {
   SmallVector<uint64_t, 8> kept;
-  for (uint64_t o : candidates(p))
-    if (o && o < objects.size() && objects[o].kind == Kind::Heap && o <= st.deadThrough &&
-        (objects[o].everDead || st.trackedDead != st.dead))
-      kept.push_back(o);
+  Term common;
+  bool uniform = true;
+  for (uint64_t o : candidates(p)) {
+    if (!o || o >= objects.size() || objects[o].kind != kind || o > st.deadThrough ||
+        (!objects[o].everDead && st.trackedDead == st.dead))
+      continue;
+    if (locals)
+      locals->push_back(o); // Preserve the original diagnostic candidate set.
+    Term dead = deadAt(st, o);
+    if (t.isFalse(dead))
+      continue;
+    if (kept.empty())
+      common = dead;
+    uniform &= common == dead;
+    kept.push_back(o);
+  }
+  if (kept.empty())
+    return t.boolean(false);
   Term any = matchesObjects(p, kept);
-  if (t.isFalse(any))
-    return any;
+  // An unresolved array read still costs a select. Keep its original
+  // object index shared with the other reads from the same pointer.
+  Term array, index;
+  if (uniform && !t.selected(common, array, index))
+    return t.land(any, common);
   return t.land(any, t.select(st.dead, object(p)));
+}
+
+Term Memory::freed(const State &st, Term p) {
+  return deadMatch(st, p, Kind::Heap, nullptr);
 }
 
 Term Memory::leaked(const State &st) {
@@ -2751,15 +2801,7 @@ Term Memory::untracked(const LeakGraph &graph, LeakQuery query) {
 }
 
 Term Memory::expired(const State &st, Term p, std::vector<uint64_t> &locals) {
-  size_t first = locals.size();
-  for (uint64_t o : candidates(p))
-    if (o && o < objects.size() && objects[o].kind == Kind::Stack && o <= st.deadThrough &&
-        (objects[o].everDead || st.trackedDead != st.dead))
-      locals.push_back(o);
-  Term any = matchesObjects(p, ArrayRef(locals).drop_front(first));
-  if (t.isFalse(any))
-    return any;
-  return t.land(any, t.select(st.dead, object(p)));
+  return deadMatch(st, p, Kind::Stack, &locals);
 }
 
 void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
