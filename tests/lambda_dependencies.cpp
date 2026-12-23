@@ -53,6 +53,12 @@ int main() {
     t.rollbackConstraints(mark);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) ==
            camada::CheckResult::UNSAT);
+    // A constant read of the same join stays with the array solver.
+    // Its value must agree with the symbolic path at that index.
+    Term fixed = t.bv(6, 8);
+    Term different = t.lnot(t.eq(t.select(a, fixed), expected));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.eq(x, fixed)), t.solverTerm(different)}) ==
+           camada::CheckResult::UNSAT);
     a = t.store(a, t.bv(200, 8), t.bv(9, 8));
     expected = t.ite(t.eq(x, t.bv(200, 8)), t.bv(9, 8), expected);
     same = t.eq(t.select(a, x), expected);

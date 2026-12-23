@@ -4224,11 +4224,15 @@ Ref Terms::uncached(const Ref &array, const Ref &index) {
       Ref old = select(rewriteArray(arr, preservedArrays), index);
       return isFalse(in) ? old : ite(in, select(rewriteArray(arr, writtenArrays), index), old);
     }
-    // Otherwise this read would constrain every reachable lambda at
-    // this index. Read the joined arrays as scalars instead. Stop once
-    // a single definition suffices, keeping ordinary store chains native.
-    FoldGuard guard(selectDepth);
-    return reduce(arr, index);
+    // Constant indices already share a cached read and native store
+    // lookups. Leave those choices intact for the array solver.
+    if (!constant(index)) {
+      // This symbolic read would constrain every reachable lambda at
+      // this index. Read the joined arrays as scalars instead. Stop once
+      // a single definition suffices, keeping ordinary store chains native.
+      FoldGuard guard(selectDepth);
+      return reduce(arr, index);
+    }
   }
   // Only a newly interned select needs the preservation equations.
   size_t before = entries.size();
