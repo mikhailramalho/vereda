@@ -143,8 +143,41 @@ static void firstOrdinary(unsigned bits) {
   }
 }
 
+static void heterogeneous(unsigned bits) {
+  auto solver = solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  encode::Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  memory::Memory mem(t, dl);
+  auto st = mem.initial();
+  auto allocate = [&](unsigned n) {
+    return mem.allocate(t.bv(n, bits), 4, t.boolean(true), true,
+                        memory::Memory::Kind::Heap, &st);
+  };
+  auto a = allocate(4), b = allocate(8);
+  auto g = t.symbol("small", (*solver)->mkBoolSort());
+  auto p = t.ite(g, a, b);
+  bool heap, scalar;
+  auto same = [&](encode::Term x, encode::Term y) {
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(x, y)))}) ==
+           camada::CheckResult::UNSAT);
+  };
+  for (unsigned n : {4, 5, 8, 9}) {
+    auto bad = n <= 4 ? t.boolean(false) : n <= 8 ? g : t.boolean(true);
+    same(mem.outOfBounds(p, n, heap, scalar), bad);
+    same(mem.readable(st, p, n), t.lnot(bad));
+  }
+  mem.free(st, a);
+  same(mem.freed(st, p), g);
+  mem.setLive(st, a, true);
+  same(mem.freed(st, p), t.boolean(false));
+  mem.free(st, b);
+  same(mem.freed(st, p), t.lnot(g));
+}
+
 int main() {
   for (unsigned bits : {32u, 64u}) {
+    heterogeneous(bits);
     firstOrdinary(bits);
     aliasesAndJoins(bits);
     zeroRequest(bits);
