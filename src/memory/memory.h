@@ -514,9 +514,8 @@ public:
   // written may then hold a pointer to any exposed object it got a pointer
   // into and to any object reached. An object reached is written only
   // where some object reached holds a pointer to it, and a written object
-  // may point to it only there, as far as a stored pointer's provenance has
-  // at most MaxReachCondition logical nodes (symbol-to-constant equalities
-  // count as literals); past that, on every path (#505).
+  // may point to it only there. Large selectors that exceed the projection
+  // budget conservatively admit every candidate (#505).
   // Arbitrary headers need independent provenance choices for each byte:
   // different earlier calls may have retained different pointers.
   void havocCall(State &st, llvm::ArrayRef<encode::Term> written,
@@ -620,9 +619,9 @@ public:
   static constexpr uint64_t MaxBytes = 1 << 20;
   static constexpr uint64_t FirstPage = 4096;
   static constexpr uint64_t MinSeparate = 1024;
-  // Nodes of a stored pointer's provenance up to which havocCall follows
-  // it only where it points to an object (#505). Symbol-to-constant equalities
-  // count as Boolean literals, including compact selector comparisons.
+  // Budget for projecting a stored pointer onto each target in havocCall.
+  // A choice of constant object IDs shares its existing branch conditions,
+  // so only its selector nodes and distinct IDs count.
   static constexpr unsigned MaxReachCondition = 16;
 
 private:

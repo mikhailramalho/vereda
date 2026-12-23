@@ -11,6 +11,42 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Unrelated data stays unchanged when an opaque call gets only a null
+  // pointer. Retain the guard on both known bytes and separate arrays.
+  for (unsigned bits : {32u, 64u})
+    for (bool own : {false, true})
+      for (unsigned nodes : {15u, 16u, 17u, 128u, 1024u}) {
+        auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+        assert(solver);
+        Terms t(**solver);
+        llvm::LLVMContext ctx;
+        llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+        Memory mem(t, dl);
+        auto st = mem.initial();
+        Term root = mem.allocate(t.bv(64, bits), 8, t.boolean(true), false);
+        if (own)
+          mem.own(st, root);
+        Term target = mem.allocate(t.bv(8, bits), 8, t.boolean(true), false);
+        Term guard = t.boolean(true);
+        for (unsigned i = 0; i < (nodes - 2) / 2; ++i) {
+          Term condition = t.symbol("g" + std::to_string(i), (*solver)->mkBoolSort());
+          guard = t.land(guard, i == 0 && nodes % 2 ? t.lnot(condition) : condition);
+        }
+        Term prov = t.ite(guard, mem.object(target), mem.object(mem.null()));
+        assert(t.within(prov, nodes) && !t.within(prov, nodes - 1));
+        auto *byte = llvm::Type::getInt8Ty(ctx);
+        Term original = t.bv(37, 8);
+        mem.store(st, target, original, byte);
+        mem.store(st, root, mem.ptr(prov, t.bv(0, bits)), llvm::PointerType::get(ctx, 0));
+        mem.havocCall(st, {root}, {}, true);
+        Term changed = t.lnot(t.eq(mem.load(st, target, byte), original));
+        auto possible = [&](Term cond) {
+          return (*solver)->checkSatAssuming({t.solverTerm(t.land(cond, changed))});
+        };
+        assert(possible(guard) == camada::CheckResult::SAT);
+        assert(possible(t.lnot(guard)) == camada::CheckResult::UNSAT);
+      }
+
   // Fixed partial havoc preserves both boundaries in full-pointer, byte
   // and shifted arrays. Two writes at the same index remain independent.
   for (unsigned bits : {32u, 64u})
