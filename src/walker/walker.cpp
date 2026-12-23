@@ -13326,7 +13326,8 @@ private:
         // Count every substitution, including uninitialised stand-ins and
         // inputs that change a branch before the next call is reached.
         probe->used = true;
-        auto value = *probe->value;
+        auto *site = probe->siteValues ? probe->siteValues->lookup(&c) : nullptr;
+        auto value = site ? site->getValueAPF() : *probe->value;
         bool losesInfo;
         value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
                       &losesInfo);
