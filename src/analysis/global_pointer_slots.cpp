@@ -132,33 +132,29 @@ Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallB
   return result;
 }
 
-namespace {
 // Induction can enter any loop header with arbitrary PHI values. In a
 // reducible CFG every cycle crosses such a header, so expanding only the
 // other PHIs follows ordinary incoming edges and cannot chase a recurrence.
 // Check each function lazily, including callers that supply actuals.
-struct Merges {
-  SmallPtrSet<const Function *, 2> checked;
-  SmallPtrSet<const BasicBlock *, 8> blocks;
-
-  bool contains(const PHINode &phi) {
-    auto *f = const_cast<Function *>(phi.getFunction());
-    if (checked.insert(f).second) {
-      DominatorTree dt(*f);
-      LoopInfo li(dt);
-      ReversePostOrderTraversal<Function *> order(f);
-      if (containsIrreducibleCFG<BasicBlock *>(order, li))
-        return false;
-      for (auto *bb : order)
-        if (!bb->phis().empty() && !li.isLoopHeader(bb) &&
-            all_of(predecessors(bb), [&](auto *pred) { return dt.isReachableFromEntry(pred); }))
-          blocks.insert(bb);
-    }
-    return blocks.contains(phi.getParent());
+bool SlotMerges::contains(const PHINode &phi) {
+  auto *f = const_cast<Function *>(phi.getFunction());
+  if (checked.insert(f).second) {
+    DominatorTree dt(*f);
+    LoopInfo li(dt);
+    ReversePostOrderTraversal<Function *> order(f);
+    if (containsIrreducibleCFG<BasicBlock *>(order, li))
+      return false;
+    for (auto *bb : order)
+      if (!bb->phis().empty() && !li.isLoopHeader(bb) &&
+          all_of(predecessors(bb), [&](auto *pred) { return dt.isReachableFromEntry(pred); }))
+        blocks.insert(bb);
   }
-};
+  return blocks.contains(phi.getParent());
+}
 
-SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site, Merges &merges) {
+namespace {
+
+SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site, SlotMerges &merges) {
   if (!load.isSimple() || !load.getType()->isPointerTy() ||
       load.getType()->getPointerAddressSpace() || load.getPointerAddressSpace())
     return {};
@@ -213,8 +209,8 @@ SmallVector<Target, 4> slotsAt(const LoadInst &load, const CallBase *site, Merge
 
 } // namespace
 
-SmallVector<Target, 4> globalPointerSlots(const LoadInst &load, ArrayRef<const CallBase *> calls) {
-  Merges merges;
+SmallVector<Target, 4> globalPointerSlots(SlotMerges &merges, const LoadInst &load,
+                                            ArrayRef<const CallBase *> calls) {
   if (calls.empty())
     return slotsAt(load, nullptr, merges);
   SmallSetVector<Target, 8> all;

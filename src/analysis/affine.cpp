@@ -59,6 +59,23 @@ void setRowValue(SparseRow &r, unsigned j, APInt value) {
   else
     it->second = std::move(value);
 }
+// Merge sorted expression columns without allocating absent coordinates.
+// Unlike a basis row, the result must retain its exact scale.
+SparseRow combine(const SparseRow &a, const SparseRow &b, bool subtract) {
+  SparseRow result;
+  auto it = a.begin();
+  for (const auto &[j, term] : b) {
+    while (it != a.end() && it->first < j)
+      result.push_back(*it++);
+    APInt value = subtract ? negative(term) : term;
+    if (it != a.end() && it->first == j)
+      value = sum(it++->second, value);
+    if (!value.isZero())
+      result.emplace_back(j, std::move(value));
+  }
+  result.append(it, a.end());
+  return result;
+}
 void normalize(SparseRow &r) {
   primitive(llvm::map_range(r, [](auto &entry) -> APInt & { return entry.second; }));
 }
@@ -305,7 +322,7 @@ struct Hull {
   Loop &loop;
   unsigned width;
   DenseSet<const Value *> needed;
-  mutable DenseMap<const Value *, std::optional<Row>> expressions;
+  mutable DenseMap<const Value *, std::optional<SparseRow>> expressions;
   std::vector<const Value *> values;
   DenseMap<const Value *, unsigned> index;
   const DataLayout &dl;
@@ -451,12 +468,12 @@ struct Hull {
         }
     }
   }
-  std::optional<Row> expression(const Value *v) const {
-    Row r = zero(values.size() + 1);
+  std::optional<SparseRow> expression(const Value *v) const {
+    SparseRow r;
     if (auto *c = dyn_cast<ConstantInt>(v)) {
       if (c->getBitWidth() != width)
         return std::nullopt;
-      r.back() = compact(c->getValue().sext(width + 1));
+      setRowValue(r, values.size(), compact(c->getValue().sext(width + 1)));
     } else {
       auto it = index.find(v);
       if (it == index.end()) {
@@ -472,33 +489,26 @@ struct Hull {
         }
         return std::nullopt;
       }
-      r[it->second] = APInt(2, 1);
+      r.emplace_back(it->second, APInt(2, 1));
     }
     return r;
   }
   // Apply simultaneous assignments. An absent expression is a fresh free
   // direction, preserving all relations among the other coordinates.
   void assign(Space &s,
-              const std::vector<std::pair<unsigned, std::optional<Row>>>
+              const std::vector<std::pair<unsigned, std::optional<SparseRow>>>
                   &updates) const {
     if (updates.empty() || s.rows.empty())
       return;
     // Evaluate sparse right sides against the old row before writing any
     // coordinate. In particular, edge phis are simultaneous assignments.
-    std::vector<std::vector<std::pair<unsigned, APInt>>> expressions;
-    for (const auto &[i, e] : updates) {
-      auto &terms = expressions.emplace_back();
-      if (e)
-        for (unsigned j = 0; j < e->size(); ++j)
-          if (!(*e)[j].isZero())
-            terms.emplace_back(j, (*e)[j]);
-    }
     for (SparseRow &r : s.rows) {
       Row results = zero(updates.size());
       for (unsigned u = 0; u < updates.size(); ++u)
-        for (const auto &[j, coefficient] : expressions[u])
-          if (const APInt &value = rowValue(r, j); !value.isZero())
-            results[u] = sum(results[u], product(coefficient, value));
+        if (const auto &rhs = updates[u].second)
+          for (const auto &[j, coefficient] : *rhs)
+            if (const APInt &value = rowValue(r, j); !value.isZero())
+              results[u] = sum(results[u], product(coefficient, value));
       for (unsigned u = 0; u < updates.size(); ++u)
         setRowValue(r, updates[u].first, std::move(results[u]));
     }
@@ -512,8 +522,8 @@ struct Hull {
     s.reduced = false;
   }
 
-  void selectImages(Space &s, unsigned coordinate, std::optional<Row> a,
-                    const std::optional<Row> &b) const {
+  void selectImages(Space &s, unsigned coordinate, std::optional<SparseRow> a,
+                    const std::optional<SparseRow> &b) const {
     if (!a || !b) {
       assign(s, {{coordinate, std::nullopt}});
       return;
@@ -522,12 +532,7 @@ struct Hull {
     // on the source span, their difference supplies a free direction in it;
     // otherwise the images coincide. This is the exact join, without a
     // matrix copy and elimination for each select.
-    std::vector<std::pair<unsigned, APInt>> difference;
-    for (unsigned j = 0; j < a->size(); ++j) {
-      APInt d = sum((*a)[j], negative((*b)[j]));
-      if (!d.isZero())
-        difference.emplace_back(j, std::move(d));
-    }
+    SparseRow difference = combine(*a, *b, true);
     for (const SparseRow &r : s.rows) {
       APInt value(2, 0);
       for (const auto &[j, coefficient] : difference)
@@ -541,7 +546,7 @@ struct Hull {
     assign(s, {{coordinate, std::move(a)}});
   }
 
-  std::optional<Row> arithmetic(const Instruction &i) const {
+  std::optional<SparseRow> arithmetic(const Instruction &i) const {
     auto *b = dyn_cast<BinaryOperator>(&i);
     if (!b || !affineOperation(*b))
       return std::nullopt; // casts (including extensions) are forgotten
@@ -551,11 +556,7 @@ struct Hull {
     switch (b->getOpcode()) {
     case Instruction::Add:
     case Instruction::Sub:
-      for (unsigned j = 0; j < a->size(); ++j)
-        (*a)[j] =
-            sum((*a)[j], b->getOpcode() == Instruction::Sub ? negative((*c)[j])
-                                                            : (*c)[j]);
-      return a;
+      return combine(*a, *c, b->getOpcode() == Instruction::Sub);
     case Instruction::Mul: {
       auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
       if (!k) {
@@ -564,8 +565,11 @@ struct Hull {
       }
       if (!k)
         return std::nullopt;
-      for (auto &x : *a)
-        x = product(x, compact(k->getValue().sext(width + 1)));
+      if (k->isZero())
+        return SparseRow{};
+      APInt factor = compact(k->getValue().sext(width + 1));
+      for (auto &term : *a)
+        term.second = product(term.second, factor);
       return a;
     }
     case Instruction::Shl: {
@@ -574,8 +578,8 @@ struct Hull {
         return std::nullopt;
       APInt factor(width + 2, 1);
       factor <<= k->getZExtValue();
-      for (auto &x : *a)
-        x = product(x, factor);
+      for (auto &term : *a)
+        term.second = product(term.second, factor);
       return a;
     }
     default:
@@ -636,8 +640,8 @@ struct Hull {
     if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple()) {
       auto cell = cells.find(address(load->getPointerOperand(), dl, site));
       if (cell != cells.end()) {
-        Row r = zero(values.size() + 1);
-        r[cell->second] = APInt(2, 1);
+        SparseRow r;
+        r.emplace_back(cell->second, APInt(2, 1));
         assign(state, {{j, std::move(r)}});
         return;
       }
@@ -685,7 +689,7 @@ struct Hull {
     if (cells.empty())
       return;
     for (auto [cell, j] : cells) {
-      std::optional<Row> init;
+      std::optional<SparseRow> init;
       if (auto *global = dyn_cast<GlobalVariable>(cell.first);
           global && pred->isEntryBlock() && entryFunction) {
         auto *constant = ConstantFoldLoadFromConst(
@@ -701,25 +705,25 @@ struct Hull {
         write(state, i, nullptr);
   }
 
-  std::optional<Row> incoming(const PHINode &p, const BasicBlock *pred) const {
+  std::optional<SparseRow> incoming(const PHINode &p, const BasicBlock *pred) const {
     auto *v = p.getIncomingValueForBlock(pred);
     if (!widened.contains(&p))
       return expression(v);
-    Row r = zero(values.size() + 1);
+    SparseRow r;
     if (auto *c = dyn_cast<ConstantInt>(v))
-      r.back() = compact(c->getValue().zext(width + 1));
+      setRowValue(r, values.size(), compact(c->getValue().zext(width + 1)));
     else if (auto *add = dyn_cast<BinaryOperator>(v);
              add && add->getOpcode() == Instruction::Add && add->getOperand(0) == &p &&
              isa<ConstantInt>(add->getOperand(1))) {
-      r[index.lookup(&p)] = APInt(2, 1);
-      r.back() = compact(cast<ConstantInt>(add->getOperand(1))->getValue().sext(width + 1));
+      r.emplace_back(index.lookup(&p), APInt(2, 1));
+      setRowValue(r, values.size(), compact(cast<ConstantInt>(add->getOperand(1))->getValue().sext(width + 1)));
     } else
       return std::nullopt;
     return r;
   }
 
   void phis(Space &s, const BasicBlock *dest, const BasicBlock *pred) const {
-    std::vector<std::pair<unsigned, std::optional<Row>>> updates;
+    std::vector<std::pair<unsigned, std::optional<SparseRow>>> updates;
     for (auto &p : dest->phis())
       if (auto it = index.find(&p); it != index.end())
         updates.push_back({it->second, incoming(p, pred)});
