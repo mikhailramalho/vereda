@@ -152,7 +152,7 @@ public:
   struct ConstraintMark {
     size_t constraints, definitions, pinnedSelects;
     uint64_t generation;
-    size_t separations;
+    size_t separations, asserted;
     bool eagerSeparations;
   };
   ConstraintMark markConstraints();
@@ -168,16 +168,19 @@ public:
   void addLayout(Ref constraint);
   struct Separation {
     Ref guard, begin, end, otherBegin, otherEnd;
+    bool asserted = false;
   };
   // Backends accepting deferred separations validate every SAT model before
   // publishing it. Other backends retain eager constraints.
   using LayoutValidator = std::function<bool(Terms &)>;
   static void setLayoutValidator(camada::SMTSolver &, LayoutValidator);
+  static void poppedLayoutScope(camada::SMTSolver &);
   static bool refineSolverLayouts(camada::SMTSolver &);
   bool deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd);
   llvm::ArrayRef<Separation> separations() const { return pendingSeparations; }
   bool separationsEager() const { return eagerSeparations; }
   Ref separationConstraint(const Separation &);
+  void assertSeparation(size_t index);
   void flushSeparations();
   void publishLayout();
   void observeLayout(Ref root);
@@ -1110,6 +1113,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
   std::vector<Separation> pendingSeparations;
+  std::vector<size_t> assertedSeparations;
   bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;

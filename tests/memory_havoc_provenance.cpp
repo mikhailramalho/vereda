@@ -831,7 +831,13 @@ int main() {
       return (*solver)->checkSatAssuming({t.queryTerm(exists), t.queryTerm(same)});
     };
     assert(collision() == camada::CheckResult::UNSAT);
+    assert(t.separations().front().asserted);
     t.rollbackConstraints(mark);
+    assert(!t.separations().front().asserted);
+    (*solver)->push();
+    assert(collision() == camada::CheckResult::UNSAT);
+    (*solver)->pop();
+    assert(!t.separations().front().asserted);
     assert(collision() == camada::CheckResult::UNSAT);
     // Plain check(), eager dump materialization, and rollback must agree.
     for (bool eager : {false, true}) {

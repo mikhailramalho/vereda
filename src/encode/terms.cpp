@@ -7,6 +7,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
 using llvm::APInt;
@@ -57,6 +58,25 @@ void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
     registry.backends[&s].validate = std::move(validate);
 }
 
+// A direct solver pop (or a scope owned by another builder) may discard
+// assertions without passing through this builder's ConstraintMark. Only
+// the owner has an exact undo log position for the scope.
+static thread_local Terms *rollingBack;
+
+void Terms::poppedLayoutScope(camada::SMTSolver &s) {
+  auto &registry = layoutRegistry();
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.backends.find(&s);
+  if (it == registry.backends.end()) return;
+  for (Terms *t : it->second.terms) {
+    if (t == rollingBack || t->assertedSeparations.empty()) continue;
+    for (size_t i : t->assertedSeparations)
+      t->pendingSeparations[i].asserted = false;
+    // Preserve log positions of any enclosing marked scope.
+    t->eagerSeparations = false;
+  }
+}
+
 bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
   LayoutBackend backend;
   {
@@ -93,12 +113,20 @@ Terms::Ref Terms::separationConstraint(const Separation &p) {
   return implies(p.guard, lor(ult(p.end, p.otherBegin), ult(p.otherEnd, p.begin)));
 }
 
+void Terms::assertSeparation(size_t index) {
+  auto pair = pendingSeparations[index];
+  if (pair.asserted) return;
+  addConstraint(separationConstraint(pair));
+  pendingSeparations[index].asserted = true;
+  assertedSeparations.push_back(index);
+}
+
 void Terms::flushSeparations() {
   if (eagerSeparations) return;
   eagerSeparations = true;
   if (!pendingSeparations.empty()) publishLayout();
-  for (const Separation &p : pendingSeparations)
-    addLayout(separationConstraint(p));
+  for (size_t i = 0; i < pendingSeparations.size(); ++i)
+    assertSeparation(i);
 }
 
 static uint64_t mixTermKey(uint64_t x) {
@@ -357,13 +385,17 @@ Terms::ConstraintMark Terms::markConstraints() {
   publishLayout();
   s.push();
   return {constraints.size(), definitions.size(), pinnedSelectOrder.size(), generation,
-          pendingSeparations.size(), eagerSeparations};
+          pendingSeparations.size(), assertedSeparations.size(), eagerSeparations};
 }
 
 void Terms::rollbackConstraints(ConstraintMark mark) {
   if (constraints.size() != mark.constraints)
     ++epoch;
   constraints.resize(mark.constraints);
+  while (assertedSeparations.size() > mark.asserted) {
+    pendingSeparations[assertedSeparations.back()].asserted = false;
+    assertedSeparations.pop_back();
+  }
   pendingSeparations.resize(mark.separations);
   eagerSeparations = mark.eagerSeparations;
   while (pinnedSelectOrder.size() > mark.pinnedSelects) {
@@ -373,6 +405,7 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
     selects.erase(key);
   }
   if (generation == mark.generation) {
+    llvm::SaveAndRestore<Terms *> owner(rollingBack, this);
     s.pop();
     for (size_t i = mark.definitions; i < definitions.size(); ++i)
       s.addConstraint(definitions[i]);
