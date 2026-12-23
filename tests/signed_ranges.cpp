@@ -618,6 +618,42 @@ int main() {
     };
     assert(t.decide(t.land(first, second), known) == 1);
   }
+  // given() must see arithmetic users of path bounds even when there
+  // are no comparisons below the arithmetic term.
+  for (unsigned bits : {8u, 32u, 64u}) {
+    Term x = t.symbol("arithmetic_" + std::to_string(bits), (*solver)->mkBVSort(bits));
+    Term zero = t.bv(0, bits), three = t.bv(3, bits);
+    Term positive = t.sle(zero, x), small = t.ult(x, three);
+    assert(t.given(t.sdiv(x, three), positive, true) == t.udiv(x, three));
+    assert(t.given(t.srem(x, three), positive, true) == t.urem(x, three));
+    assert(t.given(t.ashr(x, three), positive, true) == t.lshr(x, three));
+    assert(t.given(t.udiv(x, three), small, true) == zero);
+    assert(t.given(t.urem(x, three), small, true) == x);
+    Term mod = t.urem(x, t.bv(5, bits));
+    assert(t.extract(mod, bits - 1, 3) == t.bv(0, bits - 3));
+    assert(!t.constant(t.extract(mod, bits - 1, 2)));
+
+    // The unsigned hull of [-5,5] loses both endpoints. Translating
+    // across the signed boundary, in contrast, must leave it open.
+    for (int offset : {-1, 1, 127}) {
+      Term shifted = t.add(x, t.bv(offset, bits));
+      llvm::DenseMap<const void *, Terms::Bounds> facts;
+      auto lookup = [&](const Term &v) -> std::optional<Terms::Bounds> {
+        if (auto it = facts.find(v.id()); it != facts.end())
+          return it->second;
+        return std::nullopt;
+      };
+      for (Term c : {t.sle(t.bv(-5, bits), shifted), t.sle(shifted, t.bv(5, bits))})
+        t.narrow(c, true, lookup, [&](const Term &v, const Terms::Bounds &b) {
+          facts[v.id()] = b;
+        });
+      if (bits == 8 && offset == 127) {
+        assert(!lookup(x) || (lookup(x)->slo == -128 && lookup(x)->shi == 127));
+      } else {
+        assert(lookup(x) && lookup(x)->slo == -5 - offset && lookup(x)->shi == 5 - offset);
+      }
+    }
+  }
   // Translate unsigned bounds, including runs crossing either boundary.
   {
     Term x = t.symbol("translated", byte);

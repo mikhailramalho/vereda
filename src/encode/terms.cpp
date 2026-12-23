@@ -1945,6 +1945,62 @@ Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
   return result;
 }
 
+Ref Terms::polynomialCondition(Ref left, Ref right) {
+  if (left == right || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return {};
+  cancelConditional(left, right);
+  unsigned w = left.width();
+  Ref guard = boolean(true);
+  bool product = false;
+  llvm::DenseMap<const void *, Ref> done;
+  llvm::SmallVector<Ref, 16> work{left, right};
+  while (!work.empty()) {
+    Ref x = work.back();
+    if (done.count(x.id())) {
+      work.pop_back();
+      continue;
+    }
+    const Node *source = node(x);
+    Ref result = x;
+    if (source) {
+      Node n = *source;
+      if (n.op == Op::Ite) {
+        if (!done.count(n.b.id())) {
+          work.push_back(n.b);
+          continue;
+        }
+        guard = land(guard, n.a);
+        result = done.lookup(n.b.id());
+      } else if (n.op == Op::Add || n.op == Op::Sub || n.op == Op::Mul) {
+        if (!done.count(n.a.id()) || !done.count(n.b.id())) {
+          work.push_back(done.count(n.a.id()) ? n.b : n.a);
+          continue;
+        }
+        product |= n.op == Op::Mul;
+        Ref a = done.lookup(n.a.id()), b = done.lookup(n.b.id());
+        result = make({n.op, a, b, {}});
+      } else if (n.op == Op::ZExt || n.op == Op::SExt) {
+        const Node *part = node(n.a);
+        if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
+          result = part->a;
+        else if (part && (part->op == Op::Add || part->op == Op::Sub)) {
+          Node inner = *part;
+          Ref a = zext(inner.a, n.x), b = zext(inner.b, n.x);
+          result = inner.op == Op::Add ? add(a, b) : sub(a, b);
+        } else
+          result = zext(n.a, n.x);
+        guard = land(guard, eq(result, x));
+      }
+    }
+    done.try_emplace(x.id(), result);
+    work.pop_back();
+  }
+  if (!product)
+    return {};
+  Ref diff = polynomialBinary(done.lookup(left.id()), done.lookup(right.id()), Op::Sub);
+  return diff && constant(diff) && constant(diff)->isZero() ? guard : Ref();
+}
+
 // A composed byte load can have a frame choice around its polynomial.
 // Normalize independently on each arm, retaining every frame condition and
 // every unsupported value. Equal choices are paired rather than multiplied.
@@ -1988,6 +2044,13 @@ Ref Terms::pointwisePolynomial(Ref value) {
   return visit(value);
 }
 
+Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
+  if (const Node *n = node(x); n && n->op == Op::SExt)
+    return {n->a.width(), true};
+  unsigned bits = signedOnly ? x.width() : unsignedBits(x);
+  return {bits, bits == x.width()};
+}
+
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2021,16 +2084,14 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     // A prefix select can expose more leading zeros than the store's
     // counter. Keep their products in the same uninterpreted function.
     if (!ca && !cb && !preserveProductWidth) {
-      uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
-      if (k < a.width())
-        return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
-      // Two signed operands fit in the sum of their original widths,
-      // including the product of their most negative values.
-      const Node *left = node(a), *right = node(b);
-      if (left && right && left->op == Op::SExt && right->op == Op::SExt) {
-        k = uint64_t(left->a.width()) + right->a.width();
-        if (k < a.width())
-          return sext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
+      // For signed m-bit x and unsigned n-bit y, |x*y| is at most
+      // 2^(m-1) * (2^n-1), so m+n bits also suffice for mixed products.
+      Width x = effectiveWidth(a), y = effectiveWidth(b);
+      uint64_t k = std::max<uint64_t>(1, uint64_t(x.bits) + y.bits);
+      if (k < a.width()) {
+        Ref product = mul(extract(a, k - 1, 0), extract(b, k - 1, 0));
+        return x.hasSign || y.hasSign ? sext(product, a.width() - k)
+                                      : zext(product, a.width() - k);
       }
     }
     // In modular arithmetic (x - y) * z = -((y - x) * z), even at
@@ -2137,19 +2198,15 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
 // if the divisor is symbolic. Signed remainder always fits. Division by
 // zero returns either -1 or 1, so retain at least two bits.
 Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
-  const Node *left = node(a);
-  if (!left || left->op != Op::SExt)
+  unsigned bits = effectiveWidth(a, /*signedOnly=*/true).bits;
+  if (bits >= a.width())
     return {};
-  unsigned bits = left->a.width();
   if (const APInt *c = constant(b)) {
     if (c->isZero() || c->isAllOnes())
       return {};
     bits = std::max(bits, c->getSignificantBits());
   } else {
-    const Node *right = node(b);
-    if (!right || right->op != Op::SExt)
-      return {};
-    bits = std::max(bits + !remainder, right->a.width());
+    bits = std::max(bits + !remainder, effectiveWidth(b, /*signedOnly=*/true).bits);
   }
   bits = std::max(bits, 2u);
   if (bits >= a.width())
@@ -2832,6 +2889,16 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
   return false;
 }
 
+Ref Terms::extractLeaf(const Ref &e, unsigned hi, unsigned lo) {
+  if (const APInt *c = constant(e))
+    return lo == 0 && hi + 1 == e.width() ? e : bv(c->extractBits(hi - lo + 1, lo));
+  // A range query may itself inspect slices. Never start another range
+  // walk there, or depend on a temporary path fact for an unconditional fold.
+  if (hi < zeros(e) || (lo && e.width() <= 64 && !rangeQueryDepth && lo >= unsignedBits(e)))
+    return bv(0, hi - lo + 1);
+  return {};
+}
+
 Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
   struct Item {
     Ref e;
@@ -2843,12 +2910,8 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
   while (!work.empty()) {
     auto [e, h, l] = work.pop_back_val();
     for (;;) {
-      Ref v;
-      if (const APInt *ce = constant(e))
-        v = l == 0 && h + 1 == e.width() ? e : bv(ce->extractBits(h - l + 1, l));
-      else if (h < zeros(e))
-        v = bv(0, h - l + 1);
-      else {
+      Ref v = extractLeaf(e, h, l);
+      if (!v) {
         const Node *n = node(e);
         if (!n)
           return {};
@@ -2884,8 +2947,7 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
   Ref a = root;
   for (;;) {
     if (lo == 0 && hi + 1 == a.width()) return a;
-    if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
-    if (hi < zeros(a)) return bv(0, hi - lo + 1);
+    if (Ref v = extractLeaf(a, hi, lo)) return v;
     if (Ref r = lift(a, [&](const Ref &x) { return extract(x, hi, lo); }))
       return r;
     if (const Node *n = node(a)) {
@@ -3831,16 +3893,8 @@ bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
   if (op == Op::UMulO)
     return uint64_t(unsignedBits(a)) + unsignedBits(b) <= w;
 
-  // Count a sign bit for a signed input, only magnitude bits for an
-  // unsigned one. An unknown sign needs the full operand width.
-  auto width = [&](Ref x) {
-    if (const Node *n = node(x); n && n->op == Op::SExt)
-      return std::pair(n->a.width(), true);
-    unsigned bits = unsignedBits(x);
-    return std::pair(bits, bits == w);
-  };
-  auto [x, sx] = width(a);
-  auto [y, sy] = width(b);
+  auto [x, sx] = effectiveWidth(a);
+  auto [y, sy] = effectiveWidth(b);
   if (op == Op::SMulO)
     return uint64_t(x) + y + (!sx && !sy) <= w;
   // Two nonnegative signed values can never overflow subtraction.
@@ -4685,9 +4739,7 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
 std::optional<Terms::Range>
 Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
                const ReadValues *selected) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -4938,9 +4990,7 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 
 std::optional<std::pair<int64_t, int64_t>>
 Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -5095,9 +5145,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -5260,9 +5308,7 @@ int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
@@ -5488,9 +5534,7 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set,
                    NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   assert((!memo || version) && "a retained narrow memo needs a facts version");
   NarrowMemo local;
   if (!memo)
@@ -5615,6 +5659,16 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       if (toSigned(lo, w) <= toSigned(hi, w)) {
         na.slo = std::max(ba.slo, toSigned(lo, w));
         na.shi = std::min(ba.shi, toSigned(hi, w));
+      }
+      // A signed interval spanning zero can have a full unsigned hull.
+      // Translate it separately, rejecting wrap at the signed boundary.
+      if (b.slo < 0 && b.shi >= 0) {
+        int64_t first = toSigned(inverse(toUnsigned(b.slo, w)), w);
+        int64_t last = toSigned(inverse(toUnsigned(b.shi, w)), w);
+        if (first <= last) {
+          na.slo = std::max(na.slo, first);
+          na.shi = std::min(na.shi, last);
+        }
       }
       for (uint64_t v : b.excluded) {
         uint64_t u = inverse(v);
@@ -5823,10 +5877,36 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
   });
 }
 
+// Keep the pruning in given in step with the operations that consume
+// bounds. Select can also create a new comparison while peeling a store.
+Terms::BoundsUse Terms::boundsUse(Op op) {
+  switch (op) {
+  case Op::Eq:
+  case Op::Ult:
+  case Op::Ule:
+  case Op::Slt:
+  case Op::Sle:
+  case Op::UAddO:
+  case Op::SAddO:
+  case Op::SSubO:
+  case Op::UMulO:
+  case Op::SMulO:
+    return BoundsUse::Predicate;
+  case Op::SDiv:
+  case Op::SRem:
+  case Op::AShr:
+  case Op::UDiv:
+  case Op::URem:
+    return BoundsUse::Arithmetic;
+  case Op::Select:
+    return BoundsUse::Select;
+  default:
+    return BoundsUse::None;
+  }
+}
+
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
   if (!budget)
@@ -5856,17 +5936,8 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
   };
   Ref a = n->a, b = n->b, c = n->c, r = x;
   unsigned hi = n->x, lo = n->y;
-  switch (n->op) {
-  case Op::Eq:
-  case Op::Ult:
-  case Op::Ule:
-  case Op::Slt:
-  case Op::Sle:
-  case Op::UAddO:
-  case Op::SAddO:
-  case Op::SSubO:
-  case Op::UMulO:
-  case Op::SMulO:
+  switch (boundsUse(n->op)) {
+  case BoundsUse::Predicate:
     if (int d = decided(x, known, truth); d >= 0) {
       r = boolean(d);
     } else {
@@ -5882,59 +5953,7 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
           r = s;
     }
     break;
-  case Op::Not:
-    if (Ref p = go(a); p != a)
-      r = lnot(p);
-    break;
-  case Op::And:
-  case Op::Or: {
-    Ref p = go(a);
-    if (n->op == Op::And ? isFalse(p) : isTrue(p)) {
-      r = p;
-    } else if (Ref q = go(b); p != a || q != b) {
-      r = n->op == Op::And ? land(p, q) : lor(p, q);
-    }
-    break;
-  }
-  case Op::Ite: {
-    Ref d = go(a);
-    if (isTrue(d) || isFalse(d)) {
-      r = go(isTrue(d) ? b : c);
-    } else {
-      auto [p, q] = go2(b, c);
-      // A guard that stays the same connective (And, Or or Not) keeps its
-      // original node, so phi ites remain shared with the path guards they
-      // came from (rebuilding stripped guard chains slowed freire1_valuebound2
-      // from 7 s to over 60 s), while other conditions and full collapses
-      // still simplify (keeping esbmc/32_floppy's solve speedup).
-      const Node *na = node(a), *nd = node(d);
-      bool guard = na && nd && na->op == nd->op &&
-                   (na->op == Op::And || na->op == Op::Or || na->op == Op::Not);
-      Ref cond = guard ? a : d;
-      if (cond != a || p != b || q != c)
-        r = ite(cond, p, q);
-    }
-    break;
-  }
-  case Op::Concat: {
-    auto [p, q] = go2(a, b);
-    if (p != a || q != b)
-      r = concat(p, q);
-    break;
-  }
-  case Op::Extract:
-    if (Ref p = go(a); p != a)
-      r = extract(p, hi, lo);
-    break;
-  case Op::ZExt:
-    if (Ref p = go(a); p != a)
-      r = zext(p, hi);
-    break;
-  case Op::SExt:
-    if (Ref p = go(a); p != a)
-      r = sext(p, hi);
-    break;
-  case Op::Select: { // past the stores at indices b never equals
+  case BoundsUse::Select: { // past the stores at indices b never equals
     // The index folds too, or a pointer used both here and elsewhere in e
     // reaches the formula twice, folded and not.
     b = go(b);
@@ -5960,11 +5979,7 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
       r = select(arr, b);
     break;
   }
-  case Op::SDiv:
-  case Op::SRem:
-  case Op::AShr:
-  case Op::UDiv:
-  case Op::URem: {
+  case BoundsUse::Arithmetic: {
     Op op = n->op;
     auto [p, q] = go2(a, b);
     auto nonnegative = [&](Ref v) {
@@ -5985,13 +6000,69 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
       r = rebuild(*n, p, q, c);
     break;
   }
-  case Op::Store: break;
-  default: { // arithmetic: its operands rebuilt, so that an ite inside folds
-    auto [p, q] = b ? go2(a, b) : std::make_pair(go(a), b);
-    if (p != a || q != b)
-      r = rebuild(*n, p, q, c);
+  case BoundsUse::None:
+    switch (n->op) {
+    case Op::Not:
+      if (Ref p = go(a); p != a)
+        r = lnot(p);
+      break;
+    case Op::And:
+    case Op::Or: {
+      Ref p = go(a);
+      if (n->op == Op::And ? isFalse(p) : isTrue(p)) {
+        r = p;
+      } else if (Ref q = go(b); p != a || q != b) {
+        r = n->op == Op::And ? land(p, q) : lor(p, q);
+      }
+      break;
+    }
+    case Op::Ite: {
+      Ref d = go(a);
+      if (isTrue(d) || isFalse(d)) {
+        r = go(isTrue(d) ? b : c);
+      } else {
+        auto [p, q] = go2(b, c);
+        // A guard that stays the same connective (And, Or or Not) keeps its
+        // original node, so phi ites remain shared with the path guards they
+        // came from (rebuilding stripped guard chains slowed freire1_valuebound2
+        // from 7 s to over 60 s), while other conditions and full collapses
+        // still simplify (keeping esbmc/32_floppy's solve speedup).
+        const Node *na = node(a), *nd = node(d);
+        bool guard = na && nd && na->op == nd->op &&
+                     (na->op == Op::And || na->op == Op::Or || na->op == Op::Not);
+        Ref cond = guard ? a : d;
+        if (cond != a || p != b || q != c)
+          r = ite(cond, p, q);
+      }
+      break;
+    }
+    case Op::Concat: {
+      auto [p, q] = go2(a, b);
+      if (p != a || q != b)
+        r = concat(p, q);
+      break;
+    }
+    case Op::Extract:
+      if (Ref p = go(a); p != a)
+        r = extract(p, hi, lo);
+      break;
+    case Op::ZExt:
+      if (Ref p = go(a); p != a)
+        r = zext(p, hi);
+      break;
+    case Op::SExt:
+      if (Ref p = go(a); p != a)
+        r = sext(p, hi);
+      break;
+    case Op::Store: break;
+    default: { // arithmetic: its operands rebuilt, so that an ite inside folds
+      auto [p, q] = b ? go2(a, b) : std::make_pair(go(a), b);
+      if (p != a || q != b)
+        r = rebuild(*n, p, q, c);
+      break;
+    }
+    }
     break;
-  }
   }
   // With no budget left, the walk below x may have been cut: a memo kept
   // between walks must not give that result to one that could go further.
@@ -6032,10 +6103,9 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     it = givenBounds.try_emplace(key, std::move(got)).first;
   }
   const auto &got = it->second;
-  // The walk asks for bounds only below e's comparisons, overflow tests and
-  // selects, and a term is younger than every term below it: when each
-  // bounded term was made after all of those, no bound applies and the walk
-  // would give e back.
+  // Every operation that consults bounds in assumed is younger than
+  // its operands. If every bounded term was made after all of those
+  // operations, no bound applies and the walk would give e back.
   uint32_t young = youngestDecision(e);
   if (llvm::all_of(got, [&](const auto &kv) {
         if (auto n = nodes.find(kv.first); n != nodes.end())
@@ -6079,23 +6149,15 @@ uint32_t Terms::youngestDecision(const Ref &e) {
     if (!ready)
       continue;
     stack.pop_back();
-    switch (n.op) {
-    case Op::Select:
+    switch (boundsUse(n.op)) {
+    case BoundsUse::Select:
       r = ~uint32_t(0) - 1;
       break;
-    case Op::Eq:
-    case Op::Ult:
-    case Op::Ule:
-    case Op::Slt:
-    case Op::Sle:
-    case Op::UAddO:
-    case Op::SAddO:
-    case Op::SSubO:
-    case Op::UMulO:
-    case Op::SMulO:
+    case BoundsUse::Predicate:
+    case BoundsUse::Arithmetic:
       r = std::max(r, slot.idx + 1);
       break;
-    default:
+    case BoundsUse::None:
       break;
     }
     slot.decision = r + 1;

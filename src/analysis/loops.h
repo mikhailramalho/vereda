@@ -45,6 +45,9 @@ struct Summary {
   llvm::StoreInst *reduction = nullptr;
   bool proveFrame = false; // the access proof did not fold statically
   llvm::SmallVector<llvm::Function *, 2> nestedCallees;
+  // A path can stop without reporting a violation. Only a proof may use
+  // the completed loop, whose single store dominates every back edge.
+  bool filtered = false;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
   // A modular read-only fold. Only the update and loop-exit values may
   // observe the accumulator; its arbitrary representative is never checked.

@@ -1068,6 +1068,13 @@ Term Memory::address(Term p) {
   return t.add(base(object(p)), offset(p));
 }
 
+// Use path bounds only for the current access. Array miss predicates
+// outlive this path and must query Terms without these facts.
+std::optional<encode::Terms::Range> Memory::pathRange(Term x, bool reuse) {
+  auto bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
+  return reuse ? t.rangeReuse(x, bounds) : t.range(x, bounds);
+}
+
 bool Memory::offsetsPreserveOrder(Term p, Term q) {
   Term owner = object(p);
   const APInt *id = t.constant(owner);
@@ -1079,10 +1086,9 @@ bool Memory::offsetsPreserveOrder(Term p, Term q) {
   const Object &o = objects[id->getZExtValue()];
   if (!t.isTrue(o.exists) && !(context && t.entails(context, o.exists)))
     return false;
-  auto bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
-  auto size = t.range(o.size, bounds);
+  auto size = pathRange(o.size);
   auto within = [&](Term x) {
-    auto off = t.range(offset(x), bounds);
+    auto off = pathRange(offset(x));
     return off && off->hi <= size->lo;
   };
   if (!size || !within(p) || !within(q))
@@ -2088,16 +2094,25 @@ Term Memory::decisiveSize(Term p, uint64_t n, ArrayRef<uint64_t> ids) {
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return {};
   uint64_t lo = UINT64_MAX, hi = 0;
+  bool started = false;
   for (auto id : ids) {
-    auto *size = t.constant(objects[id].size);
-    if (!size)
+    Term size = objects[id].size;
+    if (auto *c = t.constant(size)) {
+      lo = std::min(lo, c->getZExtValue());
+      hi = std::max(hi, c->getZExtValue());
+      continue;
+    }
+    // All sizes and the offset use the same path facts for this query.
+    auto r = pathRange(size, started);
+    started = true;
+    if (!r)
       return {};
-    lo = std::min(lo, size->getZExtValue());
-    hi = std::max(hi, size->getZExtValue());
+    lo = std::min(lo, r->lo);
+    hi = std::max(hi, r->hi);
   }
   if (n > hi)
     return t.bv(hi, ptrBits);
-  auto range = t.range(offset(p));
+  auto range = pathRange(offset(p), started);
   if (range && range->lo > hi - n)
     return t.bv(hi, ptrBits);
   if (range && n <= lo && range->hi <= lo - n)
@@ -5041,8 +5056,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       uint64_t objId = id->getZExtValue();
       if (st.known.hasObject(objId)) {
         Term off = offset(p);
-        encode::Terms::Known bounds = known ? encode::Terms::Known(known) : encode::Terms::Known{};
-        if (std::optional<encode::Terms::Range> r = t.range(off, bounds)) {
+        if (auto r = pathRange(off)) {
           constexpr uint64_t MaxFoldDomain = 16;
           // Bound both uniform scans and pointer choice trees by the bytes read.
           constexpr uint64_t MaxFoldBytes = MinSeparate;
@@ -5157,8 +5171,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // base is admissible only when explicit bytes cover the entire domain.
   if (t.readRanges() && ty->isIntegerTy() && n <= 8 && !key(p) && !nonPowerFields(p)) {
     const APInt *owner = t.constant(object(p));
-    auto range = t.range(offset(p), known ? encode::Terms::Known(known)
-                                         : encode::Terms::Known{});
+    auto range = pathRange(offset(p));
     if (owner && range && range->hi <= mask - (n - 1)) {
       uint64_t id = owner->getZExtValue();
       const State::Cell *own = st.separate.find({id, 0});
@@ -5227,8 +5240,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
   // enumeration of a large, sparsely covered offset range is needed.
   if (ty->isPointerTy() && !key(p) && !nonPowerFields(p)) {
     const APInt *owner = t.constant(object(p));
-    auto range = t.range(offset(p), known ? encode::Terms::Known(known)
-                                         : encode::Terms::Known{});
+    auto range = pathRange(offset(p));
     if (owner && range && range->hi <= mask - (n - 1)) {
       uint64_t id = owner->getZExtValue();
       const State::Cell *own = st.separate.find({id, 0});
@@ -6811,14 +6823,15 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
       Term a, i, v, c;
       if (t.stored(e, a, i, v)) {
         if (!t.isFalse(path)) {
-          bool isReplaced = false;
           if (size_t id = repeated.lookup(i.id())) {
             Key word{0, (id - 1) / 64};
             uint64_t mask = uint64_t(1) << ((id - 1) % 64);
             const uint64_t *bits = w.find(word);
-            isReplaced = bits && (*bits & mask);
-            if (!isReplaced)
-              w.set(word, (bits ? *bits : 0) | mask);
+            if (bits && (*bits & mask)) {
+              deliver(LocalKey{a.id(), u.second}, path, std::move(w));
+              continue;
+            }
+            w.set(word, (bits ? *bits : 0) | mask);
           }
           std::optional<Key> k = u.second ? std::nullopt : key(i);
           if (u.second && knownOwner) {
@@ -6828,10 +6841,11 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           // Copy edges retain the old destination array for bytes outside the
           // range. Resolve constant root keys in current memory so an old
           // pointer inside the overwritten range cannot keep an allocation alive.
-          if (filterKnown && k && !st.known.find(*k))
+          bool knownByte = filterKnown && k && st.known.find(*k);
+          if (filterKnown && k && !knownByte)
             v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
-              !isReplaced && !(filterKnown && k && st.known.find(*k))) {
+              !knownByte) {
             if (u.second) {
               addProvToBag(res.allObj, v, path);
             } else {
