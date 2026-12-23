@@ -2021,14 +2021,17 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     // A prefix select can expose more leading zeros than the store's
     // counter. Keep their products in the same uninterpreted function.
     if (!ca && !cb && !preserveProductWidth) {
-      uint64_t k = std::max<uint64_t>(1, uint64_t(unsignedBits(a)) + unsignedBits(b));
+      uint64_t ua = unsignedBits(a), ub = unsignedBits(b);
+      uint64_t k = std::max<uint64_t>(1, ua + ub);
       if (k < a.width())
         return zext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
-      // Two signed operands fit in the sum of their original widths,
-      // including the product of their most negative values.
+      // For signed m-bit x and unsigned n-bit y, |x*y| is at most
+      // 2^(m-1) * (2^n-1), so m+n bits also suffice for mixed products.
+      // For two sign extensions use both original widths as before.
       const Node *left = node(a), *right = node(b);
-      if (left && right && left->op == Op::SExt && right->op == Op::SExt) {
-        k = uint64_t(left->a.width()) + right->a.width();
+      bool sa = left && left->op == Op::SExt, sb = right && right->op == Op::SExt;
+      if (sa || sb) {
+        k = (sa ? left->a.width() : ua) + (sb ? right->a.width() : ub);
         if (k < a.width())
           return sext(mul(extract(a, k - 1, 0), extract(b, k - 1, 0)), a.width() - k);
       }
