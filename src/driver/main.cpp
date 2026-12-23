@@ -494,6 +494,7 @@ static std::string checkFamilies(const Module &m) {
 struct BMCState {
   vereda::walker::CleanupInputs cleanupInputs;
   bool allSchedules = false;
+  bool boundedReduction = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
@@ -1705,7 +1706,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                function_ref<bool(unsigned)> addFalse = {}, bool *checkedCandidate = nullptr,
                bool *finiteBase = nullptr, std::optional<std::string> threadRefusal = {},
                bool betweenRetries = false, vereda::walker::InputProbe *inputProbe = nullptr,
-               ArrayRef<const BasicBlock *> stepHeaders = {}) {
+               ArrayRef<const BasicBlock *> stepHeaders = {}, bool allowReductions = true) {
   const bool sequentialThreadPrefix = threadRefusal.has_value();
   auto prefixReason = [&](const std::string &stop) {
     if (stop.empty())
@@ -1799,6 +1800,10 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                                      checkUninit,
                                      boundedUnrollLimit(bound),
                                      loopBounds};
+    if (allowReductions && candidates && incrementalBMC && !multiProperty && !threaded &&
+        !inputProbe && !sequentialThreadPrefix && !dumpSMTOnly && !dumpSMTToo &&
+        property == Property::UnreachCall && !kInductionParallel)
+      walkOpts.boundedReduction = &state->boundedReduction;
     walkOpts.moduleCache = &cache;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
@@ -1845,6 +1850,27 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     symbols = enc.symbolCount();
     objects = memory.objectCount();
     historicalObjects = memory.historyCount();
+    if (state->boundedReduction) {
+      // An arbitrary prefix can only prove safety. Never use it to report
+      // violations, discharge candidates or resume at a larger bound.
+      if (!e && incomplete.empty()) {
+        state->observeOutputs();
+        auto result = vereda::solver::decide(terms, checks, false, true,
+                                             [](const auto &, auto &) {});
+        if (!result.deferred && result.kind == vereda::solver::Verdict::Safe) {
+          walked();
+          workers.claim();
+          info() << "Proved by bounded reduction at bound " << bound << "\n";
+          return finish(successful());
+        }
+      }
+      consumeError(std::move(e));
+      state.reset();
+      incomplete.clear();
+      return bmc(fn, cache, bound, releaseModule, unwindsAt, retained, finishedLoops,
+                 candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
+                 threadRefusal, betweenRetries, inputProbe, stepHeaders, false);
+    }
     if (e) {
       walked();
       if (inputProbe) {
