@@ -14,6 +14,6 @@ int main(void) {
   g = (uintptr_t)p;
   p = 0;
   if (__VERIFIER_nondet_int())
-    g ^= 1;
+    g ^= 0xff; // outside the block; g ^ 1 would still point into it
   return 0;
 }

@@ -374,7 +374,10 @@ public:
   // the slot itself is invariant.
   bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
                            encode::Term guard = {});
-  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0);
+  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0,
+             bool mayBeAddress = false);
+  // Whether a pointer or a stored address (see store) may be among the n bytes at p.
+  bool mayHoldAddress(const State &st, encode::Term p, uint64_t n);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);
@@ -440,7 +443,7 @@ public:
   // A field summary needs one column and no wrap of source byte offsets.
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
-                 encode::Term count, Iteration iteration);
+                 encode::Term count, Iteration iteration, bool address = false);
   // Install only the data of a proposed summary, or compare it at an
   // arbitrary offset. Never narrow provenance or initialization flags.
   bool prefixObject(State &st, encode::Term p, unsigned bytes);
@@ -762,6 +765,7 @@ private:
   State::Cell partition(State &st, uint64_t object);
   // Record candidate destinations before flushing any bytes for a write.
   // Existing partitions remain valid and still receive symbolic writes.
+  bool addressStored = false; // some store wrote AddressProvenance
   void noteWrite(State &st, encode::Term p);
   // Monotone across paths and bounds: forgetting a candidate could create
   // partitions again after an unresolved write. This affects storage only.

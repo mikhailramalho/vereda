@@ -1,6 +1,7 @@
 #include "ir/load.h"
 #include "ir/low_bits.h"
 #include "ir/mutex.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
 #include "ir/guarded_range.h"
@@ -7542,7 +7543,8 @@ static void markErrorLabels(Module &m, StringRef label) {
 // which names globals without a use; and no call in the entry function
 // returns twice. The initial value is stored at the entry. Runs after
 // linkModels, so that a model using a global of the same name still shares it.
-// With memtrack, a pointer stays global (load.h).
+// With memtrack, a pointer stays global (load.h), and so does an integer that
+// may hold an address: both keep a heap block reachable after the return.
 static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool witness) {
   Function *f = m.getFunction(entry);
   if (!f || f->isDeclaration() || !f->use_empty() || !m.getModuleInlineAsm().empty())
@@ -7561,6 +7563,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
              s->getValueOperand() != &g && s->getValueOperand()->getType() == ty;
     return false;
   };
+  std::optional<AddressIntegers> addresses;
+  if (memtrack)
+    addresses.emplace(m).addLoads(m);
+  auto holdsAddress = [&](User *u) {
+    auto *s = dyn_cast<StoreInst>(u);
+    return s && addresses && addresses->contains(s->getValueOperand());
+  };
   SmallVector<GlobalVariable *, 4> promoted;
   for (GlobalVariable &g : m.globals()) {
     Type *ty = g.getValueType();
@@ -7568,7 +7577,7 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
         !g.isExternallyInitialized() && !g.hasSection() &&
         (g.hasLocalLinkage() || g.hasExternalLinkage()) &&
         (ty->isIntegerTy() || (ty->isPointerTy() && !memtrack) || ty->isFloatingPointTy()) &&
-        llvm::all_of(g.users(), [&](User *u) { return plainUse(u, g); }))
+        llvm::all_of(g.users(), [&](User *u) { return plainUse(u, g) && !holdsAddress(u); }))
       promoted.push_back(&g);
   }
   // The global's debug variable becomes one of the entry function's. A
