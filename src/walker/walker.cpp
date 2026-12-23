@@ -3287,20 +3287,33 @@ public:
     // Audit every possibly conflicting byte, including symbolic aliases
     // and pointer provenance. A foreign access after joining this worker
     // or before any spawn already lies outside the section.
-    bool concrete = true;
-    for (size_t i = spawn; i < log.size(); ++i)
-      if (log[i].memory && !t.constant(log[i].object)) {
-        concrete = false;
-        break;
-      }
-    DenseMap<const void *, SmallVector<size_t, 4>> cells;
+    // A symbolic address only obscures its own complete region. If a
+    // region is unknown, conservatively group all symbolic conflicts.
+    DenseSet<const void *> symbolic;
+    bool unknown = false;
+    for (size_t i = spawn; i < log.size(); ++i) {
+      const auto &e = log[i];
+      if (!e.memory) continue;
+      unknown |= !e.region;
+      if (!t.constant(e.object)) symbolic.insert(e.region);
+    }
+    DenseMap<const void *, SmallVector<size_t, 4>> cells, regions;
+    auto bucket = [&](const concurrency::Event &e) -> SmallVector<size_t, 4> & {
+      if (symbolic.empty() || (!unknown && !symbolic.contains(e.region)))
+        return cells[e.object.id()];
+      return regions[unknown ? nullptr : e.region];
+    };
     for (size_t i = spawn; i < log.size(); ++i)
       if (log[i].memory)
-        cells[concrete ? log[i].object.id() : nullptr].push_back(i);
+        bucket(log[i]).push_back(i);
+    DenseMap<unsigned, SmallVector<const LifecycleCall *, 4>> joins;
+    for (const auto &join : lifecycle)
+      if (!join.detach)
+        joins[log[join.event].thread].push_back(&join);
     for (size_t i = spawn; i < log.size(); ++i) {
       const auto &a = log[i];
       if (!a.memory || !owner[i]) continue;
-      for (size_t j : cells[concrete ? a.object.id() : nullptr]) {
+      for (size_t j : bucket(a)) {
         const auto &b = log[j];
         if (a.thread == b.thread || owner[i] == owner[j] ||
             (a.kind == concurrency::Event::Read && b.kind == concurrency::Event::Read))
@@ -3308,11 +3321,14 @@ public:
         Term alias = t.eq(a.object, b.object);
         if (t.isFalse(alias)) continue;
         Term conflict = t.land(alias, t.land(a.guard, b.guard));
+        if (t.isFalse(conflict)) continue;
         if (a.thread)
-          for (const auto &join : lifecycle)
-            if (!join.detach && join.event < j && log[join.event].thread == b.thread)
-              conflict = t.land(conflict, t.lnot(t.land(join.guard,
-                  t.eq(join.handle, t.bv(a.thread, join.handle.width())))));
+          for (const auto *join : joins[b.thread]) {
+            if (join->event >= j) continue;
+            conflict = t.land(conflict, t.lnot(t.land(join->guard,
+                t.eq(join->handle, t.bv(a.thread, join->handle.width())))));
+            if (t.isFalse(conflict)) break;
+          }
         bad = t.lor(bad, conflict);
       }
     }
@@ -3672,10 +3688,12 @@ public:
         }
     }
     resolveKeys();
-    collapseMutexSections();
+    // Finish the complete points-to partition before either consumer. An
+    // incomplete access leaves all regions unknown for both conflict audits.
     if (!eventRegionsUnknown)
       for (auto [index, site] : eventSites)
         events.events[index].region = eventRegions.getLeaderValue(site);
+    collapseMutexSections();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     // Each lifetime obligation only compares uses of one identity.
     // Keep ledger order within each bucket, including conditional uses.
@@ -17168,13 +17186,18 @@ private:
     if (all_of(bytes, [&](Term x) { return t.constant(x); }))
       return false;
     unsigned bits = c.getType()->getIntegerBitWidth();
-    // The sentinel cannot be a defined result: every in-object index is
-    // smaller. Testing the reduction once avoids building every growing
-    // nonzero-prefix conjunction as the C loop would.
-    Term result = t.bv(bytes.size(), bits);
-    for (uint64_t i = bytes.size(); i-- > 0;)
-      result = t.ite(t.eq(bytes[i], t.bv(0, 8)), t.bv(i, bits), result);
-    Term missing = terminated ? t.boolean(false) : t.eq(result, t.bv(bytes.size(), bits));
+    // Keep the first-zero mux just wide enough for its sentinel. Test
+    // termination directly instead of comparing the full mux result.
+    unsigned width = std::bit_width(bytes.size());
+    Term result = t.bv(bytes.size(), width);
+    Term anyZero = t.boolean(terminated);
+    for (uint64_t i = bytes.size(); i-- > 0;) {
+      Term zero = t.eq(bytes[i], t.bv(0, 8));
+      result = t.ite(zero, t.bv(i, width), result);
+      if (!terminated) anyZero = t.lor(anyZero, zero);
+    }
+    result = enc.resize(result, bits, false);
+    Term missing = t.lnot(anyZero);
     bool heap, scalar;
     bool checksEnd = accessChecked() &&
         t.isTrue(enc.assuming(mem.outOfBounds(
