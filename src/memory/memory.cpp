@@ -3465,9 +3465,23 @@ State::Cell Memory::readOwn(uint64_t object, const State::Cell &own, Term at,
                             bool withProvenance) {
   Term i = index(object, at);
   unsigned shift = shifts.lookup(object);
-  if (!shift)
-    return {t.select(own.data, i), withProvenance ? t.select(own.prov, i) : Term()};
   Term elem = t.select(own.data, i);
+  if (!shift) {
+    // A constant read can outlive the bounded store walk in Terms::select.
+    // Recover it from the same indexed store prefix used for pointer loads.
+    // A symbolic store stops the index and hides the earlier default.
+    Term array, j, below, atIndex, value;
+    if (const APInt *c = t.constant(i); c && t.selected(elem, array, j) && j == i &&
+        t.stored(array, below, atIndex, value) && t.constant(atIndex)) {
+      auto table = tableBytes(array);
+      Key k = i.width() == ptrBits ? Key{0, c->getZExtValue()} : *key(i);
+      if (const auto *cell = table.bytes.find(k))
+        elem = cell->data;
+      else if (table.fill)
+        elem = table.fill;
+    }
+    return {elem, withProvenance ? t.select(own.prov, i) : Term()};
+  }
   if (const APInt *j = t.constant(t.extract(offset(at), shift - 1, 0))) {
     unsigned lo = 8 * j->getZExtValue();
     return {t.extract(elem, lo + 7, lo), own.prov};

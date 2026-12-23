@@ -11,6 +11,45 @@ using vereda::encode::Terms;
 using vereda::memory::Memory;
 
 int main() {
+  // Flushed tables longer than the bounded select walk still have exact
+  // concrete reads. A symbolic store below a concrete prefix is a barrier.
+  for (unsigned bits : {32u, 64u})
+    for (bool own : {false, true}) {
+      auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+      assert(solver);
+      Terms t(**solver);
+      llvm::LLVMContext ctx;
+      llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+      Memory mem(t, dl);
+      auto st = mem.initial();
+      Term p = mem.allocate(t.bv(1024, bits), 8, t.boolean(true));
+      if (own)
+        mem.own(st, p);
+      auto at = [&](unsigned i) { return mem.advance(p, t.bv(i, bits)); };
+      auto index = [&](unsigned i) { return own ? t.bv(i, bits) : at(i); };
+      auto sort = (*solver)->mkBVSort(index(0).width());
+      auto *byte = llvm::Type::getInt8Ty(ctx);
+      auto load = [&](unsigned i) { return mem.load(st, at(i), byte); };
+      auto install = [&](Term data) {
+        for (unsigned i = 2; i < 600; ++i)
+          data = t.store(data, index(i), t.bv(7, 8));
+        st.separate.set({t.constant(mem.object(p))->getZExtValue(), 0},
+                        {data, t.constArray(sort, t.bv(0, mem.object(p).width()))});
+      };
+      Term data = t.constArray(sort, t.bv(0, 8));
+      data = t.store(data, index(0), t.bv(4, 8));
+      install(data);
+      assert(load(0) == t.bv(4, 8));
+      assert(load(1) == t.bv(0, 8));
+      Term unknown = t.symbol("unknownIndex", sort);
+      data = t.store(data, unknown, t.bv(9, 8));
+      install(t.store(data, index(1), t.bv(6, 8)));
+      assert(load(1) == t.bv(6, 8));
+      Term expected = t.ite(t.eq(unknown, index(0)), t.bv(9, 8), t.bv(4, 8));
+      assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(load(0), expected)))}) ==
+             camada::CheckResult::UNSAT);
+    }
+
   // The same index can have different bounds on two paths through one table.
   // Only the bytes, never the path-specific selection, can be reused.
   for (unsigned bits : {32u, 64u}) {
