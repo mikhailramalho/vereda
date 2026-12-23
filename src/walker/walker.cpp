@@ -3084,7 +3084,7 @@ public:
 
     // Accesses are appended in event order. Every marker and byte of
     // one operation has the same preceding distinct clock.
-    struct AccessInfo { Term object, offset, startClock; };
+    struct AccessInfo { Term object, offset, startClock; bool aligned; };
     uint64_t widest = 1;
     std::vector<AccessInfo> info;
     info.reserve(accesses.size());
@@ -3100,7 +3100,10 @@ public:
           start = log[next - 1].clock;
         ++next;
       }
-      info.push_back({mem.object(access.pointer), mem.offset(access.pointer), start});
+      Term offset = mem.offset(access.pointer);
+      bool aligned = std::has_single_bit(access.bytes) &&
+                     (access.bytes == 1 || t.zeros(offset) >= unsigned(std::countr_zero(access.bytes)));
+      info.push_back({mem.object(access.pointer), offset, start, aligned});
       widest = std::max(widest, access.bytes);
     }
 
@@ -3203,7 +3206,9 @@ public:
         Term x = info[i].offset, y = info[j].offset;
         unsigned w = x.width();
         Term overlap;
-        if (a.bytes == 1 && b.bytes == 1) {
+        // Equal-size aligned intervals are identical or disjoint, including
+        // at the modular boundary of the offset domain.
+        if (a.bytes == b.bytes && info[i].aligned && info[j].aligned) {
           overlap = t.eq(x, y);
         } else if (a.bytes > 0 && b.bytes > 0 && a.bytes <= UINT64_MAX - b.bytes &&
                    (w >= 64 || a.bytes + b.bytes - 1 < (uint64_t(1) << w))) {
