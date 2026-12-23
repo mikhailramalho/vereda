@@ -894,7 +894,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // by the new inequality. This is a finite-domain contradiction, independent
   // of the choice guards and of whether different leaves can be equal.
   bool excludesChoice(const Ref &guard, const Ref &inequality) const;
-  // def(index) of the lambda l, once per index.
+  // Read a lambda or a join of several lambdas, once per index.
   Ref reduce(const Ref &l, const Ref &index);
 
   camada::SMTSolver &s;
@@ -1027,7 +1027,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // (array, index) pairs whose reachable lambdas have already been constrained
   // at index.
   llvm::DenseSet<std::pair<const void *, const void *>> constrained;
-  // Per lambda and index, the index (kept alive) and the definition there.
+  // Per reduced array and index, keep the index and the value there.
   llvm::DenseMap<std::pair<const void *, const void *>, std::pair<Ref, Ref>> reduced;
   // Per array and constant index, what select gave: a read walks up to 256
   // stores, and a load of an element reads it once per byte.

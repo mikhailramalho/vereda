@@ -43,7 +43,14 @@ int main() {
     a = t.store(t.ite(choose, a, opaque), t.bv(100, 8), t.bv(7, 8));
     expected = t.ite(t.eq(x, t.bv(100, 8)), t.bv(7, 8),
                      t.ite(choose, expected, t.select(opaque, x)));
+    auto mark = t.markConstraints();
     Term same = t.eq(t.select(a, x), expected);
+    if (count > 1) {
+      auto after = t.markConstraints();
+      assert(after.definitions == mark.definitions);
+      t.rollbackConstraints(after);
+    }
+    t.rollbackConstraints(mark);
     assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(same))}) ==
            camada::CheckResult::UNSAT);
     a = t.store(a, t.bv(200, 8), t.bv(9, 8));
