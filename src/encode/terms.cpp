@@ -2832,6 +2832,13 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
   return false;
 }
 
+bool Terms::zeroSlice(const Ref &e, unsigned hi, unsigned lo) {
+  // A range query may itself inspect slices. Never start another range
+  // walk there, or depend on a temporary path fact for an unconditional fold.
+  return hi < zeros(e) ||
+         (lo && e.width() <= 64 && !rangeQueryDepth && lo >= unsignedBits(e));
+}
+
 Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
   struct Item {
     Ref e;
@@ -2846,7 +2853,7 @@ Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
       Ref v;
       if (const APInt *ce = constant(e))
         v = l == 0 && h + 1 == e.width() ? e : bv(ce->extractBits(h - l + 1, l));
-      else if (h < zeros(e))
+      else if (zeroSlice(e, h, l))
         v = bv(0, h - l + 1);
       else {
         const Node *n = node(e);
@@ -2885,7 +2892,7 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
   for (;;) {
     if (lo == 0 && hi + 1 == a.width()) return a;
     if (const APInt *ca = constant(a)) return bv(ca->extractBits(hi - lo + 1, lo));
-    if (hi < zeros(a)) return bv(0, hi - lo + 1);
+    if (zeroSlice(a, hi, lo)) return bv(0, hi - lo + 1);
     if (Ref r = lift(a, [&](const Ref &x) { return extract(x, hi, lo); }))
       return r;
     if (const Node *n = node(a)) {
@@ -4685,9 +4692,7 @@ Terms::ReadValues Terms::selectValues(const Node &read, Known known) {
 std::optional<Terms::Range>
 Terms::rangeOf(const Ref &e, Known known, const std::optional<Bounds> *fact,
                const ReadValues *selected) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   if (const APInt *c = constant(e))
@@ -4938,9 +4943,7 @@ signedOp(char op, std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b, 
 
 std::optional<std::pair<int64_t, int64_t>>
 Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (!e.isBV() || e.width() > 64)
     return std::nullopt;
   auto &cache = known ? sscratch : sranges;
@@ -5095,9 +5098,7 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   auto settle = [orEqual](auto xlo, auto xhi, auto ylo, auto yhi) {
     if (orEqual ? xhi <= ylo : xhi < ylo)
       return 1;
@@ -5260,9 +5261,7 @@ int Terms::decideReuse(const Ref &cmp, Known known, KnownBool truth) {
 }
 
 int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned depth) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (isTrue(cmp))
     return 1;
   if (isFalse(cmp))
@@ -5488,9 +5487,7 @@ Terms::Bounds Terms::intersect(const Bounds &a, const Bounds &b) {
 void Terms::narrow(const Ref &cond, bool holds, Known known,
                    llvm::function_ref<void(const Ref &, const Bounds &)> set,
                    NarrowMemo *memo, llvm::function_ref<uint64_t()> version) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   assert((!memo || version) && "a retained narrow memo needs a facts version");
   NarrowMemo local;
   if (!memo)
@@ -5615,6 +5612,16 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
       if (toSigned(lo, w) <= toSigned(hi, w)) {
         na.slo = std::max(ba.slo, toSigned(lo, w));
         na.shi = std::min(ba.shi, toSigned(hi, w));
+      }
+      // A signed interval spanning zero can have a full unsigned hull.
+      // Translate it separately, rejecting wrap at the signed boundary.
+      if (b.slo < 0 && b.shi >= 0) {
+        int64_t first = toSigned(inverse(toUnsigned(b.slo, w)), w);
+        int64_t last = toSigned(inverse(toUnsigned(b.shi, w)), w);
+        if (first <= last) {
+          na.slo = std::max(na.slo, first);
+          na.shi = std::min(na.shi, last);
+        }
       }
       for (uint64_t v : b.excluded) {
         uint64_t u = inverse(v);
@@ -5824,9 +5831,7 @@ void Terms::narrow(const Ref &cond, bool holds, Known known,
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
-#ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
-#endif
   if (auto it = memo.find(x.id()); it != memo.end())
     return it->second;
   if (!budget)
@@ -6032,10 +6037,9 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     it = givenBounds.try_emplace(key, std::move(got)).first;
   }
   const auto &got = it->second;
-  // The walk asks for bounds only below e's comparisons, overflow tests and
-  // selects, and a term is younger than every term below it: when each
-  // bounded term was made after all of those, no bound applies and the walk
-  // would give e back.
+  // Every operation that consults bounds in assumed is younger than
+  // its operands. If every bounded term was made after all of those
+  // operations, no bound applies and the walk would give e back.
   uint32_t young = youngestDecision(e);
   if (llvm::all_of(got, [&](const auto &kv) {
         if (auto n = nodes.find(kv.first); n != nodes.end())
@@ -6093,6 +6097,11 @@ uint32_t Terms::youngestDecision(const Ref &e) {
     case Op::SSubO:
     case Op::UMulO:
     case Op::SMulO:
+    case Op::UDiv:
+    case Op::SDiv:
+    case Op::URem:
+    case Op::SRem:
+    case Op::AShr:
       r = std::max(r, slot.idx + 1);
       break;
     default:

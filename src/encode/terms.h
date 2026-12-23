@@ -777,6 +777,7 @@ private:
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
   bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
+  bool zeroSlice(const Ref &e, unsigned hi, unsigned lo);
   // Constant result of extract(e, hi, lo), or null without building terms.
   // It must fold exactly where extract folds to a constant: the same rules,
   // in the same order (extract's lift applies only to an ite with constant
@@ -864,8 +865,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   void factors(const Ref &e, llvm::APInt &k, llvm::SmallVectorImpl<Ref> &out);
   // Whether an assuming walk is running (given).
   bool inAssuming = false;
-  // Updated only in assertion builds. Keep the layout independent of NDEBUG:
-  // unit tests enable their own assertions even with a release library.
+  // Prevent slice folding from starting a nested range query.
   unsigned rangeQueryDepth = 0;
   // cmp(a, b) for a comparison op, pushed into an ite on either side whose
   // condition says something about the other side: cmp(s, ite(c, x, y)) is
