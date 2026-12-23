@@ -1031,7 +1031,9 @@ bool Terms::within(const Ref &e, unsigned cap, Budget budget) const {
         return v && !v.entry() && !v.deferred() && v.isBV() &&
                v.ref()->getKind() == camada::SMTExprKind::Symbol;
       };
-      if (budget == Budget::NoReads && n->op == Op::Select)
+      if (n->op == Op::Select &&
+          (budget == Budget::NoReads ||
+           (budget == Budget::NoDataReads && !(x.isBool() && constant(n->b)))))
         return false;
       if (budget == Budget::ComparisonLeaves && n->op == Op::Eq &&
           ((constant(n->a) && symbol(n->b)) || (constant(n->b) && symbol(n->a))))
