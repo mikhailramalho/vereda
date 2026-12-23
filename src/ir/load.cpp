@@ -1634,20 +1634,28 @@ static Function *keepSanitizerContinuations(Module &m) {
 // direct loads and stores. A call can therefore change it only by reaching
 // one of those stores. Use the reaching SSA value for overflow operands
 // across straight-line CFG edges. Other uses keep their original loads.
-static void forwardOverflowInputs(Function &f) {
-  DenseMap<GlobalVariable *, SmallPtrSet<Function *, 4>> writers;
+static void forwardOverflowInputs(Function &f, DominatorTree &dt) {
+  // Index only accesses to queried globals and calls that may change them.
+  // Indirect calls form a shared barrier for all globals.
+  using Events = SmallVector<Instruction *, 4>;
+  DenseMap<std::pair<BasicBlock *, GlobalVariable *>, Events> byBlock;
+  SmallPtrSet<GlobalVariable *, 8> indexed;
+  auto before = [](Instruction *a, Instruction *b) { return a->comesBefore(b); };
   auto eligible = [&](GlobalVariable *g) {
     if (!g || !g->hasInitializer() || !g->getValueType()->isIntegerTy() ||
         g->isThreadLocal() || g->isExternallyInitialized() || g->hasSection() ||
         g->getName().starts_with("__vereda_") ||
         !(g->hasLocalLinkage() || g->hasExternalLinkage()))
       return false;
-    if (writers.contains(g))
+    if (indexed.contains(g))
       return true;
     if (PointerMayBeCaptured(g, true))
       return false;
+    SmallVector<Instruction *, 8> events;
     SmallVector<Function *, 8> work;
     for (User *u : g->users()) {
+      if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == &f)
+        events.push_back(i);
       if (auto *l = dyn_cast<LoadInst>(u); l && l->isSimple() && l->getType() == g->getValueType())
         continue;
       auto *s = dyn_cast<StoreInst>(u);
@@ -1667,44 +1675,56 @@ static void forwardOverflowInputs(Function &f) {
         auto *c = dyn_cast<CallBase>(u.getUser());
         if (!c || !c->isCallee(&u))
           return false;
+        if (c->getFunction() == &f)
+          events.push_back(c);
         work.push_back(c->getFunction());
       }
     }
-    writers.try_emplace(g, std::move(seen));
+    indexed.insert(g);
+    for (Instruction *event : events)
+      byBlock[{event->getParent(), g}].push_back(event);
     return true;
   };
+  SmallVector<Use *, 8> inputs;
   for (Instruction &i : instructions(f)) {
-    auto *wo = dyn_cast<WithOverflowInst>(&i);
-    if (!wo)
-      continue;
-    for (Use &arg : wo->args()) {
-      auto *l = dyn_cast<LoadInst>(arg.get());
-      auto *g = l ? dyn_cast<GlobalVariable>(l->getPointerOperand()) : nullptr;
-      if (!eligible(g))
-        continue;
-      // Bound the local search even on unreachable CFG cycles.
-      auto it = l->getIterator();
-      for (unsigned budget = 32; budget; --budget) {
-        if (it == it->getParent()->begin()) {
-          BasicBlock *pred = it->getParent()->getSinglePredecessor();
-          if (!pred)
-            break;
-          it = pred->end();
-        }
-        Instruction &prev = *--it;
-        if (auto *c = dyn_cast<CallBase>(&prev);
-            c && (!c->getCalledFunction() || writers[g].contains(c->getCalledFunction())))
-          break;
-        if (auto *s = dyn_cast<StoreInst>(&prev); s && s->getPointerOperand() == g) {
-          if (!isa<UndefValue>(s->getValueOperand()))
-            arg.set(s->getValueOperand());
-          break;
-        }
-        if (auto *read = dyn_cast<LoadInst>(&prev); read && read->getPointerOperand() == g) {
-          arg.set(read);
-          break;
-        }
+    if (auto *c = dyn_cast<CallBase>(&i); c && !c->getCalledFunction())
+      byBlock[{i.getParent(), nullptr}].push_back(c);
+    if (auto *wo = dyn_cast<WithOverflowInst>(&i))
+      for (Use &arg : wo->args()) {
+        auto *l = dyn_cast<LoadInst>(arg.get());
+        if (l && dt.isReachableFromEntry(l->getParent()) &&
+            eligible(dyn_cast<GlobalVariable>(l->getPointerOperand())))
+          inputs.push_back(&arg);
       }
+  }
+  for (auto &entry : byBlock)
+    sort(entry.second, before);
+  for (Use *arg : inputs) {
+    auto *load = cast<LoadInst>(arg->get());
+    auto *g = cast<GlobalVariable>(load->getPointerOperand());
+    // A reachable chain of single predecessors cannot contain a cycle.
+    for (BasicBlock *b = load->getParent(); b; b = b->getSinglePredecessor()) {
+      auto last = [&](GlobalVariable *key) -> Instruction * {
+        auto pos = byBlock.find({b, key});
+        if (pos == byBlock.end())
+          return nullptr;
+        auto &events = pos->second;
+        auto it = b == load->getParent() ? llvm::lower_bound(events, load, before)
+                                         : events.end();
+        return it == events.begin() ? nullptr : *std::prev(it);
+      };
+      Instruction *prev = last(g);
+      if (Instruction *barrier = last(nullptr); barrier && (!prev || before(prev, barrier)))
+        break;
+      if (!prev)
+        continue;
+      if (auto *s = dyn_cast<StoreInst>(prev)) {
+        if (!isa<UndefValue>(s->getValueOperand()))
+          arg->set(s->getValueOperand());
+      } else if (isa<LoadInst>(prev)) {
+        arg->set(prev);
+      }
+      break;
     }
   }
 }
@@ -1809,10 +1829,10 @@ static void settleOverflowChecks(Module &m, const TargetLibraryInfoImpl &library
           }
         }))
       continue;
-    if (forward)
-      forwardOverflowInputs(f);
-    LazyValueInfo lvi(&f, &ac);
     DominatorTree rangeDT(f);
+    if (forward)
+      forwardOverflowInputs(f, rangeDT);
+    LazyValueInfo lvi(&f, &ac);
     // LVI can lose a loop-invariant operand's entry constraint while solving
     // the cycle of an inner loop. Query its dominating contexts as well. The
     // operand must already be defined there; otherwise a phi from a later
