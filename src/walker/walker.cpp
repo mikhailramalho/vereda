@@ -9622,12 +9622,12 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (sum.bounded && (!opts.boundedReduction || begin || opts.induction))
-      return false;
     if (sum.filtered && (!opts.boundedReduction || begin || sum.proveFrame))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
+      return false;
+    if (sum.bounded && (!opts.boundedReduction || begin || opts.induction))
       return false;
     // A preceding writer needs one frame proof per step. Inside the
     // selected loop each visit would need a fresh proof under its guard.
