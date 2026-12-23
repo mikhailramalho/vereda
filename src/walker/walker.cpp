@@ -9092,6 +9092,7 @@ private:
     Term guard, address;
     uint64_t bytes;
     bool store;
+    const Instruction *site;
   };
   SmallVector<Access, 8> *accesses = nullptr;
 
@@ -9186,6 +9187,10 @@ private:
     unsigned bytes = 0;
     bool reverse = false;
     unsigned tail = 0;
+    // For each physical lane residue, periods back to its last replacement.
+    // Residues with no replacement in their orbit have no entry.
+    SmallVector<std::pair<unsigned, unsigned>, 4> replacements{};
+    SmallPtrSet<const Instruction *, 4> copies{};
   };
 
   // In traversal order iteration k must finish cell k. It can dirty later
@@ -9243,9 +9248,24 @@ private:
       return false;
     unsigned bits = mem.pointerBits();
     SmallVector<uint64_t, 8> positions;
-    for (const auto &a : effects) {
-      if (!a.store || a.bytes != bytes)
+    SmallPtrSet<const Instruction *, 4> copies;
+    for (auto [i, a] : llvm::enumerate(effects)) {
+      if (a.bytes != bytes)
         return false;
+      // An isolated read immediately stored back to the same cell cannot
+      // influence control, checks or another cell. Keep both access checks.
+      if (!a.store) {
+        auto *r = cast<LoadInst>(a.site);
+        if (!r->hasOneUse() || !r->getType()->isIntegerTy(bytes * 8) ||
+            i + 1 == effects.size())
+          return false;
+        const Access &next = effects[i + 1];
+        auto *w = dyn_cast<StoreInst>(next.site);
+        if (!w || w->getValueOperand() != r || w->getParent() != r->getParent() ||
+            a.address != next.address || a.guard != next.guard)
+          return false;
+        copies.insert(w);
+      }
       Term off = t.substitute(mem.offset(a.address), k, t.bv(0, k.width()));
       auto *v = t.constant(off);
       if (!v || v->getActiveBits() > 64)
@@ -9266,18 +9286,43 @@ private:
     Term here = mem.advance(
         base, t.mul(enc.resize(k, bits, false), t.bv(lanes * bytes, bits)));
     SmallVector<Term, 8> writes(lanes, t.boolean(false));
+    enum { Preserve = 1, Replace = 2 };
+    SmallVector<unsigned, 8> kinds(lanes, 0);
     Term violation = t.boolean(false);
     for (auto [i, a] : llvm::enumerate(effects)) {
       unsigned lane = (positions[i] - offsets.front()) / bytes;
       Term p = mem.advance(here, t.bv(lane * bytes, bits));
       violation = t.lor(violation, t.land(a.guard, t.lnot(t.eq(p, a.address))));
-      writes[lane] = t.lor(writes[lane], a.guard);
+      if (a.store) {
+        writes[lane] = t.lor(writes[lane], a.guard);
+        kinds[lane] |= copies.contains(a.site) ? Preserve : Replace;
+      }
     }
     for (Term written : writes)
       violation = t.lor(violation, t.land(guard, t.lnot(written)));
     if (!unreachable(violation))
       return false;
+    // Each lane has a fixed effect on every iteration, even if several
+    // branches supply its value. Mixed effects need a separate proof.
+    if (is_contained(kinds, Preserve | Replace) || !is_contained(kinds, Replace))
+      return false;
     tile = {lanes, base, unsigned(bytes)};
+    if (!copies.empty()) {
+      tile.copies = std::move(copies);
+      // One address period later, the same cell appears in another lane.
+      // Start at each replacement and mark consecutive identity writes
+      // until the next replacement. Each lane is visited at most once.
+      uint64_t period = uint64_t(1) << (bits - Log2_64(bytes));
+      for (unsigned lane = 0; lane < lanes; ++lane) {
+        if (kinds[lane] != Replace)
+          continue;
+        unsigned slot = lane, back = 0;
+        do {
+          tile.replacements.emplace_back(slot, back++);
+          slot = (slot + period) % lanes;
+        } while (kinds[slot] == Preserve);
+      }
+    }
     return true;
   }
 
@@ -9480,7 +9525,7 @@ private:
                             t.lnot(t.eq(j, k)));
     uint64_t size = mem.layout().getTypeStoreSize(sum.element);
     Term violation = t.boolean(false);
-    for (auto &[guard, p, bytes, store] : effects) {
+    for (auto &[guard, p, bytes, store, site] : effects) {
       Term bad = t.boolean(store);
       for (const Output &out : outputs) {
         Term here = cell(out.start, k);
@@ -9998,6 +10043,7 @@ private:
       if (sum.filtered)
         *opts.boundedReduction = true;
       summary = Summarising{k, outputs};
+      summary->copies = std::move(tile.copies);
       if (tile.lanes)
         summary->target =
             t.symbol("tile_offset#" + std::to_string(summaryCount),
@@ -10028,7 +10074,7 @@ private:
             [&t = t, total, periodBits, wide, k, tile,
              offset = mem.offset(start), target = summary->target,
              value = summary->value](const Term &n) {
-              // With no loads, even a wrapped write observes no previous tile.
+              // Replacement writes observe no previous tile.
               // The last writer is the largest ordinal below total congruent
               // to n modulo the number of cells in the pointer address space.
               Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
@@ -10044,14 +10090,30 @@ private:
                 Term last = t.sub(total, t.bv(tile.tail + 1, wide));
                 index = t.ite(t.ult(index, last), index, last);
               }
+              Term stored = t.boolean(true);
+              if (!tile.replacements.empty()) {
+                // A copied cell keeps its incoming value unless a previous
+                // pass through the address space already replaced it.
+                Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
+                stored = t.boolean(false);
+                for (auto [slot, back] : tile.replacements) {
+                  if (std::bit_width(back) + periodBits > wide)
+                    continue;
+                  Term delta = t.bv(APInt(wide, back).shl(periodBits));
+                  Term match = t.eq(lane, t.bv(slot, wide));
+                  stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
+                  if (back)
+                    index = t.ite(match, t.sub(last, delta), index);
+                }
+              }
               Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
               iteration = t.extract(iteration, k.width() - 1, 0);
               Term address =
                   t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
               Term v = t.substitute(t.substitute(value, k, iteration), target,
                                     address);
-              return std::make_pair(t.boolean(true), v);
-            });
+              return std::make_pair(stored, v);
+            }, /*fullProvenance=*/true);
       }
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
@@ -16880,7 +16942,7 @@ private:
         threadReadAdmission.push_back({l, guard, threadAttempt, initialized});
       }
       if (accesses)
-        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false});
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(l->getType()), false, l});
       accessChecks(inst, guard, p, l->getType(), st);
       if (opts.uninitCheck && copyOnly(l)) {
         uint64_t bytes = mem.layout().getTypeStoreSize(l->getType()).getFixedValue();
@@ -16945,7 +17007,7 @@ private:
       if (shared)
         threadAccess(inst, p, v->getType(), enc.toBits(enc.value(v), v->getType()), true, guard, st);
       if (accesses)
-        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true});
+        accesses->push_back({guard, p, mem.layout().getTypeStoreSize(v->getType()), true, w});
       else
         writes(*w, guard, p);
       accessChecks(inst, guard, p, v->getType(), st);
@@ -16971,9 +17033,11 @@ private:
       if (summary && !accesses && summary->target) {
         // Every lane has a writer. Select the last matching store in
         // execution order. The memory lambda binds target on each read.
-        auto &value = summary->value;
-        Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
-        value = value ? t.ite(match, bits, value) : bits;
+        if (!summary->copies.contains(&inst)) {
+          auto &value = summary->value;
+          Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
+          value = value ? t.ite(match, bits, value) : bits;
+        }
       } else if (summary && !accesses && !unchanged) {
         // Within each object the last store on this path wins.
         for (Output &out : summary->outputs) {
@@ -18218,6 +18282,7 @@ private:
     Term index;
     MutableArrayRef<Output> outputs{};
     Term target{}, value{};
+    SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
     SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
