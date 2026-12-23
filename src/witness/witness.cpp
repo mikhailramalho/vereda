@@ -578,6 +578,26 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
       if (trace[i].kind == walker::Step::Call)
         reads[i] = model.replayReads(trace[i].value, summary.index);
 
+  // Summary ends advance monotonically. Index the suffix only when a
+  // partial replay needs it. A violated check bounds each search window.
+  std::map<uint32_t, size_t> lastCall;
+  size_t windowEnd = 0;
+  auto reused = [&](size_t begin, uint32_t loc) {
+    if (begin > windowEnd || !windowEnd) {
+      lastCall.clear();
+      for (windowEnd = begin; windowEnd < trace.size(); ++windowEnd) {
+        const auto &step = trace[windowEnd];
+        if (step.kind == walker::Step::Check && step.check == violated &&
+            model.reaches(step.guard))
+          break;
+        if (step.kind == walker::Step::Call && model.reaches(step.guard))
+          lastCall[step.loc] = windowEnd;
+      }
+    }
+    auto it = lastCall.find(loc);
+    return it != lastCall.end() && it->second >= begin;
+  };
+
   size_t range = 0;
   for (size_t pos = 0; pos < trace.size() && !target && !unreplayedScalar;) {
     const auto &ranges = trace.summaryRanges();
@@ -608,14 +628,8 @@ Error violationWitness(solver::Model &model, const walker::Trace &trace,
           }
           // Reusing a call site after the loop needs all preceding calls at
           // that site, even when their return values are otherwise unused.
-          for (size_t j = summary.end; j < trace.size() && end != trips; ++j) {
-            if (trace[j].kind == walker::Step::Check && trace[j].check == violated &&
-                model.reaches(trace[j].guard))
-              break;
-            if (trace[j].kind == walker::Step::Call && trace[j].loc == trace[i].loc &&
-                model.reaches(trace[j].guard))
-              end = trips;
-          }
+          if (end != trips && reused(summary.end, trace[i].loc))
+            end = trips;
         }
         if (trace[i].kind == walker::Step::Check && trace[i].check == violated &&
             model.reaches(trace[i].guard)) {
