@@ -998,6 +998,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static constexpr int EntailCacheSlots = 8;
   EntailCache entailCache[EntailCacheSlots];
   uint64_t entailStamp = 0;
+  llvm::DenseMap<const void *, EntailCache> evictedEntail;
+  size_t evictedBytes = 0;
   struct RecentEntail {
     const void *guard = nullptr;
     uint8_t hits = 0;
@@ -1011,6 +1013,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   static constexpr size_t EntailPairCacheSize = 16384;
   mutable std::vector<EntailPairEntry> entailPairCache;
+  const EntailCache *promoteEntail(const Ref &guard);
   void buildEntailSet(const Ref &guard, llvm::DenseSet<const void *> &out, bool &exact) const;
   bool entailsCached(const Ref &guard, const Ref &lit, unsigned depth, unsigned &budget) const;
   llvm::DenseMap<const void *, bool> arith;
