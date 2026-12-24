@@ -13,7 +13,9 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 
+#include <llvm/IR/Operator.h>
 #include <limits>
+#include <numeric>
 #include <map>
 #include <optional>
 #include <set>
@@ -32,42 +34,207 @@ struct Protection {
   auto operator<=>(const Protection &) const = default;
 };
 
-struct Access {
-  // Null denotes the initial thread. Each spawn in a cycle can stand for
-  // multiple concurrent executions, including at the same instruction.
-  CallInst *spawn;
+// A created thread. Its creation occupies site in the root function of its
+// parent (null for the initial thread). One record stands for many concurrent
+// executions when the creation may run more than once.
+struct Thread {
+  const Thread *parent;
+  CallInst *create;
   Instruction *site;
-  uint64_t begin, end;
+  bool many;
+};
+
+struct Access {
+  // Null denotes the initial thread.
+  const Thread *spawn;
+  Instruction *site;
+  // Bytes begin to end; with a stride, those bytes in any of its multiples.
+  uint64_t begin, end, stride;
   bool write, atomic;
   Protection protection;
   auto operator<=>(const Access &) const = default;
 };
 
+bool disjoint(uint64_t begin, uint64_t end, uint64_t stride, const Access &a) {
+  stride = std::gcd(stride, a.stride);
+  if (!stride || end == WholeObjectEnd || a.end == WholeObjectEnd)
+    return !stride && (end <= a.begin || a.end <= begin);
+  uint64_t gap = ((a.begin % stride) + stride - begin % stride) % stride;
+  uint64_t width = end - begin, other = a.end - a.begin;
+  return gap && gap >= width && stride - gap >= other;
+}
+
 class Proof {
   Function &entry;
   const DataLayout &dl;
-  DominatorTree dom;
   PointsTo pt;
+  std::map<Function *, std::unique_ptr<DominatorTree>> doms;
   SmallPtrSet<BasicBlock *, 16> repeated;
+  SmallPtrSet<Function *, 8> cyclesKnown;
   SmallPtrSet<Function *, 8> active;
   std::map<const Value *, std::vector<Access>> accesses;
-  using Context = std::tuple<Function *, CallInst *, Instruction *, Protection>;
-  std::set<Context> completed;
+  using Context = std::tuple<Function *, const Thread *, Instruction *, Protection>;
+  std::map<Context, Protection> completed;
+  // Mutexes that some thread may unlock without owning exclude nobody.
+  std::set<Lock> distrusted;
   std::set<Lock> mutexes;
   std::map<Lock, uint64_t> lockWidths;
   std::map<Lock, uint64_t> lockAlignments;
-  std::vector<CallInst *> spawns;
+  using ThreadKey = std::tuple<const Thread *, CallInst *, Instruction *>;
+  std::map<ThreadKey, std::unique_ptr<Thread>> threads;
+  // Workers' own creations need the position of each worker access.
+  bool nested = false;
+  // The threads that run each allocation site.
+  std::map<const Value *, std::set<const Thread *>> allocators;
   std::vector<std::pair<Lock, Instruction *>> mutexInits;
-  std::map<CallInst *, CallInst *> joined;
+  std::map<ThreadKey, CallInst *> joined;
+
+  DominatorTree &dom(Function &f) {
+    auto &tree = doms[&f];
+    if (!tree)
+      tree = std::make_unique<DominatorTree>(f);
+    return *tree;
+  }
+
+  bool cyclic(BasicBlock *bb) {
+    if (cyclesKnown.insert(bb->getParent()).second)
+      for (auto it = scc_begin(bb->getParent()); !it.isAtEnd(); ++it)
+        if (it.hasCycle())
+          repeated.insert(it->begin(), it->end());
+    return repeated.contains(bb);
+  }
+
+  // Whether one activation of root runs i at most once: i and every call
+  // leading to it lie outside cycles, and each function has one caller.
+  bool once(Instruction *i, Function &root) {
+    SmallPtrSet<Function *, 4> seen;
+    while (!cyclic(i->getParent())) {
+      Function *f = i->getFunction();
+      if (!seen.insert(f).second)
+        return false;
+      if (f == &root)
+        return none_of(f->users(), [&](User *u) {
+          auto *c = dyn_cast<CallBase>(u);
+          return !c || c->getCalledOperand() == f;
+        });
+      auto *call = f->hasOneUse() ? dyn_cast<CallInst>(*f->user_begin()) : nullptr;
+      if (!call || call->getCalledOperand() != f)
+        return false;
+      i = call;
+    }
+    return false;
+  }
+
+  // Where a pointer may lie in one object: offset plus multiples of stride.
+  struct Place {
+    const Value *object;
+    uint64_t stride, offset;
+  };
+  // Follow address arithmetic, arguments and merges back to the objects.
+  // Pointer arithmetic stays inside its object, as the target sets assume,
+  // so an index times its scale never wraps. False if some source is unknown.
+  bool places(const Value *ptr, uint64_t stride, int64_t offset, std::vector<Place> &out,
+              SmallPtrSetImpl<const Value *> &path) {
+    if (out.size() > 32)
+      return false;
+    if (isa<ConstantPointerNull>(ptr))
+      return true;
+    if (isa<GlobalVariable, AllocaInst>(ptr)) {
+      uint64_t place = stride ? uint64_t((offset % int64_t(stride) + int64_t(stride)) % int64_t(stride))
+                              : uint64_t(offset);
+      if (!stride && offset < 0)
+        return false;
+      out.push_back({ptr, stride, place});
+      return true;
+    }
+    if (auto *gep = dyn_cast<GEPOperator>(ptr)) {
+      unsigned bits = dl.getIndexTypeSizeInBits(ptr->getType());
+      SmallMapVector<Value *, APInt, 4> scales;
+      APInt constant(bits, 0);
+      if (!gep->collectOffset(dl, bits, scales, constant))
+        return false;
+      for (auto &[index, scale] : scales)
+        stride = std::gcd(stride, scale.abs().getZExtValue());
+      if (stride > uint64_t(INT32_MAX))
+        return false;
+      return places(gep->getPointerOperand(), stride, offset + constant.getSExtValue(), out, path);
+    }
+    if (!path.insert(ptr).second)
+      return false;
+    bool ok = false;
+    if (auto *phi = dyn_cast<PHINode>(ptr))
+      ok = all_of(phi->incoming_values(),
+                  [&](const Value *v) { return places(v, stride, offset, out, path); });
+    else if (auto *sel = dyn_cast<SelectInst>(ptr))
+      ok = places(sel->getTrueValue(), stride, offset, out, path) &&
+           places(sel->getFalseValue(), stride, offset, out, path);
+    else if (auto *arg = dyn_cast<Argument>(ptr); arg && arg->getParent() != &entry)
+      ok = all_of(arg->getParent()->users(), [&](const User *u) {
+        auto *c = dyn_cast<CallInst>(u);
+        return c && c->getCalledOperand() == arg->getParent() && arg->getArgNo() < c->arg_size() &&
+               places(c->getArgOperand(arg->getArgNo()), stride, offset, out, path);
+      });
+    path.erase(ptr);
+    return ok;
+  }
+  std::map<const Value *, std::optional<std::vector<Place>>> placed;
+  const std::optional<std::vector<Place>> &places(const Value *ptr) {
+    auto [it, fresh] = placed.try_emplace(ptr);
+    SmallPtrSet<const Value *, 8> path;
+    std::vector<Place> out;
+    if (fresh && places(ptr, 0, 0, out, path))
+      it->second = std::move(out);
+    return it->second;
+  }
+
+  // Mutexes whose address is not one known place protect nothing here, but
+  // an ordinary access must still keep off their bytes.
+  struct Unknown {
+    const Value *object;
+    uint64_t begin, end, stride;
+    auto operator<=>(const Unknown &) const = default;
+  };
+  std::vector<Instruction *> unknownInits;
+  std::set<Unknown> unknownMutexes;
+  std::set<const Value *> distrustedObjects;
+  bool noteUnknownMutex(CallInst &c, bool releases, Protection &state) {
+    Value *ptr = c.getArgOperand(0);
+    auto targets = pt.targets(ptr);
+    if (!targets.complete)
+      return false;
+    uint64_t size = 0;
+    if (auto *md = c.getMetadata("vereda.pthread-init-size"))
+      if (auto *k = mdconst::dyn_extract<ConstantInt>(md->getOperand(0)))
+        size = k->getZExtValue();
+    auto &known = places(ptr);
+    for (const Value *obj : targets.objects) {
+      if (!isa<GlobalVariable, AllocaInst, CallBase>(obj))
+        return false;
+      if (auto *g = dyn_cast<GlobalVariable>(obj); g && g->isThreadLocal())
+        return false;
+      bool found = false;
+      if (known && size)
+        for (const Place &p : *known)
+          if (p.object == obj && (found = true))
+            unknownMutexes.insert({obj, p.offset, p.offset + size, p.stride});
+      if (!found)
+        unknownMutexes.insert({obj, 0, WholeObjectEnd, 0});
+      if (releases) {
+        distrustedObjects.insert(obj);
+        erase_if(state.locks, [&](Lock m) { return m.first == obj; });
+      }
+    }
+    return true;
+  }
 
   // Record an access to every object ptr may point to. When ptr has a single
   // known base object at a constant in-bounds offset, keep the exact byte
   // range; otherwise cover the whole object conservatively.
-  bool record(CallInst *spawn, Instruction *site, const Protection &state,
+  bool record(const Thread *spawn, Instruction *site, const Protection &state,
               Value *ptr, std::optional<uint64_t> width, bool write, bool atomic) {
     // Worker ordering depends on the spawn, while the main thread
     // needs the original site for dominance and reachability.
-    if (spawn)
+    if (spawn && !nested)
       site = nullptr;
     if (!ptr->getType()->isPointerTy())
       return false;
@@ -81,7 +248,22 @@ class Proof {
       constBase = exact->first;
       constOff = int64_t(exact->second);
     }
+    auto &known = places(ptr);
     for (const Value *obj : res.objects) {
+      // A strided range serves only when nothing exact is known.
+      if (width && constBase != obj && known && !isa<CallBase>(obj)) {
+        std::vector<Place> here;
+        copy_if(*known, std::back_inserter(here), [&](const Place &p) { return p.object == obj; });
+        if (!here.empty() && all_of(here, [&](const Place &p) { return p.stride >= *width; })) {
+          if (auto *g = dyn_cast<GlobalVariable>(obj);
+              g && (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized()))
+            return false;
+          for (const Place &p : here)
+            accesses[obj].push_back({spawn, site, p.offset, p.offset + *width, p.stride, write,
+                                     atomic || state.depth != 0, state});
+          continue;
+        }
+      }
       if (auto *g = dyn_cast<GlobalVariable>(obj)) {
         if (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized())
           return false;
@@ -94,7 +276,7 @@ class Proof {
           begin = uint64_t(constOff);
           end = begin + *width;
         }
-        accesses[g].push_back({spawn, site, begin, end, write, atomic || state.depth != 0, state});
+        accesses[g].push_back({spawn, site, begin, end, 0, write, atomic || state.depth != 0, state});
       } else if (auto *local = dyn_cast<AllocaInst>(obj)) {
         if (!local->isStaticAlloca())
           return false;
@@ -109,11 +291,11 @@ class Proof {
           end = begin + *width;
         }
         accesses[local].push_back(
-            {spawn, site, begin, end, write, atomic || state.depth != 0, state});
+            {spawn, site, begin, end, 0, write, atomic || state.depth != 0, state});
       } else if (isa<CallBase>(obj)) {
         // Heap allocation site: represent conservatively as a whole object.
         accesses[obj].push_back(
-            {spawn, site, 0, WholeObjectEnd, write, atomic || state.depth != 0, state});
+            {spawn, site, 0, WholeObjectEnd, 0, write, atomic || state.depth != 0, state});
       } else {
         return false;
       }
@@ -121,7 +303,7 @@ class Proof {
     return true;
   }
 
-  bool recordTyped(CallInst *spawn, Instruction *site, const Protection &state,
+  bool recordTyped(const Thread *spawn, Instruction *site, const Protection &state,
                    Value *ptr, Type *type, bool write, bool atomic) {
     TypeSize width = dl.getTypeStoreSize(type);
     if (width.isScalable())
@@ -131,7 +313,7 @@ class Proof {
 
   // A direct load from private storage after its only create. Initial
   // stores before creation are harmless. Any other writer loses provenance.
-  void noteJoin(CallInst &join) {
+  void noteJoin(CallInst &join, const Thread *parent) {
     auto *load = dyn_cast<LoadInst>(join.getArgOperand(0));
     if (!load || !load->getType()->isIntegerTy(dl.getPointerSizeInBits()))
       return;
@@ -145,7 +327,7 @@ class Proof {
       auto *c = dyn_cast<CallInst>(u);
       if (create || !c || !ir::calledFunction(*c) ||
           ir::calledFunction(*c)->getName() != "pthread_create" ||
-          repeated.contains(c->getParent()) || !dom.dominates(c, load))
+          cyclic(c->getParent()) || !dom(*c->getFunction()).dominates(c, load))
         return;
       create = c;
     }
@@ -156,7 +338,7 @@ class Proof {
           afterSpawn(create, cast<Instruction>(u)) &&
           isPotentiallyReachable(cast<Instruction>(u), load))
         return;
-    joined[create] = &join;
+    joined[{parent, create, create}] = &join;
   }
 
   // Only a unique, exact points-to fact identifies a lock. In particular,
@@ -204,7 +386,14 @@ class Proof {
     }
   }
 
-  bool call(CallInst &c, CallInst *spawn, Instruction *outer, Protection &state) {
+  bool call(Function &f, const Thread *spawn, Instruction *outer, Protection &state) {
+    auto end = scan(f, spawn, outer, state);
+    if (end)
+      state = *end;
+    return end.has_value();
+  }
+
+  bool call(CallInst &c, const Thread *spawn, Instruction *outer, Protection &state) {
     Function *fn = ir::calledFunction(c);
     if (!fn)
       return false;
@@ -229,29 +418,37 @@ class Proof {
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
+                      name.starts_with("pthread_cond_") ||
                       name == "malloc" || name == "calloc" || name == "aligned_alloc" ||
                       name == "valloc" || name == "free" || name == "sleep" ||
                       name == "usleep" || name == "sched_yield")))
-      return !name.starts_with("pthread_") && scan(*fn, spawn, outer ? outer : &c, state);
+      return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
     if (name == "pthread_create") {
-      if (outer || spawn || c.arg_size() != 4 ||
-          !isa<ConstantPointerNull>(c.getArgOperand(1)))
+      if (c.arg_size() != 4 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
       auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
-      if (!worker || worker->isDeclaration() || worker->arg_size() != 1 ||
-          !worker->getArg(0)->getType()->isPointerTy() || !worker->getReturnType()->isPointerTy())
+      if (!worker || worker->isDeclaration() || worker->isVarArg() ||
+          worker->arg_size() > 1 ||
+          (worker->arg_size() && !worker->getArg(0)->getType()->isPointerTy()) ||
+          !worker->getReturnType()->isPointerTy())
         return false;
-      spawns.push_back(&c);
-      return recordTyped(nullptr, &c, state, c.getArgOperand(0),
+      Instruction *site = outer ? outer : &c;
+      auto &thread = threads[{spawn, &c, site}];
+      if (!thread) {
+        Function *root = site->getFunction();
+        thread.reset(new Thread{spawn, &c, site, (spawn && spawn->many) || !once(&c, *root)});
+      }
+      return recordTyped(spawn, site, state, c.getArgOperand(0),
                          dl.getIntPtrType(c.getContext()), true, false) &&
-             scan(*worker, &c, nullptr, {});
+             scan(*worker, thread.get(), nullptr, {});
     }
     if (name == "pthread_join") {
-      if (outer || spawn || c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+      if (c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
-      noteJoin(c);
+      if (!outer)
+        noteJoin(c, spawn);
       return true;
     }
     if (name == "__vereda_uninitialised") {
@@ -267,7 +464,15 @@ class Proof {
       auto g = resolveMutex(c.getArgOperand(0));
       // Initialising a held mutex releases it in effect: refuse rather
       // than keep the accesses after it protected.
-      if (!g || state.locks.count(*g))
+      if (!g) {
+        auto objects = pt.targets(c.getArgOperand(0)).objects;
+        if (any_of(state.locks, [&](Lock m) { return is_contained(objects, m.first); }) ||
+            !noteUnknownMutex(c, false, state))
+          return false;
+        unknownInits.push_back(outer ? outer : &c);
+        return true;
+      }
+      if (state.locks.count(*g))
         return false;
       mutexes.insert(*g);
       if (name == "__vereda_mutex_init") {
@@ -285,12 +490,32 @@ class Proof {
         return false;
       auto g = resolveMutex(c.getArgOperand(0));
       if (!g)
-        return false;
+        return noteUnknownMutex(c, name == "pthread_mutex_unlock", state);
       mutexes.insert(*g);
       if (name == "pthread_mutex_lock")
         return state.locks.insert(*g).second;
-      return state.locks.erase(*g) != 0;
+      if (!state.locks.erase(*g))
+        distrusted.insert(*g);
+      return true;
     }
+    // Waiting releases the mutex and takes it again: no access lies between.
+    if (name == "pthread_cond_wait" || name == "pthread_cond_timedwait") {
+      auto g = c.arg_size() >= 2 ? resolveMutex(c.getArgOperand(1)) : std::nullopt;
+      if (!g || state.depth)
+        return false;
+      mutexes.insert(*g);
+      if (!state.locks.count(*g))
+        distrusted.insert(*g);
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, true) &&
+             (c.arg_size() == 2 ||
+              record(spawn, outer ? outer : &c, state, c.getArgOperand(2), std::nullopt, false, false));
+    }
+    if ((name == "pthread_cond_signal" || name == "pthread_cond_broadcast") &&
+        c.arg_size() == 1)
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, true);
+    if (name == "pthread_cond_init" && c.arg_size() == 2 &&
+        isa<ConstantPointerNull>(c.getArgOperand(1)))
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, false);
     if (name == "pthread_mutex_trylock") {
       if (c.arg_size() != 1 || !c.hasOneUse())
         return false;
@@ -326,8 +551,10 @@ class Proof {
     }
     if (name == "pthread_exit")
       return !state.depth;
-    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc")
+    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc") {
+      allocators[&c].insert(spawn);
       return c.getType()->isPointerTy();
+    }
     if (name == "free" && c.arg_size() == 1)
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
                     false);
@@ -339,26 +566,36 @@ class Proof {
             return false;
       return true;
     }
+    // An arbitrary pointer has no complete targets, so its use still refuses.
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
-            !c.getType()->isPointerTy()) ||
+            (!c.getType()->isPointerTy() ||
+             name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
            is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
                                     "__assert_fail", "exit", "_exit", "sleep", "usleep",
                                     "sched_yield"},
                                    name);
   }
 
-  // Carry exact protection across CFG edges, requiring agreement at joins
-  // and back edges. Direct helpers inherit and must restore their caller's
-  // state. A helper's accesses occupy its call site in the main thread.
-  bool scan(Function &f, CallInst *spawn, Instruction *outer, const Protection &initial) {
+  // Carry protection across CFG edges, keeping the locks held on every path
+  // to a block. Direct helpers inherit their caller's state and return
+  // theirs. Atomic depth must agree. A helper's accesses occupy its call site in the main thread.
+  std::optional<Protection> scan(Function &f, const Thread *spawn, Instruction *outer,
+                                 const Protection &initial) {
     if (active.contains(&f))
-      return false;
-    Context context{&f, spawn, spawn ? nullptr : outer, initial};
-    if (completed.contains(context))
-      return true;
+      return std::nullopt;
+    Context context{&f, spawn, spawn && !nested ? nullptr : outer, initial};
+    if (auto it = completed.find(context); it != completed.end())
+      return it->second;
     if (any_of(f.args(), [](Argument &a) { return a.hasByValAttr(); }))
-      return false;
+      return std::nullopt;
     active.insert(&f);
+    std::optional<Protection> end;
+    // Keep only the locks held on both paths. False if atomic depth differs.
+    auto meet = [](Protection &known, const Protection &edge, bool &changed) {
+      changed = known.locks != edge.locks &&
+                erase_if(known.locks, [&](Lock m) { return !edge.locks.count(m); });
+      return known.depth == edge.depth;
+    };
     std::map<BasicBlock *, Protection> incoming{{&f.getEntryBlock(), initial}};
     SmallVector<BasicBlock *> pending{&f.getEntryBlock()};
     while (!pending.empty()) {
@@ -370,26 +607,31 @@ class Proof {
         };
         if (auto *l = dyn_cast<LoadInst>(&i)) {
           if (!access(l->getPointerOperand(), l->getType(), false))
-            return false;
+            return std::nullopt;
         } else if (auto *s = dyn_cast<StoreInst>(&i)) {
           Type *type = s->getValueOperand()->getType();
           if (!access(s->getPointerOperand(), type, true))
-            return false;
+            return std::nullopt;
         } else if (auto *a = dyn_cast<AtomicRMWInst>(&i)) {
           if (!access(a->getPointerOperand(), a->getType(), true))
-            return false;
+            return std::nullopt;
         } else if (auto *a = dyn_cast<AtomicCmpXchgInst>(&i)) {
           if (!access(a->getPointerOperand(), a->getCompareOperand()->getType(), true))
-            return false;
+            return std::nullopt;
         } else if (auto *c = dyn_cast<CallInst>(&i)) {
           if (!call(*c, spawn, outer, state))
-            return false;
+            return std::nullopt;
         } else if (isa<CallBase, PtrToIntInst, IntToPtrInst>(i) || i.mayReadOrWriteMemory()) {
-          return false;
+          return std::nullopt;
         }
       }
-      if (isa<ReturnInst>(bb->getTerminator()) && !(state == initial))
-        return false;
+      if (isa<ReturnInst>(bb->getTerminator())) {
+        bool changed;
+        if (!end)
+          end = state;
+        else if (!meet(*end, state, changed))
+          return std::nullopt;
+      }
       for (BasicBlock *next : successors(bb)) {
         Protection edge = state;
         if (auto *br = dyn_cast<CondBrInst>(bb->getTerminator()); br) {
@@ -407,22 +649,27 @@ class Proof {
         auto [it, inserted] = incoming.emplace(next, edge);
         if (inserted)
           pending.push_back(next);
-        else if (!(it->second == edge))
-          return false;
+        else if (!(it->second == edge)) {
+          bool changed;
+          if (!meet(it->second, edge, changed))
+            return std::nullopt;
+          if (changed)
+            pending.push_back(next);
+        }
       }
     }
     active.erase(&f);
-    completed.insert(std::move(context));
-    return true;
+    // Code after a call that never returns is unreachable.
+    return completed.emplace(std::move(context), end.value_or(initial)).first->second;
   }
 
   // Spawns in one block share a successor closure. On a cycle even
   // earlier instructions in that block are reachable on the next visit.
   DenseMap<BasicBlock *, SmallPtrSet<BasicBlock *, 8>> reachable;
-  bool afterSpawn(CallInst *spawn, Instruction *site) {
+  bool afterSpawn(Instruction *spawn, Instruction *site) {
     auto *start = spawn->getParent();
     if (start == site->getParent())
-      return repeated.contains(start) || site == spawn || spawn->comesBefore(site);
+      return cyclic(start) || site == spawn || spawn->comesBefore(site);
     auto [it, fresh] = reachable.try_emplace(start);
     auto &seen = it->second;
     if (fresh) {
@@ -437,54 +684,99 @@ class Proof {
     return seen.contains(site->getParent());
   }
 
+  // Whether t has ended whenever its parent has. A thread that calls
+  // pthread_exit can end without its joins.
+  bool endsWithParent(const Thread *t) {
+    auto it = joined.find({t->parent, t->create, t->site});
+    Function *leave = entry.getParent()->getFunction("pthread_exit");
+    if (it == joined.end() || (leave && !leave->use_empty()))
+      return false;
+    BasicBlock *join = it->second->getParent();
+    if (join == t->create->getParent())
+      return true;
+    SmallPtrSet<BasicBlock *, 8> seen{join};
+    SmallVector<BasicBlock *> work{t->create->getParent()};
+    while (!work.empty()) {
+      auto *bb = work.pop_back_val();
+      if (isa<ReturnInst>(bb->getTerminator()))
+        return false;
+      for (BasicBlock *next : successors(bb))
+        if (seen.insert(next).second)
+          work.push_back(next);
+    }
+    return true;
+  }
+
+  // Order both accesses by where they, or the threads that make them, start
+  // in their nearest common ancestor, which must be a single execution.
   bool precedes(const Access &a, const Access &b) {
-    Instruction *start = b.spawn ? b.spawn : b.site;
-    if (!a.spawn)
-      return b.spawn && !afterSpawn(b.spawn, a.site);
-    auto it = joined.find(a.spawn);
-    return it != joined.end() && dom.dominates(it->second, start);
+    SmallVector<const Thread *, 4> above{nullptr};
+    for (auto *t = b.spawn; t; t = t->parent)
+      above.push_back(t);
+    const Thread *shared = a.spawn, *first = nullptr;
+    while (!is_contained(above, shared)) {
+      if (first && !endsWithParent(first))
+        return false;
+      first = shared;
+      shared = shared->parent;
+    }
+    if (shared && shared->many)
+      return false;
+    Instruction *start = b.site;
+    if (b.spawn != shared) {
+      auto *t = b.spawn;
+      while (t->parent != shared)
+        t = t->parent;
+      start = t->site;
+    }
+    if (!first)
+      return b.spawn != shared && !afterSpawn(start, a.site);
+    auto it = joined.find({shared, first->create, first->site});
+    return it != joined.end() && dom(*it->second->getFunction()).dominates(it->second, start);
   }
 
   bool safe(const Value *obj, const Access &a, const Access &b, bool threadPrivateLocal) {
-    if (a.end <= b.begin || b.end <= a.begin ||
+    if (disjoint(a.begin, a.end, a.stride, b) ||
         (a.atomic && b.atomic))
       return true;
     if (a.spawn == b.spawn &&
-        (!a.spawn || !repeated.contains(a.spawn->getParent()) || threadPrivateLocal))
+        (!a.spawn || !a.spawn->many || threadPrivateLocal))
       return true;
     for (auto lock : a.protection.locks)
-      if (b.protection.locks.count(lock))
+      if (b.protection.locks.count(lock) && !distrusted.count(lock) &&
+          !distrustedObjects.count(lock.first))
         return true;
     return precedes(a, b) || precedes(b, a);
   }
 
 public:
-  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), dom(f), pt(f) {}
+  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), pt(f) {}
 
   bool run() {
     if (!pt.valid())
       return false;
-    for (auto it = scc_begin(&entry); !it.isAtEnd(); ++it)
-      if (it.hasCycle())
-        repeated.insert(it->begin(), it->end());
+    if (Function *create = entry.getParent()->getFunction("pthread_create"))
+      nested = any_of(create->users(), [&](User *u) {
+        auto *i = dyn_cast<Instruction>(u);
+        return !i || i->getFunction() != &entry;
+      });
     if (!scan(entry, nullptr, nullptr, {}))
       return false;
     // Every pthread_mutex_init must strictly precede all thread spawns.
     for (auto [m, init] : mutexInits)
-      for (CallInst *sp : spawns)
-        if (afterSpawn(sp, init))
+      for (auto &[key, thread] : threads)
+        if (!thread->parent && afterSpawn(thread->site, init))
+          return false;
+    for (Instruction *init : unknownInits)
+      for (auto &[key, thread] : threads)
+        if (!thread->parent && afterSpawn(thread->site, init))
           return false;
     // Collect any alloca whose address was stored into another object; such a
     // local could be observed by another dynamic thread invocation.
     SmallPtrSet<const Value *, 8> storedLocals;
-    bool unknownStored = false;
     for (const auto &[obj, list] : accesses) {
-      auto stored = pt.stored(obj);
-      // Unknown byte contents may hide a local address. Disable the private
-      // local shortcut, but retain proofs from disjoint objects and ordering.
-      unknownStored |= !stored.complete;
-      for (const Value *target : stored.objects)
-        if (isa<AllocaInst>(target))
+      for (const Value *target : pt.stored(obj).objects)
+        if (isa<AllocaInst, CallBase>(target))
           storedLocals.insert(target);
     }
     for (auto &[obj, list] : accesses) {
@@ -496,13 +788,24 @@ public:
       for (Lock m : mutexes)
         if (m.first == obj)
           for (const Access &a : list)
-            if (a.begin < m.second + lockWidths.at(m) && m.second < a.end)
+            if (!disjoint(m.second, m.second + lockWidths.at(m), 0, a))
+              return false;
+      for (const Unknown &m : unknownMutexes)
+        if (m.object == obj)
+          for (const Access &a : list)
+            if (!disjoint(m.begin, m.end, m.stride, a))
               return false;
       bool threadPrivateLocal = false;
-      if (auto *local = dyn_cast<AllocaInst>(obj);
-          local && !unknownStored && !pt.escaped(local) && !storedLocals.contains(local) &&
-          !list.empty()) {
-        CallInst *owner = list[0].spawn;
+      // Storage a thread creates for itself. Another execution of the same
+      // creation reaches it only through a pointer some object holds: a
+      // pointer read from unknown contents has no complete targets, and its
+      // use has refused the proof already.
+      bool own = isa<AllocaInst>(obj) ||
+                 (isa<CallBase>(obj) && !list.empty() &&
+                  allocators[obj] == std::set<const Thread *>{list[0].spawn});
+      if (own && !pt.escaped(obj) &&
+          !storedLocals.contains(obj) && !list.empty()) {
+        const Thread *owner = list[0].spawn;
         threadPrivateLocal =
             owner != nullptr &&
             all_of(list, [&](const Access &a) { return a.spawn == owner; });
