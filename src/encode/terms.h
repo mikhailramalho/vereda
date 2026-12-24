@@ -253,6 +253,8 @@ public:
   // Sufficient condition for a modular polynomial identity after selecting
   // the written arm of array loads and lifting narrower index arithmetic.
   Ref polynomialCondition(Ref left, Ref right);
+  // True only when a modular identity or a known factor proves left == right.
+  bool polynomialEquality(Ref guard, Ref left, Ref right);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -1016,6 +1018,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   bool expandProducts = false;
   bool preserveProductWidth = false;
   llvm::DenseSet<const void *> polynomialVariables;
+  struct Polynomials;
   Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);

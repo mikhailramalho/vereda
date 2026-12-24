@@ -108,4 +108,42 @@ int main() {
   assert(initial == std::vector<Term>{index});
   assert(t.readIndices(a) == std::vector<Term>({index, x}));
   assert(t.readIndices(b) == std::vector<Term>{x});
+
+  // Equality under a guard can be scaled in the modular ring, in either
+  // orientation, but a common factor cannot in general be cancelled.
+  Terms u(s);
+  u.abstractProducts(true);
+  for (unsigned w : {4u, 32u, 64u}) {
+    auto atom = [&](const char *name) {
+      return u.symbol(name + std::to_string(w), s.mkBVSort(w));
+    };
+    Term x = atom("px"), y = atom("py"), z = atom("pz"), v = atom("pv");
+    Term zero = u.bv(0, w), one = u.bv(1, w);
+    Term premise = u.eq(v, u.mul(x, y));
+    Term lhs = u.add(u.mul(v, z), y), rhs = u.mul(u.add(u.mul(x, z), one), y);
+    assert(u.polynomialEquality(premise, lhs, rhs));
+    assert(u.polynomialEquality(premise, rhs, lhs));
+    assert(!u.polynomialEquality(premise, u.add(lhs, one), rhs));
+    Term other = u.eq(z, one);
+    assert(!u.polynomialEquality(u.lor(premise, other), lhs, rhs));
+    Term join = u.lor(u.land(premise, other), u.land(premise, u.eq(z, zero)));
+    assert(u.polynomialEquality(join, lhs, rhs));
+    assert(u.polynomialEquality(u.boolean(true), u.mul(x, u.ite(other, y, z)),
+                                u.add(u.mul(x, z), u.ite(other, u.mul(x, u.sub(y, z)), zero))));
+    assert(!u.polynomialEquality(u.eq(u.mul(x, y), zero), u.mul(x, z), zero));
+    assert(!u.polynomialEquality(u.eq(u.mul(u.mul(x, y), u.bv(2, w)), zero),
+                                 u.mul(x, y), zero));
+    assert(u.polynomialEquality(u.boolean(true), u.mul(x, u.add(y, z)),
+                                u.add(u.mul(x, y), u.mul(x, z))));
+  }
+
+  // Widening the decrement before doing it is wrong at INT8_MIN.
+  Term small = u.symbol("small", s.mkBVSort(8));
+  Term coeff = u.symbol("coeff", s.mkBVSort(16));
+  Term narrow = u.mul(coeff, u.sext(u.add(small, u.bv(255, 8)), 8));
+  Term wide = u.sub(u.mul(coeff, u.sext(small, 8)), coeff);
+  Term positive = u.sgt(small, u.bv(0, 8));
+  assert(u.polynomialEquality(positive, narrow, wide));
+  assert(!u.polynomialEquality(u.boolean(true), narrow, wide));
+  assert(!u.polynomialEquality(u.lor(positive, u.eq(small, u.bv(128, 8))), narrow, wide));
 }

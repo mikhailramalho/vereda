@@ -1907,106 +1907,224 @@ unsigned Terms::unsignedBits(const Ref &root) {
   }
 }
 
-// Expand a univariate ring expression at its original width. Other leaves
-// are atoms; two different atoms or a width change leave the product alone.
-// APInt coefficients implement exactly Z/(2^w), including negative constants.
-Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
-  using Polynomial = std::map<uint64_t, APInt>;
-  // These bound only an optional exact rewrite, never a program value.
-  constexpr uint64_t MaxDegree = 64;
-  constexpr size_t MaxTerms = 64;
-  unsigned w = a.width();
-  Ref variable;
+// Arithmetic in Z/(2^w). A monomial is a sorted multiset of atom identities.
+// The existing degree and term limits bound only the optional rewrite.
+struct Terms::Polynomials {
+  using Monomial = llvm::SmallVector<uintptr_t, 2>;
+  using Polynomial = std::map<Monomial, APInt>;
+  static constexpr size_t MaxDegree = 64, MaxTerms = 64;
+
+  Terms &t;
+  unsigned w;
+  // The pointwise array rewrite reconstructs a univariate expression.
+  // Guarded comparison proofs may use any number of distinct atoms.
+  Ref guard, variable;
   llvm::DenseMap<const void *, Polynomial> done;
-  auto arithmetic = [&](Ref x) {
-    const Node *n = node(x);
-    return n && !polynomialVariables.count(x.id()) &&
-           (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
-  };
-  auto coefficient = [&](Polynomial &p, uint64_t degree, const APInt &c) {
-    auto [it, fresh] = p.try_emplace(degree, c);
+
+  Polynomials(Terms &t, unsigned w, Ref guard = {}) : t(t), w(w), guard(guard) {}
+
+  static void accumulate(Polynomial &p, const Monomial &m, const APInt &c) {
+    auto [it, fresh] = p.try_emplace(m, c);
     if (!fresh)
       it->second += c;
     if (it->second.isZero())
       p.erase(it);
-  };
-  auto product = [&](const Polynomial &p, const Polynomial &q) -> std::optional<Polynomial> {
-    Polynomial r;
-    if (!p.empty() && !q.empty() &&
-        (p.rbegin()->first > MaxDegree - q.rbegin()->first))
-      return std::nullopt;
-    for (const auto &[i, x] : p)
-      for (const auto &[j, y] : q) {
-        coefficient(r, i + j, x * y);
-        if (r.size() > MaxTerms)
+  }
+
+  static Monomial times(const Monomial &x, const Monomial &y) {
+    Monomial result;
+    std::merge(x.begin(), x.end(), y.begin(), y.end(), std::back_inserter(result));
+    return result;
+  }
+
+  static std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
+    Polynomial result;
+    if (op == Op::Mul) {
+      for (const auto &[i, x] : a)
+        for (const auto &[j, y] : b) {
+          if (i.size() + j.size() > MaxDegree)
+            return std::nullopt;
+          accumulate(result, times(i, j), x * y);
+          if (result.size() > MaxTerms)
+            return std::nullopt;
+        }
+    } else {
+      result = a;
+      for (const auto &[j, y] : b) {
+        accumulate(result, j, op == Op::Add ? y : -y);
+        if (result.size() > MaxTerms)
           return std::nullopt;
       }
-    return r;
-  };
-  llvm::SmallVector<Ref, 16> work{a, b};
-  while (!work.empty()) {
-    Ref x = work.back();
-    if (done.count(x.id())) {
-      work.pop_back();
-      continue;
     }
-    if (x.width() != w)
+    return result;
+  }
+
+  // Candidate facts from one incoming arm are usable only when the
+  // whole guard implies them. Never combine assumptions across arms.
+  void facts(llvm::function_ref<void(Ref, bool)> visit) {
+    Ref path = guard;
+    while (const Node *n = t.node(path)) {
+      if (n->op != Op::Or)
+        break;
+      path = n->a;
+    }
+    t.literals(path, true, [&](Ref lit, bool holds) {
+      if (path == guard || t.entails(guard, holds ? lit : t.lnot(lit)))
+        visit(lit, holds);
+    });
+  }
+
+  // Lift an addition across a sign extension only if the path rules out
+  // signed wrap at the narrower width. Otherwise keep the extension atomic.
+  Ref lifted(Ref x) {
+    const Node *n = t.node(x);
+    if (!guard || !n || n->op != Op::SExt)
       return {};
-    if (const APInt *c = constant(x)) {
-      coefficient(done[x.id()], 0, *c);
-    } else if (arithmetic(x)) {
-      const Node n = *node(x);
-      if (!done.count(n.a.id())) {
-        work.push_back(n.a);
+    const Node *inner = t.node(n->a);
+    if (!inner || inner->op != Op::Add || !t.constant(inner->b))
+      return {};
+    Ref a = inner->a, b = inner->b;
+    Ref overflow = t.saddo(a, b);
+    bool safe = false;
+    facts([&](Ref fact, bool holds) {
+      auto *n = t.node(fact);
+      if (!safe && n && (n->a == a || n->b == a))
+        safe = t.isFalse(t.given(overflow, fact, holds));
+    });
+    if (!safe)
+      return {};
+    Ref wide = t.add(t.sext(a, w - a.width()), t.sext(b, w - b.width()));
+    return wide == x ? Ref{} : wide;
+  }
+
+  std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
+    llvm::SmallVector<Ref, 16> work{a, b};
+    while (!work.empty()) {
+      Ref x = work.back();
+      if (done.count(x.id())) {
+        work.pop_back();
         continue;
       }
-      if (!done.count(n.b.id())) {
-        work.push_back(n.b);
-        continue;
-      }
-      const auto &p = done.find(n.a.id())->second;
-      const auto &q = done.find(n.b.id())->second;
-      Polynomial r;
-      if (n.op == Op::Mul) {
-        auto pq = product(p, q);
-        if (!pq)
-          return {};
-        r = std::move(*pq);
-      } else {
-        r = p;
-        for (const auto &[i, c] : q) {
-          coefficient(r, i, n.op == Op::Add ? c : -c);
-          if (r.size() > MaxTerms)
-            return {};
+      if (!x.isBV() || x.width() != w)
+        return std::nullopt;
+      const Node *source = t.node(x);
+      if (const APInt *c = t.constant(x)) {
+        accumulate(done[x.id()], {}, *c);
+      } else if (source && !t.polynomialVariables.count(x.id()) &&
+                 (source->op == Op::Add || source->op == Op::Sub || source->op == Op::Mul ||
+                  (guard && source->op == Op::Ite))) {
+        Node n = *source;
+        Ref left = n.op == Op::Ite ? n.b : n.a;
+        Ref right = n.op == Op::Ite ? n.c : n.b;
+        if (!done.count(left.id()) || !done.count(right.id())) {
+          work.push_back(done.count(left.id()) ? right : left);
+          continue;
         }
+        const auto &p = done.find(left.id())->second;
+        const auto &q = done.find(right.id())->second;
+        auto r = combine(p, q, n.op == Op::Ite ? Op::Sub : n.op);
+        if (r && n.op == Op::Ite) {
+          // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
+          Polynomial c{{{uintptr_t(n.a.id())}, APInt(w, 1)}};
+          r = combine(c, *r, Op::Mul);
+          if (r)
+            r = combine(q, *r, Op::Add);
+        }
+        if (!r)
+          return std::nullopt;
+        done.try_emplace(x.id(), std::move(*r));
+      } else if (Ref wide = lifted(x)) {
+        if (!done.count(wide.id())) {
+          work.push_back(wide);
+          continue;
+        }
+        auto p = done.lookup(wide.id());
+        done.try_emplace(x.id(), std::move(p));
+      } else {
+        if (!guard && variable && variable != x)
+          return std::nullopt;
+        variable = x;
+        done[x.id()].emplace(Monomial{uintptr_t(x.id())}, APInt(w, 1));
       }
-      done.try_emplace(x.id(), std::move(r));
-    } else {
-      if (variable && variable != x)
-        return {};
-      variable = x;
-      done[x.id()].emplace(1, APInt(w, 1));
+      work.pop_back();
     }
-    work.pop_back();
+    return combine(done.find(a.id())->second, done.find(b.id())->second, op);
   }
-  std::optional<Polynomial> p;
-  const auto &left = done.find(a.id())->second, &right = done.find(b.id())->second;
-  if (op == Op::Mul)
-    p = product(left, right);
-  else {
-    p = left;
-    for (const auto &[i, c] : right) {
-      coefficient(*p, i, op == Op::Add ? c : -c);
-      if (p->size() > MaxTerms)
-        return {};
+
+  // Only multiply a known zero by a monomial. The reverse implication
+  // would cancel a possibly zero or even factor and is invalid modulo 2^w.
+  static bool multiple(const Polynomial &goal, const Polynomial &premise) {
+    if (goal.size() != premise.size() || premise.empty())
+      return false;
+    auto least = [](const Polynomial &p) -> const Monomial & {
+      return llvm::min_element(p, [](const auto &x, const auto &y) {
+        return x.first.size() < y.first.size();
+      })->first;
+    };
+    const auto &m = least(goal), &n = least(premise);
+    if (m.size() < n.size())
+      return false;
+    Monomial factor;
+    std::set_difference(m.begin(), m.end(), n.begin(), n.end(), std::back_inserter(factor));
+    bool same = true, opposite = true;
+    for (const auto &[k, c] : premise) {
+      auto it = goal.find(times(k, factor));
+      if (it == goal.end())
+        return false;
+      same &= it->second == c;
+      opposite &= it->second == -c;
     }
+    return same || opposite;
   }
+};
+
+bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
+  if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return false;
+  auto product = [&](Ref x) {
+    const Node *n = node(x);
+    return n && n->op == Op::Mul && !constant(n->a) && !constant(n->b);
+  };
+  auto relevant = [&](Ref x) {
+    const Node *n = node(x);
+    return product(x) || (n && (n->op == Op::Add || n->op == Op::Sub) &&
+                             (product(n->a) || product(n->b)));
+  };
+  if (!relevant(left) && !relevant(right))
+    return false;
+  Polynomials polys(*this, left.width(), guard);
+  auto goal = polys.collect(left, right, Op::Sub);
+  if (!goal)
+    return false;
+  if (goal->empty())
+    return true;
+  // The induction solver can treat products as uninterpreted. A
+  // consequence of a known equality supplies the missing ring law.
+  if (!productAbstraction)
+    return false;
+  bool proved = false;
+  polys.facts([&](Ref lit, bool holds) {
+    const Node *n = node(lit);
+    if (proved || !holds || !n || n->op != Op::Eq || !n->a.isBV() ||
+        n->a.width() != left.width())
+      return;
+    auto premise = polys.collect(n->a, n->b, Op::Sub);
+    if (premise && Polynomials::multiple(*goal, *premise))
+      proved = true;
+  });
+  return proved;
+}
+
+Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
+  unsigned w = a.width();
+  Polynomials polys(*this, w);
+  auto p = polys.collect(a, b, op);
   if (!p)
     return {};
   Ref result = bv(0, w);
-  for (const auto &[degree, c] : *p) {
-    Ref power = bv(1, w), factor = variable;
-    for (uint64_t n = degree; n; n >>= 1) {
+  for (const auto &[monomial, c] : *p) {
+    Ref power = bv(1, w), factor = polys.variable;
+    for (size_t n = monomial.size(); n; n >>= 1) {
       if (n & 1)
         power = mul(power, factor);
       if (n > 1)
