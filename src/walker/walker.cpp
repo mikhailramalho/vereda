@@ -10,6 +10,7 @@
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
+#include "analysis/termination.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -14175,6 +14176,10 @@ private:
     Function *callee = ir::calledFunction(c);
     if (!callee)
       throw Unsupported("indirect call at " + ir::location(c).display());
+    if (opts.refuseCallbacks && !t.isFalse(guard) && analysis::mayCallBack(c))
+      throw Unsupported("call to " + llvm::demangle(callee->getName().str()) + " at " +
+                        ir::location(c).display() +
+                        ", which may call a function whose address is taken");
     // ir converts supported argument and result types. An incomplete call
     // keeps its absent formals for enter() to bind to fresh values.
     if (!callee->isDeclaration() &&
