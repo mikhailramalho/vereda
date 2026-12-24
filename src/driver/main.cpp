@@ -1754,6 +1754,11 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
   return found;
 }
 
+using vereda::walker::InputProbe;
+enum class Trial { Confirmed, Inconclusive, UnusedProposal, Unsupported };
+static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
+                      unsigned bound, InputProbe probe);
+
 // Walks fn with the given bound, solves and prints the verdict; returns the
 // exit code. Under --incremental-bmc, a failed unwinding or recursion
 // assertion is not a verdict but BoundTooSmall, with unwindsAt set to its
@@ -2024,20 +2029,22 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         return !c.isUnwinding() && !terms.isFalse(c.violated);
       }))
     return BoundTooSmall;
-  if (inputProbe && inputProbe->fpInputs &&
-      (!inputProbe->fpInputs->empty() || !llvm::any_of(checks, [&](const auto &c) {
-        return !c.isUnwinding() && terms.isTrue(c.violated);
-      })))
-    return BoundTooSmall;
-  if (inputProbe && inputProbe->fpInputs)
-    info() << "Checking concrete failure from floating-point model replay\n";
-  if (inputProbe && inputProbe->value) {
-    SmallString<32> text;
-    if (inputProbe->siteValues)
-      text = "vector";
-    else
-      inputProbe->value->toString(text);
-    info() << "Candidate input " << text << " may reach the error; checking it\n";
+  if (inputProbe) {
+    if (auto *model = std::get_if<InputProbe::Model>(&inputProbe->policy)) {
+      if (!model->bits.empty() || !llvm::any_of(checks, [&](const auto &c) {
+            return !c.isUnwinding() && terms.isTrue(c.violated);
+          }))
+        return BoundTooSmall;
+      info() << "Checking concrete failure from floating-point model replay\n";
+    }
+    if (auto *proposal = std::get_if<InputProbe::Proposal>(&inputProbe->policy)) {
+      SmallString<32> text;
+      if (proposal->sites)
+        text = "vector";
+      else
+        proposal->value.toString(text);
+      info() << "Candidate input " << text << " may reach the error; checking it\n";
+    }
   }
 
   // A join can turn known heap links into symbolic array reads. Replay
@@ -2051,28 +2058,18 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     return check.property == vereda::checks::Property::MemoryLeak &&
            !terms.within(check.violated, UINT_MAX, budget);
   };
-  if (inputProbe && inputProbe->partial &&
-      (!inputProbe->inputs.empty() || llvm::any_of(checks, readsMemory)))
+  if (auto *leak = inputProbe ? std::get_if<InputProbe::Leak>(&inputProbe->policy) : nullptr;
+      leak && (!leak->consumed || llvm::any_of(checks, readsMemory)))
     return BoundTooSmall;
   if (!state->cleanupInputs.values.empty() && llvm::any_of(checks, readsMemory)) {
     auto values = std::exchange(state->cleanupInputs.values, {});
     for (auto &value : values) {
-      vereda::walker::InputProbe probe{nullptr, ArrayRef(value), {}};
-      probe.partial = true;
       info() << (property == Property::ValidMemSafety
                      ? "Replaying memtrack input "
                      : "Replaying cleanup input ")
              << value.second->getZExtValue() << "\n";
-      unsigned ignored = 0;
-      try {
-        // Use the same exact finite-loop folding as the incremental base.
-        std::unique_ptr<BMCState> replay;
-        if (bmc(fn, cache, bound, nullptr, &ignored, &replay, nullptr, nullptr,
-                nullptr, {}, nullptr, nullptr, {}, false, &probe) == 1)
-          return 1;
-      } catch (const vereda::Unsupported &) {
-        // An unsupported replay says nothing about the symbolic base.
-      }
+      if (tryInput(fn, cache, bound, {InputProbe::Leak{value}}) == Trial::Confirmed)
+        return 1;
     }
   }
   const bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
@@ -2340,16 +2337,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       // latest tuple at the same bound, with no FP abstraction. Accept
       // only a concrete violation in this independent walk.
       if (!inputs.empty()) {
-        vereda::walker::InputProbe probe{nullptr, {}, {}};
-        probe.fpInputs = ArrayRef<APInt>(inputs);
-        unsigned ignored = 0;
-        std::unique_ptr<BMCState> replay;
-        try {
-          replayed = bmc(fn, cache, bound, nullptr, &ignored, &replay, nullptr, nullptr,
-                         nullptr, {}, nullptr, nullptr, {}, false, &probe) == 1;
-        } catch (const vereda::Unsupported &) {
-          // Continue with the exact symbolic query.
-        }
+        replayed = tryInput(fn, cache, bound, {InputProbe::Model{inputs}}) == Trial::Confirmed;
         if (replayed)
           return std::move(*trial);
       }
@@ -2576,6 +2564,31 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   if (kInduction)
     info() << "Proved by base case (complete unwinding) at bound " << bound << "\n";
   return finish(successful());
+}
+
+// The cursor and solver belong to this trial alone. Only a confirmed
+// non-unwinding failure can replace the ordinary symbolic search.
+static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
+                      unsigned bound, InputProbe probe) {
+  auto *proposal = std::get_if<InputProbe::Proposal>(&probe.policy);
+  // Leak and exact model trials fold finite prefixes like the base. A
+  // closure follows its proposed route. Only unlimited floating proposals
+  // may fold concrete prefixes.
+  bool fold = proposal ? incrementalBMC && unlimitedKSteps
+                       : !std::holds_alternative<InputProbe::Closure>(probe.policy);
+  std::unique_ptr<BMCState> prefix;
+  unsigned ignored = 0;
+  try {
+    int result = bmc(fn, cache, bound, nullptr, &ignored, fold ? &prefix : nullptr,
+                     nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
+    if (result == 1)
+      return Trial::Confirmed;
+    if (result == BoundTooSmall && proposal && !proposal->used)
+      return Trial::UnusedProposal;
+    return Trial::Inconclusive;
+  } catch (const vereda::Unsupported &) {
+    return Trial::Unsupported;
+  }
 }
 
 // Repeating a single value cannot reach disjoint input intervals. Associate
@@ -3158,19 +3171,13 @@ static int run(int argc, char **argv) {
       return finish(successful());
     }
     if (!path.inputs.empty() && !vereda::ir::needsThreadModel(*fn->getParent())) {
-      vereda::walker::InputProbe probe{nullptr, path.inputs, path.edges};
       progress("Replaying candidate inputs from finite state closure");
-      unsigned ignored = 0;
-      try {
-        unsigned bound = std::max(1u, path.visits);
-        if (!unlimitedKSteps)
-          bound = std::min(bound, maxKStep.getValue());
-        if (bmc(*fn, moduleCache, bound, nullptr, &ignored, nullptr, nullptr, nullptr,
-                nullptr, {}, nullptr, nullptr, {}, false, &probe) == 1)
-          return 1;
-      } catch (const vereda::Unsupported &) {
-        // The path may depend on an abstracted state. Continue symbolically.
-      }
+      unsigned bound = std::max(1u, path.visits);
+      if (!unlimitedKSteps)
+        bound = std::min(bound, maxKStep.getValue());
+      if (tryInput(*fn, moduleCache, bound, {InputProbe::Closure{path.inputs, path.edges}}) ==
+          Trial::Confirmed)
+        return 1;
     }
     if (proof == Exclusion::Invariant || (defaultLimit && proof == Exclusion::NoTarget)) {
       for (const auto *site : unknownTargets)
@@ -3256,33 +3263,21 @@ static int run(int argc, char **argv) {
     // a comparison-derived value at each matched site and zero elsewhere.
     for (size_t n = 0; n <= floatInputs.size(); ++n) {
       DenseMap<const CallBase *, const ConstantFP *> endpoints;
-      vereda::walker::InputProbe probe{&floatInputs.front(), {}, {}};
-      if (n < floatInputs.size()) {
-        probe.value = &floatInputs[n];
-      } else {
+      if (n == floatInputs.size()) {
         endpoints = floatingEndpoints(floatSites, *fn->getParent());
         if (endpoints.empty())
           break;
-        probe.siteValues = &endpoints;
       }
-      unsigned ignored = 0;
-      int result;
-      try {
-        // Let unlimited probes fold concrete loop prefixes just like the
-        // ordinary incremental walk. Never share state between inputs.
-        std::unique_ptr<BMCState> trial;
-        auto *prefix = incrementalBMC && unlimitedKSteps ? &trial : nullptr;
-        result = bmc(*fn, moduleCache, incrementalBMC ? maxKStep.getValue() : unwind, nullptr, &ignored,
-                     prefix, nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
-      } catch (const vereda::Unsupported &) {
-        continue;
-      }
-      if (result == 1)
-        return result;
+      const auto &value = endpoints.empty() ? floatInputs[n] : floatInputs.front();
+      InputProbe::Proposal proposal{value, endpoints.empty() ? nullptr : &endpoints};
+      auto result = tryInput(*fn, moduleCache, incrementalBMC ? maxKStep.getValue() : unwind,
+                             {proposal});
+      if (result == Trial::Confirmed)
+        return 1;
       // Only the floating value varies between fresh walks. If the walk
       // never read it, no other candidate can change the path. The ordinary
       // symbolic search still runs with unrestricted integer inputs.
-      if (result == BoundTooSmall && !probe.used)
+      if (result == Trial::UnusedProposal)
         break;
     }
   }
