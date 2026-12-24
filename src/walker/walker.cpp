@@ -16451,8 +16451,18 @@ private:
     }
     if (!input->terminated)
       return std::nullopt;
-    for (Term &b : input->bytes)
+    // A fixed cursor avoids quadratic selection, but each possible
+    // integer digit still adds arithmetic to the solver. Charge the
+    // existing symbolic read limit only for bytes whose values can vary.
+    bool integers = any_of(items, [](const Conversion &cv) {
+      return StringRef("diuoxX").contains(cv.conv);
+    });
+    unsigned symbolic = 0;
+    for (Term &b : input->bytes) {
       b = enc.assuming(t.given(b, guard, true));
+      if (integers && !t.constant(b) && ++symbolic > MaxSymbolicStringRead)
+        return std::nullopt;
+    }
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
     Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
     Term eof = t.boolean(false);
@@ -16614,15 +16624,17 @@ private:
             prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
                                           number(width)));
         }
-        Term base =
-            cv == 'i' ? t.ite(prefix, t.bv(16, bits),
-                              t.ite(leadingZero, t.bv(8, bits), t.bv(10, bits)))
-                      : t.bv(cv == 'o'                ? 8
-                             : cv == 'x' || cv == 'X' ? 16
-                                                      : 10,
-                             bits);
+        // Match glibc's conversion through long or long long before
+        // narrowing to the destination. A result outside the destination
+        // type is undefined in C17 (7.21.6.2p10).
+        unsigned precision = std::max(w, bits);
+        auto radix = [&](unsigned n) { return t.bv(n, precision); };
+        Term base = cv == 'i' ? t.ite(prefix, radix(16),
+                                      t.ite(leadingZero, radix(8), radix(10)))
+                              : radix(cv == 'o' ? 8 : cv == 'x' || cv == 'X' ? 16 : 10);
         pos = t.ite(t.land(active, prefix), t.add(pos, number(2)), pos);
-        Term start = pos, reading = t.boolean(false), magnitude = t.bv(0, bits);
+        Term start = pos, reading = t.boolean(false), magnitude = radix(0);
+        Term overflow = t.boolean(false);
         for (auto [j, ch] : enumerate(input->bytes)) {
           Term decimal =
               t.land(t.uge(ch, t.bv('0', 8)), t.ule(ch, t.bv('9', 8)));
@@ -16632,18 +16644,25 @@ private:
               t.ite(decimal, t.sub(ch, t.bv('0', 8)),
                     t.ite(low, t.add(t.sub(ch, t.bv('a', 8)), t.bv(10, 8)),
                           t.add(t.sub(ch, t.bv('A', 8)), t.bv(10, 8)))),
-              bits, false);
+              precision, false);
           Term match = t.land(t.lor(decimal, t.lor(low, high)), t.ult(digit, base));
           consume(start, begin, width, j, match, reading);
-          // A defined scanf integer conversion has a representable result
-          // (C17 7.21.6.2p10), so accumulation in that representation is exact.
-          Term accumulated = t.add(t.mul(magnitude, base), digit);
-          magnitude = t.ite(reading, accumulated, magnitude);
+          if (suppressed || t.isFalse(reading))
+            continue;
+          Term product = t.mul(magnitude, base);
+          Term wraps = t.lor(t.umulo(magnitude, base), t.uaddo(product, digit));
+          overflow = t.lor(overflow, t.land(reading, wraps));
+          magnitude = t.ite(reading, t.add(product, digit), magnitude);
         }
         stop(t.lnot(t.eq(pos, start)), empty);
-        value = enc.resize(
-            t.ite(negative, t.sub(t.bv(0, bits), magnitude), magnitude), bits,
-            false);
+        Term result = t.ite(negative, t.sub(radix(0), magnitude), magnitude);
+        Term limit = t.bv(APInt::getMaxValue(precision));
+        if (cv == 'd' || cv == 'i') {
+          limit = t.ite(negative, t.bv(APInt::getSignedMinValue(precision)),
+                        t.bv(APInt::getSignedMaxValue(precision)));
+          overflow = t.lor(overflow, t.ugt(magnitude, limit));
+        }
+        value = enc.resize(t.ite(overflow, limit, result), bits, false);
       }
       if (suppressed)
         continue;
