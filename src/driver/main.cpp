@@ -2350,6 +2350,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // any resulting violation and produces its own trace and witness.
   SmallVector<InputProbe::Input> continuationInputs;
   auto onViolated = [&](const vereda::checks::Check &c, vereda::solver::Model &model) {
+    size_t idx = &c - checks.data();
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
     if ((incrementalBMC || threaded) && c.isUnwinding()) {
@@ -2368,7 +2369,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       }
       return;
     }
-    size_t idx = &c - checks.data();
     workers.claim();
     solvingTime();
     traced = true;
@@ -2542,37 +2542,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     return vereda::solver::decideNonIncremental(terms, checks, multiProperty, incrementalBMC,
                                                 onViolated, solverUsed, selectViolation);
   };
-  // A nested cut can hide every check beyond the enclosing loop. In
-  // that case even the shallow base can stall on intermediate checks.
-  // Ask for one input tuple across competing cuts, preferring the most
-  // recent continuation, and try it concretely before the full solve.
-  // Never use this query for a proof or start a deep symbolic search here.
-  if (!continuation.nested.empty()) {
-    vereda::checks::Checks nested;
-    const void *other = nullptr;
-    bool competing = false;
-    for (const auto &c : llvm::reverse(checks)) {
-      if (!c.boundCut || !c.loopHeader || terms.isFalse(c.violated))
-        continue;
-      competing |= other && other != c.loopHeader;
-      other = c.loopHeader;
-      if (continuation.nested.contains(static_cast<const BasicBlock *>(c.loopHeader)))
-        nested.push_back(c);
-    }
-    if (competing && !nested.empty()) {
-      auto trial = vereda::solver::decide(terms, nested, false, false, onViolated);
-      if (trial.kind == vereda::solver::Verdict::Violated && !continuationInputs.empty()) {
-        auto *header = static_cast<const BasicBlock *>(trial.check->loopHeader);
-        info() << "Replaying inputs at a nested loop cut\n";
-        InputProbe::Continuation path{header, continuationInputs};
-        if (tryInput(fn, cache, bound, {path}) == Trial::Confirmed)
-          return 1;
-      }
-      continuationInputs.clear();
-    }
-    for (auto *header : continuation.nested)
-      continuation.cuts.erase(header);
-  }
   auto verdict = decideBase();
   if (!continuationInputs.empty() && verdict.kind == vereda::solver::Verdict::Violated &&
       verdict.check->isUnwinding()) {

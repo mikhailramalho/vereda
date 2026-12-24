@@ -9078,14 +9078,31 @@ private:
         const bool steady = !closed && openClaims == progress.claimsBefore;
         const bool metered = canFold && growth && !progress.cycles &&
                              (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty());
-        // Only the independently replayed cut may spend this prefix.
-        auto *cut = opts.inputProbe ? opts.inputProbe->continuation() : nullptr;
-        const bool replay = cut && cut->header == header;
+        // A cut in this same enclosing loop can hide its exit. Advancing
+        // another path in the cycle can expose post-loop checks before
+        // the solver is asked to prove all intermediate assertions.
+        auto competing = [&] {
+          // Keep independent loops on the ordinary schedule. Only a
+          // private replay can extend them after the base query.
+          if (opts.inputProbe) {
+            auto *cut = opts.inputProbe->continuation();
+            return cut && cut->header == header;
+          }
+          if (!cutsAtEntry || threads || opts.induction || closed ||
+              opts.property != Property::UnreachCall)
+            return false;
+          for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop()) {
+            auto prior = frame.unrolled.find(outer);
+            if (prior != frame.unrolled.end() && prior->second.cutsAtEntry < cutsAtEntry)
+              return true;
+          }
+          return false;
+        };
         const bool prefix = bounded && (
             (exact && knownBackedges - i < prefixBudget) ||
             (canFold && steady && reached == progress.entered &&
              (!threads || !progress.symbolicControl)) ||
-            (metered && replay && sameInputs && pathCuts == cutsAtEntry));
+            (metered && sameInputs && pathCuts == cutsAtEntry && competing()));
         const bool extend = prefix || (growth && exact) ||
                             (metered && steady && !progress.symbolicExit && !progress.symbolicControl);
         if (unwind && i >= unwind && extend && !guarded) {
@@ -9126,13 +9143,6 @@ private:
             uncheckedCandidates(l);
             return;
           }
-          if (opts.continuation && canFold && sameInputs && pathCuts == cutsAtEntry &&
-              bounded && !progress.cycles && i >= unwind && !opts.continuation->inputs.empty()) {
-            if (progress.alternatives || l->getParentLoop())
-              opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
-            if (l->getParentLoop())
-              opts.continuation->nested.insert(header);
-          }
           if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
             // Save the state before the header: a deeper bound replays it
             // from the same memory and bindings. At this bound its exit paths
@@ -9166,6 +9176,10 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
+          if (opts.continuation && canFold && progress.alternatives && sameInputs &&
+              pathCuts == cutsAtEntry && bounded &&
+              !progress.cycles && i >= unwind && !opts.continuation->inputs.empty())
+            opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
           uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
