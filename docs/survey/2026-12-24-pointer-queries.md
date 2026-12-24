@@ -21,17 +21,29 @@ Before, a call to one had no body and gave any value.
 `__VERIFIER_is_allocated` is true where the bytes lie in an object Vereda
 examined: one the pointer may name, with a known size, that is live. It is
 false only for null, an invalid address and an object it examined. Elsewhere it
-gives either answer, as accesses there are accepted: memory from outside the
-program, an object whose size the program does not state, a function, and an
-object the pointer may reach only through an integer loaded from memory. The
-last could be examined too, at a cost for every loaded pointer.
+gives either answer: memory from outside the program, an object whose size the
+program does not state, a function, and an object the pointer may reach only
+through an integer loaded from memory. The last could be examined too, at a
+cost for every loaded pointer. Vereda does not follow the end of a
+variable-length array, so once the stack was restored in a function, the answer
+for the bytes of its arrays is either as well.
 
-Two earlier versions said no too often, so an assumption that such a pointer is
-allocated ended every path and passed what followed. The first did so for
-memory from outside the program, the second for a live object reached through
-an integer. A third fault was in the length: one of a type wider than a pointer
-was cut to its low bits. It is now compared in full, and an object number or an
+Earlier versions gave wrong passes. The first two said no too often, so an
+assumption that such a pointer is allocated ended every path and passed what
+followed: the first for memory from outside the program, the second for a live
+object reached through an integer. A length of a type wider than a pointer was
+cut to its low bits. It is now compared in full, and an object number or an
 offset asked for in a type too narrow to hold it is refused.
+
+The last fault was a yes for a local whose block had ended. Vereda keeps the
+end of a local, and the mark of an address that names no object, only where
+accesses are checked, so not under `--property unreach-call` or `no-overflow`,
+nor with `--ub-pointer-check=false`. A program that calls one of the three
+functions now has both under every property. Two passes also lost the end of a
+local. A pointer kept in a global was replaced by the local itself, whose
+address then no longer seemed to escape, and the pass that settles overflow
+checks erased the markers of a block that holds nothing else. Both now keep
+them for such a program. Frees were followed under every property already.
 
 The object of a pointer from outside the program or of a literal address is
 unknown as well, so the other two functions give any value for it. A first

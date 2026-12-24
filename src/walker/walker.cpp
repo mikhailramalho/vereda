@@ -299,6 +299,7 @@ struct Frame {
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
+  SmallVector<Term, 0> dynamicLocals; // its other than static allocas, for pointer queries
   SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
   DenseMap<ir::DebugRootVariable, Term> namedRoots;
   DenseSet<ir::DebugRootVariable> coarseRoots;
@@ -545,6 +546,7 @@ public:
     mutexOnly = !threads && ir::needsMutexLedger(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
+    queriesPointers = ir::queriesPointers(m);
     preparePrefixPolynomials(m);
   }
 
@@ -650,7 +652,8 @@ public:
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
-    mem.trackGarbage = counts(false) || opts.property == Property::ValidMemSafety;
+    mem.trackGarbage =
+        counts(false) || opts.property == Property::ValidMemSafety || queriesPointers;
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
@@ -4932,6 +4935,7 @@ private:
   // of which can be attributed, and a made-up address dereferenced without
   // a compare.
   bool prunedRelations = false;
+  bool queriesPointers = false; // ir::queriesPointers
   const Function *entryFunction = nullptr;
 
   // Allocation sites a pointer can be attributed to.
@@ -14537,6 +14541,11 @@ private:
         const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_rounding");
         enc.setRounding(g ? mem.load(st, mem.global(g), g->getValueType()) : Term());
       }
+      // This ends the variable-length arrays allocated since the stack was
+      // saved, but not those before.
+      if (name.starts_with("llvm.stackrestore"))
+        for (const Term &p : frame.dynamicLocals)
+          mem.setMayHaveEnded(p);
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
@@ -14553,8 +14562,7 @@ private:
           endStack(enc.value(a), guard);
         bool reusableStack = opts.induction && mem.reuseStack;
         bool captured = a && !threads && !mutexOnly && capturedStackLocal(*a);
-        if (!shared && (!a || (!reusableStack && !captured &&
-                               (!accessChecked() || !mortal(*a)))))
+        if (!shared && (!a || (!reusableStack && !captured && !endsLife(*a))))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -15034,8 +15042,7 @@ private:
     }
     // What a contract says of a pointer: whether size bytes at p lie in a
     // live object, and the object and the offset p points to.
-    if (name == "__VERIFIER_is_allocated" || name == "__VERIFIER_pointer_object" ||
-        name == "__VERIFIER_pointer_offset") {
+    if (ir::isPointerQuery(name)) {
       if (opts.induction)
         throw Unsupported(name.str() + " under k-induction");
       bool allocated = name == "__VERIFIER_is_allocated";
@@ -17712,8 +17719,16 @@ private:
     // Address-only escapes need no provenance lifetime checks in the base,
     // but their extents must become reusable when a step call returns too.
     if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
-        mem.reuseStack || captured || (accessChecked() && mortal(a)))
+        mem.reuseStack || captured || endsLife(a))
       frame.locals.push_back(p);
+    if (queriesPointers && !a.isStaticAlloca())
+      frame.dynamicLocals.push_back(p);
+  }
+
+  // Whether the end of local a's life can matter: to the check of an access
+  // or to the answer of a pointer query.
+  bool endsLife(const AllocaInst &a) {
+    return (accessChecked() || queriesPointers) && mortal(a);
   }
 
   // Whether lifetime.start s of a mortal local a starts a's next life as a

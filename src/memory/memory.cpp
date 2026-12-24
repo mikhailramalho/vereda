@@ -2199,6 +2199,10 @@ Term Memory::allocated(const State &st, Term p, Term len, Term unknown) {
   auto ids = candidates(p, /*integers=*/all);
   Term yes = within(st, p, len, ids);
   Term no = t.lor(t.lor(isNull(p), garbage(p)), matchesObjects(p, ids));
+  SmallVector<uint64_t, 4> unsure;
+  llvm::copy_if(ids, std::back_inserter(unsure),
+                [&](uint64_t o) { return objects[o].mayHaveEnded; });
+  yes = t.land(yes, t.lor(unknown, t.lnot(matchesObjects(p, unsure))));
   return t.lor(yes, t.land(t.lnot(no), unknown));
 }
 
@@ -2252,6 +2256,11 @@ Term Memory::within(const State &st, Term p, Term len, SmallVectorImpl<uint64_t>
     known = t.land(known, fits(commonSize));
   std::vector<uint64_t> locals;
   return t.land(known, t.lnot(t.lor(freed(st, p), expired(st, p, locals))));
+}
+
+void Memory::setMayHaveEnded(Term p) {
+  if (const APInt *id = t.constant(object(p)); id && id->ult(objects.size()))
+    objects[id->getZExtValue()].mayHaveEnded = true;
 }
 
 void Memory::setLibraryHeld(Term p) {

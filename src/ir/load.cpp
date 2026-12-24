@@ -656,6 +656,26 @@ static void dropLoadChecks(Module &m) {
   }
 }
 
+// Puts a deref check of length 0, which claims nothing, before each
+// lifetime.end of the locals keepExpiredLocals marked.
+static void holdEnds(Module &m) {
+  SmallVector<std::pair<IntrinsicInst *, AllocaInst *>, 8> ends;
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (Instruction &i : f.getEntryBlock())
+        if (auto *a = dyn_cast<AllocaInst>(&i); a && a->getMetadata(AccessedAfterEnd))
+          for (User *u : a->users())
+            if (auto *ii = dyn_cast<IntrinsicInst>(u);
+                ii && ii->getIntrinsicID() == Intrinsic::lifetime_end)
+              ends.emplace_back(ii, a);
+  // Made once they are all known: a call put in a block makes LLVM number the
+  // block's instructions again for the next comesBefore.
+  for (auto [end, a] : ends) {
+    IRBuilder<> b(end);
+    b.CreateCall(derefCheckFunction(m), {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+  }
+}
+
 // After mem2reg, an access to a local where its life may have ended (a
 // llvm.lifetime.end on some path to it with no lifetime.start after) is
 // often a load or store of the alloca itself, as in p = &a; } *p. SROA
@@ -666,9 +686,10 @@ static void dropLoadChecks(Module &m) {
 // keeps InstCombine from erasing a start and an end with nothing between
 // them. settleDerefChecks erases it after InstCombine. A call taking the
 // alloca counts as an access, and such an alloca is marked
-// (AccessedAfterEnd), so that the walker follows its life.
-static void keepExpiredLocals(Module &m) {
-  Function *check = nullptr;
+// (AccessedAfterEnd), so that the walker follows its life. For a program with
+// pointer queries (queried), so is one whose address is stored or converted:
+// a later pass may turn a load of that address into the alloca.
+static void keepExpiredLocals(Module &m, bool queried) {
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
@@ -685,6 +706,7 @@ static void keepExpiredLocals(Module &m) {
       SmallPtrSet<Instruction *, 8> accesses;
       SmallPtrSet<Value *, 8> seen{a};
       SmallVector<Value *, 8> pointers{a};
+      bool escapes = false; // the pointer itself is stored or converted
       while (!pointers.empty())
         for (User *u : pointers.pop_back_val()->users())
           if (isa<GetElementPtrInst, PHINode, SelectInst>(u)) {
@@ -692,8 +714,12 @@ static void keepExpiredLocals(Module &m) {
               pointers.push_back(u);
           } else if (auto *ui = dyn_cast<Instruction>(u);
                    ui && (getLoadStorePointerOperand(ui) ||
-                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
+                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd()))) {
             accesses.insert(ui); // a call may read or write through it too
+            escapes |= isa<StoreInst>(ui) && seen.contains(cast<StoreInst>(ui)->getValueOperand());
+          } else {
+            escapes |= !isa<ICmpInst>(u) && !isa<CallBase>(u);
+          }
       // a's markers and accesses, by block and in the block's order, so that
       // the analysis reads these and not every instruction of the function
       // once per local (#1234).
@@ -762,23 +788,13 @@ static void keepExpiredLocals(Module &m) {
               break;
             }
       }
-      if (accessed)
+      if (accessed || (queried && escapes))
         expired.push_back(a);
     }
-    // Made once the function's locals are all known: a call put in a block
-    // makes LLVM number the block's instructions again for the next
-    // comesBefore.
-    for (AllocaInst *a : expired) {
-      if (!check)
-        check = derefCheckFunction(m);
+    for (AllocaInst *a : expired)
       a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
-      for (User *u : make_early_inc_range(a->users()))
-        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
-          IRBuilder<> b(ii);
-          b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
-        }
-    }
   }
+  holdEnds(m);
 }
 
 // SROA splits a local that holds no array into scalars, drops a load or
@@ -8542,10 +8558,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropProvenIndexChecks(*module);
   settleDerefChecks(*module);
   keepOverrunLocals(*module);
-  if (derefCheck) {
+  if (derefCheck)
     checkUnusedLoads(*module, false);
-    keepExpiredLocals(*module);
-  }
+  if (bool queried = queriesPointers(*module); derefCheck || queried)
+    keepExpiredLocals(*module, queried);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   if (derefCheck)
@@ -8706,9 +8722,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
-          af.getName() == "__VERIFIER_is_allocated" ||
-          af.getName() == "__VERIFIER_pointer_object" ||
-          af.getName() == "__VERIFIER_pointer_offset" ||
+          isPointerQuery(af.getName()) ||
           ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held" ||
             af.getName() == "__vereda_havoc" || af.getName() == "__vereda_check_free") &&
            af.arg_size() == 1) ||
@@ -8852,7 +8866,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // bare unreachable blocks after the checked CFG cleanup, failing its audit.
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
+    // It runs InstCombine again.
+    bool hold = queriesPointers(*module);
+    if (hold)
+      holdEnds(*module);
     settleOverflowChecks(*module, library);
+    if (hold)
+      settleDerefChecks(*module);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
     // restore exit snapshots before the walker can rebind those registers.
