@@ -116,3 +116,12 @@ the markers. `setjmp` then reads the local through a kept pointer and the
 result is SUCCESSFUL. This was so before the change.
 
 Follow-up issues: #2670
+
+## Addresses passed to a callee
+
+The search for locals to keep runs before LLVM has inferred which arguments
+a body keeps, so at first every local passed to a helper counted as escaped,
+and induction, which does not support a followed life, lost loops such as
+`int l; get(&l);`. The search now follows the pointer into a defined callee
+and through its own calls. A local whose address is stored in memory
+(`g = &l`) is still followed, and a loop around it has no inductive step.

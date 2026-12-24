@@ -730,12 +730,24 @@ static void keepExpiredLocals(Module &m, bool queried) {
           } else if (auto *call = dyn_cast<CallBase>(u)) {
             if (call->isLifetimeStartOrEnd())
               continue;
-            accesses.insert(call); // a call may read or write through it too
-            escapes |= !call->isArgOperand(&use) ||
-                       capturesAnyProvenance(CaptureComponents(
-                           call->getCaptureInfo(call->getArgOperandNo(&use))));
+            if (call->getFunction() == &f)
+              accesses.insert(call); // a call may read or write through it too
+            if (call->isArgOperand(&use) &&
+                !capturesAnyProvenance(CaptureComponents(
+                    call->getCaptureInfo(call->getArgOperandNo(&use)))))
+              continue;
+            // No pass has inferred yet that a body does not keep its
+            // argument, as an out-parameter's does not: follow it there.
+            Function *callee = call->getCalledFunction();
+            if (!call->isArgOperand(&use) || !callee || callee->isDeclaration() ||
+                callee->isInterposable() || call->getArgOperandNo(&use) >= callee->arg_size())
+              escapes = true;
+            else if (Argument *arg = callee->getArg(call->getArgOperandNo(&use));
+                     seen.insert(arg).second)
+              pointers.push_back(arg);
           } else if (isa<LoadInst, StoreInst>(u)) {
-            accesses.insert(cast<Instruction>(u));
+            if (cast<Instruction>(u)->getFunction() == &f)
+              accesses.insert(cast<Instruction>(u));
             escapes |= isa<StoreInst>(u) && use.getOperandNo() == 0;
           } else if (!isa<ICmpInst>(u)) {
             escapes = true;
