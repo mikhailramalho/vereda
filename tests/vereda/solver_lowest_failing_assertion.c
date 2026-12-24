@@ -1,7 +1,7 @@
-// Both assertions can fail; the first one is reported, as under
-// --incremental-solver, whichever one the solver's model violates.
-// EXPECT: FAILED +\[main\.assertion\.1\]
-// EXPECT-NOT: \[main\.assertion\.2\]
+// Both assertions can fail, on different runs. The one the solver's model
+// violates is reported: naming the first would need a proof about it that
+// the verdict does not depend on (#2662).
+// EXPECT: FAILED +\[main\.assertion\.[12]\]
 // EXPECT: ^VERIFICATION FAILED$
 extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);

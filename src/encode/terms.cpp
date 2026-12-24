@@ -979,50 +979,6 @@ bool Terms::siblingsWithAlternatives(llvm::ArrayRef<Ref> claims) const {
   return false;
 }
 
-bool Terms::oppositeBranches(llvm::ArrayRef<Ref> guards) const {
-  // Guards grow as land(parent, condition). A join retains a leading
-  // literal only when both incoming guards imply it. Share the traversal
-  // across claims and visit the guard DAG in postorder without recursion.
-  llvm::DenseMap<const void *, Ref> leading;
-  llvm::SmallVector<Ref, 16> work;
-  Ref first;
-  bool opposite = false;
-  for (Ref guard : guards) {
-    work.push_back(guard);
-    while (!work.empty()) {
-      Ref e = work.back();
-      const Node *n = node(e);
-      Ref lit = e;
-      if (n && (n->op == Op::And || n->op == Op::Or)) {
-        if (!leading.count(n->a.id())) {
-          work.push_back(n->a);
-          continue;
-        }
-        lit = leading.lookup(n->a.id());
-        if (n->op == Op::Or) {
-          if (!leading.count(n->b.id())) {
-            work.push_back(n->b);
-            continue;
-          }
-          if (lit != leading.lookup(n->b.id()))
-            return false;
-        }
-      }
-      leading.try_emplace(e.id(), lit);
-      work.pop_back();
-    }
-    Ref lit = leading.lookup(guard.id());
-    if (!first)
-      first = lit;
-    else if (lit != first) {
-      if (!negates(first, lit, node(lit)))
-        return false;
-      opposite = true;
-    }
-  }
-  return opposite;
-}
-
 Ref Terms::joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const {
   const Node *n = node(e);
   if (!n || n->op != Op::And)
