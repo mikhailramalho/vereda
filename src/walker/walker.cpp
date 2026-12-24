@@ -4724,7 +4724,8 @@ private:
                 f.getArg(2)->getType());
       enc.bind(f.getArg(2), envp);
     }
-    t.addConstraint(t.sle(t.bv(1, w), argc));
+    positiveArgc = t.sle(t.bv(1, w), argc);
+    t.addConstraint(positiveArgc);
     if (f.getArg(1)->use_empty())
       return;
     // argv is an object of argc + 1 entries, so that its bounds are checked,
@@ -18739,12 +18740,9 @@ private:
   // or envp: POSIX makes each an array of pointers to strings ending with
   // a null pointer. Each pointer is read, through the null one, with the
   // checks storeChecks makes but the write's, so it must lie within the
-  // array's object, and initialised (initialisedRead), and each string
-  // through stringRead. A null array is
-  // not read: Linux takes it as empty. The walk must be exact, so an array
-  // whose object, size or offset is not known (main's argv, whose size
-  // follows argc), or with more than MaxStringRead bytes to walk, ends the
-  // run UNKNOWN.
+  // array's object, and initialised. Linux takes a null array as empty.
+  // Bound the walk by the largest possible suffix. The individual loads
+  // still stop at the actual end on each path, even before this bound.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
     if (!accessChecked())
       return;
@@ -18764,17 +18762,38 @@ private:
     if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
     const APInt *obj = t.constant(mem.object(p));
-    const APInt *size = t.constant(mem.size(mem.object(p)));
-    const APInt *off = t.constant(mem.offset(p));
-    if (!obj || obj->isZero() || !size || !off)
+    if (!obj || obj->isZero())
       throw Unsupported("an exec array of strings whose extent is not known");
-    uint64_t room = off->ult(*size) ? (*size - *off).getZExtValue() : 0;
-    for (uint64_t i = 0; !t.isFalse(guard); ++i) {
-      Term at = mem.advance(p, t.bv(i * w, mem.pointerBits()));
+    unsigned bits = mem.pointerBits();
+    Term size = mem.size(mem.object(p)), off = mem.offset(p);
+    Term room = enc.assuming(t.ite(t.ult(off, size), t.sub(size, off), t.bv(0, bits)));
+    // The runtime imposes a lower bound on argc before any branch.
+    // Combine it with signed path limits on argc for the size query.
+    auto facts = enc.facts;
+    if (positiveArgc && !t.constant(room))
+      enc.learn(positiveArgc, facts);
+    auto known = [&](const Term &v) { return enc.known(facts, v); };
+    auto range = t.range(room, known);
+    uint64_t bound = range ? range->hi : UINT64_MAX;
+    if (!t.constant(room) && bound > MaxStringRead) {
+      auto sizes = t.range(size, known);
+      auto offsets = t.range(off, known);
+      if (sizes)
+        bound = sizes->hi - (offsets ? std::min(offsets->lo, sizes->hi) : 0);
+      if (bound > MaxStringRead)
+        throw Unsupported("an exec array of strings whose extent is not known");
+    }
+    for (uint64_t i = 0; !t.isFalse(guard); i += w) {
+      Term at = mem.advance(p, t.bv(i, bits));
+      // Check the first missing slot too, before restricting the load to
+      // paths on which a complete pointer fits. This also prevents wrap.
       storeChecks(c, guard, at, w, st, false);
-      if (room < (i + 1) * w)
+      if (bound < i + w)
         return;
-      if (i * w >= MaxStringRead)
+      guard = t.land(guard, enc.assuming(t.uge(room, t.bv(i + w, bits))));
+      if (t.isFalse(guard))
+        return;
+      if (i >= MaxStringRead)
         throw Unsupported("an exec array of strings too long to read");
       guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
@@ -19234,7 +19253,7 @@ private:
   std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
-  Term scanArgc;
+  Term scanArgc, positiveArgc;
   DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
   bool forwardPrefix = false;
