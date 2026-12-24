@@ -61,6 +61,7 @@ add_library(libvereda STATIC
   src/ir/source.cpp
   src/ir/threads.cpp
   src/encode/encoder.cpp
+  src/encode/backward.cpp
   src/encode/terms.cpp
   src/concurrency/sc.cpp
   src/memory/memory.cpp

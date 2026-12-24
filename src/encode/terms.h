@@ -683,6 +683,7 @@ public:
 
 private:
   Ref disjoin(const Ref &a, const Ref &b, bool symmetricChains);
+  friend class Backward;
   struct Node;
   template <class F> bool allScalarNodes(llvm::ArrayRef<Ref> roots, F accept) const;
   // f(lit, holds) for each implied literal, expanding not, true and, false
