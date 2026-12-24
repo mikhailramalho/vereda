@@ -27,5 +27,9 @@ int main(void) {
   pthread_create(&worker, 0, waiter, &g);
   if (!pthread_mutex_trylock(&g.lock))
     pthread_mutex_unlock(&g.lock);
+  pthread_mutex_lock(&g.lock);
+  g.ready = 1;
+  pthread_cond_signal(&g.changed);
+  pthread_mutex_unlock(&g.lock);
   pthread_join(worker, 0);
 }
