@@ -352,6 +352,9 @@ static bool violationWitnesses() {
 static std::string incomplete;
 // Resource exhaustion in a step must not suppress later base counterexamples.
 static std::string inductionStorageStop;
+// The termination prover met a call that may call back into the program:
+// a walk that reaches one answers UNKNOWN.
+static bool refuseCallbacks = false;
 
 // TRUE under an SV-COMP property gets a correctness witness. Without
 // unwinding assertions the answer holds only up to the bound, so it gets none.
@@ -1079,6 +1082,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         opts.maxBoundedUnroll = boundedUnrollLimit(k);
       opts.foldedTermBudget = foldedTermBudget;
       opts.inductionStorageStop = &inductionStorageStop;
+      opts.refuseCallbacks = refuseCallbacks;
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
       opts.showIterations = false;
@@ -1978,6 +1982,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         property == Property::UnreachCall && !kInductionParallel)
       walkOpts.boundedReduction = &state->boundedReduction;
     walkOpts.moduleCache = &cache;
+    walkOpts.refuseCallbacks = refuseCallbacks;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
     walkOpts.traceFloatInputs = candidates && !threaded && !sequentialThreadPrefix &&
@@ -3115,10 +3120,9 @@ static int run(int argc, char **argv) {
     };
     auto [unbounded, unseen, callback] =
         vereda::analysis::termination(*rankingEntry, proveLoop);
-    if (callback)
-      callbackRefusal = unseen;
-    else if (!unseen.empty())
+    if (!unseen.empty())
       return finish(unknown(unseen));
+    callbackRefusal = callback;
     if (unbounded.empty()) {
       results();
       if (orbitBounded)
@@ -3245,7 +3249,7 @@ static int run(int argc, char **argv) {
     unsigned bound = unwind.getNumOccurrences() ? unwind.getValue() : maxKStep.getValue();
     if (bound && addFalse(std::min(bound, 2u)))
       return finish(1);
-    return finish(unknown(callbackRefusal));
+    refuseCallbacks = true;
   }
 
   // A pass may remove a check using facts invalidated by another thread.

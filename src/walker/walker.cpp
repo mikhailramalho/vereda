@@ -10,6 +10,7 @@
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
+#include "analysis/termination.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -12939,11 +12940,13 @@ private:
                                   enc.bound(cmp)));
           }
           if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-              summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
-              cmp && cmp->isEquality() &&
-              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst)) &&
-              polynomialIdentity(guard, enc.value(cmp->getOperand(0)), enc.value(cmp->getOperand(1))))
-            enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
+              !threads && opts.property == Property::UnreachCall && cmp && cmp->isEquality() &&
+              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst))) {
+            Term a = enc.value(cmp->getOperand(0)), b = enc.value(cmp->getOperand(1));
+            if (t.polynomialEquality(guard, a, b) ||
+                (summaryCount && !opts.induction && polynomialIdentity(guard, a, b)))
+              enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
+          }
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -14175,6 +14178,10 @@ private:
     Function *callee = ir::calledFunction(c);
     if (!callee)
       throw Unsupported("indirect call at " + ir::location(c).display());
+    if (opts.refuseCallbacks && !t.isFalse(guard) && analysis::mayCallBack(c))
+      throw Unsupported("call to " + llvm::demangle(callee->getName().str()) + " at " +
+                        ir::location(c).display() +
+                        ", which may call a function whose address is taken");
     // ir converts supported argument and result types. An incomplete call
     // keeps its absent formals for enter() to bind to fresh values.
     if (!callee->isDeclaration() &&

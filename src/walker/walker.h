@@ -272,6 +272,9 @@ struct Options {
   // An exhausted induction graph cannot justify a proof or a deeper retry.
   std::string *inductionStorageStop = nullptr;
   ModuleCache *moduleCache = nullptr;
+  // Refuse a reached call that may call back into the program, where a loop
+  // the walk does not see may run forever (analysis::mayCallBack).
+  bool refuseCallbacks = false;
 };
 
 // Shared by sequential walks of one immutable IR module. Clear before
