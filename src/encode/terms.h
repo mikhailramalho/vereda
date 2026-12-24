@@ -845,13 +845,14 @@ private:
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
-  // The bit count includes a sign bit for a signed value. Unknown
-  // signedness requires the original width including its sign bit.
+  // The bits every value of a term needs, from its shape and its ranges on
+  // every path. The count includes a sign bit for a value that can be
+  // negative. A term nothing is known of needs its whole width.
   struct Width {
     unsigned bits;
     bool hasSign;
   };
-  Width effectiveWidth(Ref x, bool signedOnly = false);
+  Width effectiveWidth(Ref x);
   Ref narrowSignedDivision(Ref a, Ref b, bool remainder);
   // Only after a miss for this exact key with no intervening insertion.
   Ref makeNew(Node n, uint32_t hash);

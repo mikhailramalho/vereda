@@ -2355,11 +2355,18 @@ Ref Terms::pointwisePolynomial(Ref value) {
   return done.lookup(value.id());
 }
 
-Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
+Terms::Width Terms::effectiveWidth(Ref x) {
+  unsigned bits = unsignedBits(x);
+  if (bits < x.width())
+    return {bits, false};
+  if (auto r = srange(x, {})) {
+    bool sign = r->first < 0;
+    int64_t magnitude = std::max(sign ? ~r->first : r->first, r->second);
+    return {unsigned(std::bit_width(uint64_t(magnitude))) + sign, sign};
+  }
   if (const Node *n = node(x); n && n->op == Op::SExt)
-    return {n->a.width(), true};
-  unsigned bits = signedOnly ? x.width() : unsignedBits(x);
-  return {bits, bits == x.width()};
+    bits = n->a.width();
+  return {bits, true};
 }
 
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
@@ -2536,7 +2543,11 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
 // if the divisor is symbolic. Signed remainder always fits. Division by
 // zero returns either -1 or 1, so retain at least two bits.
 Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
-  unsigned bits = effectiveWidth(a, /*signedOnly=*/true).bits;
+  auto signedBits = [this](Ref x) {
+    Width width = effectiveWidth(x);
+    return width.bits + !width.hasSign;
+  };
+  unsigned bits = signedBits(a);
   if (bits >= a.width())
     return {};
   if (const APInt *c = constant(b)) {
@@ -2544,7 +2555,7 @@ Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
       return {};
     bits = std::max(bits, c->getSignificantBits());
   } else {
-    bits = std::max(bits + !remainder, effectiveWidth(b, /*signedOnly=*/true).bits);
+    bits = std::max(bits + !remainder, signedBits(b));
   }
   bits = std::max(bits, 2u);
   if (bits >= a.width())
@@ -2570,18 +2581,19 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return udiv(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, false))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
-    if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
-      return make({Op::SDiv, a, b});
-    bool overflows = false;
-    APInt product = c1->smul_ov(*cb, overflows);
-    if (overflows)
-      return make({Op::SDiv, a, b});
-    b = bv(product);
-    a = n->a;
+    if (cb && cb->isStrictlyPositive() && c1 && c1->isStrictlyPositive()) {
+      bool overflows = false;
+      APInt product = c1->smul_ov(*cb, overflows);
+      if (!overflows) {
+        b = bv(product);
+        a = n->a;
+        continue;
+      }
+    }
+    Ref narrow = narrowSignedDivision(a, b, false);
+    return narrow ? narrow : make({Op::SDiv, a, b});
   }
 }
 // x % 1 is 0, and (x % c1) % c2 is x % c2 where c2 divides c1 (#708),
@@ -2639,13 +2651,13 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return urem(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, true))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
-        !c1->urem(*cb).isZero())
-      return make({Op::SRem, a, b});
+        !c1->urem(*cb).isZero()) {
+      Ref narrow = narrowSignedDivision(a, b, true);
+      return narrow ? narrow : make({Op::SRem, a, b});
+    }
     a = n->a;
   }
 }
