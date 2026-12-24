@@ -71,7 +71,7 @@ Constant *InputProbe::next(CallBase &call) {
   if (auto *leak = std::get_if<Leak>(&policy)) {
     // Fix only the first occurrence of this site, leaving other calls
     // (including stand-ins for uninitialised memory) symbolic.
-    if (leak->consumed || leak->input.first != &call)
+    if (leak->last || leak->consumed || leak->input.first != &call)
       return nullptr;
     leak->consumed = true;
     return leak->input.second;
@@ -14870,7 +14870,11 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      if (auto *fixed = opts.inputProbe ? opts.inputProbe->next(c) : nullptr)
+      auto *part = opts.inputProbe ? std::get_if<InputProbe::Leak>(&opts.inputProbe->policy) : nullptr;
+      // Heap alternatives refer to the entry activation. A recursive call
+      // may visit the same instruction first, with an independent input.
+      bool eligible = !part || (stack.size() == 1 && !summary);
+      if (auto *fixed = opts.inputProbe && eligible ? opts.inputProbe->next(c) : nullptr)
         v = enc.value(fixed);
       else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
@@ -14895,6 +14899,15 @@ private:
             call && !llvm::is_contained(opts.cleanupInputs->sites, call))
           opts.cleanupInputs->sites.push_back(call);
       enc.bind(&c, v);
+      // All values in the interval have separate, complete proofs. Keep
+      // the original guard on paths that never visit the input.
+      if (part && eligible && part->last && !part->consumed && part->input.first == &c) {
+        part->consumed = true;
+        Term lo = enc.value(part->input.second), hi = enc.value(part->last);
+        Term outside = t.ult(t.sub(hi, lo), t.sub(v, lo));
+        enc.learn(outside, enc.facts);
+        guard = t.land(guard, outside);
+      }
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
