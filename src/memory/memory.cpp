@@ -7255,9 +7255,14 @@ const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> 
     if (!shared)
       return read();
     auto member = provenance ? &State::Cell::prov : &State::Cell::data;
+    State::Cell known = snapshot->bytes.lookup(d.id());
+    if (known.*member)
+      return known;
+    // The read can come back here for another displacement and grow the
+    // table, so take the entry only once it is done.
+    Term result = read().*member;
     State::Cell &byte = snapshot->bytes[d.id()];
-    if (!(byte.*member))
-      byte.*member = read().*member;
+    byte.*member = result;
     return byte;
   };
   return writeRange(st, dst, len ? len : t.bv(n, ptrBits), "copy", value, from);
