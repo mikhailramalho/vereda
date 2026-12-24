@@ -7,8 +7,8 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/ScopeExit.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/ConstantRange.h>
-#include <memory>
 #include <optional>
 #if CAMADA_HAVE_BITWUZLA
 #include <camada/solvers/bitwuzlasolver.h>
@@ -85,15 +85,8 @@ struct Value {
   }
 };
 
-struct Table {
-  DenseMap<APInt, APInt> written;
-  APInt rest;
-  size_t steps = 0;
-};
-
 struct Node {
   BitwuzlaKind kind;
-  const Table *cells = nullptr; // of a read from a constant array
   SmallVector<unsigned, 3> kids;
   BitwuzlaTerm term;
   Value value; // of a constant, and the starting set of an input
@@ -122,14 +115,14 @@ Value hull(const Value &a, const Value &b) {
   return v;
 }
 
-// The bits of a float whose sign is known, and the float back.
-APInt ordinal(const APFloat &f) { // total order of the numbers, -0 before +0
-  APInt b = f.bitcastToAPInt();
-  return b.isNegative() ? ~b : b | APInt::getSignMask(b.getBitWidth());
+// Position in the order of the numbers, both zeros at 0, and the number back.
+APInt ordinal(const APFloat &f) {
+  APInt magnitude = abs(f).bitcastToAPInt();
+  return f.isNegative() ? -magnitude : magnitude;
 }
 APFloat fromOrdinal(const fltSemantics &sem, const APInt &o) {
-  APInt b = o.isNegative() ? o & APInt::getSignedMaxValue(o.getBitWidth()) : ~o;
-  return APFloat(sem, b);
+  APFloat f(sem, o.abs());
+  return o.isNegative() ? -f : f;
 }
 
 // The number of values, one bit wider so that the full set fits.
@@ -142,16 +135,14 @@ APInt count(const ConstantRange &r) {
 unsigned size(const Value &v) {
   if (v.single()) return 0;
   if (v.kind == Value::Bool) return 1;
-  if (v.kind == Value::BV) {
-    return (count(*v.bits) - 1).getActiveBits();
-  }
+  if (v.kind == Value::BV) return (count(*v.bits) - 1).getActiveBits();
   if (v.nan) return APFloat::semanticsSizeInBits(v.lo->getSemantics()) + 1;
   return std::max(1u, (ordinal(*v.hi) - ordinal(*v.lo)).getActiveBits());
 }
 
 // Covers the numbers between two ordinals, both ends included.
 Value between(const fltSemantics &sem, const APInt &lo, const APInt &hi) {
-  if (lo == hi) return Value::point(fromOrdinal(sem, lo));
+  if (lo == hi && !lo.isZero()) return Value::point(fromOrdinal(sem, lo));
   return Value::numbers(fromOrdinal(sem, lo), fromOrdinal(sem, hi), false);
 }
 
@@ -165,10 +156,10 @@ std::pair<Value, Value> halves(const Value &v) {
   }
   const auto &sem = v.lo->getSemantics();
   if (v.nan)
-    return {Value::onlyNaN(sem), Value::numbers(*v.lo, *v.hi, false)};
-  // A zero end stands for both zeros, whichever sign it was written with.
-  APInt lo = ordinal(v.lo->isZero() ? APFloat::getZero(sem, true) : *v.lo);
-  APInt hi = ordinal(v.hi->isZero() ? APFloat::getZero(sem) : *v.hi);
+    return {Value::onlyNaN(sem), between(sem, ordinal(*v.lo), ordinal(*v.hi))};
+  if (v.lo->isZero() && v.hi->isZero())
+    return {Value::point(APFloat::getZero(sem, true)), Value::point(APFloat::getZero(sem))};
+  APInt lo = ordinal(*v.lo), hi = ordinal(*v.hi);
   APInt mid = lo + (hi - lo).lshr(1);
   return {between(sem, lo, mid), between(sem, mid + 1, hi)};
 }
@@ -195,12 +186,11 @@ struct Formula {
   // that a box changes, and the inputs among them.
   std::vector<unsigned> roots, live, inputs;
   std::vector<Value> values;
-  std::vector<char> matters; // by node, for widest
+  std::vector<char> matters; // by node, for openInputs
   DenseMap<BitwuzlaTerm, unsigned> index;
   DenseMap<BitwuzlaTerm, BitwuzlaTerm> defined; // by an asserted equality
   DenseMap<BitwuzlaTerm, BitwuzlaTerm> bitsOf;  // v, given to_fp(v) = f
-  DenseMap<BitwuzlaTerm, std::unique_ptr<Table>> tables; // null: not constant
-  bool arithmetic = false;
+  DenseMap<BitwuzlaTerm, BitwuzlaTerm> source;  // the assertion defining a term
 
   static SmallVector<BitwuzlaTerm, 4> children(BitwuzlaTerm t) {
     size_t n = 0;
@@ -226,48 +216,18 @@ struct Formula {
         bool used = false;
         for (unsigned i : {0u, 1u})
           if (name(c[i])) {
-            used = defined.try_emplace(c[i], c[1 - i]).second;
+            if ((used = defined.try_emplace(c[i], c[1 - i]).second)) source[c[i]] = t;
             break;
           } else if (bitwuzla_term_get_kind(c[i]) == BITWUZLA_KIND_FP_TO_FP_FROM_BV &&
                      name(children(c[i])[0])) {
-            used = bitsOf.try_emplace(children(c[i])[0], c[1 - i]).second;
+            auto v = children(c[i])[0];
+            if ((used = bitsOf.try_emplace(v, c[1 - i]).second)) source[v] = t;
             break;
           }
         if (used) continue;
       }
       facts.push_back(t);
     }
-  }
-
-  // The cells of an array written only with constants at constant indices.
-  const Table *table(BitwuzlaTerm array) {
-    auto [it, fresh] = tables.try_emplace(array);
-    if (!fresh) return it->second.get();
-    auto cells = std::make_unique<Table>();
-    auto value = [](BitwuzlaTerm t) {
-      return APInt(bitwuzla_sort_bv_get_size(bitwuzla_term_get_sort(t)),
-                   bitwuzla_term_value_get_str_fmt(t, 2), 2);
-    };
-    for (auto t = array;;) {
-      if (auto d = defined.find(t); d != defined.end()) {
-        if (++cells->steps > defined.size()) return nullptr;
-        t = d->second;
-        continue;
-      }
-      auto c = children(t);
-      if (llvm::any_of(ArrayRef(c).drop_front(c.size() == 3), [](auto k) {
-            return !bitwuzla_term_is_value(k) || !bitwuzla_term_is_bv(k);
-          }))
-        return nullptr;
-      if (bitwuzla_term_get_kind(t) == BITWUZLA_KIND_CONST_ARRAY) {
-        cells->rest = value(c[0]);
-        break;
-      }
-      if (bitwuzla_term_get_kind(t) != BITWUZLA_KIND_ARRAY_STORE) return nullptr;
-      cells->written.try_emplace(value(c[1]), value(c[2])); // the last write wins
-      t = c[0];
-    }
-    return (tables[array] = std::move(cells)).get();
   }
 
   // Unknown terms become inputs: whatever they equal lies in some box.
@@ -289,9 +249,6 @@ struct Formula {
         kids = {def};
       else if (handled(kind))
         kids = children(t);
-      const Table *cells = nullptr;
-      if (!def && kind == BITWUZLA_KIND_ARRAY_SELECT && (cells = table(children(t)[0])))
-        kids = {children(t)[1]};
       if (!done) {
         open.insert(t);
         work.push_back({t, true});
@@ -308,7 +265,7 @@ struct Formula {
       }
       open.erase(t);
       Node n;
-      n.kind = kind, n.term = t, n.cells = cells;
+      n.kind = kind, n.term = t;
       if (bitwuzla_term_is_bv(t))
         n.width = bitwuzla_sort_bv_get_size(bitwuzla_term_get_sort(t));
       if (bitwuzla_term_is_fp(t))
@@ -331,9 +288,6 @@ struct Formula {
           auto *ix = bitwuzla_term_get_indices(t, &count);
           n.x = ix[0], n.y = count > 1 ? ix[1] : 0;
         }
-        arithmetic |= kind == BITWUZLA_KIND_FP_ADD || kind == BITWUZLA_KIND_FP_SUB ||
-                      kind == BITWUZLA_KIND_FP_MUL || kind == BITWUZLA_KIND_FP_DIV ||
-                      kind == BITWUZLA_KIND_FP_FMA || kind == BITWUZLA_KIND_FP_TO_FP_FROM_FP;
       }
       index[t] = nodes.size();
       nodes.push_back(std::move(n));
@@ -477,12 +431,6 @@ struct Formula {
           return bitwuzla_term_is_fp(nodes[k].term) && values[k].kind != Value::FP;
         }))
       return top(n);
-    if (n.cells) {
-      auto *at = kid(0).bits->getSingleElement();
-      if (!at) return top(n);
-      auto it = n.cells->written.find(*at);
-      return Value::range(it == n.cells->written.end() ? n.cells->rest : it->second);
-    }
     auto pick = [&](bool t, bool f) { return Value::boolean(t, f); };
     switch (n.kind) {
     case BITWUZLA_KIND_VARIABLE: return kid(0);
@@ -863,9 +811,9 @@ struct Formula {
     return changed;
   }
 
-  // The widest input that can still change an open root in the box just
-  // evaluated. The arm not taken cannot.
-  size_t widest(ArrayRef<Value> box) {
+  // The inputs that can still change an open root in the box just evaluated,
+  // widest first. The arm not taken cannot.
+  SmallVector<size_t> openInputs(ArrayRef<Value> box) {
     matters.resize(nodes.size());
     for (const auto *part : {&live, &inputs})
       for (unsigned i : *part) matters[i] = false;
@@ -879,11 +827,54 @@ struct Formula {
       else
         for (unsigned k : kids) mark(k);
     }
-    size_t best = SIZE_MAX;
+    SmallVector<size_t> found;
     for (size_t i = 0; i < inputs.size(); ++i)
-      if (matters[inputs[i]] && (best == SIZE_MAX || size(box[i]) > size(box[best])))
-        best = i;
-    return best;
+      if (matters[inputs[i]]) found.push_back(i);
+    llvm::stable_sort(found, [&](size_t a, size_t b) { return size(box[a]) > size(box[b]); });
+    return found;
+  }
+
+  // What the box just evaluated leaves open: the conditions without a value,
+  // then the exponents that the results still range over.
+  std::pair<size_t, size_t> unsettled() const {
+    size_t conditions = 0, exponents = 0;
+    for (const auto *part : {&live, &inputs})
+      for (unsigned i : *part) {
+        const Value &v = values[i];
+        if (v.kind == Value::Bool) conditions += !v.single();
+        if (v.kind != Value::FP) continue;
+        exponents += v.nan && v.number;
+        if (!v.number || v.exact) continue;
+        unsigned fraction = APFloat::semanticsPrecision(v.lo->getSemantics()) - 1;
+        exponents += (ordinal(*v.hi).ashr(fraction) - ordinal(*v.lo).ashr(fraction)).getZExtValue();
+      }
+    return {conditions, exponents};
+  }
+
+  // Says that each input has the value it had at the point just evaluated.
+  void assertPoint(Bitwuzla *solver) const {
+    auto *tm = bitwuzla_get_term_mgr(solver);
+    for (unsigned i : inputs) {
+      const Value &v = values[i];
+      auto t = nodes[i].term, value = t;
+      auto sort = bitwuzla_term_get_sort(t);
+      auto word = [&](const APInt &b) {
+        return bitwuzla_mk_bv_value(tm, bitwuzla_mk_bv_sort(tm, b.getBitWidth()),
+                                    toString(b, 2, false).c_str(), 2);
+      };
+      if (v.kind == Value::Bool)
+        value = v.canTrue ? bitwuzla_mk_true(tm) : bitwuzla_mk_false(tm);
+      else if (v.kind == Value::BV)
+        value = word(*v.bits->getSingleElement());
+      else if (!v.number)
+        value = bitwuzla_mk_fp_nan(tm, sort);
+      else
+        value = bitwuzla_mk_term1_indexed2(tm, BITWUZLA_KIND_FP_TO_FP_FROM_BV,
+                                           word(v.lo->bitcastToAPInt()),
+                                           bitwuzla_sort_fp_get_exp_size(sort),
+                                           bitwuzla_sort_fp_get_sig_size(sort));
+      bitwuzla_assert(solver, bitwuzla_mk_term2(tm, BITWUZLA_KIND_EQUAL, t, value));
+    }
   }
 
   // Whether the roots can all hold in the box; certain when they must.
@@ -903,62 +894,85 @@ struct Formula {
 
 } // namespace
 
-// Refutes the formula's roots, or says in out why not.
-static void refute(Formula &f, uint64_t limit, BoxResult &out) {
+// Refutes the formula's roots, or stops at a point where they all hold or a
+// box where no halving makes progress. This ends, since a split shrinks the
+// range of an input. Only a split that settles a condition or an exponent
+// leaves two boxes, so their number is at worst exponential in how many of
+// those the first box leaves open.
+static BoxResult::Kind refute(Formula &f, BoxResult &out) {
   out.inputs = std::max<unsigned>(out.inputs, f.inputs.size());
   out.nodes += f.live.size();
-  out.reason.clear();
-  bool covered = true;
   SmallVector<Value> start;
-  for (unsigned i : f.inputs) {
+  for (unsigned i : f.inputs)
     start.push_back(f.nodes[i].value);
-    if (f.nodes[i].kind != BITWUZLA_KIND_CONSTANT && covered) {
-      covered = false;
-      out.reason = bitwuzla_kind_to_string(f.nodes[i].kind);
-    }
-  }
-  std::vector<SmallVector<Value>> open{std::move(start)};
-  while (!open.empty()) {
-    auto box = std::move(open.back());
-    open.pop_back();
+  // Leaves the values of the shrunk box in place. False: refuted.
+  auto visit = [&](SmallVector<Value> &box) {
     bool certain;
     ++out.boxes;
-    out.work += 2 * f.live.size();
-    if (!f.possible(box, certain))
-      continue;
-    // Once per box, since two inputs can shrink each other by tiny steps.
-    if (f.shrink(box)) {
-      out.work += f.live.size();
-      if (!f.possible(box, certain))
-        continue;
-    }
-    size_t at = f.widest(box);
-    // Halving helps only if the claim is false at single inputs. Test one:
-    // there each operation is exact, so an open answer comes from a term this
-    // arithmetic does not cover, and no smaller box would close it.
-    auto point = box;
+    return f.possible(box, certain) && (!f.shrink(box) || f.possible(box, certain));
+  };
+  struct Open {
+    SmallVector<Value> box;
+    std::pair<size_t, size_t> unsettled;
+    SmallVector<size_t> order;
+  };
+  auto look = [&](SmallVector<Value> box) {
+    Open o{std::move(box), f.unsettled(), {}};
+    o.order = f.openInputs(o.box);
+    return o;
+  };
+  if (!visit(start))
+    return BoxResult::Refuted;
+  std::vector<Open> open;
+  open.push_back(look(std::move(start)));
+  while (!open.empty()) {
+    auto here = std::move(open.back());
+    open.pop_back();
+    bool certain;
+    auto point = here.box;
     for (auto &v : point)
       v = middle(v);
-    if (f.possible(point, certain) || at == SIZE_MAX) {
-      out.kind = certain && covered ? BoxResult::Reached : BoxResult::Opaque;
-      return;
+    bool holds = f.possible(point, certain);
+    if (holds || here.order.empty())
+      return holds && certain ? BoxResult::Reached : BoxResult::Open;
+    // Halve an input only if that refutes a half or settles a condition in
+    // both, else if both halves range over fewer exponents.
+    enum { None, Exponents, Conditions } best = None;
+    SmallVector<Open> next;
+    for (size_t at : here.order) {
+      auto [low, high] = halves(here.box[at]);
+      SmallVector<Open> left;
+      auto gain = Conditions;
+      for (auto *half : {&high, &low}) {
+        auto box = here.box;
+        box[at] = std::move(*half);
+        if (!visit(box)) continue;
+        left.push_back(look(std::move(box)));
+        const auto &now = left.back().unsettled;
+        gain = std::min(gain, now.first < here.unsettled.first ? Conditions
+                              : now < here.unsettled ? Exponents : None);
+      }
+      if (left.size() < 2) gain = Conditions;
+      if (gain > best) {
+        best = gain;
+        next = std::move(left);
+      }
+      if (best == Conditions) break;
     }
-    if (out.work >= limit) {
-      out.kind = BoxResult::Budget;
-      return;
-    }
-    auto [low, high] = halves(box[at]);
-    auto other = box;
-    other[at] = std::move(high);
-    box[at] = std::move(low);
-    open.push_back(std::move(other));
-    open.push_back(std::move(box));
+    if (best == None)
+      return BoxResult::Open;
+    for (auto &o : next) open.push_back(std::move(o));
   }
+  return BoxResult::Refuted;
 }
 
-BoxResult refuteByBoxes(camada::SMTSolver &s, const camada::SMTExprRef &claim, uint64_t limit) {
+BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given) {
   BoxResult out;
-  if (claim->getBackendKind() != camada::SMTBackendKind::Bitwuzla)
+  if (given.empty()) {
+    out.kind = BoxResult::Refuted;
+    return out;
+  }
+  if (given[0]->getBackendKind() != camada::SMTBackendKind::Bitwuzla)
     return out;
   // The instance is replaced when the solver is renewed, so ask for it now.
   struct Access : camada::BitwuzlaSolver {
@@ -971,25 +985,26 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, const camada::SMTExprRef &claim, u
   s.push();
   auto restore = scope_exit([&] { s.pop(); });
   auto *asserted = bitwuzla_get_assertions(instance, &count);
+  const std::vector<BitwuzlaTerm> assertions(asserted, asserted + count);
   Formula f;
   SmallVector<BitwuzlaTerm> facts;
-  for (size_t i = 0; i < count; ++i)
-    f.collect(asserted[i], facts);
+  for (auto t : assertions)
+    f.collect(t, facts);
   // Alternatives need not share inputs, so refute each on its own.
-  SmallVector<BitwuzlaTerm> work{camada::toSolverExpr<camada::BitwExpr>(*claim).Expr};
-  SmallVector<unsigned> claims;
+  SmallVector<std::pair<size_t, unsigned>> claims;
   DenseSet<BitwuzlaTerm> seen;
-  while (!work.empty()) {
-    auto t = work.pop_back_val();
-    if (!seen.insert(t).second)
-      continue;
-    if (bitwuzla_term_get_kind(t) == BITWUZLA_KIND_OR)
-      work.append(Formula::children(t));
-    else
-      claims.push_back(f.add(t));
+  for (size_t i = 0; i < given.size(); ++i) {
+    SmallVector<BitwuzlaTerm> work{camada::toSolverExpr<camada::BitwExpr>(*given[i]).Expr};
+    while (!work.empty()) {
+      auto t = work.pop_back_val();
+      if (!seen.insert(t).second)
+        continue;
+      if (bitwuzla_term_get_kind(t) == BITWUZLA_KIND_OR)
+        work.append(Formula::children(t));
+      else
+        claims.push_back({i, f.add(t)});
+    }
   }
-  if (!f.arithmetic)
-    return out;
   struct Fact {
     unsigned root;
     std::vector<unsigned> inputs;
@@ -1003,16 +1018,14 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, const camada::SMTExprRef &claim, u
     f.cone(fact.root, inner, fact.inputs);
   }
   out.kind = BoxResult::Refuted;
-  for (unsigned c : claims) {
-    if (!f.values[c].canTrue)
-      continue;
+  for (auto [claim, c] : claims) {
+    out.claim = claim;
     f.roots.assign(1, c);
     f.live.clear();
     f.inputs.clear();
     f.cone(c, f.live, f.inputs);
-    // A fact takes part only when it brings no input of its own. One left
-    // out that shares an input may still exclude a point reached.
-    bool all = true;
+    // A fact takes part only when it brings no input of its own.
+    std::vector<unsigned> others;
     for (const auto &fact : known) {
       auto shared = [&](unsigned i) { return llvm::is_contained(f.inputs, i); };
       if (fact.inputs.empty() || llvm::none_of(fact.inputs, shared))
@@ -1020,21 +1033,48 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, const camada::SMTExprRef &claim, u
       if (llvm::all_of(fact.inputs, shared))
         f.roots.push_back(fact.root);
       else
-        all = false;
+        others.push_back(fact.root);
     }
     f.live.clear();
     f.inputs.clear();
     f.cone(f.roots, f.live, f.inputs);
-    refute(f, limit, out);
-    if (out.kind == BoxResult::Reached && !all)
-      out.kind = BoxResult::Opaque;
-    if (out.kind != BoxResult::Refuted)
-      break;
+    out.kind = refute(f, out);
+    if (out.kind == BoxResult::Refuted)
+      continue;
+    bool unknown = llvm::any_of(f.inputs, [&](unsigned i) {
+      return f.nodes[i].kind != BITWUZLA_KIND_CONSTANT;
+    });
+    if (out.kind == BoxResult::Reached && (unknown || !others.empty())) {
+      // Facts left out, or the operation an input stands for, may exclude the
+      // point. The solver decides that. The values given fold the arithmetic,
+      // but only in a solver that has not taken in the assertions yet.
+      auto *options = bitwuzla_options_new();
+      auto *fresh = bitwuzla_new(bitwuzla_get_term_mgr(instance), options);
+      f.assertPoint(fresh);
+      others.push_back(c);
+      for (unsigned i : others)
+        bitwuzla_assert(fresh, f.nodes[i].term);
+      if (unknown)
+        for (auto t : assertions)
+          bitwuzla_assert(fresh, t);
+      std::vector<unsigned> inner, leaves;
+      f.cone(others, inner, leaves);
+      for (unsigned i : inner)
+        if (auto it = f.source.find(f.nodes[i].term); it != f.source.end())
+          bitwuzla_assert(fresh, it->second);
+      if (bitwuzla_check_sat(fresh) != BITWUZLA_SAT)
+        out.kind = BoxResult::Open;
+      bitwuzla_delete(fresh);
+      bitwuzla_options_delete(options);
+    }
+    break;
   }
+  if (out.kind == BoxResult::Refuted)
+    out.claim = given.size();
   return out;
 }
 #else
-BoxResult refuteByBoxes(camada::SMTSolver &, const camada::SMTExprRef &, uint64_t) { return {}; }
+BoxResult refuteByBoxes(camada::SMTSolver &, ArrayRef<camada::SMTExprRef>) { return {}; }
 #endif
 
 } // namespace vereda::solver

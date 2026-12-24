@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
   unsigned seed = argc > 1 ? atoi(argv[1]) : 1, rounds = argc > 2 ? atoi(argv[2]) : 100;
   std::mt19937 rng(seed);
   auto pick = [&](size_t n) { return size_t(rng() % n); };
-  unsigned answers[5] = {}, wrongProposals = 0;
+  unsigned answers[3] = {}, wrongProposals = 0;
   for (unsigned round = 0; round < rounds; ++round) {
     auto created = vereda::solver::create(camada::SolverKind::Bitwuzla, true);
     assert(created);
@@ -31,9 +31,6 @@ int main(int argc, char **argv) {
     h.push_back(s.mkSymbol("y", half));
     b.push_back(s.mkSymbol("i", s.mkBVSort(16)));
     p.push_back(s.mkSymbol("c", s.mkBoolSort()));
-    auto table = s.mkArrayConst(s.mkBVSort(4), s.mkBVFromDec(7, 16));
-    for (int i = 0; i < 9; ++i)
-      table = s.mkArrayStore(table, s.mkBVFromDec(rng() % 16, 4), s.mkBVFromDec(rng() & 0x7fff, 16));
     auto word = [&] {
       static const unsigned special[] = {0, 0x8000, 0x7c00, 0xfc00, 0x7e00, 1, 0x8001,
                                          0x3c00, 0xbc00, 0x7bff, 0x400, 0x3ff, 0xffff};
@@ -93,7 +90,7 @@ int main(int argc, char **argv) {
       case 8: f.push_back(s.mkFPSqrt(any(f), s.mkRM(camada::RM::ROUND_TO_EVEN, native))); break;
       case 9: {
         auto x = any(b), y = any(b);
-        switch (pick(16)) {
+        switch (pick(15)) {
         case 0: b.push_back(s.mkBVAdd(x, y)); break;
         case 1: b.push_back(s.mkBVSub(x, y)); break;
         case 2: b.push_back(s.mkBVMul(x, y)); break;
@@ -109,7 +106,6 @@ int main(int argc, char **argv) {
         case 12: b.push_back(s.mkBVSignExt(s.mkBVExtract(9, 2, x), 8)); break;
         case 13: b.push_back(s.mkBVZeroExt(s.mkBVExtract(15, 8, x), 8)); break;
         case 14: b.push_back(s.mkIte(any(p), s.mkBVNot(x), s.mkBVNeg(y))); break;
-        case 15: b.push_back(s.mkArraySelect(table, s.mkBVExtract(3, 0, x))); break;
         }
         break;
       }
@@ -145,7 +141,10 @@ int main(int argc, char **argv) {
       if (pick(2)) claim = s.mkNot(claim);
       if (pick(2)) claim = s.mkAnd(claim, any(p));
       if (pick(3) == 0) claim = s.mkAnd(claim, s.mkNot(any(p)));
-      auto r = vereda::solver::refuteByBoxes(s, claim, 200000);
+      // Alternatives are refuted in turn, and may contain one another.
+      if (pick(3) == 0) claim = s.mkOr(claim, any(p));
+      if (pick(3) == 0) claim = s.mkOr(claim, s.mkAnd(s.mkNot(claim), any(p)));
+      auto r = vereda::solver::refuteByBoxes(s, {claim});
       ++answers[r.kind];
       if (r.kind != BoxResult::Refuted && r.kind != BoxResult::Reached)
         continue;
@@ -161,8 +160,7 @@ int main(int argc, char **argv) {
       }
     }
   }
-  std::printf("refuted %u, reached %u, opaque %u, budget %u, no arithmetic %u\n", answers[0],
-              answers[1], answers[2], answers[3], answers[4]);
+  std::printf("refuted %u, reached %u, open %u\n", answers[0], answers[1], answers[2]);
   // The comparison means little unless both answers occur often.
   return answers[0] > rounds / 10 && answers[1] > rounds / 10 &&
                  wrongProposals * 50 < answers[1]
