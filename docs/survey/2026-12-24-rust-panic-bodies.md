@@ -14,8 +14,8 @@ used, moved to one function that both call.
 A call to a function on the list never ran its body, so no path changes and
 the failure is reported as before. Nothing else reads the body: a function
 stays when anything outside a panic body refers to it. A pointer to a panic
-function still names that function. Only names with Rust's mangling count, so C
-programs are not affected.
+function still names that function. Only names with Rust's mangling count, by
+the test the walker uses, so C and C++ programs are not affected.
 
 ## Gain
 

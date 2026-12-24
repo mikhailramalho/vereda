@@ -13763,15 +13763,7 @@ private:
     auto [it, inserted] = rustCalls.try_emplace(callee);
     if (!inserted)
       return it->second;
-    StringRef name = callee->getName();
-    char *raw = llvm::rustDemangle(name.str());
-    std::string demangled = raw ? raw : "";
-    std::free(raw);
-    // Older rustc uses Itanium-style symbols ending in a Rust hash.
-    if (demangled.empty() && name.starts_with("_ZN") && name.size() >= 20 &&
-        name.substr(name.size() - 20, 3) == "17h" && name.ends_with("E") &&
-        name.substr(name.size() - 17, 16).find_first_not_of("0123456789abcdef") == StringRef::npos)
-      demangled = llvm::demangle(name.str());
+    std::string demangled = ir::rustSymbol(callee->getName());
     StringRef symbol(demangled);
     bool library = symbol.starts_with("core::") || symbol.starts_with("alloc::") ||
                    symbol.starts_with("std::");

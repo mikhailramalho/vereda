@@ -38,7 +38,10 @@ inline bool threadByteModel(llvm::StringRef name) {
       .Default(false);
 }
 
-// Whether symbol, a demangled name, is one of Rust's panic entry points: a call
+// The name behind a symbol with Rust's mangling, else an empty one.
+std::string rustSymbol(llvm::StringRef name);
+
+// Whether symbol, from rustSymbol, is one of Rust's panic entry points: a call
 // to it fails and ends the path, so its body is never walked.
 inline bool rustPanic(llvm::StringRef symbol) {
   return symbol.starts_with("core::panicking::panic") ||
