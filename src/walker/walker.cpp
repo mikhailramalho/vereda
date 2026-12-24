@@ -15051,6 +15051,37 @@ private:
         return t.boolean(false);
       return guard;
     }
+    if (name == "__vereda_getopt_bounded" && isModel(*c.getFunction()) && c.arg_size() == 1 &&
+        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isIntegerTy(32)) {
+      enc.bind(&c, t.bv(t.constant(enc.value(c.getArgOperand(0))) != nullptr, 32));
+      return guard;
+    }
+    if (name == "__vereda_getopt_rule" && isModel(*c.getFunction()) && c.arg_size() == 2 &&
+        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
+        c.getArgOperand(1)->getType()->isIntegerTy(32)) {
+      // A closed optstring gives a finite map from short option codes to
+      // argument rules. Unknown text keeps both argument possibilities.
+      Term rule = t.bv(2, 32);
+      auto bytes = stringBytes(c.getContext(), enc.value(c.getArgOperand(0)), st);
+      if (bytes && bytes->terminated &&
+          all_of(bytes->bytes, [&](Term b) { return t.constant(b); })) {
+        SmallVector<unsigned char> text;
+        for (Term b : bytes->bytes)
+          text.push_back(t.constant(b)->getZExtValue());
+        // The first occurrence wins. A semicolon following W requests
+        // long-option processing, which the model admits separately.
+        Term code = enc.value(c.getArgOperand(1));
+        rule = t.bv(3, 32);
+        for (size_t i = text.size() - 1; i-- > 0;) {
+          if (text[i] == ':' || text[i] == ';') continue;
+          unsigned kind = text[i + 1] != ':' ? 0 : text[i + 2] == ':' ? 2 : 1;
+          Term match = t.eq(t.extract(code, 7, 0), t.bv(text[i], 8));
+          rule = t.ite(match, t.bv(kind, 32), rule);
+        }
+      }
+      enc.bind(&c, rule);
+      return guard;
+    }
     if (name == "__vereda_object_size") { // for the realloc model
       Term p = enc.value(c.getArgOperand(0));
       Term room = enc.resize(t.sub(mem.size(mem.object(p)), mem.offset(p)),
