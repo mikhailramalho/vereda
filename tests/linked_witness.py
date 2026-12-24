@@ -43,6 +43,19 @@ def limit_verifier():
 
 with tempfile.TemporaryDirectory(dir=scratch) as directory:
     root = Path(directory)
+    # Observe actual declaration dumps without changing the compiler's arguments.
+    observed = root / "clang"
+    dumps = root / "dumps"
+    observed.write_text(f"""#!/usr/bin/env python3
+import os
+import sys
+if "-ast-dump=json" in sys.argv:
+    with open({str(dumps)!r}, "a") as log:
+        print("dump", file=log)
+os.execv({clang!r}, [{clang!r}, *sys.argv[1:]])
+""")
+    observed.chmod(0o755)
+    (root / "llvm-link").symlink_to(Path(clang).with_name("llvm-link"))
     shim = root / "native.c"
     shim.write_text("""
 #include <stdlib.h>
@@ -57,8 +70,9 @@ void reach_error(void) { exit(1); }
             fixture = fixtures / ("witness_linked_false" if failed else "witness_linked_safe")
             sources = [fixture / name for name in ("main.c", "worker.c", "other.c")]
             witness = root / "witness.yml"
+            dumps.write_text("")
             result = subprocess.run([
-                sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
+                sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", str(observed),
                 f"-m{width}", *map(str, sources), "--k-induction", "--max-k-step", "4",
                 "--no-scalar-reachability",
                 "--property-file", str(fixtures / "properties/unreach-call.prp"),
@@ -66,6 +80,7 @@ void reach_error(void) { exit(1); }
                 capture_output=True, text=True, timeout=45, cwd=root,
                 preexec_fn=limit_verifier)
             assert result.returncode == int(failed), result.stdout + result.stderr
+            assert len(dumps.read_text().splitlines()) == (0 if failed else len(sources))
             text = witness.read_text()
             if failed:
                 assert "loop_invariant" not in text, text
@@ -122,3 +137,30 @@ void reach_error(void) { exit(1); }
                 compile_native(copies, shim, native, width)
                 result = native_run(native, width)
                 assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+
+    # Change one header after compilation. Its predicate must disappear while
+    # the proof and the other unit's independent evidence survive.
+    fixture = fixtures / "witness_linked_safe"
+    header = root / "symbol.h"
+    header.write_text("extern unsigned s;\n")
+    worker = root / "changed.c"
+    worker.write_text((fixture / "worker.c").read_text().replace(
+        "extern unsigned s;", '#include "symbol.h"'))
+    proxy = root / "proxy"
+    proxy.write_text(f"""#!/usr/bin/env python3
+import os
+import sys
+if "--no-banner" in sys.argv:
+    with open({str(header)!r}, "a") as symbols:
+        print("#define CHANGED 1", file=symbols)
+os.execv({binary!r}, [{binary!r}, *sys.argv[1:]])
+""")
+    proxy.chmod(0o755)
+    changed = subprocess.run([
+        sys.executable, frontend, "--bin", str(proxy), "--clang", clang, "-m64",
+        str(fixture / "main.c"), str(worker), str(fixture / "other.c"),
+        "--k-induction", "--max-k-step", "4", "--no-scalar-reachability",
+        "--property", "unreach-call", "--witness", "-"],
+        capture_output=True, text=True, timeout=45, cwd=root, preexec_fn=limit_verifier)
+    assert changed.returncode == 0, changed.stdout + changed.stderr
+    assert "(s == 0ULL)" not in changed.stdout and "(s == 7ULL)" in changed.stdout, changed.stdout
