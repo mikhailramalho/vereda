@@ -1938,14 +1938,26 @@ struct Terms::Polynomials {
     return result;
   }
 
-  static std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
+  // Only the Boolean indicators of choices are idempotent. Even when
+  // an ordinary bit-vector occurs twice, its square must stay intact.
+  llvm::SmallDenseSet<uintptr_t, 4> indicators;
+
+  std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
     Polynomial result;
     if (op == Op::Mul) {
       for (const auto &[i, x] : a)
         for (const auto &[j, y] : b) {
           if (i.size() + j.size() > MaxDegree)
             return std::nullopt;
-          accumulate(result, times(i, j), x * y);
+          Monomial m = times(i, j);
+          if (!indicators.empty()) {
+            size_t kept = 0;
+            for (uintptr_t atom : m)
+              if (!kept || atom != m[kept - 1] || !indicators.contains(atom))
+                m[kept++] = atom;
+            m.resize(kept);
+          }
+          accumulate(result, m, x * y);
           if (result.size() > MaxTerms)
             return std::nullopt;
         }
@@ -2022,6 +2034,15 @@ struct Terms::Polynomials {
         if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
           left = n->a;
           right = n->b;
+        } else if (n->op == Op::BVNot &&
+                   (kind == Walk::Product || (kind == Walk::Collect && guard))) {
+          // In the original width, ~x is exactly -1 - x.
+          left = n->a;
+          if (kind == Walk::Collect) {
+            right = left;
+            left = t.bv(APInt::getAllOnes(w));
+            n = &scale.emplace(Op::Sub, left, right);
+          }
         } else if (n->op == Op::Ite && (kind != Walk::Collect || guard)) {
           left = n->b;
           if (kind != Walk::Frame)
@@ -2085,6 +2106,7 @@ struct Terms::Polynomials {
         auto r = combine(p, q, n->op == Op::Ite ? Op::Sub : n->op);
         if (r && n->op == Op::Ite) {
           // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
+          indicators.insert(uintptr_t(n->a.id()));
           Polynomial c{{{uintptr_t(n->a.id())}, APInt(w, 1)}};
           r = combine(c, *r, Op::Mul);
           if (r)
