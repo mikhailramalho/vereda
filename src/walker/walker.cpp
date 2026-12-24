@@ -5800,10 +5800,15 @@ private:
     return ok;
   }
 
+  // A float is its bits, which a union or memcpy may have taken from a pointer.
+  static bool carriesAddress(const Type *ty) {
+    return ty->isIntegerTy() || ty->isFloatingPointTy();
+  }
+
   // Whether the leak check must know integer v, stored to memory, as a
   // possible address (Memory::store).
   bool mayBeAddress(const Value *v) {
-    if (!tracksLeaks() || threads || !v->getType()->isIntegerTy())
+    if (!tracksLeaks() || threads || !carriesAddress(v->getType()))
       return false;
     return addresses().contains(v);
   }
@@ -5817,7 +5822,7 @@ private:
   // The same before the walk knows what any load reads, to choose storage
   // that keeps each byte's provenance.
   bool couldBeAddress(const Value *v) {
-    if (!tracksLeaks() || threads || !v->getType()->isIntegerTy())
+    if (!tracksLeaks() || threads || !carriesAddress(v->getType()))
       return false;
     if (!statics.anyAddresses)
       statics.anyAddresses.emplace(statics.module).addLoads(statics.module);
@@ -5825,7 +5830,7 @@ private:
   }
 
   bool holdsAddress(const memory::State &st, Term p, Type *ty) {
-    return tracksLeaks() && !threads && ty->isIntegerTy() && !ty->isIntegerTy(1) &&
+    return tracksLeaks() && !threads && carriesAddress(ty) && !ty->isIntegerTy(1) &&
            mem.anyHeap() && mem.mayHoldAddress(st, p, mem.layout().getTypeStoreSize(ty));
   }
 

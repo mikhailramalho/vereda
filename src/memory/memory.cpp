@@ -2522,9 +2522,11 @@ bool Memory::wholePointers(const State &st, uint64_t o) {
   return whole;
 }
 
-// Every pointer word needs a first byte, which some store wrote, perhaps
-// before a copy moved it. The caller reads the bytes now at each offset, so
-// an overwritten store or an untaken branch only costs that read.
+// Every word tested needs a byte with a provenance, which some store wrote,
+// perhaps before a copy moved it. The word starts at that byte, or at an
+// earlier one: the byte before is listed too, or the caller gets the start of
+// the word around it. It reads the bytes now at each offset, so an
+// overwritten store or an untaken branch only costs that read.
 bool Memory::provenanceOffsets(Term array, uint64_t o, SmallVectorImpl<Term> &offsets) {
   struct Source {
     Term array;
@@ -2568,6 +2570,12 @@ bool Memory::provenanceOffsets(Term array, uint64_t o, SmallVectorImpl<Term> &of
       return false;
     }
   }
+  DenseSet<const void *> listed;
+  for (const Term &off : offsets)
+    listed.insert(off.id());
+  for (Term &off : offsets)
+    if (!listed.contains(t.sub(off, t.bv(1, ptrBits)).id()))
+      off = t.sub(off, t.bvand(off, t.bv(ptrBits / 8 - 1, ptrBits)));
   return true;
 }
 
@@ -2628,6 +2636,25 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     auto inside = [&](Term off, uint64_t x) {
       return t.lor(t.eq(off, t.bv(0, ptrBits)), t.ult(off, objects[x].size));
     };
+    // Whether address a lies in x where x exists. Unless the difference
+    // folds, with the comparisons of fromAddress(), which need no subtraction
+    // and share the end of x with its layout.
+    auto covers = [&](const Term &a, uint64_t x) {
+      const Object &o = objects[x];
+      Term b = base(t.bv(x, ObjBits)), in = inside(t.sub(a, b), x);
+      const APInt *size = t.constant(o.size);
+      if (t.isTrue(in) || t.isFalse(in) || !size || size->isZero())
+        return in;
+      unsigned low = isPowerOf2_64(o.align) ? Log2_64(o.align) : 0;
+      if (low && low < ptrBits && size->ule(o.align)) {
+        Term block = t.eq(t.extract(a, ptrBits - 1, low), t.extract(b, ptrBits - 1, low));
+        return *size == o.align
+                   ? block
+                   : t.land(block, t.ult(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+      }
+      // The end of a block does not wrap, except where it may reuse another.
+      return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
+    };
     for (uint64_t o = 1; o < objects.size(); ++o) {
       if (objects[o].kind == Kind::Stack && !stackActive.contains(o))
         continue;
@@ -2684,11 +2711,14 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       };
       if (obj.kind != Kind::Heap)
         pointerSlots(obj.rootType, obj.rootDebugType, dl, 0, size->getZExtValue(), scanSlot);
-      // As LeakSanitizer, any other aligned word of the root holds a
-      // pointer to x, whatever the declared type of the storage, when every
-      // byte has x's provenance and the address the bytes form, in order,
-      // lies in x. Reordered or shifted bytes of a pointer form another
-      // address.
+      // As LeakSanitizer, any other aligned word of the root or block holds
+      // a pointer to x, whatever the declared type of the storage, when the
+      // address its bytes form lies in x. Only a word with a byte that may
+      // come from x, or from an integer that held an address, is tested. The
+      // provenance decides no more than that: a byte written over a pointer
+      // can leave it in x or move it out, and reordered or shifted bytes form
+      // another address. An address that only some layouts put in x still
+      // leaves the leak on the others.
       uint64_t step = dl.getPointerABIAlignment(0).value();
       if (targets.empty())
         continue;
@@ -2708,38 +2738,33 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         if (!t.constant(off))
           prepare(snapshot, first);
         SmallVector<State::Cell, 8> bytes;
-        for (uint64_t i = 0; i < n; ++i) {
-          auto byte = readByte(snapshot, bytePtr(first, i));
-          if (offHeap(byte.prov))
-            return;
-          bytes.push_back(byte);
-        }
-        Term bits, within;
+        for (uint64_t i = 0; i < n; ++i)
+          bytes.push_back(readByte(snapshot, bytePtr(first, i)));
+        if (llvm::all_of(bytes, [&](const auto &byte) { return offHeap(byte.prov); }))
+          return;
+        Term bits, one = bytes.front().prov;
+        for (const auto &byte : bytes)
+          bits = bits ? t.concat(byte.data, bits) : byte.data;
+        // One whole pointer, at an offset known without the bases of its
+        // possible targets, points into the block it was made from.
+        const APInt *within = nullptr;
+        if (!mayBe(one, AddressProvenance) &&
+            llvm::all_of(bytes, [&](const auto &byte) { return byte.prov == one; }))
+          within = t.constant(base(one) == bits || matchingBases(one, bits)
+                                  ? t.bv(0, ptrBits)
+                                  : t.sub(bits, base(one)));
         for (uint64_t x : targets) {
-          Term id = t.bv(x, ObjBits);
-          // Reject impossible words before publishing the allocation layout.
-          // Keep the original guard order for symbolic provenance.
-          Term same = t.boolean(true);
+          Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
-            Term is = t.eq(byte.prov, id);
-            same = t.land(same, converted ? t.lor(is, t.eq(byte.prov, marker)) : is);
+            from = t.lor(from, t.eq(byte.prov, id));
+            if (converted)
+              from = t.lor(from, t.eq(byte.prov, marker));
           }
-          if (t.isFalse(same))
+          if (t.isFalse(from))
             continue;
-          if (!bits) {
-            for (const auto &byte : bytes)
-              bits = bits ? t.concat(byte.data, bits) : byte.data;
-            // The bytes of one stored pointer give its offset back without
-            // the bases of its possible targets, as in a load.
-            Term obj = bytes.front().prov;
-            if (!mayBe(obj, AddressProvenance) && llvm::all_of(bytes, [&](const auto &byte) {
-                  return byte.prov == obj;
-                }))
-              within = base(obj) == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits)
-                                                                      : t.sub(bits, base(obj));
-          }
-          Term at = within ? within : t.sub(bits, base(id));
-          Term cond = t.land(fits, t.land(inside(at, x), same));
+          Term in = within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
+                           : covers(bits, x);
+          Term cond = t.land(fits, in);
           if (t.isFalse(cond))
             continue;
           auto [it, inserted] = edges.try_emplace(x, cond);
@@ -2753,10 +2778,17 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       SmallVector<Term, 8> offsets;
       if (sparse && !offHeap(uniform))
         sparse = provenanceOffsets(backing, o, offsets);
+      // Both lists are complete: read the shorter one. A word at an offset
+      // the walk could not resolve reads as every word it may be.
+      if (sparse && size) {
+        DenseSet<const void *> listed;
+        for (Term off : offsets)
+          listed.insert(off.id());
+        sparse = listed.size() < size->getZExtValue() / step;
+      }
       if (sparse) {
         snapshot.known.forObject(o, [&](Key k, const State::Cell &) {
-          if (k.second % step == 0)
-            scan(t.bv(k.second, ptrBits));
+          scan(t.bv(k.second - k.second % step, ptrBits));
         });
         for (Term off : offsets)
           scan(off);

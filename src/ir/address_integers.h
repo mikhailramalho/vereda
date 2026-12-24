@@ -122,16 +122,19 @@ public:
   }
 
 private:
-  // The difference of two pointers is an offset. Adding it to a pointer
-  // again gives an address, found from that pointer's own conversion.
+  // The difference of two pointers to one object is an offset. Any other may
+  // be an address: the subtracted pointer can be null.
   static bool isDistance(const llvm::Instruction &i) {
-    return i.getOpcode() == llvm::Instruction::Sub &&
-           llvm::all_of(i.operands(), [](const llvm::Value *v) {
-             auto *c = llvm::dyn_cast<llvm::CastInst>(v);
-             return llvm::isa_and_nonnull<llvm::PtrToIntInst, llvm::PtrToAddrInst>(c) &&
-                    !llvm::isa<llvm::IntToPtrInst, llvm::Constant>(
-                        llvm::getUnderlyingObject(c->getOperand(0), 0));
-           });
+    if (i.getOpcode() != llvm::Instruction::Sub)
+      return false;
+    const llvm::Value *object[2];
+    for (auto [n, v] : llvm::enumerate(i.operands())) {
+      auto *c = llvm::dyn_cast<llvm::CastInst>(v);
+      if (!llvm::isa_and_nonnull<llvm::PtrToIntInst, llvm::PtrToAddrInst>(c))
+        return false;
+      object[n] = llvm::getUnderlyingObject(c->getOperand(0), 0);
+    }
+    return object[0] == object[1];
   }
 
   llvm::DenseSet<const llvm::Value *> held;

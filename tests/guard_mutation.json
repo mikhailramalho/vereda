@@ -643,8 +643,8 @@
   {
     "name": "leak-word-in-block",
     "file": "src/memory/memory.cpp",
-    "anchor": "t.land(fits, t.land(inside(at, x), same))",
-    "replacement": "t.land(fits, same)",
+    "anchor": "Term cond = t.land(fits, in);",
+    "replacement": "Term cond = t.land(fits, from);",
     "test": "tests/vereda/leak_integer_masked_false.c",
     "baseline": "FAILED"
   },

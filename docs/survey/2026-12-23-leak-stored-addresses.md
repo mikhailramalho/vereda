@@ -19,20 +19,27 @@ enough to keep its target reachable, even after the other bytes had changed.
 Bytes of an integer that may hold an address get their own provenance tag.
 Pointer loads treat it as integer provenance and convert the address again
 (#75), so a pointer read back through a union never keeps a freed object.
-Only the exit check reads the tag. It is a filter: the word counts for block
-x only if the address it forms lies in x. An integer tagged without need
-costs time, not a verdict.
+Only the exit check reads the tag. The tag and the provenance only say which
+words to test: a word counts for block x when one of its bytes may come from
+x, or from a tagged integer, and the address it forms lies in x. The value
+decides the rest. A byte written over a pointer may leave it in its block
+(a cleared low byte of a pointer to the middle of a large block) or move it
+out. An integer tagged without need costs time, not a verdict. An address
+that lies in x in some layouts only does not hide the leak in the others.
 
 `ir/address_integers.h` finds these integers: every value computed from a
 pointer conversion, through calls and returns, and every load or atomic
-update that finds the tag in memory. The distance between two pointers is an
-offset and gets no tag, nor does a load of a variable no address ever enters.
+update that finds the tag in memory, floating point included, since a union or
+`memcpy` may put an address there. The distance between two pointers into one
+object is an offset and gets no tag, nor does a load of a variable no address
+ever enters. Any other distance may be an address: the pointer subtracted can
+be null.
 Integer globals and arrays that may receive one stay in memory with a
 provenance per byte.
 
 Heap blocks are scanned word by word, as roots already were. When the size of
-a block is symbolic, the scan lists the offsets that stores and copies may
-have written. If it cannot list them (a copy filled with a symbolic pointer,
+a block is symbolic, or the list is shorter than the words of the block, the
+scan lists the offsets that stores and copies may have written. If it cannot list them (a copy filled with a symbolic pointer,
 for instance), it keeps an edge for any byte that may belong to an address.
 A leak found that way is real. A proof becomes UNKNOWN if the solver finds an
 exit where such an edge joins two live blocks and no root refers to the
@@ -61,6 +68,9 @@ Both widths, valid-memsafety:
 | `memmove` in a block of symbolic size, then the copy cleared | SUCCESSFUL (wrong) | FAILED |
 | heap copy of a pointer past the end of its block | SUCCESSFUL (wrong) | FAILED |
 | overwritten fill that cannot be listed (64 bits) | SUCCESSFUL (wrong) | UNKNOWN |
+| low byte of a heap pointer overwritten, still in its large block | SUCCESSFUL | SUCCESSFUL |
+| the same in a block of 8 bytes; a top byte changed | SUCCESSFUL (wrong) | FAILED |
+| address rebuilt from its distance to null or to a local; copied through a `double` | FAILED (wrong) | SUCCESSFUL |
 | intact heap copy; the union of #2440 | SUCCESSFUL | SUCCESSFUL |
 
 On 65 sampled valid-memsafety and valid-memcleanup tasks (uthash, list-simple,
@@ -68,7 +78,26 @@ list-properties, forester-heap, memsafety and its variants, busybox,
 coreutils; incremental BMC and k-induction, 60 s) no verdict changed, and none
 ended UNKNOWN for words that cannot be listed. The total time was 1642 s before
 and 1649 s after. The two tasks that looked slower took the same time when
-repeated three times.
+repeated three times. After the change to the word test it was 1666 s and
+1664 s, again with no changed verdict.
+
+The tests with a leak check (949 runs, three times each) execute 5% more
+instructions than before. Two of them were much slower in a first version:
+`memtrack_list_linked` (8 times the instructions and 4 times the memory of
+main) and `skiplist_join_guards_safe` (2.3 times the instructions). Neither
+stores an integer that holds an address. In the first, most of the extra terms
+came from listing the offsets of stores in blocks of constant size. A store
+through an unresolved pointer has a symbolic offset, so a list head of two
+words was read at every such offset too, its declared pointers a second time.
+The scan now takes the shorter of the two complete lists, the store offsets or
+the words of the block. The rest came from the test of each word. It compared
+the provenance of every byte with every target and subtracted each base; it now
+tests only the address, with the comparisons an address conversion makes.
+
+| Test | Instructions: main, first version, now | Solving time: main, now |
+|---|---|---|
+| `memtrack_list_linked` | 17.9 G, 150.8 G, 19.0 G | 4.7 s, 5.2 s |
+| `skiplist_join_guards_safe` | 41.1 G, 94.3 G, 53.2 G | 12.9 s, 16.8 s |
 
 Two early versions cost more. One tagged a load whenever the provenance of its
 bytes was unclear, a plain counter included: `uthash_SAX_test10-3.i` then
@@ -77,14 +106,20 @@ scanned the `FILE` of `open_memstream`, 14 times slower.
 
 ## Limits
 
-- An integer register (no memory) that holds the only address when `exit()`
-  runs is no root: still a wrong leak, as before.
+- An integer register (no memory) that holds the only address is no root
+  wherever leaks are checked: at `exit()`, and at the return of any function
+  called meanwhile, as in `x = (uintptr_t)malloc(4); f(); free((void *)x);`.
+  The same goes for an address passed or returned in an integer register, a
+  small structure included. Still a wrong leak, as before.
+- An integer the program only compared with an address, not computed from it,
+  is not known to hold one: a wrong leak, as before.
 - A declared pointer variable is read by provenance alone, as before, so a
   pointer moved past the end of its block, or whose last byte changed, still
   counts (#2562). Testing its address too gave the right answer on both but
   made `lockfree-3.1.i` four times slower (4 s to 18 s), so that is left out.
 - Programs with threads keep the old rule.
-- LeakSanitizer ran the tests natively at 64 bits only.
+- LeakSanitizer ran the first tests natively at 64 bits only, and the tests of
+  overwritten bytes, distances and doubles at both widths.
 
 `leak_bytes_uintptr_flip.c` and `memtrack_typed_aggregate_return_false.c`
 changed a pointer by `^ 1`, which still points into the block: LeakSanitizer
