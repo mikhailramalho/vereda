@@ -16588,25 +16588,49 @@ private:
         }
       }
     }
-    // Narrow fields scan the input once per conversion. Integer parsing
-    // repeatedly selects bytes at a symbolic cursor, so keep its smaller
-    // domain when any digit may be symbolic.
-    bool strings = any_of(items, [](const Conversion &cv) {
-      return cv.conv == 's' || cv.conv == '[';
-    }) && all_of(items, [](const Conversion &cv) {
-      return StringRef("cs[n").contains(cv.conv);
+    source = enc.assuming(t.given(source, guard, true));
+    auto input = stringBytes(c.getContext(), source, st, MaxStringRead, UINT64_MAX);
+    if (!input) {
+      // A symbolic suffix can end at different indices on different paths.
+      // Require an actual zero inside the object on every path into the call.
+      auto *obj = t.constant(mem.object(source));
+      if (!obj || obj->isZero())
+        return std::nullopt;
+      Term size = mem.size(mem.object(source)), off = mem.offset(source);
+      auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
+      auto sizes = t.range(size, known), offsets = t.range(off, known);
+      if (!sizes || !offsets || offsets->lo >= sizes->hi ||
+          sizes->hi - offsets->lo > MaxStringRead)
+        return std::nullopt;
+      input.emplace();
+      input->room = sizes->hi - offsets->lo;
+      Term room = t.sub(size, off), found = t.boolean(false);
+      Type *i8 = Type::getInt8Ty(c.getContext());
+      for (uint64_t j = 0; j < input->room; ++j) {
+        Term at = t.bv(j, mem.pointerBits());
+        Term ch = enc.assuming(mem.load(st, mem.advance(source, at), i8));
+        input->bytes.push_back(ch);
+        found = t.lor(found, t.land(t.ult(at, room), t.eq(ch, t.bv(0, 8))));
+        if (t.isTrue(found))
+          break;
+      }
+      Term terminated = t.land(t.ult(off, size), found);
+      input->terminated = unreachable(t.land(guard, t.lnot(terminated)));
+    }
+    if (!input->terminated)
+      return std::nullopt;
+    // A fixed cursor avoids quadratic selection, but each possible
+    // integer digit still adds arithmetic to the solver. Charge the
+    // existing symbolic read limit only for bytes whose values can vary.
+    bool integers = any_of(items, [](const Conversion &cv) {
+      return StringRef("diuoxX").contains(cv.conv);
     });
-    auto input = stringBytes(c.getContext(), source, st,
-                             strings ? MaxStringRead : UINT64_MAX,
-                             strings ? UINT64_MAX : MaxStringRead);
-    // The byte at the object boundary is not an implicit end of input.
-    if (!input || !input->terminated)
-      return std::nullopt;
-    if (!strings && input->bytes.size() > MaxSymbolicStringRead &&
-        any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
-      return std::nullopt;
-    for (Term &b : input->bytes)
+    unsigned symbolic = 0;
+    for (Term &b : input->bytes) {
       b = enc.assuming(t.given(b, guard, true));
+      if (integers && !t.constant(b) && ++symbolic > MaxSymbolicStringRead)
+        return std::nullopt;
+    }
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
     Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
     Term eof = t.boolean(false);
@@ -16629,6 +16653,17 @@ private:
         Term here = t.land(active, t.eq(pos, number(j)));
         pos = t.ite(t.land(here, space(ch)), number(j + 1), pos);
       }
+    };
+    // Each field scans fixed source positions once. The match can start
+    // only at start, so a mismatch never restarts it farther along. Count
+    // an optional sign and base prefix against the original field width.
+    auto consume = [&](Term start, Term begin, uint64_t width, uint64_t j,
+                       Term match, Term &reading) {
+      if (width && width < input->bytes.size())
+        match = t.land(match, t.ult(t.sub(number(j), begin), number(width)));
+      Term here = t.land(active, t.eq(start, number(j)));
+      reading = t.land(t.lor(reading, here), match);
+      pos = t.ite(reading, number(j + 1), pos);
     };
     auto stop = [&](Term ok, Term empty) {
       eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
@@ -16711,11 +16746,7 @@ private:
             }
             match = t.land(match, inverted ? t.lnot(member) : member);
           }
-          if (field && field < input->bytes.size())
-            match = t.land(match, t.ult(t.sub(number(j), start), number(field)));
-          Term here = t.land(active, t.eq(start, number(j)));
-          reading = t.land(t.lor(reading, here), match);
-          pos = t.ite(reading, number(j + 1), pos);
+          consume(start, start, field, j, match, reading);
         }
         Term count = t.sub(pos, start);
         stop(t.lnot(t.eq(count, number(0))), empty);
@@ -16751,32 +16782,28 @@ private:
         Term negative = is(ch, '-');
         Term sign = t.lor(negative, is(ch, '+'));
         pos = t.ite(t.land(active, sign), t.add(pos, number(1)), pos);
-        auto room = [&] {
-          return width ? t.ult(enc.resize(t.sub(pos, begin), 64, false),
-                               t.bv(width, 64))
-                       : t.boolean(true);
-        };
         ch = byte(pos);
-        Term leadingZero = t.land(room(), is(ch, '0'));
-        Term next = byte(t.add(pos, number(1)));
-        Term prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
-        if (width)
-          prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
-                                        number(width)));
-        if (cv != 'i' && cv != 'x' && cv != 'X')
-          prefix = t.boolean(false);
-        Term base =
-            cv == 'i' ? t.ite(prefix, t.bv(16, bits),
-                              t.ite(leadingZero, t.bv(8, bits), t.bv(10, bits)))
-                      : t.bv(cv == 'o'                ? 8
-                             : cv == 'x' || cv == 'X' ? 16
-                                                      : 10,
-                             bits);
+        Term leadingZero = is(ch, '0');
+        Term prefix = t.boolean(false);
+        if (cv == 'i' || cv == 'x' || cv == 'X') {
+          Term next = byte(t.add(pos, number(1)));
+          prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
+          if (width && width < input->bytes.size())
+            prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
+                                          number(width)));
+        }
+        // Match glibc's conversion through long or long long before
+        // narrowing to the destination. A result outside the destination
+        // type is undefined in C17 (7.21.6.2p10).
+        unsigned precision = std::max(w, bits);
+        auto radix = [&](unsigned n) { return t.bv(n, precision); };
+        Term base = cv == 'i' ? t.ite(prefix, radix(16),
+                                      t.ite(leadingZero, radix(8), radix(10)))
+                              : radix(cv == 'o' ? 8 : cv == 'x' || cv == 'X' ? 16 : 10);
         pos = t.ite(t.land(active, prefix), t.add(pos, number(2)), pos);
-        Term any = t.boolean(false), reading = active,
-             magnitude = t.bv(0, bits);
-        for (size_t j = 0; j < input->bytes.size(); ++j) {
-          ch = byte(pos);
+        Term start = pos, reading = t.boolean(false), magnitude = radix(0);
+        Term overflow = t.boolean(false);
+        for (auto [j, ch] : enumerate(input->bytes)) {
           Term decimal =
               t.land(t.uge(ch, t.bv('0', 8)), t.ule(ch, t.bv('9', 8)));
           Term low = t.land(t.uge(ch, t.bv('a', 8)), t.ule(ch, t.bv('f', 8)));
@@ -16785,23 +16812,25 @@ private:
               t.ite(decimal, t.sub(ch, t.bv('0', 8)),
                     t.ite(low, t.add(t.sub(ch, t.bv('a', 8)), t.bv(10, 8)),
                           t.add(t.sub(ch, t.bv('A', 8)), t.bv(10, 8)))),
-              bits, false);
-          reading = t.land(
-              reading, t.land(room(), t.land(t.lor(decimal, t.lor(low, high)),
-                                             t.ult(digit, base))));
-          // A defined scanf integer conversion has a representable result
-          // (C17 7.21.6.2p10), so accumulation in that representation is exact.
-          Term accumulated = t.add(t.mul(magnitude, base), digit);
-          magnitude = t.ite(reading, accumulated, magnitude);
-          pos = t.ite(reading, t.add(pos, number(1)), pos);
-          any = t.lor(any, reading);
-          if (t.isFalse(reading))
-            break;
+              precision, false);
+          Term match = t.land(t.lor(decimal, t.lor(low, high)), t.ult(digit, base));
+          consume(start, begin, width, j, match, reading);
+          if (suppressed || t.isFalse(reading))
+            continue;
+          Term product = t.mul(magnitude, base);
+          Term wraps = t.lor(t.umulo(magnitude, base), t.uaddo(product, digit));
+          overflow = t.lor(overflow, t.land(reading, wraps));
+          magnitude = t.ite(reading, t.add(product, digit), magnitude);
         }
-        stop(any, empty);
-        value = enc.resize(
-            t.ite(negative, t.sub(t.bv(0, bits), magnitude), magnitude), bits,
-            false);
+        stop(t.lnot(t.eq(pos, start)), empty);
+        Term result = t.ite(negative, t.sub(radix(0), magnitude), magnitude);
+        Term limit = t.bv(APInt::getMaxValue(precision));
+        if (cv == 'd' || cv == 'i') {
+          limit = t.ite(negative, t.bv(APInt::getSignedMinValue(precision)),
+                        t.bv(APInt::getSignedMaxValue(precision)));
+          overflow = t.lor(overflow, t.ugt(magnitude, limit));
+        }
+        value = enc.resize(t.ite(overflow, limit, result), bits, false);
       }
       if (suppressed)
         continue;
