@@ -140,7 +140,11 @@ struct InputProbe {
   };
   struct Leak {
     Input input;
+    // For the residual walk exclude [input.second, last] instead of
+    // substituting a singleton. Both endpoints are unsigned.
+    llvm::ConstantInt *last = nullptr;
     bool consumed = false;
+    enum { Unchecked, Prefix, Complete } coverage = Unchecked;
   };
   struct Model {
     llvm::ArrayRef<llvm::APInt> bits;
