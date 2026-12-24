@@ -1,9 +1,17 @@
 # Objects in the lower half of the address space
 
-Contracts of Rust's pointer arithmetic compute with addresses as signed
-integers: `(self as isize).checked_add(offset)` is an overflow for an object
-that spans 2^63. Vereda may place an object there, so harnesses fail that a
-real program cannot make fail.
+The verify-rust-std project adds contracts to the pointer functions of Rust's
+standard library. Those of `add`, `sub`, `offset` and their relatives compute
+with addresses as signed integers: `(self as isize).checked_add(offset)` is an
+overflow for an object that spans 2^63. Vereda may place an object there, so
+harnesses fail that a program on the usual platforms cannot make fail.
+
+This is not a pattern of Rust itself. The standard library's own debug check
+in `add` uses the unsigned address, and the documented rule asks only that an
+object does not wrap around the end of the address space. A text search of the
+library of nightly 2026-11-23, without the CPU intrinsics, and of 110 other
+crates found no checked signed arithmetic on an address. So the flag is for
+these harnesses and stays off for other Rust programs.
 
 `--user-addresses` asks that every object lies in the lower half of a 64-bit
 address space. It is off by default and does nothing on a 32-bit target, where
@@ -37,10 +45,23 @@ The bound is now set before the first global is placed, so it covers globals.
 ## Gain
 
 Alone the flag proves no more harnesses: of 54 sampled from the Rust standard
-library, 11 pass with it and the same 11 without it. The harnesses it is meant
-for also need the queries of `__VERIFIER_is_allocated` and its companions. In
-an earlier build that had those queries and the inbounds check, 24 of the 54
-passed without the flag and 44 with it. That build still had the fault
-described above, so the 44 needs another run once the queries land.
+library, 11 pass with it and the same 11 without it. The others also need work
+that is not on main yet, among it the queries of `__VERIFIER_is_allocated` and
+its companions. A build with all of it, run with 120 s and 8 GB per harness,
+gives:
+
+| Without the flag | With the flag | Harnesses |
+| --- | --- | ---: |
+| pass | pass | 27 |
+| fail | pass | 14 |
+| out of time or memory | pass | 12 |
+| out of time | out of time | 1 |
+
+None gets worse. Four of the 12 ran again without the flag for up to 900 s:
+three failed on a contract's assertion and one ran out of memory. So at least
+17 of the 26 gained harnesses fail without the assumption.
+
+A narrower rule, that no object reaches or crosses 2^63 but may lie wholly
+above it, passes 17 of the 26 and runs out of time on nine. It is not adopted.
 
 Follow-up issues: none
