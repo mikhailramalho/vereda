@@ -14179,6 +14179,18 @@ private:
     Function *callee = ir::calledFunction(c);
     if (!callee)
       throw Unsupported("indirect call at " + ir::location(c).display());
+    StringRef name = ir::libraryName(*callee);
+    // The formatter can merge several strings before parsing a conversion.
+    // Its fallback may then have a symbolic but impossible guard. Check it
+    // before the callback refusal, which also sees this marker as external.
+    if (callee->isDeclaration() && name == "__vereda_format_unsupported") {
+      // In an inductive step the parser can start with arbitrary storage.
+      // Keep its cheap refusal so the driver can retry without retaining
+      // a large speculative parser walk.
+      if (!opts.induction && unreachable(guard))
+        return t.boolean(false);
+      throw Unsupported("unmodelled buffered formatting conversion");
+    }
     if (opts.refuseCallbacks && !t.isFalse(guard) && analysis::mayCallBack(c))
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) + " at " +
                         ir::location(c).display() +
@@ -14192,7 +14204,6 @@ private:
          })))
       throw Unsupported("call to " + llvm::demangle(callee->getName().str()) +
                         " with a mismatched signature at " + ir::location(c).display());
-    StringRef name = ir::libraryName(*callee);
     // A spelling alone does not give a program-defined function library
     // semantics. Keep this gate shared by threaded dispatch and its prefix.
     const bool library = ir::hasLibrarySemantics(*callee);
@@ -14759,8 +14770,6 @@ private:
                 "pclose of a stream popen did not open", "");
       return t.boolean(false);
     }
-    if (name == "__vereda_format_unsupported")
-      throw Unsupported("unmodelled buffered formatting conversion");
     if (name == "__vereda_unsupported_lock")
       throw Unsupported("invalid or unsupported inline asm LOCK prefix at " +
                         ir::location(c).display());
