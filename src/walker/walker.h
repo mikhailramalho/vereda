@@ -272,6 +272,7 @@ struct Options {
   // An exhausted induction graph cannot justify a proof or a deeper retry.
   std::string *inductionStorageStop = nullptr;
   ModuleCache *moduleCache = nullptr;
+  bool userAddresses = false; // objects lie in the lower half of the address space
 };
 
 // Shared by sequential walks of one immutable IR module. Clear before

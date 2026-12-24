@@ -130,6 +130,12 @@ static cl::opt<bool> ubCountZeroCheck(
 static cl::opt<bool> ubFloatCastOverflowCheck(
     "ub-float-cast-overflow-check",
     cl::desc("Check out-of-range floating-point to integer conversions"), cl::cat(veredaOptions));
+static cl::opt<bool> userAddresses(
+    "user-addresses",
+    cl::desc("On a 64-bit target, assume every object lies in the lower half of the address "
+             "space, as Linux user programs' do on x86-64 and AArch64; can hide failures at "
+             "higher addresses"),
+    cl::cat(veredaOptions));
 static cl::opt<bool> ubAlignmentCheck(
     "ub-alignment-check", cl::desc("Check alignment of typed memory accesses"), cl::cat(veredaOptions));
 static cl::opt<bool> ubUninitCheck(
@@ -625,6 +631,7 @@ static std::unique_ptr<BMCState> witnessPrefix(Function &fn) {
     options.unwind = 1;
     options.property = Property::UnreachCall;
     options.forceMallocSuccess = forceMallocSuccess;
+    options.userAddresses = userAddresses;
     options.showIterations = false;
     options.pragmaBounds = false;
     options.summarise = false;
@@ -1045,6 +1052,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       opts.inductionStorageStop = &inductionStorageStop;
       opts.property = property;
       opts.forceMallocSuccess = forceMallocSuccess;
+      opts.userAddresses = userAddresses;
       opts.showIterations = false;
       opts.summarise = !noSummarizeArrayLoops;
       opts.pointerCheck = ubPointerCheck;
@@ -1712,6 +1720,7 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
   opts.unwindingAssertions = false;
   opts.forceMallocSuccess = forceMallocSuccess;
+  opts.userAddresses = userAddresses;
   opts.property = Property::UnreachCall;
   opts.pointerCheck = ubPointerCheck;
   opts.vlaSizeCheck = vlaSizeCheck;
@@ -1860,6 +1869,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                                      checkUninit,
                                      boundedUnrollLimit(bound),
                                      loopBounds};
+    walkOpts.userAddresses = userAddresses;
     if (allowReductions && candidates && incrementalBMC && !multiProperty && !threaded &&
         !inputProbe && !sequentialThreadPrefix && !dumpSMTOnly && !dumpSMTToo &&
         property == Property::UnreachCall && !kInductionParallel)
