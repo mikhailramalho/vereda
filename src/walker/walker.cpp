@@ -10,6 +10,7 @@
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
+#include "analysis/termination.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -14176,6 +14177,10 @@ private:
     Function *callee = ir::calledFunction(c);
     if (!callee)
       throw Unsupported("indirect call at " + ir::location(c).display());
+    if (opts.refuseCallbacks && !t.isFalse(guard) && analysis::mayCallBack(c))
+      throw Unsupported("call to " + llvm::demangle(callee->getName().str()) + " at " +
+                        ir::location(c).display() +
+                        ", which may call a function whose address is taken");
     // ir converts supported argument and result types. An incomplete call
     // keeps its absent formals for enter() to bind to fresh values.
     if (!callee->isDeclaration() &&
@@ -17313,6 +17318,12 @@ private:
     if (returning && ends)
       return capture({}, {});
     std::vector<Term> roots;
+    // Only a normal call return leaves a caller that can convert the
+    // address back. Test the live tag here, since loads may add addresses
+    // after the function's root candidates have been cached.
+    auto addressWords = [&](const Value *v) {
+      return !ends && !threads && !v->getType()->isPointerTy() && addresses().contains(v);
+    };
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       if (const Value *v = ret->getReturnValue()) {
         const DIType *type = nullptr;
@@ -17321,7 +17332,7 @@ private:
           if (!types.empty())
             type = types[0];
         }
-        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type));
+        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type, addressWords(v)));
       }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
@@ -17409,9 +17420,12 @@ private:
         if (!precise.lookup(variable) || active.coarseRoots.contains(variable))
           named.insert(v);
       // A value not bound yet (such as the result of a call still running)
-      // holds nothing; a struct's roots are its pointer fields.
-      for (const Value *v : values.pointers) {
+      // holds nothing. Address-derived integers must be live across the call.
+      for (auto [v, pointer] : values.registers) {
         Type *ty = v->getType();
+        bool integer = addressWords(v);
+        if (!integer && !pointer)
+          continue;
         Term p = enc.bound(v);
         if (!p || ((suspended || !named.count(v)) && !usedAfter(*v)))
           continue;
@@ -17428,8 +17442,8 @@ private:
         }
         if (ty->isPointerTy())
           roots.push_back(p);
-        else if (ty->isStructTy())
-          append_range(roots, mem.valueRoots(p, ty));
+        else if (ty->isStructTy() || integer)
+          append_range(roots, mem.valueRoots(p, ty, nullptr, integer));
         else if (!opts.induction)
           return t.boolean(false);
       }
@@ -17440,7 +17454,7 @@ private:
   // A function's values that can hold a pointer, in order, and the ones its
   // debug root records name, each with its variable.
   struct RootValues {
-    std::vector<const Value *> pointers;
+    std::vector<std::pair<const Value *, bool>> registers; // value, contains pointers
     DenseSet<ir::DebugRootVariable> loopAssigned;
     std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
   };
@@ -17450,9 +17464,16 @@ private:
     auto [it, inserted] = rootValueCache.try_emplace(&f);
     if (inserted) {
       RootValues &values = it->second;
+      auto candidate = [&](const Value &v) {
+        Type *ty = v.getType();
+        bool pointer = hasPointer(ty);
+        if (pointer || ty->isStructTy() ||
+            (ty->isIntegerTy() && ty->getIntegerBitWidth() >= mem.pointerBits() &&
+             couldBeAddress(&v)))
+          values.registers.emplace_back(&v, pointer);
+      };
       for (const Argument &a : f.args())
-        if (hasPointer(a.getType()))
-          values.pointers.push_back(&a);
+        candidate(a);
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
@@ -17462,8 +17483,7 @@ private:
               if (hasPointer(v->getType()))
                 values.named.push_back({r->variable, v});
           }
-        if (hasPointer(i.getType()))
-          values.pointers.push_back(&i);
+        candidate(i);
       }
     }
     return it->second;

@@ -273,6 +273,9 @@ struct Options {
   std::string *inductionStorageStop = nullptr;
   ModuleCache *moduleCache = nullptr;
   bool userAddresses = false; // objects lie in the lower half of the address space
+  // Refuse a reached call that may call back into the program, where a loop
+  // the walk does not see may run forever (analysis::mayCallBack).
+  bool refuseCallbacks = false;
 };
 
 // Shared by sequential walks of one immutable IR module. Clear before

@@ -2345,9 +2345,11 @@ static void pointerSlots(Type *ty, const DIType *debug, const DataLayout &dl,
 // LLVM packs SSA aggregates without memory padding and encodes pointer fields
 // with provenance. Reconstruct only their memory bytes before applying the
 // declared return layout; an ABI integer holding a pointer then counts too.
-std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType) {
+std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType,
+                                     bool addressWords) {
   std::vector<Term> roots;
-  if (!hasRootPointers(type, debugType))
+  bool slots = hasRootPointers(type, debugType);
+  if (!addressWords && !slots)
     return roots;
   DenseMap<uint64_t, Term> bytes, pointers;
   std::function<unsigned(Type *)> width = [&](Type *ty) -> unsigned {
@@ -2388,11 +2390,18 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
       v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
+    if (addressWords && ty->isIntegerTy())
+      for (unsigned lo = 0; lo + ptrBits <= v.width(); lo += ptrBits)
+        roots.push_back(fromAddress(t.extract(v, lo + ptrBits - 1, lo)));
+    if (!slots)
+      return;
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
       bytes[off + i] = t.extract(v, 8 * i + 7, 8 * i);
   };
   unpack(value, type, 0);
+  if (!slots)
+    return roots;
   uint64_t extent = dl.getTypeAllocSize(type);
   pointerSlots(type, debugType, dl, 0, extent, [&](uint64_t off) {
     if (Term p = pointers.lookup(off)) {

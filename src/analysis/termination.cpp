@@ -78,6 +78,12 @@ static bool callsNothing(StringRef name) {
                                  name);
 }
 
+bool mayCallBack(const CallBase &c) {
+  const Function *callee = ir::calledFunction(c);
+  return callee && callee->isDeclaration() && !callee->isIntrinsic() &&
+         !callsNothing(callee->getName()) && !ir::terminationExcludes(c);
+}
+
 // A jump the CFG does not show: a setjmp or longjmp ir did not lower, one it
 // gave up on, a ucontext switch (setcontext resumes after getcontext), or the
 // builtin and coroutine intrinsics.
@@ -696,8 +702,8 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   }
   // On the original walk, show possible re-entry even when an earlier
   // refusal already determines the verdict. Bound output on large modules.
-  if (!countLoops && callbacks && reentrySites < 8 && !callee->isIntrinsic() &&
-      !callsNothing(callee->getName()) && callbackAddressTaken(*c.getFunction())) {
+  if (!countLoops && callbacks && reentrySites < 8 && mayCallBack(c) &&
+      callbackAddressTaken(*c.getFunction())) {
     ++reentrySites;
     util::info() << "Possible callback re-entry into " << demangle(c.getFunction()->getName())
                  << " via " << demangle(callee->getName()) << at << "\n";
@@ -705,12 +711,9 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
   // A bodyless function that does not return blocks, which does not violate
   // termination (sv-benchmarks' properties/termination.md); one that calls
   // back into the program might run a loop of it.
-  if (callbacks && !callee->isIntrinsic() && !callsNothing(callee->getName())) {
-    if (result.unseen.empty())
-      result.callback = true;
-    note(result.unseen, "call to " + demangle(callee->getName()) + at +
-                            ", which may call a function whose address is taken");
-  }
+  if (callbacks && mayCallBack(c))
+    note(result.callback, "call to " + demangle(callee->getName()) + at +
+                              ", which may call a function whose address is taken");
 }
 
 // Require a direct byte GEP. The walker computes offsets at pointer width.
@@ -1204,31 +1207,43 @@ static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &
 }
 
 // A nonlinear expression need not be monotone. Find one counter
-// residue at which the header must exit, even with every other input
-// arbitrary. Powers of two sample each magnitude. Missing an exit only
-// forfeits the proof.
-static bool polynomialExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
+// residue at which this or the following header must exit, leaving
+// every other input arbitrary. Zero and all ones absorb bitwise AND
+// and OR. Powers of two sample each magnitude for arithmetic guards.
+static bool orbitExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
   auto *lhs = cmp.getOperand(0);
+  auto *latch = loop.getLoopLatch();
+  // A header register need not be a counter itself. An infinite run
+  // takes every back edge into the header test, so an update that
+  // forces the next test to fail also rules out an infinite run.
+  if (auto *tested = dyn_cast<PHINode>(lhs); tested && tested->getParent() == loop.getHeader())
+    lhs = tested->getIncomingValueForBlock(latch);
   if (!isa<BinaryOperator>(lhs) || !lhs->getType()->isIntegerTy())
     return false;
-  auto *latch = loop.getLoopLatch();
   const bool sign = ICmpInst::isSigned(pred);
   auto rhs = ConstantRange::fromKnownBits(indexBits(cmp.getOperand(1)), sign);
   auto allowed = ConstantRange::makeAllowedICmpRegion(pred, rhs);
   if (allowed.isFullSet())
     return false;
   for (auto &phi : loop.getHeader()->phis()) {
-    if (phi.getType() != lhs->getType())
-      continue;
-    if (!oddStride(phi, latch))
+    if (!phi.getType()->isIntegerTy() || !oddStride(phi, latch))
       continue;
     unsigned w = phi.getType()->getIntegerBitWidth();
-    for (unsigned i = 0; i <= w; ++i) {
-      APInt point = i == w ? APInt(w, 0) : APInt::getOneBitSet(w, i);
-      auto possible = ConstantRange::fromKnownBits(indexBits(lhs, 0, &phi, &point), sign);
-      if (possible.intersectWith(allowed).isEmptySet())
+    // The counter and its next value both visit every bit pattern.
+    // Fix just one of them and leave all other operands arbitrary.
+    auto forcesExit = [&](const APInt &point) {
+      for (Value *counter : {static_cast<Value *>(&phi), phi.getIncomingValueForBlock(latch)}) {
+        auto bits = indexBits(lhs, 0, counter, &point);
+        if (ConstantRange::fromKnownBits(bits, sign).intersectWith(allowed).isEmptySet())
+          return true;
+      }
+      return false;
+    };
+    if (forcesExit(APInt(w, 0)) || forcesExit(APInt::getAllOnes(w)))
+      return true;
+    for (unsigned i = 0; i < w; ++i)
+      if (forcesExit(APInt::getOneBitSet(w, i)))
         return true;
-    }
   }
   return false;
 }
@@ -1244,7 +1259,7 @@ static bool orbitRank(Loop &l, DominatorTree &dt, Function &entry) {
   if (!cmp)
     return false;
   auto pred = l.contains(br->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
-  if (polynomialExit(l, *cmp, pred))
+  if (orbitExit(l, *cmp, pred))
     return true;
   if (auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1))) {
     auto exit = ConstantRange::makeExactICmpRegion(ICmpInst::getInversePredicate(pred),
@@ -1337,6 +1352,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
   p.countLoops = false;
   p.visit(entry);
   Prover::note(p.result.unbounded, p.result.unseen);
+  Prover::note(p.result.unbounded, p.result.callback);
   if (!p.result.unbounded.empty())
     return p.result;
 
@@ -1347,6 +1363,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     p.countLoops = true;
     p.visit(entry);
     Prover::note(p.result.unbounded, p.result.unseen);
+    Prover::note(p.result.unbounded, p.result.callback);
     return p.result;
   };
   bool hasAssumptions = any_of(p.visited, [](const auto &item) {
@@ -1445,6 +1462,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       raw.verifierOrigin = loopOrigin;
       raw.visit(*cast<Function>(map.lookup(main)), true);
       Prover::note(raw.result.unbounded, raw.result.unseen);
+      Prover::note(raw.result.unbounded, raw.result.callback);
       if (raw.result.unbounded.empty())
         return raw.result;
     }
@@ -1465,6 +1483,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
       raw.verifierOrigin = origin;
       raw.visit(*main, true);
       Prover::note(raw.result.unbounded, raw.result.unseen);
+      Prover::note(raw.result.unbounded, raw.result.callback);
       if (raw.result.unbounded.empty())
         return raw.result;
     }
@@ -1494,6 +1513,7 @@ Termination termination(Function &entry, function_ref<bool(Loop &, DominatorTree
     return counted();
   }
   Prover::note(p.result.unbounded, p.result.unseen);
+  Prover::note(p.result.unbounded, p.result.callback);
   return p.result;
 }
 
