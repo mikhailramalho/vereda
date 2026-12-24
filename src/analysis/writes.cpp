@@ -437,6 +437,96 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stackrestore");
 }
 
+// Require a successful allocation on every path to a store. In particular,
+// an unchecked store through null plus an offset is not a fresh write.
+static bool afterSuccess(const CallBase &site, const StoreInst &store,
+                         const DominatorTree &dt) {
+  for (auto *user : site.users()) {
+    auto *cmp = dyn_cast<ICmpInst>(user);
+    if (!cmp || !cmp->isEquality() || !isa<ConstantPointerNull>(cmp->getOperand(1)))
+      continue;
+    for (auto *u : cmp->users()) {
+      auto *br = dyn_cast<CondBrInst>(u);
+      if (!br || br->getCondition() != cmp)
+        continue;
+      unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0;
+      BasicBlockEdge edge(br->getParent(), br->getSuccessor(success));
+      if (br->getSuccessor(0) != br->getSuccessor(1) && dt.dominates(edge, store.getParent()))
+        return true;
+    }
+  }
+  return false;
+}
+
+SmallVector<const Value *, 4>
+generationValues(const Loop &loop, const DominatorTree &dt, const LoadInst &load,
+                 const SmallPtrSetImpl<const CallBase *> &sites, uint64_t extent, uint64_t field) {
+  const DataLayout &dl = load.getDataLayout();
+  uint64_t bytes = dl.getTypeStoreSize(load.getType()).getFixedValue();
+  if (field > extent || bytes > extent - field)
+    return {};
+  SmallPtrSet<const CallBase *, 4> initialized;
+  SmallSetVector<const Value *, 4> values;
+  // No release, unknown effect or write to an older object is allowed.
+  // Every write must target a fresh allocation from this same iteration.
+  for (auto *bb : loop.blocks())
+    for (const Instruction &i : *bb) {
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        auto *f = call->getCalledFunction();
+        if (!f || !f->isDeclaration() || call->hasOperandBundles() ||
+            !writesNothing(f->getName(), call->arg_size()) || f->getName() == "free" ||
+            f->getName().starts_with("llvm.lifetime"))
+          return {};
+        continue;
+      }
+      if (!i.mayWriteToMemory())
+        continue;
+      auto *store = dyn_cast<StoreInst>(&i);
+      if (!store || !store->isSimple() || store->getPointerAddressSpace())
+        return {};
+      APInt at(dl.getIndexSizeInBits(0), 0);
+      auto *site = dyn_cast<CallBase>(
+          store->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, at, true));
+      if (!site || !sites.contains(site) || !afterSuccess(*site, *store, dt))
+        return {};
+      auto *value = store->getValueOperand();
+      auto size = dl.getTypeStoreSize(value->getType());
+      if (size.isScalable() || at.ugt(extent) || size.getFixedValue() > extent - at.getZExtValue())
+        return {};
+      if (at.getZExtValue() + size.getFixedValue() <= field ||
+          field + bytes <= at.getZExtValue())
+        continue;
+      if (at != field || value->getType() != load.getType())
+        return {};
+      // Record every overlapping write. Even a conditional overwrite
+      // after initialization contributes all of its possible values.
+      SmallVector<const Value *, 4> pending{value};
+      SmallPtrSet<const Value *, 4> seen;
+      while (!pending.empty()) {
+        const Value *v = pending.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (auto *sel = dyn_cast<SelectInst>(v)) {
+          pending.push_back(sel->getTrueValue());
+          pending.push_back(sel->getFalseValue());
+        } else if (isa<ConstantInt, Argument>(v))
+          values.insert(v);
+        else
+          return {};
+      }
+      // All paths from this call to the header value begin with a
+      // PHI or select. Check the incoming edge, since allocation failure
+      // may bypass the store and forward the old pointer instead.
+      if (llvm::all_of(site->uses(), [&](const Use &u) {
+            return !isa<PHINode, SelectInst>(u.getUser()) || dt.dominates(store, u);
+          }))
+        initialized.insert(site);
+    }
+  if (initialized.size() != sites.size())
+    return {};
+  return {values.begin(), values.end()};
+}
+
 namespace {
 
 // Collect every operand whose provenance a modeled scalar can carry.

@@ -12932,7 +12932,8 @@ private:
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
   std::optional<std::pair<uint64_t, uint64_t>>
-  historicalExtent(const Value *p, const Loop *local = nullptr) {
+  historicalExtent(const Value *p, const Loop *local = nullptr,
+                   SmallPtrSetImpl<const CallBase *> *sites = nullptr) {
     unsigned bits = mem.pointerBits();
     APInt offset(bits, 0);
     const Value *base = p->stripAndAccumulateConstantOffsets(mem.layout(), offset, true);
@@ -12975,11 +12976,49 @@ private:
       }
       if (size && *size != extent.getZExtValue())
         return std::nullopt;
+      if (sites)
+        sites->insert(call);
       size = extent.getZExtValue();
     }
     if (!size)
       return std::nullopt;
     return std::make_pair(*size, offset.getZExtValue());
+  }
+
+  // Prove a field invariant simultaneously for all the generations a
+  // header PHI can name. The only external input is null. A backedge
+  // can retain any old selection or introduce a fresh object. Every
+  // such object must have been initialized before it can be carried.
+  Term generationFieldConstraint(LoadInst &load, Term value) {
+    if (!inductionLoop || !inductionLoop->contains(&load) || innerInvocation(inductionLoop) ||
+        !inductionLoop->isInnermost() || !load.isSimple() || !load.getType()->isIntegerTy() ||
+        !scalarHistoryProperty() || threads || opts.sequentialThreadPrefix)
+      return {};
+    APInt offset(mem.pointerBits(), 0);
+    auto *phi = dyn_cast<PHINode>(load.getPointerOperand()->stripAndAccumulateConstantOffsets(
+        mem.layout(), offset, true));
+    if (!phi || phi->getParent() != inductionLoop->getHeader())
+      return {};
+    SmallPtrSet<const CallBase *, 4> sites;
+    auto extent = historicalExtent(load.getPointerOperand(), inductionLoop, &sites);
+    if (!extent)
+      return {};
+    auto &fi = info(*load.getFunction());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    if (effects.releases() || effects.external || effects.implicitWrites ||
+        !effects.stackSites.empty())
+      return {};
+    auto values = analysis::generationValues(*inductionLoop, fi.dt, load, sites,
+                                             extent->first, extent->second);
+    if (values.empty())
+      return {};
+    // Constrain the observation we already have. A historical read
+    // stays independent, while a concrete store can still determine
+    // the exact value and its relation to other SSA values.
+    Term allowed = mem.equal(enc.value(phi), mem.null());
+    for (auto *v : values)
+      allowed = t.lor(allowed, t.eq(value, enc.value(v)));
+    return allowed;
   }
 
   // The header receives null on entry and a fresh allocation or null on
@@ -17569,6 +17608,11 @@ private:
         rankReads.emplace_back(p, l->getType());
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
       value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
+      if (opts.induction && mem.hasHistory())
+        if (Term allowed = generationFieldConstraint(*l, value)) {
+          guard = t.land(guard, allowed);
+          mem.setContext(guard);
+        }
       enc.bind(l, value);
       return true;
     }
