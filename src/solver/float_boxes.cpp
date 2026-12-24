@@ -194,6 +194,9 @@ struct Formula {
   std::vector<char> matters; // by node, for openInputs
   std::vector<char> changed; // by node, for possible; never set for a constant
   bool current = false;      // values are those of some box of this query
+  bool floating = false;     // the query has a floating-point value
+  // Comparing two equal numbers has either result: wanted, and in the values.
+  bool loose = false, wasLoose = false;
   // What the last box leaves open: the conditions without a value, and the
   // exponents that the results still range over.
   std::pair<size_t, size_t> unsettled;
@@ -668,6 +671,7 @@ struct Formula {
       if (b.kind != Value::FP) return top(n);
       bool nan = a.nan || b.nan;
       if (!a.number || !b.number) return Value::boolean(false, true);
+      if (loose && a.exact && b.exact && *a.lo == *b.lo) return Value::boolean(true, true);
       auto less = [&](const Value &x, const Value &y) {
         return Value::boolean(*x.lo < *y.hi, nan || *x.hi >= *y.lo);
       };
@@ -886,6 +890,9 @@ struct Formula {
     inputs.clear();
     cone(roots, live, inputs);
     current = false;
+    floating = false;
+    for (const auto *part : {&live, &inputs})
+      for (unsigned i : *part) floating |= bitwuzla_term_is_fp(nodes[i].term);
   }
 
   // Whether the roots can all hold in the box; certain when they must. The
@@ -903,18 +910,34 @@ struct Formula {
     };
     for (size_t i = 0; i < inputs.size(); ++i)
       set(inputs[i], box[i]);
+    auto compares = [](BitwuzlaKind k) {
+      return k == BITWUZLA_KIND_FP_LT || k == BITWUZLA_KIND_FP_LEQ || k == BITWUZLA_KIND_FP_GT ||
+             k == BITWUZLA_KIND_FP_GEQ || k == BITWUZLA_KIND_FP_EQUAL;
+    };
     for (unsigned i : live)
-      if (!current || llvm::any_of(nodes[i].kids, [&](unsigned k) { return changed[k]; }))
+      if (!current || (loose != wasLoose && compares(nodes[i].kind)) ||
+          llvm::any_of(nodes[i].kids, [&](unsigned k) { return changed[k]; }))
         set(i, evaluate(nodes[i]));
       else
         changed[i] = false;
     current = true;
+    wasLoose = loose;
     certain = true;
     for (unsigned r : roots) {
       if (!values[r].canTrue) return false;
       certain &= !values[r].canFalse;
     }
     return true;
+  }
+
+  // Whether the roots fail at a point only because two numbers compared there
+  // are equal, as y > 1 does where y is 1.
+  bool touches(ArrayRef<Value> point) {
+    bool certain;
+    loose = true;
+    bool result = possible(point, certain);
+    loose = false;
+    return result;
   }
 };
 
@@ -925,7 +948,11 @@ struct Formula {
 // does. One that leaves two boxes does if together they leave less open than
 // the whole, so there are at most as many of those as conditions and exponents
 // open at first. When branching, it is enough that each half leaves less open.
-// The number of boxes can then be exponential in that count.
+// The number of boxes can then be exponential in that count. Around a point
+// that fails only by a tie, no range has room to spare, and boxes would shrink
+// almost to single values, so branching stops there.
+// A query without floating-point values is only evaluated, never split: the
+// solver decides it well, and it can have thousands of inputs.
 static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
   out.inputs = std::max<unsigned>(out.inputs, f.inputs.size());
   out.nodes += f.live.size();
@@ -956,8 +983,10 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     for (auto &v : point)
       v = middle(v);
     bool holds = f.possible(point, certain);
-    if (holds || order.empty())
+    if (holds || order.empty() || !f.floating)
       return holds && certain ? BoxResult::Reached : BoxResult::Open;
+    if (branch && f.touches(point))
+      return BoxResult::Open;
     enum { None, Exponents, Conditions } best = None;
     SmallVector<Open> next;
     for (size_t at : order) {
