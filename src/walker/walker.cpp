@@ -37,6 +37,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/CaptureTracking.h>
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/PostDominators.h>
@@ -71,7 +72,7 @@ Constant *InputProbe::next(CallBase &call) {
   if (auto *leak = std::get_if<Leak>(&policy)) {
     // Fix only the first occurrence of this site, leaving other calls
     // (including stand-ins for uninitialised memory) symbolic.
-    if (leak->consumed || leak->input.first != &call)
+    if (leak->last || leak->consumed || leak->input.first != &call)
       return nullptr;
     leak->consumed = true;
     return leak->input.second;
@@ -2093,6 +2094,61 @@ public:
     }
   }
 
+  // Identify stack objects whose only writers are the entry thread's
+  // initializers. Follow the address through ordinary helpers and through
+  // pthread_create, but do not allow a store or an escape through a callee.
+  bool publishedConstant(const AllocaInst &a) {
+    if (a.getFunction() != threadMain || !a.isStaticAlloca() ||
+        statics.observation->intToPtr)
+      return false;
+    SmallVector<const Value *, 16> work{&a};
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const StoreInst *, 8> stores;
+    SmallVector<const CallBase *, 4> creates;
+    while (!work.empty()) {
+      auto *v = work.pop_back_val();
+      if (!seen.insert(v).second) continue;
+      for (const Use &use : v->uses()) {
+        const User *u = use.getUser();
+        if (isa<LoadInst>(u)) continue;
+        if (isa<GetElementPtrInst, BitCastInst>(u)) {
+          work.push_back(u);
+          continue;
+        }
+        if (auto *store = dyn_cast<StoreInst>(u)) {
+          if (use.getOperandNo() != StoreInst::getPointerOperandIndex() ||
+              getUnderlyingObject(store->getPointerOperand()) != &a)
+            return false;
+          stores.push_back(store);
+          continue;
+        }
+        auto *call = dyn_cast<CallBase>(u);
+        auto *fn = call ? ir::calledFunction(*call) : nullptr;
+        if (call && marksOnly(call)) continue;
+        if (!fn || !call->isArgOperand(&use)) return false;
+        unsigned index = call->getArgOperandNo(&use);
+        if (fn->isDeclaration() && fn->getName() == "pthread_create") {
+          if (index != 3 || call->getFunction() != threadMain) return false;
+          creates.push_back(call);
+          fn = dyn_cast<Function>(call->getArgOperand(2)->stripPointerCasts());
+          index = 0;
+        }
+        if (!fn || fn->isDeclaration() || index >= fn->arg_size() ||
+            !fn->getArg(index)->getType()->isPointerTy())
+          return false;
+        work.push_back(fn->getArg(index));
+      }
+    }
+    if (creates.empty() || stores.empty()) return false;
+    for (auto *create : creates)
+      for (auto *store : stores)
+        if (isPotentiallyReachable(create, store)) return false;
+    return true;
+  }
+
+  DenseSet<const void *> publishedObjects;
+  DenseMap<const void *, size_t> publishedBytes;
+
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
                     Term guard, memory::State &st) {
     if (!ty->isIntegerTy() && !ty->isFloatingPointTy() && !ty->isPointerTy())
@@ -2127,6 +2183,36 @@ public:
       // write. A copied provenance override differs from temporary's bytes.
       temporary.scForwardable = st.scForwardable;
     }
+    // Remember the last ledger write per byte before any spawn. A symbolic
+    // offset could overwrite any such byte. Keep an ordinary SC read unless
+    // every byte, including its provenance, has a definitely executed writer.
+    // A worker cannot execute without its create, even after a guard merge.
+    bool fixed = !publishedObjects.empty() && publishedObjects.contains(mem.object(p).id());
+    if (fixed && (!t.constant(mem.offset(p)) || (write && !workers.empty()))) {
+      if (write) publishedObjects.erase(mem.object(p).id());
+      fixed = false;
+    }
+    bool forwarded = fixed && !write && !workers.empty() && isa<LoadInst>(i);
+    Term previousStore;
+    if (forwarded)
+      for (uint64_t b = 0; b < n; ++b) {
+        Term addr = mem.advance(p, t.bv(b, mem.pointerBits()));
+        auto found = publishedBytes.find(addr.id());
+        if (found == publishedBytes.end()) {
+          forwarded = false;
+          break;
+        }
+        const auto &store = events.events[found->second];
+        if (store.guard != previousStore &&
+            !(trace.thread && t.entails(workers[trace.thread - 1].guard, store.guard)) &&
+            !t.entails(guard, store.guard) && !threadProves(guard, store.guard)) {
+          forwarded = false;
+          break;
+        }
+        previousStore = store.guard;
+        bytes[b] = {t.extract(store.value, 7, 0),
+                    t.extract(store.value, store.value.width() - 1, 8)};
+      }
     threadMemoryEvents.clear();
     const Value *site = nullptr;
     if (!eventRegionsUnknown) {
@@ -2147,7 +2233,7 @@ public:
       // Keep the ledger's byte symbols for fragments. Equating them here
       // lets admission use the known data and provenance without expanding
       // each byte inside the read-from choices. The load uses the shadow.
-      Term v = write || (prefix && !fragment)
+      Term v = write || forwarded || (prefix && !fragment)
           ? t.concat(bytes[b].prov, bytes[b].data)
           : enc.fresh(IntegerType::get(i.getContext(), mem.object(p).width() + 8), "sc_byte");
       if (fragment)
@@ -2157,6 +2243,7 @@ public:
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
       e.memory = true;
+      if (fixed && write && workers.empty()) publishedBytes[e.object.id()] = index;
       if (site) eventSites.emplace_back(events.events.size(), site);
       events.events.push_back(e);
       threadMemoryEvents.push_back(index);
@@ -2169,6 +2256,7 @@ public:
     if (prefix) return mem.load(st, p, ty);
     mem.eventBytes(temporary, p, std::move(bytes));
     Term decoded = mem.load(temporary, p, ty);
+    if (forwarded) return decoded;
     if (ty->isPointerTy()) {
       // Name the decoded object/offset pointer once. Later address calculations
       // need not repeatedly expand the byte provenance/address decoder.
@@ -4219,27 +4307,42 @@ public:
       checkDeadlock();
     if (opts.dataRaceCheck)
       checkDataRaces();
-    auto rejectInvalid = [&](Term invalid, const char *reason = nullptr) {
+    // A proof needs all schedules. A counterexample needs one prefix
+    // satisfying every admission obligation in the same SC model. After the
+    // first unproved obligation, constrain it and each remaining one. Earlier
+    // obligations already hold for every schedule in the unrestricted ledger.
+    const char *failure = nullptr;
+    auto admit = [&](Term invalid, const char *reason) {
       if (t.isFalse(invalid)) return;
-      if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
-        throw Unsupported(reason ? reason : "invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+      if (!failure) {
+        auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)}));
+        if (result == camada::CheckResult::UNSAT)
+          return;
+        if (!opts.partialSchedule || coverage != concurrency::ScheduleCoverage::Complete ||
+            result != camada::CheckResult::SAT)
+          throw Unsupported(reason);
+        failure = reason;
+      }
+      t.addConstraint(t.lnot(invalid));
     };
     // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
     // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
     for (Term condition : llvm::reverse(pointerInvalid))
-      rejectInvalid(condition, "invalid shared pointer escape");
+      admit(condition, "invalid shared pointer escape");
     for (Term condition : llvm::reverse(heapInvalid))
-      rejectInvalid(condition, "invalid shared heap access");
+      admit(condition, "invalid shared heap access");
     for (Term condition : llvm::reverse(handleInvalid))
-      rejectInvalid(condition, "invalid pthread handle storage");
+      admit(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
-      rejectInvalid(condition, "invalid synchronization, shared storage or initialization");
+      admit(condition, "invalid synchronization, shared storage or initialization");
     for (Term condition : atomicInvalid)
-      rejectInvalid(condition, "invalid atomic end or thread exit inside an atomic section");
+      admit(condition, "invalid atomic end or thread exit inside an atomic section");
+    if (failure)
+      *opts.partialSchedule = failure;
     if (opts.allSchedules)
-      *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
+      *opts.allSchedules = !failure && coverage == concurrency::ScheduleCoverage::Complete;
   }
 
   // The arrivals already captured their roots and graph predicates. Build
@@ -14887,7 +14990,11 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      if (auto *fixed = opts.inputProbe ? opts.inputProbe->next(c) : nullptr)
+      auto *part = opts.inputProbe ? std::get_if<InputProbe::Leak>(&opts.inputProbe->policy) : nullptr;
+      // Heap alternatives refer to the entry activation. A recursive call
+      // may visit the same instruction first, with an independent input.
+      bool eligible = !part || (stack.size() == 1 && !summary);
+      if (auto *fixed = opts.inputProbe && eligible ? opts.inputProbe->next(c) : nullptr)
         v = enc.value(fixed);
       else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
@@ -14912,6 +15019,15 @@ private:
             call && !llvm::is_contained(opts.cleanupInputs->sites, call))
           opts.cleanupInputs->sites.push_back(call);
       enc.bind(&c, v);
+      // All values in the interval have separate, complete proofs. Keep
+      // the original guard on paths that never visit the input.
+      if (part && eligible && part->last && !part->consumed && part->input.first == &c) {
+        part->consumed = true;
+        Term lo = enc.value(part->input.second), hi = enc.value(part->last);
+        Term outside = t.ult(t.sub(hi, lo), t.sub(v, lo));
+        enc.learn(outside, enc.facts);
+        guard = t.land(guard, outside);
+      }
       // For the witness, which reads the value's type from the callee: not
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
@@ -17781,6 +17897,8 @@ private:
                           memory::Memory::Kind::Stack, &st);
     if (threads || mutexOnly) collectSyncFields(a.getAllocatedType(), p);
     if (threads && sharedSites.contains(&a)) {
+      if (workers.empty() && publishedConstant(a))
+        publishedObjects.insert(mem.object(p).id());
       stackIndex.add(mem.object(p), t.constant(mem.object(p)) != nullptr);
       sharedStack.push_back({p, guard, trace.clock, trace.thread, {}});
       mem.markGarbage(threadInitial, p);

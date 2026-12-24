@@ -140,7 +140,11 @@ struct InputProbe {
   };
   struct Leak {
     Input input;
+    // For the residual walk exclude [input.second, last] instead of
+    // substituting a singleton. Both endpoints are unsigned.
+    llvm::ConstantInt *last = nullptr;
     bool consumed = false;
+    enum { Unchecked, Prefix, Complete } coverage = Unchecked;
   };
   struct Model {
     llvm::ArrayRef<llvm::APInt> bits;
@@ -264,6 +268,9 @@ struct Options {
   std::function<unsigned(unsigned)> nextBound;
   // Set only after the schedule encoding and semantic admission checks finish.
   bool *allSchedules = nullptr;
+  // Permit a counterexample-only search after an admission failure. A
+  // nonempty reason means the driver must discard any other result.
+  std::string *partialSchedule = nullptr;
   bool deadlockCheck = false;
   bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
