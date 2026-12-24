@@ -13779,12 +13779,7 @@ private:
     if (exits) {
       info.kind = RustCallInfo::Kind::Exit;
     } else {
-      bool explicitPanic = symbol.starts_with("core::panicking::panic") ||
-                           symbol.starts_with("core::panicking::assert_failed") ||
-                           symbol.starts_with("std::panicking::begin_panic") ||
-                           symbol.starts_with("std::panicking::rust_panic_with_hook") ||
-                           symbol == "std::panicking::panic" ||
-                           symbol.starts_with("std::panicking::panic::");
+      bool explicitPanic = ir::rustPanic(symbol);
       bool overflow = symbol.contains("overflow");
       bool bounds = symbol.contains("bounds_check") ||
                     (symbol.contains("index") && symbol.contains("fail")) ||

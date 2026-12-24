@@ -7192,6 +7192,15 @@ static void renameRustShims(Module &m) {
   }
 }
 
+// The formatting code behind a panic would otherwise stay in the module, each
+// of its functions and tables an object an address may name.
+static void dropPanicBodies(Module &m) {
+  for (Function &f : m)
+    if (!f.isDeclaration() && (f.getName().starts_with("_R") || f.getName().starts_with("_ZN")) &&
+        rustPanic(llvm::demangle(f.getName())))
+      f.deleteBody();
+}
+
 bool runsAtLoad(const GlobalValue &g) {
   StringRef s = isa<GlobalObject>(g) ? cast<GlobalObject>(g).getSection() : "";
   return isa<GlobalIFunc>(g) || g.getName() == "llvm.global_ctors" ||
@@ -8426,6 +8435,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         }
       }
     }
+  dropPanicBodies(*module);
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   if (derefCheck && compiledByClang(*module))

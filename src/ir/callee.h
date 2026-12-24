@@ -38,6 +38,16 @@ inline bool threadByteModel(llvm::StringRef name) {
       .Default(false);
 }
 
+// Whether symbol, a demangled name, is one of Rust's panic entry points: a call
+// to it fails and ends the path, so its body is never walked.
+inline bool rustPanic(llvm::StringRef symbol) {
+  return symbol.starts_with("core::panicking::panic") ||
+         symbol.starts_with("core::panicking::assert_failed") ||
+         symbol.starts_with("std::panicking::begin_panic") ||
+         symbol.starts_with("std::panicking::rust_panic_with_hook") ||
+         symbol == "std::panicking::panic" || symbol.starts_with("std::panicking::panic::");
+}
+
 // Old-style declarations and calls across modules can disagree on their
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
