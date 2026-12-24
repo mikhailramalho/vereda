@@ -7967,6 +7967,18 @@ static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext 
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
   }
+  // A direct function alias denotes the same address, including in
+  // constant expressions and static function tables. Resolve it before
+  // collecting call targets or deciding which functions escape.
+  for (GlobalAlias &alias : make_early_inc_range(module->aliases())) {
+    auto *target = dyn_cast_or_null<Function>(alias.getAliasee());
+    if (!target || alias.isInterposable() || target->isInterposable() ||
+        target->isDeclarationForLinker() || alias.getAddressSpace() != target->getAddressSpace() ||
+        alias.getValueType() != target->getFunctionType())
+      continue;
+    alias.replaceAllUsesWith(target);
+    alias.eraseFromParent();
+  }
   return module;
 }
 
