@@ -619,6 +619,9 @@ public:
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Where p points into an object outOfBounds checks.
   encode::Term checked(encode::Term p);
+  // Where p is not null and the object it points into is unknown: outside the
+  // program, a literal address, or garbage.
+  encode::Term objectUnknown(encode::Term p);
   // Where p points into memory of unknown extent, whose accesses outOfBounds
   // accepts: outside the program, a declared object with no size, or the
   // storage of a library model.

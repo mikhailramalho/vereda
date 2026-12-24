@@ -7,7 +7,7 @@ functions now do:
 | function | value |
 |---|---|
 | `__VERIFIER_is_allocated(p, n)` | whether `n` bytes at `p` lie in one live object |
-| `__VERIFIER_pointer_object(p)` | the number of the object `p` names, 0 for null and for an address in no object |
+| `__VERIFIER_pointer_object(p)` | the number of the object `p` names, 0 for null |
 | `__VERIFIER_pointer_offset(p)` | the distance of `p` from that object's start, modulo the pointer width |
 
 `n` may be zero, and `p` may then be one past the end.
@@ -24,6 +24,11 @@ are accepted. `__VERIFIER_is_allocated` then gives either answer. A first
 version gave 0, so an assumption that such a pointer is allocated ended every
 path and passed what followed.
 
+The object of a pointer from outside the program or of a literal address is
+unknown as well, so the other two functions give any value for it. A first
+version gave the number 0 to all of them, and two unrelated pointers from
+outside then always shared one object.
+
 The object number holds within one run of the verifier. A program may compare
 two numbers and must not give them another meaning. The number of a freed
 object is not used again, so a new block at the same address has another number.
@@ -32,7 +37,6 @@ so a call there ends in `VERIFICATION UNKNOWN`.
 
 ## Gain
 
-GAIN The
-others call Kani's pointer predicates, which had any value before.
+TODO
 
 Follow-up issues: none

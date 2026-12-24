@@ -2185,13 +2185,16 @@ Term Memory::checked(Term p) {
   return matchesObjects(p, kept);
 }
 
+Term Memory::objectUnknown(Term p) {
+  return t.land(t.lnot(isNull(p)), t.lor(t.eq(object(p), t.bv(0, ObjBits)), garbage(p)));
+}
+
 Term Memory::extentUnknown(Term p) {
   SmallVector<uint64_t, 8> kept;
   for (uint64_t o : candidates(p, /*integers=*/false))
     if (o < objects.size() && objects[o].unchecked)
       kept.push_back(o);
-  Term outside = t.land(t.eq(object(p), t.bv(0, ObjBits)), t.lnot(t.lor(isNull(p), garbage(p))));
-  return t.lor(outside, matchesObjects(p, kept));
+  return t.lor(t.land(objectUnknown(p), t.lnot(garbage(p))), matchesObjects(p, kept));
 }
 
 Term Memory::readable(const State &st, Term p, uint64_t n) {

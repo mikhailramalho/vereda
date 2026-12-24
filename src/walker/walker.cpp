@@ -15044,8 +15044,10 @@ private:
                   mem.readable(st, p, len)));
         enc.bind(&c, bits == 1 ? holds : t.ite(holds, t.bv(1, bits), t.bv(0, bits)));
       } else {
-        enc.bind(&c, enc.resize(name == "__VERIFIER_pointer_object" ? mem.object(p)
-                                                                    : mem.offset(p), bits, false));
+        // Two pointers whose objects are unknown may share one or not.
+        Term known = name == "__VERIFIER_pointer_object" ? mem.object(p) : mem.offset(p);
+        enc.bind(&c, enc.assuming(t.ite(mem.objectUnknown(p), enc.fresh(c.getType(), "pointer_query"),
+                                        enc.resize(known, bits, false))));
       }
       return guard;
     }
