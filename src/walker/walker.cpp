@@ -2661,8 +2661,6 @@ public:
       events.events[currentEvent].kind = concurrency::Event::Create;
       if (!checked)
         accessChecks(c, guard, handle, type, st);
-      if (t.isFalse(guard))
-        return guard;
       if (privateAddress(handle))
         mem.store(st, handle, id, type);
       else {
