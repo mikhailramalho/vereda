@@ -7,6 +7,11 @@ so deeply nested code prints gigabytes: 14 GB for one ECA task, 31 GB for
 another. In the nightly run of 2026-12-24, 241 unreach-call tasks never reached
 the verifier.
 
+Since #2602 the front end makes the list only when a proof names a global, so
+a run that finds a violation no longer pays for it. The measurements below
+compare with main before that change. A proof that names a global still needed
+the whole tree.
+
 ## What the verifier needs
 
 - The globals declared before each function, with linkage and type.
