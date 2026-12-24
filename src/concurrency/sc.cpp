@@ -149,6 +149,54 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     return events[a].thread < events[b].thread ? t.ule(rankOf[a], rankOf[b])
                                                : t.ult(rankOf[a], rankOf[b]);
   };
+  // After cutting, concrete spans are either identical or disjoint. A
+  // symbolic region keeps its bytes in a single conservative alias class. Opaque
+  // synchronization identities always use their own exact namespace.
+  struct Cell {
+    std::vector<size_t> writes;
+    size_t first = SIZE_MAX, last = 0, reads = 0, symbolicReads = 0;
+    bool shared = false;
+    Term written, value, common;
+    bool uniform = true;
+  };
+  std::unordered_map<const void *, Cell> memory, regionsByAddress, sync;
+  std::vector<Cell *> cells(events.size());
+  auto cellFor = [&](const Event &e) -> Cell & {
+    if (!e.memory) return sync[e.object.id()];
+    if (concrete(e)) return memory[e.object.id()];
+    return regionsByAddress[unknown ? nullptr : e.region];
+  };
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto &e = events[i];
+    if (e.kind != Event::Read && e.kind != Event::Write && e.kind != Event::RMW && e.kind != Event::AtomicGate)
+      continue;
+    auto &cell = cellFor(e);
+    if (cell.first == SIZE_MAX) {
+      cell.first = i;
+      cell.shared = e.memory && !concrete(e);
+    } else {
+      const auto &first = events[cell.first];
+      if (e.memory && (e.width != first.width || e.object.width() != first.object.width()))
+        cell.uniform = false;
+      // Events at the same instruction clock cannot forward to each other.
+      if (first.thread != e.thread || first.width != e.width ||
+          events[cell.last].clock == e.clock)
+        cell.shared = true;
+    }
+    if (e.kind == Event::Write || e.kind == Event::RMW) {
+      if (cell.writes.empty())
+        cell.common = e.value;
+      else if (cell.common != e.value)
+        cell.common = {};
+      cell.writes.push_back(i);
+    }
+    if (e.kind != Event::Write) {
+      ++cell.reads;
+      if (e.memory && !concrete(e) && !t.constant(e.object)) ++cell.symbolicReads;
+    }
+    cells[i] = &cell;
+    cell.last = i;
+  }
   std::vector<std::vector<Events::Edge>> incoming(clocks.size());
   std::vector<size_t> representative(events.size(), events.size());
   for (auto edge : ledger.edges) {
@@ -158,6 +206,72 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     require(edge.guard, precedes(edge.from, edge.to));
     incoming[b.thread].push_back(edge);
     representative[edge.to] = edge.to;
+  }
+  // A later guard may force a read to differ from initialization.
+  // If only one store can do that, the guard forces that store to run
+  // before the read. Install these edges before computing any prefix,
+  // so a relay through another thread sees the same transitive order
+  // regardless of the order in which threads were collected.
+  {
+    // Reassemble the low byte of each lane just as a scalar load does.
+    // A mismatch in this projection implies unequal complete values.
+    auto data = [&](Term value, unsigned lane) {
+      if (lane < 8 || value.width() % lane) return value;
+      Term result = t.extract(value, 7, 0);
+      for (unsigned bit = lane; bit < value.width(); bit += lane)
+        result = t.concat(t.extract(value, bit + 7, bit), result);
+      return result;
+    };
+    struct Observation { size_t read, write; Term covered; };
+    using Index = llvm::DenseMap<const void *, llvm::SmallVector<Observation, 1>>;
+    Index mismatch, equal;
+    for (size_t i = 0; i < events.size(); ++i) {
+      const auto &r = events[i];
+      if (r.kind != Event::Read || !r.memory || !concrete(r) || !r.initialValue ||
+          !cells[i]->shared) continue;
+      size_t writer = events.size();
+      for (size_t j : cells[i]->writes) {
+        const auto &w = events[j];
+        if (w.width != r.width || w.value == r.initialValue ||
+            (w.thread == r.thread && j >= i)) continue;
+        if (writer != events.size()) {
+          writer = events.size();
+          break;
+        }
+        writer = j;
+      }
+      if (writer == events.size() || events[writer].thread == r.thread) continue;
+      unsigned lane = ledger.events[i].width;
+      Term initial = data(r.initialValue, lane), value = data(r.value, lane);
+      Term written = data(events[writer].value, lane);
+      mismatch[t.eq(value, initial).id()].push_back({i, writer, {}});
+      if (t.isFalse(t.eq(written, initial)))
+        equal[t.eq(value, written).id()].push_back({i, writer, {}});
+    }
+    for (size_t j = 0; !mismatch.empty() && j < events.size(); ++j) {
+      const auto &dest = events[j];
+      if (!dest.memory || dest.kind == Event::Local) continue;
+      if (j && events[j - 1].memory && events[j - 1].thread == dest.thread &&
+          events[j - 1].guard == dest.guard) continue;
+      t.truths(dest.guard, true, [&](Term atom, bool holds) {
+        auto &index = holds ? equal : mismatch;
+        auto found = index.find(atom.id());
+        if (found == index.end()) return;
+        for (auto &[read, write, covered] : found->second) {
+          const auto &r = events[read];
+          if (j <= read || dest.thread != r.thread || r.clock == dest.clock ||
+              (covered && t.entails(dest.guard, covered)) ||
+              !t.entails(dest.guard, r.guard)) continue;
+          // Keep the implication in the solver even if prefix pruning
+          // removes the comparison which originally forced it.
+          require(dest.guard, events[write].guard);
+          require(dest.guard, precedes(write, read));
+          incoming[dest.thread].push_back({write, j, dest.guard});
+          representative[j] = j;
+          covered = dest.guard;
+        }
+      });
+    }
   }
   // A prefix is valid under the destination guard. Two successive
   // events of one thread share it if their guards agree and no incoming
@@ -291,54 +405,6 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (a.memory != b.memory || a.width != b.width) return t.boolean(false);
     return a.memory ? t.eq(a.object, b.object) : t.boolean(a.object == b.object);
   };
-  // After cutting, concrete spans are either identical or disjoint. A
-  // symbolic region keeps its bytes in a single conservative alias class. Opaque
-  // synchronization identities always use their own exact namespace.
-  struct Cell {
-    std::vector<size_t> writes;
-    size_t first = SIZE_MAX, last = 0, reads = 0, symbolicReads = 0;
-    bool shared = false;
-    Term written, value, common;
-    bool uniform = true;
-  };
-  std::unordered_map<const void *, Cell> memory, regionsByAddress, sync;
-  std::vector<Cell *> cells(events.size());
-  auto cellFor = [&](const Event &e) -> Cell & {
-    if (!e.memory) return sync[e.object.id()];
-    if (concrete(e)) return memory[e.object.id()];
-    return regionsByAddress[unknown ? nullptr : e.region];
-  };
-  for (size_t i = 0; i < events.size(); ++i) {
-    const auto &e = events[i];
-    if (e.kind != Event::Read && e.kind != Event::Write && e.kind != Event::RMW && e.kind != Event::AtomicGate)
-      continue;
-    auto &cell = cellFor(e);
-    if (cell.first == SIZE_MAX) {
-      cell.first = i;
-      cell.shared = e.memory && !concrete(e);
-    } else {
-      const auto &first = events[cell.first];
-      if (e.memory && (e.width != first.width || e.object.width() != first.object.width()))
-        cell.uniform = false;
-      // Events at the same instruction clock cannot forward to each other.
-      if (first.thread != e.thread || first.width != e.width ||
-          events[cell.last].clock == e.clock)
-        cell.shared = true;
-    }
-    if (e.kind == Event::Write || e.kind == Event::RMW) {
-      if (cell.writes.empty())
-        cell.common = e.value;
-      else if (cell.common != e.value)
-        cell.common = {};
-      cell.writes.push_back(i);
-    }
-    if (e.kind != Event::Write) {
-      ++cell.reads;
-      if (e.memory && !concrete(e) && !t.constant(e.object)) ++cell.symbolicReads;
-    }
-    cells[i] = &cell;
-    cell.last = i;
-  }
   // If a foreign read observes a write, it must precede every later
   // enabled write to that address. No foreign clock fits between two
   // slots of a certified mutex section, or between a balanced begin
