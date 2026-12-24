@@ -7235,11 +7235,30 @@ const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> 
     return "from an object of fields";
   // Snapshot before writing the destination, including overlapping copies.
   flushSources(st, sources);
-  State before = st;
-  before.known.clear();
-  auto from = copyEdges(before, sources);
-  auto value = [this, before, src](const Term &d, bool provenance) {
-    return readArrays(before, advance(src, d), provenance ? ReadPart::Provenance : ReadPart::Data);
+  // Each possible destination gets its own definition, but every
+  // definition reads the same pre-copy byte at displacement d. Share
+  // that read across partitions, keeping the two projections lazy.
+  struct Snapshot {
+    State before;
+    llvm::DenseMap<const void *, State::Cell> bytes;
+  };
+  auto snapshot = std::make_shared<Snapshot>();
+  snapshot->before = st;
+  snapshot->before.known.clear();
+  auto from = copyEdges(snapshot->before, sources);
+  auto value = [this, snapshot, src, shared = !t.constant(object(dst))](
+                   const Term &d, bool provenance) {
+    auto read = [&] {
+      return readArrays(snapshot->before, advance(src, d),
+                        provenance ? ReadPart::Provenance : ReadPart::Data);
+    };
+    if (!shared)
+      return read();
+    auto member = provenance ? &State::Cell::prov : &State::Cell::data;
+    State::Cell &byte = snapshot->bytes[d.id()];
+    if (!(byte.*member))
+      byte.*member = read().*member;
+    return byte;
   };
   return writeRange(st, dst, len ? len : t.bv(n, ptrBits), "copy", value, from);
 }
