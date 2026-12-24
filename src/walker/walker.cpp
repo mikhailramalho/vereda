@@ -12963,7 +12963,7 @@ private:
   // header PHI can name. The only external input is null. A backedge
   // can retain any old selection or introduce a fresh object. Every
   // such object must have been initialized before it can be carried.
-  Term generationField(LoadInst &load, Term fallback) {
+  Term generationFieldConstraint(LoadInst &load, Term value) {
     if (!inductionLoop || !inductionLoop->contains(&load) || innerInvocation(inductionLoop) ||
         !inductionLoop->isInnermost() || !load.isSimple() || !load.getType()->isIntegerTy() ||
         !scalarHistoryProperty() || threads || opts.sequentialThreadPrefix)
@@ -12986,14 +12986,13 @@ private:
                                              extent->first, extent->second);
     if (values.empty())
       return {};
-    // Only the numeric observation is shared. Independent choices for
-    // each read do not assert equality of any two objects or generations.
-    Term result;
+    // Constrain the observation we already have. A historical read
+    // stays independent, while a concrete store can still determine
+    // the exact value and its relation to other SSA values.
+    Term allowed = mem.equal(enc.value(phi), mem.null());
     for (auto *v : values)
-      result = result ? t.ite(enc.fresh(Type::getInt1Ty(load.getContext()), "history.field"),
-                              enc.value(v), result)
-                      : enc.value(v);
-    return t.ite(mem.equal(enc.value(phi), mem.null()), fallback, result);
+      allowed = t.lor(allowed, t.eq(value, enc.value(v)));
+    return allowed;
   }
 
   // The header receives null on entry and a fresh allocation or null on
@@ -17584,8 +17583,10 @@ private:
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
       value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
       if (opts.induction && mem.hasHistory())
-        if (Term field = generationField(*l, value))
-          value = field;
+        if (Term allowed = generationFieldConstraint(*l, value)) {
+          guard = t.land(guard, allowed);
+          mem.setContext(guard);
+        }
       enc.bind(l, value);
       return true;
     }
