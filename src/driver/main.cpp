@@ -510,6 +510,7 @@ static std::string checkFamilies(const Module &m) {
 struct BMCState {
   vereda::walker::CleanupInputs cleanupInputs;
   bool allSchedules = false;
+  std::string partialSchedule;
   bool boundedReduction = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
@@ -1938,7 +1939,7 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
 }
 
 using vereda::walker::InputProbe;
-enum class Trial { Confirmed, Inconclusive, UnusedProposal, Unsupported };
+enum class Trial { Confirmed, Inconclusive, UnusedProposal, Unsupported, Prefix, Complete };
 static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
                       unsigned bound, InputProbe probe);
 
@@ -2035,6 +2036,17 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
            << " symbols, " << objects << " objects, " << historicalObjects
            << " historical objects, peak memory " << vereda::util::peakMemory() << ")\n";
   };
+  auto beforeSpawn = [&](std::string refusal) {
+    info() << "Thread encoding unavailable: " << refusal
+           << "; checking sequential prefixes before spawn\n";
+    // Failed construction can leave unconstrained shared reads. A partial
+    // schedule can exclude valid paths. Rebuild from scratch in either case.
+    state.reset();
+    incomplete.clear();
+    return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
+               candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
+               std::move(refusal), betweenRetries, nullptr, stepHeaders);
+  };
   {
     auto &enc = *state->encoder;
     auto &memory = *state->memory;
@@ -2092,6 +2104,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.deadlockCheck = deadlockCheck;
     walkOpts.dataRaceCheck = property == Property::NoDataRace || (property == Property::All && ubDataRaceCheck);
     walkOpts.allSchedules = &state->allSchedules;
+    if (threaded && !candidates && !inputProbe && !multiProperty && !deadlockCheck &&
+        !dumpSMTOnly && !dumpSMTToo &&
+        (property == Property::NoDataRace || property == Property::NoOverflow ||
+         property == Property::UnreachCall))
+      walkOpts.partialSchedule = &state->partialSchedule;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
     // checks to request another bound; explicit bounded prefix walks assume it.
@@ -2135,18 +2152,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         consumeError(std::move(e));
         return BoundTooSmall;
       }
-      if (threaded && property != Property::Termination) {
-        std::string refusal = toString(std::move(e));
-        info() << "Thread encoding unavailable: " << refusal
-               << "; checking sequential prefixes before spawn\n";
-        // A failed SC construction may contain unconstrained shared reads.
-        // Discard it completely before querying the independent prefix walk.
-        state.reset();
-        incomplete.clear();
-        return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
-                   std::move(refusal), betweenRetries, nullptr, stepHeaders);
-      }
+      if (threaded && property != Property::Termination)
+        return beforeSpawn(toString(std::move(e)));
       return finish(walkUnknown(toString(std::move(e))));
     }
   }
@@ -2199,13 +2206,29 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     }
   }
 
-  // Candidate evaluation is never a proof of safety. Only an error check the
-  // fixed inputs leave open goes on to the ordinary solver and witness path;
-  // uninitialised pointers or unfolded memory can keep it symbolic.
+  // Record what a single input partition proved. Neither an incomplete
+  // walk nor an unproved assertion can certify coverage. An open bound
+  // cut at most allows the base to advance.
+  auto *partition = inputProbe ? std::get_if<InputProbe::Leak>(&inputProbe->policy) : nullptr;
+  auto cover = [&](auto holds) {
+    if (!partition || !partition->consumed || !incomplete.empty())
+      return;
+    bool open = false;
+    for (size_t i = 0; i < checks.size(); ++i) {
+      if (holds(i))
+        continue;
+      if (!checks[i].isUnwinding() || !checks[i].boundCut)
+        return;
+      open = true;
+    }
+    partition->coverage = open ? InputProbe::Leak::Prefix : InputProbe::Leak::Complete;
+  };
   if (inputProbe && !llvm::any_of(checks, [&](const auto &c) {
         return !c.isUnwinding() && !terms.isFalse(c.violated);
-      }))
+      })) {
+    cover([&](size_t i) { return terms.isFalse(checks[i].violated); });
     return BoundTooSmall;
+  }
   if (inputProbe) {
     if (auto *model = std::get_if<InputProbe::Model>(&inputProbe->policy)) {
       if (!model->bits.empty() || !llvm::any_of(checks, [&](const auto &c) {
@@ -2228,25 +2251,63 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // the scalar alternatives only when such reads affect a leak check.
   // A fixed object can still have a symbolic lifetime. Reading its flag
   // by constant ID does not require resolving a symbolic pointer.
-  // Keep the original solver untouched. No private result proves safety.
+  // Keep the original solver untouched. No individual replay proves safety.
   using Budget = vereda::encode::Terms::Budget;
   auto budget = property == Property::ValidMemSafety ? Budget::NoDataReads : Budget::NoReads;
   auto readsMemory = [&](const auto &check) {
     return check.property == vereda::checks::Property::MemoryLeak &&
            !terms.within(check.violated, UINT_MAX, budget);
   };
-  if (auto *leak = inputProbe ? std::get_if<InputProbe::Leak>(&inputProbe->policy) : nullptr;
-      leak && (!leak->consumed || llvm::any_of(checks, readsMemory)))
+  if (partition && (!partition->consumed || llvm::any_of(checks, readsMemory)))
     return BoundTooSmall;
   if (!state->cleanupInputs.values.empty() && llvm::any_of(checks, readsMemory)) {
     auto values = std::exchange(state->cleanupInputs.values, {});
+    auto replay = [&](InputProbe::Leak part) {
+      // A rejected private walk can encounter an incomplete operation
+      // which the ordinary walk proves unreachable.
+      auto saved = incomplete;
+      auto restore = scope_exit([&] { incomplete = std::move(saved); });
+      return tryInput(fn, cache, bound, {part});
+    };
+    std::map<CallInst *, std::map<uint64_t, ConstantInt *>> covered;
     for (auto &value : values) {
       info() << (property == Property::ValidMemSafety
                      ? "Replaying memtrack input "
                      : "Replaying cleanup input ")
              << value.second->getZExtValue() << "\n";
-      if (tryInput(fn, cache, bound, {InputProbe::Leak{value}}) == Trial::Confirmed)
+      Trial trial = replay({value});
+      if (trial == Trial::Confirmed)
         return 1;
+      if (trial == Trial::Complete)
+        covered[value.first][value.second->getZExtValue()] = value.second;
+    }
+    // A heap merge has already supplied these distinct alternatives. When
+    // complete proofs cover an interval, check its complement in one walk.
+    // Never mix values of different calls or fill gaps between alternatives.
+    // No private candidate evidence is carried into induction.
+    for (auto *site : state->cleanupInputs.sites) {
+      const auto &cases = covered[site];
+      if (cases.size() < 2 || !incomplete.empty())
+        continue;
+      auto [lo, first] = *cases.begin();
+      auto [hi, last] = *cases.rbegin();
+      if (hi - lo != cases.size() - 1)
+        continue;
+      info() << "Checking remaining inputs outside [" << lo << ", " << hi << "]\n";
+      Trial trial = replay({{site, first}, last});
+      if (trial == Trial::Confirmed)
+        return 1;
+      if (trial == Trial::Complete) {
+        workers.claim();
+        info() << "Proved by exhaustive input partitions at bound " << bound << "\n";
+        return finish(successful());
+      }
+      if (trial == Trial::Prefix) {
+        info() << "Covered input partitions at bound " << bound << "\n";
+        *unwindsAt = 0;
+        return BoundTooSmall;
+      }
+      break;
     }
   }
   const bool useIncremental = incrementalSolver || (state->resumable() && !renewBeforeSolve);
@@ -2288,6 +2349,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       if (!(incrementalBMC && terms.isTrue(c.violated)))
         hasNonConstUnwind = true;
     }
+  }
+  if (!state->partialSchedule.empty()) {
+    if (!hasNonConstAssert)
+      return beforeSpawn("unsupported: " + state->partialSchedule);
+    info() << "Checking admitted thread prefixes only: " << state->partialSchedule << "\n";
   }
   // These are certificates for the cuts exposed by this prefix, not a bound
   // on code beyond them. A prefix advanced between retries has already
@@ -2382,6 +2448,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // Only release the IR when neither another bound nor a witness replay
   // can require another walk.
   const bool releaseIR = !state->resumable() && releaseModule && !mayReplay &&
+                         state->partialSchedule.empty() &&
                          (!incrementalBMC || !hasOpenUnwind) && !(threadProof && !incomplete.empty());
   auto release = [&] {
     if (releaseIR) {
@@ -2603,13 +2670,24 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     }
   }
   if (inputProbe && (verdict.kind != vereda::solver::Verdict::Violated ||
-                     verdict.check->isUnwinding()))
+                     verdict.check->isUnwinding())) {
+    if (!verdict.deferred && verdict.kind != vereda::solver::Verdict::Unknown)
+      cover([&](size_t i) { return verdict.status[i] == Status::Holds; });
     return BoundTooSmall;
+  }
   // A forked counterexample prints its own solving time in onViolated.
   if (!traced && !(verdict.kind == vereda::solver::Verdict::Violated &&
                    !verdict.check->isUnwinding()))
     solvingTime();
 
+  // An admitted counterexample survives. A proof, a cut or an inconclusive
+  // answer on a restricted ledger cannot replace the independent prefix.
+  if (!state->partialSchedule.empty()) {
+    if (verdict.kind != vereda::solver::Verdict::Violated || verdict.check->isUnwinding())
+      return beforeSpawn("unsupported: " + state->partialSchedule);
+    // Do not print successes for sibling claims on a subset of schedules.
+    std::replace(verdict.status.begin(), verdict.status.end(), Status::Holds, Status::NotChecked);
+  }
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
     if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
@@ -2789,8 +2867,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   return finish(successful());
 }
 
-// The cursor and solver belong to this trial alone. Only a confirmed
-// non-unwinding failure can replace the ordinary symbolic search.
+// The cursor and solver belong to this trial alone. A confirmed failure
+// stands on its own. A proof applies only to the selected input partition.
 static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
                       unsigned bound, InputProbe probe) {
   auto *proposal = std::get_if<InputProbe::Proposal>(&probe.policy);
@@ -2806,6 +2884,12 @@ static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
                      nullptr, nullptr, nullptr, {}, nullptr, nullptr, {}, false, &probe);
     if (result == 1)
       return Trial::Confirmed;
+    if (auto *part = std::get_if<InputProbe::Leak>(&probe.policy)) {
+      if (part->coverage == InputProbe::Leak::Complete)
+        return Trial::Complete;
+      if (part->coverage == InputProbe::Leak::Prefix)
+        return Trial::Prefix;
+    }
     if (result == BoundTooSmall && proposal && !proposal->used)
       return Trial::UnusedProposal;
     return Trial::Inconclusive;
