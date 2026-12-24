@@ -468,4 +468,40 @@ Exclusion excludesErrorCalls(Function &entry, bool pragmaBounds,
   return result;
 }
 
+// Whether f returns after a single path; adds the blocks met until then.
+static bool onlyPath(const Function &f, DenseSet<const BasicBlock *> &blocks,
+                     DenseMap<const Function *, bool> &done) {
+  auto [it, fresh] = done.try_emplace(&f, false); // recursion need not return
+  if (!fresh)
+    return it->second;
+  SmallPtrSet<const BasicBlock *, 8> seen;
+  bool returns = false;
+  for (const BasicBlock *block = &f.getEntryBlock(); block && seen.insert(block).second;
+       block = block->getUniqueSuccessor()) {
+    blocks.insert(block);
+    for (const Instruction &i : *block) {
+      auto *call = dyn_cast<CallBase>(&i);
+      if (!call || ir::registerOnlyAsm(*call))
+        continue;
+      const Function *callee = ir::calledFunction(*call);
+      if (!callee)
+        return false;
+      if (callee->isDeclaration()
+              ? !callee->getName().starts_with("__VERIFIER_nondet_") &&
+                    !callee->hasFnAttribute(Attribute::WillReturn)
+              : !onlyPath(*callee, blocks, done))
+        return false;
+    }
+    returns = isa<ReturnInst>(block->getTerminator());
+  }
+  return done[&f] = returns;
+}
+
+DenseSet<const BasicBlock *> certainBlocks(const Function &entry) {
+  DenseSet<const BasicBlock *> blocks;
+  DenseMap<const Function *, bool> done;
+  onlyPath(entry, blocks, done);
+  return blocks;
+}
+
 } // namespace vereda::analysis
