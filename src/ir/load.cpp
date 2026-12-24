@@ -5441,6 +5441,11 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   if (!f.isDeclaration() &&
       TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f, lf))
     return recurrentRefuse("defined function with a C library name", &f.getEntryBlock().front());
+  // The prepared audit refuses a call the walk would answer by name.
+  // Refuse it here too, so the search that avoids the call still runs.
+  if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
+    return recurrentRefuse("defined function with a string operation's name",
+                           &f.getEntryBlock().front());
   if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
       f.hasFnAttribute(Attribute::WillReturn) ||
       f.getMemoryEffects() != MemoryEffects::unknown() ||
