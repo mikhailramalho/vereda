@@ -7872,11 +7872,35 @@ private:
       }
     if (!limit && !value)
       value = rhs(store->getValueOperand());
+    // A consumer's predicate also applies when no precise RHS exists.
+    // Clamping to a member of the proposed range represents every array
+    // satisfying it. Reads at other indices (including a predecessor) see
+    // the same array with the same domain guard.
+    std::optional<ConstantRange> goal;
+    Term first = lo;
+    const auto &property = it->elementGoal;
+    if (property && ((!limit && !value) || property->multipleWriters)) {
+      // A single RHS cannot describe alternative writers.
+      if (property->equalsIndex) {
+        limit = {};
+        value = enc.resize(j, bytes * 8, false);
+      } else {
+        value = {};
+        goal = property->range;
+        limit = t.bv(goal->getLower());
+        // A predecessor can read the seed before lo. The entry obligation
+        // must prove its property from the actual initial memory.
+        if (property->includeSeed)
+          first = t.bv(0, width);
+      }
+    }
     if (!limit && !value)
       return {};
     if (value)
       value = t.pointwisePolynomial(value);
-    auto allowed = [&t = t, upper, limit](Term x) {
+    auto allowed = [&t = t, upper, limit, goal](Term x) {
+      if (goal)
+        return candidateInRange(t, x, *goal);
       return upper ? t.ule(x, limit) : t.ule(limit, x);
     };
 
@@ -7906,7 +7930,7 @@ private:
         Term cur = a.phiValues.front();
         Term holds;
         if (limit) {
-          Term in = t.land(t.ule(lo, j), t.ult(j, cur));
+          Term in = t.land(t.ule(first, j), t.ult(j, cur));
           auto context = mem.getContext();
           mem.setContext(a.guard);
           auto copy = a.mem;
@@ -7932,7 +7956,7 @@ private:
       Term data = t.symbol("prefix.data#" + std::to_string(prefixCount++),
                            s.mkArraySort(s.mkBVSort(bits), s.mkBVSort(bytes * 8)));
       mem.summarise(state, base, bytes, ty, enc.resize(cur, bits, false),
-                    [&t = t, data, allowed, limit, lower = enc.resize(lo, bits, false)](Term n) {
+                    [&t = t, data, allowed, limit, lower = enc.resize(first, bits, false)](Term n) {
         Term x = t.select(data, n);
         return std::make_pair(t.ule(lower, n), t.ite(allowed(x), x, limit));
       });
