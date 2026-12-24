@@ -8,6 +8,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -266,6 +267,7 @@ public:
     for (auto it = scc_begin(&f); !it.isAtEnd(); ++it, ++n)
       for (const BasicBlock *b : *it)
         rank[b] = n;
+    revisit.resize(order.size(), true);
     while (pass(true))
       ;
     // Two descending passes recover bounds the widening lost, such as a
@@ -345,6 +347,7 @@ private:
   const BasicBlock *entry;
   std::vector<const BasicBlock *> order;
   DenseMap<const BasicBlock *, unsigned> position;
+  SmallBitVector revisit;
   DenseSet<const BasicBlock *> headers;
   const Thresholds &thresholds;
   const SmallVector<const GlobalVariable *, 4> &globals;
@@ -533,19 +536,34 @@ private:
   // One pass over the blocks in reverse post order; true if anything changed.
   bool pass(bool ascending) {
     bool changed = false;
-    for (const BasicBlock *b : order) {
+    // Outside a header, all predecessor edges and SSA definitions that
+    // feed this block precede it in reverse postorder. Reuse its transfer
+    // until an earlier result changes, then recompute the whole suffix.
+    // An SSA use can change without changing its predecessor's environment.
+    // Always revisit headers (backedges and narrowing) and calls whose
+    // shared summary may have grown at another call site.
+    for (unsigned n = 0; n < order.size(); ++n) {
+      if (!changed && !revisit.test(n))
+        continue;
+      const BasicBlock *b = order[n];
       bool header = headers.contains(b);
+      revisit[n] = header;
       SmallVector<std::pair<const BasicBlock *, Env>, 2> edges;
       SmallPtrSet<const BasicBlock *, 4> seen;
       for (const BasicBlock *p : predecessors(b))
         if (seen.insert(p).second)
           if (Env e; edge(p, b, e))
             edges.emplace_back(p, std::move(e));
-      // A block once reached keeps its last state while ascending, so that
-      // the ascent only grows; descending, it is dropped.
-      if (edges.empty() && b != entry) {
+      // A block once reached keeps its last state while ascending. Schedule
+      // it even with stable predecessors so descent can drop that state.
+      auto unreachable = [&] {
         if (!ascending)
           changed |= out.erase(b);
+        else if (out.contains(b))
+          revisit.set(n);
+      };
+      if (edges.empty() && b != entry) {
+        unreachable();
         continue;
       }
       // Keep what every edge narrowed, joined.
@@ -613,6 +631,7 @@ private:
             break;
           }
           if (callee && !callee->isDeclaration()) {
+            revisit.set(n);
             Env seed;
             seed.globals = e.globals;
             for (const Argument &arg : callee->args())
@@ -677,8 +696,7 @@ private:
         }
       }
       if (!reached) {
-        if (!ascending)
-          changed |= out.erase(b);
+        unreachable();
         continue;
       }
       prune(e, b);
