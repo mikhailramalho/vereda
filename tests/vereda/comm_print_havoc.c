@@ -1,9 +1,9 @@
 // RUN: --property-file %S/properties/no-overflow.prp --unwind 12
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// A comm-like program name survives getopt's argv exchange, which havocs
+// A comm-like program name survives a bodyless call that havocs
 // the argument bytes. Checking printf's strings must cost nothing when
 // only arithmetic overflow is requested.
-#include <getopt.h>
+extern void scramble(char **);
 #include <stdio.h>
 #include <string.h>
 
@@ -22,7 +22,7 @@ int main(void) {
   char *slash = strrchr(argv[0], '/');
   char *name = slash ? slash + 1 : argv[0];
   for (int i = 0; i < 3; ++i) {
-    getopt(4, argv, "123z");
+    scramble(argv);
     printf("Usage: %s\n", name);
   }
   return 0;

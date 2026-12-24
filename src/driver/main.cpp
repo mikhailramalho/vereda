@@ -847,6 +847,73 @@ static unsigned boundedUnrollLimit(unsigned bound) {
 // integers survive this step, never references into a previous solver.
 using StepInputs = std::map<const BasicBlock *, std::vector<vereda::analysis::CandidateValues>>;
 
+// Reuse the solved depth-one walk to sample the image of a proposed
+// affine hull. No retained terms escape the solver and neither SAT nor
+// UNSAT here discharges an induction obligation.
+static void sampleAffineImages(BMCState &state, const StepInputs &failed,
+                               std::vector<vereda::analysis::Candidate> &out) {
+  using namespace vereda;
+  auto &t = state.terms;
+  if (t.hasAbstractDivisions() || t.hasAbstractFloatingPoint())
+    return;
+  auto &step = state.transition;
+  for (const auto &[header, points] : failed) {
+    // Do not spend more queries on a model already ruled out by the
+    // static affine pass. Those equations are checked below as usual.
+    if (llvm::any_of(out, [&](const auto &c) {
+          return c.header == header && llvm::any_of(points, [&](const auto &point) {
+            return analysis::refutedByValues(c, point);
+          });
+        }))
+      continue;
+    auto start = step.entryValues.find(header);
+    auto inputs = step.hypotheses.find(header), outputs = step.goals.find(header);
+    if (start == step.entryValues.end() || inputs == step.hypotheses.end() ||
+        outputs == step.goals.end())
+      continue;
+    auto successor = [&](ArrayRef<analysis::Candidate> claims, analysis::CandidateValues &values) {
+      auto premise = t.boolean(true);
+      for (const auto &visit : inputs->second)
+        for (const auto &c : claims) {
+          auto bad = walker::candidateViolationAt(c, visit, t);
+          if (!bad)
+            return true; // Missing image, abandon this family.
+          premise = t.land(premise, t.lnot(*bad));
+        }
+      for (const auto &visit : outputs->second) {
+        auto violation = t.boolean(false);
+        for (const auto &c : claims) {
+          auto bad = walker::candidateViolationAt(c, visit, t);
+          if (!bad)
+            return true;
+          violation = t.lor(violation, *bad);
+        }
+        auto query = t.land(premise, violation);
+        if (t.isFalse(query))
+          continue;
+        t.observeLayout(query);
+        auto &solver = t.solver();
+        auto result = encode::checked(solver,
+            solver.checkSatAssuming(t.withChainOrder({t.solverTerm(query)})));
+        if (result == camada::CheckResult::UNSAT)
+          continue;
+        if (result == camada::CheckResult::SAT) {
+          vereda::solver::Model model(solver, t);
+          for (const auto &[v, x] : visit.values)
+            if (isa<PHINode>(v))
+              if (auto *bits = model.value(x))
+                values.try_emplace(v, *bits);
+        }
+        return true;
+      }
+      return false;
+    };
+    auto learned = analysis::sampledAffineCandidates(*header, start->second, points, successor);
+    out.insert(out.end(), std::make_move_iterator(learned.begin()),
+               std::make_move_iterator(learned.end()));
+  }
+}
+
 // Test the whole new family together: a supporting bound may be needed
 // for another projection to be inductive, even across nested headers.
 // If the other lazy producers already cover the model, look for a new
@@ -4040,6 +4107,9 @@ static int run(int argc, char **argv) {
         vereda::analysis::AffineStats affineStats;
         auto affine = vereda::analysis::affineCandidates(
             *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+        if (depth == 1 && retainedSteps[blockedStep] &&
+            stepSettled[blockedStep] && solvedDepth[blockedStep] == depth && samples[blockedStep])
+          sampleAffineImages(*retainedSteps[blockedStep], *samples[blockedStep], affine);
         info() << "Affine analysis coordinates: " << affineStats.coordinates
                << " in " << affineStats.hulls << " hulls, " << affine.size()
                << " equalities\n";
