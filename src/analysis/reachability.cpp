@@ -622,9 +622,7 @@ private:
         if (!f)
           return false;
         StringRef name = ir::libraryName(*f);
-        if (name == "reach_error" || name == "__vereda_error_label")
-          return false;
-        if (name == "pthread_create")
+        if (name == "reach_error" || name == "__vereda_error_label" || name == "pthread_create")
           return false;
         if (f->isDeclaration()) {
           if (name.starts_with("__vereda_unknown_target")) {
@@ -683,8 +681,10 @@ private:
         ConstantRange value = get(sw->getCondition());
         bool rest = true;
         for (auto &arm : sw->cases()) {
-          if (!value.contains(arm.getCaseValue()->getValue()))
+          if (!value.contains(arm.getCaseValue()->getValue())) {
+            decided(*sw->getCondition());
             continue;
+          }
           rest &= !value.isSingleElement();
           leave(block, arm.getCaseSuccessor(), state);
         }
@@ -715,15 +715,15 @@ private:
   // The scalars whose comparison decided a branch, for the witness.
   void decided(Value &condition) {
     cut = true;
-    SmallVector<Value *, 4> pending{&condition};
-    while (!pending.empty()) {
-      Value *v = pending.pop_back_val();
+    SmallVector<Value *, 4> work{&condition};
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
       if (auto *load = dyn_cast<LoadInst>(v)) {
         auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
         if (fixed.contains(g) || index.contains(g))
           deciding.insert(g);
       } else if (isa<CmpInst, CastInst>(v))
-        pending.append(cast<User>(v)->op_begin(), cast<User>(v)->op_end());
+        work.append(cast<User>(v)->op_begin(), cast<User>(v)->op_end());
     }
   }
 

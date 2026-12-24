@@ -5,11 +5,14 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern void reach_error(void);
 static unsigned s;
+static void check(void) {
+  if (s > 5)
+    reach_error();
+}
 int main(void) {
   while (1) {
     if (s < 5)
       s++;
-    if (s > 5)
-      reach_error();
+    check();
   }
 }
