@@ -2599,10 +2599,22 @@ public:
                           t.bv(0, mem.pointerBits()));
       if (!threadProves(guard, aligned))
         handleInvalid.push_back(t.land(guard, t.lnot(aligned)));
+      Term attempted = guard;
+      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
+      bool checked = false;
       if (privateAddress(handle)) {
         Term readable = mem.readable(st, handle, bytes);
-        if (!threadProves(guard, readable))
+        if (!threadProves(guard, readable)) {
+          // A private out-of-bounds handle write is itself a potential
+          // valid-deref violation. Check it before spawning and keep the
+          // admission obligation on all remaining paths.
+          if (opts.property == Property::ValidMemSafety && accessChecked()) {
+            Term bad = accessChecks(c, guard, handle, type, st);
+            guard = t.land(guard, t.lnot(bad));
+            checked = true;
+          }
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
+        }
       }
       threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
@@ -2622,9 +2634,10 @@ public:
             is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
                                     worker.getName()))
           return;
+        // Validate the target even if the handle check stopped the spawn.
+        known = t.lor(known, match);
         Term active = t.land(guard, match);
         if (t.isFalse(active)) return;
-        known = t.lor(known, match);
         unsigned depth = 0;
         for (unsigned parent = trace.thread; parent; parent = workers[parent-1].parent)
           depth += workers[parent-1].function == &worker;
@@ -2647,12 +2660,12 @@ public:
           if (Term address = mem.globalIfAny(&fn))
             start(fn, t.eq(target, address));
       }
-      synchronizationInvalid.push_back(t.land(guard, t.lnot(known)));
+      synchronizationInvalid.push_back(t.land(attempted, t.lnot(known)));
       guard = spawned;
       events.events[currentEvent].guard = guard;
       events.events[currentEvent].kind = concurrency::Event::Create;
-      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
-      accessChecks(c, guard, handle, type, st);
+      if (!checked)
+        accessChecks(c, guard, handle, type, st);
       if (privateAddress(handle))
         mem.store(st, handle, id, type);
       else {
@@ -4724,7 +4737,8 @@ private:
                 f.getArg(2)->getType());
       enc.bind(f.getArg(2), envp);
     }
-    t.addConstraint(t.sle(t.bv(1, w), argc));
+    positiveArgc = t.sle(t.bv(1, w), argc);
+    t.addConstraint(positiveArgc);
     if (f.getArg(1)->use_empty())
       return;
     // argv is an object of argc + 1 entries, so that its bounds are checked,
@@ -13797,15 +13811,7 @@ private:
     auto [it, inserted] = rustCalls.try_emplace(callee);
     if (!inserted)
       return it->second;
-    StringRef name = callee->getName();
-    char *raw = llvm::rustDemangle(name.str());
-    std::string demangled = raw ? raw : "";
-    std::free(raw);
-    // Older rustc uses Itanium-style symbols ending in a Rust hash.
-    if (demangled.empty() && name.starts_with("_ZN") && name.size() >= 20 &&
-        name.substr(name.size() - 20, 3) == "17h" && name.ends_with("E") &&
-        name.substr(name.size() - 17, 16).find_first_not_of("0123456789abcdef") == StringRef::npos)
-      demangled = llvm::demangle(name.str());
+    std::string demangled = ir::rustSymbol(callee->getName());
     StringRef symbol(demangled);
     bool library = symbol.starts_with("core::") || symbol.starts_with("alloc::") ||
                    symbol.starts_with("std::");
@@ -13819,12 +13825,7 @@ private:
     if (exits) {
       info.kind = RustCallInfo::Kind::Exit;
     } else {
-      bool explicitPanic = symbol.starts_with("core::panicking::panic") ||
-                           symbol.starts_with("core::panicking::assert_failed") ||
-                           symbol.starts_with("std::panicking::begin_panic") ||
-                           symbol.starts_with("std::panicking::rust_panic_with_hook") ||
-                           symbol == "std::panicking::panic" ||
-                           symbol.starts_with("std::panicking::panic::");
+      bool explicitPanic = ir::rustPanic(symbol);
       bool overflow = symbol.contains("overflow");
       bool bounds = symbol.contains("bounds_check") ||
                     (symbol.contains("index") && symbol.contains("fail")) ||
@@ -17220,11 +17221,12 @@ private:
   // nothing: p must not point into a local whose life ended
   // (Memory::expired), named when it can be only one, and the bytes must
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
-  void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
+  // Return the guarded bounds violation for callers that must stop there.
+  Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
     if (!accessChecked() ||
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
-      return;
+      return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
     Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
@@ -17257,7 +17259,7 @@ private:
     }
     Term violated = t.land(guard, enc.assuming(bounds));
     if (t.isFalse(violated))
-      return;
+      return violated;
     assertion(at, violated,
               scalar ? (heap ? "dereference failure: Access to object out of bounds: heap object"
                              : "dereference failure: Access to object out of bounds")
@@ -17266,6 +17268,7 @@ private:
               "", &boundsCheck,
               scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
                      : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
+    return violated;
   }
 
   // A write at inst through p where guard holds, which fails where p points
@@ -18760,12 +18763,9 @@ private:
   // or envp: POSIX makes each an array of pointers to strings ending with
   // a null pointer. Each pointer is read, through the null one, with the
   // checks storeChecks makes but the write's, so it must lie within the
-  // array's object, and initialised (initialisedRead), and each string
-  // through stringRead. A null array is
-  // not read: Linux takes it as empty. The walk must be exact, so an array
-  // whose object, size or offset is not known (main's argv, whose size
-  // follows argc), or with more than MaxStringRead bytes to walk, ends the
-  // run UNKNOWN.
+  // array's object, and initialised. Linux takes a null array as empty.
+  // Bound the walk by the largest possible suffix. The individual loads
+  // still stop at the actual end on each path, even before this bound.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
     if (!accessChecked())
       return;
@@ -18785,17 +18785,38 @@ private:
     if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
     const APInt *obj = t.constant(mem.object(p));
-    const APInt *size = t.constant(mem.size(mem.object(p)));
-    const APInt *off = t.constant(mem.offset(p));
-    if (!obj || obj->isZero() || !size || !off)
+    if (!obj || obj->isZero())
       throw Unsupported("an exec array of strings whose extent is not known");
-    uint64_t room = off->ult(*size) ? (*size - *off).getZExtValue() : 0;
-    for (uint64_t i = 0; !t.isFalse(guard); ++i) {
-      Term at = mem.advance(p, t.bv(i * w, mem.pointerBits()));
+    unsigned bits = mem.pointerBits();
+    Term size = mem.size(mem.object(p)), off = mem.offset(p);
+    Term room = enc.assuming(t.ite(t.ult(off, size), t.sub(size, off), t.bv(0, bits)));
+    // The runtime imposes a lower bound on argc before any branch.
+    // Combine it with signed path limits on argc for the size query.
+    auto facts = enc.facts;
+    if (positiveArgc && !t.constant(room))
+      enc.learn(positiveArgc, facts);
+    auto known = [&](const Term &v) { return enc.known(facts, v); };
+    auto range = t.range(room, known);
+    uint64_t bound = range ? range->hi : UINT64_MAX;
+    if (!t.constant(room) && bound > MaxStringRead) {
+      auto sizes = t.range(size, known);
+      auto offsets = t.range(off, known);
+      if (sizes)
+        bound = sizes->hi - (offsets ? std::min(offsets->lo, sizes->hi) : 0);
+      if (bound > MaxStringRead)
+        throw Unsupported("an exec array of strings whose extent is not known");
+    }
+    for (uint64_t i = 0; !t.isFalse(guard); i += w) {
+      Term at = mem.advance(p, t.bv(i, bits));
+      // Check the first missing slot too, before restricting the load to
+      // paths on which a complete pointer fits. This also prevents wrap.
       storeChecks(c, guard, at, w, st, false);
-      if (room < (i + 1) * w)
+      if (bound < i + w)
         return;
-      if (i * w >= MaxStringRead)
+      guard = t.land(guard, enc.assuming(t.uge(room, t.bv(i + w, bits))));
+      if (t.isFalse(guard))
+        return;
+      if (i >= MaxStringRead)
         throw Unsupported("an exec array of strings too long to read");
       guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
@@ -19255,7 +19276,7 @@ private:
   std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
-  Term scanArgc;
+  Term scanArgc, positiveArgc;
   DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
   bool forwardPrefix = false;
