@@ -1161,6 +1161,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       auto candidateCheck = [&](size_t i) {
         return state.entryChecks.contains(i) || candidateIndices[i];
       };
+      // The error calls are already proved unreachable. Only the claims, and
+      // the cuts their preservation relies on, are left to check.
+      if (witnessReplay)
+        for (size_t i = 0; i < state.checks.size(); ++i)
+          if (state.checks[i].comment == "reach_error" && !state.checks[i].isUnwinding() &&
+              !candidateCheck(i))
+            state.checks[i].violated = state.terms.boolean(false);
       // When finite base progress is available, first try the step only when
       // its safety goals are in the syntactic linear class. Candidate and cut
       // obligations still use the ordinary solver and refinement protocol.
@@ -1491,6 +1498,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         compact(candidates.evidence);
         candidates.checks.clear();
         retained.reset();
+        if (witnessReplay && candidates.list.empty())
+          return false;
         continue;
       }
       auto innerFailed = verdict.kind == vereda::solver::Verdict::Violated
@@ -4003,7 +4012,7 @@ static int run(int argc, char **argv) {
               if (!result)
                 consumeError(result.takeError());
             } while (holds && !path.empty() && calls.next(path));
-            if (!holds || replay.list == before)
+            if (!holds || firstPaths[j].empty() || replay.list == before)
               break;
           }
           if (holds)
