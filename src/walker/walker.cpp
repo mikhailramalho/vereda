@@ -8,6 +8,7 @@
 
 #include "analysis/andersen.h"
 #include "analysis/loops.h"
+#include "analysis/race.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
 #include "analysis/termination.h"
@@ -760,7 +761,8 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i);
+        cast && !numericArguments.contains(cast->getPointerOperand())) {
       // Recovering a joined integer does not publish a pointer. Its
       // numeric address may coincide with an automatic object's storage.
       Term pointer = enc.value(cast->getPointerOperand());
@@ -3421,8 +3423,15 @@ public:
         mutexCertificates.push_back({trace.thread, identity, t.boolean(false), initialized});
       enc.facts = {};
       auto mark = enc.markBindings();
-      if (!worker.function->arg_empty())
-        enc.bind(worker.function->getArg(0), worker.argument);
+      if (!worker.function->arg_empty()) {
+        auto *arg = worker.function->getArg(0);
+        // An integer sent through void * can numerically coincide with a
+        // private object. Audit all callers and uses once per worker before
+        // walking any conversion. Later memory accesses still need admission.
+        if (auditedArguments.insert(arg).second)
+          analysis::collectNumericPointers(*threadMain, arg, numericArguments);
+        enc.bind(arg, worker.argument);
+      }
       size_t start = events.events.size();
       threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
@@ -3884,6 +3893,8 @@ public:
     for (const auto &worker : workers) {
       const auto &create = events.events[worker.create];
       const auto &end = events.events[worker.end];
+      if (!worker.function->arg_empty() && numericArguments.contains(worker.function->getArg(0)))
+        continue;
       Term valid = threadResultAllowed(worker.argument);
       for (const auto &local : sharedStack) {
         Term same = t.eq(mem.object(worker.argument), mem.object(local.pointer));
@@ -19264,6 +19275,7 @@ private:
   bool eventRegionsUnknown = false;
   struct PublishedPointer { Term guard, pointer, clock; };
   std::vector<PublishedPointer> threadPointers;
+  SmallPtrSet<const Value *, 8> auditedArguments, numericArguments;
   DenseMap<const Value *, Term> copiedProvenance;
 
   struct Worker {
