@@ -9017,7 +9017,22 @@ private:
             (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
             i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
             knownBackedges - i < prefixBudget;
-        const bool prefix = prefixFold || prefixExact;
+        // A harder sibling can stall the next base query before a closed
+        // loop reaches an error. Spend the existing prefix and growth
+        // allowances here while its rounds introduce no fresh symbols.
+        // Keep every claim and the ordinary loop cut. Unlike a finite
+        // count this permission cannot establish a complete unwinding.
+        bool splitPrefix = incremental && closed && !threads && !opts.induction &&
+            opts.property == Property::UnreachCall && !pragma && set == opts.loopBounds.end() &&
+            prefixBudget && foldBudget && storageAvailable && !opaquePublicAddress &&
+            i < opts.maxBoundedUnroll && !t.isTrue(progress.entered) &&
+            pathCuts == cutsAtEntry && t.symbolCount() == progress.symbolsAtEntry &&
+            (cutsAtEntry || llvm::any_of(frame.arrivals, [&](const auto &a) {
+               return a.first != header && !a.second.empty();
+             }) || llvm::any_of(callStack, [](const Caller &caller) {
+               return llvm::any_of(caller.frame.arrivals, [](const auto &a) { return !a.second.empty(); });
+             }));
+        const bool prefix = prefixFold || prefixExact || splitPrefix;
         bool folded = incremental && !closed && set == opts.loopBounds.end() &&
                       foldBudget && !opaquePublicAddress && storageAvailable &&
                       !deferredNondetSummary && !progress.cycles &&
@@ -9052,7 +9067,7 @@ private:
                      (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
                      i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
                      foldBudget && !opaquePublicAddress && storageAvailable;
-        folded |= prefixFold;
+        folded |= prefixFold || splitPrefix;
         exact |= prefixExact;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
