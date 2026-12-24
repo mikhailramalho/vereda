@@ -533,10 +533,16 @@ public:
 
     private:
       llvm::DenseMap<const void *, llvm::SmallVector<std::pair<const void *, bool>, 2>> next;
-      // Cache only the current pair, in both directions.
-      enum Path { Unchecked, None, Inclusive, Strict };
-      mutable const void *from = nullptr, *to = nullptr;
-      mutable Path forward = Unchecked, reverse = Unchecked;
+      // A comparison may ask both directions. Keep the last two sources
+      // so the reverse question does not displace the forward search.
+      enum Path : uint8_t { None, Inclusive, Strict };
+      struct Search {
+        const void *source = nullptr;
+        llvm::SmallDenseMap<const void *, Path, 4> reached;
+        llvm::SmallVector<const void *, 4> pending;
+      };
+      mutable Search searches[2];
+      mutable unsigned recent = 0;
     };
     Edges unsignedEdges, signedEdges;
     // Boolean facts that actually contributed an edge or an offset limit.
