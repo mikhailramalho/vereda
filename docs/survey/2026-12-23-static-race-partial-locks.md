@@ -26,6 +26,9 @@ rules below are our own.
   through the nearest thread that created both sides, which must run once. A
   joined thread covers its own children only if it joins each of them on every
   path to its return and nothing calls `pthread_exit`.
+- A join names the thread whose create wrote the handle into the same local
+  slot. The slot must be the create's handle argument, and its address may go
+  nowhere else, or another store could change the handle (#2591).
 - A wait on a condition variable releases its mutex and takes it again. No
   access lies between, so the lock set after it is the one before it. The
   condition variable counts as an atomic access.
@@ -95,8 +98,7 @@ ones.
 
 The protocol invariant runs only when the static proof fails. On the 519 race
 tasks where both fail, all their runs together grow by 5 s, with 5 s at most on
-one task. 180 thread tasks that main solves kept their verdicts, before I
-added the index ranges.
+one task. A sample of 180 thread tasks that main solves kept its verdicts.
 
 ## Tests
 
