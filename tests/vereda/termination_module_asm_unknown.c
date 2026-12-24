@@ -1,4 +1,6 @@
 // RUN: --property-file %S/properties/termination.prp
+// RUN: -m32 --property unreach-call
+// RUN: -m64 --property unreach-call
 // EXPECT: ^VERIFICATION UNKNOWN: module-level assembly$
 // EXPECT: ^UNKNOWN$
 // Module-level assembly puts spin in .init_array, so the loader runs it
