@@ -38,6 +38,21 @@ inline bool threadByteModel(llvm::StringRef name) {
       .Default(false);
 }
 
+// The functions that say what a pointer points to.
+inline bool isPointerQuery(llvm::StringRef name) {
+  return name == "__VERIFIER_is_allocated" || name == "__VERIFIER_pointer_object" ||
+         name == "__VERIFIER_pointer_offset";
+}
+
+// Whether the program calls one. Their answers need what is otherwise kept
+// only to check accesses: where the life of a local ends, and which addresses
+// name no object.
+inline bool queriesPointers(const llvm::Module &m) {
+  return llvm::any_of(m.functions(), [](const llvm::Function &f) {
+    return isPointerQuery(f.getName()) && !f.use_empty();
+  });
+}
+
 // Old-style declarations and calls across modules can disagree on their
 // function types. Resolving their target does not validate their signature.
 inline llvm::Function *calledFunction(const llvm::CallBase &call) {
