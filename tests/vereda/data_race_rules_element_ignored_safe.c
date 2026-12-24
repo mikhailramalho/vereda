@@ -12,9 +12,9 @@ pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER, n = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t c = PTHREAD_COND_INITIALIZER;
 int x, turn;
 struct e { int d; pthread_mutex_t k; } a[3];
-static int pick(void) { int i = __VERIFIER_nondet_int(); if (i < 0 || i > 2) abort(); return i; }
 void *w(void *arg) {
-  int i = pick();
+  int i = __VERIFIER_nondet_int();
+  if (i < 0 || i > 2) abort();
   pthread_mutex_lock(&a[i].k);
   pthread_mutex_lock(&m);
   a[i].d++;

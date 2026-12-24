@@ -2,21 +2,23 @@
 // pre-spawn publication, and lockset protection at each access.
 #include "analysis/race.h"
 #include "analysis/andersen.h"
+#include "analysis/index_range.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CFG.h>
-#include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
-
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/MathExtras.h>
+
 #include <limits>
-#include <numeric>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 
@@ -84,10 +86,12 @@ class Proof {
   std::map<ThreadKey, std::unique_ptr<Thread>> threads;
   // Workers' own creations need the position of each worker access.
   bool nested = false;
-  // The threads that run each allocation site.
+  // The threads that run each allocation site, on the stack or the heap.
   std::map<const Value *, std::set<const Thread *>> allocators;
   std::vector<std::pair<Lock, Instruction *>> mutexInits;
   std::map<ThreadKey, CallInst *> joined;
+
+  IndexRanges ranges;
 
   DominatorTree &dom(Function &f) {
     auto &tree = doms[&f];
@@ -130,21 +134,41 @@ class Proof {
     const Value *object;
     uint64_t stride, offset;
   };
+  // The sum of the offsets between an object and a pointer: a multiple of
+  // stride plus offset, modulo the address space, and at most reach away
+  // from zero.
+  struct Offsets {
+    uint64_t stride = 0, offset = 0, reach = 0;
+  };
   // Follow address arithmetic, arguments and merges back to the objects.
-  // Pointer arithmetic stays inside its object, as the target sets assume,
-  // so an index times its scale never wraps. False if some source is unknown.
-  bool places(const Value *ptr, uint64_t stride, int64_t offset, std::vector<Place> &out,
+  // False if some source is unknown.
+  bool places(Value *ptr, Offsets sum, std::vector<Place> &out,
               SmallPtrSetImpl<const Value *> &path) {
     if (out.size() > 32)
       return false;
     if (isa<ConstantPointerNull>(ptr))
       return true;
     if (isa<GlobalVariable, AllocaInst>(ptr)) {
-      uint64_t place = stride ? uint64_t((offset % int64_t(stride) + int64_t(stride)) % int64_t(stride))
-                              : uint64_t(offset);
-      if (!stride && offset < 0)
+      // Offsets that cannot leave half the address space never wrap: no
+      // object is larger. A wrapped sum still keeps its remainder modulo a
+      // power of two.
+      auto *g = dyn_cast<GlobalVariable>(ptr);
+      auto size =
+          g ? dl.getTypeAllocSize(g->getValueType())
+            : cast<AllocaInst>(ptr)->getAllocationSize(dl).value_or(TypeSize::getScalable(1));
+      uint64_t half = uint64_t(1) << (dl.getIndexTypeSizeInBits(ptr->getType()) - 1);
+      if (size.isScalable() || size.getFixedValue() >= half || sum.reach >= half) {
+        if (!sum.stride)
+          return false;
+        sum.stride &= -sum.stride;
+      }
+      if (sum.stride)
+        sum.offset = APInt(64, sum.offset).srem(APInt(64, sum.stride)).getSExtValue();
+      if (int64_t(sum.offset) < 0 && !sum.stride)
         return false;
-      out.push_back({ptr, stride, place});
+      if (int64_t(sum.offset) < 0)
+        sum.offset += sum.stride;
+      out.push_back({ptr, sum.stride, sum.offset});
       return true;
     }
     if (auto *gep = dyn_cast<GEPOperator>(ptr)) {
@@ -153,36 +177,40 @@ class Proof {
       APInt constant(bits, 0);
       if (!gep->collectOffset(dl, bits, scales, constant))
         return false;
-      for (auto &[index, scale] : scales)
-        stride = std::gcd(stride, scale.abs().getZExtValue());
-      if (stride > uint64_t(INT32_MAX))
-        return false;
-      return places(gep->getPointerOperand(), stride, offset + constant.getSExtValue(), out, path);
+      sum.offset += uint64_t(constant.getSExtValue());
+      sum.reach = SaturatingAdd(sum.reach, constant.abs().getZExtValue());
+      auto *use = dyn_cast<Instruction>(gep);
+      for (auto &[index, scale] : scales) {
+        uint64_t width = scale.abs().getZExtValue();
+        sum.stride = std::gcd(sum.stride, width);
+        sum.reach = SaturatingMultiplyAdd(use ? ranges.magnitude(index, use) : UINT64_MAX, width,
+                                          sum.reach);
+      }
+      return sum.stride <= uint64_t(INT32_MAX) && places(gep->getPointerOperand(), sum, out, path);
     }
     if (!path.insert(ptr).second)
       return false;
     bool ok = false;
     if (auto *phi = dyn_cast<PHINode>(ptr))
-      ok = all_of(phi->incoming_values(),
-                  [&](const Value *v) { return places(v, stride, offset, out, path); });
+      ok = all_of(phi->incoming_values(), [&](Value *v) { return places(v, sum, out, path); });
     else if (auto *sel = dyn_cast<SelectInst>(ptr))
-      ok = places(sel->getTrueValue(), stride, offset, out, path) &&
-           places(sel->getFalseValue(), stride, offset, out, path);
+      ok = places(sel->getTrueValue(), sum, out, path) &&
+           places(sel->getFalseValue(), sum, out, path);
     else if (auto *arg = dyn_cast<Argument>(ptr); arg && arg->getParent() != &entry)
-      ok = all_of(arg->getParent()->users(), [&](const User *u) {
+      ok = all_of(arg->getParent()->users(), [&](User *u) {
         auto *c = dyn_cast<CallInst>(u);
         return c && c->getCalledOperand() == arg->getParent() && arg->getArgNo() < c->arg_size() &&
-               places(c->getArgOperand(arg->getArgNo()), stride, offset, out, path);
+               places(c->getArgOperand(arg->getArgNo()), sum, out, path);
       });
     path.erase(ptr);
     return ok;
   }
   std::map<const Value *, std::optional<std::vector<Place>>> placed;
-  const std::optional<std::vector<Place>> &places(const Value *ptr) {
+  const std::optional<std::vector<Place>> &places(Value *ptr) {
     auto [it, fresh] = placed.try_emplace(ptr);
     SmallPtrSet<const Value *, 8> path;
     std::vector<Place> out;
-    if (fresh && places(ptr, 0, 0, out, path))
+    if (fresh && places(ptr, {}, out, path))
       it->second = std::move(out);
     return it->second;
   }
@@ -230,8 +258,8 @@ class Proof {
   // Record an access to every object ptr may point to. When ptr has a single
   // known base object at a constant in-bounds offset, keep the exact byte
   // range; otherwise cover the whole object conservatively.
-  bool record(const Thread *spawn, Instruction *site, const Protection &state,
-              Value *ptr, std::optional<uint64_t> width, bool write, bool atomic) {
+  bool record(const Thread *spawn, Instruction *site, const Protection &state, Value *ptr,
+              std::optional<uint64_t> width, bool write, bool atomic) {
     // Worker ordering depends on the spawn, while the main thread
     // needs the original site for dominance and reachability.
     if (spawn && !nested)
@@ -258,6 +286,8 @@ class Proof {
           if (auto *g = dyn_cast<GlobalVariable>(obj);
               g && (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized()))
             return false;
+          if (auto *local = dyn_cast<AllocaInst>(obj); local && !local->isStaticAlloca())
+            return false;
           for (const Place &p : here)
             accesses[obj].push_back({spawn, site, p.offset, p.offset + *width, p.stride, write,
                                      atomic || state.depth != 0, state});
@@ -276,7 +306,8 @@ class Proof {
           begin = uint64_t(constOff);
           end = begin + *width;
         }
-        accesses[g].push_back({spawn, site, begin, end, 0, write, atomic || state.depth != 0, state});
+        accesses[g].push_back(
+            {spawn, site, begin, end, 0, write, atomic || state.depth != 0, state});
       } else if (auto *local = dyn_cast<AllocaInst>(obj)) {
         if (!local->isStaticAlloca())
           return false;
@@ -303,8 +334,8 @@ class Proof {
     return true;
   }
 
-  bool recordTyped(const Thread *spawn, Instruction *site, const Protection &state,
-                   Value *ptr, Type *type, bool write, bool atomic) {
+  bool recordTyped(const Thread *spawn, Instruction *site, const Protection &state, Value *ptr,
+                   Type *type, bool write, bool atomic) {
     TypeSize width = dl.getTypeStoreSize(type);
     if (width.isScalable())
       return false;
@@ -322,12 +353,14 @@ class Proof {
       return;
     CallInst *create = nullptr;
     for (User *u : slot->users()) {
+      if (auto *s = dyn_cast<StoreInst>(u); s && s->getPointerOperand() != slot)
+        return;
       if (isa<LoadInst, StoreInst, LifetimeIntrinsic>(u))
         continue;
       auto *c = dyn_cast<CallInst>(u);
       if (create || !c || !ir::calledFunction(*c) ||
-          ir::calledFunction(*c)->getName() != "pthread_create" ||
-          cyclic(c->getParent()) || !dom(*c->getFunction()).dominates(c, load))
+          ir::calledFunction(*c)->getName() != "pthread_create" || cyclic(c->getParent()) ||
+          !dom(*c->getFunction()).dominates(c, load))
         return;
       create = c;
     }
@@ -418,10 +451,9 @@ class Proof {
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
-                      name.starts_with("pthread_cond_") ||
-                      name == "malloc" || name == "calloc" || name == "aligned_alloc" ||
-                      name == "valloc" || name == "free" || name == "sleep" ||
-                      name == "usleep" || name == "sched_yield")))
+                      name.starts_with("pthread_cond_") || name == "malloc" || name == "calloc" ||
+                      name == "aligned_alloc" || name == "valloc" || name == "free" ||
+                      name == "sleep" || name == "usleep" || name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
@@ -429,8 +461,7 @@ class Proof {
       if (c.arg_size() != 4 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
       auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
-      if (!worker || worker->isDeclaration() || worker->isVarArg() ||
-          worker->arg_size() > 1 ||
+      if (!worker || worker->isDeclaration() || worker->isVarArg() || worker->arg_size() > 1 ||
           (worker->arg_size() && !worker->getArg(0)->getType()->isPointerTy()) ||
           !worker->getReturnType()->isPointerTy())
         return false;
@@ -440,8 +471,8 @@ class Proof {
         Function *root = site->getFunction();
         thread.reset(new Thread{spawn, &c, site, (spawn && spawn->many) || !once(&c, *root)});
       }
-      return recordTyped(spawn, site, state, c.getArgOperand(0),
-                         dl.getIntPtrType(c.getContext()), true, false) &&
+      return recordTyped(spawn, site, state, c.getArgOperand(0), dl.getIntPtrType(c.getContext()),
+                         true, false) &&
              scan(*worker, thread.get(), nullptr, {});
     }
     if (name == "pthread_join") {
@@ -506,16 +537,17 @@ class Proof {
       mutexes.insert(*g);
       if (!state.locks.count(*g))
         distrusted.insert(*g);
-      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, true) &&
-             (c.arg_size() == 2 ||
-              record(spawn, outer ? outer : &c, state, c.getArgOperand(2), std::nullopt, false, false));
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
+                    true) &&
+             (c.arg_size() == 2 || record(spawn, outer ? outer : &c, state, c.getArgOperand(2),
+                                          std::nullopt, false, false));
     }
-    if ((name == "pthread_cond_signal" || name == "pthread_cond_broadcast") &&
-        c.arg_size() == 1)
+    if ((name == "pthread_cond_signal" || name == "pthread_cond_broadcast") && c.arg_size() == 1)
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, true);
     if (name == "pthread_cond_init" && c.arg_size() == 2 &&
         isa<ConstantPointerNull>(c.getArgOperand(1)))
-      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, false);
+      return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
+                    false);
     if (name == "pthread_mutex_trylock") {
       if (c.arg_size() != 1 || !c.hasOneUse())
         return false;
@@ -568,8 +600,7 @@ class Proof {
     }
     // An arbitrary pointer has no complete targets, so its use still refuses.
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
-            (!c.getType()->isPointerTy() ||
-             name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
+            (!c.getType()->isPointerTy() || name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
            is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
                                     "__assert_fail", "exit", "_exit", "sleep", "usleep",
                                     "sched_yield"},
@@ -578,7 +609,8 @@ class Proof {
 
   // Carry protection across CFG edges, keeping the locks held on every path
   // to a block. Direct helpers inherit their caller's state and return
-  // theirs. Atomic depth must agree. A helper's accesses occupy its call site in the main thread.
+  // theirs. Atomic depth must agree. A helper's accesses occupy its call
+  // site in the thread's root function.
   std::optional<Protection> scan(Function &f, const Thread *spawn, Instruction *outer,
                                  const Protection &initial) {
     if (active.contains(&f))
@@ -605,7 +637,9 @@ class Proof {
         auto access = [&](Value *ptr, Type *type, bool write) {
           return recordTyped(spawn, outer ? outer : &i, state, ptr, type, write, i.isAtomic());
         };
-        if (auto *l = dyn_cast<LoadInst>(&i)) {
+        if (isa<AllocaInst>(i)) {
+          allocators[&i].insert(spawn);
+        } else if (auto *l = dyn_cast<LoadInst>(&i)) {
           if (!access(l->getPointerOperand(), l->getType(), false))
             return std::nullopt;
         } else if (auto *s = dyn_cast<StoreInst>(&i)) {
@@ -736,11 +770,9 @@ class Proof {
   }
 
   bool safe(const Value *obj, const Access &a, const Access &b, bool threadPrivateLocal) {
-    if (disjoint(a.begin, a.end, a.stride, b) ||
-        (a.atomic && b.atomic))
+    if (disjoint(a.begin, a.end, a.stride, b) || (a.atomic && b.atomic))
       return true;
-    if (a.spawn == b.spawn &&
-        (!a.spawn || !a.spawn->many || threadPrivateLocal))
+    if (a.spawn == b.spawn && (!a.spawn || !a.spawn->many || threadPrivateLocal))
       return true;
     for (auto lock : a.protection.locks)
       if (b.protection.locks.count(lock) && !distrusted.count(lock) &&
@@ -800,15 +832,10 @@ public:
       // creation reaches it only through a pointer some object holds: a
       // pointer read from unknown contents has no complete targets, and its
       // use has refused the proof already.
-      bool own = isa<AllocaInst>(obj) ||
-                 (isa<CallBase>(obj) && !list.empty() &&
-                  allocators[obj] == std::set<const Thread *>{list[0].spawn});
-      if (own && !pt.escaped(obj) &&
-          !storedLocals.contains(obj) && !list.empty()) {
+      if (!list.empty() && !pt.escaped(obj) && !storedLocals.contains(obj)) {
         const Thread *owner = list[0].spawn;
-        threadPrivateLocal =
-            owner != nullptr &&
-            all_of(list, [&](const Access &a) { return a.spawn == owner; });
+        threadPrivateLocal = owner && allocators[obj] == std::set<const Thread *>{owner} &&
+                             all_of(list, [&](const Access &a) { return a.spawn == owner; });
       }
       // Include a write paired with itself for repeated dynamic spawns.
       auto reads = llvm::partition(list, [](const Access &a) { return a.write; });
