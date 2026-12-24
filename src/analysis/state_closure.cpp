@@ -8,8 +8,10 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 using namespace llvm;
@@ -493,7 +495,29 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
     points.erase(std::unique(points.begin(), points.end()), points.end());
   }
   std::map<Key, Summary> seen;
-  // Exploration is depth first. Each pending alternative needs only
+  // When widening suggested a possible error, try new combinations of
+  // guard regions before revisiting a region with different exact values.
+  // This key only controls order. Coverage still needs the full key above.
+  std::set<Key> scheduled;
+  auto firstInRegion = [&](Key &key) {
+    for (auto &[v, f] : key) {
+      if (!f.constant() || !counters.contains(v))
+        continue;
+      auto it = cuts.find(v);
+      if (it == cuts.end()) {
+        f = {};
+        continue;
+      }
+      // Each sorted list begins at unsigned zero.
+      auto upper = llvm::upper_bound(it->second, f.constant()->getValue(),
+                                     [](const APInt &a, const APInt &b) { return a.ult(b); });
+      f = ConstantInt::get(m.getContext(), *std::prev(upper));
+    }
+    return scheduled.insert(std::move(key)).second;
+  };
+  std::deque<State> deferred;
+  bool trackEdges = true;
+  // Within a depth-first traversal each pending alternative needs only
   // the length of the shared edge prefix and its own successor. Keep
   // one active route outside the coverage key and the input budget.
   decltype(path.edges) edges;
@@ -520,22 +544,34 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   };
   // Every successor is explored, covered by a previous header summary,
   // or forces fallback to ordinary BMC.
-  while (!pending.empty()) {
+  while (!pending.empty() || !deferred.empty()) {
+    bool resume = pending.empty();
+    if (resume) {
+      // The depth-first prefix is gone. The persistent input log still
+      // describes this path, so replay without the optional edge check.
+      trackEdges = false;
+      pending.emplace_back(std::move(deferred.front()), 0);
+      deferred.pop_front();
+    }
     auto [s, depth, successor] = std::move(pending.back());
     pending.pop_back();
     edges.resize(depth);
     auto take = [&](BasicBlock *to) {
-      if (s.log && edges.size() < MaxSavedFacts)
+      if (trackEdges && s.log && edges.size() < MaxSavedFacts)
         edges.emplace_back(s.pc, to);
       s.jump(to);
     };
     if (successor)
       take(successor);
     while (Instruction *i = s.pc) {
-      if (++steps > MaxSteps || pending.size() > MaxPending || s.stack.size() > 32)
+      if (++steps > MaxSteps || pending.size() + deferred.size() > MaxPending ||
+          s.stack.size() > 32)
         return false;
-      if (headers.contains(i->getParent()) &&
-          i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
+      // A deferred header has already been entered and checked for coverage.
+      if (resume)
+        resume = false;
+      else if (headers.contains(i->getParent()) &&
+               i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
         ++s.visits;
         // Only arguments, incoming phis and dominating definitions
         // can still be live from the previous iteration.
@@ -625,6 +661,12 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         if (summary.include(numbers))
           break;
         summary.restore(s);
+        if (!proposals && !path.inputs.empty() && !firstInRegion(key)) {
+          if (!affordable(s, 1))
+            return false;
+          deferred.push_back(std::move(s));
+          break;
+        }
       }
       if (auto *b = dyn_cast<UncondBrInst>(i)) {
         s.jump(b->getSuccessor(0));
@@ -675,7 +717,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           for (auto item : sw->cases()) {
             if (!range.contains(item.getCaseValue()->getValue()))
               continue;
-            if (pending.size() + cases.size() >= MaxPending)
+            if (pending.size() + deferred.size() + cases.size() >= MaxPending)
               return false;
             cases.emplace_back(item.getCaseValue(), item.getCaseSuccessor());
           }
