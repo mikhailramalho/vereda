@@ -713,8 +713,10 @@ head:
   br i1 %choice, label %left, label %right
 left:
   %four = shl i8 %x, 2
-  %nine = mul i8 %y, 9
-  %lx = add i8 %four, %nine
+  %nine = mul i8 9, %y
+  %none = mul i8 %y, 0
+  %same = add i8 %nine, %none
+  %lx = add i8 %four, %same
   %twice = mul i8 %y, -2
   %ly = sub i8 %twice, %x
   br label %merge

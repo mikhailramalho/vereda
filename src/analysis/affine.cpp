@@ -554,38 +554,26 @@ struct Hull {
     auto a = expression(b->getOperand(0)), c = expression(b->getOperand(1));
     if (!a || !c)
       return std::nullopt;
-    switch (b->getOpcode()) {
-    case Instruction::Add:
-    case Instruction::Sub:
-      return combine(*a, *c, b->getOpcode() == Instruction::Sub);
-    case Instruction::Mul: {
-      auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
+    auto op = b->getOpcode();
+    if (op == Instruction::Add || op == Instruction::Sub)
+      return combine(*a, *c, op == Instruction::Sub);
+    // affineOperation leaves a product or a shift by a constant.
+    auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
+    APInt factor(width + 2, 1);
+    if (op == Instruction::Shl)
+      factor <<= k->getZExtValue();
+    else {
       if (!k) {
-        k = dyn_cast<ConstantInt>(b->getOperand(0));
+        k = cast<ConstantInt>(b->getOperand(0));
         std::swap(a, c);
       }
-      if (!k)
-        return std::nullopt;
       if (k->isZero())
         return SparseRow{};
-      APInt factor = compact(k->getValue().sext(width + 1));
-      for (auto &term : *a)
-        term.second = product(term.second, factor);
-      return a;
+      factor = compact(k->getValue().sext(width + 1));
     }
-    case Instruction::Shl: {
-      auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
-      if (!k || k->getValue().uge(width))
-        return std::nullopt;
-      APInt factor(width + 2, 1);
-      factor <<= k->getZExtValue();
-      for (auto &term : *a)
-        term.second = product(term.second, factor);
-      return a;
-    }
-    default:
-      return std::nullopt; // right shifts are not affine maps
-    }
+    for (auto &term : *a)
+      term.second = product(term.second, factor);
+    return a;
   }
   // A precise, full-width store replaces the coordinate. Partial and
   // unplaced writes forget every potentially overlapping coordinate.
