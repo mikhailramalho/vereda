@@ -1259,7 +1259,7 @@ public:
       uint64_t bytes = heapSyncExtent(c, heap.pointer);
       if (!size || !bytes || size->getLimitedValue() % bytes) continue;
       uint64_t count = size->getLimitedValue() / bytes;
-      auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+      auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
       auto offsets = t.range(enc.assuming(mem.offset(pointer)), known);
       uint64_t first = offsets ? offsets->lo / bytes : 0;
       uint64_t last = offsets ? std::min(count, offsets->hi / bytes + 1) : count;
@@ -8294,7 +8294,7 @@ private:
       auto observed = [&](Term x, unsigned w) {
         if (!x || !x.isBV() || x.width() != w)
           return ConstantRange::getFull(w);
-        auto r = t.range(x, [&](const Term &term) { return encode::Encoder::known(enc.facts, term); });
+        auto r = t.range(x, [&](const Term &term) { return enc.known(enc.facts, term); });
         return r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
                  : ConstantRange::getFull(w);
       };
@@ -10810,7 +10810,7 @@ private:
           auto bounds = inside;
           enc.learn(accepted, bounds);
           for (Term input : summary->inputs)
-            if (auto b = encode::Encoder::known(bounds, input))
+            if (auto b = enc.known(bounds, input))
               replacements.emplace_back(input, t.bv(b->ulo, input.width()));
         }
         for (Output &out : outputs) {
@@ -12545,7 +12545,7 @@ private:
         if (!h.result)
           continue;
         auto range = t.rangeReuse(a.phiValues[h.index], [&](const Term &x) {
-          return encode::Encoder::known(a.facts, x);
+          return enc.known(a.facts, x);
         });
         if (!range) {
           h.result = {};
@@ -12576,9 +12576,9 @@ private:
       if (!x || !x.isBV() || x.width() > 64)
         continue;
       auto fixed = [&](const encode::Encoder::Facts &facts) -> std::optional<uint64_t> {
-        if (auto *v = t.constant(encode::Encoder::root(facts, x)))
+        if (auto *v = t.constant(enc.root(facts, x)))
           return v->getZExtValue();
-        if (auto b = encode::Encoder::known(facts, x); b && b->ulo == b->uhi)
+        if (auto b = enc.known(facts, x); b && b->ulo == b->uhi)
           return b->ulo;
         return std::nullopt;
       };
@@ -17575,7 +17575,7 @@ private:
       guard = t.boolean(false);
       return 0; // the path is infeasible
     }
-    auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+    auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
     if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
       return r->lo;
     if (!ask)

@@ -114,9 +114,9 @@ public:
   // What two paths' facts on one term both say, if anything: for a join.
   static std::optional<Fact> join(const Fact &a, const Fact &b);
   // The term facts makes x equal to at the end of its chain, else x.
-  static Term root(const Facts &facts, Term x);
+  Term root(const Facts &facts, Term x);
   // The bounds facts gives x, if any.
-  static std::optional<Terms::Bounds> known(const Facts &facts, const Term &x);
+  std::optional<Terms::Bounds> known(const Facts &facts, const Term &x);
   // e as the path being walked sees it (Terms::assuming).
   Term assuming(Term e);
   // Native floating constants can be solver conversions of literal bits.
@@ -452,6 +452,15 @@ private:
     Term x, sign; // sign: copysign's second operand
   };
   llvm::DenseMap<const void *, SignOp> signOps;
+  // Keep the snapshot alive so its fact pointers remain valid and any
+  // mutation produces a different root. Joins need the original links.
+  struct Resolved {
+    Term root;
+    const Fact *last;
+  };
+  Facts resolvedFacts;
+  llvm::DenseMap<const Fact *, Resolved> resolved;
+  Resolved resolve(const Facts &facts, Term x);
   // Retaining the snapshot makes mutations copy on write, so identity is
   // a version even when narrow calls set between two of its queries.
   Facts narrowFacts;

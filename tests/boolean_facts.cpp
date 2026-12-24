@@ -275,6 +275,31 @@ int main() {
   enc.learn(t.lnot(t.eq(b, t.bv(6, 32))), enc.facts);
   enc.learn(t.eq(a, b), enc.facts);
   enc.learn(t.eq(b, c), enc.facts);
+  // A chain can end in a term with bounds, an unrecorded leaf, or
+  // a constant whose bounds live on the last link. Alternate snapshots
+  // after warming the same path to catch stale representative reuse.
+  {
+    auto chain = enc.facts;
+    chain.set(Encoder::key(a), {b, std::nullopt});
+    chain.set(Encoder::key(b), {c, std::nullopt});
+    chain.set(Encoder::key(c), {Term(), Terms::Bounds{2, 9, 2, 9}});
+    auto sibling = chain;
+    assert(enc.root(chain, a) == c);
+    auto bounds = enc.known(chain, a);
+    assert(bounds && bounds->uhi == 9);
+    Term leaf = t.symbol("leaf", (*solver)->mkBVSort(32));
+    chain.set(Encoder::key(c), {leaf, std::nullopt});
+    assert(!enc.known(chain, a));
+    assert(enc.root(chain, a) == leaf);
+    chain.set(Encoder::key(leaf), {t.bv(7, 32), Terms::Bounds{7, 7, 7, 7}});
+    assert(enc.root(chain, b) == t.bv(7, 32));
+    bounds = enc.known(chain, a);
+    assert(bounds && bounds->ulo == 7);
+    assert(enc.root(sibling, a) == c);
+    bounds = enc.known(sibling, a);
+    assert(bounds && bounds->ulo == 2);
+    assert(chain.find(Encoder::key(a))->equal == b);
+  }
   Term assumptions = t.land(t.land(t.lnot(t.eq(a, t.bv(5, 32))),
                                    t.lnot(t.eq(b, t.bv(6, 32)))),
                             t.land(t.eq(a, b), t.eq(b, c)));
