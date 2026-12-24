@@ -656,6 +656,26 @@ static void dropLoadChecks(Module &m) {
   }
 }
 
+// Puts a deref check of length 0, which claims nothing, before each
+// lifetime.end of the locals keepExpiredLocals marked.
+static void holdEnds(Module &m) {
+  SmallVector<std::pair<IntrinsicInst *, AllocaInst *>, 8> ends;
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (Instruction &i : f.getEntryBlock())
+        if (auto *a = dyn_cast<AllocaInst>(&i); a && a->getMetadata(AccessedAfterEnd))
+          for (User *u : a->users())
+            if (auto *ii = dyn_cast<IntrinsicInst>(u);
+                ii && ii->getIntrinsicID() == Intrinsic::lifetime_end)
+              ends.emplace_back(ii, a);
+  // Made once they are all known: a call put in a block makes LLVM number the
+  // block's instructions again for the next comesBefore.
+  for (auto [end, a] : ends) {
+    IRBuilder<> b(end);
+    b.CreateCall(derefCheckFunction(m), {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
+  }
+}
+
 // After mem2reg, an access to a local where its life may have ended (a
 // llvm.lifetime.end on some path to it with no lifetime.start after) is
 // often a load or store of the alloca itself, as in p = &a; } *p. SROA
@@ -666,9 +686,10 @@ static void dropLoadChecks(Module &m) {
 // keeps InstCombine from erasing a start and an end with nothing between
 // them. settleDerefChecks erases it after InstCombine. A call taking the
 // alloca counts as an access, and such an alloca is marked
-// (AccessedAfterEnd), so that the walker follows its life.
-static void keepExpiredLocals(Module &m) {
-  Function *check = nullptr;
+// (AccessedAfterEnd), so that the walker follows its life. For a program with
+// pointer queries (queried), so is one whose address is stored or converted:
+// a later pass may turn a load of that address into the alloca.
+static void keepExpiredLocals(Module &m, bool queried) {
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
@@ -685,6 +706,7 @@ static void keepExpiredLocals(Module &m) {
       SmallPtrSet<Instruction *, 8> accesses;
       SmallPtrSet<Value *, 8> seen{a};
       SmallVector<Value *, 8> pointers{a};
+      bool escapes = false; // the pointer itself is stored or converted
       while (!pointers.empty())
         for (User *u : pointers.pop_back_val()->users())
           if (isa<GetElementPtrInst, PHINode, SelectInst>(u)) {
@@ -692,8 +714,12 @@ static void keepExpiredLocals(Module &m) {
               pointers.push_back(u);
           } else if (auto *ui = dyn_cast<Instruction>(u);
                    ui && (getLoadStorePointerOperand(ui) ||
-                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
+                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd()))) {
             accesses.insert(ui); // a call may read or write through it too
+            escapes |= isa<StoreInst>(ui) && seen.contains(cast<StoreInst>(ui)->getValueOperand());
+          } else {
+            escapes |= !isa<ICmpInst>(u) && !isa<CallBase>(u);
+          }
       // a's markers and accesses, by block and in the block's order, so that
       // the analysis reads these and not every instruction of the function
       // once per local (#1234).
@@ -762,23 +788,13 @@ static void keepExpiredLocals(Module &m) {
               break;
             }
       }
-      if (accessed)
+      if (accessed || (queried && escapes))
         expired.push_back(a);
     }
-    // Made once the function's locals are all known: a call put in a block
-    // makes LLVM number the block's instructions again for the next
-    // comesBefore.
-    for (AllocaInst *a : expired) {
-      if (!check)
-        check = derefCheckFunction(m);
+    for (AllocaInst *a : expired)
       a->setMetadata(AccessedAfterEnd, MDNode::get(m.getContext(), {}));
-      for (User *u : make_early_inc_range(a->users()))
-        if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->getIntrinsicID() == Intrinsic::lifetime_end) {
-          IRBuilder<> b(ii);
-          b.CreateCall(check, {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)});
-        }
-    }
   }
+  holdEnds(m);
 }
 
 // SROA splits a local that holds no array into scalars, drops a load or
@@ -4467,20 +4483,22 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
 
 // An uninitialised local is one nondet value (plan, section 4.5), as in
 // ESBMC. mem2reg would turn each read of it into undef, a new value at
-// every use, so each scalar local, and each scalar field of a struct local,
-// first gets a call to a bodyless __VERIFIER_nondet_ function, which the
-// walker reads as one fresh value. A call, not freeze poison: InstCombine
-// may replace that by any constant. Each call is tagged with the variable it
-// stands for, so that dropUninitialisedRecords can remove the assignment of
-// it that mem2reg would put in the trace. A scalar local never read before
+// every use, so each scalar local, each scalar field of a struct local and
+// each scalar element of a vector first gets a call to a bodyless
+// __VERIFIER_nondet_ function, which the walker reads as one fresh value. A
+// call, not freeze poison: InstCombine may replace that by any constant. Each
+// call is tagged with the variable it stands for, so that
+// dropUninitialisedRecords can remove the assignment of it that mem2reg would
+// put in the trace. A local that is no struct or array and never read before
 // it is written gets none (writtenBeforeRead).
 //
-// A local that holds an array, or a variable-length array, stays in memory,
-// whose untouched bytes the walker reads as one unknown value already. But
-// SROA and InstCombine fold a load from an alloca nothing has written to
-// undef, so two reads of one element would differ (issue #9). A call to __vereda_uninitialised, which only writes through its
-// argument and does not capture it, right after the alloca keeps them from
-// folding; the walker treats it as a no-op.
+// A local that holds an array, a variable-length array, or a type with no such
+// value (i1, bfloat) stays in memory, whose untouched bytes the walker reads
+// as one unknown value already. But SROA and InstCombine fold a load from an
+// alloca nothing has written to undef, so two reads of one element would
+// differ (issue #9). A call to __vereda_uninitialised, which only writes
+// through its argument and does not capture it, right after the alloca keeps
+// them from folding; the walker treats it as a no-op.
 static const char *UninitialisedMD = "vereda.uninitialised";
 
 // Whether scalar local a is only stored to and loaded, each load after a
@@ -5602,7 +5620,7 @@ static bool scalar(const Type *ty) {
 
 // The type of local a: that of its accesses where it is an array of bytes, as
 // rustc declares every local, and each access covers it whole in one scalar
-// type. Others keep the bytes: nondetLocals gives only a scalar a value.
+// type. Others keep the bytes: nondetLocals marks those no scalar covers.
 static Type *localType(const AllocaInst &a) {
   auto *bytes = dyn_cast<ArrayType>(a.getAllocatedType());
   if (!bytes || !bytes->getElementType()->isIntegerTy(8))
@@ -5634,6 +5652,18 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   opaque->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Mod));
   opaque->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
   auto markUninitialised = [&](IRBuilder<> &b, AllocaInst *a) { b.CreateCall(opaque, {a}); };
+  // A vector whose elements lie in memory as those of an array do, and are
+  // scalars: each gets a value.
+  auto scalars = [&](Type *ty) -> FixedVectorType * {
+    auto *vec = dyn_cast<FixedVectorType>(ty);
+    if (!vec || !scalar(vec->getElementType()))
+      return nullptr;
+    const DataLayout &dl = m.getDataLayout();
+    return dl.getTypeSizeInBits(vec->getElementType()) ==
+                   dl.getTypeAllocSizeInBits(vec->getElementType())
+               ? vec
+               : nullptr;
+  };
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
@@ -5644,7 +5674,7 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
     for (Instruction &inst : instructions(f))
       if (auto *a = dyn_cast<AllocaInst>(&inst))
         if (Type *ty = localType(*a); !a->isStaticAlloca() || a->isArrayAllocation() ||
-                                      !scalar(ty) || !writtenBeforeRead(a, dt, ty))
+                                      ty->isAggregateType() || !writtenBeforeRead(a, dt, ty))
           locals.push_back(a);
     for (AllocaInst *a : locals) {
       IRBuilder<> b(a->getNextNode());
@@ -5653,16 +5683,18 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
         markUninitialised(b, a);
         continue;
       }
-      // Whether the local holds an array with elements; a flexible or
-      // zero-length array member holds no bytes to read.
-      std::function<bool(Type *)> hasArray = [&](Type *ty) {
+      // Whether the local holds bytes that leaves gives no value: an array
+      // with elements (a flexible or zero-length array member holds no bytes
+      // to read), or a type such as i1 or bfloat.
+      std::function<bool(Type *)> hasOpaque = [&](Type *ty) {
         if (auto *st = dyn_cast<StructType>(ty))
-          return any_of(st->elements(), hasArray);
-        auto *at = dyn_cast<ArrayType>(ty);
-        return at && at->getNumElements() > 0;
+          return any_of(st->elements(), hasOpaque);
+        if (auto *at = dyn_cast<ArrayType>(ty))
+          return at->getNumElements() > 0;
+        return !scalar(ty) && !scalars(ty);
       };
       Type *local = a->isArrayAllocation() ? a->getAllocatedType() : localType(*a);
-      if (a->isArrayAllocation() || hasArray(local))
+      if (a->isArrayAllocation() || hasOpaque(local))
         markUninitialised(b, a);
       TinyPtrVector<DbgVariableRecord *> declares = findDVRDeclares(a);
       MDNode *variable = declares.empty() ? nullptr : declares.front()->getVariable();
@@ -5673,6 +5705,14 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
               for (unsigned i = 0; i < st->getNumElements(); ++i) {
                 path.push_back(b.getInt32(i));
                 leaves(st->getElementType(i), path);
+                path.pop_back();
+              }
+              return;
+            }
+            if (auto *vec = scalars(ty)) {
+              for (unsigned i = 0; i < vec->getNumElements(); ++i) {
+                path.push_back(b.getInt32(i));
+                leaves(vec->getElementType(), path);
                 path.pop_back();
               }
               return;
@@ -8590,10 +8630,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   dropProvenIndexChecks(*module);
   settleDerefChecks(*module);
   keepOverrunLocals(*module);
-  if (derefCheck) {
+  if (derefCheck)
     checkUnusedLoads(*module, false);
-    keepExpiredLocals(*module);
-  }
+  if (bool queried = queriesPointers(*module); derefCheck || queried)
+    keepExpiredLocals(*module, queried);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   if (derefCheck)
@@ -8754,6 +8794,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
+          isPointerQuery(af.getName()) ||
           ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held" ||
             af.getName() == "__vereda_havoc" || af.getName() == "__vereda_check_free") &&
            af.arg_size() == 1) ||
@@ -8897,7 +8938,13 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // bare unreachable blocks after the checked CFG cleanup, failing its audit.
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
+    // It runs InstCombine again.
+    bool hold = queriesPointers(*module);
+    if (hold)
+      holdEnds(*module);
     settleOverflowChecks(*module, library);
+    if (hold)
+      settleDerefChecks(*module);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
     // restore exit snapshots before the walker can rebind those registers.

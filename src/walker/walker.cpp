@@ -8,6 +8,7 @@
 
 #include "analysis/andersen.h"
 #include "analysis/loops.h"
+#include "analysis/race.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
 #include "analysis/termination.h"
@@ -299,6 +300,7 @@ struct Frame {
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
+  SmallVector<Term, 0> dynamicLocals; // its other than static allocas, for pointer queries
   SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
   DenseMap<ir::DebugRootVariable, Term> namedRoots;
   DenseSet<ir::DebugRootVariable> coarseRoots;
@@ -545,6 +547,7 @@ public:
     mutexOnly = !threads && ir::needsMutexLedger(m) && !opts.sequentialThreadPrefix;
     // Function-return checkpoints retain the suspended callers' roots too.
     trackExitRoots = tracksLeaks();
+    queriesPointers = ir::queriesPointers(m);
     preparePrefixPolynomials(m);
   }
 
@@ -650,7 +653,8 @@ public:
     for (Function &fn : m)
       if (Term p = mem.globalIfAny(&fn))
         nameObject(p, {fn.getName().str(), nullptr, "", true});
-    mem.trackGarbage = counts(false) || opts.property == Property::ValidMemSafety;
+    mem.trackGarbage =
+        counts(false) || opts.property == Property::ValidMemSafety || queriesPointers;
     memory::State st = mem.initial();
     for (const GlobalVariable &g : m.globals())
       ownObject(st, &g, mem.global(&g), m.getDataLayout());
@@ -757,7 +761,8 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i);
+        cast && !numericArguments.contains(cast->getPointerOperand())) {
       // Recovering a joined integer does not publish a pointer. Its
       // numeric address may coincide with an automatic object's storage.
       Term pointer = enc.value(cast->getPointerOperand());
@@ -2594,10 +2599,22 @@ public:
                           t.bv(0, mem.pointerBits()));
       if (!threadProves(guard, aligned))
         handleInvalid.push_back(t.land(guard, t.lnot(aligned)));
+      Term attempted = guard;
+      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
+      bool checked = false;
       if (privateAddress(handle)) {
         Term readable = mem.readable(st, handle, bytes);
-        if (!threadProves(guard, readable))
+        if (!threadProves(guard, readable)) {
+          // A private out-of-bounds handle write is itself a potential
+          // valid-deref violation. Check it before spawning and keep the
+          // admission obligation on all remaining paths.
+          if (opts.property == Property::ValidMemSafety && accessChecked()) {
+            Term bad = accessChecks(c, guard, handle, type, st);
+            guard = t.land(guard, t.lnot(bad));
+            checked = true;
+          }
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
+        }
       }
       threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
@@ -2617,9 +2634,10 @@ public:
             is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
                                     worker.getName()))
           return;
+        // Validate the target even if the handle check stopped the spawn.
+        known = t.lor(known, match);
         Term active = t.land(guard, match);
         if (t.isFalse(active)) return;
-        known = t.lor(known, match);
         unsigned depth = 0;
         for (unsigned parent = trace.thread; parent; parent = workers[parent-1].parent)
           depth += workers[parent-1].function == &worker;
@@ -2642,12 +2660,12 @@ public:
           if (Term address = mem.globalIfAny(&fn))
             start(fn, t.eq(target, address));
       }
-      synchronizationInvalid.push_back(t.land(guard, t.lnot(known)));
+      synchronizationInvalid.push_back(t.land(attempted, t.lnot(known)));
       guard = spawned;
       events.events[currentEvent].guard = guard;
       events.events[currentEvent].kind = concurrency::Event::Create;
-      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
-      accessChecks(c, guard, handle, type, st);
+      if (!checked)
+        accessChecks(c, guard, handle, type, st);
       if (privateAddress(handle))
         mem.store(st, handle, id, type);
       else {
@@ -3418,8 +3436,15 @@ public:
         mutexCertificates.push_back({trace.thread, identity, t.boolean(false), initialized});
       enc.facts = {};
       auto mark = enc.markBindings();
-      if (!worker.function->arg_empty())
-        enc.bind(worker.function->getArg(0), worker.argument);
+      if (!worker.function->arg_empty()) {
+        auto *arg = worker.function->getArg(0);
+        // An integer sent through void * can numerically coincide with a
+        // private object. Audit all callers and uses once per worker before
+        // walking any conversion. Later memory accesses still need admission.
+        if (auditedArguments.insert(arg).second)
+          analysis::collectNumericPointers(*threadMain, arg, numericArguments);
+        enc.bind(arg, worker.argument);
+      }
       size_t start = events.events.size();
       threadPhiDefined.clear();
       undefinedThreadResult = t.boolean(false);
@@ -3881,6 +3906,8 @@ public:
     for (const auto &worker : workers) {
       const auto &create = events.events[worker.create];
       const auto &end = events.events[worker.end];
+      if (!worker.function->arg_empty() && numericArguments.contains(worker.function->getArg(0)))
+        continue;
       Term valid = threadResultAllowed(worker.argument);
       for (const auto &local : sharedStack) {
         Term same = t.eq(mem.object(worker.argument), mem.object(local.pointer));
@@ -4710,7 +4737,8 @@ private:
                 f.getArg(2)->getType());
       enc.bind(f.getArg(2), envp);
     }
-    t.addConstraint(t.sle(t.bv(1, w), argc));
+    positiveArgc = t.sle(t.bv(1, w), argc);
+    t.addConstraint(positiveArgc);
     if (f.getArg(1)->use_empty())
       return;
     // argv is an object of argc + 1 entries, so that its bounds are checked,
@@ -4932,6 +4960,7 @@ private:
   // of which can be attributed, and a made-up address dereferenced without
   // a compare.
   bool prunedRelations = false;
+  bool queriesPointers = false; // ir::queriesPointers
   const Function *entryFunction = nullptr;
 
   // Allocation sites a pointer can be attributed to.
@@ -14592,6 +14621,11 @@ private:
         const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_rounding");
         enc.setRounding(g ? mem.load(st, mem.global(g), g->getValueType()) : Term());
       }
+      // This ends the variable-length arrays allocated since the stack was
+      // saved, but not those before.
+      if (name.starts_with("llvm.stackrestore"))
+        for (const Term &p : frame.dynamicLocals)
+          mem.setMayHaveEnded(p);
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
@@ -14608,8 +14642,7 @@ private:
           endStack(enc.value(a), guard);
         bool reusableStack = opts.induction && mem.reuseStack;
         bool captured = a && !threads && !mutexOnly && capturedStackLocal(*a);
-        if (!shared && (!a || (!reusableStack && !captured &&
-                               (!accessChecked() || !mortal(*a)))))
+        if (!shared && (!a || (!reusableStack && !captured && !endsLife(*a))))
           return guard;
         bool start = name.starts_with("llvm.lifetime.start");
         Term p = enc.value(a);
@@ -15082,6 +15115,38 @@ private:
                     t.land(guard, enc.assuming(t.given(violated, guard, true))),
                     "array bounds violated: pointer arithmetic overflow", "", nullptr,
                     checks::Property::ArrayBounds);
+      }
+      return guard;
+    }
+    // What a contract says of a pointer: whether size bytes at p lie in a
+    // live object, and the object and the offset p points to.
+    if (ir::isPointerQuery(name)) {
+      if (opts.induction)
+        throw Unsupported(name.str() + " under k-induction");
+      bool allocated = name == "__VERIFIER_is_allocated";
+      if (c.arg_size() != (allocated ? 2 : 1) || !c.getArgOperand(0)->getType()->isPointerTy() ||
+          !c.getType()->isIntegerTy())
+        throw Unsupported("signature of " + name.str());
+      unsigned bits = c.getType()->getIntegerBitWidth();
+      Term p = enc.value(c.getArgOperand(0));
+      // A number cut to fewer bits would make two objects one.
+      if (!allocated && bits < std::max(mem.object(p).width(), mem.pointerBits()))
+        throw Unsupported("signature of " + name.str());
+      if (allocated) {
+        // No object has more bytes than a pointer can count.
+        Term given = enc.value(c.getArgOperand(1));
+        Term len = enc.resize(given, mem.pointerBits(), false);
+        Term fits = t.eq(enc.resize(len, given.width(), false), given);
+        if (given.width() <= mem.pointerBits())
+          fits = t.boolean(true);
+        Term unknown = enc.fresh(Type::getInt1Ty(c.getContext()), "is_allocated");
+        Term holds = enc.assuming(t.land(fits, mem.allocated(st, p, len, unknown)));
+        enc.bind(&c, bits == 1 ? holds : t.ite(holds, t.bv(1, bits), t.bv(0, bits)));
+      } else {
+        // Two pointers whose objects are unknown may share one or not.
+        Term known = name == "__VERIFIER_pointer_object" ? mem.object(p) : mem.offset(p);
+        enc.bind(&c, enc.assuming(t.ite(mem.objectUnknown(p), enc.fresh(c.getType(), "pointer_query"),
+                                        enc.resize(known, bits, false))));
       }
       return guard;
     }
@@ -17195,11 +17260,12 @@ private:
   // nothing: p must not point into a local whose life ended
   // (Memory::expired), named when it can be only one, and the bytes must
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
-  void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
+  // Return the guarded bounds violation for callers that must stop there.
+  Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
     if (!accessChecked() ||
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
-      return;
+      return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
     Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
@@ -17232,7 +17298,7 @@ private:
     }
     Term violated = t.land(guard, enc.assuming(bounds));
     if (t.isFalse(violated))
-      return;
+      return violated;
     assertion(at, violated,
               scalar ? (heap ? "dereference failure: Access to object out of bounds: heap object"
                              : "dereference failure: Access to object out of bounds")
@@ -17241,6 +17307,7 @@ private:
               "", &boundsCheck,
               scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
                      : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
+    return violated;
   }
 
   // A write at inst through p where guard holds, which fails where p points
@@ -17761,8 +17828,16 @@ private:
     // Address-only escapes need no provenance lifetime checks in the base,
     // but their extents must become reusable when a step call returns too.
     if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
-        mem.reuseStack || captured || (accessChecked() && mortal(a)))
+        mem.reuseStack || captured || endsLife(a))
       frame.locals.push_back(p);
+    if (queriesPointers && !a.isStaticAlloca())
+      frame.dynamicLocals.push_back(p);
+  }
+
+  // Whether the end of local a's life can matter: to the check of an access
+  // or to the answer of a pointer query.
+  bool endsLife(const AllocaInst &a) {
+    return (accessChecked() || queriesPointers) && mortal(a);
   }
 
   // Whether lifetime.start s of a mortal local a starts a's next life as a
@@ -18706,12 +18781,9 @@ private:
   // or envp: POSIX makes each an array of pointers to strings ending with
   // a null pointer. Each pointer is read, through the null one, with the
   // checks storeChecks makes but the write's, so it must lie within the
-  // array's object, and initialised (initialisedRead), and each string
-  // through stringRead. A null array is
-  // not read: Linux takes it as empty. The walk must be exact, so an array
-  // whose object, size or offset is not known (main's argv, whose size
-  // follows argc), or with more than MaxStringRead bytes to walk, ends the
-  // run UNKNOWN.
+  // array's object, and initialised. Linux takes a null array as empty.
+  // Bound the walk by the largest possible suffix. The individual loads
+  // still stop at the actual end on each path, even before this bound.
   void stringArrayRead(const Instruction &c, Term guard, Value *a, memory::State &st) {
     if (!accessChecked())
       return;
@@ -18731,17 +18803,38 @@ private:
     if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
     const APInt *obj = t.constant(mem.object(p));
-    const APInt *size = t.constant(mem.size(mem.object(p)));
-    const APInt *off = t.constant(mem.offset(p));
-    if (!obj || obj->isZero() || !size || !off)
+    if (!obj || obj->isZero())
       throw Unsupported("an exec array of strings whose extent is not known");
-    uint64_t room = off->ult(*size) ? (*size - *off).getZExtValue() : 0;
-    for (uint64_t i = 0; !t.isFalse(guard); ++i) {
-      Term at = mem.advance(p, t.bv(i * w, mem.pointerBits()));
+    unsigned bits = mem.pointerBits();
+    Term size = mem.size(mem.object(p)), off = mem.offset(p);
+    Term room = enc.assuming(t.ite(t.ult(off, size), t.sub(size, off), t.bv(0, bits)));
+    // The runtime imposes a lower bound on argc before any branch.
+    // Combine it with signed path limits on argc for the size query.
+    auto facts = enc.facts;
+    if (positiveArgc && !t.constant(room))
+      enc.learn(positiveArgc, facts);
+    auto known = [&](const Term &v) { return enc.known(facts, v); };
+    auto range = t.range(room, known);
+    uint64_t bound = range ? range->hi : UINT64_MAX;
+    if (!t.constant(room) && bound > MaxStringRead) {
+      auto sizes = t.range(size, known);
+      auto offsets = t.range(off, known);
+      if (sizes)
+        bound = sizes->hi - (offsets ? std::min(offsets->lo, sizes->hi) : 0);
+      if (bound > MaxStringRead)
+        throw Unsupported("an exec array of strings whose extent is not known");
+    }
+    for (uint64_t i = 0; !t.isFalse(guard); i += w) {
+      Term at = mem.advance(p, t.bv(i, bits));
+      // Check the first missing slot too, before restricting the load to
+      // paths on which a complete pointer fits. This also prevents wrap.
       storeChecks(c, guard, at, w, st, false);
-      if (room < (i + 1) * w)
+      if (bound < i + w)
         return;
-      if (i * w >= MaxStringRead)
+      guard = t.land(guard, enc.assuming(t.uge(room, t.bv(i + w, bits))));
+      if (t.isFalse(guard))
+        return;
+      if (i >= MaxStringRead)
         throw Unsupported("an exec array of strings too long to read");
       guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
@@ -19201,7 +19294,7 @@ private:
   std::vector<std::pair<Term, Term>> threadHandleGuards;
   Function *threadMain = nullptr;
   Argument *scanArgv = nullptr;
-  Term scanArgc;
+  Term scanArgc, positiveArgc;
   DenseMap<unsigned, std::pair<Term, Term>> argumentScans;
   Term threadAttempt;
   bool forwardPrefix = false;
@@ -19242,6 +19335,7 @@ private:
   bool eventRegionsUnknown = false;
   struct PublishedPointer { Term guard, pointer, clock; };
   std::vector<PublishedPointer> threadPointers;
+  SmallPtrSet<const Value *, 8> auditedArguments, numericArguments;
   DenseMap<const Value *, Term> copiedProvenance;
 
   struct Worker {
