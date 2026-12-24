@@ -18485,6 +18485,20 @@ private:
       return;
     if (first)
       readChecks(c, guard, p, 1, st);
+    // A zero in the last byte proves that any in-bounds suffix
+    // terminates. Use the current memory, including conditional writes.
+    // This is a proof query only, not another program read. It cannot
+    // replace the intervening byte checks when tracking initialization.
+    auto mayOverrun = [&](Term path) {
+      if (opts.uninitCheck || t.isFalse(path))
+        return path;
+      Term last = mem.advance(p, t.sub(t.sub(size, off), t.bv(1, mem.pointerBits())));
+      Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
+      return t.land(path, t.lnot(t.eq(byte, t.bv(0, 8))));
+    };
+    if (!t.constant(obj) && !incomplete() && !opts.uninitCheck &&
+        unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
+      return;
     if (!t.constant(obj))
       return unchecked("a string read through a pointer into one of many objects at " +
                        ir::location(c).display());
@@ -18544,7 +18558,7 @@ private:
       end = t.land(end, t.ult(room, t.bv(limit, w)));
     if (!t.isFalse(end))
       accessChecks(c, end, mem.advance(p, room), i8, st);
-    if (!incomplete() && !unreachable(rest))
+    if (!incomplete() && !unreachable(mayOverrun(rest)))
       unchecked("a string read with no end in the first " + std::to_string(i) +
                 " bytes searched at " + ir::location(c).display());
   }
