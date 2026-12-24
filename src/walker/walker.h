@@ -264,6 +264,9 @@ struct Options {
   std::function<unsigned(unsigned)> nextBound;
   // Set only after the schedule encoding and semantic admission checks finish.
   bool *allSchedules = nullptr;
+  // Permit a counterexample-only search after an admission failure. A
+  // nonempty reason means the driver must discard any other result.
+  std::string *partialSchedule = nullptr;
   bool deadlockCheck = false;
   bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
