@@ -7301,7 +7301,6 @@ private:
     unsigned w = c.allowed.empty() ? 0 : c.allowed[0].getBitWidth();
     auto fits = [&](Type *ty) {
       return ty->isIntegerTy(w) || (c.zeroExtendTerms && ty->isIntegerTy() &&
-                                    ty->getIntegerBitWidth() > 1 &&
                                     ty->getIntegerBitWidth() < w);
     };
     if (!w || c.terms.empty() || c.header != l->getHeader())
@@ -7644,18 +7643,33 @@ private:
       return;
     bool base = !opts.induction && opts.candidates->observeBaseHeaders;
     auto *step = opts.candidateTransition;
+    auto recordPhis = [&](const Arrival &a, Candidates::BaseVisit &visit) {
+      unsigned n = 0;
+      for (const PHINode &p : l->getHeader()->phis()) {
+        auto term = a.phiValues[n++];
+        if (p.getType()->isIntegerTy() && term)
+          visit.values.try_emplace(&p, term);
+      }
+    };
+    if (step && step->samples && opts.induction == 1 && check && !assume &&
+        !arrivals.empty()) {
+      // A header may have no candidates in the base walk. Seed proposals
+      // from the first pre-havoc arrival and still check every entry.
+      auto &entry = step->entryValues[l->getHeader()];
+      unsigned n = 0;
+      for (const PHINode &p : l->getHeader()->phis()) {
+        auto term = arrivals.front().phiValues[n++];
+        if (p.getType()->isIntegerTy() && term)
+          if (auto *k = t.constant(term))
+            entry.try_emplace(&p, *k);
+      }
+    }
     // Read only already bound terms. Re-encoding a value or loading a
     // memory cell here could introduce new symbols into the step.
     if (step && step->samples && opts.induction == 1 && assume && !check) {
       for (Arrival &a : arrivals) {
         CandidateTransition::Sample sample{{a.guard, {}}, a.mem.known};
-        unsigned n = 0;
-        for (const PHINode &p : l->getHeader()->phis()) {
-          auto term = a.phiValues[n++];
-          if (!p.getType()->isIntegerTy() || !term)
-            continue;
-          sample.values.try_emplace(&p, term);
-        }
+        recordPhis(a, sample);
         // An enclosing induction variable can occur in a projected
         // relation even when the inner body never reads it directly.
         for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop())
@@ -7687,6 +7701,10 @@ private:
         analysis::CandidateValues constants;
         bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
+        // Also retain phis without range candidates for the first
+        // transition's sampled affine equations.
+        if (step && step->samples && assume)
+          recordPhis(a, visit);
         for (size_t n : headerIndices(l->getHeader())) {
           const auto &c = opts.candidates->list[n];
           if (!evaluable(c, l, fi))
@@ -19319,13 +19337,13 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
       x = t.bv(constant->getValue());
     else if (auto it = visit.values.find(value); it != visit.values.end())
       x = it->second;
-    if (!x || coefficient.getBitWidth() != width ||
-        (x.width() != width && (!c.zeroExtendTerms || !x.isBV() || x.width() > width)))
+    if (!x || coefficient.getBitWidth() != width || (!x.isBV() && !x.isBool()) ||
+        (x.width() != width && (!c.zeroExtendTerms || x.width() > width)))
       return std::nullopt;
-    if (c.zeroExtendTerms && x.width() < width)
+    if (x.isBool())
+      x = t.ite(x, t.bv(1, width), t.bv(0, width));
+    else if (c.zeroExtendTerms && x.width() < width)
       x = t.zext(x, width - x.width());
-    if (width == 1)
-      x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
     sum = t.add(sum, t.mul(t.bv(coefficient), x));
   }
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
