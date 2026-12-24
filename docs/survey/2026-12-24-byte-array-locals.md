@@ -22,4 +22,16 @@ still reports it. The rule holds for any IR, whatever compiler made it.
 
 A local that rustc reads by its fields stays in memory, as before.
 
+## Gain
+
+Of 27 harnesses sampled from the Rust standard library, 6 pass with the change
+and 5 without it: `check_align_of_val_raw_dangling_u64` ran for 120 s before and
+now takes 4 s. Two harnesses that spend their time in the solver take the same
+time as before, 17 to 21 s, with 276 objects instead of 289 and 274 instead of
+290.
+
+`nonzero_check_wrapping_abs_i64` timed out before and now fails. Its contract
+calls `__VERIFIER_is_allocated` and `__VERIFIER_pointer_object`, which have no
+body here and so give any value. With both defined it passes.
+
 Follow-up issues: none
