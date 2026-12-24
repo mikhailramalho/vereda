@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
       // Alternatives are refuted in turn, and may contain one another.
       if (pick(3) == 0) claim = s.mkOr(claim, any(p));
       if (pick(3) == 0) claim = s.mkOr(claim, s.mkAnd(s.mkNot(claim), any(p)));
-      auto r = vereda::solver::refuteByBoxes(s, {claim});
+      auto r = vereda::solver::refuteByBoxes(s, {claim}, /*branch=*/pick(2));
       ++answers[r.kind];
       if (r.kind != BoxResult::Refuted && r.kind != BoxResult::Reached)
         continue;

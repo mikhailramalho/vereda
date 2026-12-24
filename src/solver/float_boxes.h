@@ -19,7 +19,8 @@ struct BoxResult {
 };
 
 // Decides whether each claim in turn can hold together with the current
-// assertions, up to the first that is not refuted.
-BoxResult refuteByBoxes(camada::SMTSolver &s, llvm::ArrayRef<camada::SMTExprRef> claims);
+// assertions, up to the first that is not refuted. The number of boxes is
+// polynomial in the size of the formula unless branch is set.
+BoxResult refuteByBoxes(camada::SMTSolver &s, llvm::ArrayRef<camada::SMTExprRef> claims, bool branch);
 
 } // namespace vereda::solver

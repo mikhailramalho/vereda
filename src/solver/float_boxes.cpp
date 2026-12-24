@@ -80,6 +80,11 @@ struct Value {
   }
   bool zero() const { return contains(APFloat::getZero(lo->getSemantics())); }
   bool infinite() const { return number && (lo->isInfinity() || hi->isInfinity()); }
+  bool operator==(const Value &o) const {
+    return kind == o.kind && canTrue == o.canTrue && canFalse == o.canFalse && bits == o.bits &&
+           number == o.number && nan == o.nan && exact == o.exact && lo.has_value() == o.lo.has_value() &&
+           (!lo || (lo->bitwiseIsEqual(*o.lo) && hi->bitwiseIsEqual(*o.hi)));
+  }
   bool single() const {
     return kind == Bool ? canTrue != canFalse : kind == BV ? bits->isSingleElement() : exact;
   }
@@ -187,6 +192,11 @@ struct Formula {
   std::vector<unsigned> roots, live, inputs;
   std::vector<Value> values;
   std::vector<char> matters; // by node, for openInputs
+  std::vector<char> changed; // by node, for possible; never set for a constant
+  bool current = false;      // values are those of some box of this query
+  // What the last box leaves open: the conditions without a value, and the
+  // exponents that the results still range over.
+  std::pair<size_t, size_t> unsettled;
   DenseMap<BitwuzlaTerm, unsigned> index;
   DenseMap<BitwuzlaTerm, BitwuzlaTerm> defined; // by an asserted equality
   DenseMap<BitwuzlaTerm, BitwuzlaTerm> bitsOf;  // v, given to_fp(v) = f
@@ -834,23 +844,6 @@ struct Formula {
     return found;
   }
 
-  // What the box just evaluated leaves open: the conditions without a value,
-  // then the exponents that the results still range over.
-  std::pair<size_t, size_t> unsettled() const {
-    size_t conditions = 0, exponents = 0;
-    for (const auto *part : {&live, &inputs})
-      for (unsigned i : *part) {
-        const Value &v = values[i];
-        if (v.kind == Value::Bool) conditions += !v.single();
-        if (v.kind != Value::FP) continue;
-        exponents += v.nan && v.number;
-        if (!v.number || v.exact) continue;
-        unsigned fraction = APFloat::semanticsPrecision(v.lo->getSemantics()) - 1;
-        exponents += (ordinal(*v.hi).ashr(fraction) - ordinal(*v.lo).ashr(fraction)).getZExtValue();
-      }
-    return {conditions, exponents};
-  }
-
   // Says that each input has the value it had at the point just evaluated.
   void assertPoint(Bitwuzla *solver) const {
     auto *tm = bitwuzla_get_term_mgr(solver);
@@ -877,12 +870,45 @@ struct Formula {
     }
   }
 
-  // Whether the roots can all hold in the box; certain when they must.
+  // Adds what a value leaves open, or takes it back.
+  void count(const Value &v, bool add) {
+    size_t n = v.kind == Value::Bool && !v.single();
+    unsettled.first += add ? n : -n;
+    if (v.kind != Value::FP || !v.number || v.exact) return;
+    unsigned fraction = APFloat::semanticsPrecision(v.lo->getSemantics()) - 1;
+    n = v.nan + (ordinal(*v.hi).ashr(fraction) - ordinal(*v.lo).ashr(fraction)).getZExtValue();
+    unsettled.second += add ? n : -n;
+  }
+
+  // Takes the part of the formula that a query over the roots needs.
+  void select() {
+    live.clear();
+    inputs.clear();
+    cone(roots, live, inputs);
+    current = false;
+  }
+
+  // Whether the roots can all hold in the box; certain when they must. The
+  // values stay those of the last box, so only what depends on an input that
+  // differs from it is evaluated again. After select() everything is.
   bool possible(ArrayRef<Value> box, bool &certain) {
+    changed.resize(nodes.size());
+    if (!current) unsettled = {0, 0};
+    auto set = [&](unsigned i, Value v) {
+      changed[i] = !current || !(v == values[i]);
+      if (!changed[i]) return;
+      if (current) count(values[i], false);
+      count(v, true);
+      values[i] = std::move(v);
+    };
     for (size_t i = 0; i < inputs.size(); ++i)
-      values[inputs[i]] = box[i];
+      set(inputs[i], box[i]);
     for (unsigned i : live)
-      values[i] = evaluate(nodes[i]);
+      if (!current || llvm::any_of(nodes[i].kids, [&](unsigned k) { return changed[k]; }))
+        set(i, evaluate(nodes[i]));
+      else
+        changed[i] = false;
+    current = true;
     certain = true;
     for (unsigned r : roots) {
       if (!values[r].canTrue) return false;
@@ -894,12 +920,13 @@ struct Formula {
 
 } // namespace
 
-// Refutes the formula's roots, or stops at a point where they all hold or a
-// box where no halving makes progress. This ends, since a split shrinks the
-// range of an input. Only a split that settles a condition or an exponent
-// leaves two boxes, so their number is at worst exponential in how many of
-// those the first box leaves open.
-static BoxResult::Kind refute(Formula &f, BoxResult &out) {
+// Refutes the formula's roots, or stops at a point where they all hold or at
+// a box where no halving makes progress. A halving that refutes a half always
+// does. One that leaves two boxes does if together they leave less open than
+// the whole, so there are at most as many of those as conditions and exponents
+// open at first. When branching, it is enough that each half leaves less open.
+// The number of boxes can then be exponential in that count.
+static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
   out.inputs = std::max<unsigned>(out.inputs, f.inputs.size());
   out.nodes += f.live.size();
   SmallVector<Value> start;
@@ -914,45 +941,44 @@ static BoxResult::Kind refute(Formula &f, BoxResult &out) {
   struct Open {
     SmallVector<Value> box;
     std::pair<size_t, size_t> unsettled;
-    SmallVector<size_t> order;
-  };
-  auto look = [&](SmallVector<Value> box) {
-    Open o{std::move(box), f.unsettled(), {}};
-    o.order = f.openInputs(o.box);
-    return o;
   };
   if (!visit(start))
     return BoxResult::Refuted;
   std::vector<Open> open;
-  open.push_back(look(std::move(start)));
+  open.push_back({std::move(start), f.unsettled});
   while (!open.empty()) {
     auto here = std::move(open.back());
     open.pop_back();
     bool certain;
+    f.possible(here.box, certain);
+    auto order = f.openInputs(here.box);
     auto point = here.box;
     for (auto &v : point)
       v = middle(v);
     bool holds = f.possible(point, certain);
-    if (holds || here.order.empty())
+    if (holds || order.empty())
       return holds && certain ? BoxResult::Reached : BoxResult::Open;
-    // Halve an input only if that refutes a half or settles a condition in
-    // both, else if both halves range over fewer exponents.
     enum { None, Exponents, Conditions } best = None;
     SmallVector<Open> next;
-    for (size_t at : here.order) {
+    for (size_t at : order) {
       auto [low, high] = halves(here.box[at]);
       SmallVector<Open> left;
+      size_t total = 0;
       auto gain = Conditions;
       for (auto *half : {&high, &low}) {
         auto box = here.box;
         box[at] = std::move(*half);
         if (!visit(box)) continue;
-        left.push_back(look(std::move(box)));
+        left.push_back({std::move(box), f.unsettled});
         const auto &now = left.back().unsettled;
+        total += now.first + now.second;
         gain = std::min(gain, now.first < here.unsettled.first ? Conditions
                               : now < here.unsettled ? Exponents : None);
       }
-      if (left.size() < 2) gain = Conditions;
+      if (left.size() < 2)
+        gain = Conditions;
+      else if (!branch)
+        gain = total < here.unsettled.first + here.unsettled.second ? Conditions : None;
       if (gain > best) {
         best = gain;
         next = std::move(left);
@@ -961,12 +987,14 @@ static BoxResult::Kind refute(Formula &f, BoxResult &out) {
     }
     if (best == None)
       return BoxResult::Open;
+    // Every box has to be refuted, so try first the one more likely to fail.
+    llvm::stable_sort(next, [](const Open &a, const Open &b) { return a.unsettled < b.unsettled; });
     for (auto &o : next) open.push_back(std::move(o));
   }
   return BoxResult::Refuted;
 }
 
-BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given) {
+BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given, bool branch) {
   BoxResult out;
   if (given.empty()) {
     out.kind = BoxResult::Refuted;
@@ -1021,9 +1049,7 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
   for (auto [claim, c] : claims) {
     out.claim = claim;
     f.roots.assign(1, c);
-    f.live.clear();
-    f.inputs.clear();
-    f.cone(c, f.live, f.inputs);
+    f.select();
     // A fact takes part only when it brings no input of its own.
     std::vector<unsigned> others;
     for (const auto &fact : known) {
@@ -1035,10 +1061,8 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
       else
         others.push_back(fact.root);
     }
-    f.live.clear();
-    f.inputs.clear();
-    f.cone(f.roots, f.live, f.inputs);
-    out.kind = refute(f, out);
+    f.select();
+    out.kind = refute(f, branch, out);
     if (out.kind == BoxResult::Refuted)
       continue;
     bool unknown = llvm::any_of(f.inputs, [&](unsigned i) {
@@ -1074,7 +1098,7 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
   return out;
 }
 #else
-BoxResult refuteByBoxes(camada::SMTSolver &, ArrayRef<camada::SMTExprRef>) { return {}; }
+BoxResult refuteByBoxes(camada::SMTSolver &, ArrayRef<camada::SMTExprRef>, bool) { return {}; }
 #endif
 
 } // namespace vereda::solver
