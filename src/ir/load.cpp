@@ -4490,8 +4490,9 @@ static const char *UninitialisedMD = "vereda.uninitialised";
 // dominator tree, once per local; on btor2c's tasks, tens of thousands of
 // locals in one main of thousands of blocks, that was most of IR
 // preparation.
-static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt) {
-  Type *ty = a->getAllocatedType();
+static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt, Type *ty = nullptr) {
+  if (!ty)
+    ty = a->getAllocatedType();
   SmallVector<StoreInst *, 2> stores;
   SmallVector<LoadInst *, 4> loads;
   for (User *u : a->users()) {
@@ -5585,6 +5586,36 @@ static void joinLatches(Function &f) {
   }
 }
 
+// The types the encoder gives a value of their own: not bfloat or
+// ppc_fp128, which a local only stores and loads as bits.
+static bool scalar(const Type *ty) {
+  return (ty->isIntegerTy() && !ty->isIntegerTy(1)) || ty->isPointerTy() || ty->isHalfTy() ||
+         ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() || ty->isFP128Ty();
+}
+
+// The type of local a: that of its accesses where it is an array of bytes, as
+// rustc declares every local, and each access covers it whole in one scalar
+// type. Others keep the bytes: nondetLocals gives only a scalar a value.
+static Type *localType(const AllocaInst &a) {
+  auto *bytes = dyn_cast<ArrayType>(a.getAllocatedType());
+  if (!bytes || !bytes->getElementType()->isIntegerTy(8))
+    return a.getAllocatedType();
+  const DataLayout &dl = a.getDataLayout();
+  Type *ty = nullptr;
+  for (const User *u : a.users()) {
+    if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd())
+      continue;
+    if (!isa<LoadInst, StoreInst>(u) || getLoadStorePointerOperand(u) != &a ||
+        (ty && ty != getLoadStoreType(u)))
+      return bytes;
+    ty = getLoadStoreType(u);
+  }
+  return ty && scalar(ty) && dl.typeSizeEqualsStoreSize(ty) &&
+                 dl.getTypeStoreSize(ty) == dl.getTypeStoreSize(bytes)
+             ? ty
+             : bytes;
+}
+
 static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   SmallVector<WeakVH, 16> generated;
   DenseMap<Type *, FunctionCallee> nondet;
@@ -5596,12 +5627,6 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   opaque->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Mod));
   opaque->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
   auto markUninitialised = [&](IRBuilder<> &b, AllocaInst *a) { b.CreateCall(opaque, {a}); };
-  // The types the encoder gives a value of their own: not bfloat or
-  // ppc_fp128, which a local only stores and loads as bits.
-  auto scalar = [](Type *ty) {
-    return (ty->isIntegerTy() && !ty->isIntegerTy(1)) || ty->isPointerTy() || ty->isHalfTy() ||
-           ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() || ty->isFP128Ty();
-  };
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
@@ -5611,8 +5636,8 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
     SmallVector<AllocaInst *, 8> locals;
     for (Instruction &inst : instructions(f))
       if (auto *a = dyn_cast<AllocaInst>(&inst))
-        if (!a->isStaticAlloca() || a->isArrayAllocation() || !scalar(a->getAllocatedType()) ||
-            !writtenBeforeRead(a, dt))
+        if (Type *ty = localType(*a); !a->isStaticAlloca() || a->isArrayAllocation() ||
+                                      !scalar(ty) || !writtenBeforeRead(a, dt, ty))
           locals.push_back(a);
     for (AllocaInst *a : locals) {
       IRBuilder<> b(a->getNextNode());
@@ -5629,7 +5654,8 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
         auto *at = dyn_cast<ArrayType>(ty);
         return at && at->getNumElements() > 0;
       };
-      if (a->isArrayAllocation() || hasArray(a->getAllocatedType()))
+      Type *local = a->isArrayAllocation() ? a->getAllocatedType() : localType(*a);
+      if (a->isArrayAllocation() || hasArray(local))
         markUninitialised(b, a);
       TinyPtrVector<DbgVariableRecord *> declares = findDVRDeclares(a);
       MDNode *variable = declares.empty() ? nullptr : declares.front()->getVariable();
@@ -5652,7 +5678,7 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
               raw_string_ostream(name) << "__VERIFIER_nondet_uninitialised." << *ty;
               fn = m.getOrInsertFunction(name, FunctionType::get(ty, false));
             }
-            Value *at = path.size() == 1 ? a : b.CreateInBoundsGEP(a->getAllocatedType(), a, path);
+            Value *at = path.size() == 1 ? a : b.CreateInBoundsGEP(local, a, path);
             CallInst *value = b.CreateCall(fn);
             generated.emplace_back(value);
             if (variable)
@@ -5660,7 +5686,7 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
             b.CreateStore(value, at);
           };
       SmallVector<Value *, 4> path{b.getInt32(0)};
-      leaves(a->getAllocatedType(), path);
+      leaves(local, path);
     }
   }
   return generated;
@@ -7963,6 +7989,18 @@ static Expected<std::unique_ptr<Module>> readModule(StringRef path, LLVMContext 
     raw_string_ostream os(msg);
     diag.print(nullptr, os, /*ShowColors=*/false);
     return createStringError(inconvertibleErrorCode(), StringRef(msg).rtrim());
+  }
+  // A direct function alias denotes the same address, including in
+  // constant expressions and static function tables. Resolve it before
+  // collecting call targets or deciding which functions escape.
+  for (GlobalAlias &alias : make_early_inc_range(module->aliases())) {
+    auto *target = dyn_cast_or_null<Function>(alias.getAliasee());
+    if (!target || alias.isInterposable() || target->isInterposable() ||
+        target->isDeclarationForLinker() || alias.getAddressSpace() != target->getAddressSpace() ||
+        alias.getValueType() != target->getFunctionType())
+      continue;
+    alias.replaceAllUsesWith(target);
+    alias.eraseFromParent();
   }
   return module;
 }
