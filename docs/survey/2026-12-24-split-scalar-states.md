@@ -54,6 +54,10 @@ All 2,302 driver tasks with an unreach-call answer, proof step only.
 No proof was lost. The new proofs take 0.18 s in the median. One takes more
 than 5 s: `43_2a` bfa, 5 to 49 s.
 
+The 164 new proofs were also run through `vereda-wrapper.py` with k-induction
+and a 60 s limit, on a loaded machine. 163 answer TRUE, the slowest in 14.6 s.
+`43_2a` bfa runs out of time. A random 16 of them all run out of time on main.
+
 The 306 tasks by the kind of rule they check:
 
 | Rule | Open before | Proved now |
@@ -82,7 +86,7 @@ whose error calls are guarded by many scalars. Run one at a time, twice:
   proved: `busybox-1.22.0/printf-2`. All 14 error calls there need a null
   `result`, `convert` or `format`. The first is the address of a local, the
   second a named function, and the third has been read through before each
-  test. The expected answer looks wrong. It was changed in 2023 and changed
+  test. A second reading of every caller agrees. The expected answer looks wrong. It was changed in 2023 and changed
   back in 2024.
 - 10,000 random programs with locks, flags, pointers, loops, switches and
   recursion gave 5,825 proofs. None reached the error in 30,000 random runs
