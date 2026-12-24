@@ -12906,7 +12906,8 @@ private:
   // from all SSA origins and a constant displacement from their base.
   // Null cannot be the historical alternative.
   std::optional<std::pair<uint64_t, uint64_t>>
-  historicalExtent(const Value *p, const Loop *local = nullptr) {
+  historicalExtent(const Value *p, const Loop *local = nullptr,
+                   SmallPtrSetImpl<const CallBase *> *sites = nullptr) {
     unsigned bits = mem.pointerBits();
     APInt offset(bits, 0);
     const Value *base = p->stripAndAccumulateConstantOffsets(mem.layout(), offset, true);
@@ -12949,11 +12950,50 @@ private:
       }
       if (size && *size != extent.getZExtValue())
         return std::nullopt;
+      if (sites)
+        sites->insert(call);
       size = extent.getZExtValue();
     }
     if (!size)
       return std::nullopt;
     return std::make_pair(*size, offset.getZExtValue());
+  }
+
+  // Prove a field invariant simultaneously for all the generations a
+  // header PHI can name. The only external input is null. A backedge
+  // can retain any old selection or introduce a fresh object. Every
+  // such object must have been initialized before it can be carried.
+  Term generationField(LoadInst &load, Term fallback) {
+    if (!inductionLoop || !inductionLoop->contains(&load) || innerInvocation(inductionLoop) ||
+        !inductionLoop->isInnermost() || !load.isSimple() || !load.getType()->isIntegerTy() ||
+        !scalarHistoryProperty() || threads || opts.sequentialThreadPrefix)
+      return {};
+    APInt offset(mem.pointerBits(), 0);
+    auto *phi = dyn_cast<PHINode>(load.getPointerOperand()->stripAndAccumulateConstantOffsets(
+        mem.layout(), offset, true));
+    if (!phi || phi->getParent() != inductionLoop->getHeader())
+      return {};
+    SmallPtrSet<const CallBase *, 4> sites;
+    auto extent = historicalExtent(load.getPointerOperand(), inductionLoop, &sites);
+    if (!extent)
+      return {};
+    auto &fi = info(*load.getFunction());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    if (effects.releases() || effects.external || effects.implicitWrites ||
+        !effects.stackSites.empty())
+      return {};
+    auto values = analysis::generationValues(*inductionLoop, fi.dt, load, sites,
+                                             extent->first, extent->second);
+    if (values.empty())
+      return {};
+    // Only the numeric observation is shared. Independent choices for
+    // each read do not assert equality of any two objects or generations.
+    Term result;
+    for (auto *v : values)
+      result = result ? t.ite(enc.fresh(Type::getInt1Ty(load.getContext()), "history.field"),
+                              enc.value(v), result)
+                      : enc.value(v);
+    return t.ite(mem.equal(enc.value(phi), mem.null()), fallback, result);
   }
 
   // The header receives null on entry and a fresh allocation or null on
@@ -17543,6 +17583,9 @@ private:
         rankReads.emplace_back(p, l->getType());
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
       value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
+      if (opts.induction && mem.hasHistory())
+        if (Term field = generationField(*l, value))
+          value = field;
       enc.bind(l, value);
       return true;
     }
