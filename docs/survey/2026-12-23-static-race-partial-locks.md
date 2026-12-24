@@ -10,10 +10,10 @@ tasks, not only the first, and widened both proofs where the count was high.
 
 Two paths may now meet with different locks: the proof keeps the locks held
 on both. A helper may return with other locks than it was called with. RacerF
-also joins lock sets instead of stopping (Tomáš Dacík and Tomáš Vojnar,
-"RacerF: Data Race Detection with Frama-C (Competition Contribution)", TACAS
-2025, doi:10.1007/978-3-031-90660-2_20). It gives no formal guarantee, so the
-rules below are our own.
+keeps the set of lock sets held in each context instead (Tomáš Dacík and Tomáš
+Vojnar, "RacerF: Data Race Detection with Frama-C (Competition Contribution)",
+TACAS 2025, doi:10.1007/978-3-031-90660-2_20). It gives no formal guarantee, so
+the rules below are our own.
 
 - After a join, an unlock may name a mutex that is no longer in the set. A
   mutex that some thread may unlock without surely owning it then protects
@@ -59,6 +59,12 @@ holds, because a wrapped sum keeps its remainder modulo a power of two.
 trip counts, and calls that return only if an argument is not zero, which
 covers the usual `assume_abort_if_not`. For such a call it checks the callee:
 with the argument zero, no path may reach a return.
+
+The argument may be a phi of several tests. At a loop header a phi can hold a
+test of the index from the round before, which says nothing about this one, so
+a phi counts only below the block that defines the index. An earlier version
+missed this and certified a racing program
+(`data_race_rules_index_stale_false.ll`).
 
 ## Protocol invariant
 
