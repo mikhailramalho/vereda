@@ -156,6 +156,7 @@ The main verifier flags:
 | `--invariant-witness FILE` | With `--k-induction`, propose YAML `loop_invariant` claims in `c_expression` format for a single C input. Requires PyYAML. The base case and step check each imported predicate. |
 | `--k-induction` | After each base bound, try an inductive safety proof from arbitrary loop state; see the supported scope above |
 | `--simple-path` | With `--k-induction` for unreach-call, exclude repeated states in the step for audited single loops with integer registers and fixed global addresses. Other loops retain ordinary induction. Pairwise comparisons grow quadratically with the bound. |
+| `--lazy-simple-path` | Use the same audit as `--simple-path` and exclude repeated states only when they occur in an induction model. This can save memory at the cost of more solver calls. If both flags are given, use lazy exclusion. |
 | `--no-incremental-bmc` | Check one bound: unroll until the next iteration is unreachable, or to `--unwind` |
 | `--show-library-states` | Show Rust standard-library states in counterexamples |
 | `--multi-property` | Check every property instead of stopping at the first violation |

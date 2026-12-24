@@ -161,6 +161,14 @@ struct InputProbe {
 
 class ModuleCache;
 
+struct SimplePath {
+  struct State;
+  std::shared_ptr<const State> last;
+
+  // Restrict only the induction property whose model repeated a full state.
+  encode::Term distinct(encode::Terms &, llvm::function_ref<const llvm::APInt *(encode::Term)>) const;
+};
+
 struct Options {
 
   unsigned unwind = 0;             // loop iterations and recursion depth; 0 = until unreachable
@@ -212,6 +220,7 @@ struct Options {
   // Remove repeated states from the arbitrary-header step when the
   // recurrent-state audit can account for every mutable live-in.
   bool simplePath = false;
+  SimplePath *lazyPath = nullptr;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
   // Select a sequential invocation by its calls, innermost first.

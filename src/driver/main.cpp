@@ -179,6 +179,9 @@ static cl::opt<bool> kInductionParallel("k-induction-parallel",
     cl::desc("Run k-induction with concurrent base and inductive steps"), cl::cat(veredaOptions));
 static cl::opt<bool> simplePath("simple-path",
     cl::desc("Restrict unreach-call k-induction to distinct audited loop states"), cl::cat(veredaOptions));
+static cl::opt<bool> lazySimplePath("lazy-simple-path",
+    cl::desc("Enforce simple paths on demand from repeated induction model states"),
+    cl::cat(veredaOptions));
 static cl::list<std::string> invariantMarkers("invariant-markers", cl::Hidden, cl::cat(veredaOptions));
 static cl::opt<bool> kInduction("k-induction", cl::desc("Prove safety by k-induction"), cl::cat(veredaOptions));
 static cl::opt<bool> incrementalBMC(
@@ -504,6 +507,7 @@ struct BMCState {
   bool boundedReduction = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
+  vereda::walker::SimplePath inductionPath;
   std::set<const BasicBlock *> finishedLoops;
   vereda::analysis::WitnessRanges witnessRanges;
   bool abstractBaseProof = false;
@@ -1093,7 +1097,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       opts.uninitCheck = ubUninitCheck && property == Property::All;
       opts.pragmaBounds = false;
       opts.induction = k;
-      opts.simplePath = simplePath;
+      opts.simplePath = simplePath || lazySimplePath;
+      opts.lazyPath = lazySimplePath ? &state.inductionPath : nullptr;
       opts.candidates = &candidates;
       if (sample) {
         sample->reset();
@@ -1260,7 +1265,10 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       std::vector<BMCState::EntryBound> rejected;
       // If this is an abstract SAT result, the exact retry below
       // discards this model before observing the refined query.
+      vereda::encode::Term distinct;
       auto observe = [&](const vereda::checks::Check &check, vereda::solver::Model &model) {
+        if (!check.isUnwinding() && state.inductionPath.last)
+          distinct = state.inductionPath.distinct(state.terms, [&](auto x) { return model.value(x); });
         // Read the model before the solver scope closes. Refinement
         // starts over, so only the final model can change the proposals.
         if (!check.isUnwinding()) {
@@ -1299,7 +1307,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                 values.try_emplace(g, *value);
           }
       };
-      auto decideStep = [&](bool exact) {
+      auto solveStep = [&](bool exact) {
         proposed.clear();
         rejected.clear();
         held.clear();
@@ -1507,6 +1515,26 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         if (result.check)
           result.status.assign(state.checks.size(), Status::NotChecked);
         return result;
+      };
+      // A shortest violation cannot repeat a complete header state.
+      // Refine only the failing property, never the candidates or cuts.
+      // The checked iteration and these restrictions roll back together.
+      auto decideStep = [&](bool exact) {
+        for (;;) {
+          distinct = {};
+          auto result = solveStep(exact);
+          if (!distinct || result.kind != vereda::solver::Verdict::Violated ||
+              result.check->isUnwinding())
+            return result;
+          auto i = result.check - state.checks.data();
+          if (candidateCheck(i))
+            return result;
+          auto &bad = state.checks[i].violated;
+          auto refined = state.terms.land(bad, distinct);
+          if (refined == bad)
+            return result;
+          bad = refined;
+        }
       };
       auto boxed = byBoxes();
       auto verdict = boxed ? std::move(*boxed) : decideStep(/*exact=*/false);

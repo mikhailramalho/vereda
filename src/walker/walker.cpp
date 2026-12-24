@@ -58,6 +58,66 @@ using vereda::Unsupported;
 
 namespace vereda::walker {
 
+// Persistent history makes checkpoint copies constant-size. Diagnostic
+// comparisons use the actual earlier expressions, so unequal affine offsets
+// fold away without introducing a symbolic choice of saved iteration.
+struct SimplePath::State {
+  Term reached;
+  SmallVector<Term, 2> phis;
+  SmallVector<Term, 8> memory;
+  std::shared_ptr<const State> previous;
+
+  Term repeated(encode::Terms &t, const State &old) const {
+    Term same = t.boolean(true);
+    for (unsigned i = 0; i < phis.size() && !t.isFalse(same); ++i)
+      same = t.land(same, t.eq(phis[i], old.phis[i]));
+    for (unsigned i = 0; i < memory.size() && !t.isFalse(same); ++i)
+      same = t.land(same, t.eq(memory[i], old.memory[i]));
+    return t.isFalse(same) ? same : t.land(same, t.land(reached, old.reached));
+  }
+};
+
+Term SimplePath::distinct(encode::Terms &t, function_ref<const APInt *(Term)> value) const {
+  if (!last || !last->previous)
+    return {};
+  // Partition visits by model values, one state component at a time.
+  // A singleton needs no further model queries. A missing value loses a
+  // refinement opportunity, never a possible counterexample.
+  using Group = SmallVector<const State *, 4>;
+  SmallVector<Group, 4> groups(1);
+  for (auto *s = last.get(); s; s = s->previous.get())
+    groups.front().push_back(s);
+  const size_t phis = last->phis.size();
+  for (size_t i = 0; i < phis + last->memory.size() && !groups.empty(); ++i) {
+    SmallVector<Group, 4> next;
+    for (const Group &group : groups) {
+      DenseMap<APInt, Group> buckets;
+      for (auto *s : group)
+        if (auto *v = value(i < phis ? s->phis[i] : s->memory[i - phis]))
+          buckets[*v].push_back(s);
+      for (auto &bucket : buckets)
+        if (bucket.second.size() > 1)
+          next.push_back(std::move(bucket.second));
+    }
+    groups = std::move(next);
+  }
+  Term distinct = t.boolean(true);
+  for (const Group &group : groups) {
+    // Consecutive occurrences suffice to block this model. Even one
+    // long stutter adds only a linear number of pair comparisons.
+    const State *previous = nullptr;
+    for (auto *s : group) {
+      auto *reached = value(s->reached);
+      if (!reached || !reached->isOne())
+        continue;
+      if (previous)
+        distinct = t.land(distinct, t.lnot(previous->repeated(t, *s)));
+      previous = s;
+    }
+  }
+  return t.isTrue(distinct) ? Term{} : distinct;
+}
+
 Constant *InputProbe::next(CallBase &call) {
   if (auto *path = std::get_if<Closure>(&policy)) {
     if (path->inputs.empty() || path->inputs.front().first != &call)
@@ -271,18 +331,8 @@ struct Return {
   encode::Encoder::Facts facts;
 };
 
-// Persistent history makes checkpoint copies constant-size. Diagnostic
-// comparisons use the actual earlier expressions, so unequal affine offsets
-// fold away without introducing a symbolic choice of saved iteration.
-struct RecurrentCandidate {
-  Term reached;
-  SmallVector<Term, 2> phis;
-  SmallVector<Term, 8> memory;
-  std::shared_ptr<const RecurrentCandidate> previous;
-};
-
 struct RecurrentState {
-  std::shared_ptr<const RecurrentCandidate> candidates;
+  std::shared_ptr<const SimplePath::State> candidates;
   unsigned lastVisit = UINT_MAX;
   Term saved;
   SmallVector<Term, 2> phis;
@@ -4318,6 +4368,8 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
+    if (opts.lazyPath)
+      opts.lazyPath->last.reset();
     // An intervening induction step may have edited either candidate list.
     candidateHeaders.clear();
     innerHeaders.clear();
@@ -7004,6 +7056,7 @@ private:
 
   void recurrentVisit(Frame &frame, Loop *l, unsigned iteration, ArrayRef<Arrival> arrivals,
                       std::vector<Term> *equalities = nullptr) {
+    bool simple = equalities != nullptr;
     Term reached = anyGuard(arrivals);
     // A Frame spans all outer iterations. On each fresh entry discard both
     // saved snapshots and diagnostic candidates. Only a backedge within
@@ -7032,7 +7085,7 @@ private:
     unsigned p = 0;
     for (PHINode &phi : l->getHeader()->phis())
       phis.push_back(balancedPhi(arrivals, reached, p++));
-    if (!equalities && opts.property == Property::Termination &&
+    if (!simple && opts.property == Property::Termination &&
         stack.front()->hasFnAttribute("vereda.recurrent.registers"))
       recurrentSet(l, reached, phis);
     if (state.phis.empty())
@@ -7043,7 +7096,7 @@ private:
     if (!state.saved && !state.incomplete) {
       DenseSet<std::pair<const Value *, uint64_t>> seen;
       for (const Instruction *access : analysis::headerAccesses(*l)) {
-        if (!equalities && isa<StoreInst>(access))
+        if (!simple && isa<StoreInst>(access))
           continue;
         auto it = recurrentPlan.find(access);
         if (it == recurrentPlan.end()) {
@@ -7097,21 +7150,18 @@ private:
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
-    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
-      for (auto old = state.candidates; old; old = old->previous) {
-        Term repeats = t.boolean(true);
-        for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
-        for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
-        if (!t.isFalse(repeats)) {
-          repeats = t.land(repeats, t.land(reached, old->reached));
+    if (simple || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
+      auto current = std::make_shared<SimplePath::State>(reached, phis, bytes, state.candidates);
+      if (simple && opts.lazyPath) {
+        opts.lazyPath->last = current;
+      } else {
+        for (auto old = state.candidates; old; old = old->previous) {
+          Term repeats = current->repeated(t, *old);
           if (!t.isFalse(repeats))
             (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
         }
       }
-      state.candidates = std::make_shared<RecurrentCandidate>(
-          RecurrentCandidate{reached, phis, bytes, state.candidates});
+      state.candidates = std::move(current);
       return;
     }
     if (state.memory.empty())
@@ -8186,11 +8236,13 @@ private:
         auto &arrivals = frame.arrivals[header];
         std::vector<Term> equalities;
         recurrentVisit(frame, l, i, arrivals, &equalities);
-        Term distinct = t.boolean(true);
-        for (Term repeats : equalities)
-          distinct = t.land(distinct, t.lnot(repeats));
-        for (Arrival &a : arrivals)
-          a.guard = t.land(a.guard, distinct);
+        if (!equalities.empty()) {
+          Term distinct = t.boolean(true);
+          for (Term repeats : equalities)
+            distinct = t.land(distinct, t.lnot(repeats));
+          for (Arrival &a : arrivals)
+            a.guard = t.land(a.guard, distinct);
+        }
       }
       assumingIteration = i < opts.induction;
       assumedViolations = t.boolean(false);

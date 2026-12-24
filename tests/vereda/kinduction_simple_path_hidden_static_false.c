@@ -3,6 +3,8 @@
 // that, so the simple-path step must not prove the program.
 // RUN: -m32 --k-induction --simple-path --max-k-step 16
 // RUN: -m64 --k-induction --simple-path --max-k-step 16
+// RUN: -m32 --k-induction --lazy-simple-path --max-k-step 16
+// RUN: -m64 --k-induction --lazy-simple-path --max-k-step 16
 // EXPECT: ^VERIFICATION FAILED$
 static unsigned state;
 extern int __VERIFIER_nondet_int(void);

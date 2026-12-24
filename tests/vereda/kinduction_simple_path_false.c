@@ -1,5 +1,7 @@
 // RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --lazy-simple-path --max-k-step 3
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --lazy-simple-path --max-k-step 3
 // EXPECT: ^VERIFICATION FAILED$
 
 // The third visit can fail. Distinguish the global writes in the callee.
