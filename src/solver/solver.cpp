@@ -467,6 +467,12 @@ struct DecisionDriver {
       groups[it->second].indices.push_back(idx);
   }
 
+  bool sameProperty(ArrayRef<Group> groups) const {
+    return llvm::all_of(groups, [&](const Group &g) {
+      return checks[g.indices.front()].property == checks[groups[0].indices.front()].property;
+    });
+  }
+
   bool solveAssuming(std::vector<Group> &groups);
   bool solveAsserted(std::vector<size_t> &pending);
 
@@ -579,19 +585,24 @@ bool DecisionDriver::solveAssuming(std::vector<Group> &groups) {
   // BMC. A joint OR alone can block even the first counterexample by
   // bit-blasting unrelated cones (#1415), and an individual claim the
   // solver cannot finish blocks a violated claim asked after it (#2662).
-  // Search the OR in a snapshot, only while the primary solve is pending.
+  // Search the OR in a snapshot, only while the primary solve is pending,
+  // and only over the leading claims of one property: a model of a later
+  // claim must not change the property the individual order would report.
   auto solveGroups = [&](std::vector<Group> pendingGroups) -> bool {
     if (!all) {
-      if (parallelWitness && incrementalBMC && !unwinding() && pendingGroups.size() > 1 &&
+      ArrayRef<Group> leading(pendingGroups);
+      while (!sameProperty(leading))
+        leading = leading.drop_back();
+      if (parallelWitness && incrementalBMC && !unwinding() && leading.size() > 1 &&
           joint.start()) {
         try {
           // The parent may pass a check that holds only under the chain
           // order while this search runs; a model in the exact order
           // reports a failure sequential exact solving could report.
           t.releaseChainOrder();
-          if (s.checkSatAssuming({disjunction(s, expressions(pendingGroups))}) ==
+          if (s.checkSatAssuming({disjunction(s, expressions(leading))}) ==
               camada::CheckResult::SAT) {
-            for (const Group &g : pendingGroups) {
+            for (const Group &g : leading) {
               if (auto value = s.getBool(g.expr); value && value.value()) {
                 joint.offer();
                 reportFirst(g.indices.front());
@@ -752,13 +763,15 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
         const Group *first = firstViolated(candidates);
         if (first == candidates.end())
           return unknown(pending[0], "the solver's model violates no check");
-        // A model that violates a program claim is the verdict. Naming a
-        // lower failing claim would need a proof of the claims before it,
-        // which may never end (#2662); firstFailure reports the earliest
-        // claim this model itself violates.
-        if (!unwinding())
+        // A model that violates a program claim is the verdict when no
+        // claim before it has another property: naming a lower one would
+        // need a proof of the claims before it, which may never end
+        // (#2662), and could only change the line reported. firstFailure
+        // reports the earliest claim this model itself violates.
+        if (!unwinding() && sameProperty(candidates.take_front(first - candidates.begin() + 1)))
           return firstFailure(first->indices.front());
-        // The lowest open cut gives the next bound. Groups are
+        // Otherwise search for the lowest failing check: it decides the
+        // property reported, and the lowest open cut the next bound. Groups are
         // in index order, so binary search over [lo, hi) for an earlier
         // failing group: each slice's disjunction implies the one asserted,
         // and popping after each step keeps the solver at push depth 1.

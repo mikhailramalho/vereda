@@ -276,12 +276,13 @@ int main() {
       continue;
     }
     assert(used && v.kind == Verdict::Violated && !v.deferred);
-    // In exact order both claims can fail under Reverse: either model is
-    // the verdict. No claim is proved on the way to a violation.
-    bool second = mode == Later || (mode == Reverse && v.check == &checks[1]);
-    assert(v.check == &checks[second ? 1 : 0]);
-    assert(v.status[0] == (second ? Status::NotChecked : Status::Fails));
-    assert(v.status[1] == (second ? Status::Fails : Status::NotChecked));
+    // Once the probe misses, both claims can fail in exact order under
+    // Reverse and Retry: either model is the verdict. No claim is proved
+    // on the way to a violation.
+    bool later = mode == Later || (mode != Hit && v.check == &checks[1]);
+    assert(v.check == &checks[later ? 1 : 0]);
+    assert(v.status[0] == (later ? Status::NotChecked : Status::Fails));
+    assert(v.status[1] == (later ? Status::Fails : Status::NotChecked));
     if (mode == Retry)
       assert(t.hasDeferredFreeOrder());
     if (mode == Hit)
