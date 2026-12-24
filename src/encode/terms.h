@@ -253,12 +253,16 @@ public:
   // Sufficient condition for a modular polynomial identity after selecting
   // the written arm of array loads and lifting narrower index arithmetic.
   Ref polynomialCondition(Ref left, Ref right);
+  // True only when a modular identity or a known factor proves left == right.
+  bool polynomialEquality(Ref guard, Ref left, Ref right);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
   enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
   camada::SMTExprRef floatingPoint(FPOp op, const std::vector<camada::SMTExprRef> &args,
                                   const camada::SMTExprRef &exact);
+  // Whether any operation went through floatingPoint, abstract or not.
+  bool hasFloatOperations() const { return floatOperations; }
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
   // Strengthen the abstract query only after a possible violation.
@@ -533,10 +537,16 @@ public:
 
     private:
       llvm::DenseMap<const void *, llvm::SmallVector<std::pair<const void *, bool>, 2>> next;
-      // Cache only the current pair, in both directions.
-      enum Path { Unchecked, None, Inclusive, Strict };
-      mutable const void *from = nullptr, *to = nullptr;
-      mutable Path forward = Unchecked, reverse = Unchecked;
+      // A comparison may ask both directions. Keep the last two sources
+      // so the reverse question does not displace the forward search.
+      enum Path : uint8_t { None, Inclusive, Strict };
+      struct Search {
+        const void *source = nullptr;
+        llvm::SmallDenseMap<const void *, Path, 4> reached;
+        llvm::SmallVector<const void *, 4> pending;
+      };
+      mutable Search searches[2];
+      mutable unsigned recent = 0;
     };
     Edges unsignedEdges, signedEdges;
     // Boolean facts that actually contributed an edge or an offset limit.
@@ -760,7 +770,11 @@ private:
   enum class BoundsUse { None, Predicate, Arithmetic, Select };
   static BoundsUse boundsUse(Op op);
   struct Node {
+    Node(Op op, Ref a = {}, Ref b = {}, Ref c = {}, unsigned x = 0, unsigned y = 0)
+        : op(op), a(a), b(b), c(c), x(x), y(y) {}
     Op op;
+    // Lazy structural property of this immutable DAG, in the padding before a.
+    mutable int8_t hasProduct = -1;
     Ref a, b, c;
     // Extract bounds or extension width; Store x is its parent entry plus one.
     unsigned x = 0, y = 0;
@@ -987,7 +1001,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
-  bool fpAbstraction = false;
+  bool fpAbstraction = false, floatOperations = false;
   std::vector<camada::SMTExprRef> pendingNaNs;
   struct FPFunction {
     FPOp op;
@@ -1008,6 +1022,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   bool expandProducts = false;
   bool preserveProductWidth = false;
   llvm::DenseSet<const void *> polynomialVariables;
+  struct Polynomials;
   Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);

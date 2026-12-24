@@ -2342,9 +2342,11 @@ static void pointerSlots(Type *ty, const DIType *debug, const DataLayout &dl,
 // LLVM packs SSA aggregates without memory padding and encodes pointer fields
 // with provenance. Reconstruct only their memory bytes before applying the
 // declared return layout; an ABI integer holding a pointer then counts too.
-std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType) {
+std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType,
+                                     bool addressWords) {
   std::vector<Term> roots;
-  if (!hasRootPointers(type, debugType))
+  bool slots = hasRootPointers(type, debugType);
+  if (!addressWords && !slots)
     return roots;
   DenseMap<uint64_t, Term> bytes, pointers;
   std::function<unsigned(Type *)> width = [&](Type *ty) -> unsigned {
@@ -2385,11 +2387,18 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
       v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
+    if (addressWords && ty->isIntegerTy())
+      for (unsigned lo = 0; lo + ptrBits <= v.width(); lo += ptrBits)
+        roots.push_back(fromAddress(t.extract(v, lo + ptrBits - 1, lo)));
+    if (!slots)
+      return;
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
       bytes[off + i] = t.extract(v, 8 * i + 7, 8 * i);
   };
   unpack(value, type, 0);
+  if (!slots)
+    return roots;
   uint64_t extent = dl.getTypeAllocSize(type);
   pointerSlots(type, debugType, dl, 0, extent, [&](uint64_t off) {
     if (Term p = pointers.lookup(off)) {
@@ -2777,7 +2786,29 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         SmallVector<State::Cell, 8> bytes;
         for (uint64_t i = 0; i < n; ++i)
           bytes.push_back(readByte(snapshot, bytePtr(first, i)));
-        if (llvm::all_of(bytes, [&](const auto &byte) { return offHeap(byte.prov); }))
+        // Only IDs named by some byte of this word can pass the test
+        // below. A partial copy may contribute several, and a nullable
+        // pointer may name one heap object even though its ID is symbolic.
+        // Keep the full summary for unknown bytes and integer addresses.
+        SmallSetVector<uint64_t, 8> ids;
+        SmallVector<Term, 8> origins;
+        bool unknown = false;
+        for (const auto &byte : bytes) {
+          if (is_contained(origins, byte.prov))
+            continue;
+          origins.push_back(byte.prov);
+          auto values = candidates(byte.prov, true, &unknown);
+          if (unknown || (converted && mayBe(byte.prov, AddressProvenance))) {
+            unknown = true;
+            break;
+          }
+          for (uint64_t x : values)
+            if (x < objects.size() && objects[x].kind == Kind::Heap &&
+                (converted || summary.contains(x)))
+              ids.insert(x);
+        }
+        ArrayRef<uint64_t> possible = unknown ? ArrayRef<uint64_t>(targets) : ids.getArrayRef();
+        if (possible.empty())
           return;
         Term bits, one = bytes.front().prov;
         for (const auto &byte : bytes)
@@ -2791,7 +2822,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                                   ? t.bv(0, ptrBits)
                                   : t.sub(bits, base(one)));
         bool low = !within && n == 8 && (written(bytes[6]) || written(bytes[7]));
-        for (uint64_t x : targets) {
+        for (uint64_t x : possible) {
           Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
             from = t.lor(from, t.eq(byte.prov, id));

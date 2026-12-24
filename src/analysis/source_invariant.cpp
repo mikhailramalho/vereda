@@ -108,24 +108,57 @@ std::string unitPath(const DICompileUnit *unit) {
   return path.str().str();
 }
 
-bool declaredGlobal(const Function &f, const GlobalVariable &g,
-                    const DIGlobalVariable &global,
-                    const WitnessDeclarations &declarations, NameUse use) {
+// The variables declared inside a function: its parameters, locals and
+// static locals. Clang retains them even when optimisation erased their IR.
+SmallVector<const DIVariable *> nestedVariables(const DISubprogram &sp) {
+  SmallVector<const DIVariable *> result;
+  for (const MDNode *node : sp.getRetainedNodes()) {
+    if (auto *expression = dyn_cast<DIGlobalVariableExpression>(node))
+      node = expression->getVariable();
+    if (auto *var = dyn_cast<DIVariable>(node))
+      result.push_back(var);
+  }
+  return result;
+}
+
+// What Clang says about naming a file-scope object inside a function.
+enum class Binding { Unknown, Declared, Hidden };
+
+Binding binding(const Function &f, const GlobalVariable &g, const DIGlobalVariable &global,
+                const WitnessDeclarations &declarations, NameUse use) {
   auto *sp = f.getSubprogram();
   if (!sp || !sp->getUnit() || !isa<DICompileUnit>(global.getScope()))
-    return false;
+    return Binding::Unknown;
   const auto *records = declarations.records();
   if (!records)
-    return false;
+    return Binding::Unknown;
   for (const auto &record : *records) {
     auto *r = record.getAsObject();
-    if (!r || r->getString("unit") != unitPath(sp->getUnit()) ||
-        r->getString("function") != sp->getName() ||
-        r->getBoolean("function_local") != f.hasLocalLinkage())
+    if (!r || r->getString("unit") != unitPath(sp->getUnit()))
       continue;
     auto *objects = r->getObject("objects");
     auto *object = objects ? objects->getObject(global.getName()) : nullptr;
-    if (!object || object->getBoolean("local") != g.hasLocalLinkage())
+    auto *functions = r->getObject("functions");
+    auto *function = functions ? functions->getObject(sp->getName()) : nullptr;
+    if (!object || !function || function->getBoolean("local") != f.hasLocalLinkage())
+      continue;
+    auto *lines = function->getObject("lines");
+    auto *definition = lines ? lines->getObject(std::to_string(sp->getLine())) : nullptr;
+    auto *nested = definition ? definition->getObject("nested") : nullptr;
+    if (!nested)
+      continue;
+    // checkedName compares the scopes of the variables debug information has.
+    // It has no reliable scope for a typedef or an enumerator, and nothing on
+    // a local that a goto or switch jumps over. Clang can emit one variable
+    // several times, as in a range initialiser, so count the lines.
+    DenseSet<unsigned> known;
+    for (const DIVariable *var : nestedVariables(*sp))
+      if (var->getName() == global.getName())
+        known.insert(var->getLine());
+    if (nested->getInteger(global.getName()).value_or(0) > int64_t(known.size()))
+      return Binding::Hidden;
+    if (object->getBoolean("local") != g.hasLocalLinkage() ||
+        definition->getInteger("order") < object->getInteger("order"))
       continue;
     // Clang has checked compatible declarations for this binding. Pointer and
     // object uses also admit arrays and derived types; checkedName validates
@@ -146,9 +179,9 @@ bool declaredGlobal(const Function &f, const GlobalVariable &g,
     } else if (g.getName() != global.getName()) {
       continue;
     }
-    return true;
+    return Binding::Declared;
   }
-  return false;
+  return Binding::Unknown;
 }
 
 std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
@@ -170,19 +203,18 @@ std::optional<Variable> checkedName(const DIVariable *var, const Function &f,
         local->getLine() > point->getLine())
       return std::nullopt;
   }
-  auto clashes = [&](const DILocalVariable *other) {
+  auto clashes = [&](const DIVariable *other) {
     if (!other || other == var || other->getName() != var->getName())
       return false;
     // Only an enclosing scope can introduce a binding at this point.
     // Keep rejecting incomplete or foreign scope information.
-    auto *scope = other->getScope();
+    auto *scope = dyn_cast_or_null<DILocalScope>(other->getScope());
     return !scope || scope->getSubprogram() != f.getSubprogram() ||
            contains(scope, point->getScope());
   };
   if (auto *sp = f.getSubprogram())
-    for (MDNode *node : sp->getRetainedNodes())
-      if (clashes(dyn_cast<DILocalVariable>(node)))
-        return std::nullopt;
+    if (any_of(nestedVariables(*sp), clashes))
+      return std::nullopt;
   for (const Instruction &i : instructions(f)) {
     if (auto *a = dyn_cast<AllocaInst>(&i); a && clashes(ir::declaredVariable(*a)))
       return std::nullopt;
@@ -245,7 +277,10 @@ std::optional<Variable> findVariable(const Value *value, const Candidate &c,
     auto *global = debug[0]->getVariable();
     if (g->getName() != global->getName() && !g->hasLocalLinkage())
       return std::nullopt;
-    bool declared = declaredGlobal(f, *g, *global, declarations, use);
+    Binding found = binding(f, *g, *global, declarations, use);
+    if (found == Binding::Hidden)
+      return std::nullopt;
+    bool declared = found == Binding::Declared;
     // Without AST evidence retain the conservative definition-location rule.
     // An internal definition in another CU never establishes source visibility.
     auto *sp = f.getSubprogram();

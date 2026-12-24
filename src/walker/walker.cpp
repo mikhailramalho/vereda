@@ -10,6 +10,7 @@
 #include "analysis/loops.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
+#include "analysis/termination.h"
 #include "analysis/writes.h"
 #include "ir/debug.h"
 #include "ir/recurrent.h"
@@ -1259,7 +1260,7 @@ public:
       uint64_t bytes = heapSyncExtent(c, heap.pointer);
       if (!size || !bytes || size->getLimitedValue() % bytes) continue;
       uint64_t count = size->getLimitedValue() / bytes;
-      auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+      auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
       auto offsets = t.range(enc.assuming(mem.offset(pointer)), known);
       uint64_t first = offsets ? offsets->lo / bytes : 0;
       uint64_t last = offsets ? std::min(count, offsets->hi / bytes + 1) : count;
@@ -8294,7 +8295,7 @@ private:
       auto observed = [&](Term x, unsigned w) {
         if (!x || !x.isBV() || x.width() != w)
           return ConstantRange::getFull(w);
-        auto r = t.range(x, [&](const Term &term) { return encode::Encoder::known(enc.facts, term); });
+        auto r = t.range(x, [&](const Term &term) { return enc.known(enc.facts, term); });
         return r ? ConstantRange::getNonEmpty(APInt(w, r->lo), APInt(w, r->hi) + 1)
                  : ConstantRange::getFull(w);
       };
@@ -10810,7 +10811,7 @@ private:
           auto bounds = inside;
           enc.learn(accepted, bounds);
           for (Term input : summary->inputs)
-            if (auto b = encode::Encoder::known(bounds, input))
+            if (auto b = enc.known(bounds, input))
               replacements.emplace_back(input, t.bv(b->ulo, input.width()));
         }
         for (Output &out : outputs) {
@@ -12545,7 +12546,7 @@ private:
         if (!h.result)
           continue;
         auto range = t.rangeReuse(a.phiValues[h.index], [&](const Term &x) {
-          return encode::Encoder::known(a.facts, x);
+          return enc.known(a.facts, x);
         });
         if (!range) {
           h.result = {};
@@ -12576,9 +12577,9 @@ private:
       if (!x || !x.isBV() || x.width() > 64)
         continue;
       auto fixed = [&](const encode::Encoder::Facts &facts) -> std::optional<uint64_t> {
-        if (auto *v = t.constant(encode::Encoder::root(facts, x)))
+        if (auto *v = t.constant(enc.root(facts, x)))
           return v->getZExtValue();
-        if (auto b = encode::Encoder::known(facts, x); b && b->ulo == b->uhi)
+        if (auto b = enc.known(facts, x); b && b->ulo == b->uhi)
           return b->ulo;
         return std::nullopt;
       };
@@ -12939,11 +12940,13 @@ private:
                                   enc.bound(cmp)));
           }
           if (auto *cmp = dyn_cast<ICmpInst>(&inst);
-              summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
-              cmp && cmp->isEquality() &&
-              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst)) &&
-              polynomialIdentity(guard, enc.value(cmp->getOperand(0)), enc.value(cmp->getOperand(1))))
-            enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
+              !threads && opts.property == Property::UnreachCall && cmp && cmp->isEquality() &&
+              cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst))) {
+            Term a = enc.value(cmp->getOperand(0)), b = enc.value(cmp->getOperand(1));
+            if (t.polynomialEquality(guard, a, b) ||
+                (summaryCount && !opts.induction && polynomialIdentity(guard, a, b)))
+              enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
+          }
           if (prefixProducts.contains(&inst))
             enc.bind(&inst, t.pointwisePolynomial(enc.bound(&inst)));
         }
@@ -14170,6 +14173,10 @@ private:
     Function *callee = ir::calledFunction(c);
     if (!callee)
       throw Unsupported("indirect call at " + ir::location(c).display());
+    if (opts.refuseCallbacks && !t.isFalse(guard) && analysis::mayCallBack(c))
+      throw Unsupported("call to " + llvm::demangle(callee->getName().str()) + " at " +
+                        ir::location(c).display() +
+                        ", which may call a function whose address is taken");
     // ir converts supported argument and result types. An incomplete call
     // keeps its absent formals for enter() to bind to fresh values.
     if (!callee->isDeclaration() &&
@@ -17307,6 +17314,12 @@ private:
     if (returning && ends)
       return capture({}, {});
     std::vector<Term> roots;
+    // Only a normal call return leaves a caller that can convert the
+    // address back. Test the live tag here, since loads may add addresses
+    // after the function's root candidates have been cached.
+    auto addressWords = [&](const Value *v) {
+      return !ends && !threads && !v->getType()->isPointerTy() && addresses().contains(v);
+    };
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
       if (const Value *v = ret->getReturnValue()) {
         const DIType *type = nullptr;
@@ -17315,7 +17328,7 @@ private:
           if (!types.empty())
             type = types[0];
         }
-        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type));
+        append_range(roots, mem.valueRoots(enc.value(v), v->getType(), type, addressWords(v)));
       }
     SmallVector<Term, 8> stackRoots;
     auto addLocals = [&](const Frame &f) {
@@ -17403,9 +17416,12 @@ private:
         if (!precise.lookup(variable) || active.coarseRoots.contains(variable))
           named.insert(v);
       // A value not bound yet (such as the result of a call still running)
-      // holds nothing; a struct's roots are its pointer fields.
-      for (const Value *v : values.pointers) {
+      // holds nothing. Address-derived integers must be live across the call.
+      for (auto [v, pointer] : values.registers) {
         Type *ty = v->getType();
+        bool integer = addressWords(v);
+        if (!integer && !pointer)
+          continue;
         Term p = enc.bound(v);
         if (!p || ((suspended || !named.count(v)) && !usedAfter(*v)))
           continue;
@@ -17422,8 +17438,8 @@ private:
         }
         if (ty->isPointerTy())
           roots.push_back(p);
-        else if (ty->isStructTy())
-          append_range(roots, mem.valueRoots(p, ty));
+        else if (ty->isStructTy() || integer)
+          append_range(roots, mem.valueRoots(p, ty, nullptr, integer));
         else if (!opts.induction)
           return t.boolean(false);
       }
@@ -17434,7 +17450,7 @@ private:
   // A function's values that can hold a pointer, in order, and the ones its
   // debug root records name, each with its variable.
   struct RootValues {
-    std::vector<const Value *> pointers;
+    std::vector<std::pair<const Value *, bool>> registers; // value, contains pointers
     DenseSet<ir::DebugRootVariable> loopAssigned;
     std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
   };
@@ -17444,9 +17460,16 @@ private:
     auto [it, inserted] = rootValueCache.try_emplace(&f);
     if (inserted) {
       RootValues &values = it->second;
+      auto candidate = [&](const Value &v) {
+        Type *ty = v.getType();
+        bool pointer = hasPointer(ty);
+        if (pointer || ty->isStructTy() ||
+            (ty->isIntegerTy() && ty->getIntegerBitWidth() >= mem.pointerBits() &&
+             couldBeAddress(&v)))
+          values.registers.emplace_back(&v, pointer);
+      };
       for (const Argument &a : f.args())
-        if (hasPointer(a.getType()))
-          values.pointers.push_back(&a);
+        candidate(a);
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
@@ -17456,8 +17479,7 @@ private:
               if (hasPointer(v->getType()))
                 values.named.push_back({r->variable, v});
           }
-        if (hasPointer(i.getType()))
-          values.pointers.push_back(&i);
+        candidate(i);
       }
     }
     return it->second;
@@ -17570,7 +17592,7 @@ private:
       guard = t.boolean(false);
       return 0; // the path is infeasible
     }
-    auto known = [&](const Term &x) { return encode::Encoder::known(enc.facts, x); };
+    auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
     if (std::optional<encode::Terms::Range> r = t.range(v, known); r && r->lo == r->hi)
       return r->lo;
     if (!ask)

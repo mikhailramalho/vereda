@@ -428,15 +428,25 @@ exit:
         auto *global = linked->getGlobalVariable("i", true);
         global->setName("i.1");
         Candidate renamed{&*std::next(function->begin()), {{global, APInt(width, 1)}}, c.allowed};
-        const std::string evidence = R"([{"unit":"/test.c","function":"f",
-          "function_local":true,"objects":{"i":{"local":true,"type":"integer"}}}])";
+        const std::string line = std::to_string(function->getSubprogram()->getLine());
+        const std::string evidence = R"([{"unit":"/test.c",
+          "objects":{"i":{"order":1,"local":true,"type":"integer"}},
+          "functions":{"f":{"local":true,"lines":{")" + line +
+          R"(":{"order":2,"nested":{"j":1}}}}}}])";
         const WitnessDeclarations declarations(evidence);
         assert(!sourceInvariant(renamed));
         assert(sourceInvariant(renamed, declarations));
         assert(sourceInvariant(renamed, declarations)->first.function == "f");
-        for (const std::string &field : {"/test.c", "function_local", "\"local\"", "integer"}) {
+        // Another unit, type, linkage or definition; an object declared
+        // after the function; and a declaration in it of the same name.
+        for (const auto &[field, other] : std::initializer_list<std::pair<std::string, std::string>>{
+                 {"/test.c", "wrong"}, {"integer", "wrong"},
+                 {R"("local":true,"type")", R"("local":false,"type")"},
+                 {R"("local":true,"lines")", R"("local":false,"lines")"},
+                 {"{\"" + line + "\"", R"({"999")"},
+                 {R"("order":1)", R"("order":3)"}, {R"("j":1)", R"("i":1)"}}) {
           auto wrong = evidence;
-          wrong.replace(wrong.find(field), field.size(), field == "\"local\"" ? "\"wrong\"" : "wrong");
+          wrong.replace(wrong.find(field), field.size(), other);
           assert(!sourceInvariant(renamed, WitnessDeclarations(wrong)));
         }
         assert(!sourceInvariant(renamed, WitnessDeclarations("not JSON")));

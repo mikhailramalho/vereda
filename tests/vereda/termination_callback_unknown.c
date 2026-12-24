@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/termination.prp
-// EXPECT: ^VERIFICATION UNKNOWN: call to signal .*, which may call a function whose address is taken$
+// EXPECT: ^VERIFICATION UNKNOWN: unsupported: call to signal .*, which may call a function whose address is taken$
 // EXPECT: ^UNKNOWN$
 // The signal handler may run forever; the walk would not see it.
 #include <signal.h>
