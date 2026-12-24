@@ -1615,6 +1615,35 @@ exit:
   selectIncrement->setOperand(1, ConstantInt::get(selectIncrement->getType(), 2));
   assert(differenceCandidates(*selects->getFunction("main")).empty());
 
+  // The second call grows the shared return range. Revisiting the first
+  // changes its SSA value even though neither call modifies the globals.
+  auto sharedReturn = parse(R"(
+@cell = global i32 0
+define i32 @id(i32 %x) {
+  ret i32 %x
+}
+define i32 @main(i1 %repeat) {
+entry:
+  %early = call i32 @id(i32 2)
+  br label %later
+later:
+  %late = call i32 @id(i32 7)
+  br label %use
+use:
+  %test = icmp ule i32 %early, 7
+  br i1 %test, label %save, label %exit
+save:
+  store i32 %early, ptr @cell
+  br label %head
+head:
+  br i1 %repeat, label %head, label %exit
+exit:
+  ret i32 %late
+}
+)");
+  assert(described(intervalCandidates(*sharedReturn->getFunction("main"))) ==
+         Strings{"@cell in [2,8)"});
+
   // Both call contexts contribute, including a context that widens the cell.
   std::string contextsIR = R"(
 @cell = global i32 0
