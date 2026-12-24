@@ -374,7 +374,10 @@ public:
   // the slot itself is invariant.
   bool stablePointerSource(const State &st, encode::Term slot, encode::Term value,
                            encode::Term guard = {});
-  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0);
+  void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0,
+             bool mayBeAddress = false);
+  // Whether a pointer or a stored address (see store) may be among the n bytes at p.
+  bool mayHoldAddress(State st, encode::Term p, uint64_t n);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);
@@ -447,7 +450,7 @@ public:
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration,
                  ProvenanceWrites provenance = ProvenanceWrites::Stored,
-                 Touched touched = {});
+                 Touched touched = {}, bool address = false);
   // Install only the data of a proposed summary, or compare it at an
   // arbitrary offset. Never narrow provenance or initialization flags.
   bool prefixObject(State &st, encode::Term p, unsigned bytes);
@@ -567,7 +570,7 @@ public:
   // or proved rooted, under it as at a deferred exit.
   encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
                         llvm::ArrayRef<encode::Term> stackRoots,
-                        encode::Term guard = {});
+                        encode::Term guard = {}, bool ends = true);
   // A union of mutually exclusive terminal states. Entries keep a closed
   // union and one open run of equal predicates over consecutive arrivals.
   // A singleton keeps its original guard instead of subtracting prefixes.
@@ -584,9 +587,15 @@ public:
   };
   // Declared pointer locations for decoding roots from an SC snapshot.
   std::vector<encode::Term> rootSlots(encode::Term base, llvm::Type *fallback = nullptr);
+  // ends says whether the program ends here. Only then must a word hold an
+  // address in a block to refer to it: before, any byte that may come from
+  // an address keeps the block, since the program can still compute it back.
   bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
                   llvm::ArrayRef<encode::Term> roots,
-                  llvm::ArrayRef<encode::Term> stackRoots);
+                  llvm::ArrayRef<encode::Term> stackRoots, bool ends = true);
+  // Where some leak graph has an edge that memory may not hold: a leak it
+  // shows is real, but its absence there proves nothing.
+  encode::Term leakWordsMissed;
   // Includes the graph equations in the query, so replacing it at a deeper
   // bound leaves no old graph constraints in the incremental solver.
   // ExistsLeak is only for a positive query with fresh existential
@@ -933,14 +942,22 @@ private:
     bool byOffset;
     std::optional<uint64_t> toObject = std::nullopt;
     bool speculative = false; // may-edge only, never evidence of leak freedom
+    encode::Term moved{};     // what a copy adds to the offset of each byte
   };
-  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources);
+  llvm::SmallVector<ProvEdge, 2> copyEdges(const State &st, llvm::ArrayRef<uint64_t> sources,
+                                           encode::Term moved);
+  // The offsets in object o whose bytes in array may carry a provenance, or
+  // false when only reading every offset would tell.
+  bool provenanceOffsets(encode::Term array, uint64_t o,
+                         llvm::SmallVectorImpl<encode::Term> &offsets);
+  bool addressStored = false; // some store wrote AddressProvenance
   // Factored many-to-many copy provenance: every destination in dests (or the
   // enclosing separate object when dests is empty) may receive pointers from
   // any source in sources. Stored factored instead of as sources x dests edges.
   struct ProvCopy {
     llvm::SmallVector<ProvEdge, 2> sources;
     llvm::SmallVector<uint64_t, 4> dests;
+    encode::Term to{}; // the object written, one of dests
   };
   // A lambda's provenance array (kept alive) -> the arrays it reads from,
   // which together hold every pointer it may hold.
@@ -978,6 +995,12 @@ private:
   // Trie differences invalidate only objects whose known bytes changed.
   CellMap leakKnown;
   llvm::DenseMap<uint64_t, std::vector<encode::Term>> leakKnownProvenance;
+  llvm::DenseMap<uint64_t, bool> leakWhole; // wholePointers of leakKnown
+  // Whether each pointer among o's known bytes is there as stored: a whole
+  // aligned word into its target. The provenance alone then tells the edges.
+  bool wholePointers(const State &st, uint64_t o);
+  // Whether a byte of this provenance is known to belong to no heap address.
+  bool offHeap(const encode::Term &prov) const;
 
   // Object ids whose existence implies death in this immutable array term.
   const llvm::BitVector &surelyDead(encode::Term dead);

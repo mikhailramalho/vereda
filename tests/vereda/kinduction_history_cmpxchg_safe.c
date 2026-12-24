@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 1
+// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 1 --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 #include <stdlib.h>

@@ -1,5 +1,5 @@
-// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
-// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
+// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: Proved by k-induction
 // Asm that clobbers memory may change x, so neither the walk nor the step may

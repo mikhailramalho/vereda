@@ -25,7 +25,7 @@ def check(program, claims, *messages, status=0, induction=True, column=3, absent
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         (root / "main.c").write_text(program)
-        cmd = command + (["--k-induction"] if induction else [])
+        cmd = command + ["--no-scalar-reachability"] + (["--k-induction"] if induction else [])
         if claims is not None:
             if isinstance(claims, str):
                 data = claims

@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --k-step 2 --property-file %S/properties/unreach-call.prp
-// RUN: -m64 --k-induction --k-step 2 --property-file %S/properties/unreach-call.prp
+// RUN: -m32 --k-induction --k-step 2 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
+// RUN: -m64 --k-induction --k-step 2 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
 // EXPECT: Checking base bound k = 3 during inductive walk
 // EXPECT: ^TRUE$
 // EXPECT: Proved by k-induction at bound 1

@@ -9,7 +9,7 @@ struct result { void *p; void *q; };
 static struct result make(void) {
   void *lost = malloc(10);
   memcpy(bytes, &lost, sizeof lost);
-  bytes[0] ^= 1; // no longer the pointer's bytes
+  bytes[0] ^= 0xff; // no longer an address in the block
   return (struct result){malloc(12), malloc(14)};
 }
 int main(void) {
