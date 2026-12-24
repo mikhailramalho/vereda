@@ -143,7 +143,7 @@ Term Encoder::fresh(Type *ty, const std::string &name, bool outside) {
   }
   // A canonical x86_fp80 has 79 independent bits; bit 63 is 1 iff exp != 0.
   if (ty->isX86_FP80Ty())
-    return ieee79ToFP80(t.symbol(id, s.mkBVSort(79)));
+    return fromIEEELayout(t.symbol(id, s.mkBVSort(79)), ty);
   return t.symbol(id, sort(ty));
 }
 
@@ -573,7 +573,9 @@ Term Encoder::gep(const GEPOperator &g, Term base) {
 // numeric value, e.g. LDBL_MIN when frac == 0), and map unsupported x87
 // encodings (exp != 0, bit 63 == 0: unnormal, pseudo-infinity, pseudo-NaN) to
 // a quiet NaN, matching x87 hardware (#IA -> QNaN / unordered).
-Term Encoder::fp80ToIEEE79(Term bv80) {
+Term Encoder::toIEEELayout(Term bv80, Type *ty) {
+  if (!ty->isX86_FP80Ty())
+    return bv80;
   Term sign = t.extract(bv80, 79, 79);
   Term exp = t.extract(bv80, 78, 64);
   Term intBit = t.extract(bv80, 63, 63);
@@ -589,7 +591,9 @@ Term Encoder::fp80ToIEEE79(Term bv80) {
   return t.concat(t.concat(sign, ieeeExp), ieeeFrac);
 }
 
-Term Encoder::ieee79ToFP80(Term bv79) {
+Term Encoder::fromIEEELayout(Term bv79, Type *ty) {
+  if (!ty->isX86_FP80Ty())
+    return bv79;
   Term signExp = t.extract(bv79, 78, 63);
   Term exp = t.extract(bv79, 77, 63);
   Term intBit = t.ite(t.eq(exp, t.bv(0, 15)), t.bv(0, 1), t.bv(1, 1));
@@ -612,8 +616,7 @@ camada::SMTExprRef Encoder::fp(const Value *v) { return fp(value(v), v->getType(
 camada::SMTExprRef Encoder::fp(Term x, Type *ty) {
   if (useNative(ty))
     return t.solverTerm(x);
-  if (ty->isX86_FP80Ty())
-    x = fp80ToIEEE79(x);
+  x = toIEEELayout(x, ty);
   return s.mkBVToIEEEFP(t.solverTerm(x), fpSort(ty));
 }
 
@@ -691,20 +694,16 @@ Term Encoder::fpMinMax(unsigned id, Term a, Term b, Type *ty, bool nsz) {
 Term Encoder::bits(const camada::SMTExprRef &f, Type *ty) {
   if (useNative(ty))
     return t.fromSolver(f);
-  Term b = t.fromSolver(s.mkIEEEFPToBV(f));
-  return ty->isX86_FP80Ty() ? ieee79ToFP80(b) : b;
+  return fromIEEELayout(t.fromSolver(s.mkIEEEFPToBV(f)), ty);
 }
 
 camada::SMTExprRef Encoder::bvFloat(Term x, Type *ty) {
-  Term b = toBits(x, ty);
-  if (ty->isX86_FP80Ty())
-    b = fp80ToIEEE79(b);
+  Term b = toIEEELayout(toBits(x, ty), ty);
   return s.mkBVToIEEEFP(t.solverTerm(b), fpSort(ty, camada::FPEncoding::BV));
 }
 
 Term Encoder::fromBVFloat(const camada::SMTExprRef &f, Type *ty) {
-  Term b = t.fromSolver(s.mkIEEEFPToBV(f));
-  return fromBits(ty->isX86_FP80Ty() ? ieee79ToFP80(b) : b, ty);
+  return fromBits(fromIEEELayout(t.fromSolver(s.mkIEEEFPToBV(f)), ty), ty);
 }
 
 Term Encoder::toBits(Term root, Type *ty) {
@@ -724,7 +723,7 @@ Term Encoder::toBits(Term root, Type *ty) {
       memo[v.id()] = t.bv(it->second);
       continue;
     }
-    auto sit = ty->isX86_FP80Ty() ? signOps.end() : signOps.find(v.id());
+    auto sit = signOps.find(v.id());
     if (sit != signOps.end()) {
       SignOp op = sit->second;
       if (!ready) {
@@ -747,9 +746,7 @@ Term Encoder::toBits(Term root, Type *ty) {
       memo[v.id()] = b;
       continue;
     }
-    Term b = ty->isX86_FP80Ty()
-                 ? ieee79ToFP80(t.fromSolver(s.mkIEEEFPToBV(t.solverTerm(v))))
-                 : t.floatingBits(v);
+    Term b = t.floatingBits(v);
     bitsFloat.try_emplace({b.id(), sem}, v);
     memo[v.id()] = b;
   }
@@ -775,12 +772,11 @@ Term Encoder::fromBits(Term b, Type *ty) {
       return t.ite(condition, lhs->second, rhs->second);
   }
   const APInt *c = t.constant(b);
-  Term ieeeBits = ty->isX86_FP80Ty() ? fp80ToIEEE79(b) : b;
   if (!c)
-    return t.fromSolver(s.mkBVToIEEEFP(t.solverTerm(ieeeBits), fpSort(ty)));
+    return t.fromSolver(s.mkBVToIEEEFP(t.solverTerm(b), fpSort(ty)));
   Term &f = floatTerms[{sem, *c}];
   if (!f) {
-    f = t.fromSolver(s.mkBVToIEEEFP(t.solverTerm(ieeeBits), fpSort(ty)));
+    f = t.fromSolver(s.mkBVToIEEEFP(t.solverTerm(b), fpSort(ty)));
     floatBits.try_emplace(f.id(), *c);
   }
   return f;
@@ -1180,7 +1176,7 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
     }
     return r;
   }
-  Term b = ty->isX86_FP80Ty() ? fp80ToIEEE79(x) : x;
+  Term b = toIEEELayout(x, ty);
   unsigned w = b.width(), sig = APFloat::semanticsPrecision(sem) - 1;
   Term exp, top, low, noMant, neg, pos;
   auto getExp = [&]() -> const Term & {
@@ -1198,7 +1194,7 @@ Term Encoder::fpClass(const Term &x, Type *ty, unsigned mask) {
       low = t.eq(getExp(), t.bv(0, w - 1 - sig));
     return low;
   };
-  // fp80ToIEEE79 has already accounted for the explicit integer bit.
+  // toIEEELayout has already accounted for the explicit integer bit.
   if (mask == (fcInf | fcNan))
     return getTop();
   if (mask == (fcSubnormal | fcZero))
