@@ -4467,20 +4467,22 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
 
 // An uninitialised local is one nondet value (plan, section 4.5), as in
 // ESBMC. mem2reg would turn each read of it into undef, a new value at
-// every use, so each scalar local, and each scalar field of a struct local,
-// first gets a call to a bodyless __VERIFIER_nondet_ function, which the
-// walker reads as one fresh value. A call, not freeze poison: InstCombine
-// may replace that by any constant. Each call is tagged with the variable it
-// stands for, so that dropUninitialisedRecords can remove the assignment of
-// it that mem2reg would put in the trace. A scalar local never read before
+// every use, so each scalar local, each scalar field of a struct local and
+// each scalar element of a vector first gets a call to a bodyless
+// __VERIFIER_nondet_ function, which the walker reads as one fresh value. A
+// call, not freeze poison: InstCombine may replace that by any constant. Each
+// call is tagged with the variable it stands for, so that
+// dropUninitialisedRecords can remove the assignment of it that mem2reg would
+// put in the trace. A local that is no struct or array and never read before
 // it is written gets none (writtenBeforeRead).
 //
-// A local that holds an array, or a variable-length array, stays in memory,
-// whose untouched bytes the walker reads as one unknown value already. But
-// SROA and InstCombine fold a load from an alloca nothing has written to
-// undef, so two reads of one element would differ (issue #9). A call to __vereda_uninitialised, which only writes through its
-// argument and does not capture it, right after the alloca keeps them from
-// folding; the walker treats it as a no-op.
+// A local that holds an array, a variable-length array, or a type with no such
+// value (i1, bfloat) stays in memory, whose untouched bytes the walker reads
+// as one unknown value already. But SROA and InstCombine fold a load from an
+// alloca nothing has written to undef, so two reads of one element would
+// differ (issue #9). A call to __vereda_uninitialised, which only writes
+// through its argument and does not capture it, right after the alloca keeps
+// them from folding; the walker treats it as a no-op.
 static const char *UninitialisedMD = "vereda.uninitialised";
 
 // Whether scalar local a is only stored to and loaded, each load after a
@@ -5602,6 +5604,18 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
     return (ty->isIntegerTy() && !ty->isIntegerTy(1)) || ty->isPointerTy() || ty->isHalfTy() ||
            ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() || ty->isFP128Ty();
   };
+  // A vector whose elements lie in memory as those of an array do, and are
+  // scalars: each gets a value.
+  auto scalars = [&](Type *ty) -> FixedVectorType * {
+    auto *vec = dyn_cast<FixedVectorType>(ty);
+    if (!vec || !scalar(vec->getElementType()))
+      return nullptr;
+    const DataLayout &dl = m.getDataLayout();
+    return dl.getTypeSizeInBits(vec->getElementType()) ==
+                   dl.getTypeAllocSizeInBits(vec->getElementType())
+               ? vec
+               : nullptr;
+  };
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
@@ -5611,8 +5625,8 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
     SmallVector<AllocaInst *, 8> locals;
     for (Instruction &inst : instructions(f))
       if (auto *a = dyn_cast<AllocaInst>(&inst))
-        if (!a->isStaticAlloca() || a->isArrayAllocation() || !scalar(a->getAllocatedType()) ||
-            !writtenBeforeRead(a, dt))
+        if (!a->isStaticAlloca() || a->isArrayAllocation() ||
+            a->getAllocatedType()->isAggregateType() || !writtenBeforeRead(a, dt))
           locals.push_back(a);
     for (AllocaInst *a : locals) {
       IRBuilder<> b(a->getNextNode());
@@ -5621,15 +5635,17 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
         markUninitialised(b, a);
         continue;
       }
-      // Whether the local holds an array with elements; a flexible or
-      // zero-length array member holds no bytes to read.
-      std::function<bool(Type *)> hasArray = [&](Type *ty) {
+      // Whether the local holds bytes that leaves gives no value: an array
+      // with elements (a flexible or zero-length array member holds no bytes
+      // to read), or a type such as i1 or bfloat.
+      std::function<bool(Type *)> hasOpaque = [&](Type *ty) {
         if (auto *st = dyn_cast<StructType>(ty))
-          return any_of(st->elements(), hasArray);
-        auto *at = dyn_cast<ArrayType>(ty);
-        return at && at->getNumElements() > 0;
+          return any_of(st->elements(), hasOpaque);
+        if (auto *at = dyn_cast<ArrayType>(ty))
+          return at->getNumElements() > 0;
+        return !scalar(ty) && !scalars(ty);
       };
-      if (a->isArrayAllocation() || hasArray(a->getAllocatedType()))
+      if (a->isArrayAllocation() || hasOpaque(a->getAllocatedType()))
         markUninitialised(b, a);
       TinyPtrVector<DbgVariableRecord *> declares = findDVRDeclares(a);
       MDNode *variable = declares.empty() ? nullptr : declares.front()->getVariable();
@@ -5640,6 +5656,14 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
               for (unsigned i = 0; i < st->getNumElements(); ++i) {
                 path.push_back(b.getInt32(i));
                 leaves(st->getElementType(i), path);
+                path.pop_back();
+              }
+              return;
+            }
+            if (auto *vec = scalars(ty)) {
+              for (unsigned i = 0; i < vec->getNumElements(); ++i) {
+                path.push_back(b.getInt32(i));
+                leaves(vec->getElementType(), path);
                 path.pop_back();
               }
               return;
