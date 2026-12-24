@@ -758,17 +758,20 @@ private:
   // projected skips field routing for a private column or the source backing.
   State::Cell readByte(const State &st, encode::Term at, bool withProvenance = true,
                        bool projected = false, ReadDispatch *dispatch = nullptr);
+  // Range writes define data and provenance independently. Only select
+  // the column needed by a read of one of those definitions.
+  enum class ReadPart { Data, Provenance, Both };
   // The byte at at from object's own arrays own, and those arrays with c
   // stored at at.
   State::Cell readOwn(uint64_t object, const State::Cell &own, encode::Term at,
-                      bool withProvenance);
+                      ReadPart part);
   State::Cell storeOwn(uint64_t object, const State::Cell &own, encode::Term at,
                        const State::Cell &c);
   // The object of p when its elements are of type ty and p is at a symbolic
   // offset, where an access is one select or store once prepare(st, p) ran.
   std::optional<uint64_t> element(encode::Term p, llvm::Type *ty);
   // The arrays' bytes at a pointer that is not a known byte.
-  State::Cell readArrays(const State &st, encode::Term at, bool withProvenance = true,
+  State::Cell readArrays(const State &st, encode::Term at, ReadPart part = ReadPart::Both,
                          bool projected = false, ReadDispatch *dispatch = nullptr);
   // Give a known object not targeted by unresolved writes its own arrays.
   // Otherwise return the shared arrays. Existing partitions are retained,
