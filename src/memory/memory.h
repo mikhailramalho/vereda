@@ -377,7 +377,7 @@ public:
   void store(State &st, encode::Term p, encode::Term v, llvm::Type *ty, uint64_t owner = 0,
              bool mayBeAddress = false);
   // Whether a pointer or a stored address (see store) may be among the n bytes at p.
-  bool mayHoldAddress(const State &st, encode::Term p, uint64_t n);
+  bool mayHoldAddress(State st, encode::Term p, uint64_t n);
   // Gives new object p's bytes garbage provenance (when trackGarbage): nothing
   // wrote them yet. Other memory starts with the integer provenance.
   void markGarbage(State &st, encode::Term p);
@@ -570,7 +570,7 @@ public:
   // or proved rooted, under it as at a deferred exit.
   encode::Term untracked(const State &st, llvm::ArrayRef<encode::Term> roots,
                         llvm::ArrayRef<encode::Term> stackRoots,
-                        encode::Term guard = {});
+                        encode::Term guard = {}, bool ends = true);
   // A union of mutually exclusive terminal states. Entries keep a closed
   // union and one open run of equal predicates over consecutive arrivals.
   // A singleton keeps its original guard instead of subtracting prefixes.
@@ -587,9 +587,12 @@ public:
   };
   // Declared pointer locations for decoding roots from an SC snapshot.
   std::vector<encode::Term> rootSlots(encode::Term base, llvm::Type *fallback = nullptr);
+  // ends says whether the program ends here. Only then must a word hold an
+  // address in a block to refer to it: before, any byte that may come from
+  // an address keeps the block, since the program can still compute it back.
   bool trackLeaks(LeakGraph &graph, encode::Term guard, const State &st,
                   llvm::ArrayRef<encode::Term> roots,
-                  llvm::ArrayRef<encode::Term> stackRoots);
+                  llvm::ArrayRef<encode::Term> stackRoots, bool ends = true);
   // Where some leak graph has an edge that memory may not hold: a leak it
   // shows is real, but its absence there proves nothing.
   encode::Term leakWordsMissed;

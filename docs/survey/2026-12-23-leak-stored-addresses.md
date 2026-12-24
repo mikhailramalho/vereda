@@ -47,6 +47,22 @@ second. A block whose pointers are all whole words, as stored, keeps the edges
 of the summary, which are then exact, and so does a block the C library holds
 (a `FILE`), whose bytes the program does not lay out.
 
+The word rule holds only where the program ends: the return of `main`, `exit`,
+`abort` or a failed assertion. The check also runs when any other function
+returns, and there the program can still compute the address back: step a
+pointer back from the end of its block, read an unaligned pointer in a packed
+struct, or undo a mask. So at such a return every byte that may come from a
+block keeps it, and every byte that may come from a tagged integer keeps all
+blocks. A leak missed there is found at the end of the program.
+
+The model may place a block above the 48-bit user addresses, where the top two
+bytes are not zero. A zero the program writes there itself counts as the byte
+the block's address has; the low 48 bits must still lie in the block.
+
+A load at a symbolic index whose slots all hold the same bytes returned before
+the bytes were written back, and the search for the tag then missed them. It
+now writes them back first, on its own copy of the state.
+
 A copy to an unresolved destination gave its pointers to every object it
 might write, the null object included, and the null object counted as a root.
 Such an edge now holds only where the copy writes that object. This was a
@@ -71,6 +87,10 @@ Both widths, valid-memsafety:
 | low byte of a heap pointer overwritten, still in its large block | SUCCESSFUL | SUCCESSFUL |
 | the same in a block of 8 bytes; a top byte changed | SUCCESSFUL (wrong) | FAILED |
 | address rebuilt from its distance to null or to a local; copied through a `double` | FAILED (wrong) | SUCCESSFUL |
+| function returns while the heap holds the end of a block, or an unaligned pointer | FAILED (wrong) in an early version | SUCCESSFUL |
+| the same for the end of a block, a masked address or unaligned bytes in integers | FAILED (wrong) | SUCCESSFUL |
+| top half-word of a heap pointer set, then cleared (64 bits) | SUCCESSFUL | SUCCESSFUL |
+| address read at an unknown index where every slot holds it | FAILED (wrong) | SUCCESSFUL |
 | intact heap copy; the union of #2440 | SUCCESSFUL | SUCCESSFUL |
 
 On 65 sampled valid-memsafety and valid-memcleanup tasks (uthash, list-simple,
@@ -79,10 +99,11 @@ coreutils; incremental BMC and k-induction, 60 s) no verdict changed, and none
 ended UNKNOWN for words that cannot be listed. The total time was 1642 s before
 and 1649 s after. The two tasks that looked slower took the same time when
 repeated three times. After the change to the word test it was 1666 s and
-1664 s, again with no changed verdict.
+1664 s, again with no changed verdict. The tasks were not run again after the
+change at function returns.
 
-The tests with a leak check (949 runs, three times each) execute 5% more
-instructions than before. Two of them were much slower in a first version:
+The tests with a leak check (949 runs) execute 4% more instructions
+than before. Two of them were much slower in a first version:
 `memtrack_list_linked` (8 times the instructions and 4 times the memory of
 main) and `skiplist_join_guards_safe` (2.3 times the instructions). Neither
 stores an integer that holds an address. In the first, most of the extra terms
@@ -96,8 +117,12 @@ tests only the address, with the comparisons an address conversion makes.
 
 | Test | Instructions: main, first version, now | Solving time: main, now |
 |---|---|---|
-| `memtrack_list_linked` | 17.9 G, 150.8 G, 19.0 G | 4.7 s, 5.2 s |
-| `skiplist_join_guards_safe` | 41.1 G, 94.3 G, 53.2 G | 12.9 s, 16.8 s |
+| `memtrack_list_linked` | 17.9 G, 150.8 G, 24.9 G | 4.3 s, 6.1 s |
+| `skiplist_join_guards_safe` | 41.1 G, 94.3 G, 44.1 G | 12.1 s, 13.0 s |
+
+With the word rule at every return as well, these two took 19.0 G and 53.2 G.
+The first grew because its formula now holds the edges of main at each return
+and the words at the end.
 
 Two early versions cost more. One tagged a load whenever the provenance of its
 bytes was unclear, a plain counter included: `uthash_SAX_test10-3.i` then
@@ -117,6 +142,14 @@ scanned the `FILE` of `open_memstream`, 14 times slower.
   pointer moved past the end of its block, or whose last byte changed, still
   counts (#2562). Testing its address too gave the right answer on both but
   made `lockfree-3.1.i` four times slower (4 s to 18 s), so that is left out.
+- A masked address stored through a pointer type (an xor-linked list) while a
+  function returns is still a wrong leak, as before: the pointer made from the
+  masked integer has no block and no tag.
+- A block above the 48-bit addresses is still a wrong leak at 64 bits when
+  arithmetic cuts its top bits (a 48-bit bit-field, a shift left and back by
+  16): only top bytes written apart from the address count as zeros.
+- A program that ends in `abort()` or never ends reports no leak whose address
+  some byte may still hold when a function returns.
 - Programs with threads keep the old rule.
 - LeakSanitizer ran the first tests natively at 64 bits only, and the tests of
   overwritten bytes, distances and doubles at both widths.
@@ -125,5 +158,9 @@ scanned the `FILE` of `open_memstream`, 14 times slower.
 changed a pointer by `^ 1`, which still points into the block: LeakSanitizer
 reports no leak. They now use `^ 0xff`. The second address in
 `memtrack_address_path_safe.c` was the end of the block and is now inside it.
+`memtrack_typed_address_false.c` ended in `abort()`, which valid-memsafety does
+not judge, so only the return of a function reported its address outside the
+block, though the program could still compute it back. It now ends in
+`return 0`, where the leak is certain.
 
 Follow-up issues: #2562

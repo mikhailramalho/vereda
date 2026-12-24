@@ -2584,7 +2584,7 @@ bool Memory::provenanceOffsets(Term array, uint64_t o, SmallVectorImpl<Term> &of
 }
 
 bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
-                         llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots) {
+                         llvm::ArrayRef<Term> roots, llvm::ArrayRef<Term> stackRoots, bool ends) {
   // Only the copy captured by this exit is simplified. The stored root
   // keeps its history for paths on which this exit does not occur.
   encode::Terms::Assumed memo;
@@ -2659,16 +2659,46 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       // The end of a block does not wrap, except where it may reuse another.
       return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
     };
+    // The same for a 64-bit word where one of the top two bytes, at least,
+    // comes from no address. User addresses have zeros there, but the layout
+    // may put x higher: such a zero stands for the byte x has.
+    auto written = [&](const State::Cell &byte) {
+      bool read = false;
+      auto ids = candidates(byte.prov, true, &read);
+      return !read && llvm::none_of(ids, [&](uint64_t id) {
+        return id == uint32_t(AddressProvenance) ||
+               (id < objects.size() && objects[id].kind == Kind::Heap);
+      });
+    };
+    auto coversLow = [&](const Term &a, uint64_t x, ArrayRef<State::Cell> bytes) {
+      Term b = base(t.bv(x, ObjBits));
+      Term off = t.zext(t.sub(t.extract(a, 47, 0), t.extract(b, 47, 0)), 16);
+      Term same = inside(off, x), at = t.add(b, off);
+      for (unsigned i : {6, 7}) {
+        Term byte = bytes[i].data, is = t.eq(byte, t.extract(at, 8 * i + 7, 8 * i));
+        same = t.land(same, written(bytes[i]) ? t.lor(is, t.eq(byte, t.bv(0, 8))) : is);
+      }
+      return same;
+    };
     for (uint64_t o = 1; o < objects.size(); ++o) {
       if (objects[o].kind == Kind::Stack && !stackActive.contains(o))
         continue;
       const Object &obj = objects[o];
-      if (obj.kind != Kind::Heap && !obj.rootType && !obj.rootDebugType)
-        continue; // ABI-created storage (varargs, argv), without a declared C variable
       auto found = to.find(o);
       if (found == to.end() || found->second.empty())
         continue; // no byte points anywhere, so no slot does
       auto &edges = found->second;
+      if (!ends)
+        if (Term any = edges.lookup(uint32_t(AddressProvenance)))
+          for (uint64_t x = 1; x < objects.size(); ++x)
+            if (objects[x].kind == Kind::Heap) {
+              Term &cond = edges[x];
+              cond = cond ? t.lor(cond, any) : any;
+            }
+      if (!ends && obj.kind == Kind::Heap)
+        continue;
+      if (obj.kind != Kind::Heap && !obj.rootType && !obj.rootDebugType)
+        continue; // ABI-created storage (varargs, argv), without a declared C variable
       const auto *own = st.separate.find({o, 0});
       Term backing = own ? own->prov : st.prov;
       Term uniform = own && shifts.lookup(o) ? backing : t.filledWith(backing);
@@ -2691,8 +2721,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           if (x < objects.size() && objects[x].kind == Kind::Heap)
             targets.push_back(x);
       }
-      auto summary = std::move(edges);
-      edges.clear();
+      auto summary = edges;
+      if (ends)
+        edges.clear();
       uint64_t n = ptrBits / 8;
       DenseSet<uint64_t> seen;
       auto scanSlot = [&](uint64_t off) {
@@ -2723,8 +2754,10 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
       // can leave it in x or move it out, and reordered or shifted bytes form
       // another address. An address that only some layouts put in x still
       // leaves the leak on the others.
+      // Before the end, the edges for any byte that may come from an address
+      // stay instead.
       uint64_t step = dl.getPointerABIAlignment(0).value();
-      if (targets.empty())
+      if (targets.empty() || !ends)
         continue;
       Term marker = t.bv(AddressProvenance, ObjBits);
       DenseSet<const void *> visited;
@@ -2757,6 +2790,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           within = t.constant(base(one) == bits || matchingBases(one, bits)
                                   ? t.bv(0, ptrBits)
                                   : t.sub(bits, base(one)));
+        bool low = !within && n == 8 && (written(bytes[6]) || written(bytes[7]));
         for (uint64_t x : targets) {
           Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
@@ -2767,6 +2801,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           if (t.isFalse(from))
             continue;
           Term in = within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
+                    : low  ? coversLow(bits, x, bytes)
                            : covers(bits, x);
           Term cond = t.land(fits, in);
           if (t.isFalse(cond))
@@ -2936,9 +2971,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
 }
 
 Term Memory::untracked(const State &st, llvm::ArrayRef<Term> roots,
-                       llvm::ArrayRef<Term> stackRoots, Term guard) {
+                       llvm::ArrayRef<Term> stackRoots, Term guard, bool ends) {
   LeakGraph graph;
-  if (!trackLeaks(graph, guard ? guard : t.boolean(true), st, roots, stackRoots))
+  if (!trackLeaks(graph, guard ? guard : t.boolean(true), st, roots, stackRoots, ends))
     return t.boolean(false);
   // A check's equations belong to its positive violation query. Keeping
   // unrelated return-state equations at solver level zero makes every
@@ -5003,8 +5038,9 @@ void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner,
   storeBytes(st, p, v, t.bv(mayBeAddress ? AddressProvenance : IntProvenance, ObjBits));
 }
 
-bool Memory::mayHoldAddress(const State &st, Term p, uint64_t n) {
+bool Memory::mayHoldAddress(State st, Term p, uint64_t n) {
   p = nonNull(p);
+  prepare(st, p); // a load that found equal bytes at every slot left them known
   for (uint64_t i = 0; i < n; i += ptrBits / 8) {
     bool read = false;
     auto ids = candidates(readByte(st, bytePtr(p, i)).prov, true, &read);

@@ -17096,6 +17096,8 @@ private:
   // aggregates that cannot be recovered conservatively suppress the check.
   Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
                         Term guard, memory::Memory::LeakGraph *graph, bool suspended = false) {
+    bool returning = !suspended && isa<ReturnInst>(inst);
+    bool ends = !returning || stack.size() == 1;
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
       if (threads) {
         if (!stackRoots.empty()) return t.boolean(false);
@@ -17105,16 +17107,15 @@ private:
       }
       if (opts.induction) {
         memory::Memory::LeakGraph goal;
-        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
+        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots, ends))
           throw Unsupported("unavailable induction leak graph");
         return mem.untracked(goal);
       }
       if (!graph)
-        return mem.untracked(st, roots, stackRoots, guard);
-      return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
+        return mem.untracked(st, roots, stackRoots, guard, ends);
+      return mem.trackLeaks(*graph, guard, st, roots, stackRoots, ends) ? guard : t.boolean(false);
     };
-    bool returning = !suspended && isa<ReturnInst>(inst);
-    if (returning && stack.size() == 1)
+    if (returning && ends)
       return capture({}, {});
     std::vector<Term> roots;
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
