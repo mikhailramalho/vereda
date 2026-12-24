@@ -3380,6 +3380,47 @@ static int run(int argc, char **argv) {
   size_t blockedStep = 0;
   std::vector<std::optional<StepInputs>> samples(stepHeaders.size());
   bool additionalHypotheses = false;
+  // Octagon projections not yet proposed. A known claim can make one look
+  // redundant and then fail its own check, so nothing here is given up.
+  std::vector<vereda::analysis::Candidate> projections;
+  std::optional<StepInputs> projectionSample;
+  // Take the projections that the blocked step's current claims and the
+  // queued ones neither imply nor make useless on the sampled step model.
+  auto takeProjections = [&](std::vector<vereda::analysis::Candidate> queued) {
+    std::vector<vereda::analysis::Candidate> original, taken, kept;
+    for (const auto &c : stepCandidates[blockedStep].list)
+      (is_contained(candidates.list, c) ? original : queued).push_back(c);
+    for (const auto &c : projections) {
+      auto covers = [&](const auto &known) {
+        // A newly queued equality can fail induction when its low bits
+        // are preserved. Retain the congruence as an independent
+        // obligation. Scaled low-bit equations are still duplicates.
+        // A stronger queued stride can fail across wrap even though
+        // its divisor is inductive. Check the divisor independently.
+        if (c.modulus && known.modulus &&
+            (c.modulus->getBitWidth() != known.modulus->getBitWidth() ||
+             *c.modulus != *known.modulus))
+          return false;
+        if (c.modulus && !known.modulus &&
+            llvm::any_of(known.terms, [](const auto &term) { return term.second[0]; }))
+          return false;
+        return vereda::analysis::coversOctagon(known, c);
+      };
+      auto implies = [&](const auto &known) {
+        return vereda::analysis::coversOctagon(known, c);
+      };
+      bool redundant = llvm::any_of(original, implies) || llvm::any_of(queued, covers) ||
+                       llvm::any_of(taken, covers) ||
+                       vereda::analysis::preferExistingBasis(c, original, queued);
+      (redundant ? kept : taken).push_back(c);
+    }
+    if (!taken.empty() && projectionSample &&
+        !strengthenStep(*projectionSample, original, queued, taken))
+      taken.clear();
+    else
+      projections = std::move(kept);
+    return taken;
+  };
   std::map<const BasicBlock *, bool> witnessReached;
   std::vector<const BasicBlock *> latestFinished;
   std::vector<bool> latestBaseHolds;
@@ -3805,9 +3846,26 @@ static int run(int argc, char **argv) {
           offset = SIZE_MAX; // the loop's increment restarts the round
         }
       }
-      if (!stepsHold && sequentialInduction && depth != 0 && !stepUnavailable && !additionalRecurrences &&
-          llvm::any_of(retired, [](bool done) { return !done; }) &&
-          hasSafetyStep()) {
+      auto stepBlocked = [&] {
+        return !stepsHold && sequentialInduction && depth != 0 && !stepUnavailable &&
+               llvm::any_of(retired, [](bool done) { return !done; }) && hasSafetyStep();
+      };
+      // A fresh walk checks the added claims before assuming any of them.
+      auto proposeToSteps = [&](const std::vector<vereda::analysis::Candidate> &added) {
+        if (added.empty())
+          return;
+        additionalHypotheses = true;
+        firstStep = blockedStep;
+        for (size_t j = 0; j < stepHeaders.size(); ++j) {
+          auto &list = stepCandidates[j].list;
+          list.insert(list.end(), added.begin(), added.end());
+          stepCandidates[j].checks.clear();
+          retainedSteps[j].reset();
+        }
+        std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
+        retry = true;
+      };
+      if (!additionalRecurrences && stepBlocked()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(
             *fn, true, false, {property == Property::UnreachCall, multiProperty});
@@ -3847,44 +3905,18 @@ static int run(int argc, char **argv) {
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
         vereda::util::Stopwatch octagonTime;
-        auto projections = vereda::analysis::octagonCandidates(
+        projections = vereda::analysis::octagonCandidates(
             *fn, {property == Property::UnreachCall, multiProperty});
-        size_t start = extra.size();
-        for (auto &c : projections) {
-          // No additional claim on a settled suffix can strengthen
-          // an earlier inconclusive step that never visits that header.
-          if (!relevantHeader(c))
-            continue;
-          auto covers = [&](const auto &known) {
-            // A newly queued equality can fail induction when its low bits
-            // are preserved. Retain the congruence as an independent
-            // obligation. Scaled low-bit equations are still duplicates.
-            // A stronger queued stride can fail across wrap even though
-            // its divisor is inductive. Check the divisor independently.
-            if (c.modulus && known.modulus &&
-                (c.modulus->getBitWidth() != known.modulus->getBitWidth() ||
-                 *c.modulus != *known.modulus))
-              return false;
-            if (c.modulus && !known.modulus &&
-                llvm::any_of(known.terms, [](const auto &term) { return term.second[0]; }))
-              return false;
-            return vereda::analysis::coversOctagon(known, c);
-          };
-          auto implies = [&](const auto &known) {
-            return vereda::analysis::coversOctagon(known, c);
-          };
-          if (!llvm::any_of(candidates.list, implies) && !llvm::any_of(extra, covers) &&
-              !vereda::analysis::preferExistingBasis(
-                  c, candidates.list, ArrayRef(extra).take_front(start)))
-            extra.push_back(std::move(c));
-        }
-        if (depth == 1 && samples[blockedStep] && extra.size() > start &&
-            !strengthenStep(*samples[blockedStep], candidates.list, ArrayRef(extra).take_front(start),
-                            ArrayRef(extra).drop_front(start))) {
-          info() << "Step model needs no additional projections (" << extra.size() - start
-                 << " skipped)\n";
-          extra.resize(start);
-        }
+        // No additional claim on a settled suffix can strengthen
+        // an earlier inconclusive step that never visits that header.
+        llvm::erase_if(projections, [&](const auto &c) { return !relevantHeader(c); });
+        if (depth == 1)
+          projectionSample = std::move(samples[blockedStep]);
+        auto taken = takeProjections(extra);
+        if (taken.empty() && !projections.empty())
+          info() << "Step model needs no additional projections (" << projections.size()
+                 << " deferred)\n";
+        extra.insert(extra.end(), taken.begin(), taken.end());
         samples.clear();
         info() << "Octagon analysis time: " << octagonTime.elapsed() << "\n";
         llvm::erase_if(extra, atRetired);
@@ -3960,19 +3992,15 @@ static int run(int argc, char **argv) {
         if (!extra.empty() && depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth)
           refuteOnTransition(*retainedSteps[blockedStep], extra, candidateSlots);
-        if (!extra.empty()) {
-          additionalHypotheses = true;
-          firstStep = blockedStep;
-          // A fresh walk checks the added claims before assuming any of them.
-          for (size_t j = 0; j < stepHeaders.size(); ++j) {
-            auto &list = stepCandidates[j].list;
-            list.insert(list.end(), extra.begin(), extra.end());
-            stepCandidates[j].checks.clear();
-            retainedSteps[j].reset();
-          }
-          std::fill(solvedDepth.begin(), solvedDepth.end(), 0);
-          retry = true;
-        }
+        proposeToSteps(extra);
+      }
+      // The claims that hid a projection may have failed since.
+      if (!retry && stepBlocked() && !projections.empty()) {
+        auto released = takeProjections({});
+        llvm::erase_if(released, atRetired);
+        for (const auto &c : released)
+          info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
+        proposeToSteps(released);
       }
     } while (retry);
     if (stepsHold) {
