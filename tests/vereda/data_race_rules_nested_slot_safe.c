@@ -11,7 +11,7 @@ void *w(void *q) {
   pthread_t a, t;
   pthread_create(&a, 0, w1, 0);
   pthread_create(&t, 0, w2, &a);
-  pthread_join(t, 0); 
+  pthread_join(t, 0);
   return 0;
 }
 int main() {
