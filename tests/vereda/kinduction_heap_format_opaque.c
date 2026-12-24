@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2
+// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2 --no-scalar-reachability
 // EXPECT: inconclusive \(historical allocation\)
 // EXPECT: ^VERIFICATION UNKNOWN
 #include <stdio.h>

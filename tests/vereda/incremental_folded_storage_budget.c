@@ -1,8 +1,8 @@
-// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops
-// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=1
-// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=2
-// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=3
-// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=4
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops --no-scalar-reachability
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=1 --no-scalar-reachability
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=2 --no-scalar-reachability
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=3 --no-scalar-reachability
+// RUN: --property-file %S/properties/unreach-call.prp --max-k-step 3 --no-summarize-array-loops -DCASE=4 --no-scalar-reachability
 // EXPECT: ^VERIFICATION UNKNOWN
 // EXPECT-NOT: VERIFICATION FAILED
 // EXPECT-NOT: VERIFICATION SUCCESSFUL

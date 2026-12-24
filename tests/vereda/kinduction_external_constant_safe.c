@@ -1,5 +1,5 @@
-// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
-// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
+// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Neither a null argument nor a constant byte string reaches mutable memory.
