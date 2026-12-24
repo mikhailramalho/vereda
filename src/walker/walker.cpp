@@ -18652,9 +18652,10 @@ private:
     // paths counts on those paths only, and bytes nothing wrote are not
     // known to be zero. The load is for the query alone: it is no read of
     // the program's, and makes no check. Under --ub-uninit-check the bytes
-    // before the zero need their own checks, so nothing is taken away.
+    // before the zero need their own checks, and in a program with threads
+    // this memory lacks the other threads' writes, so nothing is taken away.
     auto mayOverrun = [&](Term path) {
-      if (opts.uninitCheck || t.isFalse(path))
+      if (opts.uninitCheck || threads || t.isFalse(path))
         return path;
       Term last = mem.advance(p, t.sub(t.sub(size, off), t.bv(1, mem.pointerBits())));
       Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
@@ -18663,7 +18664,7 @@ private:
     // Through a pointer into one of many objects, that is all that can be
     // shown: a dead object or an offset past the end fails at the first
     // byte, which readChecks above or the call's model reads.
-    if (!t.constant(obj) && !incomplete() && !opts.uninitCheck &&
+    if (!t.constant(obj) && !incomplete() && !opts.uninitCheck && !threads &&
         unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
       return;
     if (!t.constant(obj))
