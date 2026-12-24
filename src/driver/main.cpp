@@ -101,6 +101,10 @@ static cl::opt<bool> noSummarizeArrayLoops(
     "no-summarize-array-loops",
     cl::desc("Unroll the counting loops that only write a[i], check or count, instead of "
              "replacing them by their effect"), cl::cat(veredaOptions));
+static cl::opt<bool> noScalarReachability(
+    "no-scalar-reachability",
+    cl::desc("Do not try to exclude the error calls by the ranges of private scalar globals "
+             "before the walk"), cl::cat(veredaOptions));
 static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"), cl::cat(veredaOptions));
 static cl::opt<bool> ubPointerCheck(
@@ -1161,6 +1165,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       auto candidateCheck = [&](size_t i) {
         return state.entryChecks.contains(i) || candidateIndices[i];
       };
+      // The error calls are already proved unreachable. Only the claims, and
+      // the cuts their preservation relies on, are left to check.
+      if (witnessReplay)
+        for (size_t i = 0; i < state.checks.size(); ++i)
+          if (state.checks[i].comment == "reach_error" && !state.checks[i].isUnwinding() &&
+              !candidateCheck(i))
+            state.checks[i].violated = state.terms.boolean(false);
       // When finite base progress is available, first try the step only when
       // its safety goals are in the syntactic linear class. Candidate and cut
       // obligations still use the ordinary solver and refinement protocol.
@@ -1491,6 +1502,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         compact(candidates.evidence);
         candidates.checks.clear();
         retained.reset();
+        if (witnessReplay && candidates.list.empty())
+          return false;
         continue;
       }
       auto innerFailed = verdict.kind == vereda::solver::Verdict::Violated
@@ -3122,7 +3135,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
-  if (property == Property::UnreachCall && !multiProperty &&
+  if (property == Property::UnreachCall && !multiProperty && !noScalarReachability &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;
@@ -4003,7 +4016,7 @@ static int run(int argc, char **argv) {
               if (!result)
                 consumeError(result.takeError());
             } while (holds && !path.empty() && calls.next(path));
-            if (!holds || replay.list == before)
+            if (!holds || firstPaths[j].empty() || replay.list == before)
               break;
           }
           if (holds)

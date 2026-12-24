@@ -9724,26 +9724,35 @@ private:
     return last;
   }
 
-  // In traversal order iteration k must finish cell k. It can dirty later
-  // cells arbitrarily as long as the final iteration finishes the tail.
-  bool proveFrontier(ArrayRef<Access> effects, Term guard, Term k, Term trips,
-                     Term start, uint64_t bytes, bool reverse, Tile &tile) {
+  // Prove final-writer coverage for a dense group. Every enabled store
+  // must select this iteration or a later one, and every cell assigned
+  // to this iteration must be written. Intermediate stores need no
+  // affine inverse. The representative resolves ties in program order.
+  bool completedGroups(ArrayRef<Access> effects, Term guard, Term k, Term trips,
+                       Term start, uint64_t bytes, unsigned lanes, bool reverse, Tile &tile) {
     unsigned bits = mem.pointerBits();
-    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
+    if (!lanes || lanes > effects.size() || effects.size() > UINT32_MAX ||
+        !isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
         bits > 64 || !mem.flatObject(start) ||
         any_of(effects, [&](const Access &a) { return !a.store || a.bytes != bytes; }))
       return false;
     unsigned shift = Log2_64(bytes);
-    unsigned wide = std::max(bits, trips.width()) + 1;
+    unsigned wide = std::max(bits, trips.width() + Log2_32_Ceil(lanes)) + 1;
     Term count = enc.resize(trips, wide, false);
     Term index = enc.resize(k, wide, false);
     Term last = t.eq(t.add(index, t.bv(1, wide)), count);
     Term obj = mem.object(start);
+    // Within a single address period the compact selector assigns
+    // ordinals [k * lanes, (k + 1) * lanes) to iteration k and clamps
+    // the tail to the last iteration. Check that preimage directly.
+    Term step = t.bv(lanes, wide);
+    count = t.mul(count, step);
+    index = t.mul(index, step);
     // Each extra cell needs a distinct store on the last iteration.
-    for (unsigned tail = 0; tail < effects.size(); ++tail) {
+    for (unsigned tail = 0; tail <= effects.size() - lanes; ++tail) {
       Term total = t.add(count, t.bv(tail, wide));
       Term bad = t.land(guard, t.ugt(total, t.bv(uint64_t(1) << (bits - shift), wide)));
-      SmallVector<Term, 8> written(tail + 1, t.boolean(false));
+      SmallVector<Term, 8> written(lanes + tail, t.boolean(false));
       for (auto &a : effects) {
         Term off = mem.offset(a.address);
         Term cell = enc.resize(t.extract(off, bits - 1, shift), wide, false);
@@ -9752,15 +9761,15 @@ private:
                          t.eq(t.extract(off, shift - 1, 0), t.bv(0, shift)));
         ok = t.land(ok, t.land(t.ult(cell, total), t.lnot(t.ult(ordinal, index))));
         bad = t.lor(bad, t.land(a.guard, t.lnot(ok)));
-        for (unsigned j = 0; j <= tail; ++j) {
+        for (unsigned j = 0; j < lanes + tail; ++j) {
           Term match = t.eq(ordinal, t.add(index, t.bv(j, wide)));
           written[j] = t.lor(written[j], t.land(a.guard, match));
         }
       }
-      for (unsigned j = 0; j <= tail; ++j)
-        bad = t.lor(bad, t.land(j ? t.land(guard, last) : guard, t.lnot(written[j])));
+      for (unsigned j = 0; j < lanes + tail; ++j)
+        bad = t.lor(bad, t.land(j < lanes ? guard : t.land(guard, last), t.lnot(written[j])));
       if (unreachable(bad)) {
-        tile = {1, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), reverse, tail};
+        tile = {lanes, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), reverse, tail};
         return true;
       }
     }
@@ -10071,6 +10080,7 @@ private:
         outputs.push_back({mem.ptr(obj, offset)});
     }
     unsigned bits = mem.pointerBits();
+    uint64_t bytes = mem.layout().getTypeStoreSize(sum.element);
     auto independentStreams = [&] {
       // A widened runtime index may have no SCEV recurrence and no
       // constant start. Streams only need a proposed destination object.
@@ -10078,8 +10088,12 @@ private:
       if (!object || outputs.size() > 1 || sum.filtered || !t.constant(lower)->isZero())
         return false;
       Term origin = mem.ptr(object, t.bv(0, bits));
-      if (!proveStreams(effects, k, trips, origin,
-                        mem.layout().getTypeStoreSize(sum.element), entry.guard, plan))
+      // Complete affine lanes already have a cheap direct proof. Only
+      // try a wider group with an irregular tail if stream inversion fails.
+      if (!proveStreams(effects, k, trips, origin, bytes, entry.guard, plan) &&
+          !(sum.stride > bytes && sum.stride % bytes == 0 &&
+            completedGroups(effects, entry.guard, k, trips, origin, bytes,
+                            sum.stride / bytes, sum.descending, tile)))
         return false;
       start = origin;
       outputs.clear();
@@ -10089,9 +10103,8 @@ private:
       return independentStreams();
     start = outputs.front().start;
     if (outputs.size() == 1 && effects.size() > 1 && t.constant(lower)->isZero() &&
-        sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
-        proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
-                      sum.descending, tile)) {
+        sum.stride == bytes &&
+        completedGroups(effects, entry.guard, k, trips, start, bytes, 1, sum.descending, tile)) {
       outputs.clear();
       return true;
     }
@@ -12853,6 +12866,9 @@ private:
             if (!t.isFalse(old) && (mayBeHistorical(cmp->getOperand(0)) ||
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
+            if (Term distinct = generationSeparation(*cmp))
+              enc.bind(cmp, t.ite(distinct, t.boolean(cmp->getPredicate() == ICmpInst::ICMP_NE),
+                                  enc.bound(cmp)));
           }
           if (auto *cmp = dyn_cast<ICmpInst>(&inst);
               summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
@@ -13019,6 +13035,76 @@ private:
     for (auto *v : values)
       allowed = t.lor(allowed, t.eq(value, enc.value(v)));
     return allowed;
+  }
+
+  // If the two pointers must be distinct, refine just this comparison.
+  // In particular no generation number is attached to the history tag.
+  Term generationSeparation(ICmpInst &cmp) {
+    auto *owner = dyn_cast<PHINode>(cmp.getOperand(0));
+    Value *other = cmp.getOperand(1);
+    if (!owner) {
+      owner = dyn_cast<PHINode>(cmp.getOperand(1));
+      other = cmp.getOperand(0);
+    }
+    if (!owner || !inductionLoop || owner->getParent() != inductionLoop->getHeader() ||
+        !inductionLoop->contains(&cmp) || !inductionLoop->isInnermost() ||
+        innerInvocation(inductionLoop) || !scalarHistoryProperty() || threads ||
+        opts.sequentialThreadPrefix || !isa<PHINode, LoadInst>(other))
+      return {};
+    auto &fi = info(*cmp.getFunction());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    if (effects.releases() || effects.external || effects.implicitWrites ||
+        !effects.stackSites.empty())
+      return {};
+    SmallPtrSet<const CallBase *, 4> sites;
+    auto extent = historicalExtent(owner, inductionLoop, &sites);
+    if (!extent || !extent->first)
+      return {};
+    if (auto *phi = dyn_cast<PHINode>(other)) {
+      if (phi->getParent() != owner->getParent())
+        return {};
+      auto rhs = historicalExtent(phi, inductionLoop);
+      if (!rhs || !rhs->first || !analysis::distinctGenerations(*inductionLoop, *owner, *phi))
+        return {};
+      return t.lnot(t.land(mem.equal(enc.value(owner), mem.null()),
+                           mem.equal(enc.value(phi), mem.null())));
+    }
+
+    // Follow the actual chain of loads back to its root. A link stored
+    // from a header PHI always points backwards in allocation order
+    // when non-null. Require closure over the same allocation origins
+    // for every hop and keep the ordinary outcome for a null dereference.
+    Term valid = t.boolean(true);
+    SmallDenseSet<uint64_t, 4> checked;
+    while (other != owner) {
+      auto *load = dyn_cast<LoadInst>(other);
+      if (!load || !load->isSimple() || !inductionLoop->contains(load) ||
+          load->getPointerAddressSpace())
+        return {};
+      APInt offset(mem.pointerBits(), 0);
+      other = load->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          mem.layout(), offset, true);
+      if (other != owner && !isa<LoadInst>(other))
+        return {};
+      valid = t.land(valid, t.lnot(mem.equal(enc.value(other), mem.null())));
+      if (!checked.insert(offset.getZExtValue()).second)
+        continue;
+      auto values = analysis::generationValues(*inductionLoop, fi.dt, *load, sites,
+                                               extent->first, offset.getZExtValue());
+      if (values.empty())
+        return {};
+      for (const Value *v : values) {
+        if (isa<ConstantPointerNull>(v))
+          continue;
+        auto *source = dyn_cast<PHINode>(v);
+        SmallPtrSet<const CallBase *, 4> origins;
+        if (!source || source->getParent() != owner->getParent() ||
+            !historicalExtent(source, inductionLoop, &origins) ||
+            !llvm::all_of(origins, [&](auto *site) { return sites.contains(site); }))
+          return {};
+      }
+    }
+    return valid;
   }
 
   // The header receives null on entry and a fresh allocation or null on

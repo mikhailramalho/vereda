@@ -1,4 +1,4 @@
-// RUN: --property unreach-call --k-induction
+// RUN: --property unreach-call --k-induction --no-scalar-reachability
 // EXPECT: unmodelled buffered formatting conversion
 // EXPECT: ^VERIFICATION UNKNOWN
 #include <stdio.h>

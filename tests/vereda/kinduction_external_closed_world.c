@@ -1,8 +1,8 @@
-// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=1
-// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=2
-// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=3
-// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=4
-// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=5
+// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=1 --no-scalar-reachability
+// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=2 --no-scalar-reachability
+// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=3 --no-scalar-reachability
+// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=4 --no-scalar-reachability
+// RUN: --k-induction --property-file %S/properties/unreach-call.prp -D CASE=5 --no-scalar-reachability
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // A call to a function with no body returns any value and writes only memory

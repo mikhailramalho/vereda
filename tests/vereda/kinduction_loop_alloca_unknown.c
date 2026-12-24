@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 8
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 8
+// RUN: --property unreach-call -m32 --k-induction --max-k-step 8 --no-scalar-reachability
+// RUN: --property unreach-call -m64 --k-induction --max-k-step 8 --no-scalar-reachability
 // An allocation in the loop's own body lives until main returns: the header
 // state of a later iteration holds the earlier ones' objects.
 // EXPECT: k-induction with allocation in the loop or its calls

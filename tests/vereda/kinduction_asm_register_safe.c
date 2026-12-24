@@ -1,5 +1,5 @@
-// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
-// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp
+// RUN: -m64 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
+// RUN: -m32 --k-induction --max-k-step 8 --property-file %S/properties/unreach-call.prp --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // Register-only asm gives a fresh value each time; the step admits it.

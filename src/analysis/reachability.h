@@ -1,5 +1,5 @@
 // Stage analysis: excludes calls to the unreach-call targets by forward
-// reachability with invariant loads and constant propagation for one scalar.
+// reachability with a range for each private scalar global at each point.
 #pragma once
 
 #include <llvm/ADT/DenseSet.h>

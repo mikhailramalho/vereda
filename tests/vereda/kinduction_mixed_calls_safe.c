@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6 --no-scalar-reachability
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 6 --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT-NOT: Inductive step unavailable
