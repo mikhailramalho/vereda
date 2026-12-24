@@ -1241,6 +1241,7 @@ Ref Terms::make(Node n) {
 }
 
 Ref Terms::makeNew(Node n, uint32_t h) {
+  n.hasProduct = -1; // A rebuild may have replaced an operand.
   Ref r;
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
@@ -1309,6 +1310,7 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
 
 camada::SMTExprRef Terms::floatingPoint(FPOp op,
     const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
+  floatOperations = true;
   if (!fpAbstraction)
     return exact;
   std::vector<camada::SMTSortRef> domain;
@@ -1906,106 +1908,323 @@ unsigned Terms::unsignedBits(const Ref &root) {
   }
 }
 
-// Expand a univariate ring expression at its original width. Other leaves
-// are atoms; two different atoms or a width change leave the product alone.
-// APInt coefficients implement exactly Z/(2^w), including negative constants.
-Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
-  using Polynomial = std::map<uint64_t, APInt>;
-  // These bound only an optional exact rewrite, never a program value.
-  constexpr uint64_t MaxDegree = 64;
-  constexpr size_t MaxTerms = 64;
-  unsigned w = a.width();
-  Ref variable;
+// Arithmetic in Z/(2^w). A monomial is a sorted multiset of atom identities.
+// The existing degree and term limits bound only the optional rewrite.
+struct Terms::Polynomials {
+  using Monomial = llvm::SmallVector<uintptr_t, 2>;
+  using Polynomial = std::map<Monomial, APInt>;
+  static constexpr size_t MaxDegree = 64, MaxTerms = 64;
+
+  Terms &t;
+  unsigned w;
+  // The pointwise array rewrite reconstructs a univariate expression.
+  // Guarded comparison proofs may use any number of distinct atoms.
+  Ref guard, variable;
   llvm::DenseMap<const void *, Polynomial> done;
-  auto arithmetic = [&](Ref x) {
-    const Node *n = node(x);
-    return n && !polynomialVariables.count(x.id()) &&
-           (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul);
-  };
-  auto coefficient = [&](Polynomial &p, uint64_t degree, const APInt &c) {
-    auto [it, fresh] = p.try_emplace(degree, c);
+
+  Polynomials(Terms &t, unsigned w, Ref guard = {}) : t(t), w(w), guard(guard) {}
+
+  static void accumulate(Polynomial &p, const Monomial &m, const APInt &c) {
+    auto [it, fresh] = p.try_emplace(m, c);
     if (!fresh)
       it->second += c;
     if (it->second.isZero())
       p.erase(it);
-  };
-  auto product = [&](const Polynomial &p, const Polynomial &q) -> std::optional<Polynomial> {
-    Polynomial r;
-    if (!p.empty() && !q.empty() &&
-        (p.rbegin()->first > MaxDegree - q.rbegin()->first))
-      return std::nullopt;
-    for (const auto &[i, x] : p)
-      for (const auto &[j, y] : q) {
-        coefficient(r, i + j, x * y);
-        if (r.size() > MaxTerms)
+  }
+
+  static Monomial times(const Monomial &x, const Monomial &y) {
+    Monomial result;
+    std::merge(x.begin(), x.end(), y.begin(), y.end(), std::back_inserter(result));
+    return result;
+  }
+
+  static std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
+    Polynomial result;
+    if (op == Op::Mul) {
+      for (const auto &[i, x] : a)
+        for (const auto &[j, y] : b) {
+          if (i.size() + j.size() > MaxDegree)
+            return std::nullopt;
+          accumulate(result, times(i, j), x * y);
+          if (result.size() > MaxTerms)
+            return std::nullopt;
+        }
+    } else {
+      result = a;
+      for (const auto &[j, y] : b) {
+        accumulate(result, j, op == Op::Add ? y : -y);
+        if (result.size() > MaxTerms)
           return std::nullopt;
       }
-    return r;
-  };
-  llvm::SmallVector<Ref, 16> work{a, b};
-  while (!work.empty()) {
-    Ref x = work.back();
-    if (done.count(x.id())) {
-      work.pop_back();
-      continue;
     }
-    if (x.width() != w)
+    return result;
+  }
+
+  // Candidate facts from one incoming arm are usable only when the
+  // whole guard implies them. Never combine assumptions across arms.
+  void facts(llvm::function_ref<void(Ref, bool)> visit) {
+    Ref path = guard;
+    while (const Node *n = t.node(path)) {
+      if (n->op != Op::Or)
+        break;
+      path = n->a;
+    }
+    t.literals(path, true, [&](Ref lit, bool holds) {
+      if (path == guard || t.entails(guard, holds ? lit : t.lnot(lit)))
+        visit(lit, holds);
+    });
+  }
+
+  // Lift an addition across a sign extension only if the path rules out
+  // signed wrap at the narrower width. Otherwise keep the extension atomic.
+  Ref lifted(Ref x) {
+    const Node *n = t.node(x);
+    if (!guard || !n || n->op != Op::SExt)
       return {};
-    if (const APInt *c = constant(x)) {
-      coefficient(done[x.id()], 0, *c);
-    } else if (arithmetic(x)) {
-      const Node n = *node(x);
-      if (!done.count(n.a.id())) {
-        work.push_back(n.a);
+    const Node *inner = t.node(n->a);
+    if (!inner || inner->op != Op::Add || !t.constant(inner->b))
+      return {};
+    Ref a = inner->a, b = inner->b;
+    Ref overflow = t.saddo(a, b);
+    bool safe = false;
+    facts([&](Ref fact, bool holds) {
+      auto *n = t.node(fact);
+      if (!safe && n && (n->a == a || n->b == a))
+        safe = t.isFalse(t.given(overflow, fact, holds));
+    });
+    if (!safe)
+      return {};
+    Ref wide = t.add(t.sext(a, w - a.width()), t.sext(b, w - b.width()));
+    return wide == x ? Ref{} : wide;
+  }
+
+  enum class Walk { Product, Collect, Frame, Pointwise };
+
+  // Shared postorder for the ring normalizer, array projection and product
+  // test. A frame projection selects the written arm and records its guard.
+  // An unconditional scalar normalization treats choices as opaque atoms.
+  template <class Seen, class Visit>
+  bool walk(Ref a, Ref b, Walk kind, Seen seen, Visit visit) {
+    llvm::SmallVector<Ref, 16> work{a};
+    if (b)
+      work.push_back(b);
+    while (!work.empty()) {
+      Ref x = work.back();
+      if (seen(x)) {
+        work.pop_back();
         continue;
       }
-      if (!done.count(n.b.id())) {
-        work.push_back(n.b);
+      const Node *n = t.node(x);
+      std::optional<Node> scale;
+      Ref left, right;
+      if (n && (kind == Walk::Product || kind == Walk::Frame ||
+                !t.polynomialVariables.count(x.id()))) {
+        if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
+          left = n->a;
+          right = n->b;
+        } else if (n->op == Op::Ite && (kind != Walk::Collect || guard)) {
+          left = n->b;
+          if (kind != Walk::Frame)
+            right = n->c;
+        } else if (n->op == Op::Shl && kind != Walk::Pointwise) {
+          // A constant left shift is multiplication modulo the original width.
+          // Keep the pointwise frame combiner from distributing it over choices.
+          if (const APInt *amount = t.constant(n->b); amount && amount->ult(w)) {
+            left = n->a;
+            if (kind != Walk::Product) {
+              right = t.bv(APInt::getOneBitSet(w, amount->getZExtValue()));
+              n = &scale.emplace(Op::Mul, left, right);
+            }
+          }
+        } else if (kind == Walk::Collect && guard && n->op == Op::SExt)
+          left = lifted(x);
+      }
+      if (left && !seen(left)) {
+        work.push_back(left);
         continue;
       }
-      const auto &p = done.find(n.a.id())->second;
-      const auto &q = done.find(n.b.id())->second;
-      Polynomial r;
-      if (n.op == Op::Mul) {
-        auto pq = product(p, q);
-        if (!pq)
-          return {};
-        r = std::move(*pq);
-      } else {
-        r = p;
-        for (const auto &[i, c] : q) {
-          coefficient(r, i, n.op == Op::Add ? c : -c);
-          if (r.size() > MaxTerms)
-            return {};
+      if (right && !seen(right)) {
+        work.push_back(right);
+        continue;
+      }
+      if (!visit(x, n, left, right))
+        return false;
+      work.pop_back();
+    }
+    return true;
+  }
+
+  // Look through arbitrary sums, choices and constant scales. Cache both
+  // answers independently of path facts and of the marked array variables.
+  bool hasProduct(Ref root) {
+    auto known = [&](Ref x) {
+      const Node *n = t.node(x);
+      return !n || n->hasProduct >= 0;
+    };
+    auto product = [&](Ref x) {
+      const Node *n = t.node(x);
+      return n && n->hasProduct == 1;
+    };
+    walk(root, {}, Walk::Product, known, [&](Ref, const Node *n, Ref a, Ref b) {
+      n->hasProduct = (n->op == Op::Mul && !t.constant(a) && !t.constant(b)) ||
+                      product(a) || product(b);
+      return true;
+    });
+    return product(root);
+  }
+
+  std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
+    auto emit = [&](Ref x, const Node *n, Ref left, Ref right) {
+      if (!x.isBV() || x.width() != w)
+        return false;
+      if (const APInt *c = t.constant(x)) {
+        accumulate(done[x.id()], {}, *c);
+      } else if (right) {
+        const auto &p = done.find(left.id())->second;
+        const auto &q = done.find(right.id())->second;
+        auto r = combine(p, q, n->op == Op::Ite ? Op::Sub : n->op);
+        if (r && n->op == Op::Ite) {
+          // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
+          Polynomial c{{{uintptr_t(n->a.id())}, APInt(w, 1)}};
+          r = combine(c, *r, Op::Mul);
+          if (r)
+            r = combine(q, *r, Op::Add);
         }
+        if (!r)
+          return false;
+        done.try_emplace(x.id(), std::move(*r));
+      } else if (left) {
+        auto p = done.lookup(left.id());
+        done.try_emplace(x.id(), std::move(p));
+      } else {
+        if (!guard && variable && variable != x)
+          return false;
+        variable = x;
+        done[x.id()].emplace(Monomial{uintptr_t(x.id())}, APInt(w, 1));
       }
-      done.try_emplace(x.id(), std::move(r));
-    } else {
-      if (variable && variable != x)
-        return {};
-      variable = x;
-      done[x.id()].emplace(1, APInt(w, 1));
-    }
-    work.pop_back();
+      return true;
+    };
+    if (!walk(a, b, Walk::Collect, [&](Ref x) { return done.count(x.id()); }, emit))
+      return std::nullopt;
+    return combine(done.find(a.id())->second, done.find(b.id())->second, op);
   }
-  std::optional<Polynomial> p;
-  const auto &left = done.find(a.id())->second, &right = done.find(b.id())->second;
-  if (op == Op::Mul)
-    p = product(left, right);
-  else {
-    p = left;
-    for (const auto &[i, c] : right) {
-      coefficient(*p, i, op == Op::Add ? c : -c);
-      if (p->size() > MaxTerms)
-        return {};
+
+  struct Equation {
+    Ref left, right;
+    unsigned bits;
+  };
+
+  // Compare the low bits of two values. Extensions are injective and a
+  // low slice of x ^ y is zero exactly when the retained bits agree.
+  static Equation equation(Terms &t, Ref left, Ref right) {
+    unsigned bits = left.width();
+    auto zero = [&](Ref x) {
+      const APInt *c = t.constant(x);
+      return c && c->isZero();
+    };
+    for (;;) {
+      if (zero(left))
+        std::swap(left, right);
+      const Node *a = t.node(left), *b = t.node(right);
+      if (!a)
+        break;
+      if (a->op == Op::BVXor && zero(right)) {
+        left = a->a;
+        right = a->b;
+        continue;
+      }
+      if (a->op != Op::ZExt && a->op != Op::SExt && !(a->op == Op::Extract && !a->y))
+        break;
+      if (zero(right))
+        right = t.bv(0, a->a.width());
+      else if (b && b->op == a->op && b->y == a->y && b->a.width() == a->a.width())
+        right = b->a;
+      else
+        break;
+      left = a->a;
+      bits = std::min(bits, left.width());
     }
+    return {left, right, bits};
   }
+
+  std::optional<Polynomial> residual(const Equation &eq) {
+    if (eq.left.width() != w)
+      return std::nullopt;
+    auto p = collect(eq.left, eq.right, Op::Sub);
+    // x == y modulo 2^k iff 2^(w-k) * (x-y) == 0 modulo 2^w.
+    if (p && eq.bits < w) {
+      for (auto &[m, c] : *p)
+        c <<= w - eq.bits;
+      std::erase_if(*p, [](const auto &entry) { return entry.second.isZero(); });
+    }
+    return p;
+  }
+
+  // Only multiply a known zero by a monomial. The reverse implication
+  // would cancel a possibly zero or even factor and is invalid modulo 2^w.
+  static bool multiple(const Polynomial &goal, const Polynomial &premise) {
+    if (goal.size() != premise.size() || premise.empty())
+      return false;
+    auto least = [](const Polynomial &p) -> const Monomial & {
+      return llvm::min_element(p, [](const auto &x, const auto &y) {
+        return x.first.size() < y.first.size();
+      })->first;
+    };
+    const auto &m = least(goal), &n = least(premise);
+    if (m.size() < n.size())
+      return false;
+    Monomial factor;
+    std::set_difference(m.begin(), m.end(), n.begin(), n.end(), std::back_inserter(factor));
+    bool same = true, opposite = true;
+    for (const auto &[k, c] : premise) {
+      auto it = goal.find(times(k, factor));
+      if (it == goal.end())
+        return false;
+      same &= it->second == c;
+      opposite &= it->second == -c;
+    }
+    return same || opposite;
+  }
+};
+
+bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
+  if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return false;
+  auto eq = Polynomials::equation(*this, left, right);
+  Polynomials polys(*this, eq.left.width(), guard);
+  if (!polys.hasProduct(eq.left) && !polys.hasProduct(eq.right))
+    return false;
+  auto goal = polys.residual(eq);
+  if (!goal)
+    return false;
+  if (goal->empty())
+    return true;
+  // The induction solver can treat products as uninterpreted. A
+  // consequence of a known equality supplies the missing ring law.
+  if (!productAbstraction)
+    return false;
+  bool proved = false;
+  polys.facts([&](Ref lit, bool holds) {
+    const Node *n = node(lit);
+    if (proved || !holds || !n || n->op != Op::Eq || !n->a.isBV())
+      return;
+    auto premise = polys.residual(Polynomials::equation(*this, n->a, n->b));
+    if (premise && Polynomials::multiple(*goal, *premise))
+      proved = true;
+  });
+  return proved;
+}
+
+Ref Terms::polynomialBinary(Ref a, Ref b, Op op) {
+  unsigned w = a.width();
+  Polynomials polys(*this, w);
+  auto p = polys.collect(a, b, op);
   if (!p)
     return {};
   Ref result = bv(0, w);
-  for (const auto &[degree, c] : *p) {
-    Ref power = bv(1, w), factor = variable;
-    for (uint64_t n = degree; n; n >>= 1) {
+  for (const auto &[monomial, c] : *p) {
+    Ref power = bv(1, w), factor = polys.variable;
+    for (size_t n = monomial.size(); n; n >>= 1) {
       if (n & 1)
         power = mul(power, factor);
       if (n > 1)
@@ -2024,56 +2243,33 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
   Ref guard = boolean(true);
   llvm::DenseSet<const void *> products;
   llvm::DenseMap<const void *, Ref> done;
-  llvm::SmallVector<Ref, 16> work{left, right};
-  while (!work.empty()) {
-    Ref x = work.back();
-    if (done.count(x.id())) {
-      work.pop_back();
-      continue;
-    }
-    const Node *source = node(x);
+  Polynomials polys(*this, w);
+  auto project = [&](Ref x, const Node *n, Ref a, Ref b) {
     Ref result = x;
-    if (source) {
-      Node n = *source;
-      // Clang lowers multiplication by a power of two to a shift.
-      if (n.op == Op::Shl) {
-        if (const APInt *amount = constant(n.b); amount && amount->ult(w)) {
-          n.op = Op::Mul;
-          n.b = bv(APInt::getOneBitSet(w, amount->getZExtValue()));
-        }
-      }
-      if (n.op == Op::Ite) {
-        if (!done.count(n.b.id())) {
-          work.push_back(n.b);
-          continue;
-        }
-        guard = land(guard, n.a);
-        result = done.lookup(n.b.id());
-      } else if (n.op == Op::Add || n.op == Op::Sub || n.op == Op::Mul) {
-        if (!done.count(n.a.id()) || !done.count(n.b.id())) {
-          work.push_back(done.count(n.a.id()) ? n.b : n.a);
-          continue;
-        }
-        Ref a = done.lookup(n.a.id()), b = done.lookup(n.b.id());
-        result = make({n.op, a, b, {}});
-        if (n.op == Op::Mul || products.contains(a.id()) || products.contains(b.id()))
-          products.insert(result.id());
-      } else if (n.op == Op::ZExt || n.op == Op::SExt) {
-        const Node *part = node(n.a);
-        if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
-          result = part->a;
-        else if (part && (part->op == Op::Add || part->op == Op::Sub)) {
-          Node inner = *part;
-          Ref a = zext(inner.a, n.x), b = zext(inner.b, n.x);
-          result = inner.op == Op::Add ? add(a, b) : sub(a, b);
-        } else
-          result = zext(n.a, n.x);
-        guard = land(guard, eq(result, x));
-      }
+    if (b) {
+      Ref lhs = done.lookup(a.id()), rhs = done.lookup(b.id());
+      result = make({n->op, lhs, rhs});
+      if (n->op == Op::Mul || products.contains(lhs.id()) || products.contains(rhs.id()))
+        products.insert(result.id());
+    } else if (a) {
+      guard = land(guard, n->a);
+      result = done.lookup(a.id());
+    } else if (n && (n->op == Op::ZExt || n->op == Op::SExt)) {
+      const Node *part = node(n->a);
+      if (part && part->op == Op::Extract && !part->y && part->a.width() == w)
+        result = part->a;
+      else if (part && (part->op == Op::Add || part->op == Op::Sub)) {
+        Ref lhs = zext(part->a, n->x), rhs = zext(part->b, n->x);
+        result = part->op == Op::Add ? add(lhs, rhs) : sub(lhs, rhs);
+      } else
+        result = zext(n->a, n->x);
+      guard = land(guard, eq(result, x));
     }
     done.try_emplace(x.id(), result);
-    work.pop_back();
-  }
+    return true;
+  };
+  polys.walk(left, right, Polynomials::Walk::Frame, [&](Ref x) { return done.count(x.id()); },
+             project);
   if (products.empty())
     return {};
   Ref lhs = done.lookup(left.id()), rhs = done.lookup(right.id());
@@ -2122,23 +2318,19 @@ Ref Terms::pointwisePolynomial(Ref value) {
       return r;
     return op == Op::Add ? add(a, b) : op == Op::Sub ? sub(a, b) : mul(a, b);
   };
-  std::function<Ref(Ref)> visit = [&](Ref x) -> Ref {
-    if (polynomialVariables.count(x.id()))
-      return x;
-    if (auto it = done.find(x.id()); it != done.end())
-      return it->second;
-    Ref r = x;
-    if (const Node *n = node(x)) {
-      Node copy = *n;
-      if (copy.op == Op::Ite)
-        r = ite(copy.a, visit(copy.b), visit(copy.c));
-      else if (copy.op == Op::Add || copy.op == Op::Sub || copy.op == Op::Mul)
-        r = combine(copy.op, visit(copy.a), visit(copy.b));
+  Polynomials polys(*this, value.width());
+  auto normalize = [&](Ref x, const Node *n, Ref a, Ref b) {
+    Ref result = x;
+    if (b) {
+      Ref lhs = done.lookup(a.id()), rhs = done.lookup(b.id());
+      result = n->op == Op::Ite ? ite(n->a, lhs, rhs) : combine(n->op, lhs, rhs);
     }
-    done.try_emplace(x.id(), r);
-    return r;
+    done.try_emplace(x.id(), result);
+    return true;
   };
-  return visit(value);
+  polys.walk(value, {}, Polynomials::Walk::Pointwise,
+             [&](Ref x) { return done.count(x.id()); }, normalize);
+  return done.lookup(value.id());
 }
 
 Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
@@ -5413,42 +5605,45 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
 
 void Terms::OrderRelations::Edges::add(Ref a, Ref b, bool strict) {
   next[a.id()].emplace_back(b.id(), strict);
-  forward = reverse = Unchecked;
+  for (auto &search : searches)
+    search.source = nullptr;
 }
 
 bool Terms::OrderRelations::Edges::reaches(Ref a, Ref b, bool strict) const {
-  if (next.empty() || !next.count(a.id()))
+  if (!next.contains(a.id()))
     return false;
-  if ((from != a.id() || to != b.id()) && (from != b.id() || to != a.id())) {
-    from = a.id();
-    to = b.id();
-    forward = reverse = Unchecked;
+  if (searches[recent].source != a.id())
+    recent ^= 1;
+  auto &search = searches[recent];
+  if (search.source != a.id()) {
+    search.source = a.id();
+    search.reached.clear();
+    search.pending.clear();
+    search.reached[a.id()] = Inclusive;
+    search.pending.push_back(a.id());
   }
-  Path &path = from == a.id() ? forward : reverse;
-  if (path == Unchecked) {
-    path = None;
-    // A strict edge anywhere makes the path strict. An inclusive path
-    // alone cannot rule out a later strict path to the same target.
-    llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
-    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
-    while (!work.empty()) {
-      auto [at, pathStrict] = work.pop_back_val();
-      unsigned bit = pathStrict ? 2 : 1;
-      if (seen[at] & bit)
-        continue;
-      seen[at] |= bit;
-      if (at == b.id()) {
-        path = pathStrict ? Strict : Inclusive;
-        if (pathStrict)
-          break;
+  // Pause as soon as a sufficient path exists. A later strict query can
+  // resume the same frontier. A strict path subsumes an inclusive one, so
+  // each vertex enters the worklist at most twice, even on cycles.
+  Path needed = strict ? Strict : Inclusive;
+  while (search.reached.lookup(b.id()) < needed) {
+    if (search.pending.empty())
+      return false;
+    auto at = search.pending.pop_back_val();
+    auto it = next.find(at);
+    if (it == next.end())
+      continue;
+    Path path = search.reached.lookup(at);
+    for (auto [dest, edgeStrict] : it->second) {
+      Path via = edgeStrict ? Strict : path;
+      Path &best = search.reached[dest];
+      if (via > best) {
+        best = via;
+        search.pending.push_back(dest);
       }
-      auto it = next.find(at);
-      if (it != next.end())
-        for (auto [dest, edgeStrict] : it->second)
-          work.emplace_back(dest, pathStrict || edgeStrict);
     }
   }
-  return path == Strict || (!strict && path == Inclusive);
+  return true;
 }
 
 int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Known known) const {

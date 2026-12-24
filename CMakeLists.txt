@@ -68,6 +68,7 @@ add_library(libvereda STATIC
   src/walker/ranking.cpp
   src/walker/synthesis.cpp
   src/walker/walker.cpp
+  src/solver/float_boxes.cpp
   src/solver/solver.cpp
   src/witness/counterexample.cpp
   src/witness/witness.cpp)

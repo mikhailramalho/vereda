@@ -5,10 +5,11 @@
 extern float __VERIFIER_nondet_float(void);
 extern void reach_error(void);
 
+// x + y != x says that y is not zero, which ranges do not learn from it.
 int main(void) {
   while (1) {
     float x = __VERIFIER_nondet_float(), y = __VERIFIER_nondet_float();
-    if (x >= -10 && x <= 10 && y >= 1 && y <= 10) {
+    if (x >= -10 && x <= 10 && y >= -10 && y <= 10 && x + y != x) {
       volatile double product = (double)(x * y), quotient = (double)(x / y);
       if (product != product || quotient != quotient) reach_error();
     }

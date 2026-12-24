@@ -238,9 +238,11 @@ public:
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
                    const llvm::DIType *debugType = nullptr);
-  // Pointer slots of a returned value, including ABI-coerced aggregates.
+  // Pointer slots of an SSA value, including ABI-coerced aggregates. At a
+  // call boundary, also recover address words in tagged integer registers.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
-                                     const llvm::DIType *debugType = nullptr);
+                                     const llvm::DIType *debugType = nullptr,
+                                     bool addressWords = false);
   // Set where the program can see two objects share an address: it compares
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
