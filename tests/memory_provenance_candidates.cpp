@@ -31,6 +31,74 @@ int main() {
     assert(mem.mayPointInto(t.select(before, index), 8));
   }
 
+  // Scalar lookups have no byte group. Sharing a walk must neither drop
+  // a sibling's private target nor leak unknown memory into the other arm.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto allocate = [&](bool exposed) {
+      return mem.object(mem.allocate(t.bv(16, bits), 8, t.boolean(true), exposed));
+    };
+    Term x = allocate(false), y = allocate(false), z = allocate(false), other = allocate(true);
+    auto sort = (*solver)->mkBVSort(bits);
+    Term i = t.symbol("i", sort), j = t.symbol("j", sort);
+    Term guard = t.symbol("guard", (*solver)->mkBoolSort());
+    Term shared = t.store(t.constArray(sort, x), t.bv(0, bits), y);
+    Term left = t.select(t.store(shared, j, z), i);
+    Term unknown = t.symbol("unknown", (*solver)->mkArraySort(sort, (*solver)->mkBVSort(32)));
+    Term right = t.select(t.store(unknown, i, t.select(shared, j)), j);
+    Term both = t.ite(guard, left, right);
+    auto reaches = [&](Term p, Term target) {
+      return mem.mayPointInto(p, t.constant(target)->getZExtValue());
+    };
+    for (Term target : {x, y, z, other})
+      assert(reaches(both, target));
+    assert(!reaches(left, other));
+    assert(!reaches(right, z));
+    assert(reaches(right, other));
+    assert(reaches(left, z));
+  }
+
+  // A shared array can be reached through different stored reads. Each
+  // destination also has a private target which must stay out of the other
+  // destination and out of the cached source.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true), false); };
+    Term first = allocate(), second = allocate(), single = allocate();
+    Term a = allocate(), b = allocate(), x = allocate(), y = allocate();
+    auto sort = (*solver)->mkBVSort(bits);
+    Term i = t.symbol("i", sort), j = t.symbol("j", sort);
+    auto layer = [&](Term target, Term value) {
+      return t.store(t.constArray(sort, mem.object(target)), t.bv(0, bits), value);
+    };
+    Term source = layer(a, mem.object(b));
+    Term left = layer(x, t.select(source, i));
+    Term right = layer(y, t.select(source, j));
+    Term guard = t.symbol("guard", (*solver)->mkBoolSort());
+    auto set = [&](Term root, Term prov) {
+      uint64_t id = t.constant(mem.object(root))->getZExtValue();
+      st.known.set({id, 0}, {t.bv(0, 8), prov});
+    };
+    set(first, t.ite(guard, t.select(left, i), t.select(right, j)));
+    set(second, t.ite(guard, t.select(left, j), t.select(right, i)));
+    set(single, t.select(left, t.symbol("k", sort)));
+    for (Term root : {first, second, single}) {
+      auto reachable = mem.loopCallObjects(st, {root});
+      for (Term target : {a, b, x})
+        assert(llvm::is_contained(reachable, target));
+      assert(llvm::is_contained(reachable, y) == (root != single));
+    }
+  }
+
   // A later store through the same symbolic index hides the old target
   // even under a long chain of distinct newer indices. At a join it must
   // do so on both paths. Exercise multiple bitmap words and partial joins.
@@ -63,6 +131,80 @@ int main() {
     }
   }
 
+  // Resolving a possible overwrite needs the copied pointer targets but
+  // must leave the source data lazy until a byte is actually loaded.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true), false); };
+    Term src = allocate(), dst = allocate(), old = allocate(), now = allocate();
+    mem.own(st, src);
+    mem.own(st, dst);
+    auto sort = (*solver)->mkBVSort(bits);
+    unsigned reads = 0;
+    Term data = t.lambda((*solver)->mkArraySort(sort, (*solver)->mkBVSort(8)), "source",
+                         [&](Term) {
+                           ++reads;
+                           return t.bv(42, 8);
+                         });
+    auto set = [&](Term p, Term bytes, Term target) {
+      uint64_t id = t.constant(mem.object(p))->getZExtValue();
+      Term prov = t.store(t.constArray(sort, t.bv(-1, 32)), t.bv(0, bits), mem.object(target));
+      st.separate.set({id, 0}, {bytes, prov});
+    };
+    set(src, data, now);
+    set(dst, t.constArray(sort, t.bv(17, 8)), old);
+    Term len = t.symbol("len", sort);
+    mem.copy(st, dst, src, len, std::nullopt);
+    auto targets = mem.loopCallObjects(st, {dst});
+    assert(llvm::is_contained(targets, old));
+    assert(llvm::is_contained(targets, now));
+    assert(reads == 0);
+    Term byte = mem.load(st, dst, llvm::Type::getInt8Ty(ctx));
+    assert(reads > 0);
+    Term expected = t.ite(t.eq(len, t.bv(0, bits)), t.bv(17, 8), t.bv(42, 8));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(byte, expected)))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
+  // One copy can update two owned arrays. At the same displacement
+  // both read the old source, but only the selected destination changes.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] {
+      Term p = mem.allocate(t.bv(16, bits), 8, t.boolean(true), false);
+      mem.own(st, p);
+      return p;
+    };
+    Term src = allocate(), a = allocate(), b = allocate();
+    Term x = allocate(), y = allocate(), z = allocate();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    mem.store(st, src, x, ptr);
+    mem.store(st, a, y, ptr);
+    mem.store(st, b, z, ptr);
+    Term first = t.symbol("first", (*solver)->mkBoolSort());
+    mem.copy(st, t.ite(first, a, b), src, t.bv(bits / 8, bits), std::nullopt);
+    mem.store(st, src, y, ptr);
+    auto check = [&](Term p, Term expected) {
+      Term actual = mem.load(st, p, ptr);
+      Term wrong = t.lnot(t.eq(actual, expected));
+      assert((*solver)->checkSatAssuming({t.solverTerm(wrong)}) == camada::CheckResult::UNSAT);
+    };
+    check(a, t.ite(first, x, y));
+    check(b, t.ite(first, z, x));
+  }
+
   // The same full-pointer provenance array can feed multiple partitions.
   // Each owner must see its own edges, including a shared-memory owner
   // when the array also backs the unpartitioned state.
@@ -88,6 +230,17 @@ int main() {
     check(a, x);
     check(b, y);
     assert(mem.loopCallObjects(st, {c}).size() == 1);
+    // Two copies share the snapshot. Replacing the live partitions
+    // must leave each copy with exactly its own source's targets.
+    Term first = allocate(), second = allocate();
+    mem.own(st, first);
+    mem.own(st, second);
+    mem.copy(st, first, a, t.bv(16, bits), std::nullopt);
+    mem.copy(st, second, b, t.bv(16, bits), std::nullopt);
+    for (Term owner : {a, b})
+      st.separate.set({t.constant(mem.object(owner))->getZExtValue(), 0}, {st.data, st.prov});
+    check(first, x);
+    check(second, y);
     st.prov = prov;
     check(c, z);
   }

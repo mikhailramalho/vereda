@@ -1,5 +1,5 @@
-// RUN: --property unreach-call -m32 --k-induction --max-k-step 3
-// RUN: --property unreach-call -m64 --k-induction --max-k-step 3
+// RUN: --property unreach-call -m32 --k-induction --max-k-step 3 --no-scalar-reachability
+// RUN: --property unreach-call -m64 --k-induction --max-k-step 3 --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // Even part of a self-link can leave the frame through a second argument.

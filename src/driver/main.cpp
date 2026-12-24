@@ -103,6 +103,10 @@ static cl::opt<bool> noSummarizeArrayLoops(
     "no-summarize-array-loops",
     cl::desc("Unroll the counting loops that only write a[i], check or count, instead of "
              "replacing them by their effect"), cl::cat(veredaOptions));
+static cl::opt<bool> noScalarReachability(
+    "no-scalar-reachability",
+    cl::desc("Do not try to exclude the error calls by the ranges of private scalar globals "
+             "before the walk"), cl::cat(veredaOptions));
 static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"), cl::cat(veredaOptions));
 static cl::opt<bool> ubPointerCheck(
@@ -653,29 +657,15 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
     if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits, &cache))
       mapped.push_back({header, {source->first, source->second}});
   }
-  if (mapped.empty())
-    return {};
-
   // The fixed point covers every visit but may include infeasible paths.
-  // Use a fresh base prefix only for arrival evidence. Failure to obtain
-  // evidence omits the annotation without changing the static verdict.
-  try {
-    auto state = witnessPrefix(fn);
-    if (!state)
-      return {};
-    std::vector<vereda::witness::LoopInvariant> result;
-    std::map<const BasicBlock *, bool> reached;
-    for (auto &[header, invariant] : mapped) {
-      auto [it, inserted] = reached.try_emplace(header);
-      if (inserted)
-        it->second = state->reachedHeader(header);
-      if (it->second)
-        result.push_back(std::move(invariant));
-    }
-    return result;
-  } catch (const vereda::Unsupported &) {
-    return {};
-  }
+  // The proof is complete, so read arrivals off the IR and ask no solver.
+  // A header without evidence loses its annotation, never the verdict.
+  auto reached = vereda::analysis::certainBlocks(fn);
+  std::vector<vereda::witness::LoopInvariant> result;
+  for (auto &[header, invariant] : mapped)
+    if (reached.contains(header))
+      result.push_back(std::move(invariant));
+  return result;
 }
 
 enum class LassoResult { Open, Finished, Proven };
@@ -1060,7 +1050,9 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (prefixes)
         state.terms.preserveProductWidths();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
-        state.terms.abstractProducts(prefixes);
+        state.terms.abstractProducts(prefixes, any_of(candidates.list, [](const auto &c) {
+          return c.witness && c.witness->productRecurrence;
+        }));
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         stepInfo() << "Resuming inductive step at bound " << k << "\n";
@@ -1158,21 +1150,10 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         return false;
       }
       if (dumpSMTOnly || dumpSMTToo) {
-        state.terms.flushSeparations();
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
-        // Build the query first, so the exact equations cover every abstracted term.
-        auto query = state.terms.solverTerm(bad);
-        // Dump the exact formula, not one restricted to the chain order.
-        state.terms.releaseChainOrder();
-        state.solver->push();
-        state.terms.constrainDivisions();
-        state.terms.constrainFloatingPoint();
-        state.solver->addConstraint(query);
-        std::string formula;
-        state.solver->dump(formula);
-        state.solver->pop();
+        auto formula = state.terms.dumpExact(bad, /*inductionStep=*/true);
         std::string name = "step-k" + std::to_string(k);
         if (header)
           name += "-loop" + std::to_string(loop + 1);
@@ -1204,6 +1185,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       auto candidateCheck = [&](size_t i) {
         return state.entryChecks.contains(i) || candidateIndices[i];
       };
+      // The error calls are already proved unreachable. Only the claims, and
+      // the cuts their preservation relies on, are left to check.
+      if (witnessReplay)
+        for (size_t i = 0; i < state.checks.size(); ++i)
+          if (state.checks[i].comment == "reach_error" && !state.checks[i].isUnwinding() &&
+              !candidateCheck(i))
+            state.checks[i].violated = state.terms.boolean(false);
       // When finite base progress is available, first try the step only when
       // its safety goals are in the syntactic linear class. Candidate and cut
       // obligations still use the ordinary solver and refinement protocol.
@@ -1611,6 +1599,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         compact(candidates.evidence);
         candidates.checks.clear();
         retained.reset();
+        if (witnessReplay && candidates.list.empty())
+          return false;
         continue;
       }
       auto innerFailed = verdict.kind == vereda::solver::Verdict::Violated
@@ -2074,21 +2064,13 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
-    terms.flushSeparations();
     // The checks are assumptions in decide(); here their disjunction is
     // asserted, in a scope of its own, so the script stands alone.
     vereda::encode::Term anyViolated = terms.boolean(false);
     for (const vereda::checks::Check &c : checks)
       if (c.baseCandidate == SIZE_MAX)
         anyViolated = terms.lor(anyViolated, c.violated);
-    // Dump the exact formula, not one restricted to the chain order.
-    terms.releaseChainOrder();
-    solver.push();
-    terms.constrainFloatingPoint();
-    solver.addConstraint(terms.solverTerm(anyViolated));
-    std::string formula;
-    solver.dump(formula);
-    solver.pop();
+    auto formula = terms.dumpExact(anyViolated, /*inductionStep=*/false);
     std::string name = incrementalBMC ? "formula-k" + std::to_string(bound) + ".smt2" : "formula.smt2";
     if (!dump(name, [&](raw_ostream &os) {
           if (incrementalBMC)
@@ -3296,7 +3278,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
-  if (property == Property::UnreachCall && !multiProperty &&
+  if (property == Property::UnreachCall && !multiProperty && !noScalarReachability &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;
@@ -4177,7 +4159,7 @@ static int run(int argc, char **argv) {
               if (!result)
                 consumeError(result.takeError());
             } while (holds && !path.empty() && calls.next(path));
-            if (!holds || replay.list == before)
+            if (!holds || firstPaths[j].empty() || replay.list == before)
               break;
           }
           if (holds)

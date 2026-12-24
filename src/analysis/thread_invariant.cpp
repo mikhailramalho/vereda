@@ -308,8 +308,20 @@ struct Proof {
     auto &t = c.threads[id - 1];
     Instruction *i = t.pc;
     auto keyOf = [&](Value *v) { return Key{id, v}; };
-    auto get = [&](Value *v) {
-      return v->getType()->isIntegerTy() ? f.read(keyOf(v)) : Fact{};
+    // Small integers passed to a thread as a pointer keep their value.
+    auto get = [&](Value *v) -> Fact {
+      if (v->getType()->isIntegerTy())
+        return f.read(keyOf(v));
+      if (!v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
+        return {};
+      unsigned bits = i->getModule()->getDataLayout().getPointerSizeInBits();
+      if (isa<ConstantPointerNull>(v))
+        return Range(APInt::getZero(bits));
+      if (auto *e = dyn_cast<ConstantExpr>(v); e && e->getOpcode() == Instruction::IntToPtr)
+        if (auto *k = dyn_cast<ConstantInt>(e->getOperand(0)))
+          return Range(k->getValue().zextOrTrunc(bits));
+      // The slot of a local holds its contents, not its address.
+      return isa<Constant, AllocaInst>(v) ? Fact{} : f.read(keyOf(v));
     };
     auto put = [&](Value *v, Fact value) { f.set(keyOf(v), value); };
     auto advance = [&](Fact result = {}) {
@@ -334,7 +346,12 @@ struct Proof {
       if (selector) {
         first = sw->findCaseValue(selector)->getSuccessorIndex();
         end = first + 1;
-      }
+      } else if (auto *phi = sw ? dyn_cast<PHINode>(sw->getCondition()) : nullptr;
+                 phi && all_of(phi->incoming_values(), [&](Value *v) {
+                   auto *k = dyn_cast<ConstantInt>(v);
+                   return k && sw->findCaseValue(k) != sw->case_default();
+                 }))
+        first = 1; // every value the selector can hold has a case
       for (unsigned n = first; n < end; ++n) {
         if (cond && n != unsigned(cond->isZero()))
           continue;
@@ -443,7 +460,7 @@ struct Proof {
     if (isa<BinaryOperator, ICmpInst, CastInst, SelectInst>(i) && i->getType()->isIntegerTy()) {
       SmallVector<Constant *> operands;
       for (Value *v : i->operands()) {
-        auto *k = get(v).constant(i->getContext());
+        auto *k = v->getType()->isIntegerTy() ? get(v).constant(i->getContext()) : nullptr;
         if (!k)
           break;
         operands.push_back(k);
@@ -451,8 +468,19 @@ struct Proof {
       if (operands.size() == i->getNumOperands())
         return advance(dyn_cast_or_null<ConstantInt>(
             ConstantFoldInstOperands(i, operands, i->getModule()->getDataLayout())));
-      if (!i->getOperand(0)->getType()->isIntegerTy())
+      if (!i->getOperand(0)->getType()->isIntegerTy()) {
+        auto a = get(i->getOperand(0));
+        if (a.range && isa<PtrToIntInst>(i))
+          return advance(a.range->zextOrTrunc(i->getType()->getIntegerBitWidth()));
+        auto *cmp = dyn_cast<ICmpInst>(i);
+        auto b = cmp ? get(cmp->getOperand(1)) : Fact{};
+        if (a.range && b.range) {
+          auto res = numerical::evalICmp(cmp->getPredicate(), *a.range, *b.range, nullptr);
+          if (const APInt *known = res.getSingleElement())
+            return advance(ConstantInt::getBool(i->getContext(), known->isOne()));
+        }
         return advance();
+      }
       Key x = keyOf(i->getOperand(0));
       auto a = f.range(x);
       if (auto *cast = dyn_cast<CastInst>(i))
@@ -488,8 +516,25 @@ struct Proof {
         (race && llvm::any_of(fn->args(), [](Argument &a) { return a.hasByValAttr(); })))
       return false;
     auto name = fn->getName();
-    // Condition storage and destruction need a separate lifecycle domain.
-    if (race && (name.starts_with("pthread_cond_") || name == "pthread_mutex_destroy"))
+    // Destruction needs a separate lifecycle domain. A condition variable
+    // reached only by these calls has no ordinary access to race with, once
+    // its initialization precedes every creation.
+    if (race && name.starts_with("pthread_cond_")) {
+      auto *cond = call->arg_empty() ? nullptr : dyn_cast<GlobalVariable>(call->getArgOperand(0));
+      if (!cond || cond->isThreadLocal() || !all_of(cond->users(), [&](User *u) {
+            auto *user = dyn_cast<CallInst>(u);
+            auto *target = user ? ir::calledFunction(*user) : nullptr;
+            return target && ir::hasLibrarySemantics(*target) && user->getArgOperand(0) == cond &&
+                   count(user->args(), cond) == 1 &&
+                   is_contained<StringRef>({"pthread_cond_init", "pthread_cond_wait",
+                                            "pthread_cond_signal", "pthread_cond_broadcast"},
+                                           target->getName());
+          }))
+        return false;
+      if (name == "pthread_cond_init")
+        return call->arg_size() == 2 && isa<ConstantPointerNull>(call->getArgOperand(1)) &&
+               !c.children.size() && advance();
+    } else if (race && name == "pthread_mutex_destroy")
       return false;
     if (race && name == "pthread_exit" &&
         (call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isPointerTy() ||
@@ -498,8 +543,13 @@ struct Proof {
         !call->getType()->isIntegerTy(32)) return false;
     if (race && (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") &&
         (!call->arg_empty() || !call->getType()->isVoidTy())) return false;
-    if (name == "reach_error" || name == "__vereda_error_label")
+    // A race proof does not need the assertions to hold: a failing one ends
+    // the program, as its body says.
+    if ((name == "reach_error" && !(race && !fn->isDeclaration())) ||
+        name == "__vereda_error_label")
       return false;
+    if (race && fn->isDeclaration() && name == "__assert_fail")
+      return true;
     bool library = fn->isDeclaration() || fn->getMetadata("vereda.linked.model");
     if (library && name.starts_with("__VERIFIER_nondet_") && call->arg_empty())
       return advance();
@@ -561,6 +611,9 @@ struct Proof {
       put(a, call);
       put(i, nullptr);
       t.pc = i->getNextNode();
+      if (auto passed = get(call->getArgOperand(3));
+          passed.range && worker->arg_size() && worker->getArg(0)->getType()->isPointerTy())
+        f.set({child, worker->getArg(0)}, passed);
       c.threads.push_back({&worker->getEntryBlock().front(), {}});
       arrive(c, f);
       return true;
@@ -654,12 +707,16 @@ static bool invariantProof(Function &entry, bool race) {
           if (!discoveryBudget--) return false;
           if (auto *l = dyn_cast<LoadInst>(u); l && l->getPointerOperand() == g) continue;
           auto *store = dyn_cast<StoreInst>(u);
-          if (!store || store->getPointerOperand() != g ||
-              store->getValueOperand()->getType() != g->getValueType()) {
+          // An exchange stores its operand whatever it reads.
+          auto *swap = dyn_cast<AtomicRMWInst>(u);
+          if (swap && swap->getOperation() != AtomicRMWInst::Xchg)
+            swap = nullptr;
+          Value *value = store ? store->getValueOperand() : swap ? swap->getValOperand() : nullptr;
+          if (!value || (store ? store->getPointerOperand() : swap->getPointerOperand()) != g ||
+              value->getType() != g->getValueType()) {
             exact = false;
             break;
           }
-          Value *value = store->getValueOperand();
           auto *load = dyn_cast<LoadInst>(value);
           auto *source = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
           if (source) {
@@ -695,7 +752,8 @@ static bool invariantProof(Function &entry, bool race) {
     for (const auto &[g, domain] : proof.domains) {
       proof.finite.insert(g);
       for (auto *u : g->users())
-        if (isa<LoadInst>(u)) proof.finite.insert(u);
+        if (isa<LoadInst, AtomicRMWInst>(u))
+          proof.finite.insert(u);
     }
     // Comparisons preserve the selected control alternative across branches.
     for (auto &f : m) for (auto &i : instructions(f))

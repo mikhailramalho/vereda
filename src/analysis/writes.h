@@ -14,6 +14,21 @@ bool selfByteCopy(const llvm::StoreInst &store);
 // Modeled declarations that leave existing memory untouched.
 bool writesNothing(llvm::StringRef name, unsigned args);
 
+// Check simultaneous SSA assignments of two header pointers. Both
+// origin graphs must already be closed over null and fresh allocations
+// in the same innermost loop with no release or unknown effects.
+bool distinctGenerations(const llvm::Loop &loop, const llvm::PHINode &left,
+                         const llvm::PHINode &right);
+
+// Field alternatives for a closed set of fresh allocation origins.
+// The caller checks that the header pointer is a PHI/select of these sites
+// or null and that the loop has no nested iterations or lifetime effects.
+llvm::SmallVector<const llvm::Value *, 4>
+generationValues(const llvm::Loop &loop, const llvm::DominatorTree &dt,
+                 const llvm::LoadInst &load,
+                 const llvm::SmallPtrSetImpl<const llvm::CallBase *> &sites,
+                 uint64_t extent, uint64_t field);
+
 // Safety steps and transitions share this upper bound on all earlier writes.
 // Roots refer only to values available in the header frame.
 // An unknown destination includes private addresses passed through callers.

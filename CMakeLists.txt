@@ -48,6 +48,7 @@ add_library(libvereda STATIC
   src/analysis/recurrences.cpp
   src/analysis/reachability.cpp
   src/analysis/state_closure.cpp
+  src/analysis/index_range.cpp
   src/analysis/race.cpp
   src/analysis/thread_modular.cpp
   src/analysis/thread_invariant.cpp

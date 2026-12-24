@@ -7,6 +7,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
@@ -62,8 +63,38 @@ void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
 // assertions without passing through this builder's ConstraintMark. Only
 // the owner has an exact undo log position for the scope.
 static thread_local Terms *rollingBack;
+static thread_local const Terms *dumping;
+
+bool Terms::dumpingLayout() const { return dumping == this; }
+
+std::string Terms::dumpExact(Ref bad, bool inductionStep) {
+  // Build the query before constraining abstract operations. A dump needs
+  // exact layout constraints, but must not consume the deferred order or
+  // record any of these temporary assertions in the solver renewal log.
+  auto query = solverTerm(bad);
+  llvm::SaveAndRestore<const Terms *> scope(dumping, this);
+  s.push();
+  llvm::scope_exit pop([&] { s.pop(); });
+  for (Ref row : pendingLayout)
+    s.addConstraint(solverTerm(row));
+  for (const auto &pair : pendingSeparations)
+    if (!pair.asserted)
+      s.addConstraint(solverTerm(separationConstraint(pair)));
+  if (chainOrderRelease)
+    chainOrderRelease();
+  if (inductionStep)
+    constrainDivisions();
+  constrainFloatingPoint();
+  s.addConstraint(query);
+  std::string formula;
+  s.dump(formula);
+  return formula;
+}
 
 void Terms::poppedLayoutScope(camada::SMTSolver &s) {
+  // A dump cannot have refined any builder sharing this solver.
+  if (dumping && &dumping->s == &s)
+    return;
   auto &registry = layoutRegistry();
   std::lock_guard lock(registry.mutex);
   auto it = registry.backends.find(&s);
@@ -418,6 +449,11 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
 }
 
 void Terms::addLayout(Ref constraint) {
+  if (dumpingLayout()) {
+    if (!isTrue(constraint))
+      s.addConstraint(solverTerm(constraint));
+    return;
+  }
   if (!layoutDelayed)
     return addConstraint(constraint);
   if (!isTrue(constraint)) {
@@ -2122,6 +2158,33 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // Reassociation can turn matching monomials in a loop update into a
+    // product of sums. Expose one bilinear layer before the induction step
+    // replaces nonlinear products by unknown functions. Reuse the usual
+    // builders for cancellation, without recursively distributing products.
+    if (expandProducts && !ca && !cb) {
+      auto sum = [this](Ref x) {
+        const Node *n = node(x);
+        return n && (n->op == Op::Add || n->op == Op::Sub) ? n : nullptr;
+      };
+      const Node *left = sum(a), *right = sum(b);
+      if (left || right) {
+        llvm::SaveAndRestore<bool> noExpansion(expandProducts, false);
+        auto combine = [this](Op op, Ref x, Ref y) {
+          return op == Op::Add ? add(x, y) : sub(x, y);
+        };
+        auto times = [&](Ref x) {
+          if (!right)
+            return mul(x, b);
+          Node n = *right;
+          return combine(n.op, mul(x, n.a), mul(x, n.b));
+        };
+        if (!left)
+          return times(a);
+        Node n = *left;
+        return combine(n.op, times(n.a), times(n.b));
+      }
+    }
     // Match a negated operand as a factor of -1 before regrouping.
     if (ca || cb) {
       const Node *n = node(ca ? b : a);

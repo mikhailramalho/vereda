@@ -1,7 +1,7 @@
-// RUN: -m32 --k-induction --property unreach-call --max-k-step 4
-// RUN: -m64 --k-induction --property unreach-call --max-k-step 4
-// RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness -
-// RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness -
+// RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --no-scalar-reachability
+// RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --no-scalar-reachability
+// RUN: -m32 --k-induction --property unreach-call --max-k-step 4 --witness - --no-scalar-reachability
+// RUN: -m64 --k-induction --property unreach-call --max-k-step 4 --witness - --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);

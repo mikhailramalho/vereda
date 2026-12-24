@@ -60,6 +60,7 @@ void reach_error(void) { exit(1); }
             result = subprocess.run([
                 sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                 f"-m{width}", *map(str, sources), "--k-induction", "--max-k-step", "4",
+                "--no-scalar-reachability",
                 "--property-file", str(fixtures / "properties/unreach-call.prp"),
                 "--witness", str(witness)],
                 capture_output=True, text=True, timeout=45, cwd=root,
@@ -89,6 +90,7 @@ void reach_error(void) { exit(1); }
                 sys.executable, str(Path(frontend).with_name("vereda-wrapper.py")), "--bin", binary, "--clang", clang,
                 f"-m{width}", str(sources[0]), str(sources[1]), str(same_name),
                 "--k-induction", "--max-k-step", "4",
+                "--no-scalar-reachability",
                 "--property-file", str(fixtures / "properties/unreach-call.prp"),
                 "--witness", str(root / "duplicate.yml")], capture_output=True, text=True,
                 timeout=45, cwd=root, preexec_fn=limit_verifier)

@@ -30,6 +30,10 @@ if(TARGET libvereda)
   target_link_libraries(vereda-low-bits PRIVATE libvereda)
   add_test(NAME vereda/low_bits COMMAND vereda-low-bits)
   set_tests_properties(vereda/low_bits PROPERTIES LABELS vereda TIMEOUT 60)
+  add_test(NAME vereda/sc_outcomes
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/sc_outcomes.py"
+            "${CMAKE_SOURCE_DIR}/vereda" $<TARGET_FILE:vereda-bin> "${LLVM_TOOLS_BINARY_DIR}/clang")
+  set_tests_properties(vereda/sc_outcomes PROPERTIES LABELS vereda TIMEOUT 120)
   set(sc_native_groups 6)
   foreach(group RANGE 1 ${sc_native_groups})
     add_test(NAME vereda/sc_native_${group} COMMAND python3 -u

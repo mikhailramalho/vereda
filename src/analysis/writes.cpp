@@ -437,6 +437,151 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stackrestore");
 }
 
+// At a header, prove that two carried pointers can coincide only at
+// null. Follow simultaneous assignments together, including cycles of
+// swaps. A backedge either preserves a pair in this relation or supplies
+// two different live allocations. All outside inputs must be null.
+bool distinctGenerations(const Loop &loop, const PHINode &left, const PHINode &right) {
+  using Pair = std::pair<const Value *, const Value *>;
+  SmallVector<Pair, 8> work{{&left, &right}};
+  DenseSet<Pair> seen;
+  const BasicBlock *header = loop.getHeader();
+  while (!work.empty()) {
+    auto [x, y] = work.pop_back_val();
+    if (isa<ConstantPointerNull>(x) || isa<ConstantPointerNull>(y) ||
+        !seen.insert({x, y}).second)
+      continue;
+    if (x == y)
+      return false;
+    auto *a = dyn_cast<PHINode>(x);
+    auto *b = dyn_cast<PHINode>(y);
+    if (a && b && a->getParent() == b->getParent()) {
+      for (unsigned i = 0; i < a->getNumIncomingValues(); ++i)
+        work.emplace_back(a->getIncomingValue(i),
+                          b->getIncomingValueForBlock(a->getIncomingBlock(i)));
+      continue;
+    }
+    auto expand = [&](const Value *v, const Value *other) {
+      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() != header) {
+        for (auto &incoming : phi->incoming_values())
+          work.emplace_back(incoming.get(), other);
+        return true;
+      }
+      if (auto *select = dyn_cast<SelectInst>(v)) {
+        work.emplace_back(select->getTrueValue(), other);
+        work.emplace_back(select->getFalseValue(), other);
+        return true;
+      }
+      return false;
+    };
+    if (expand(x, y) || expand(y, x))
+      continue;
+    // The origin check admits only direct allocators, PHIs and
+    // selects here. An allocation this iteration is newer than any
+    // header value, even when both come from the same instruction.
+    if (!isa<CallBase>(x) && !isa<CallBase>(y))
+      return false;
+  }
+  return true;
+}
+
+// Require a successful allocation on every path to a store. In particular,
+// an unchecked store through null plus an offset is not a fresh write.
+static bool afterSuccess(const CallBase &site, const StoreInst &store,
+                         const DominatorTree &dt) {
+  for (auto *user : site.users()) {
+    auto *cmp = dyn_cast<ICmpInst>(user);
+    if (!cmp || !cmp->isEquality() || !isa<ConstantPointerNull>(cmp->getOperand(1)))
+      continue;
+    for (auto *u : cmp->users()) {
+      auto *br = dyn_cast<CondBrInst>(u);
+      if (!br || br->getCondition() != cmp)
+        continue;
+      unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0;
+      BasicBlockEdge edge(br->getParent(), br->getSuccessor(success));
+      if (br->getSuccessor(0) != br->getSuccessor(1) && dt.dominates(edge, store.getParent()))
+        return true;
+    }
+  }
+  return false;
+}
+
+SmallVector<const Value *, 4>
+generationValues(const Loop &loop, const DominatorTree &dt, const LoadInst &load,
+                 const SmallPtrSetImpl<const CallBase *> &sites, uint64_t extent, uint64_t field) {
+  const DataLayout &dl = load.getDataLayout();
+  uint64_t bytes = dl.getTypeStoreSize(load.getType()).getFixedValue();
+  if (field > extent || bytes > extent - field)
+    return {};
+  SmallPtrSet<const CallBase *, 4> initialized;
+  SmallSetVector<const Value *, 4> values;
+  // No release, unknown effect or write to an older object is allowed.
+  // Every write must target a fresh allocation from this same iteration.
+  for (auto *bb : loop.blocks())
+    for (const Instruction &i : *bb) {
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        auto *f = call->getCalledFunction();
+        if (!f || !f->isDeclaration() || call->hasOperandBundles() ||
+            !writesNothing(f->getName(), call->arg_size()) || f->getName() == "free" ||
+            f->getName().starts_with("llvm.lifetime"))
+          return {};
+        continue;
+      }
+      if (!i.mayWriteToMemory())
+        continue;
+      auto *store = dyn_cast<StoreInst>(&i);
+      if (!store || !store->isSimple() || store->getPointerAddressSpace())
+        return {};
+      APInt at(dl.getIndexSizeInBits(0), 0);
+      auto *site = dyn_cast<CallBase>(
+          store->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, at, true));
+      if (!site || !sites.contains(site) || !afterSuccess(*site, *store, dt))
+        return {};
+      auto *value = store->getValueOperand();
+      auto size = dl.getTypeStoreSize(value->getType());
+      if (size.isScalable() || at.ugt(extent) || size.getFixedValue() > extent - at.getZExtValue())
+        return {};
+      if (at.getZExtValue() + size.getFixedValue() <= field ||
+          field + bytes <= at.getZExtValue())
+        continue;
+      if (at != field || value->getType() != load.getType())
+        return {};
+      // Record every overlapping write. Even a conditional overwrite
+      // after initialization contributes all of its possible values.
+      SmallVector<const Value *, 4> pending{value};
+      SmallPtrSet<const Value *, 4> seen;
+      while (!pending.empty()) {
+        const Value *v = pending.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        if (auto *sel = dyn_cast<SelectInst>(v)) {
+          pending.push_back(sel->getTrueValue());
+          pending.push_back(sel->getFalseValue());
+        } else if (auto *phi = dyn_cast<PHINode>(v);
+                   phi && phi->getType()->isPointerTy() && loop.contains(phi)) {
+          if (phi->getParent() == loop.getHeader())
+            values.insert(phi);
+          else
+            for (const auto &incoming : phi->incoming_values())
+              pending.push_back(incoming.get());
+        } else if (isa<ConstantInt, Argument, ConstantPointerNull>(v))
+          values.insert(v);
+        else
+          return {};
+      }
+      // All paths from this call to the header value begin with a
+      // PHI or select. Check the incoming edge, since allocation failure
+      // may bypass the store and forward the old pointer instead.
+      if (llvm::all_of(site->uses(), [&](const Use &u) {
+            return !isa<PHINode, SelectInst>(u.getUser()) || dt.dominates(store, u);
+          }))
+        initialized.insert(site);
+    }
+  if (initialized.size() != sites.size())
+    return {};
+  return {values.begin(), values.end()};
+}
+
 namespace {
 
 // Collect every operand whose provenance a modeled scalar can carry.
