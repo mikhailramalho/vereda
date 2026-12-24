@@ -24,10 +24,17 @@ std::vector<CheckedSourceCongruence> checkedSourceCongruences(llvm::Module &modu
 // Parse once per export pass, retaining ownership for every candidate lookup.
 class WitnessDeclarations {
   std::optional<llvm::json::Value> value;
+  using Loader = const WitnessDeclarations &(*)();
+  Loader load = nullptr;
 public:
   WitnessDeclarations() = default;
   explicit WitnessDeclarations(llvm::StringRef text);
-  const llvm::json::Array *records() const { return value ? value->getAsArray() : nullptr; }
+  explicit WitnessDeclarations(Loader loader) : load(loader) {}
+  const llvm::json::Array *records() const {
+    if (load)
+      return load().records();
+    return value ? value->getAsArray() : nullptr;
+  }
 };
 
 // One immutable export pass with a single set of declaration evidence.
