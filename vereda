@@ -1012,7 +1012,6 @@ def main():
         else:
             argv.append(arg)
     args, rest = parser.parse_known_args(argv)
-    sanitize = {SANITIZERS[flag] for flag, on in checks.items() if on}
     # Clang's default -ffp-contract=on turns a * b + c into llvm.fmuladd even
     # at -O0, leaving the rounding to the back end: x86-64 without FMA rounds
     # the product and the sum apart, as ESBMC and SV-COMP's verdicts assume,
@@ -1021,14 +1020,6 @@ def main():
     flags = ["-m32"] * args.m32 + ["-m64"] * args.m64 + ["-ffp-contract=off"]
     if args.std is not None:
         flags.append("-std=" + args.std)
-    if sanitize:
-        flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
-        # Since clang 22, a trap's location is line 0 of an artificial
-        # function inlined at the check, which names the reason; without it,
-        # the trap is at the check itself.
-        flags.append("-fsanitize-debug-trap-reasons=none")
-        # For the binary's list of the run's checks.
-        rest.append("--sanitized=" + ",".join(sorted(sanitize)))
 
     binary = args.bin or find_binary()
     if args.help:
@@ -1070,6 +1061,28 @@ def main():
         args.rustc_version = version.stdout
     if args.std is not None and not any(i.endswith((".c", ".i")) for i in inputs):
         fail("vereda: --std needs C inputs, not .ll or .bc")
+
+    # The binary validates property names. Inspect the selection here only
+    # for instrumentation, before clang can fold operations away.
+    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selection.add_argument("--property", default="all")
+    selection.error = error
+    selected, _ = selection.parse_known_args(forwarded)
+    # Explicit overflow or shift flags, even =false, replace the defaults.
+    # Existing IR already carries its own traps.
+    if selected.property == "no-overflow" and not checks and any(
+            i.endswith((".c", ".i")) for i in inputs):
+        checks = {"--ub-signed-overflow-check": True, "--ub-shift-check": True}
+    sanitize = {SANITIZERS[flag] for flag, on in checks.items() if on}
+    if sanitize:
+        flags += [f + ",".join(sorted(sanitize)) for f in ("-fsanitize=", "-fsanitize-trap=")]
+        # Since clang 22, a trap's location is line 0 of an artificial
+        # function inlined at the check, which names the reason; without it,
+        # the trap is at the check itself.
+        flags.append("-fsanitize-debug-trap-reasons=none")
+        # For the binary's list of the run's checks.
+        forwarded.append("--sanitized=" + ",".join(sorted(sanitize)))
+
     if any(f.startswith("-fsanitize=") for f in flags) and any(i.endswith(IR_EXTS) for i in inputs):
         fail("vereda: clang compiles the overflow checks in, so they need C inputs, "
              "not .ll or .bc")
@@ -1078,12 +1091,6 @@ def main():
     if any(i.endswith(IR_EXTS) for i in inputs):
         forwarded += [f"{flag}={'true' if on else 'false'}" for flag, on in checks.items()]
 
-    # Clang can fold a literal zero division before emitting IR. The binary
-    # validates property names; inspect its selection here only for instrumentation.
-    selection = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    selection.add_argument("--property", default="all")
-    selection.error = error
-    selected, _ = selection.parse_known_args(forwarded)
     div_by_zero = True
     count_zero = False
     float_cast_overflow = False
