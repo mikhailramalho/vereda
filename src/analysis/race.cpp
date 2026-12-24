@@ -74,6 +74,7 @@ class Proof {
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> cyclesKnown;
   SmallPtrSet<Function *, 8> active;
+  SmallPtrSet<const GlobalVariable *, 4> privateSlots;
   std::map<const Value *, std::vector<Access>> accesses;
   using Context = std::tuple<Function *, const Thread *, Instruction *, Protection>;
   std::map<Context, Protection> completed;
@@ -255,6 +256,24 @@ class Proof {
     return true;
   }
 
+  // A TLS slot used only as the address operand of direct accesses cannot
+  // be named by another thread. Keep checking accesses through its contents.
+  bool privateTLS(const Value *ptr) {
+    auto *g = dyn_cast<GlobalVariable>(ptr);
+    if (!g || !g->isThreadLocal() || !g->hasInitializer() || g->isExternallyInitialized())
+      return false;
+    if (privateSlots.contains(g))
+      return true;
+    for (const Use &u : g->uses()) {
+      if (isa<LoadInst>(u.getUser()))
+        continue;
+      if (!isa<StoreInst>(u.getUser()) || u.getOperandNo() != StoreInst::getPointerOperandIndex())
+        return false;
+    }
+    privateSlots.insert(g);
+    return true;
+  }
+
   // Record an access to every object ptr may point to. When ptr has a single
   // known base object at a constant in-bounds offset, keep the exact byte
   // range; otherwise cover the whole object conservatively.
@@ -266,6 +285,8 @@ class Proof {
       site = nullptr;
     if (!ptr->getType()->isPointerTy())
       return false;
+    if (privateTLS(ptr))
+      return true;
     auto res = pt.targets(ptr);
     if (!res.complete)
       return false;
@@ -610,6 +631,24 @@ class Proof {
                                    name);
   }
 
+  // An integer may travel in pthread_create's opaque payload without
+  // becoming a memory address. Require every use at both ends to agree.
+  static bool numericArgument(const Value &arg) {
+    return all_of(arg.users(), [](const User *u) { return isa<PtrToIntInst>(u); });
+  }
+
+  static bool numericPayload(const IntToPtrInst &cast) {
+    return all_of(cast.uses(), [](const Use &u) {
+      auto *c = dyn_cast<CallInst>(u.getUser());
+      if (!c || c->arg_size() != 4 || &u != &c->getArgOperandUse(3))
+        return false;
+      auto *fn = ir::calledFunction(*c);
+      auto *worker = dyn_cast<Function>(c->getArgOperand(2)->stripPointerCasts());
+      return fn && fn->getName() == "pthread_create" && fn->isDeclaration() &&
+             worker && worker->arg_size() == 1 && numericArgument(*worker->getArg(0));
+    });
+  }
+
   // Carry protection across CFG edges, keeping the locks held on every path
   // to a block. Direct helpers inherit their caller's state and return
   // theirs. Atomic depth must agree. A helper's accesses occupy its call
@@ -658,7 +697,15 @@ class Proof {
         } else if (auto *c = dyn_cast<CallInst>(&i)) {
           if (!call(*c, spawn, outer, state))
             return std::nullopt;
-        } else if (isa<CallBase, PtrToIntInst, IntToPtrInst>(i) || i.mayReadOrWriteMemory()) {
+        } else if (auto *cast = dyn_cast<IntToPtrInst>(&i)) {
+          if (!numericPayload(*cast))
+            return std::nullopt;
+        } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+          if (!spawn || f.arg_size() != 1 || cast->getPointerOperand() != f.getArg(0) ||
+              spawn->create->getArgOperand(2)->stripPointerCasts() != &f ||
+              !numericArgument(*f.getArg(0)))
+            return std::nullopt;
+        } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
           return std::nullopt;
         }
       }
