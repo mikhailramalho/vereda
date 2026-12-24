@@ -18,11 +18,20 @@ They read Vereda's own object, offset, size and lifetime terms, assume nothing
 and write no memory. A program that does not call them keeps its formulas.
 Before, a call to one had no body and gave any value.
 
-A pointer from outside the program, or into an object whose size the program
-does not state, has an extent Vereda does not know, and accesses through it
-are accepted. `__VERIFIER_is_allocated` then gives either answer. A first
-version gave 0, so an assumption that such a pointer is allocated ended every
-path and passed what followed.
+`__VERIFIER_is_allocated` is true where the bytes lie in an object Vereda
+examined: one the pointer may name, with a known size, that is live. It is
+false only for null, an invalid address and an object it examined. Elsewhere it
+gives either answer, as accesses there are accepted: memory from outside the
+program, an object whose size the program does not state, a function, and an
+object the pointer may reach only through an integer loaded from memory. The
+last could be examined too, at a cost for every loaded pointer.
+
+Two earlier versions said no too often, so an assumption that such a pointer is
+allocated ended every path and passed what followed. The first did so for
+memory from outside the program, the second for a live object reached through
+an integer. A third fault was in the length: one of a type wider than a pointer
+was cut to its low bits. It is now compared in full, and an object number or an
+offset asked for in a type too narrow to hold it is refused.
 
 The object of a pointer from outside the program or of a literal address is
 unknown as well, so the other two functions give any value for it. A first
@@ -33,7 +42,8 @@ The object number holds within one run of the verifier. A program may compare
 two numbers and must not give them another meaning. The number of a freed
 object is not used again, so a new block at the same address has another number.
 Under k-induction the havocked state may name objects the walk did not make,
-so a call there ends in `VERIFICATION UNKNOWN`.
+so a call there ends in `VERIFICATION UNKNOWN`. So does a program with threads
+that calls one of the three.
 
 ## Gain
 

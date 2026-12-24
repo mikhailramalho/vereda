@@ -15043,10 +15043,10 @@ private:
           !c.getType()->isIntegerTy())
         throw Unsupported("signature of " + name.str());
       unsigned bits = c.getType()->getIntegerBitWidth();
-      // A number cut to fewer bits would make two objects one.
-      if (!allocated && bits < std::max(memory::ObjBits, mem.pointerBits()))
-        throw Unsupported("signature of " + name.str());
       Term p = enc.value(c.getArgOperand(0));
+      // A number cut to fewer bits would make two objects one.
+      if (!allocated && bits < std::max(mem.object(p).width(), mem.pointerBits()))
+        throw Unsupported("signature of " + name.str());
       if (allocated) {
         // No object has more bytes than a pointer can count.
         Term given = enc.value(c.getArgOperand(1));
