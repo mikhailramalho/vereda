@@ -37,6 +37,11 @@ so a call there ends in `VERIFICATION UNKNOWN`.
 
 ## Gain
 
-TODO
+Of 27 harnesses sampled from the Rust standard library, 11 pass with the
+queries and 5 without. The six call Kani's pointer predicates, which had any
+value before. Three more now reach a real answer, `VERIFICATION FAILED`: their
+contracts add to an address as a signed integer, which overflows for an object
+that spans 2^63. They need `--user-addresses`. The other 13 run out of time or
+memory.
 
 Follow-up issues: none
