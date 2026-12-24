@@ -3969,14 +3969,16 @@ Memory::ProvEntry &Memory::provenanceEdges(Term array) {
   return provBelow[array.id()];
 }
 
-void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, CandidateSet &result) {
+void Memory::collectCandidates(ArrayRef<Term> roots, bool integers, bool arrayRoot,
+                               CandidateSet &result, ReadGroup *group) {
   llvm::SmallVector<Term, 8> work;
   llvm::SmallVector<Term, 8> arrayWork;
   llvm::SmallPtrSet<const void *, 16> seen;
+  llvm::SmallVector<Term, 4> pending;
   if (arrayRoot)
-    arrayWork.push_back(root);
+    arrayWork.append(roots.begin(), roots.end());
   else
-    work.push_back(root);
+    work.append(roots.begin(), roots.end());
   while (!work.empty() || !arrayWork.empty()) {
     Term e, c, x, y;
     if (!arrayWork.empty()) {
@@ -3986,16 +3988,8 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
       auto &memo = arrayCandidates[integers];
       auto cached = memo.find(e.id());
       if (cached == memo.end() && !arrayRoot) {
-        // Compute this read's summary independently of the rest of the
-        // pointer choice. Publish only a complete traversal, even if the
-        // provenance edges revisit an array already on its worklist.
-        if (memo.size() >= CandidateCacheSize)
-          memo.clear();
-        auto below = std::make_shared<CandidateSet>();
-        collectCandidates(e, integers, true, *below);
-        llvm::sort(below->ids);
-        below->ids.erase(std::unique(below->ids.begin(), below->ids.end()), below->ids.end());
-        cached = memo.try_emplace(e.id(), std::move(below)).first;
+        pending.push_back(e);
+        continue;
       }
       if (cached != memo.end()) {
         result.ids.append(cached->second->ids);
@@ -4099,11 +4093,17 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
     if (const APInt *id = t.constant(e)) {
       result.ids.push_back(id->getZExtValue());
     } else if (auto it = headerTags.find(e.id()); it != headerTags.end()) {
+      // Many stores can share a selector naming thousands of objects.
+      // Expand its targets only once per traversal, like a pointer choice.
+      if (!seen.insert(e.id()).second)
+        continue;
       for (uint64_t id = 0; id < it->second.limit; ++id)
         if (!fieldOwners.count(id))
           result.ids.push_back(id);
     } else if (auto it = pointerCandidates[integers].find(e.id());
                it != pointerCandidates[integers].end()) {
+      if (!seen.insert(e.id()).second)
+        continue;
       result.ids.append(it->second.ids);
       result.fromMemory |= it->second.fromMemory;
     } else if (t.projectedChoice(e, c, x, y)) {
@@ -4119,9 +4119,44 @@ void Memory::collectCandidates(Term root, bool integers, bool arrayRoot, Candida
       result.fromMemory = true;
     }
   }
+  if (pending.empty())
+    return;
+  auto summarize = [&](ArrayRef<Term> arrays, CandidateSet &below) {
+    collectCandidates(arrays, integers, true, below);
+    llvm::sort(below.ids);
+    below.ids.erase(std::unique(below.ids.begin(), below.ids.end()), below.ids.end());
+  };
+  // Successive bytes often read the same source arrays at different
+  // indices. Walk their union with one visited set and reuse it only for
+  // that same group. An individual source must never inherit a sibling's
+  // targets or exposed-object fallback.
+  if (group && pending.size() > 1) {
+    if (group->arrays != pending) {
+      group->arrays = std::move(pending);
+      group->targets = {};
+      summarize(group->arrays, group->targets);
+    }
+    result.ids.append(group->targets.ids);
+    result.fromMemory |= group->targets.fromMemory;
+    return;
+  }
+  auto &memo = arrayCandidates[integers];
+  for (Term e : pending) {
+    auto cached = memo.find(e.id());
+    if (cached == memo.end()) {
+      if (memo.size() >= CandidateCacheSize)
+        memo.clear();
+      auto below = std::make_shared<CandidateSet>();
+      summarize(e, *below);
+      cached = memo.try_emplace(e.id(), std::move(below)).first;
+    }
+    result.ids.append(cached->second->ids);
+    result.fromMemory |= cached->second->fromMemory;
+  }
 }
 
-llvm::SmallVector<uint64_t, 4> Memory::candidates(Term p, bool integers, bool *read) {
+llvm::SmallVector<uint64_t, 4> Memory::candidates(Term p, bool integers, bool *read,
+                                                 ReadGroup *group) {
   // Match collectCandidates: only a pointer choice needs both arms.
   // Bytes at different offsets otherwise share the object selector.
   if (p.width() != ObjBits) {
@@ -4142,7 +4177,7 @@ llvm::SmallVector<uint64_t, 4> Memory::candidates(Term p, bool integers, bool *r
     if (pmemo.size() >= CandidateCacheSize)
       pmemo.clear();
     CandidateSet below;
-    collectCandidates(p, integers, false, below);
+    collectCandidates(p, integers, false, below, group);
     llvm::sort(below.ids);
     below.ids.erase(std::unique(below.ids.begin(), below.ids.end()), below.ids.end());
     cached = pmemo.try_emplace(p.id(), std::move(below)).first;
@@ -6456,6 +6491,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // The objects a byte of provenance prov may point to, for each object in,
   // with each provenance looked up once.
   llvm::DenseMap<const void *, std::pair<std::vector<uint64_t>, bool>> targets;
+  ReadGroup reads;
   llvm::DenseMap<uint64_t, llvm::DenseSet<std::pair<uint64_t, const void *>>> seenEdges;
   auto edge = [&](uint64_t o, uint64_t x, const Term &cond) {
     if (t.isFalse(cond))
@@ -6518,7 +6554,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
-      for (uint64_t x : candidates(prov, integers, &read))
+      for (uint64_t x : candidates(prov, integers, &read, &reads))
         if (x && x < objects.size()) // not null, nor an integer's
           xs.push_back(x);
     bool small = splitProvenance(prov);
@@ -6675,7 +6711,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     auto [it, inserted] = targets.try_emplace(prov.id());
     auto &[xs, read] = it->second;
     if (inserted)
-      for (uint64_t x : candidates(prov, integers, &read))
+      for (uint64_t x : candidates(prov, integers, &read, &reads))
         if (x && x < objects.size())
           xs.push_back(x);
     bool small = splitProvenance(prov);
