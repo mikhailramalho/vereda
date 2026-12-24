@@ -630,7 +630,8 @@ public:
     // the upper bounds on both chains from the first global onward. Dropping
     // them makes the solver search more placements across the two ranges.
     const bool usesHeap = used("malloc") || used("calloc");
-    mem.reserveLastPage = usesHeap || facts.indirect || facts.lastPage;
+    mem.lowerHalf = opts.userAddresses && mem.pointerBits() == 64;
+    mem.reserveLastPage = usesHeap || facts.indirect || facts.lastPage || mem.lowerHalf;
     // A global only declared is defined outside the program, which knows
     // its address.
     mem.allocateGlobals(m, [this](const GlobalValue *g) {
