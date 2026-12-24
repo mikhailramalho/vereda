@@ -240,6 +240,29 @@ int main() {
   t.addOrderFact(relations, t.ule(z, x).id(), true);
   assert(t.orderTruth(relations, t.eq(x, z)) == 1);
   assert(t.orderTruth(relations, t.ult(x, z)) == 0);
+  // A direct inclusive edge answers the first query. The strict route
+  // through y must still be found after a reverse query and a cycle.
+  {
+    Terms::OrderRelations paths;
+    t.addOrderFact(paths, t.ule(x, z).id(), true);
+    t.addOrderFact(paths, t.ule(x, y).id(), true);
+    t.addOrderFact(paths, t.ule(y, x).id(), true);
+    t.addOrderFact(paths, t.ult(y, z).id(), true);
+    assert(t.orderTruth(paths, t.ule(x, z)) == 1);
+    assert(t.orderTruth(paths, t.ule(y, x)) == 1);
+    assert(t.orderTruth(paths, t.ult(x, z)) == 1);
+    assert(t.orderTruth(paths, t.eq(x, y)) == 1);
+    assert(t.orderTruth(paths, t.slt(x, z)) == -1);
+    // Exhaust both directions, then grow the graph from a visited node.
+    assert(t.orderTruth(paths, t.ult(x, y)) == 0);
+    assert(t.orderTruth(paths, t.ult(y, x)) == 0);
+    Term w = t.symbol("order_tail", tiny);
+    assert(t.orderTruth(paths, t.ule(x, w)) == -1);
+    assert(t.orderTruth(paths, t.ule(y, w)) == -1);
+    t.addOrderFact(paths, t.ule(z, w).id(), true);
+    assert(t.orderTruth(paths, t.ult(x, w)) == 1);
+    assert(t.orderTruth(paths, t.ult(y, w)) == 1);
+  }
   // Restoring a snapshot must discard transitive answers from its child.
   enc.facts = {};
   enc.learn(t.ule(x, y), enc.facts);

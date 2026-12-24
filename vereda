@@ -13,6 +13,7 @@ import re
 import resource
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -217,6 +218,9 @@ def physical_lines(source, tmp):
     if not count:
         return source, []
     copy = os.path.join(tmp, os.path.basename(source))
+    # A deferred query may still need the first translation unit of this name.
+    if os.path.exists(copy):
+        copy = os.path.join(tempfile.mkdtemp(dir=tmp), os.path.basename(source))
     with open(copy, "wb") as f:
         f.write(stripped)
     return copy, ["-fdebug-prefix-map=" + copy + "=" + source]
@@ -664,8 +668,8 @@ def ast_declarations(stream, hook=None):
     raise ValueError("incomplete translation unit")
 
 
-def witness_declarations(cmd, path, source):
-    """Release all AST storage before launching the verifier."""
+def witness_declarations(cmd, path, source, digest=None):
+    """Release each translation unit's AST storage before parsing the next."""
     try:
         pid = os.fork()
     except OSError:
@@ -673,11 +677,59 @@ def witness_declarations(cmd, path, source):
     if pid == 0:
         status = 1
         try:
-            if write_witness_declarations(cmd, path, source):
+            if write_witness_declarations(cmd, path, source, digest):
                 status = 0
         finally:
             os._exit(status)
     return path if os.waitpid(pid, 0)[1] == 0 else None
+
+
+def declaration_snapshot(cmd, *, names=False):
+    """Fingerprint the same translation unit, including headers and macro definitions."""
+    if cmd[-1].endswith(".i"):
+        with open(cmd[-1], "rb") as source:
+            return hashlib.sha256(source.read()).digest(), set()
+    result = subprocess.run(cmd + ["-E", "-dD"], capture_output=True, check=False)
+    if result.returncode:
+        return None, set()
+    # Even a later undefined macro can make an object unsafe to spell.
+    macros = set()
+    if names:
+        macros.update(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)", result.stdout, re.MULTILINE))
+    return hashlib.sha256(result.stdout).digest(), macros
+
+
+def run_with_declarations(cmd, jobs, tmp):
+    """Only a correctness proof mapping a global requests declaration evidence."""
+    path = os.path.join(tmp, "linked.decls")
+    try:
+        parent, child = socket.socketpair()
+    except OSError:
+        return subprocess.call(cmd)
+    with parent, child:
+        env = dict(os.environ, VEREDA_WITNESS_DECLS=path,
+                   VEREDA_WITNESS_FD=str(child.fileno()))
+        with subprocess.Popen(cmd, env=env, pass_fds=(child.fileno(),)) as verifier:
+            child.close()
+            try:
+                if parent.recv(1):
+                    records = []
+                    for job in jobs:
+                        evidence = witness_declarations(*job)
+                        if evidence:
+                            with open(evidence, encoding="ascii") as stream:
+                                records.extend(json.load(stream))
+                    with open(path + ".tmp", "w", encoding="ascii") as stream:
+                        json.dump(records, stream, separators=(",", ":"))
+                    os.replace(path + ".tmp", path)
+            except OSError:
+                pass  # Missing evidence omits the annotation.
+            except BaseException:
+                verifier.kill()
+                raise
+            finally:
+                parent.close()  # EOF releases every verifier waiting for the file.
+            return verifier.wait()
 
 
 def write_race_sites(command, source, path):
@@ -754,7 +806,7 @@ def nested_names(listing, members):
     return [listing[begin + 1:end] for begin, end in zip(first, ends)]
 
 
-def write_witness_declarations(cmd, path, source):
+def write_witness_declarations(cmd, path, source, digest):
     """Write the file-scope objects of a C input, and how many declarations
     in each function share their names, for the witness's invariants.
 
@@ -780,15 +832,9 @@ def write_witness_declarations(cmd, path, source):
         return node
 
     try:
-        # A declaration alone cannot make an object-like macro safe to
-        # spell. Clang's -dD emits definitions even when later undefined.
-        macros = set()
-        if cmd[-1].endswith(".c"):
-            preprocessed = subprocess.run(cmd + ["-E", "-dD"], capture_output=True, check=False)
-            if preprocessed.returncode:
-                return False
-            macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
-                                    preprocessed.stdout, re.MULTILINE))
+        current, macros = declaration_snapshot(cmd, names=True)
+        if current is None or (digest is not None and current != digest):
+            return False
         # Listing recurses into nested statements, and each case label holds
         # the next: some drivers have 70,000, too many for the usual stack.
         stack = resource.getrlimit(resource.RLIMIT_STACK)[1]
@@ -839,7 +885,7 @@ def write_witness_declarations(cmd, path, source):
         with open(path, "w", encoding="ascii") as output:
             json.dump([dict(unit=os.path.abspath(source), objects=objects, functions=functions)],
                       output, separators=(",", ":"))
-        return True
+        return declaration_snapshot(cmd)[0] == current
     except (OSError, ValueError, KeyError, RecursionError, MemoryError,
             subprocess.CalledProcessError):
         return False
@@ -906,7 +952,6 @@ def compile_and_link(args, flags, inputs, tmp, run):
     ext = ".ll" if args.keep_ir else ".bc"
     textual = ["-S"] if args.keep_ir else []
     irs = []
-    declarations = []
     for index, source in enumerate(inputs):
         if not source.endswith(SOURCE_EXTS):
             irs.append(source)
@@ -946,15 +991,14 @@ def compile_and_link(args, flags, inputs, tmp, run):
             except (ValueError, OSError, RecursionError) as exc:
                 print(f"vereda: race witness uses line locations: {exc}", file=sys.stderr)
         if args.witness_names and source.endswith((".c", ".i")):
-            evidence = witness_declarations(cmd[:-2], ir + ".decls", source)
-            if evidence:
-                with open(evidence, encoding="ascii") as stream:
-                    declarations.extend(json.load(stream))
+            syntax = [a for a in cmd[:-2] if a not in ("-c", "-S", "-emit-llvm")]
+            try:
+                digest, _ = declaration_snapshot(syntax)
+                if digest:
+                    args.declarations.append((syntax, ir + ".decls", source, digest))
+            except OSError:
+                pass
         irs.append(ir)
-    if declarations:
-        args.declarations = os.path.join(tmp, "linked.decls")
-        with open(args.declarations, "w", encoding="ascii") as stream:
-            json.dump(declarations, stream, separators=(",", ":"))
     if len(irs) == 1:
         return irs[0]
     print(tag, "Linking", len(irs), "modules")
@@ -1145,7 +1189,8 @@ def main():
                   "-fsanitize-debug-trap-reasons=none"]
 
     os.environ.pop("VEREDA_WITNESS_DECLS", None)
-    args.declarations = None
+    os.environ.pop("VEREDA_WITNESS_FD", None)
+    args.declarations = []
     names = {a.partition("=")[0] for a in forwarded}
     args.witness_names = (selected.property == "unreach-call" and "--witness" in names
                           and bool({"--k-induction", "--k-induction-parallel"} & names))
@@ -1154,8 +1199,8 @@ def main():
         if args.verbose:
             print("+", " ".join(cmd), file=sys.stderr)
         sys.stdout.flush()
-        if args.declarations:
-            return subprocess.call(cmd, env=dict(os.environ, VEREDA_WITNESS_DECLS=args.declarations))
+        if args.declarations and cmd[0] == binary:
+            return run_with_declarations(cmd, args.declarations, tmp)
         return subprocess.call(cmd)
 
     version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)

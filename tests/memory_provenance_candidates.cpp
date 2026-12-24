@@ -172,6 +172,39 @@ int main() {
            camada::CheckResult::UNSAT);
   }
 
+  // One copy can update two owned arrays. At the same displacement
+  // both read the old source, but only the selected destination changes.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] {
+      Term p = mem.allocate(t.bv(16, bits), 8, t.boolean(true), false);
+      mem.own(st, p);
+      return p;
+    };
+    Term src = allocate(), a = allocate(), b = allocate();
+    Term x = allocate(), y = allocate(), z = allocate();
+    auto *ptr = llvm::PointerType::get(ctx, 0);
+    mem.store(st, src, x, ptr);
+    mem.store(st, a, y, ptr);
+    mem.store(st, b, z, ptr);
+    Term first = t.symbol("first", (*solver)->mkBoolSort());
+    mem.copy(st, t.ite(first, a, b), src, t.bv(bits / 8, bits), std::nullopt);
+    mem.store(st, src, y, ptr);
+    auto check = [&](Term p, Term expected) {
+      Term actual = mem.load(st, p, ptr);
+      Term wrong = t.lnot(t.eq(actual, expected));
+      assert((*solver)->checkSatAssuming({t.solverTerm(wrong)}) == camada::CheckResult::UNSAT);
+    };
+    check(a, t.ite(first, x, y));
+    check(b, t.ite(first, z, x));
+  }
+
   // The same full-pointer provenance array can feed multiple partitions.
   // Each owner must see its own edges, including a shared-memory owner
   // when the array also backs the unpartitioned state.

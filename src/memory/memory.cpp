@@ -2777,7 +2777,29 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         SmallVector<State::Cell, 8> bytes;
         for (uint64_t i = 0; i < n; ++i)
           bytes.push_back(readByte(snapshot, bytePtr(first, i)));
-        if (llvm::all_of(bytes, [&](const auto &byte) { return offHeap(byte.prov); }))
+        // Only IDs named by some byte of this word can pass the test
+        // below. A partial copy may contribute several, and a nullable
+        // pointer may name one heap object even though its ID is symbolic.
+        // Keep the full summary for unknown bytes and integer addresses.
+        SmallSetVector<uint64_t, 8> ids;
+        SmallVector<Term, 8> origins;
+        bool unknown = false;
+        for (const auto &byte : bytes) {
+          if (is_contained(origins, byte.prov))
+            continue;
+          origins.push_back(byte.prov);
+          auto values = candidates(byte.prov, true, &unknown);
+          if (unknown || (converted && mayBe(byte.prov, AddressProvenance))) {
+            unknown = true;
+            break;
+          }
+          for (uint64_t x : values)
+            if (x < objects.size() && objects[x].kind == Kind::Heap &&
+                (converted || summary.contains(x)))
+              ids.insert(x);
+        }
+        ArrayRef<uint64_t> possible = unknown ? ArrayRef<uint64_t>(targets) : ids.getArrayRef();
+        if (possible.empty())
           return;
         Term bits, one = bytes.front().prov;
         for (const auto &byte : bytes)
@@ -2791,7 +2813,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
                                   ? t.bv(0, ptrBits)
                                   : t.sub(bits, base(one)));
         bool low = !within && n == 8 && (written(bytes[6]) || written(bytes[7]));
-        for (uint64_t x : targets) {
+        for (uint64_t x : possible) {
           Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
             from = t.lor(from, t.eq(byte.prov, id));
@@ -7491,11 +7513,35 @@ const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> 
     return "from an object of fields";
   // Snapshot before writing the destination, including overlapping copies.
   flushSources(st, sources);
-  State before = st;
-  before.known.clear();
-  auto from = copyEdges(before, sources, t.sub(offset(dst), offset(src)));
-  auto value = [this, before, src](const Term &d, bool provenance) {
-    return readArrays(before, advance(src, d), provenance ? ReadPart::Provenance : ReadPart::Data);
+  // Each possible destination gets its own definition, but every
+  // definition reads the same pre-copy byte at displacement d. Share
+  // that read across partitions, keeping the two projections lazy.
+  struct Snapshot {
+    State before;
+    llvm::DenseMap<const void *, State::Cell> bytes;
+  };
+  auto snapshot = std::make_shared<Snapshot>();
+  snapshot->before = st;
+  snapshot->before.known.clear();
+  auto from = copyEdges(snapshot->before, sources, t.sub(offset(dst), offset(src)));
+  auto value = [this, snapshot, src, shared = !t.constant(object(dst))](
+                   const Term &d, bool provenance) {
+    auto read = [&] {
+      return readArrays(snapshot->before, advance(src, d),
+                        provenance ? ReadPart::Provenance : ReadPart::Data);
+    };
+    if (!shared)
+      return read();
+    auto member = provenance ? &State::Cell::prov : &State::Cell::data;
+    State::Cell known = snapshot->bytes.lookup(d.id());
+    if (known.*member)
+      return known;
+    // The read can come back here for another displacement and grow the
+    // table, so take the entry only once it is done.
+    Term result = read().*member;
+    State::Cell &byte = snapshot->bytes[d.id()];
+    byte.*member = result;
+    return byte;
   };
   return writeRange(st, dst, len ? len : t.bv(n, ptrBits), "copy", value, from);
 }

@@ -706,6 +706,9 @@ public:
         pendingLocal = false;
         return pointer;
       };
+    // The addresses of globals and arguments exist before any loop runs.
+    // Growth starts here, or a program with many globals extends no loop.
+    chargedSymbols = t.symbolCount();
     function(f, t.boolean(true), st);
     if (threads || mutexOnly)
       finishThreads();
@@ -12588,6 +12591,10 @@ private:
   }
 
   void block(Frame &frame, BasicBlock &bb) {
+    if (inductionLoop && &bb == inductionLoop->getHeader()) {
+      firstLinks.clear();
+      links.clear();
+    }
     auto it = frame.arrivals.find(&bb);
     if (it == frame.arrivals.end() || it->second.empty()) // no edge into bb was taken in this pass
       return;
@@ -12924,7 +12931,10 @@ private:
             if (!t.isFalse(old) && (mayBeHistorical(cmp->getOperand(0)) ||
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
-            if (Term distinct = generationSeparation(*cmp))
+            if (Term same = repeatedLink(*cmp))
+              enc.bind(cmp, t.ite(same, t.boolean(cmp->getPredicate() == ICmpInst::ICMP_EQ),
+                                  enc.bound(cmp)));
+            else if (Term distinct = generationSeparation(*cmp))
               enc.bind(cmp, t.ite(distinct, t.boolean(cmp->getPredicate() == ICmpInst::ICMP_NE),
                                   enc.bound(cmp)));
           }
@@ -13095,6 +13105,100 @@ private:
     return allowed;
   }
 
+  struct Link {
+    const PHINode *root;
+    const LoadInst *first;
+    Term valid;
+  };
+  using LinkKey = std::pair<const Value *, uint64_t>;
+  DenseMap<LinkKey, bool> linkProofs;
+  DenseMap<LinkKey, const LoadInst *> firstLinks;
+  DenseMap<const Value *, Link> links;
+
+  // Every generation at the root must initialize this field with null
+  // or a strictly older pointer from the same closed set of sites.
+  bool olderLink(const PHINode *root, LoadInst &load, uint64_t offset) {
+    auto &fi = info(*load.getFunction());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    if (effects.releases() || effects.external || effects.implicitWrites ||
+        !effects.stackSites.empty())
+      return false;
+    SmallPtrSet<const CallBase *, 4> sites;
+    auto extent = historicalExtent(root, inductionLoop, &sites);
+    if (!extent)
+      return false;
+    auto values = analysis::generationValues(*inductionLoop, fi.dt, load, sites,
+                                             extent->first, offset);
+    if (values.empty())
+      return false;
+    for (const Value *v : values) {
+      if (isa<ConstantPointerNull>(v))
+        continue;
+      auto *source = dyn_cast<PHINode>(v);
+      SmallPtrSet<const CallBase *, 4> origins;
+      if (!source || source->getParent() != root->getParent() ||
+          !historicalExtent(source, inductionLoop, &origins) ||
+          !llvm::all_of(origins, [&](auto *site) { return sites.contains(site); }))
+        return false;
+    }
+    return true;
+  }
+
+  // Intern paths by SSA root and successive byte offsets. The history
+  // tag alone cannot distinguish two objects born at the same site.
+  Term observedLink(LoadInst &load, Term pointer, Term value) {
+    if (!inductionLoop || !inductionLoop->contains(&load) || !inductionLoop->isInnermost() ||
+        innerInvocation(inductionLoop) || !scalarHistoryProperty() || threads ||
+        opts.sequentialThreadPrefix || !load.isSimple() || load.getPointerAddressSpace() ||
+        load.getType()->getPointerAddressSpace())
+      return value;
+    APInt at(mem.pointerBits(), 0);
+    const Value *base = load.getPointerOperand()->stripAndAccumulateConstantOffsets(
+        mem.layout(), at, true);
+    auto *root = dyn_cast<PHINode>(base);
+    const Value *prefix = base;
+    Term valid = t.boolean(true);
+    if (!root) {
+      auto parent = links.find(base);
+      if (parent == links.end())
+        return value;
+      root = parent->second.root;
+      prefix = parent->second.first;
+      valid = parent->second.valid;
+    }
+    if (root->getParent() != inductionLoop->getHeader())
+      return value;
+    uint64_t offset = at.getZExtValue();
+    auto [proof, inserted] = linkProofs.try_emplace({root, offset}, false);
+    if (inserted)
+      proof->second = olderLink(root, load, offset);
+    if (!proof->second)
+      return value;
+    // Test the dominating observation at every prefix. If the path
+    // to it was valid, this immutable link still names the same object.
+    valid = t.land(valid, t.lnot(mem.equal(enc.value(prefix), mem.null())));
+    auto &first = firstLinks[{prefix, offset}];
+    if (!first || !info(*load.getFunction()).dt.dominates(first, &load))
+      first = &load;
+    links[&load] = {root, first, valid};
+    if (first == &load)
+      return value;
+    // Only the historical arm is approximate. Keep exact loads and
+    // require the full path to be valid on both observations.
+    Term same = t.land(valid, links.lookup(first).valid);
+    return t.ite(t.land(same, mem.historical(pointer)), enc.value(first), value);
+  }
+
+  Term repeatedLink(ICmpInst &cmp) {
+    if (!inductionLoop || !inductionLoop->contains(&cmp) || links.empty() ||
+        innerInvocation(inductionLoop))
+      return {};
+    auto a = links.find(cmp.getOperand(0)), b = links.find(cmp.getOperand(1));
+    if (a == links.end() || b == links.end() || a->second.first != b->second.first)
+      return {};
+    return t.land(a->second.valid, b->second.valid);
+  }
+
   // If the two pointers must be distinct, refine just this comparison.
   // In particular no generation number is attached to the history tag.
   Term generationSeparation(ICmpInst &cmp) {
@@ -13109,60 +13213,25 @@ private:
         innerInvocation(inductionLoop) || !scalarHistoryProperty() || threads ||
         opts.sequentialThreadPrefix || !isa<PHINode, LoadInst>(other))
       return {};
+    if (isa<LoadInst>(other)) {
+      auto link = links.find(other);
+      return link != links.end() && link->second.root == owner ? link->second.valid : Term{};
+    }
+    auto *phi = cast<PHINode>(other);
+    if (phi->getParent() != owner->getParent())
+      return {};
     auto &fi = info(*cmp.getFunction());
     const auto &effects = headerEffects(fi, inductionLoop);
     if (effects.releases() || effects.external || effects.implicitWrites ||
         !effects.stackSites.empty())
       return {};
-    SmallPtrSet<const CallBase *, 4> sites;
-    auto extent = historicalExtent(owner, inductionLoop, &sites);
-    if (!extent || !extent->first)
+    auto extent = historicalExtent(owner, inductionLoop);
+    auto rhs = historicalExtent(phi, inductionLoop);
+    if (!extent || !extent->first || !rhs || !rhs->first ||
+        !analysis::distinctGenerations(*inductionLoop, *owner, *phi))
       return {};
-    if (auto *phi = dyn_cast<PHINode>(other)) {
-      if (phi->getParent() != owner->getParent())
-        return {};
-      auto rhs = historicalExtent(phi, inductionLoop);
-      if (!rhs || !rhs->first || !analysis::distinctGenerations(*inductionLoop, *owner, *phi))
-        return {};
-      return t.lnot(t.land(mem.equal(enc.value(owner), mem.null()),
-                           mem.equal(enc.value(phi), mem.null())));
-    }
-
-    // Follow the actual chain of loads back to its root. A link stored
-    // from a header PHI always points backwards in allocation order
-    // when non-null. Require closure over the same allocation origins
-    // for every hop and keep the ordinary outcome for a null dereference.
-    Term valid = t.boolean(true);
-    SmallDenseSet<uint64_t, 4> checked;
-    while (other != owner) {
-      auto *load = dyn_cast<LoadInst>(other);
-      if (!load || !load->isSimple() || !inductionLoop->contains(load) ||
-          load->getPointerAddressSpace())
-        return {};
-      APInt offset(mem.pointerBits(), 0);
-      other = load->getPointerOperand()->stripAndAccumulateConstantOffsets(
-          mem.layout(), offset, true);
-      if (other != owner && !isa<LoadInst>(other))
-        return {};
-      valid = t.land(valid, t.lnot(mem.equal(enc.value(other), mem.null())));
-      if (!checked.insert(offset.getZExtValue()).second)
-        continue;
-      auto values = analysis::generationValues(*inductionLoop, fi.dt, *load, sites,
-                                               extent->first, offset.getZExtValue());
-      if (values.empty())
-        return {};
-      for (const Value *v : values) {
-        if (isa<ConstantPointerNull>(v))
-          continue;
-        auto *source = dyn_cast<PHINode>(v);
-        SmallPtrSet<const CallBase *, 4> origins;
-        if (!source || source->getParent() != owner->getParent() ||
-            !historicalExtent(source, inductionLoop, &origins) ||
-            !llvm::all_of(origins, [&](auto *site) { return sites.contains(site); }))
-          return {};
-      }
-    }
-    return valid;
+    return t.lnot(t.land(mem.equal(enc.value(owner), mem.null()),
+                         mem.equal(enc.value(phi), mem.null())));
   }
 
   // The header receives null on entry and a fresh allocation or null on
@@ -17755,11 +17824,14 @@ private:
         rankReads.emplace_back(p, l->getType());
       Term value = enc.fromBits(enc.assuming(bits), l->getType());
       value = historicalRead(inst, l->getPointerOperand(), p, l->getType(), value);
-      if (opts.induction && mem.hasHistory())
-        if (Term allowed = generationFieldConstraint(*l, value)) {
+      if (opts.induction && mem.hasHistory()) {
+        if (l->getType()->isPointerTy())
+          value = observedLink(*l, p, value);
+        else if (Term allowed = generationFieldConstraint(*l, value)) {
           guard = t.land(guard, allowed);
           mem.setContext(guard);
         }
+      }
       enc.bind(l, value);
       return true;
     }
