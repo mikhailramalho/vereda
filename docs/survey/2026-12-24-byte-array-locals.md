@@ -32,6 +32,7 @@ time as before, 17 to 21 s, with 276 objects instead of 289 and 274 instead of
 
 `nonzero_check_wrapping_abs_i64` timed out before and now fails. Its contract
 calls `__VERIFIER_is_allocated` and `__VERIFIER_pointer_object`, which have no
-body here and so give any value. With both defined it passes.
+body here and so give any value. A build with both defined passes it under
+`--user-addresses`, and runs out of its 8 GB without that flag.
 
 Follow-up issues: none
