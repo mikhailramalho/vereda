@@ -5586,8 +5586,16 @@ static void joinLatches(Function &f) {
   }
 }
 
+// The types the encoder gives a value of their own: not bfloat or
+// ppc_fp128, which a local only stores and loads as bits.
+static bool scalar(const Type *ty) {
+  return (ty->isIntegerTy() && !ty->isIntegerTy(1)) || ty->isPointerTy() || ty->isHalfTy() ||
+         ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() || ty->isFP128Ty();
+}
+
 // The type of local a: that of its accesses where it is an array of bytes, as
-// rustc declares every local, and each access covers it whole in one type.
+// rustc declares every local, and each access covers it whole in one scalar
+// type. Others keep the bytes: nondetLocals gives only a scalar a value.
 static Type *localType(const AllocaInst &a) {
   auto *bytes = dyn_cast<ArrayType>(a.getAllocatedType());
   if (!bytes || !bytes->getElementType()->isIntegerTy(8))
@@ -5602,7 +5610,7 @@ static Type *localType(const AllocaInst &a) {
       return bytes;
     ty = getLoadStoreType(u);
   }
-  return ty && dl.typeSizeEqualsStoreSize(ty) &&
+  return ty && scalar(ty) && dl.typeSizeEqualsStoreSize(ty) &&
                  dl.getTypeStoreSize(ty) == dl.getTypeStoreSize(bytes)
              ? ty
              : bytes;
@@ -5619,12 +5627,6 @@ static SmallVector<WeakVH, 16> nondetLocals(Module &m, bool uninitCheck) {
   opaque->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Mod));
   opaque->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
   auto markUninitialised = [&](IRBuilder<> &b, AllocaInst *a) { b.CreateCall(opaque, {a}); };
-  // The types the encoder gives a value of their own: not bfloat or
-  // ppc_fp128, which a local only stores and loads as bits.
-  auto scalar = [](Type *ty) {
-    return (ty->isIntegerTy() && !ty->isIntegerTy(1)) || ty->isPointerTy() || ty->isHalfTy() ||
-           ty->isFloatTy() || ty->isDoubleTy() || ty->isX86_FP80Ty() || ty->isFP128Ty();
-  };
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
