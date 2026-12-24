@@ -253,6 +253,8 @@ public:
   // Sufficient condition for a modular polynomial identity after selecting
   // the written arm of array loads and lifting narrower index arithmetic.
   Ref polynomialCondition(Ref left, Ref right);
+  // True only when a modular identity or a known factor proves left == right.
+  bool polynomialEquality(Ref guard, Ref left, Ref right);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -768,7 +770,11 @@ private:
   enum class BoundsUse { None, Predicate, Arithmetic, Select };
   static BoundsUse boundsUse(Op op);
   struct Node {
+    Node(Op op, Ref a = {}, Ref b = {}, Ref c = {}, unsigned x = 0, unsigned y = 0)
+        : op(op), a(a), b(b), c(c), x(x), y(y) {}
     Op op;
+    // Lazy structural property of this immutable DAG, in the padding before a.
+    mutable int8_t hasProduct = -1;
     Ref a, b, c;
     // Extract bounds or extension width; Store x is its parent entry plus one.
     unsigned x = 0, y = 0;
@@ -1016,6 +1022,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   bool expandProducts = false;
   bool preserveProductWidth = false;
   llvm::DenseSet<const void *> polynomialVariables;
+  struct Polynomials;
   Ref polynomialBinary(Ref a, Ref b, Op op);
   llvm::DenseMap<unsigned, camada::SMTExprRef> productFunctions;
   camada::SMTExprRef exactDivision(Op op, camada::SMTExprRef a, camada::SMTExprRef b);

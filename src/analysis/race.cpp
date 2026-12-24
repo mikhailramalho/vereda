@@ -255,6 +255,109 @@ class Proof {
     return true;
   }
 
+  // Follow an SSA pointer through joins, direct calls and returns. A TLS
+  // address may be used for memory access in this thread. A number carried
+  // in a pointer may cross a spawn but must never become an address.
+  enum class Flow { Local, Number };
+  SmallPtrSet<const Value *, 16> confinedAddresses, numericPointers;
+
+  static const Function *workerAt(const CallInst &c) {
+    const Function *f = ir::calledFunction(c);
+    if (!f || !f->isDeclaration() || f->getName() != "pthread_create" || c.arg_size() != 4)
+      return nullptr;
+    return dyn_cast<Function>(c.getArgOperand(2));
+  }
+
+  bool confined(const Value *root, Flow flow) {
+    auto &proved = flow == Flow::Local ? confinedAddresses : numericPointers;
+    SmallPtrSet<const Value *, 16> seen;
+    SmallVector<const Value *, 16> work;
+    auto push = [&](const Value *v) {
+      // Null has no address to follow and may be shared by unrelated uses.
+      if (!isa<ConstantPointerNull>(v) && !proved.contains(v) && seen.insert(v).second)
+        work.push_back(v);
+    };
+    push(root);
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (!v->getType()->isPointerTy())
+        return false;
+      // Every source of a numeric handle must itself be a number. For
+      // TLS we start at the object and check only its uses: record checks
+      // every other possible target of a merged pointer independently.
+      if (auto *arg = dyn_cast<Argument>(v)) {
+        const Function *f = arg->getParent();
+        if (f == &entry || f->use_empty())
+          return false;
+        for (const Use &u : f->uses()) {
+          auto *c = dyn_cast<CallInst>(u.getUser());
+          if (!c)
+            return false;
+          if (c->isCallee(&u) && arg->getArgNo() < c->arg_size()) {
+            if (flow == Flow::Number)
+              push(c->getArgOperand(arg->getArgNo()));
+          } else if (flow == Flow::Number && workerAt(*c) == f &&
+                     &u == &c->getArgOperandUse(2) && f->arg_size() == 1) {
+            push(c->getArgOperand(3));
+          } else
+            return false;
+        }
+      } else if (flow == Flow::Number) {
+        if (auto *phi = dyn_cast<PHINode>(v)) {
+          for (Value *in : phi->incoming_values())
+            push(in);
+        } else if (auto *sel = dyn_cast<SelectInst>(v)) {
+          push(sel->getTrueValue());
+          push(sel->getFalseValue());
+        } else if (auto *c = dyn_cast<CallInst>(v)) {
+          const Function *f = ir::calledFunction(*c);
+          if (!f || ir::hasLibrarySemantics(*f) || !f->getReturnType()->isPointerTy())
+            return false;
+          for (const BasicBlock &bb : *f)
+            if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+              push(ret->getReturnValue());
+        } else if (Operator::getOpcode(v) != Instruction::IntToPtr)
+          return false;
+      }
+      for (const Use &u : v->uses()) {
+        const User *user = u.getUser();
+        if (isa<PHINode, SelectInst>(user) || (flow == Flow::Local && isa<GEPOperator>(user))) {
+          push(user);
+        } else if (auto *c = dyn_cast<CallInst>(user)) {
+          if (!c->isArgOperand(&u))
+            return false;
+          unsigned i = c->getArgOperandNo(&u);
+          const Function *f = ir::calledFunction(*c);
+          if (flow == Flow::Number && i == 3 && f && f->isDeclaration()) {
+            f = workerAt(*c);
+            i = 0;
+          }
+          if (!f || ir::hasLibrarySemantics(*f) || i >= f->arg_size())
+            return false;
+          push(f->getArg(i));
+        } else if (auto *ret = dyn_cast<ReturnInst>(user)) {
+          const Function *f = ret->getFunction();
+          if (f == &entry || f->use_empty())
+            return false;
+          for (const Use &caller : f->uses()) {
+            auto *c = dyn_cast<CallInst>(caller.getUser());
+            if (!c || !c->isCallee(&caller))
+              return false;
+            push(c);
+          }
+        } else if (flow == Flow::Number) {
+          if (!isa<PtrToIntInst>(user))
+            return false;
+        } else if (!isa<LoadInst>(user) &&
+                   !(isa<StoreInst>(user) && u.getOperandNo() == StoreInst::getPointerOperandIndex()) &&
+                   !(isa<AtomicRMWInst, AtomicCmpXchgInst>(user) && u.getOperandNo() == 0))
+          return false;
+      }
+    }
+    proved.insert(seen.begin(), seen.end());
+    return true;
+  }
+
   // Record an access to every object ptr may point to. When ptr has a single
   // known base object at a constant in-bounds offset, keep the exact byte
   // range; otherwise cover the whole object conservatively.
@@ -278,13 +381,18 @@ class Proof {
     }
     auto &known = places(ptr);
     for (const Value *obj : res.objects) {
+      if (auto *g = dyn_cast<GlobalVariable>(obj); g && g->isThreadLocal()) {
+        if (!g->hasInitializer() || g->isExternallyInitialized() || !confined(g, Flow::Local))
+          return false;
+        continue;
+      }
       // A strided range serves only when nothing exact is known.
       if (width && constBase != obj && known && !isa<CallBase>(obj)) {
         std::vector<Place> here;
         copy_if(*known, std::back_inserter(here), [&](const Place &p) { return p.object == obj; });
         if (!here.empty() && all_of(here, [&](const Place &p) { return p.stride >= *width; })) {
           if (auto *g = dyn_cast<GlobalVariable>(obj);
-              g && (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized()))
+              g && (!g->hasInitializer() || g->isExternallyInitialized()))
             return false;
           if (auto *local = dyn_cast<AllocaInst>(obj); local && !local->isStaticAlloca())
             return false;
@@ -295,7 +403,7 @@ class Proof {
         }
       }
       if (auto *g = dyn_cast<GlobalVariable>(obj)) {
-        if (!g->hasInitializer() || g->isThreadLocal() || g->isExternallyInitialized())
+        if (!g->hasInitializer() || g->isExternallyInitialized())
           return false;
         uint64_t begin = 0, end = WholeObjectEnd;
         if (width && constBase == g) {
@@ -658,7 +766,13 @@ class Proof {
         } else if (auto *c = dyn_cast<CallInst>(&i)) {
           if (!call(*c, spawn, outer, state))
             return std::nullopt;
-        } else if (isa<CallBase, PtrToIntInst, IntToPtrInst>(i) || i.mayReadOrWriteMemory()) {
+        } else if (auto *cast = dyn_cast<IntToPtrInst>(&i)) {
+          if (!confined(cast, Flow::Number))
+            return std::nullopt;
+        } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+          if (!confined(cast->getPointerOperand(), Flow::Number))
+            return std::nullopt;
+        } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
           return std::nullopt;
         }
       }
