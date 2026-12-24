@@ -17,4 +17,12 @@ stays when anything outside a panic body refers to it. A pointer to a panic
 function still names that function. Only names with Rust's mangling count, so C
 programs are not affected.
 
+## Gain
+
+Of 27 harnesses sampled from the Rust standard library, 7 pass with the change
+and 5 without. The two new ones, `check_align_of_val_raw_dangling_u64` and
+`checked_f32_to_int_unchecked_i64`, ran for 120 s before and now take 3 s and
+2 s. Two that already passed go from 17 s to 2 s: `widening_mul_u32_large` has
+53 objects instead of 290 and `check_align_of_val_slice_i64` 54 objects instead of 289.
+
 Follow-up issues: none
