@@ -136,14 +136,120 @@ Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) 
   return results.lookup(value.id());
 }
 
-// Both the live step and a saved base visit test the same modular sum.
-// The latter validates widths before using the recorded terms.
 Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) {
   if (c.modulus)
     sum = t.urem(sum, t.bv(*c.modulus));
   Term in = t.boolean(false);
   for (const ConstantRange &r : c.allowed)
     in = t.lor(in, candidateInRange(t, sum, r));
+  return in;
+}
+
+// Whether a linear candidate (terms, allowed, modulus, ifSignedLE) holds for
+// the values input gives. The live step, which checks and then assumes the
+// claim, and the screens on recorded visits share it, so that they state the
+// same claim. Null where input has no value or one of another width.
+Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
+                          function_ref<Term(const Value *)> input) {
+  SmallVector<std::pair<Term, APInt>, 4> terms;
+  unsigned w = c.allowed[0].getBitWidth();
+  APInt constantSum(w, 0);
+  const bool wide = c.terms.size() > terms.capacity();
+  DenseMap<const void *, unsigned> positions;
+  for (const auto &[v, coefficient] : c.terms) {
+    Term x = input(v);
+    if (!x || coefficient.getBitWidth() != w || (!x.isBV() && !x.isBool()) ||
+        (x.width() != w && (!c.zeroExtendTerms || x.width() > w)))
+      return {};
+    if (x.isBool())
+      x = t.ite(x, t.bv(1, w), t.bv(0, w));
+    else if (x.width() < w)
+      x = t.zext(x, w - x.width());
+    if (const APInt *k = t.constant(x)) {
+      constantSum += coefficient * (*k);
+      continue;
+    }
+    if (wide) {
+      auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
+      if (!inserted) {
+        terms[it->second].second += coefficient;
+        continue;
+      }
+    } else {
+      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+      if (it != terms.end()) {
+        it->second += coefficient;
+        continue;
+      }
+    }
+    terms.emplace_back(x, coefficient);
+  }
+  llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
+  Term in = t.boolean(false);
+  if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+    // Cancel the common update before moving terms to opposite sides of
+    // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
+    // modulo 2^w, even when k is its own negative.
+    if (terms.size() <= 4) {
+      for (size_t i = 0; i < terms.size(); ++i)
+        for (size_t j = i + 1; j < terms.size(); ++j)
+          if (terms[i].second == -terms[j].second)
+            t.cancelConditional(terms[i].first, terms[j].first);
+    } else {
+      // Cancellation mutates operands. Preserve the original pair order,
+      // including coefficients that are their own modular negatives.
+      DenseMap<APInt, SmallVector<unsigned, 2>> partners;
+      for (unsigned i = 0; i < terms.size(); ++i)
+        partners[terms[i].second].push_back(i);
+      for (unsigned i = 0; i < terms.size(); ++i) {
+        auto it = partners.find(-terms[i].second);
+        if (it == partners.end()) continue;
+        const auto &indices = it->second;
+        for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
+          t.cancelConditional(terms[i].first, terms[*j].first);
+      }
+    }
+    APInt rhsConst = c.allowed[0].getLower() - constantSum;
+    auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
+    if (terms.empty()) {
+      in = t.boolean(rhsConst.isZero());
+    } else if (terms.size() == 1 && isUnit(terms[0].second)) {
+      APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
+      in = t.eq(terms[0].first, t.bv(val));
+    } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
+               terms[0].second == -terms[1].second) {
+      in = t.eq(terms[0].first, terms[1].first);
+    } else {
+      // Move negative coefficients to the right in the same bit-vector
+      // width. Negation is modular even for the minimum signed coefficient.
+      Term left, right;
+      if (!rhsConst.isZero())
+        right = t.bv(rhsConst);
+      for (const auto &[x, coeff] : terms) {
+        bool negative = coeff.isNegative();
+        APInt magnitude = negative ? -coeff : coeff;
+        Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
+        Term &side = negative ? right : left;
+        side = side ? t.add(side, term) : term;
+      }
+      in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
+    }
+  } else {
+    Term sum;
+    for (const auto &[x, coeff] : terms) {
+      Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+      sum = sum ? t.add(sum, term) : term;
+    }
+    if (!constantSum.isZero() || !sum)
+      sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
+    in = candidateAllowed(t, c, sum);
+  }
+  if (c.ifSignedLE) {
+    Term low = input(c.ifSignedLE->first), high = input(c.ifSignedLE->second);
+    if (!low || !high || !low.isBV() || !high.isBV() || low.width() != w || high.width() != w)
+      return {};
+    in = t.lor(t.lnot(t.sle(low, high)), in);
+  }
   return in;
 }
 
@@ -7545,98 +7651,9 @@ private:
       Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
       return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
     }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    const bool wide = c.terms.size() > terms.capacity();
-    DenseMap<const void *, unsigned> positions;
-    for (const auto &[v, coefficient] : c.terms) {
-      Term x = input(v);
-      if (c.zeroExtendTerms)
-        x = enc.resize(x, w, false);
-      if (coefficient.getBitWidth() == 1) // a boolean term
-        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
-      if (const APInt *k = t.constant(x)) {
-        constantSum += coefficient * (*k);
-        continue;
-      }
-      if (wide) {
-        auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
-        if (!inserted) {
-          terms[it->second].second += coefficient;
-          continue;
-        }
-      } else {
-        auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
-        if (it != terms.end()) {
-          it->second += coefficient;
-          continue;
-        }
-      }
-      terms.emplace_back(x, coefficient);
-    }
-    llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
-    Term in = t.boolean(false);
-    if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
-      // Cancel the common update before moving terms to opposite sides of
-      // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
-      // modulo 2^w, even when k is its own negative.
-      if (terms.size() <= 4) {
-        for (size_t i = 0; i < terms.size(); ++i)
-          for (size_t j = i + 1; j < terms.size(); ++j)
-            if (terms[i].second == -terms[j].second)
-              t.cancelConditional(terms[i].first, terms[j].first);
-      } else {
-        // Cancellation mutates operands. Preserve the original pair order,
-        // including coefficients that are their own modular negatives.
-        DenseMap<APInt, SmallVector<unsigned, 2>> partners;
-        for (unsigned i = 0; i < terms.size(); ++i)
-          partners[terms[i].second].push_back(i);
-        for (unsigned i = 0; i < terms.size(); ++i) {
-          auto it = partners.find(-terms[i].second);
-          if (it == partners.end()) continue;
-          const auto &indices = it->second;
-          for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
-            t.cancelConditional(terms[i].first, terms[*j].first);
-        }
-      }
-      APInt rhsConst = c.allowed[0].getLower() - constantSum;
-      auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
-      if (terms.empty()) {
-        in = t.boolean(rhsConst.isZero());
-      } else if (terms.size() == 1 && isUnit(terms[0].second)) {
-        APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
-        in = t.eq(terms[0].first, t.bv(val));
-      } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
-                 terms[0].second == -terms[1].second) {
-        in = t.eq(terms[0].first, terms[1].first);
-      } else {
-        // Move negative coefficients to the right in the same bit-vector
-        // width. Negation is modular even for the minimum signed coefficient.
-        Term left, right;
-        if (!rhsConst.isZero())
-          right = t.bv(rhsConst);
-        for (const auto &[x, coeff] : terms) {
-          bool negative = coeff.isNegative();
-          APInt magnitude = negative ? -coeff : coeff;
-          Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
-          Term &side = negative ? right : left;
-          side = side ? t.add(side, term) : term;
-        }
-        in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
-      }
-    } else {
-      Term sum;
-      for (const auto &[x, coeff] : terms) {
-        Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
-        sum = sum ? t.add(sum, term) : term;
-      }
-      if (!constantSum.isZero() || !sum)
-        sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
-      in = candidateAllowed(t, c, sum);
-    }
-    if (c.ifSignedLE)
-      in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
+    // Evaluable has checked every width and named only values input knows.
+    Term in = linearCandidateHolds(t, c, input);
+    assert(in && "an evaluable linear candidate");
     return in;
   }
 
@@ -19488,30 +19505,22 @@ Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &t) {
-  if (c.allowed.empty() || c.ifSignedLE)
+  if (c.allowed.empty())
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
-  auto sum = t.bv(0, width);
-  for (const auto &[value, coefficient] : c.terms) {
-    encode::Term x;
-    if (auto *constant = dyn_cast<ConstantInt>(value))
-      x = t.bv(constant->getValue());
-    else if (auto it = visit.values.find(value); it != visit.values.end())
-      x = it->second;
-    if (!x || coefficient.getBitWidth() != width || (!x.isBV() && !x.isBool()) ||
-        (x.width() != width && (!c.zeroExtendTerms || x.width() > width)))
-      return std::nullopt;
-    if (x.isBool())
-      x = t.ite(x, t.bv(1, width), t.bv(0, width));
-    else if (c.zeroExtendTerms && x.width() < width)
-      x = t.zext(x, width - x.width());
-    sum = t.add(sum, t.mul(t.bv(coefficient), x));
-  }
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
   if (any_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() != width; }))
     return std::nullopt;
-  return t.land(visit.guard, t.lnot(candidateAllowed(t, c, sum)));
+  auto in = linearCandidateHolds(t, c, [&](const Value *v) -> encode::Term {
+    if (auto *constant = dyn_cast<ConstantInt>(v))
+      return t.bv(constant->getValue());
+    auto it = visit.values.find(v);
+    return it == visit.values.end() ? encode::Term{} : it->second;
+  });
+  if (!in)
+    return std::nullopt;
+  return t.land(visit.guard, t.lnot(in));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
