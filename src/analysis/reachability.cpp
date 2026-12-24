@@ -391,6 +391,13 @@ static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&c
           unknownTargets.push_back(call);
         continue;
       }
+      // va_start and va_copy write the va_list they are given, and nothing
+      // else; va_end and a prefetch write nothing. A list is not a global
+      // whose uses are all direct loads and stores, so every tracked value
+      // survives them. Values read from the list stay unknown.
+      if (is_contained({Intrinsic::vastart, Intrinsic::vacopy, Intrinsic::vaend,
+                        Intrinsic::prefetch}, f->getIntrinsicID()))
+        continue;
       // The walker stops the path at a trap. Following its continuation
       // as well only adds possible targets.
       if (!writesNothing(name, call->arg_size()) && !isa<MemIntrinsic>(call) &&
