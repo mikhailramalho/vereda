@@ -4126,11 +4126,14 @@ void Memory::collectCandidates(ArrayRef<Term> roots, bool integers, bool arrayRo
     llvm::sort(below.ids);
     below.ids.erase(std::unique(below.ids.begin(), below.ids.end()), below.ids.end());
   };
-  // Successive bytes often read the same source arrays at different
-  // indices. Walk their union with one visited set and reuse it only for
-  // that same group. An individual source must never inherit a sibling's
-  // targets or exposed-object fallback.
-  if (group && pending.size() > 1) {
+  // A scalar choice can read several arrays sharing the same history.
+  // Visit their union once. Only the scalar (or the exact group of
+  // sources across successive bytes) may cache that union.
+  if (pending.size() > 1) {
+    if (!group) {
+      collectCandidates(pending, integers, true, result);
+      return;
+    }
     if (group->arrays != pending) {
       group->arrays = std::move(pending);
       group->targets = {};
@@ -4141,18 +4144,17 @@ void Memory::collectCandidates(ArrayRef<Term> roots, bool integers, bool arrayRo
     return;
   }
   auto &memo = arrayCandidates[integers];
-  for (Term e : pending) {
-    auto cached = memo.find(e.id());
-    if (cached == memo.end()) {
-      if (memo.size() >= CandidateCacheSize)
-        memo.clear();
-      auto below = std::make_shared<CandidateSet>();
-      summarize(e, *below);
-      cached = memo.try_emplace(e.id(), std::move(below)).first;
-    }
-    result.ids.append(cached->second->ids);
-    result.fromMemory |= cached->second->fromMemory;
+  Term e = pending.front();
+  auto cached = memo.find(e.id());
+  if (cached == memo.end()) {
+    if (memo.size() >= CandidateCacheSize)
+      memo.clear();
+    auto below = std::make_shared<CandidateSet>();
+    summarize(e, *below);
+    cached = memo.try_emplace(e.id(), std::move(below)).first;
   }
+  result.ids.append(cached->second->ids);
+  result.fromMemory |= cached->second->fromMemory;
 }
 
 llvm::SmallVector<uint64_t, 4> Memory::candidates(Term p, bool integers, bool *read,

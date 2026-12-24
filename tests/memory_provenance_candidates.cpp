@@ -31,6 +31,37 @@ int main() {
     assert(mem.mayPointInto(t.select(before, index), 8));
   }
 
+  // Scalar lookups have no byte group. Sharing a walk must neither drop
+  // a sibling's private target nor leak unknown memory into the other arm.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto allocate = [&](bool exposed) {
+      return mem.object(mem.allocate(t.bv(16, bits), 8, t.boolean(true), exposed));
+    };
+    Term x = allocate(false), y = allocate(false), z = allocate(false), other = allocate(true);
+    auto sort = (*solver)->mkBVSort(bits);
+    Term i = t.symbol("i", sort), j = t.symbol("j", sort);
+    Term guard = t.symbol("guard", (*solver)->mkBoolSort());
+    Term shared = t.store(t.constArray(sort, x), t.bv(0, bits), y);
+    Term left = t.select(t.store(shared, j, z), i);
+    Term unknown = t.symbol("unknown", (*solver)->mkArraySort(sort, (*solver)->mkBVSort(32)));
+    Term right = t.select(t.store(unknown, i, t.select(shared, j)), j);
+    Term both = t.ite(guard, left, right);
+    auto reaches = [&](Term p, Term target) {
+      return mem.mayPointInto(p, t.constant(target)->getZExtValue());
+    };
+    for (Term target : {x, y, z, other})
+      assert(reaches(both, target));
+    assert(!reaches(left, other));
+    assert(!reaches(right, z));
+    assert(reaches(right, other));
+    assert(reaches(left, z));
+  }
+
   // A shared array can be reached through different stored reads. Each
   // destination also has a private target which must stay out of the other
   // destination and out of the cached source.
