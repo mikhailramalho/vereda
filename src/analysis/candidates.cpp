@@ -1431,20 +1431,45 @@ static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
       }
     }
   };
+  bool hasPointerPhi = false;
   for (const PHINode &phi : header->phis())
     if (phi.getType()->isPointerTy() && !phi.getType()->getPointerAddressSpace()) {
-      cells.insert(&phi);
+      hasPointerPhi = true;
+      SmallSetVector<const Value *, 4> stable;
+      bool heap = false;
       for (auto [base, off] : graph.hints(&phi)) {
-        if (!base)
+        if (!base) {
           values.insert(ConstantPointerNull::get(cast<PointerType>(phi.getType())));
-        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !off &&
-                 g->getType() == phi.getType())
-          values.insert(g);
+          continue;
+        }
+        if (off || base->getType() != phi.getType())
+          continue;
+        if (isa<GlobalVariable>(base)) {
+          values.insert(base);
+          stable.insert(base);
+        } else if (auto *call = dyn_cast<CallInst>(base);
+                   call && call->getFunction() == header->getParent() &&
+                   !loop.contains(call) && dt.dominates(call, header)) {
+          stable.insert(call);
+          heap = true;
+        }
       }
+      // Propose equality to actual pre-loop SSA results, which already
+      // include allocation failure. Never substitute a site for all its
+      // generations or infer liveness. An independent null or any other
+      // missing alternative can refute initiation or preservation.
+      if (heap) {
+        Candidate c{header, {}, {}};
+        c.pointer = &phi;
+        c.addresses =
+            std::make_shared<std::vector<const Value *>>(stable.begin(), stable.end());
+        out.push_back(std::move(c));
+      } else
+        cells.insert(&phi);
       for (const Value *v : phi.incoming_values())
         addressesOf(v);
     }
-  if (cells.empty())
+  if (!hasPointerPhi)
     return;
   const DataLayout &dl = header->getDataLayout();
   for (const StoreInst *s : initializers) {
