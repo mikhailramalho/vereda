@@ -9124,6 +9124,13 @@ private:
             uncheckedCandidates(l);
             return;
           }
+          if (opts.continuation && canFold && sameInputs && pathCuts == cutsAtEntry &&
+              bounded && !progress.cycles && i >= unwind && !opts.continuation->inputs.empty()) {
+            if (progress.alternatives || l->getParentLoop())
+              opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
+            if (l->getParentLoop())
+              opts.continuation->nested.insert(header);
+          }
           if (BasicBlock *body = incremental ? testedBody(l) : nullptr) {
             // Save the state before the header: a deeper bound replays it
             // from the same memory and bindings. At this bound its exit paths
@@ -9157,10 +9164,6 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
-          if (opts.continuation && canFold && progress.alternatives && sameInputs &&
-              pathCuts == cutsAtEntry && bounded &&
-              !progress.cycles && i >= unwind && !opts.continuation->inputs.empty())
-            opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
           uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max

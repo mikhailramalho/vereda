@@ -260,6 +260,7 @@ struct Options {
     };
     std::vector<Input> inputs;
     std::map<const llvm::BasicBlock *, size_t> cuts;
+    std::set<const llvm::BasicBlock *> nested;
   };
   Continuation *continuation = nullptr;
   bool traceFloatInputs = false; // Replay an abstract model even without a witness request.
