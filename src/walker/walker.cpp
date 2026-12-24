@@ -60,13 +60,17 @@ using vereda::Unsupported;
 namespace vereda::walker {
 
 Constant *InputProbe::next(CallBase &call) {
-  if (auto *path = std::get_if<Closure>(&policy)) {
-    if (path->inputs.empty() || path->inputs.front().first != &call)
+  auto consume = [&](ArrayRef<Input> &inputs) {
+    if (inputs.empty() || inputs.front().first != &call)
       throw Unsupported("input replay left its proposed path");
-    auto *value = path->inputs.front().second;
-    path->inputs = path->inputs.drop_front();
+    auto *value = inputs.front().second;
+    inputs = inputs.drop_front();
     return value;
-  }
+  };
+  if (auto *path = std::get_if<Closure>(&policy))
+    return consume(path->inputs);
+  if (auto *cut = std::get_if<Continuation>(&policy))
+    return cut->inputs ? consume(*cut->inputs) : nullptr;
   if (auto *leak = std::get_if<Leak>(&policy)) {
     // Fix only the first occurrence of this site, leaving other calls
     // (including stand-ins for uninitialised memory) symbolic.
@@ -4320,6 +4324,8 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
+    // The first base invocation owns the scratch list of potential inputs.
+    auto clearContinuation = llvm::scope_exit([&] { opts.continuation = nullptr; });
     // An intervening induction step may have edited either candidate list.
     candidateHeaders.clear();
     innerHeaders.clear();
@@ -8948,7 +8954,7 @@ private:
         uint64_t ownInstructions = frame.unrolled[l].instructions;
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
         // Record independent work before this loop adds its own exits.
-        if (incremental && !opts.induction && !threads)
+        if (opts.continuation)
           frame.unrolled[l].alternatives = cutsAtEntry || pendingAlternative(frame, header) ||
               llvm::any_of(callStack, [&](const Caller &c) {
                 return pendingAlternative(c.frame, c.state.call->getParent());
@@ -9070,11 +9076,14 @@ private:
         const bool steady = !closed && openClaims == progress.claimsBefore;
         const bool metered = canFold && growth && !progress.cycles &&
                              (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty());
+        // Only the independently replayed cut may spend this prefix.
+        auto *cut = opts.inputProbe ? opts.inputProbe->continuation() : nullptr;
+        const bool replay = cut && cut->header == header;
         const bool prefix = bounded && (
             (exact && knownBackedges - i < prefixBudget) ||
             (canFold && steady && reached == progress.entered &&
              (!threads || !progress.symbolicControl)) ||
-            (metered && progress.alternatives && sameInputs && pathCuts == cutsAtEntry));
+            (metered && replay && sameInputs && pathCuts == cutsAtEntry));
         const bool extend = prefix || (growth && exact) ||
                             (metered && steady && !progress.symbolicExit && !progress.symbolicControl);
         if (unwind && i >= unwind && extend && !guarded) {
@@ -9148,6 +9157,10 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
+          if (opts.continuation && canFold && progress.alternatives && sameInputs &&
+              pathCuts == cutsAtEntry && bounded &&
+              !progress.cycles && i >= unwind && !opts.continuation->inputs.empty())
+            opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
           uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
@@ -14855,6 +14868,9 @@ private:
       if (summary && summary->filtered && c.getType()->isIntegerTy() &&
           !c.getType()->isIntegerTy(1) && c.getType()->getIntegerBitWidth() <= 64)
         summary->inputs.push_back(v);
+      if (opts.continuation && c.getType()->isIntegerTy())
+        if (auto *call = dyn_cast<CallInst>(&c))
+          opts.continuation->inputs.push_back({call, guard, v});
       // Outside loops the entry activation visits a site at most once.
       if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
           !c.getMetadata("vereda.uninitialised") &&
