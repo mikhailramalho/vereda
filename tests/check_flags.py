@@ -83,8 +83,11 @@ with tempfile.TemporaryDirectory() as directory:
             (["--property", "unreach-call", "--ub-shift-check"], "reach-error, unwinding-assertions"),
             (["--property", "valid-free"], "unwinding-assertions, valid-free"),
             (["--property-file", str(overflow)], "unwinding-assertions, shift, signed-overflow"),
-            # The property only selects failures; check flags add checks.
-            (["--property", "no-overflow"], "unwinding-assertions"),
+            (["--property", "no-overflow"], "unwinding-assertions, shift, signed-overflow"),
+            (["--property=no-overflow", "--ub-signed-overflow-check=false"],
+             "unwinding-assertions"),
+            (["--property=no-overflow", "--overflow-check"],
+             "unwinding-assertions, signed-overflow, unsigned-overflow"),
             (["--property", "termination"], "unwinding-assertions"),
             # An error label counts where the walker counts it.
             (["--error-label", "ERROR"],
@@ -102,6 +105,30 @@ with tempfile.TemporaryDirectory() as directory:
           0, "[INFO] Checks: none\n")
     source.write_text("#include <assert.h>\nint main(void) { assert(0); }\n")
     check(command + [str(source), "--ub-pointer-check=false"], 1, "__assert_fail")
+
+    # Direct C property selection must request instrumentation from clang.
+    # The wrapper appends its own explicit checks after any caller overrides.
+    source.write_text("extern int __VERIFIER_nondet_int(void);\n"
+                      "int main(void) { int x = __VERIFIER_nondet_int(); "
+                      "int y = x + 1; return y != 0; }\n")
+    shift_input = tmp / "shift.i"
+    shift_input.write_text("extern int __VERIFIER_nondet_int(void);\n"
+                           "int main(void) { return 1 << __VERIFIER_nondet_int(); }\n")
+    for arch in ("-m32", "-m64"):
+        add_cmd = command + [arch, str(source), "--property", "no-overflow"]
+        shift_cmd = command + [arch, str(shift_input), "--property=no-overflow"]
+        check(add_cmd, 1, "FALSE_OVERFLOW")
+        check(shift_cmd, 1, "FALSE_OVERFLOW")
+        check(add_cmd + ["--ub-shift-check"], 0, "VERIFICATION SUCCESSFUL")
+        check(shift_cmd + ["--ub-signed-overflow-check"], 0, "VERIFICATION SUCCESSFUL")
+        check(command + [arch, str(source), "--property-file", str(overflow),
+                         "--ub-signed-overflow-check=false"], 1, "FALSE_OVERFLOW")
+    check(command + [str(ir), "--property=no-overflow"], 0, "VERIFICATION SUCCESSFUL")
+    source.write_text("extern unsigned __VERIFIER_nondet_uint(void);\n"
+                      "int main(void) { return __VERIFIER_nondet_uint() + 1u; }\n")
+    unsigned_cmd = command + [str(source), "--property=no-overflow"]
+    check(unsigned_cmd, 0, "VERIFICATION SUCCESSFUL")
+    check(unsigned_cmd + ["--unsigned-overflow-check"], 1, "FALSE_OVERFLOW")
 
     # Run directly on IR whose sanitizer traps clang compiled in, without
     # vereda's --sanitized, the binary lists them too; with it, both.
