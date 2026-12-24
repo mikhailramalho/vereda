@@ -599,7 +599,12 @@ static void checkUnusedLoads(Module &m, bool all) {
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
       auto *l = dyn_cast<LoadInst>(&i);
-      if (!l || !(all || l->use_empty()) || !l->isSimple() ||
+      if (!l || !(all || l->use_empty()) || !l->isSimple())
+        continue;
+      // LLVM takes a local to be alive wherever it is read: one whose life
+      // may have ended by then (keepExpiredLocals) keeps the check.
+      auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(l->getPointerOperand()));
+      if (!(local && local->getMetadata(AccessedAfterEnd)) &&
           isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
         continue;
       if (!check) {
@@ -683,17 +688,38 @@ static void keepExpiredLocals(Module &m) {
       // Through phis and selects too: data = c ? &a : 0; *data loads through
       // a phi until InstCombine folds a constant c (#770).
       SmallPtrSet<Instruction *, 8> accesses;
+      bool escapes = false;
       SmallPtrSet<Value *, 8> seen{a};
       SmallVector<Value *, 8> pointers{a};
+      // Where the address goes into memory, to a callee that may keep it,
+      // or anywhere else this search does not follow (a cast, a return, an
+      // aggregate), an access through a pointer read back later is one it
+      // does not see, and InstCombine may forward the stored address to
+      // that access and drop the store, after which nothing shows that the
+      // address ever left (#2633). Such a local counts as accessed after
+      // its end, unless each end is followed only by other markers and the
+      // function's return: nothing then runs between an end and the return,
+      // where the walker ends the locals of the call anyway.
       while (!pointers.empty())
-        for (User *u : pointers.pop_back_val()->users())
+        for (Use &use : pointers.pop_back_val()->uses()) {
+          User *u = use.getUser();
           if (isa<GetElementPtrInst, PHINode, SelectInst>(u)) {
             if (seen.insert(u).second)
               pointers.push_back(u);
-          } else if (auto *ui = dyn_cast<Instruction>(u);
-                   ui && (getLoadStorePointerOperand(ui) ||
-                          (isa<CallBase>(ui) && !cast<CallBase>(ui)->isLifetimeStartOrEnd())))
-            accesses.insert(ui); // a call may read or write through it too
+          } else if (auto *call = dyn_cast<CallBase>(u)) {
+            if (call->isLifetimeStartOrEnd())
+              continue;
+            accesses.insert(call); // a call may read or write through it too
+            escapes |= !call->isArgOperand(&use) ||
+                       capturesAnyProvenance(CaptureComponents(
+                           call->getCaptureInfo(call->getArgOperandNo(&use))));
+          } else if (isa<LoadInst, StoreInst>(u)) {
+            accesses.insert(cast<Instruction>(u));
+            escapes |= isa<StoreInst>(u) && use.getOperandNo() == 0;
+          } else if (!isa<ICmpInst>(u)) {
+            escapes = true;
+          }
+        }
       // a's markers and accesses, by block and in the block's order, so that
       // the analysis reads these and not every instruction of the function
       // once per local (#1234).
@@ -712,7 +738,15 @@ static void keepExpiredLocals(Module &m) {
       // that dies where the function returns ends the first at once, and
       // one that lives in a block scope ends the second at its start. A
       // block without events passes on what it gets.
-      bool accessed = false;
+      bool accessed = escapes && any_of(a->users(), [](User *u) {
+        auto *ii = dyn_cast<IntrinsicInst>(u);
+        if (!ii || ii->getIntrinsicID() != Intrinsic::lifetime_end)
+          return false;
+        Instruction *next = ii->getNextNode();
+        while (isa<LifetimeIntrinsic>(next))
+          next = next->getNextNode();
+        return !isa<ReturnInst>(next);
+      });
       auto ends = [](Instruction *e) -> std::optional<bool> {
         auto *ii = dyn_cast<IntrinsicInst>(e);
         if (!ii || !ii->isLifetimeStartOrEnd())
@@ -6438,6 +6472,51 @@ static Error runPipeline(Module &m, StringRef pipeline,
   return Error::success();
 }
 
+// Holds the locals keepExpiredLocals marked in memory, markers included,
+// across a late pass, as that function does across SROA and the first
+// InstCombine: once InstCombine has forwarded the address to its accesses
+// and a global that held it has become a local (promoteEntryGlobals), such
+// a local is only loaded and stored, and mem2reg would promote it; the
+// InstCombine that settles the overflow checks would erase a start and an
+// end with nothing between them. Either drops the expired-local check
+// (#2633). A zero-length deref check after the local and before each end
+// holds them, until releaseExpiredLocals.
+static SmallVector<WeakVH, 8> holdExpiredLocals(Module &m) {
+  SmallVector<WeakVH, 8> held;
+  auto hold = [&](Instruction *before, AllocaInst *a) {
+    IRBuilder<> b(before);
+    b.SetCurrentDebugLocation(DebugLoc());
+    held.push_back(b.CreateCall(derefCheckFunction(m),
+                                {a, b.getInt1(false), b.getInt64(0), b.getInt32(0)}));
+  };
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (Instruction &i : make_early_inc_range(f.getEntryBlock()))
+        if (auto *a = dyn_cast<AllocaInst>(&i); a && a->getMetadata(AccessedAfterEnd)) {
+          for (User *u : make_early_inc_range(a->users()))
+            if (auto *ii = dyn_cast<IntrinsicInst>(u);
+                ii && ii->getIntrinsicID() == Intrinsic::lifetime_end)
+              hold(ii, a);
+          hold(a->getNextNode(), a);
+        }
+  return held;
+}
+
+static void releaseExpiredLocals(Module &m, ArrayRef<WeakVH> held) {
+  for (const WeakVH &h : held)
+    if (auto *c = cast_or_null<CallInst>(h))
+      c->eraseFromParent();
+  if (Function *check = m.getFunction("__vereda_check_deref"); check && check->use_empty())
+    check->eraseFromParent();
+}
+
+static Error runLatePromotion(Module &m, StringRef pipeline) {
+  auto held = holdExpiredLocals(m);
+  Error e = runPipeline(m, pipeline);
+  releaseExpiredLocals(m, held);
+  return e;
+}
+
 // A register-only function has the same failure, divergence and return
 // value on identical inputs. Establish this bottom up, including every
 // callee. Vereda binds formals and instructions once per execution, but
@@ -6648,9 +6727,9 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
     return Error::success();
   // Restore the shape expected by LoopInfo, candidates and the walker;
   // no combining pass may discard the copied property checks.
-  if (Error e = runPipeline(*entry.getParent(),
-                            promote ? "function(mem2reg,loop-simplify,lcssa)"
-                                    : "function(loop-simplify,lcssa)"))
+  if (Error e = promote ? runLatePromotion(*entry.getParent(),
+                                           "function(mem2reg,loop-simplify,lcssa)")
+                        : runPipeline(*entry.getParent(), "function(loop-simplify,lcssa)"))
     return e;
   stripUBAssumptions(*entry.getParent());
   return Error::success();
@@ -8569,8 +8648,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   settleDerefChecks(*module);
   keepOverrunLocals(*module);
   if (derefCheck) {
-    checkUnusedLoads(*module, false);
     keepExpiredLocals(*module);
+    checkUnusedLoads(*module, false);
   }
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
@@ -8719,7 +8798,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       auto globals = keepWitnessLocals(*module, true);
       observations.append(globals.begin(), globals.end());
     }
-    if (Error e = runPipeline(*module, "function(mem2reg,loop-simplify,lcssa)"))
+    if (Error e = runLatePromotion(*module, "function(mem2reg,loop-simplify,lcssa)"))
       return std::move(e);
   }
   if (bits)
@@ -8875,7 +8954,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // bare unreachable blocks after the checked CFG cleanup, failing its audit.
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
+    auto held = holdExpiredLocals(*module);
     settleOverflowChecks(*module, library);
+    releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
     // restore exit snapshots before the walker can rebind those registers.
