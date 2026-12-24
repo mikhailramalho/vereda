@@ -67,4 +67,61 @@ three, base versus change wall times were 28.64 vs 27.43 s (bresenham),
 8.52 vs 8.02 s (cohencu) and 9.32 vs 8.61 s (cohendiv). Single-run
 control timings do not establish a speedup.
 
+## Following products through the expression DAG
+
+The first implementation looked only for a product at a comparison root
+or one addition or subtraction below it. This loses both arithmetic and
+control-flow equivalents. The revised product query walks the ring
+expression through sums, differences, products, constant left shifts
+and both value arms of a choice. It memoizes positive and negative
+answers on immutable nodes, independently of path facts. The query,
+coefficient collection, written-arm projection and pointwise array
+rewrite now share one iterative postorder traversal. The existing
+degree and term limits on polynomial expansion are unchanged.
+
+LLVM also turns equality of two left shifts into a zero test on a
+masked XOR. Comparing the low k bits of x and y is equivalent to
+checking that `2^(w-k) * (x-y)` vanishes at width w. Apply this scale
+to the coefficients of both goals and premises according to their
+respective widths. A truncated equality cannot prove equality of
+discarded bits. An extract starting above bit zero stays opaque.
+
+### Three-way comparison
+
+I repeated the 58-input experiment above on main c5f9599e9, the first
+PR revision f5f16597a and this revision. Each PR build solved 44 safe
+cases and found all 14 violations. Main solved 11 safe cases and all
+14 violations, with 33 timeouts. The median reported time on the 44
+safe cases was 26 ms on the first revision and 19.5 ms on this one.
+Both PR runs emitted 58 witness files. All three builds agreed on the
+12 nonlinear controls above when rerun with a local 50 s limit.
+
+For four additional 32-bit unsigned probes, I used the same wrapper
+with `--max-k-step 3` and a 10 s local measurement limit. Each loop
+updates `x = x*z + 1` and scales the other summands by the fresh input z.
+The comparison relates a running sum to the expressions below. The mixed,
+choice and low-bit probes are in `kinduction_scaled_polynomial.c`.
+The nested probe uses `x*y+a+b+c` and `sum = sum*z+y`.
+
+| Compared expression | Main | First PR | Revision |
+| --- | --- | --- | --- |
+| Three nested additions | Timeout | TRUE | TRUE |
+| Choice with loop-invariant selector | Timeout | Timeout | TRUE |
+| Left shift and two independent additions | Timeout | Timeout | TRUE |
+| Equality after both sides shift left by three bits | Timeout | Timeout | TRUE |
+
+All four new proofs finished by induction at bound 1. Adding one to
+the running sum update gave FALSE on all four probes on all builds.
+
+I ran the first test command of each unrelated fixture with tests/run.py
+on all three binaries side by side. Wall times in seconds are single
+observations under load. The verdicts agreed in every row.
+
+| Test | Main | First PR | Revision |
+| --- | ---: | ---: | ---: |
+| esbmc/32_floppy | 42.73 | 41.37 | 41.53 |
+| esbmc-unix2/27_exStbFb | 1.27 | 1.27 | 1.12 |
+| esbmc/github_939 | 3.63 | 3.28 | 3.63 |
+| vereda/return_address | 6.34 | 6.09 | 6.80 |
+
 Follow-up issues: none

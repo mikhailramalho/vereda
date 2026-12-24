@@ -126,6 +126,24 @@ int main() {
     assert(!u.polynomialEquality(premise, u.add(lhs, one), rhs));
     Term other = u.eq(z, one);
     assert(!u.polynomialEquality(u.lor(premise, other), lhs, rhs));
+    // Neither equality operand needs a product at its root. A shift is
+    // a ring scale but must never be inverted to recover discarded bits.
+    Term scaled = u.eq(u.shl(v, one), u.shl(u.mul(x, y), one));
+    Term sx = u.shl(lhs, one), sy = u.shl(rhs, one);
+    assert(u.polynomialEquality(scaled, sx, sy));
+    assert(!u.polynomialEquality(scaled, lhs, rhs));
+    auto low = [&](Term a, Term b) {
+      return u.zext(u.extract(u.bvxor(a, b), w - 2, 0), 1);
+    };
+    Term congruent = u.eq(low(v, u.mul(x, y)), zero);
+    assert(u.polynomialEquality(congruent, low(lhs, rhs), zero));
+    assert(!u.polynomialEquality(congruent, lhs, rhs));
+    assert(!u.polynomialEquality(congruent, low(u.add(lhs, one), rhs), zero));
+    assert(!u.polynomialEquality(premise, u.extract(lhs, w - 1, 1),
+                                 u.extract(u.add(rhs, one), w - 1, 1)));
+    Term choice = u.ite(other, sx, x);
+    assert(u.polynomialEquality(scaled, choice, u.ite(other, sy, x)));
+    assert(!u.polynomialEquality(scaled, choice, u.ite(other, sy, y)));
     Term join = u.lor(u.land(premise, other), u.land(premise, u.eq(z, zero)));
     assert(u.polynomialEquality(join, lhs, rhs));
     assert(u.polynomialEquality(u.boolean(true), u.mul(x, u.ite(other, y, z)),
