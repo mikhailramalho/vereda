@@ -9261,7 +9261,6 @@ private:
     unsigned bytes = 0;
     bool reverse = false;
     unsigned tail = 0;
-    bool opposing = false;
     // For each physical lane residue, periods back to its last replacement.
     // Residues with no replacement in their orbit have no entry.
     SmallVector<std::pair<unsigned, unsigned>, 4> replacements{};
@@ -9309,51 +9308,36 @@ private:
     unsigned wide = total.width();
     Term index = wide == n.width() ? n : t.zext(n, wide - n.width());
     Term stored = t.boolean(true);
-    Term iteration;
-    if (tile.opposing) {
-      // Count back from the last iteration. The two runs end
-      // at count-1 and count, so their distances to n modulo
-      // the address period identify the most recent writer.
-      Term count = t.lshr(total, t.bv(1, wide));
-      Term last = t.sub(count, t.bv(1, wide));
-      auto distance = [&](Term d) {
-        return t.zext(t.extract(d, periodBits - 1, 0), wide - periodBits);
-      };
-      Term l = distance(t.sub(last, index));
-      Term r = distance(t.sub(index, count));
-      iteration = t.sub(last, t.ite(t.ult(l, r), l, r));
-    } else {
-      // Last ordinal below total congruent to n modulo the
-      // number of cells in the pointer address space.
-      if (width + Log2_32_Ceil(tile.lanes) > periodBits) {
-        Term last = t.sub(total, t.bv(1, wide));
-        Term delta = t.sub(last, index);
-        index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
-                                   wide - periodBits));
-      }
-      if (tile.reverse)
-        index = t.sub(t.sub(total, t.bv(1, wide)), index);
-      if (tile.tail) {
-        Term last = t.sub(total, t.bv(tile.tail + 1, wide));
-        index = t.ite(t.ult(index, last), index, last);
-      }
-      if (!tile.replacements.empty()) {
-        // A copied cell keeps its incoming value unless a previous
-        // pass through the address space already replaced it.
-        Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
-        stored = t.boolean(false);
-        for (auto [slot, back] : tile.replacements) {
-          if (std::bit_width(back) + periodBits > wide)
-            continue;
-          Term delta = t.bv(APInt(wide, back).shl(periodBits));
-          Term match = t.eq(lane, t.bv(slot, wide));
-          stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
-          if (back)
-            index = t.ite(match, t.sub(last, delta), index);
-        }
-      }
-      iteration = t.udiv(index, t.bv(tile.lanes, wide));
+    // Last ordinal below total congruent to n modulo the
+    // number of cells in the pointer address space.
+    if (width + Log2_32_Ceil(tile.lanes) > periodBits) {
+      Term last = t.sub(total, t.bv(1, wide));
+      Term delta = t.sub(last, index);
+      index = t.sub(last, t.zext(t.extract(delta, periodBits - 1, 0),
+                                 wide - periodBits));
     }
+    if (tile.reverse)
+      index = t.sub(t.sub(total, t.bv(1, wide)), index);
+    if (tile.tail) {
+      Term last = t.sub(total, t.bv(tile.tail + 1, wide));
+      index = t.ite(t.ult(index, last), index, last);
+    }
+    if (!tile.replacements.empty()) {
+      // A copied cell keeps its incoming value unless a previous
+      // pass through the address space already replaced it.
+      Term last = index, lane = t.urem(last, t.bv(tile.lanes, wide));
+      stored = t.boolean(false);
+      for (auto [slot, back] : tile.replacements) {
+        if (std::bit_width(back) + periodBits > wide)
+          continue;
+        Term delta = t.bv(APInt(wide, back).shl(periodBits));
+        Term match = t.eq(lane, t.bv(slot, wide));
+        stored = t.lor(stored, t.land(match, t.lnot(t.ult(last, delta))));
+        if (back)
+          index = t.ite(match, t.sub(last, delta), index);
+      }
+    }
+    Term iteration = t.udiv(index, t.bv(tile.lanes, wide));
     iteration = t.extract(iteration, width - 1, 0);
     return {iteration, stored};
   }
@@ -9435,17 +9419,37 @@ private:
   // avoid an inverse and a separate address comparison for each lane.
   bool lowerAffine(ArrayRef<Source> sources, Streams &streams, Term k,
                    Term body, Term object, uint64_t bytes, WriterPlan &plan,
-                   ArrayRef<unsigned> order = {}) {
+                   ArrayRef<unsigned> order = {}, ArrayRef<Access> unassigned = {}) {
     SmallVector<Term, 4> touched(streams.size(), t.boolean(false)), replaced = touched;
-    Term bad = t.boolean(false);
-    for (auto [a, i] : sources) {
+    auto matches = [&](const Access &a, unsigned i) {
       const Stream &p = streams[i];
       Term delta = t.mul(p.distance, enc.resize(k, p.base.width(), false));
       Term off = p.reverse ? t.sub(p.base, delta) : t.add(p.base, delta);
-      bad = t.lor(bad, t.land(a->guard, t.lnot(t.eq(mem.offset(a->address), off))));
-      touched[i] = t.lor(touched[i], a->guard);
-      if (!plan.copies.contains(a->site))
-        replaced[i] = t.lor(replaced[i], a->guard);
+      return t.eq(mem.offset(a.address), off);
+    };
+    auto visit = [&](const Access &a, unsigned i, Term guard) {
+      touched[i] = t.lor(touched[i], guard);
+      if (!plan.copies.contains(a.site))
+        replaced[i] = t.lor(replaced[i], guard);
+    };
+    Term bad = t.boolean(false);
+    for (auto [a, i] : sources) {
+      bad = t.lor(bad, t.land(a->guard, t.lnot(matches(*a, i))));
+      visit(*a, i, a->guard);
+    }
+    // A changing assignment needs both directions of set inclusion.
+    // Every store must hit a stream, and each stream must be covered
+    // by actual stores, possibly different ones on different paths.
+    for (const Access &a : unassigned) {
+      if (!a.store)
+        continue;
+      Term any = t.boolean(false);
+      for (unsigned i = 0; i < streams.size(); ++i) {
+        Term hit = matches(a, i);
+        any = t.lor(any, hit);
+        visit(a, i, t.land(a.guard, hit));
+      }
+      bad = t.lor(bad, t.land(a.guard, t.lnot(any)));
     }
     for (unsigned i = 0; i < streams.size(); ++i) {
       Term all = t.isFalse(replaced[i]) ? touched[i] : replaced[i];
@@ -9502,6 +9506,57 @@ private:
       });
     }
     return candidates;
+  }
+
+  // Store instructions can exchange destinations. Sample the ordered
+  // offsets at iterations zero and one and pair by rank, independent of
+  // instruction order. Neither sample has to execute, and later offsets
+  // may cross or wrap. The final-writer check must still cover every
+  // actual replacement and touch under its own guard.
+  Streams rankedStreams(ArrayRef<Access> effects, Term k, Term body) {
+    if (llvm::count_if(effects, [](const Access &a) { return a.store; }) < 2)
+      return {};
+    auto sample = [&](unsigned iteration) {
+      SmallVector<Term, 4> offsets;
+      SmallPtrSet<const void *, 4> seen;
+      Term at = t.bv(iteration, k.width());
+      for (const Access &a : effects) {
+        if (!a.store || t.isFalse(t.substitute(a.guard, k, at)))
+          continue;
+        Term off = t.substitute(mem.offset(a.address), k, at);
+        if (seen.insert(off.id()).second)
+          offsets.push_back(off);
+      }
+      if (llvm::all_of(offsets, [&](Term x) { return t.constant(x); })) {
+        llvm::sort(offsets, [&](Term a, Term b) { return t.constant(a)->ult(*t.constant(b)); });
+      } else {
+        for (unsigned i = 1; i < offsets.size(); ++i)
+          for (unsigned j = i; j; --j) {
+            Term a = offsets[j - 1], b = offsets[j], swap = t.ult(b, a);
+            if (t.isFalse(swap))
+              break;
+            offsets[j - 1] = t.ite(swap, b, a);
+            offsets[j] = t.ite(swap, a, b);
+          }
+      }
+      return offsets;
+    };
+
+    auto first = sample(0), second = sample(1);
+    Streams streams;
+    for (auto [base, next] : llvm::zip(first, second)) {
+      // A short run or a wrapped address can leave a rank stationary
+      // even though the underlying stores advance. Use only moving
+      // samples to propose its stride.
+      Term moved = t.land(body, t.lnot(t.eq(base, next)));
+      auto delta = single(t.sub(next, base), moved, true);
+      if (!delta || !*delta)
+        continue;
+      APInt step(base.width(), *delta);
+      streams.push_back({base, t.bv(step.abs()), step.isNegative(),
+                         base.width() - step.countr_zero()});
+    }
+    return streams;
   }
 
   bool proveStreams(ArrayRef<Access> effects, Term k, Term trips, Term start,
@@ -9568,7 +9623,7 @@ private:
       if (it == proposed.end())
         proposed.push_back(stream);
     }
-    if (!replacement || proposed.empty())
+    if (!replacement)
       return false;
 
     SmallVector<unsigned, 4> order;
@@ -9593,7 +9648,7 @@ private:
       }
       missed = t.lor(missed, t.land(a->guard, t.lnot(covered)));
     }
-    if (!unreachable(missed)) {
+    if (proposed.empty() || !unreachable(missed)) {
       // It suffices to cover the final write to each cell. For every
       // enabled store, prove the selector can find a real write there
       // at or after k. Applied to the last such store this forces equality.
@@ -9626,16 +9681,23 @@ private:
         return unreachable(violation);
       };
       auto valid = [&](ArrayRef<Stream> candidates) {
-        return covers(candidates, written) &&
+        return !candidates.empty() && covers(candidates, written) &&
                (touched == written || covers(candidates, touched));
       };
       if (unresolved.empty() && order.empty() &&
           lowerAffine(sources, proposed, k, body, object, bytes, plan))
         return true;
+      Streams ranked = rankedStreams(effects, k, body);
+      if (!ranked.empty() && lowerAffine({}, ranked, k, body, object, bytes, plan,
+                                          denseOrder(ranked, bytes), effects))
+        return true;
       if (!valid(proposed)) {
         proposed = periodicCandidates(sources, proposed, k, trips);
-        if (!valid(proposed))
-          return false;
+        if (!valid(proposed)) {
+          if (!valid(ranked))
+            return false;
+          proposed = std::move(ranked);
+        }
       }
     }
     plan.streams = std::move(proposed);
@@ -9660,41 +9722,6 @@ private:
       last.replaces = t.lor(last.replaces, hit);
     }
     return last;
-  }
-
-  // A pair of runs from opposite ends covers [0, 2 * trips). Prove both
-  // writes for every iteration and exclude reads from the output. Even
-  // when offsets wrap, no iteration can observe a previous store.
-  bool proveOpposing(ArrayRef<Access> effects, Term guard, Term k, Term trips,
-                     Term start, uint64_t bytes, Tile &tile) {
-    unsigned bits = mem.pointerBits();
-    if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
-        bits > 64 || !mem.flatObject(start) ||
-        llvm::count_if(effects, [](const Access &a) { return a.store; }) < 2)
-      return false;
-    Term obj = mem.object(start);
-    Term n = enc.resize(k, bits, false);
-    Term count = enc.resize(trips, bits, false);
-    Term end = t.sub(t.add(count, count), t.bv(1, bits));
-    Term left = mem.ptr(obj, t.mul(n, t.bv(bytes, bits)));
-    Term right = mem.ptr(obj, t.mul(t.sub(end, n), t.bv(bytes, bits)));
-    Term low = t.boolean(false), high = low, bad = low;
-    for (const auto &a : effects) {
-      if (!a.store) {
-        bad = t.lor(bad, t.land(a.guard, t.eq(mem.object(a.address), obj)));
-        continue;
-      }
-      if (a.bytes != bytes)
-        return false;
-      Term l = t.eq(a.address, left), r = t.eq(a.address, right);
-      bad = t.lor(bad, t.land(a.guard, t.lnot(t.lor(l, r))));
-      low = t.lor(low, t.land(a.guard, l));
-      high = t.lor(high, t.land(a.guard, r));
-    }
-    if (!unreachable(t.lor(bad, t.land(guard, t.lnot(t.land(low, high))))))
-      return false;
-    tile = {2, mem.ptr(obj, t.bv(0, bits)), unsigned(bytes), false, 0, true};
-    return true;
   }
 
   // In traversal order iteration k must finish cell k. It can dirty later
@@ -10063,9 +10090,8 @@ private:
     start = outputs.front().start;
     if (outputs.size() == 1 && effects.size() > 1 && t.constant(lower)->isZero() &&
         sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
-        (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
-                       sum.descending, tile) ||
-         proveOpposing(effects, entry.guard, k, trips, start, sum.stride, tile))) {
+        proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
+                      sum.descending, tile)) {
       outputs.clear();
       return true;
     }
