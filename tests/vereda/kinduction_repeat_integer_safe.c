@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2 --folded-term-budget 0
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 2 --folded-term-budget 0
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT-NOT: (?s)(Inductive step k = 1 holds.*?){3}
