@@ -14,5 +14,5 @@ __attribute__((noinline)) static void save(void) {
 int main(void) {
   root.anchor = &anchor;
   save();
-  abort();
+  return 0;
 }

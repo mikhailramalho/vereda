@@ -639,5 +639,21 @@
     "replacement": "      if (false)\n        lemma = s.mkOr(",
     "test": "tests/vereda/chain_order_split_lemma.c",
     "baseline": "FAILED"
+  },
+  {
+    "name": "leak-word-in-block",
+    "file": "src/memory/memory.cpp",
+    "anchor": "Term cond = t.land(fits, in);",
+    "replacement": "Term cond = t.land(fits, from);",
+    "test": "tests/vereda/leak_integer_masked_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "leak-words-missed",
+    "file": "src/memory/memory.cpp",
+    "anchor": "missed.push_back({x, t.land(",
+    "replacement": "(void)std::pair<uint64_t, Term>({x, t.land(",
+    "test": "tests/vereda/leak_bytes_heap_fill_unknown.c",
+    "baseline": "UNKNOWN"
   }
 ]

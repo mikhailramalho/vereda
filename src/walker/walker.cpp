@@ -14,6 +14,7 @@
 #include "ir/debug.h"
 #include "ir/recurrent.h"
 #include "solver/solver.h"
+#include "ir/address_integers.h"
 #include "ir/sanitizer.h"
 #include "ir/source.h"
 #include "util/log.h"
@@ -214,7 +215,8 @@ struct ObservationFacts {
 } // namespace
 
 struct ModuleCache::Facts {
-  explicit Facts(const Module &m) : tlii(m.getTargetTriple()) {}
+  explicit Facts(const Module &m) : module(m), tlii(m.getTargetTriple()) {}
+  const Module &module;
   // Loops keeps a TargetLibraryInfo referring to this implementation.
   TargetLibraryInfoImpl tlii;
   std::optional<ObservationFacts> observation;
@@ -225,6 +227,9 @@ struct ModuleCache::Facts {
   DenseMap<const Value *, bool> exposes;
   DenseMap<const Value *, bool> capturedProvenance;
   std::unique_ptr<analysis::PointsTo> pointsTo;
+  // Integers that may hold a heap address: as found where the walk loaded
+  // them, and for every load that could read one.
+  std::optional<ir::AddressIntegers> addresses, anyAddresses;
 };
 
 ModuleCache::ModuleCache() = default;
@@ -4102,6 +4107,10 @@ public:
   // The arrivals already captured their roots and graph predicates. Build
   // one fixpoint after the walk, and replace it when the bound advances.
   void finishLeaks() {
+    if (!t.isFalse(mem.leakWordsMissed) &&
+        (opts.induction || encode::checked(s, s.checkSatAssuming({t.queryTerm(mem.leakWordsMissed)})) !=
+                               camada::CheckResult::UNSAT))
+      missed("a heap block of unknown size whose pointers cannot be listed at an exit");
     if (leakGuards.empty())
       return;
     // The deferred exit graph appears only positively in violation
@@ -5740,7 +5749,8 @@ private:
             continue;
           }
           if (auto *s = dyn_cast<StoreInst>(u)) {
-            if (s->getValueOperand() == p || containsPointer(s->getValueOperand()->getType())) {
+            if (s->getValueOperand() == p || containsPointer(s->getValueOperand()->getType()) ||
+                couldBeAddress(s->getValueOperand())) {
               noPointers[v] = false;
               ok = false;
               break;
@@ -5790,6 +5800,50 @@ private:
     return ok;
   }
 
+  // A float is its bits, which a union or memcpy may have taken from a pointer.
+  static bool carriesAddress(const Type *ty) {
+    return ty->isIntegerTy() || ty->isFloatingPointTy();
+  }
+
+  // Whether the leak check must know integer v, stored to memory, as a
+  // possible address (Memory::store).
+  bool mayBeAddress(const Value *v) {
+    if (!tracksLeaks() || threads || !carriesAddress(v->getType()))
+      return false;
+    return addresses().contains(v);
+  }
+
+  ir::AddressIntegers &addresses() {
+    if (!statics.addresses)
+      statics.addresses.emplace(statics.module);
+    return *statics.addresses;
+  }
+
+  // The same before the walk knows what any load reads, to choose storage
+  // that keeps each byte's provenance.
+  bool couldBeAddress(const Value *v) {
+    if (!tracksLeaks() || threads || !carriesAddress(v->getType()))
+      return false;
+    if (!statics.anyAddresses)
+      statics.anyAddresses.emplace(statics.module).addLoads(statics.module);
+    return statics.anyAddresses->contains(v);
+  }
+
+  bool holdsAddress(const memory::State &st, Term p, Type *ty) {
+    return tracksLeaks() && !threads && carriesAddress(ty) && !ty->isIntegerTy(1) &&
+           mem.anyHeap() && mem.mayHoldAddress(st, p, mem.layout().getTypeStoreSize(ty));
+  }
+
+  // The integer that i reads at p carries on an address the memory holds.
+  void readsAddress(const Instruction &i, const memory::State &st, Term p, Type *ty) {
+    // The provenance of the bytes may be known less well than what the
+    // module ever stores there.
+    if (isa<LoadInst>(i) && !couldBeAddress(&i))
+      return;
+    if (!i.use_empty() && !mayBeAddress(&i) && holdsAddress(st, p, ty))
+      addresses().add(&i);
+  }
+
   // N for N = 16, 32 or 64 when every use of v and of the getelementptrs
   // from it is a load or store of iN at an offset that is a multiple of N/8,
   // a comparison, the no-op __vereda_uninitialised, or a memcpy/memmove/memset
@@ -5818,7 +5872,8 @@ private:
         if (auto *l = dyn_cast<LoadInst>(u))
           ok = access(l->getType());
         else if (auto *s = dyn_cast<StoreInst>(u))
-          ok = s->getValueOperand() != p && access(s->getValueOperand()->getType());
+          ok = s->getValueOperand() != p && access(s->getValueOperand()->getType()) &&
+               !couldBeAddress(s->getValueOperand());
         else if (auto *g = dyn_cast<GEPOperator>(u)) {
           if (seen.insert(g).second) {
             geps.push_back(g);
@@ -5944,7 +5999,7 @@ private:
         if (auto *load = dyn_cast<LoadInst>(u))
           access = load->getType();
         else if (auto *store = dyn_cast<StoreInst>(u)) {
-          if (store->getValueOperand() != at.value)
+          if (store->getValueOperand() != at.value && !couldBeAddress(store->getValueOperand()))
             access = store->getValueOperand()->getType();
         } else if (auto *call = dyn_cast<CallBase>(u)) {
           if (marksOnly(call) || (ir::calledFunction(*call) &&
@@ -10599,9 +10654,11 @@ private:
         return t.ite(t.eq(n, zero), initial, t.add(delta, value));
       };
       representative.emplace(st);
-      mem.store(*representative, cell, prefix(k), sum.element);
+      bool address = mayBeAddress(sum.reduction->getValueOperand()) ||
+                     holdsAddress(st, cell, sum.element);
+      mem.store(*representative, cell, prefix(k), sum.element, 0, address);
       auto after = st;
-      mem.store(after, cell, prefix(trips), sum.element);
+      mem.store(after, cell, prefix(trips), sum.element, 0, address);
       // Expose the closed form only when the empty path is impossible.
       st = unreachable(t.land(guard, t.eq(zero, trips)))
                ? after
@@ -10700,7 +10757,7 @@ private:
               auto writer = tileWriter(t, tile, total, periodBits, k.width(), n);
               Term address = t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
               return writer.bind(t, k, value, target, address);
-            }, memory::Memory::ProvenanceWrites::All);
+            }, memory::Memory::ProvenanceWrites::All, {}, summary->address);
       } else if (!streams.empty()) {
         unsigned bits = mem.pointerBits();
         uint64_t bytes = mem.layout().getTypeStoreSize(sum.element);
@@ -10720,7 +10777,7 @@ private:
               Term address = t.mul(n, t.bv(bytes, n.width()));
               auto writer = streamWriter(t, streams, k, trips, target, written, address);
               return writer.bind(t, k, value, target, address);
-            }, memory::Memory::ProvenanceWrites::Stored, std::move(touched));
+            }, memory::Memory::ProvenanceWrites::Stored, std::move(touched), summary->address);
       }
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
@@ -10765,6 +10822,7 @@ private:
           out.written = t.boolean(true);
         }
       }
+      bool address = summary->address;
       summary.reset();
       if (closed) {
         outputs.front().written = t.boolean(true);
@@ -10804,7 +10862,7 @@ private:
                         LastWriter writer{i, t.substitute(stored, k, i)};
                         return writer.bind(t, k, bits);
                       }, seed ? memory::Memory::ProvenanceWrites::PreserveFirst
-                              : memory::Memory::ProvenanceWrites::Stored);
+                              : memory::Memory::ProvenanceWrites::Stored, {}, address);
       }
     }
     if (scan.valid) {
@@ -16893,7 +16951,8 @@ private:
         mem.store(st, at, enc.value(arg),
                   IntegerType::get(c.getContext(), dl.getTypeStoreSizeInBits(arg->getType())));
       else
-        mem.store(st, at, enc.toBits(enc.value(arg), arg->getType()), arg->getType());
+        mem.store(st, at, enc.toBits(enc.value(arg), arg->getType()), arg->getType(), 0,
+                  mayBeAddress(arg));
     }
     return va;
   }
@@ -17162,6 +17221,8 @@ private:
   // aggregates that cannot be recovered conservatively suppress the check.
   Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
                         Term guard, memory::Memory::LeakGraph *graph, bool suspended = false) {
+    bool returning = !suspended && isa<ReturnInst>(inst);
+    bool ends = !returning || stack.size() == 1;
     auto capture = [&](ArrayRef<Term> roots, ArrayRef<Term> stackRoots) {
       if (threads) {
         if (!stackRoots.empty()) return t.boolean(false);
@@ -17171,16 +17232,15 @@ private:
       }
       if (opts.induction) {
         memory::Memory::LeakGraph goal;
-        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots))
+        if (!mem.trackLeaks(goal, guard, st, roots, stackRoots, ends))
           throw Unsupported("unavailable induction leak graph");
         return mem.untracked(goal);
       }
       if (!graph)
-        return mem.untracked(st, roots, stackRoots, guard);
-      return mem.trackLeaks(*graph, guard, st, roots, stackRoots) ? guard : t.boolean(false);
+        return mem.untracked(st, roots, stackRoots, guard, ends);
+      return mem.trackLeaks(*graph, guard, st, roots, stackRoots, ends) ? guard : t.boolean(false);
     };
-    bool returning = !suspended && isa<ReturnInst>(inst);
-    if (returning && stack.size() == 1)
+    if (returning && ends)
       return capture({}, {});
     std::vector<Term> roots;
     if (auto *ret = dyn_cast<ReturnInst>(&inst))
@@ -17686,6 +17746,7 @@ private:
       }
       // What the path's facts settle in the value read, as an icmp's.
       auto bits = mem.load(st, p, l->getType());
+      readsAddress(inst, st, p, l->getType());
       // A forwarded header phi already supplies this observation. Adding
       // its spill would introduce an arbitrary, dead copy at entry.
       if (rankingLoop && iterating && !is_contained(iterating->pre, bits) &&
@@ -17755,7 +17816,8 @@ private:
       bool unchanged = !threads && analysis::selfByteCopy(*w);
       if (unchanged) st.predicateCounts.clear();
       if (!shared && !unchanged)
-        mem.store(st, p, bits, v->getType(), reinterpret_cast<uintptr_t>(w));
+        mem.store(st, p, bits, v->getType(), reinterpret_cast<uintptr_t>(w),
+                  mayBeAddress(v));
       if (threads && !shared)
         if (Term tag = copiedProvenance.lookup(v))
           mem.eventBytes(st, p, std::vector<memory::State::Cell>{{bits, tag}});
@@ -17768,6 +17830,8 @@ private:
       // historical bytes and provenance, including overlapping aliases.
       if (opts.induction && liveHistory(inst) && !t.isFalse(mem.historical(p)))
         mem.havocHistory(st, historyPartitions(w->getPointerOperand()));
+      if (summary)
+        summary->address |= mayBeAddress(v);
       if (summary && !accesses && summary->target) {
         // Select the last matching store in execution order. The memory
         // lambda binds target on each read.
@@ -17848,7 +17912,11 @@ private:
       Term updated = t.ite(ok, enc.value(cx->getNewValOperand()), old);
       observeGrowth(updated);
       if (shared) threadAtomicWrite(ty, old, updated, ok);
-      else mem.store(st, p, enc.toBits(updated, ty), ty);
+      else {
+        readsAddress(inst, st, p, ty);
+        mem.store(st, p, enc.toBits(updated, ty), ty, 0,
+                  mayBeAddress(cx->getNewValOperand()) || holdsAddress(st, p, ty));
+      }
       // {old, success}: a packed struct holds field 0 in the low bits.
       enc.bind(cx, t.concat(t.ite(ok, t.bv(1, 1), t.bv(0, 1)), isBool ? oldBV : old));
       return true;
@@ -18088,7 +18156,11 @@ private:
     }
     observeGrowth(r);
     if (shared) threadAtomicWrite(ty, old, r);
-    else mem.store(st, p, enc.toBits(r, ty), ty);
+    else {
+      readsAddress(rmw, st, p, ty);
+      mem.store(st, p, enc.toBits(r, ty), ty, 0,
+                mayBeAddress(rmw.getValOperand()) || holdsAddress(st, p, ty));
+    }
     enc.bind(&rmw, old);
   }
 
@@ -18386,8 +18458,10 @@ private:
   // A check the walk cannot make exactly, where it would count: the run
   // ends UNKNOWN unless a check fails (Options::incomplete).
   void unchecked(const std::string &why) {
-    if (!accessChecked())
-      return;
+    if (accessChecked())
+      missed(why);
+  }
+  void missed(const std::string &why) {
     if (!opts.incomplete)
       throw Unsupported(why);
     if (opts.incomplete->empty())
@@ -19032,6 +19106,7 @@ private:
     Term target{}, value{}, written{}, touched{};
     SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
+    bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };

@@ -25,7 +25,7 @@ __attribute__((noinline)) static void prepare(void) {
     __VERIFIER_assume(address == 0x10000000u);
     checkpoint_a();
   } else {
-    __VERIFIER_assume(address == 0x10000008u);
+    __VERIFIER_assume(address == 0x10000004u);
     checkpoint_b();
   }
 }
