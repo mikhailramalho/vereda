@@ -1309,6 +1309,7 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
 
 camada::SMTExprRef Terms::floatingPoint(FPOp op,
     const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
+  floatOperations = true;
   if (!fpAbstraction)
     return exact;
   std::vector<camada::SMTSortRef> domain;
