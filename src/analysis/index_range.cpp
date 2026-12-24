@@ -68,7 +68,9 @@ struct IndexRanges::Facts {
   }
 
   // Values of index for which cond is not zero. Every test of index found
-  // here runs between its definition and the use of cond.
+  // here runs between its definition and the use of cond. A phi keeps that
+  // only below the block of the definition: at a loop header, it may hold a
+  // test of the value index had in the round before.
   ConstantRange whereSet(Value *cond, Value *index, unsigned depth = 0) {
     auto all = ConstantRange::getFull(index->getType()->getIntegerBitWidth());
     if (auto *k = dyn_cast<ConstantInt>(cond); k && k->isZero())
@@ -92,6 +94,9 @@ struct IndexRanges::Facts {
       return whereSet(a, index, depth + 1).intersectWith(whereSet(b, index, depth + 1));
     auto *phi = dyn_cast<PHINode>(cond);
     if (!phi)
+      return all;
+    if (auto *def = dyn_cast<Instruction>(index);
+        def && !dom.properlyDominates(def->getParent(), phi->getParent()))
       return all;
     auto merged = all.inverse();
     for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n) {
