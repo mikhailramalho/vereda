@@ -255,6 +255,8 @@ public:
   enum class FPOp { Div, Mul, ToSigned, ToUnsigned, FromSigned, FromUnsigned, Convert };
   camada::SMTExprRef floatingPoint(FPOp op, const std::vector<camada::SMTExprRef> &args,
                                   const camada::SMTExprRef &exact);
+  // Whether any operation went through floatingPoint, abstract or not.
+  bool hasFloatOperations() const { return floatOperations; }
   bool hasAbstractFloatingPoint() const { return !fpDefinitions.empty(); }
   void constrainFloatingPoint();
   // Strengthen the abstract query only after a possible violation.
@@ -983,7 +985,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   llvm::DenseMap<const camada::SMTExpr *, Ref> made;
   Ref bools[2];
   unsigned joinDepth = 0; // nesting of the concat join, bounded
-  bool fpAbstraction = false;
+  bool fpAbstraction = false, floatOperations = false;
   std::vector<camada::SMTExprRef> pendingNaNs;
   struct FPFunction {
     FPOp op;

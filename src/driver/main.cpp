@@ -16,6 +16,7 @@
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "ir/threads.h"
+#include "solver/float_boxes.h"
 #include "solver/solver.h"
 #include "util/log.h"
 #include "walker/ranking.h"
@@ -898,6 +899,35 @@ static bool strengthenStep(const StepInputs &inputs,
   return false;
 }
 
+// Tries to refute a claim by interval arithmetic over boxes of its inputs.
+// Refuted, it is false under everything asserted.
+static vereda::solver::BoxResult::Kind tryBoxes(vereda::encode::Terms &terms,
+                                                const vereda::encode::Term &claim,
+                                                function_ref<raw_ostream &()> log) {
+  using vereda::solver::BoxResult;
+  if (terms.isFalse(claim))
+    return BoxResult::Refuted;
+  // Only work on claims left open is charged, against one allowance for the
+  // whole run, so a program that boxes do not suit costs no more than that.
+  static std::atomic<int64_t> spare = [] {
+    const char *e = std::getenv("VEREDA_BOX_WORK");
+    return e ? std::strtoll(e, nullptr, 10) : int64_t(1) << 22;
+  }();
+  if (spare <= 0)
+    return BoxResult::Budget;
+  vereda::util::Stopwatch time;
+  auto r = vereda::solver::refuteByBoxes(terms.solver(), terms.solverTerm(claim), spare);
+  if (r.kind != BoxResult::Refuted)
+    spare -= r.work;
+  if (r.kind != BoxResult::NoFloat) {
+    const char *names[] = {"refuted", "reached", "opaque", "budget"};
+    log() << "Float boxes: " << names[r.kind] << ", " << r.boxes << " boxes, " << r.inputs
+          << " inputs, " << r.nodes << " nodes, " << time.elapsed() << " " << r.reason << "\n";
+    outs().flush();
+  }
+  return r.kind;
+}
+
 // Only the choice of transitions survives. The new depth builds its own
 // solver and checks entry and preservation under the current candidates.
 struct InnerRefinement {
@@ -1431,7 +1461,15 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           state.solver->push();
           state.terms.constrainDivisions();
           state.terms.constrainFloatingPoint();
-          verdict = decideStep(/*exact=*/true);
+          auto any = state.terms.boolean(false);
+          for (const auto &c : state.checks)
+            any = state.terms.lor(any, c.violated);
+          if (!state.partialInner &&
+              tryBoxes(state.terms, any, stepInfo) == vereda::solver::BoxResult::Refuted) {
+            verdict = {};
+            verdict.status.assign(state.checks.size(), vereda::solver::Status::Holds);
+          } else
+            verdict = decideStep(/*exact=*/true);
           state.solver->pop();
         } else if (verdict.kind == vereda::solver::Verdict::Safe) {
           stepInfo() << (state.terms.hasAbstractFloatingPoint()
@@ -2305,6 +2343,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // send an abstract model to the witness or reuse it at a later bound.
   bool replayed = false;
   auto decideBase = [&] {
+    using vereda::solver::BoxResult;
     using vereda::solver::Verdict;
     state->abstractBaseProof = false;
     std::optional<Verdict> trial;
@@ -2352,6 +2391,37 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         return std::move(*trial);
       }
       info() << "Retrying exact base FP checks\n";
+    }
+    if (!multiProperty && terms.hasFloatOperations()) {
+      auto boxes = [&](const vereda::encode::Term &claim) { return tryBoxes(terms, claim, info); };
+      auto any = terms.boolean(false);
+      auto program = [](const auto &c) { return c.baseCandidate == SIZE_MAX && !c.isUnwinding(); };
+      for (const auto &c : checks)
+        if (program(c))
+          any = terms.lor(any, c.violated);
+      if (boxes(any) == BoxResult::Refuted) {
+        Verdict open;
+        open.status.assign(checks.size(), Status::NotChecked);
+        for (size_t i = 0; i < checks.size(); ++i) {
+          auto &c = checks[i];
+          if (c.isUnwinding()) {
+            auto kind = boxes(c.violated);
+            // A cut that seems open only asks for a larger bound, so it needs
+            // no exact replay.
+            if (kind == BoxResult::Reached && incrementalBMC && c.boundCut && incomplete.empty()) {
+              open.kind = Verdict::Violated;
+              open.check = &c;
+              open.status[i] = Status::Fails;
+              return open;
+            }
+            if (kind != BoxResult::Refuted)
+              break;
+          } else if (!program(c))
+            continue;
+          c.violated = terms.boolean(false);
+          open.status[i] = Status::Holds;
+        }
+      }
     }
     if (useIncremental || assumeSiblings) {
       // Splitting sibling claims alone must not start a parallel search.
