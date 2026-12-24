@@ -437,6 +437,54 @@ bool writesNothing(StringRef name, unsigned args) {
          name.starts_with("llvm.stackrestore");
 }
 
+// At a header, prove that two carried pointers can coincide only at
+// null. Follow simultaneous assignments together, including cycles of
+// swaps. A backedge either preserves a pair in this relation or supplies
+// two different live allocations. All outside inputs must be null.
+bool distinctGenerations(const Loop &loop, const PHINode &left, const PHINode &right) {
+  using Pair = std::pair<const Value *, const Value *>;
+  SmallVector<Pair, 8> work{{&left, &right}};
+  DenseSet<Pair> seen;
+  const BasicBlock *header = loop.getHeader();
+  while (!work.empty()) {
+    auto [x, y] = work.pop_back_val();
+    if (isa<ConstantPointerNull>(x) || isa<ConstantPointerNull>(y) ||
+        !seen.insert({x, y}).second)
+      continue;
+    if (x == y)
+      return false;
+    auto *a = dyn_cast<PHINode>(x);
+    auto *b = dyn_cast<PHINode>(y);
+    if (a && b && a->getParent() == b->getParent()) {
+      for (unsigned i = 0; i < a->getNumIncomingValues(); ++i)
+        work.emplace_back(a->getIncomingValue(i),
+                          b->getIncomingValueForBlock(a->getIncomingBlock(i)));
+      continue;
+    }
+    auto expand = [&](const Value *v, const Value *other) {
+      if (auto *phi = dyn_cast<PHINode>(v); phi && phi->getParent() != header) {
+        for (auto &incoming : phi->incoming_values())
+          work.emplace_back(incoming.get(), other);
+        return true;
+      }
+      if (auto *select = dyn_cast<SelectInst>(v)) {
+        work.emplace_back(select->getTrueValue(), other);
+        work.emplace_back(select->getFalseValue(), other);
+        return true;
+      }
+      return false;
+    };
+    if (expand(x, y) || expand(y, x))
+      continue;
+    // The origin check admits only direct allocators, PHIs and
+    // selects here. An allocation this iteration is newer than any
+    // header value, even when both come from the same instruction.
+    if (!isa<CallBase>(x) && !isa<CallBase>(y))
+      return false;
+  }
+  return true;
+}
+
 // Require a successful allocation on every path to a store. In particular,
 // an unchecked store through null plus an offset is not a fresh write.
 static bool afterSuccess(const CallBase &site, const StoreInst &store,
@@ -509,7 +557,14 @@ generationValues(const Loop &loop, const DominatorTree &dt, const LoadInst &load
         if (auto *sel = dyn_cast<SelectInst>(v)) {
           pending.push_back(sel->getTrueValue());
           pending.push_back(sel->getFalseValue());
-        } else if (isa<ConstantInt, Argument>(v))
+        } else if (auto *phi = dyn_cast<PHINode>(v);
+                   phi && phi->getType()->isPointerTy() && loop.contains(phi)) {
+          if (phi->getParent() == loop.getHeader())
+            values.insert(phi);
+          else
+            for (const auto &incoming : phi->incoming_values())
+              pending.push_back(incoming.get());
+        } else if (isa<ConstantInt, Argument, ConstantPointerNull>(v))
           values.insert(v);
         else
           return {};

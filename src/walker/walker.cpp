@@ -12866,6 +12866,9 @@ private:
             if (!t.isFalse(old) && (mayBeHistorical(cmp->getOperand(0)) ||
                                      mayBeHistorical(cmp->getOperand(1))))
               enc.bind(cmp, t.ite(old, enc.fresh(cmp->getType(), "history.compare"), enc.bound(cmp)));
+            if (Term distinct = generationSeparation(*cmp))
+              enc.bind(cmp, t.ite(distinct, t.boolean(cmp->getPredicate() == ICmpInst::ICMP_NE),
+                                  enc.bound(cmp)));
           }
           if (auto *cmp = dyn_cast<ICmpInst>(&inst);
               summaryCount && !opts.induction && !threads && opts.property == Property::UnreachCall &&
@@ -13032,6 +13035,76 @@ private:
     for (auto *v : values)
       allowed = t.lor(allowed, t.eq(value, enc.value(v)));
     return allowed;
+  }
+
+  // If the two pointers must be distinct, refine just this comparison.
+  // In particular no generation number is attached to the history tag.
+  Term generationSeparation(ICmpInst &cmp) {
+    auto *owner = dyn_cast<PHINode>(cmp.getOperand(0));
+    Value *other = cmp.getOperand(1);
+    if (!owner) {
+      owner = dyn_cast<PHINode>(cmp.getOperand(1));
+      other = cmp.getOperand(0);
+    }
+    if (!owner || !inductionLoop || owner->getParent() != inductionLoop->getHeader() ||
+        !inductionLoop->contains(&cmp) || !inductionLoop->isInnermost() ||
+        innerInvocation(inductionLoop) || !scalarHistoryProperty() || threads ||
+        opts.sequentialThreadPrefix || !isa<PHINode, LoadInst>(other))
+      return {};
+    auto &fi = info(*cmp.getFunction());
+    const auto &effects = headerEffects(fi, inductionLoop);
+    if (effects.releases() || effects.external || effects.implicitWrites ||
+        !effects.stackSites.empty())
+      return {};
+    SmallPtrSet<const CallBase *, 4> sites;
+    auto extent = historicalExtent(owner, inductionLoop, &sites);
+    if (!extent || !extent->first)
+      return {};
+    if (auto *phi = dyn_cast<PHINode>(other)) {
+      if (phi->getParent() != owner->getParent())
+        return {};
+      auto rhs = historicalExtent(phi, inductionLoop);
+      if (!rhs || !rhs->first || !analysis::distinctGenerations(*inductionLoop, *owner, *phi))
+        return {};
+      return t.lnot(t.land(mem.equal(enc.value(owner), mem.null()),
+                           mem.equal(enc.value(phi), mem.null())));
+    }
+
+    // Follow the actual chain of loads back to its root. A link stored
+    // from a header PHI always points backwards in allocation order
+    // when non-null. Require closure over the same allocation origins
+    // for every hop and keep the ordinary outcome for a null dereference.
+    Term valid = t.boolean(true);
+    SmallDenseSet<uint64_t, 4> checked;
+    while (other != owner) {
+      auto *load = dyn_cast<LoadInst>(other);
+      if (!load || !load->isSimple() || !inductionLoop->contains(load) ||
+          load->getPointerAddressSpace())
+        return {};
+      APInt offset(mem.pointerBits(), 0);
+      other = load->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          mem.layout(), offset, true);
+      if (other != owner && !isa<LoadInst>(other))
+        return {};
+      valid = t.land(valid, t.lnot(mem.equal(enc.value(other), mem.null())));
+      if (!checked.insert(offset.getZExtValue()).second)
+        continue;
+      auto values = analysis::generationValues(*inductionLoop, fi.dt, *load, sites,
+                                               extent->first, offset.getZExtValue());
+      if (values.empty())
+        return {};
+      for (const Value *v : values) {
+        if (isa<ConstantPointerNull>(v))
+          continue;
+        auto *source = dyn_cast<PHINode>(v);
+        SmallPtrSet<const CallBase *, 4> origins;
+        if (!source || source->getParent() != owner->getParent() ||
+            !historicalExtent(source, inductionLoop, &origins) ||
+            !llvm::all_of(origins, [&](auto *site) { return sites.contains(site); }))
+          return {};
+      }
+    }
+    return valid;
   }
 
   // The header receives null on entry and a fresh allocation or null on

@@ -14,7 +14,13 @@ bool selfByteCopy(const llvm::StoreInst &store);
 // Modeled declarations that leave existing memory untouched.
 bool writesNothing(llvm::StringRef name, unsigned args);
 
-// Numeric field alternatives for a closed set of fresh allocation origins.
+// Check simultaneous SSA assignments of two header pointers. Both
+// origin graphs must already be closed over null and fresh allocations
+// in the same innermost loop with no release or unknown effects.
+bool distinctGenerations(const llvm::Loop &loop, const llvm::PHINode &left,
+                         const llvm::PHINode &right);
+
+// Field alternatives for a closed set of fresh allocation origins.
 // The caller checks that the header pointer is a PHI/select of these sites
 // or null and that the loop has no nested iterations or lifetime effects.
 llvm::SmallVector<const llvm::Value *, 4>
