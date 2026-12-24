@@ -39,7 +39,7 @@ wait loops. The largest groups were pthread-ext (16), pthread-deagle
 (12) and pthread-divine (8). These need a counterexample, so widening
 the static safety proof cannot help them.
 
-## Two more cases for the static proof
+## Initial direct-use checks
 
 The proof may ignore a TLS slot when every use directly reads or writes it.
 No thread can name another instance. A pointer loaded from the slot still
@@ -62,5 +62,52 @@ by the verifier. Counting the return of `provesRaceFreedom` on the full
 1,230-task set gave 661 of 919 safe programs, up from 658, and zero of
 311 racing programs. Both 32- and 64-bit negative tests still find the
 races on an indexed shared array and on a shared TLS pointee.
+
+## Following pointer flow
+
+The original revision, ad19d7415, checked immediate uses of the TLS
+variable and the worker argument. A helper or a join could defeat the
+proof without changing who sees an address.
+
+The revised proof follows SSA uses through PHIs, selects, direct arguments
+and returns. It terminates on cycles by recording visited values and caches
+them only after every path passes. A TLS address can also index fields or
+elements and serve as the address of ordinary or atomic accesses. Storing
+the address itself, passing it to a new thread or losing the set of callers
+rejects the proof. The exemption is per points-to target. A shared alias
+of a merged pointer still needs a conflict check, as does a value loaded
+from TLS.
+
+For pointer values carrying numbers, the walk also checks incoming values
+at each join, argument and return. Every source must be null or a converted
+integer. The one cross-thread edge follows the worker argument of a known
+spawn. The only accepted terminal operation converts the value to an
+integer. Reconstructing a pointer and dereferencing it fails this check.
+Incomplete call information and unmodeled uses fail closed.
+
+In the 32- and 64-bit tests, only the revised proof certifies both the
+worker argument passing through multiple helpers and a join, and the TLS
+addresses passed through a chooser and a helper that accesses the result.
+The static proof refuses the mixed TLS/shared case. The bounded walk
+returns UNKNOWN there because it cannot combine those storage classes.
+The worker argument with a retained indirect caller also needs the fallback,
+which proves it safe. The address reconstruction and TLS escape races both
+give FALSE_DATARACE. The race and TLS CTest selection passed all 275 runs.
+
+For a controlled comparison on c5f9599e9, I linked the same release build
+three times with the respective race.cpp, compiled at -O1 with a CPU clock
+around the static proof. I ran all 1,230 tasks, stopping at its answer
+before protocol analysis or the solver. The measurements include points-to
+analysis. These single runs on a shared machine cannot establish a speedup.
+
+| Static proof | Safe certified / 919 | Racing certified / 311 | CPU time, total | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 658 | 0 | 1.052 s | 361 µs |
+| Direct uses | 661 | 0 | 1.154 s | 368 µs |
+| Pointer flow | 661 | 0 | 1.101 s | 386 µs |
+
+Both versions kept every proof from main and gained exactly the same three
+tasks. The additional coverage of the revised version shows up in the
+helper and merge tests only.
 
 Follow-up issues: none.
