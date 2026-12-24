@@ -4089,27 +4089,42 @@ public:
       checkDeadlock();
     if (opts.dataRaceCheck)
       checkDataRaces();
-    auto rejectInvalid = [&](Term invalid, const char *reason = nullptr) {
+    // A proof needs all schedules. A counterexample needs one prefix
+    // satisfying every admission obligation in the same SC model. After the
+    // first unproved obligation, constrain it and each remaining one. Earlier
+    // obligations already hold for every schedule in the unrestricted ledger.
+    const char *failure = nullptr;
+    auto admit = [&](Term invalid, const char *reason) {
       if (t.isFalse(invalid)) return;
-      if (encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)})) != camada::CheckResult::UNSAT)
-        throw Unsupported(reason ? reason : "invalid shared storage, mutex lifetime or ownership, initialization, atomic end or unresolved call");
+      if (!failure) {
+        auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)}));
+        if (result == camada::CheckResult::UNSAT)
+          return;
+        if (!opts.partialSchedule || coverage != concurrency::ScheduleCoverage::Complete ||
+            result != camada::CheckResult::SAT)
+          throw Unsupported(reason);
+        failure = reason;
+      }
+      t.addConstraint(t.lnot(invalid));
     };
     // Admission obligations can share symbolic addresses and event clocks.
     // Prove their admission conditions separately in the same solver so
     // it need not search a disjunction of unrelated accesses. Start with
     // pointer escapes and work back through the accesses producing them.
     for (Term condition : llvm::reverse(pointerInvalid))
-      rejectInvalid(condition, "invalid shared pointer escape");
+      admit(condition, "invalid shared pointer escape");
     for (Term condition : llvm::reverse(heapInvalid))
-      rejectInvalid(condition, "invalid shared heap access");
+      admit(condition, "invalid shared heap access");
     for (Term condition : llvm::reverse(handleInvalid))
-      rejectInvalid(condition, "invalid pthread handle storage");
+      admit(condition, "invalid pthread handle storage");
     for (Term condition : llvm::reverse(synchronizationInvalid))
-      rejectInvalid(condition, "invalid synchronization, shared storage or initialization");
+      admit(condition, "invalid synchronization, shared storage or initialization");
     for (Term condition : atomicInvalid)
-      rejectInvalid(condition, "invalid atomic end or thread exit inside an atomic section");
+      admit(condition, "invalid atomic end or thread exit inside an atomic section");
+    if (failure)
+      *opts.partialSchedule = failure;
     if (opts.allSchedules)
-      *opts.allSchedules = coverage == concurrency::ScheduleCoverage::Complete;
+      *opts.allSchedules = !failure && coverage == concurrency::ScheduleCoverage::Complete;
   }
 
   // The arrivals already captured their roots and graph predicates. Build

@@ -510,6 +510,7 @@ static std::string checkFamilies(const Module &m) {
 struct BMCState {
   vereda::walker::CleanupInputs cleanupInputs;
   bool allSchedules = false;
+  std::string partialSchedule;
   bool boundedReduction = false;
   vereda::walker::Candidates baseCandidates;
   vereda::walker::CandidateTransition transition;
@@ -2035,6 +2036,17 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
            << " symbols, " << objects << " objects, " << historicalObjects
            << " historical objects, peak memory " << vereda::util::peakMemory() << ")\n";
   };
+  auto beforeSpawn = [&](std::string refusal) {
+    info() << "Thread encoding unavailable: " << refusal
+           << "; checking sequential prefixes before spawn\n";
+    // Failed construction can leave unconstrained shared reads. A partial
+    // schedule can exclude valid paths. Rebuild from scratch in either case.
+    state.reset();
+    incomplete.clear();
+    return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
+               candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
+               std::move(refusal), betweenRetries, nullptr, stepHeaders);
+  };
   {
     auto &enc = *state->encoder;
     auto &memory = *state->memory;
@@ -2092,6 +2104,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.deadlockCheck = deadlockCheck;
     walkOpts.dataRaceCheck = property == Property::NoDataRace || (property == Property::All && ubDataRaceCheck);
     walkOpts.allSchedules = &state->allSchedules;
+    if (threaded && !candidates && !inputProbe && !multiProperty && !deadlockCheck &&
+        !dumpSMTOnly && !dumpSMTToo &&
+        (property == Property::NoDataRace || property == Property::NoOverflow ||
+         property == Property::UnreachCall))
+      walkOpts.partialSchedule = &state->partialSchedule;
     walkOpts.sequentialThreadPrefix = sequentialThreadPrefix;
     // A cut is not a program violation. Incremental BMC still uses unwinding
     // checks to request another bound; explicit bounded prefix walks assume it.
@@ -2135,18 +2152,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         consumeError(std::move(e));
         return BoundTooSmall;
       }
-      if (threaded && property != Property::Termination) {
-        std::string refusal = toString(std::move(e));
-        info() << "Thread encoding unavailable: " << refusal
-               << "; checking sequential prefixes before spawn\n";
-        // A failed SC construction may contain unconstrained shared reads.
-        // Discard it completely before querying the independent prefix walk.
-        state.reset();
-        incomplete.clear();
-        return bmc(fn, cache, bound, releaseModule, unwindsAt, nullptr, finishedLoops,
-                   candidates, baseHolds, addFalse, checkedCandidate, finiteBase,
-                   std::move(refusal), betweenRetries, nullptr, stepHeaders);
-      }
+      if (threaded && property != Property::Termination)
+        return beforeSpawn(toString(std::move(e)));
       return finish(walkUnknown(toString(std::move(e))));
     }
   }
@@ -2289,6 +2296,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         hasNonConstUnwind = true;
     }
   }
+  if (!state->partialSchedule.empty()) {
+    if (!hasNonConstAssert)
+      return beforeSpawn("unsupported: " + state->partialSchedule);
+    info() << "Checking admitted thread prefixes only: " << state->partialSchedule << "\n";
+  }
   // These are certificates for the cuts exposed by this prefix, not a bound
   // on code beyond them. A prefix advanced between retries has already
   // checked its safety goals by the time a shallower step reuses it. On
@@ -2382,6 +2394,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // Only release the IR when neither another bound nor a witness replay
   // can require another walk.
   const bool releaseIR = !state->resumable() && releaseModule && !mayReplay &&
+                         state->partialSchedule.empty() &&
                          (!incrementalBMC || !hasOpenUnwind) && !(threadProof && !incomplete.empty());
   auto release = [&] {
     if (releaseIR) {
@@ -2610,6 +2623,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                    !verdict.check->isUnwinding()))
     solvingTime();
 
+  // An admitted counterexample survives. A proof, a cut or an inconclusive
+  // answer on a restricted ledger cannot replace the independent prefix.
+  if (!state->partialSchedule.empty()) {
+    if (verdict.kind != vereda::solver::Verdict::Violated || verdict.check->isUnwinding())
+      return beforeSpawn("unsupported: " + state->partialSchedule);
+    // Do not print successes for sibling claims on a subset of schedules.
+    std::replace(verdict.status.begin(), verdict.status.end(), Status::Holds, Status::NotChecked);
+  }
   if (verdict.kind == vereda::solver::Verdict::Unknown) {
     if (addFalse && requestChecked() && addFalse(bound))
       return finish(1);
