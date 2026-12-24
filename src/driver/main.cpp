@@ -607,6 +607,10 @@ static vereda::analysis::WitnessDeclarations witnessDeclarations() {
   return {};
 }
 
+// Milliseconds for a query that only serves the witness. The verdict is
+// printed after the witness, so a hard one may not hold it up.
+static constexpr uint64_t WitnessQueryMs = 2000;
+
 // A satisfiable arrival in an independent prefix establishes reachability
 // without solving the suffix after a header. Failure gives no evidence.
 static std::unique_ptr<BMCState> witnessPrefix(Function &fn) {
@@ -616,6 +620,7 @@ static std::unique_ptr<BMCState> witnessPrefix(Function &fn) {
       consumeError(created.takeError());
       return {};
     }
+    (*created)->setTimeout(WitnessQueryMs);
     auto state = std::make_unique<BMCState>(std::move(*created), fn);
     vereda::walker::Options options;
     options.unwind = 1;
@@ -1025,6 +1030,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           unavailable = true;
           return false;
         }
+        if (witnessReplay)
+          (*created)->setTimeout(WitnessQueryMs);
         retained = std::make_unique<BMCState>(std::move(*created), fn,
                                             ubUninitCheck && property == Property::All);
         retained->memory->useEndpointDisjointness();
@@ -1707,7 +1714,7 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
     consumeError(solver.takeError());
     return false;
   }
-  (*solver)->setTimeout(2000); // milliseconds a query; the first unknown ends it
+  (*solver)->setTimeout(WitnessQueryMs); // the first unknown ends it
   BMCState replay(std::move(*solver), fn);
   vereda::walker::Options opts;
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
@@ -3969,6 +3976,7 @@ static int run(int argc, char **argv) {
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
       if (witnessInfo && property == Property::UnreachCall && retained) {
+        retained->solver->setTimeout(WitnessQueryMs);
         std::vector<vereda::walker::Candidates> witnessReplays;
         vereda::analysis::WitnessProposals proposals;
         // A proof with candidates already supplies witness evidence. Only
