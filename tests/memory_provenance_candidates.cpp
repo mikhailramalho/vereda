@@ -31,6 +31,43 @@ int main() {
     assert(mem.mayPointInto(t.select(before, index), 8));
   }
 
+  // A shared array can be reached through different stored reads. Each
+  // destination also has a private target which must stay out of the other
+  // destination and out of the cached source.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true), false); };
+    Term first = allocate(), second = allocate(), single = allocate();
+    Term a = allocate(), b = allocate(), x = allocate(), y = allocate();
+    auto sort = (*solver)->mkBVSort(bits);
+    Term i = t.symbol("i", sort), j = t.symbol("j", sort);
+    auto layer = [&](Term target, Term value) {
+      return t.store(t.constArray(sort, mem.object(target)), t.bv(0, bits), value);
+    };
+    Term source = layer(a, mem.object(b));
+    Term left = layer(x, t.select(source, i));
+    Term right = layer(y, t.select(source, j));
+    Term guard = t.symbol("guard", (*solver)->mkBoolSort());
+    auto set = [&](Term root, Term prov) {
+      uint64_t id = t.constant(mem.object(root))->getZExtValue();
+      st.known.set({id, 0}, {t.bv(0, 8), prov});
+    };
+    set(first, t.ite(guard, t.select(left, i), t.select(right, j)));
+    set(second, t.ite(guard, t.select(left, j), t.select(right, i)));
+    set(single, t.select(left, t.symbol("k", sort)));
+    for (Term root : {first, second, single}) {
+      auto reachable = mem.loopCallObjects(st, {root});
+      for (Term target : {a, b, x})
+        assert(llvm::is_contained(reachable, target));
+      assert(llvm::is_contained(reachable, y) == (root != single));
+    }
+  }
+
   // A later store through the same symbolic index hides the old target
   // even under a long chain of distinct newer indices. At a join it must
   // do so on both paths. Exercise multiple bitmap words and partial joins.

@@ -6,6 +6,7 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace vereda::concurrency {
 ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) {
@@ -338,6 +339,39 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     cells[i] = &cell;
     cell.last = i;
   }
+  // If a foreign read observes a write, it must precede every later
+  // enabled write to that address. No foreign clock fits between two
+  // slots of a certified mutex section, or between a balanced begin
+  // and its first enabled end. Keep both writes for local observations.
+  std::vector<bool> hidden;
+  if (!regions.empty() || !ledger.sections.empty()) {
+    hidden.resize(events.size());
+    // The prefix may stop before the replacement. In that case the
+    // reader cannot follow the first write unless some end ran, so
+    // it suffices for every possible end to imply the replacement.
+    std::vector<size_t> nextEnd(clocks.size(), events.size());
+    std::vector<Term> closes(clocks.size(), t.boolean(false));
+    llvm::DenseMap<std::pair<Cell *, unsigned>, size_t> nextWrite;
+    for (size_t j = events.size(); j-- > 0;) {
+      const auto &w = events[j];
+      if (w.kind == Event::AtomicEnd) {
+        nextEnd[w.thread] = j;
+        closes[w.thread] = t.lor(w.guard, closes[w.thread]);
+      }
+      if (!w.memory || (w.kind != Event::Write && w.kind != Event::RMW)) continue;
+      auto [it, first] = nextWrite.try_emplace(std::pair{cells[j], w.thread}, j);
+      if (first) continue;
+      size_t k = std::exchange(it->second, j);
+      const auto &later = events[k];
+      if (later.clock == w.clock ||
+          later.object != w.object || later.width != w.width) continue;
+      if (rankOf[j] == rankOf[k])
+        hidden[j] = t.entails(w.guard, later.guard);
+      else if (k < nextEnd[w.thread] && t.entails(w.guard, inside[j]))
+        hidden[j] = t.entails(closes[w.thread], later.guard) ||
+                    t.entails(w.guard, later.guard);
+    }
+  }
   // A large symbolic byte class can require a comparison and a value
   // match for every read/write pair. Instead, keep each writer's memory
   // after every instruction. A byte carries its last write clock along
@@ -563,6 +597,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       if (&w == &r || t.isFalse(w.guard) || t.isFalse(aliasesRead(j)))
         continue;
       bool same = w.thread == r.thread;
+      if (!same && !hidden.empty() && hidden[j]) continue;
       if (same ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
       if (size_t end = last.limit(w.thread); end && ordered(j, end - 1)) continue;
       if (j < overwritten.limit(w.thread))
@@ -632,6 +667,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       // writes, only the last enabled aliasing one can source the read or supply the
       // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
+      if (!local && !hidden.empty() && hidden[j]) continue;
       if (local ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
       // laterLocal already masks older stores by this reader.
       if (size_t end = last.limit(w.thread); !local && end && ordered(j, end - 1))

@@ -9,9 +9,14 @@
 #include "analysis/intervals.h"
 #include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -1210,25 +1215,81 @@ static PHINode *storeIndex(Loop &loop, StoreInst &store, bool allowTruncation) {
   return phi;
 }
 
-// Only propose a single pointwise store indexed by the sole header phi.
+// Reuse the comparisons required by the consumer as proposals for the
+// producer. Object identity here only selects the predicate to try. The
+// actual memory transition has to prove it, including every aliasing store.
+using ElementGoals = MapVector<const Value *, Candidate::ElementGoal>;
+
+static void observeElement(ICmpInst &cmp, bool truth, ElementGoals &goals) {
+  for (unsigned side : {0u, 1u}) {
+    auto *read = dyn_cast<LoadInst>(cmp.getOperand(side));
+    if (!read || !read->isSimple() || !read->getType()->isIntegerTy())
+      continue;
+    auto *gep = dyn_cast<GetElementPtrInst>(read->getPointerOperand());
+    if (!gep || gep->getNumIndices() != 1)
+      continue;
+    auto pred = truth ? cmp.getPredicate() : cmp.getInversePredicate();
+    if (side)
+      pred = ICmpInst::getSwappedPredicate(pred);
+    auto *other = cmp.getOperand(1 - side);
+    auto *base = getUnderlyingObject(gep);
+    if (auto *c = dyn_cast<ConstantInt>(other)) {
+      auto r = ConstantRange::makeExactICmpRegion(pred, c->getValue());
+      if (!r.isFullSet() && !r.isEmptySet())
+        goals[base].range = std::move(r);
+    } else if (pred == ICmpInst::ICMP_EQ) {
+      Value *index = gep->getOperand(1);
+      if (isa<SExtInst, ZExtInst, TruncInst>(index))
+        index = cast<Instruction>(index)->getOperand(0);
+      if (index == other)
+        goals[base].equalsIndex = true;
+    }
+  }
+}
+
 // A conditional store is a proposal too. Preservation has to rule out holes.
-static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
+static void writtenPrefix(Loop &loop, const ElementGoals &goals, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
       !hasSingleElement(header->phis()))
     return;
   StoreInst *store = nullptr;
+  bool multiple = false;
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &i : *bb)
       if (auto *w = dyn_cast<StoreInst>(&i)) {
-        if (store)
-          return;
+        if (store) {
+          if (goals.empty())
+            return;
+          multiple = true;
+          if (!goals.contains(getUnderlyingObject(w->getPointerOperand())) ||
+              !storeIndex(loop, *w, /*allowTruncation=*/true))
+            continue;
+        }
         store = w;
       }
   if (!store || !storeIndex(loop, *store, /*allowTruncation=*/true))
     return;
   Candidate c{header, {}, {}};
   c.prefixStore = store;
+  auto it = goals.find(getUnderlyingObject(store->getPointerOperand()));
+  if (it != goals.end()) {
+    auto goal = it->second;
+    if (goal.range && !store->getValueOperand()->getType()->isIntegerTy(goal.range->getBitWidth()))
+      goal.range.reset();
+    if (goal.range || goal.equalsIndex) {
+      goal.multipleWriters = multiple;
+      goal.includeSeed = any_of(loop.blocks(), [&](BasicBlock *bb) {
+        return any_of(*bb, [&](Instruction &i) {
+          auto *load = dyn_cast<LoadInst>(&i);
+          return load && getUnderlyingObject(load->getPointerOperand()) == it->first;
+        });
+      });
+      c.elementGoal = std::make_shared<Candidate::ElementGoal>(std::move(goal));
+    }
+  }
+  if (multiple && !c.elementGoal)
+    return;
   out.push_back(std::move(c));
 }
 
@@ -1374,20 +1435,45 @@ static void pointerSets(Loop &loop, DominatorTree &dt, Andersen &graph,
       }
     }
   };
+  bool hasPointerPhi = false;
   for (const PHINode &phi : header->phis())
     if (phi.getType()->isPointerTy() && !phi.getType()->getPointerAddressSpace()) {
-      cells.insert(&phi);
+      hasPointerPhi = true;
+      SmallSetVector<const Value *, 4> stable;
+      bool heap = false;
       for (auto [base, off] : graph.hints(&phi)) {
-        if (!base)
+        if (!base) {
           values.insert(ConstantPointerNull::get(cast<PointerType>(phi.getType())));
-        else if (auto *g = dyn_cast<GlobalVariable>(base); g && !off &&
-                 g->getType() == phi.getType())
-          values.insert(g);
+          continue;
+        }
+        if (off || base->getType() != phi.getType())
+          continue;
+        if (isa<GlobalVariable>(base)) {
+          values.insert(base);
+          stable.insert(base);
+        } else if (auto *call = dyn_cast<CallInst>(base);
+                   call && call->getFunction() == header->getParent() &&
+                   !loop.contains(call) && dt.dominates(call, header)) {
+          stable.insert(call);
+          heap = true;
+        }
       }
+      // Propose equality to actual pre-loop SSA results, which already
+      // include allocation failure. Never substitute a site for all its
+      // generations or infer liveness. An independent null or any other
+      // missing alternative can refute initiation or preservation.
+      if (heap) {
+        Candidate c{header, {}, {}};
+        c.pointer = &phi;
+        c.addresses =
+            std::make_shared<std::vector<const Value *>>(stable.begin(), stable.end());
+        out.push_back(std::move(c));
+      } else
+        cells.insert(&phi);
       for (const Value *v : phi.incoming_values())
         addressesOf(v);
     }
-  if (cells.empty())
+  if (!hasPointerPhi)
     return;
   const DataLayout &dl = header->getDataLayout();
   for (const StoreInst *s : initializers) {
@@ -1493,6 +1579,31 @@ static bool registerExpression(Value *v, BasicBlock *header, WitnessExpression &
       return false;
   expr.headerInstructions.push_back(i);
   return true;
+}
+
+static void detach(WitnessExpression &claim) {
+  // Private expressions must not add users to the program's PHIs:
+  // subsequent analyses traverse those use lists as program IR.
+  auto storage = std::make_shared<ProposalInstructions>();
+  DenseMap<Value *, Value *> copies;
+  for (auto &[binding, input] : claim.inputs) {
+    auto leaf = std::make_shared<Argument>(input->getType());
+    copies[binding] = leaf.get();
+    binding = leaf.get();
+    storage->inputs.push_back(std::move(leaf));
+  }
+  for (auto *inst : claim.instructions) {
+    auto *copy = inst->clone();
+    for (unsigned j = 0; j < copy->getNumOperands(); ++j)
+      if (auto found = copies.find(copy->getOperand(j)); found != copies.end())
+        copy->setOperand(j, found->second);
+    copies[inst] = copy;
+    storage->values.push_back(copy);
+  }
+  claim.result = copies.lookup(claim.result);
+  if (claim.guard) claim.guard = copies.lookup(claim.guard);
+  claim.instructions = storage->values;
+  claim.ownedInstructions = std::move(storage);
 }
 
 // Pair back-edge updates through a common expression. Only a small projection
@@ -1663,30 +1774,11 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
             continue;
           auto propose = [&](WitnessExpression claim) {
             claim.origin += " " + std::to_string(count);
-            // Private expressions must not add users to the program's PHIs:
-            // subsequent analyses traverse those use lists as program IR.
-            auto storage = std::make_shared<ProposalInstructions>();
-            DenseMap<Value *, Value *> copies;
-            for (const Value *input : claim.headerInputs) {
-              auto leaf = std::make_shared<Argument>(input->getType());
-              copies[const_cast<Value *>(input)] = leaf.get();
-              claim.inputs.emplace_back(leaf.get(), input);
-              storage->inputs.push_back(std::move(leaf));
-            }
-            for (auto *inst : claim.headerInstructions) {
-              auto *copy = inst->clone();
-              for (unsigned j = 0; j < copy->getNumOperands(); ++j)
-                if (auto found = copies.find(copy->getOperand(j)); found != copies.end())
-                  copy->setOperand(j, found->second);
-              copies[inst] = copy;
-              storage->values.push_back(copy);
-            }
-            claim.result = copies.lookup(claim.result);
-            if (claim.guard) claim.guard = copies.lookup(claim.guard);
-            claim.instructions = storage->values;
-            claim.headerInstructions.clear();
+            for (auto *p : claim.headerInputs)
+              claim.inputs.emplace_back(const_cast<Value *>(p), p);
+            claim.instructions = std::move(claim.headerInstructions);
             claim.headerInputs.clear();
-            claim.ownedInstructions = std::move(storage);
+            detach(claim);
             Candidate c{header, {}, {}};
             c.witness = std::make_shared<WitnessExpression>(std::move(claim));
             out.push_back(std::move(c));
@@ -1792,8 +1884,181 @@ static bool appendCell(LoadInst &load, BasicBlock *header, DominatorTree &dt,
 }
 
 struct PostCounts {
-  unsigned cells = 0, guards = 0;
+  unsigned cells = 0, guards = 0, products = 0;
 };
+
+struct ComponentRecurrences {
+  AssumptionCache ac;
+  TargetLibraryInfoImpl tlii;
+  TargetLibraryInfo tli;
+  ScalarEvolution se;
+
+  ComponentRecurrences(Function &f, DominatorTree &dt, LoopInfo &loops)
+      : ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii), se(f, tli, ac, dt, loops) {}
+};
+
+// An expression of several changing registers can have a constant step
+// even if none of its operands does. Project each arithmetic side of a
+// post-loop property, and tie its value to an ordinary induction variable.
+// Evaluating at zero gives the constant term of its one-step difference.
+// This is only a proposal: the step checks all inputs and branch choices.
+static void expressionRecurrence(Value *root, LoopInfo &loops, DominatorTree &dt,
+                                 std::optional<ComponentRecurrences> &components,
+                                 std::vector<Candidate> &out,
+                                 DenseMap<BasicBlock *, PostCounts> &counts) {
+  auto *op = dyn_cast<BinaryOperator>(root);
+  if (!op || !op->getType()->isIntegerTy())
+    return;
+  unsigned w = root->getType()->getIntegerBitWidth();
+  auto arithmetic = [](Value *v) {
+    auto *b = dyn_cast<BinaryOperator>(v);
+    return b && (b->getOpcode() == Instruction::Add ||
+                 b->getOpcode() == Instruction::Sub ||
+                 b->getOpcode() == Instruction::Mul);
+  };
+  Loop *loop = nullptr;
+  WitnessExpression expr;
+  SmallPtrSet<Value *, 16> seen;
+  SmallVector<std::pair<Value *, bool>> work{{root, false}};
+  bool product = false;
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (ready) {
+      expr.instructions.push_back(cast<Instruction>(v));
+      continue;
+    }
+    if (!seen.insert(v).second || isa<ConstantInt>(v))
+      continue;
+    if (arithmetic(v)) {
+      auto *b = cast<BinaryOperator>(v);
+      product |= b->getOpcode() == Instruction::Mul &&
+                 !isa<ConstantInt>(b->getOperand(0)) && !isa<ConstantInt>(b->getOperand(1));
+      work.emplace_back(v, true);
+      for (Value *arg : b->operands())
+        work.emplace_back(arg, false);
+    } else {
+      auto *phi = carriedRegister(v, loops);
+      if (!phi || (loop && loop->getHeader() != phi->getParent()))
+        return;
+      loop = loops.getLoopFor(phi->getParent());
+      expr.inputs.emplace_back(v, phi);
+    }
+  }
+  if (!product || !loop || loop->contains(op))
+    return;
+  auto *header = loop->getHeader();
+  auto *entry = loop->getLoopPreheader();
+  auto *back = loop->getLoopLatch();
+  if (!entry || !back || counts[header].products >= MaxProposalsPerHeader)
+    return;
+
+  // Target expressions that are simpler than their components. When all
+  // inputs already have additive recurrences in this loop, leave them to
+  // scalar evolution rather than adding products to the induction query.
+  if (!components)
+    components.emplace(*header->getParent(), dt, loops);
+  if (llvm::all_of(expr.inputs, [&](auto binding) {
+        auto *phi = cast<PHINode>(binding.second);
+        auto *r = dyn_cast<SCEVAddRecExpr>(components->se.getSCEV(const_cast<PHINode *>(phi)));
+        return r && r->getLoop() == loop;
+      }))
+    return;
+
+  // Sample one arm of each merge and use zero for unknown inputs. A
+  // different arm or a term we do not understand can spoil the proposal,
+  // but cannot bypass its inductive check. Share subexpressions and break
+  // cycles at zero, including cycles through nested loops.
+  DenseMap<Value *, APInt> values;
+  auto evaluate = [&](Value *value) {
+    work.emplace_back(value, false);
+    while (!work.empty()) {
+      auto [v, ready] = work.pop_back_val();
+      if (!ready && !values.try_emplace(v, w, 0).second)
+        continue;
+      if (auto *c = dyn_cast<ConstantInt>(v))
+        values[v] = c->getValue();
+      else if (arithmetic(v)) {
+        auto *b = cast<BinaryOperator>(v);
+        if (!ready) {
+          work.emplace_back(v, true);
+          for (Value *arg : b->operands())
+            work.emplace_back(arg, false);
+          continue;
+        }
+        auto &x = values[b->getOperand(0)], &y = values[b->getOperand(1)];
+        values[v] = b->getOpcode() == Instruction::Add ? x + y
+                    : b->getOpcode() == Instruction::Sub ? x - y : x * y;
+      } else {
+        Value *arm = nullptr;
+        if (auto *p = dyn_cast<PHINode>(v); p && p->getParent() != header && loop->contains(p))
+          arm = p->getIncomingValue(0);
+        else if (auto *s = dyn_cast<SelectInst>(v))
+          arm = s->getTrueValue();
+        if (!arm)
+          continue;
+        if (ready)
+          values[v] = values[arm];
+        else {
+          work.emplace_back(v, true);
+          work.emplace_back(arm, false);
+        }
+      }
+    }
+    return values[value];
+  };
+  for (auto [arg, original] : expr.inputs) {
+    auto *p = cast<PHINode>(original);
+    auto *start = dyn_cast<ConstantInt>(p->getIncomingValueForBlock(entry));
+    if (!start)
+      return;
+    values[arg] = start->getValue();
+  }
+  APInt initial = evaluate(root);
+  values.clear();
+  for (auto [arg, original] : expr.inputs)
+    values[arg] = APInt(w, 0);
+  APInt origin = evaluate(root);
+  values.clear();
+  DenseMap<Value *, APInt> next;
+  for (auto [arg, original] : expr.inputs) {
+    auto *p = cast<PHINode>(original);
+    next[arg] = evaluate(p->getIncomingValueForBlock(back));
+  }
+  values = std::move(next);
+  APInt delta = evaluate(root) - origin;
+  expr.ownedInstructions = std::make_shared<ProposalInstructions>();
+  auto own = [&](Instruction *i) {
+    expr.ownedInstructions->values.push_back(i);
+    expr.instructions.push_back(i);
+    return i;
+  };
+  Value *rhs = ConstantInt::get(root->getType(), initial);
+  if (!delta.isZero()) {
+    for (PHINode &phi : header->phis()) {
+      if (phi.getType() != root->getType())
+        continue;
+      auto *start = dyn_cast<ConstantInt>(phi.getIncomingValueForBlock(entry));
+      auto step = constantStep(phi, *loop);
+      if (!start || !step || (!step->isOne() && !step->isAllOnes()))
+        continue;
+      expr.inputs.emplace_back(&phi, &phi);
+      auto *count = own(BinaryOperator::CreateSub(&phi, start));
+      auto *scale = ConstantInt::get(root->getType(), step->isOne() ? delta : -delta);
+      rhs = own(BinaryOperator::CreateAdd(rhs, own(BinaryOperator::CreateMul(count, scale))));
+      break;
+    }
+    if (isa<ConstantInt>(rhs))
+      return;
+  }
+  expr.result = own(new ICmpInst(ICmpInst::ICMP_EQ, root, rhs));
+  expr.origin = "expression recurrence";
+  expr.productRecurrence = true;
+  detach(expr);
+  Candidate c{header, {}, {}};
+  c.witness = std::make_shared<WitnessExpression>(std::move(expr));
+  out.push_back(std::move(c));
+  ++counts[header].products;
+}
 
 // Project the comparison and its guard together. A saved load that
 // dominates the header remains an SSA input. A fixed reload after the
@@ -2028,10 +2293,13 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
 // the short-circuit form in which a failing arm supplies zero to a join.
 // These are proposals only. Entry and preservation must establish each one.
 static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
-                                std::vector<Candidate> &out) {
+                                ElementGoals &goals, std::vector<Candidate> &out) {
   if (loops.empty())
     return;
   DenseMap<BasicBlock *, PostCounts> counts;
+  SmallPtrSet<Value *, 16> proposed;
+  std::optional<ComponentRecurrences> components;
+  DenseMap<const Value *, SmallVector<const Value *, 2>> copies;
   SmallVector<std::pair<Value *, bool>> work;
   auto avoid = [&](BasicBlock *from, BasicBlock *to) {
     if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
@@ -2039,6 +2307,10 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
         work.emplace_back(br->getCondition(), br->getSuccessor(1) == to);
   };
   for (auto &i : instructions(f)) {
+    if (auto *w = dyn_cast<StoreInst>(&i))
+      if (auto *r = dyn_cast<LoadInst>(w->getValueOperand()))
+        copies[getUnderlyingObject(w->getPointerOperand())].push_back(
+            getUnderlyingObject(r->getPointerOperand()));
     auto *call = dyn_cast<CallBase>(&i);
     if (!call || !call->getCalledFunction())
       continue;
@@ -2078,8 +2350,30 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
         work.emplace_back(arg, truth);
       continue;
     }
-    if (auto *cmp = dyn_cast<CmpInst>(i))
+    if (auto *cmp = dyn_cast<ICmpInst>(i))
+      observeElement(*cmp, truth, goals);
+    if (auto *cmp = dyn_cast<CmpInst>(i)) {
       postHeaderExpression(*cmp, truth, loops, dt, out, counts);
+      for (Value *arg : cmp->operands())
+        if (proposed.insert(arg).second)
+          expressionRecurrence(arg, loops, dt, components, out, counts);
+    }
+  }
+
+  // A copied array may be the only one the consumer observes. Propagate
+  // the proposal, never a proved fact. Each writer has its own obligations.
+  SmallVector<const Value *> pending;
+  for (auto &item : goals)
+    pending.push_back(item.first);
+  while (!pending.empty()) {
+    auto *dst = pending.pop_back_val();
+    auto found = copies.find(dst);
+    if (found == copies.end())
+      continue;
+    auto goal = goals.lookup(dst);
+    for (auto *src : found->second)
+      if (goals.try_emplace(src, goal).second)
+        pending.push_back(src);
   }
 }
 
@@ -2162,8 +2456,9 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // their own header, where entry and preservation can check them.
       DominatorTree dt(*f);
       LoopInfo loops(dt);
+      ElementGoals goals;
       if (calls.unreachCall)
-        postLoopComparisons(*f, loops, dt, out);
+        postLoopComparisons(*f, loops, dt, goals, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
@@ -2176,8 +2471,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       }
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
-        writtenPrefix(*loop, out);
-
+        writtenPrefix(*loop, goals, out);
       }
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));

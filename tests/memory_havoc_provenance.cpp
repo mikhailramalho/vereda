@@ -933,8 +933,12 @@ int main() {
     };
     assert(collision() == camada::CheckResult::UNSAT);
     assert(t.separations().front().asserted);
+    assert(!t.dumpExact(same, /*inductionStep=*/true).empty());
+    assert(t.separations().front().asserted);
     t.rollbackConstraints(mark);
     assert(!t.separations().front().asserted);
+    assert(!t.dumpExact(same, /*inductionStep=*/false).empty());
+    assert(!t.separationsEager() && !t.separations().front().asserted);
     (*solver)->push();
     assert(collision() == camada::CheckResult::UNSAT);
     (*solver)->pop();
