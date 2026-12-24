@@ -37,7 +37,8 @@ The submitted change leaves those alternatives alone.
 ## Measurement
 
 Compared Release builds against d7eaa8201 with LLVM 23 and Bitwuzla.
-Use the frontend with --property unreach-call --unwind 12. Run in
+Use --unwind 12 with default checks for the stress case. Add
+--property unreach-call only for SV-Benchmarks. Run in
 base, patch, patch, base, base, patch order and take median solver
 seconds. For formula size add --dump-smt-too separately.
 
@@ -45,15 +46,17 @@ The stress case uses one initially zero global _Atomic int x. A worker
 writes constants 1 through N to x in one __VERIFIER_atomic_begin/end
 pair. Main creates the worker, reads x ten times and joins. Each read
 uses its own local r and immediately checks __VERIFIER_assert(r == 0 ||
-r == N). Spell out all stores and reads. Each case proves successful.
+r == N). Spell out all stores and reads. All 13 checks pass in each case, including the ten explicit assertions.
+A previous measurement used unreach-call on this input and measured
+only the three implicit thread obligations. These numbers replace it.
 All ten sc_source clocks disappear. This tests the targeted mechanism,
 not its prevalence.
 
 | Stores | Base bytes | Patch bytes | Base seconds | Patch seconds |
 |---|---:|---:|---:|---:|
-| 4 | 39412 | 29036 | 0.070 | 0.031 |
-| 12 | 64104 | 33105 | 0.142 | 0.047 |
-| 32 | 125389 | 42751 | 0.266 | 0.047 |
+| 4 | 39532 | 29156 | 0.687 | 0.109 |
+| 12 | 64224 | 33225 | 1.637 | 0.097 |
+| 32 | 125509 | 42871 | 3.888 | 0.132 |
 
 On SV-Benchmarks c/pthread-deagle/*.i and c/pthread-wmm/mix000.opt.c
 the following controls had byte-identical SMT dumps and unchanged
