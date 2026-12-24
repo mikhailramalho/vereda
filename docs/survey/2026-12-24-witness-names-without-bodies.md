@@ -101,6 +101,10 @@ Whole runs with `--incremental-bmc --k-induction` and a witness, 60 s limit:
 | `pals_opt-floodmax.5.3` lhb-reducer | false | 27.8 s | 8.9 s |
 | `pals_opt-floodmax.5.4` lhb-reducer | false | 21.6 s | 7.7 s |
 
+Against main at c71ff8d3f, which has #2602, both `vfio-pci` tasks reach the
+60 s limit without a verdict when eight runs share the machine, and take 1.9 s
+with this change. Five tasks of `eca-rers2012` keep their verdict and time.
+
 ## Not adopted
 
 Data race witnesses still use the full tree. They need the start column of the
