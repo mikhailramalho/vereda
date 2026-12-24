@@ -775,7 +775,6 @@ private:
   State::Cell partition(State &st, uint64_t object);
   // Record candidate destinations before flushing any bytes for a write.
   // Existing partitions remain valid and still receive symbolic writes.
-  bool addressStored = false; // some store wrote AddressProvenance
   void noteWrite(State &st, encode::Term p);
   // Monotone across paths and bounds: forgetting a candidate could create
   // partitions again after an unresolved write. This affects storage only.
@@ -944,6 +943,7 @@ private:
   // false when only reading every offset would tell.
   bool provenanceOffsets(encode::Term array, uint64_t o,
                          llvm::SmallVectorImpl<encode::Term> &offsets);
+  bool addressStored = false; // some store wrote AddressProvenance
   // Factored many-to-many copy provenance: every destination in dests (or the
   // enclosing separate object when dests is empty) may receive pointers from
   // any source in sources. Stored factored instead of as sources x dests edges.
