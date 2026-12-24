@@ -1,5 +1,5 @@
-// RUN: --property-file %S/properties/unreach-call.prp -m32 --k-induction --max-k-step 3
-// RUN: --property-file %S/properties/unreach-call.prp -m64 --k-induction --max-k-step 3
+// RUN: --property-file %S/properties/unreach-call.prp -m32 --k-induction --max-k-step 3 --no-scalar-reachability
+// RUN: --property-file %S/properties/unreach-call.prp -m64 --k-induction --max-k-step 3 --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // A captured callee local is concrete during its call. Earlier calls leave

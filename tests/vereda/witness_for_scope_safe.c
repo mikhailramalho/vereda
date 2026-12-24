@@ -1,6 +1,6 @@
 // A for initializer is not in scope before the loop keyword.
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness - --no-scalar-reachability
+// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness - --no-scalar-reachability
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: content: \[\]

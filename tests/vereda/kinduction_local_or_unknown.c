@@ -1,4 +1,4 @@
-// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 3
+// RUN: --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 3 --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 extern unsigned __VERIFIER_nondet_uint(void);

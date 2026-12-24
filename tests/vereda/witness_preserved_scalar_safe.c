@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness - --no-scalar-reachability
+// RUN: -m64 --k-induction --max-k-step 4 --property-file %S/properties/unreach-call.prp --witness - --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: type: loop_invariant
 // EXPECT: value: .*value.*% 2ULL

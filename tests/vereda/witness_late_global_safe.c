@@ -1,6 +1,6 @@
 // A global defined after the loop is not a visible source name there.
-// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness -
-// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness -
+// RUN: -m32 --k-induction --max-k-step 4 --property unreach-call --witness - --no-scalar-reachability
+// RUN: -m64 --k-induction --max-k-step 4 --property unreach-call --witness - --no-scalar-reachability
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Loop invariant candidate @later

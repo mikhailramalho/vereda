@@ -362,7 +362,7 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text("unsigned a[1024];\nint main(void) { unsigned d = 2;\n"
                       " for (unsigned i = 0; i < 1024; ++i) a[i] = i / d; return 0; }\n")
     for property_name in ("unreach-call", "no-overflow"):
-        flags = ["--property", property_name]
+        flags = ["--property", property_name, "--no-scalar-reachability"]
         # No-overflow has no check left here, so it answers without a walk (#870).
         output = check(command + [str(source)] + flags, 0,
                        "Summarised 1 array loop(s)" if property_name == "unreach-call"

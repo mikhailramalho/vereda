@@ -1,5 +1,5 @@
-// RUN: -m32 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness -
-// RUN: -m64 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness -
+// RUN: -m32 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness - --no-scalar-reachability
+// RUN: -m64 --k-induction --k-step 2 --max-k-step 10 --property unreach-call --witness - --no-scalar-reachability
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Proved by k-induction
 // EXPECT: invariant_set

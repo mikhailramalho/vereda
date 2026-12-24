@@ -101,6 +101,10 @@ static cl::opt<bool> noSummarizeArrayLoops(
     "no-summarize-array-loops",
     cl::desc("Unroll the counting loops that only write a[i], check or count, instead of "
              "replacing them by their effect"), cl::cat(veredaOptions));
+static cl::opt<bool> noScalarReachability(
+    "no-scalar-reachability",
+    cl::desc("Do not try to exclude the error calls by the ranges of private scalar globals "
+             "before the walk"), cl::cat(veredaOptions));
 static cl::opt<bool> forceMallocSuccess("force-malloc-success",
                                         cl::desc("malloc never returns null"), cl::cat(veredaOptions));
 static cl::opt<bool> ubPointerCheck(
@@ -3139,7 +3143,7 @@ static int run(int argc, char **argv) {
   std::vector<vereda::analysis::Candidate> closureProposals;
   // This proof needs neither an induction step nor a particular bound.
   // Leave requested unwinding checks and formula dumps to the walk.
-  if (property == Property::UnreachCall && !multiProperty &&
+  if (property == Property::UnreachCall && !multiProperty && !noScalarReachability &&
       !unwind.getNumOccurrences() && loopBounds.empty() &&
       !dumpSMTOnly && !dumpSMTToo && invariantMarkers.empty()) {
     using vereda::analysis::Exclusion;

@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --max-k-step 3
-// RUN: -m64 --property unreach-call --max-k-step 3
+// RUN: -m32 --property unreach-call --max-k-step 3 --no-scalar-reachability
+// RUN: -m64 --property unreach-call --max-k-step 3 --no-scalar-reachability
 // EXPECT: Explicit-state search exhausted 2 reachable states
 // EXPECT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
