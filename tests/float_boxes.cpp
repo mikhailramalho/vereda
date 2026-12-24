@@ -4,10 +4,15 @@
 #undef NDEBUG
 #include "solver/float_boxes.h"
 #include "solver/solver.h"
+#include <bit>
+#include <bitset>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 using camada::CheckResult;
@@ -15,8 +20,66 @@ using camada::FPEncoding;
 using camada::SMTExprRef;
 using vereda::solver::BoxResult;
 
+// Whether a result can be a NaN, for each operation and each way to get one:
+// a NaN operand in every position, and special numbers. Boxes that forget one
+// refute the claim. Without the cause they have to refute it.
+static void checkNaNs() {
+  auto created = vereda::solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto &s = **created;
+  auto sort = s.mkFPSort(8, 23, FPEncoding::Native);
+  auto rm = s.mkRM(camada::RM::ROUND_TO_EVEN, FPEncoding::Native);
+  auto number = [&](float f) {
+    return s.mkFPFromBin(std::bitset<32>(std::bit_cast<unsigned>(f)).to_string(), 8,
+                         FPEncoding::Native);
+  };
+  const float inf = INFINITY;
+  unsigned names = 0;
+  // A new input in [lo, hi], or a choice between it and NaN when nan is set.
+  auto input = [&](float lo, float hi, bool nan) {
+    auto name = std::to_string(names++);
+    auto x = s.mkSymbol("n" + name, sort);
+    s.addConstraint(s.mkAnd(s.mkFPLe(number(lo), x), s.mkFPLe(x, number(hi))));
+    return nan ? s.mkIte(s.mkSymbol("c" + name, s.mkBoolSort()), number(NAN), x) : x;
+  };
+  auto expect = [&](const SMTExprRef &result, bool nan) {
+    auto claim = s.mkFPIsNaN(result);
+    auto r = vereda::solver::refuteByBoxes(s, {claim}, /*branch=*/false);
+    assert((r.kind == BoxResult::Refuted) == !nan);
+    assert(s.checkSatAssuming({claim}) == (nan ? CheckResult::SAT : CheckResult::UNSAT));
+  };
+  using Op = std::function<SMTExprRef(SMTExprRef, SMTExprRef, SMTExprRef)>;
+  const std::pair<unsigned, Op> ops[] = {
+      {2, [&](auto x, auto y, auto) { return s.mkFPAdd(x, y, rm); }},
+      {2, [&](auto x, auto y, auto) { return s.mkFPSub(x, y, rm); }},
+      {2, [&](auto x, auto y, auto) { return s.mkFPMul(x, y, rm); }},
+      {2, [&](auto x, auto y, auto) { return s.mkFPDiv(x, y, rm); }},
+      {3, [&](auto x, auto y, auto z) { return s.mkFPFMA(x, y, z, rm); }},
+      {1, [&](auto x, auto, auto) { return s.mkFPSqrt(x, rm); }},
+      {1, [&](auto x, auto, auto) { return s.mkFPNeg(x); }},
+      {1, [&](auto x, auto, auto) { return s.mkFPAbs(x); }},
+      {1, [&](auto x, auto, auto) { return s.mkFPToIntegral(x, rm); }},
+      {1, [&](auto x, auto, auto) {
+         return s.mkFPToFP(x, s.mkFPSort(11, 52, FPEncoding::Native), rm); }},
+  };
+  for (const auto &[arity, op] : ops)
+    for (unsigned at = 0; at <= arity; ++at)
+      expect(op(input(1, 2, at == 0), input(1, 2, at == 1), input(1, 2, at == 2)), at < arity);
+  auto x = input(1, inf, false), y = input(1, inf, false), zero = input(-1, 1, false);
+  expect(s.mkFPAdd(x, y, rm), false);
+  expect(s.mkFPSub(x, y, rm), true);
+  expect(s.mkFPAdd(x, s.mkFPNeg(y), rm), true);
+  expect(s.mkFPMul(x, y, rm), false);
+  expect(s.mkFPMul(x, zero, rm), true);
+  expect(s.mkFPMul(zero, y, rm), true);
+  expect(s.mkFPDiv(x, y, rm), true);
+  expect(s.mkFPDiv(zero, zero, rm), true);
+  expect(s.mkFPSqrt(zero, rm), true);
+}
+
 int main(int argc, char **argv) {
   unsigned seed = argc > 1 ? atoi(argv[1]) : 1, rounds = argc > 2 ? atoi(argv[2]) : 100;
+  checkNaNs();
   std::mt19937 rng(seed);
   auto pick = [&](size_t n) { return size_t(rng() % n); };
   unsigned answers[3] = {}, wrongProposals = 0;
