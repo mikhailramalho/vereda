@@ -8245,6 +8245,8 @@ private:
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
       if (assumingIteration) {
+        if (opts.induction == 1 && opts.candidateTransition)
+          opts.candidateTransition->violation = assumedViolations;
         for (Arrival &a : back)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
         // A path that leaves the loop in an assumed iteration ends where its

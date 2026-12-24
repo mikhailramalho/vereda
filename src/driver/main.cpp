@@ -13,6 +13,7 @@
 #include "analysis/thread_invariant.h"
 #include "analysis/thread_modular.h"
 #include "checks/checks.h"
+#include "encode/backward.h"
 #include "encode/encoder.h"
 #include "ir/load.h"
 #include "ir/threads.h"
@@ -912,6 +913,89 @@ static void sampleAffineImages(BMCState &state, const StepInputs &failed,
     out.insert(out.end(), std::make_move_iterator(learned.begin()),
                std::make_move_iterator(learned.end()));
   }
+}
+
+// Failed steps can contain states that lead to a violation yet are
+// unreachable from entry. Close those states under one-step predecessors
+// and let the normal candidate path independently check the complement.
+static void backwardProposal(BMCState &state, ArrayRef<vereda::analysis::Candidate> known,
+                             std::vector<vereda::analysis::Candidate> &out) {
+  using namespace vereda;
+  auto &step = state.transition;
+  if (!step.violation || step.hypotheses.size() != 1)
+    return;
+  auto &[header, inputs] = *step.hypotheses.begin();
+  auto it = step.goals.find(header);
+  if (inputs.size() != 1 || it == step.goals.end() || it->second.size() != 1)
+    return;
+  auto &output = it->second.front();
+  DenseMap<const Value *, unsigned> widths;
+  for (auto &c : known)
+    if (c.header == header && c.terms.size() == 1 && c.terms.front().second.isOne() &&
+        !c.ifSignedLE && !c.modulus && c.allowed.size() == 1 && !c.allowed.front().isEmptySet())
+      widths[c.terms.front().first] = c.allowed.front().getUnsignedMax().getActiveBits();
+  SmallVector<encode::RegisterImage, 8> registers;
+  SmallVector<std::pair<const PHINode *, unsigned>, 16> bits;
+  for (auto &p : header->phis()) {
+    if (!p.getType()->isIntegerTy())
+      continue;
+    auto x = inputs.front().values.find(&p), y = output.values.find(&p);
+    if (x == inputs.front().values.end() || y == output.values.end())
+      return;
+    unsigned width = p.getType()->getIntegerBitWidth();
+    if (width > analysis::MaxSavedFacts - bits.size() || x->second.width() != width)
+      return;
+    if (auto w = widths.find(&p); w != widths.end())
+      width = std::min(width, w->second);
+    registers.push_back({x->second, y->second, width});
+    for (unsigned i = 0; i < p.getType()->getIntegerBitWidth(); ++i)
+      bits.emplace_back(&p, i);
+  }
+  if (bits.empty())
+    return;
+  auto diagram = encode::backwardInvariant(state.terms, registers, output.guard, step.violation,
+                                           analysis::MaxSavedFacts);
+  if (diagram.empty())
+    return;
+  // Use private arguments so synthesizing the expression never changes
+  // use lists in the verified program. The step rebinds them at each visit.
+  auto &ctx = header->getContext();
+  auto expression = std::make_shared<analysis::WitnessExpression>();
+  auto storage = std::make_shared<analysis::ProposalInstructions>();
+  DenseMap<const Value *, Value *> leaves;
+  SmallVector<Value *, 16> conditions(bits.size());
+  SmallVector<Value *, 16> values{ConstantInt::getFalse(ctx), ConstantInt::getTrue(ctx)};
+  auto emit = [&](Instruction *inst) {
+    storage->values.push_back(inst);
+    return inst;
+  };
+  for (auto [bit, low, high] : diagram) {
+    auto &test = conditions[bit];
+    if (!test) {
+      auto [p, idx] = bits[bit];
+      auto *ty = p->getType();
+      auto &input = leaves[p];
+      if (!input) {
+        storage->inputs.push_back(std::make_shared<Argument>(ty));
+        input = storage->inputs.back().get();
+        expression->inputs.emplace_back(input, p);
+      }
+      test = input;
+      if (!ty->isIntegerTy(1)) {
+        auto *bitMask = ConstantInt::get(ty, APInt::getOneBitSet(ty->getIntegerBitWidth(), idx));
+        auto *masked = emit(BinaryOperator::CreateAnd(input, bitMask));
+        test = emit(new ICmpInst(ICmpInst::ICMP_NE, masked, ConstantInt::get(ty, 0)));
+      }
+    }
+    values.push_back(emit(SelectInst::Create(test, values[high], values[low])));
+  }
+  expression->origin = "backward Boolean invariant";
+  expression->result = values.back();
+  expression->instructions = storage->values;
+  expression->ownedInstructions = std::move(storage);
+  analysis::Candidate candidate{header};
+  candidate.witness = std::move(expression);
+  out.push_back(std::move(candidate));
 }
 
 // Test the whole new family together: a supporting bound may be needed
@@ -4219,6 +4303,13 @@ static int run(int argc, char **argv) {
         if (!extra.empty() && depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth)
           refuteOnTransition(*retainedSteps[blockedStep], extra, candidateSlots);
+        if (property == Property::UnreachCall && depth == 1 && retainedSteps[blockedStep] &&
+            stepSettled[blockedStep] && solvedDepth[blockedStep] == depth) {
+          auto count = extra.size();
+          backwardProposal(*retainedSteps[blockedStep], stepCandidates[blockedStep].list, extra);
+          if (extra.size() != count)
+            info() << "Loop invariant candidate " << extra.back().describe(candidateSlots) << "\n";
+        }
         proposeToSteps(extra);
       }
       // The claims that hid a projection may have failed since.
