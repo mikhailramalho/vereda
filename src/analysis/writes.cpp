@@ -423,7 +423,7 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "free" || name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
          name == "__vereda_c_locale" || name == "__vereda_threaded" ||
-         name == "__vereda_library_held" ||
+         name == "__vereda_library_held" || ir::isPointerQuery(name) ||
          // The walker turns this trap into a check, with no memory write.
          name == "llvm.ubsantrap" ||
          // The failing branch carries the nonnull test. The walker reports
