@@ -3,6 +3,7 @@
 #include "encode/terms.h"
 #include "memory/memory.h"
 #include "solver/solver.h"
+#include <bitwuzla/cpp/parser.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LLVMContext.h>
@@ -416,6 +417,36 @@ static void hiddenChainBoundaries(unsigned bits) {
   }
 }
 
+// Check the standalone query in an independent solver. The original solver
+// must still be free to use the optional chain on its first attempt.
+static void exactDump(Terms &t, Term claim, bool sat) {
+  auto script = t.dumpExact(claim, /*inductionStep=*/false);
+  bitwuzla::TermManager tm;
+  bitwuzla::Options options;
+  bitwuzla::parser::Parser parser(tm, options);
+  parser.parse(script, /*parse_only=*/true, /*parse_file=*/false);
+  assert(parser.bitwuzla()->check_sat() ==
+         (sat ? bitwuzla::Result::SAT : bitwuzla::Result::UNSAT));
+}
+
+static void pendingLayoutDump(unsigned bits) {
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  Term a = t.symbol("a", (*solver)->mkBVSort(bits));
+  Term b = t.symbol("b", (*solver)->mkBVSort(bits));
+  t.delayLayout();
+  Term fixed = t.eq(a, t.bv(4096, bits));
+  t.addLayout(fixed);
+  assert(t.deferSeparation(t.boolean(true), a, a, b, b));
+  auto epoch = t.constraintsEpoch();
+  exactDump(t, t.lnot(fixed), false);
+  exactDump(t, t.eq(a, b), false);
+  exactDump(t, t.eq(b, t.bv(4097, bits)), true);
+  assert(t.delayingLayout() && t.constraintsEpoch() == epoch);
+  assert(!t.separationsEager() && !t.separations().front().asserted);
+}
+
 // Two observed objects still generate a full budget of pair comparisons
 // against a long hidden chain. The optional order must be retractable even
 // after rollback, and adjacency is legal only between the observed objects.
@@ -439,6 +470,18 @@ static void mixedOrder(unsigned bits) {
     Term adjacent = t.eq(first, t.add(last, t.bv(4, bits)));
     Term overlap = t.eq(hidden, last);
     auto check = [&] {
+      // Dump both the original and restored queue. A dump must materialize
+      // the exact order without consuming the chain or any deferred range.
+      auto order = t.chainOrder();
+      assert(order);
+      auto epoch = t.constraintsEpoch();
+      auto before = mem.markLayout().freeOrder;
+      exactDump(t, adjacent, true);
+      exactDump(t, overlap, false);
+      exactDump(t, order, false);
+      assert(t.chainOrder() == order && t.constraintsEpoch() == epoch);
+      auto after = mem.markLayout().freeOrder;
+      assert(!after.emitted && after.deferred.size() == before.deferred.size());
       assert(t.hasDeferredFreeOrder() == (count > 1));
       if (count > 1) {
         assert((*solver)->checkSatAssuming(t.withChainOrder({t.queryTerm(adjacent)})) ==
@@ -507,6 +550,7 @@ int main(int argc, char **argv) {
         separationBoundaries(bits);
         hiddenChainBoundaries(bits);
         mixedOrder(bits);
+        pendingLayoutDump(bits);
       }
       else {
         assert(std::string_view(argv[2]) == "buffer");
