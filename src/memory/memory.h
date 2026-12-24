@@ -718,8 +718,9 @@ private:
   // private IDs. An unexplained read includes object 0 and every exposed
   // object, or sets *read so the caller adds those.
   // Without integers, none for an object fromAddress made.
+  struct ReadGroup;
   llvm::SmallVector<uint64_t, 4> candidates(encode::Term p, bool integers = true,
-                                   bool *read = nullptr);
+                                            bool *read = nullptr, ReadGroup *group = nullptr);
   // Build membership from sorted ids. For a complete selector we may
   // instead exclude a shorter complement, including integer arms.
   encode::Term matchesObjects(encode::Term p, llvm::ArrayRef<uint64_t> kept,
@@ -1007,7 +1008,12 @@ private:
   llvm::DenseMap<const void *, std::shared_ptr<const CandidateSet>> arrayCandidates[2];
   llvm::DenseMap<const void *, CandidateSet> pointerCandidates[2]; // indexed by integers
   llvm::DenseSet<const void *> candidateLeaves; // queried provBelow entries, including misses
-  void collectCandidates(encode::Term root, bool integers, bool arrayRoot, CandidateSet &result);
+  struct ReadGroup {
+    llvm::SmallVector<encode::Term, 4> arrays;
+    CandidateSet targets;
+  };
+  void collectCandidates(llvm::ArrayRef<encode::Term> roots, bool integers, bool arrayRoot,
+                         CandidateSet &result, ReadGroup *group = nullptr);
   // Constant-index stores above an array's first unexplained write. The
   // immutable array is retained as the cache key; newer versions share the
   // persistent byte map of a cached prefix. Offset arrays use object zero.
