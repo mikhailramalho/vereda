@@ -611,7 +611,8 @@ struct Proof {
       put(a, call);
       put(i, nullptr);
       t.pc = i->getNextNode();
-      if (auto passed = get(call->getArgOperand(3)); passed.range && worker->arg_size())
+      if (auto passed = get(call->getArgOperand(3));
+          passed.range && worker->arg_size() && worker->getArg(0)->getType()->isPointerTy())
         f.set({child, worker->getArg(0)}, passed);
       c.threads.push_back({&worker->getEntryBlock().front(), {}});
       arrive(c, f);
@@ -708,7 +709,8 @@ static bool invariantProof(Function &entry, bool race) {
           auto *store = dyn_cast<StoreInst>(u);
           // An exchange stores its operand whatever it reads.
           auto *swap = dyn_cast<AtomicRMWInst>(u);
-          if (swap && swap->getOperation() != AtomicRMWInst::Xchg) swap = nullptr;
+          if (swap && swap->getOperation() != AtomicRMWInst::Xchg)
+            swap = nullptr;
           Value *value = store ? store->getValueOperand() : swap ? swap->getValOperand() : nullptr;
           if (!value || (store ? store->getPointerOperand() : swap->getPointerOperand()) != g ||
               value->getType() != g->getValueType()) {
@@ -750,7 +752,8 @@ static bool invariantProof(Function &entry, bool race) {
     for (const auto &[g, domain] : proof.domains) {
       proof.finite.insert(g);
       for (auto *u : g->users())
-        if (isa<LoadInst, AtomicRMWInst>(u)) proof.finite.insert(u);
+        if (isa<LoadInst, AtomicRMWInst>(u))
+          proof.finite.insert(u);
     }
     // Comparisons preserve the selected control alternative across branches.
     for (auto &f : m) for (auto &i : instructions(f))
