@@ -1,5 +1,5 @@
 // RUN: --property-file %S/properties/unreach-call.prp
-// EXPECT: ^VERIFICATION UNKNOWN
+// EXPECT: ^FALSE_REACH$
 #include <pthread.h>
 #include <stdio.h>
 #ifdef VEREDA_NATIVE
@@ -14,6 +14,9 @@ void *worker(void *unused) {
   return 0;
 }
 int main(void) {
+#ifdef VEREDA_NATIVE
+  ungetc('7', stdin);
+#endif
   pthread_t t;
   pthread_create(&t, 0, worker, 0);
   pthread_join(t, 0);
