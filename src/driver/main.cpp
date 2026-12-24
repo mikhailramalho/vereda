@@ -1040,7 +1040,9 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (prefixes)
         state.terms.preserveProductWidths();
       if (none_of(candidates.list, [](const auto &c) { return c.positiveProduct.has_value(); }))
-        state.terms.abstractProducts(prefixes);
+        state.terms.abstractProducts(prefixes, any_of(candidates.list, [](const auto &c) {
+          return c.witness && c.witness->productRecurrence;
+        }));
       state.terms.abstractFloatingPoint();
       if (state.resumable())
         stepInfo() << "Resuming inductive step at bound " << k << "\n";

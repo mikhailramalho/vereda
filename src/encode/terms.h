@@ -227,7 +227,8 @@ public:
   // Enable only on the inductive step, before building any terms. A product
   // of two non-constant terms, and its overflow test, become unknown functions
   // of the operands. Nothing asserts their exact equations afterwards (#1363).
-  void abstractProducts(bool preserveWidth = false) {
+  void abstractProducts(bool preserveWidth = false, bool expand = false) {
+    expandProducts = expand;
     productAbstraction = true;
     preserveProductWidth = preserveWidth;
   }
@@ -1001,6 +1002,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   };
   std::vector<Division> divisions;
   bool productAbstraction = false;
+  bool expandProducts = false;
   bool preserveProductWidth = false;
   llvm::DenseSet<const void *> polynomialVariables;
   Ref polynomialBinary(Ref a, Ref b, Op op);
