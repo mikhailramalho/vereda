@@ -144,6 +144,16 @@ struct State {
     return locals.lookup(v);
   }
 
+  void eachFact(auto change) {
+    for (auto &item : globals)
+      change(item.second);
+    for (auto &item : locals)
+      change(item.second);
+    for (auto &frame : stack)
+      for (auto &item : frame.second)
+        change(item.second);
+  }
+
   // Restrict a snapshot and its still-equal copies, never a memory cell
   // merely because the snapshot was loaded from that cell. Symbol plus
   // modular offset identifies equality even across saved caller frames.
@@ -174,13 +184,7 @@ struct State {
     if (source.input) {
       if (auto *site = dyn_cast<CallInst>(source.input))
         record(site, ConstantInt::get(v->getContext(), narrowed.getLower() - source.offset->getValue()));
-      for (auto &item : globals)
-        restrict(item.second);
-      for (auto &item : locals)
-        restrict(item.second);
-      for (auto &frame : stack)
-        for (auto &item : frame.second)
-          restrict(item.second);
+      eachFact(restrict);
     }
     // Only values with one value per evaluation can be narrowed: the encoder
     // gives undef a fresh symbol at every use.
@@ -192,15 +196,10 @@ struct State {
   void fresh(CallInst *call) {
     // Invalidate copies from a previous invocation before reusing the
     // symbolic name. Otherwise two unrelated inputs could compare equal.
-    auto forget = [call](auto &v) {
-      for (auto &item : v)
-        if (item.second.input == call)
-          item.second = {};
-    };
-    forget(globals);
-    forget(locals);
-    for (auto &frame : stack)
-      forget(frame.second);
+    eachFact([call](Fact &f) {
+      if (f.input == call)
+        f = {};
+    });
     record(call, nullptr);
     locals[call] = Fact(ConstantInt::get(cast<IntegerType>(call->getType()), 0), call);
   }
