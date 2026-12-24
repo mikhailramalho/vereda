@@ -18642,10 +18642,14 @@ private:
       return;
     if (first)
       readChecks(c, guard, p, 1, st);
-    // A zero in the last byte proves that any in-bounds suffix
-    // terminates. Use the current memory, including conditional writes.
-    // This is a proof query only, not another program read. It cannot
-    // replace the intervening byte checks when tracking initialization.
+    // A zero in the last byte of p's object ends every string that starts
+    // inside it, whichever object that is and however far the first zero
+    // is: path, less the states where that byte is zero. The byte is read
+    // from the memory of this point of the walk, so a write on only some
+    // paths counts on those paths only, and bytes nothing wrote are not
+    // known to be zero. The load is for the query alone: it is no read of
+    // the program's, and makes no check. Under --ub-uninit-check the bytes
+    // before the zero need their own checks, so nothing is taken away.
     auto mayOverrun = [&](Term path) {
       if (opts.uninitCheck || t.isFalse(path))
         return path;
@@ -18653,6 +18657,9 @@ private:
       Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
       return t.land(path, t.lnot(t.eq(byte, t.bv(0, 8))));
     };
+    // Through a pointer into one of many objects, that is all that can be
+    // shown: a dead object or an offset past the end fails at the first
+    // byte, which readChecks above or the call's model reads.
     if (!t.constant(obj) && !incomplete() && !opts.uninitCheck &&
         unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
       return;
