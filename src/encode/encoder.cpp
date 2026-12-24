@@ -147,16 +147,46 @@ Term Encoder::fresh(Type *ty, const std::string &name, bool outside) {
   return t.symbol(id, sort(ty));
 }
 
+Encoder::Resolved Encoder::resolve(const Facts &facts, Term x) {
+  const Fact *f = facts.find(key(x));
+  if (!f || !f->equal)
+    return {x, f};
+  // A direct binding already costs one hop. Memoize longer chains only,
+  // sharing their suffixes between root and bounds queries.
+  const Fact *next = facts.find(key(f->equal));
+  if (!next || !next->equal)
+    return {f->equal, next ? next : f};
+  if (!resolvedFacts.same(facts)) {
+    resolved.clear();
+    resolvedFacts = facts;
+  }
+  SmallVector<const Fact *, 8> path;
+  Resolved result;
+  while (true) {
+    if (auto it = resolved.find(f); it != resolved.end()) {
+      result = it->second;
+      break;
+    }
+    path.push_back(f);
+    f = next;
+    next = facts.find(key(f->equal));
+    if (!next || !next->equal) {
+      // A constant has no record. Its bounds are on the preceding link.
+      result = {f->equal, next ? next : f};
+      break;
+    }
+  }
+  for (const Fact *link : path)
+    resolved.try_emplace(link, result);
+  return result;
+}
+
 Term Encoder::root(const Facts &facts, Term x) {
-  for (const Fact *f; (f = facts.find(key(x))) && f->equal;)
-    x = f->equal;
-  return x;
+  return resolve(facts, x).root;
 }
 
 std::optional<Terms::Bounds> Encoder::known(const Facts &facts, const Term &x) {
-  const Fact *f = facts.find(key(x));
-  for (const Fact *g; f && f->equal && (g = facts.find(key(f->equal)));)
-    f = g;
+  const Fact *f = resolve(facts, x).last;
   return f ? f->bounds : std::nullopt;
 }
 
