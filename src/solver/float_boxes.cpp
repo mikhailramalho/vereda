@@ -980,6 +980,35 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
   };
   if (!visit(start))
     return BoxResult::Refuted;
+  // Midpoints can miss a feasible assignment on the boundary until
+  // almost every representable value has been separated. Interleave one
+  // corner of the original box with each branching split. Never run a
+  // separate exponential search, and never use corners to refute a box.
+  struct Axis {
+    size_t input;
+    APFloat lo, hi;
+  };
+  SmallVector<Value> corner;
+  SmallVector<Axis> axes;
+  if (branch && f.floating)
+    for (const Value &v : start) {
+      if (v.kind == Value::FP && v.number && !v.lo->bitwiseIsEqual(*v.hi)) {
+        axes.push_back({corner.size(), *v.lo, *v.hi});
+        corner.push_back(Value::point(*v.lo));
+      } else
+        corner.push_back(middle(v));
+    }
+  auto advance = [&] {
+    // Binary increment, with one digit per varying floating input.
+    for (const auto &[i, lo, hi] : axes) {
+      if (corner[i].lo->bitwiseIsEqual(lo)) {
+        corner[i] = Value::point(hi);
+        return;
+      }
+      corner[i] = Value::point(lo);
+    }
+    axes.clear();
+  };
   std::vector<Open> open;
   open.push_back({std::move(start), f.unsettled});
   while (!open.empty()) {
@@ -1025,6 +1054,11 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     }
     if (best == None)
       return BoxResult::Open;
+    if (next.size() == 2 && !axes.empty()) {
+      if (f.possible(corner, certain) && certain)
+        return BoxResult::Reached;
+      advance();
+    }
     // Every box has to be refuted, so try first the one more likely to fail.
     llvm::stable_sort(next, [](const Open &a, const Open &b) { return a.unsettled < b.unsettled; });
     for (auto &o : next) open.push_back(std::move(o));
