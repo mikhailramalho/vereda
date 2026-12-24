@@ -238,9 +238,11 @@ public:
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
                    const llvm::DIType *debugType = nullptr);
-  // Pointer slots of a returned value, including ABI-coerced aggregates.
+  // Pointer slots of an SSA value, including ABI-coerced aggregates. At a
+  // call boundary, also recover address words in tagged integer registers.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
-                                     const llvm::DIType *debugType = nullptr);
+                                     const llvm::DIType *debugType = nullptr,
+                                     bool addressWords = false);
   // Set where the program can see two objects share an address: it compares
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
@@ -553,6 +555,10 @@ public:
   // stores its provenance too, which can double the solving time of a
   // program writing many integers to the heap or the stack.
   bool trackGarbage = false;
+  // Whether every object lies in the lower half of the address space, as
+  // those of a user program do on x86-64 and AArch64: no address of one is
+  // negative as a signed integer. Set before the first object is placed.
+  bool lowerHalf = false;
   // Where p points into a heap object the path freed (st.dead); false where
   // p is null, made from an integer, or into an object not from the heap.
   encode::Term freed(const State &st, encode::Term p);
@@ -873,6 +879,8 @@ private:
     bool observed = false;
   };
 
+  // The start of the last page objects may lie below.
+  encode::Term lastPage();
   encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
   static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,

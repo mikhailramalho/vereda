@@ -122,11 +122,14 @@ Term Memory::bytePtr(Term p, uint64_t i) {
 // No object reaches into the last page, which holds the error pointers
 // (Linux's ERR_PTR, MAP_FAILED) as the first holds null: a compare with a
 // constant in either page can then tell nothing of where objects lie.
+Term Memory::lastPage() {
+  APInt end = lowerHalf ? APInt::getSignedMaxValue(ptrBits) : APInt::getMaxValue(ptrBits);
+  return t.bv(end.getZExtValue() - (FirstPage - 1), ptrBits);
+}
 Term Memory::belowLastPage(Term b, Term size) {
   // Keep the endpoint shared with placement and separation constraints.
   // Moving the size to the other side was slower even for constant sizes.
-  Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
-  return t.land(t.lnot(t.addCarry(b, size)), t.ule(t.add(b, size), top));
+  return t.land(t.lnot(t.addCarry(b, size)), t.ule(t.add(b, size), lastPage()));
 }
 void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
                           const DeferredRange &r) {
@@ -423,7 +426,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       orderInitialized = true;
       if (!reserveLastPage) {
         reserveLastPage = true;
-        Term top = t.bv(APInt::getMaxValue(ptrBits).getZExtValue() - (FirstPage - 1), ptrBits);
+        Term top = lastPage();
         if (end != t.bv(FirstPage - 1, ptrBits))
           t.addLayout(t.ule(end, top));
         if (lowEnd != t.bv(0, ptrBits))
@@ -497,7 +500,7 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   // reservation any other object need only not wrap.
   Term fits;
   if (o.reused && o.kind == Kind::Stack && t.constant(o.size)) {
-    Term top = t.bv(-uint64_t(FirstPage), ptrBits);
+    Term top = lastPage();
     fits = t.land(t.ule(o.size, top), t.ule(b, t.sub(top, o.size)));
   } else if (!reserveLastPage) {
     fits = t.lnot(t.uaddo(b, o.size));
@@ -800,7 +803,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (const APInt *sz = t.constant(size);
       sz && !t.isFalse(exists) && kind != Kind::Code && (kind != Kind::Heap || unconditional)) {
     using U = unsigned __int128;
-    U room = (U(1) << ptrBits) - 2 * FirstPage;
+    U room = (U(1) << (ptrBits - lowerHalf)) - 2 * FirstPage;
     U need = sz->getActiveBits() <= 64 ? U(sz->getZExtValue()) + 2 + std::max<uint64_t>(align, 1)
                                        : room + 1;
     bool counted = kind != Kind::Heap;
@@ -812,7 +815,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   bool defer = false;
   if (!t.isFalse(exists)) {
     using U = unsigned __int128;
-    U limit = U(1) << (ptrBits - 2);
+    U limit = U(1) << (ptrBits - lowerHalf - 2);
     if (const APInt *sz = t.constant(size); sz && sz->getActiveBits() <= 64) {
       U need = U(sz->getZExtValue()) + std::max<uint64_t>(align, 1);
       if (endBounded && U(reserved) + need <= limit) {
@@ -2342,9 +2345,11 @@ static void pointerSlots(Type *ty, const DIType *debug, const DataLayout &dl,
 // LLVM packs SSA aggregates without memory padding and encodes pointer fields
 // with provenance. Reconstruct only their memory bytes before applying the
 // declared return layout; an ABI integer holding a pointer then counts too.
-std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType) {
+std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debugType,
+                                     bool addressWords) {
   std::vector<Term> roots;
-  if (!hasRootPointers(type, debugType))
+  bool slots = hasRootPointers(type, debugType);
+  if (!addressWords && !slots)
     return roots;
   DenseMap<uint64_t, Term> bytes, pointers;
   std::function<unsigned(Type *)> width = [&](Type *ty) -> unsigned {
@@ -2385,11 +2390,18 @@ std::vector<Term> Memory::valueRoots(Term value, Type *type, const DIType *debug
       // flag of cmpxchg) yields a one-bit vector. Only scalar i1 is Bool.
       v = v.isBool() ? t.ite(v, t.bv(1, 8), t.bv(0, 8)) : t.zext(v, 7);
     }
+    if (addressWords && ty->isIntegerTy())
+      for (unsigned lo = 0; lo + ptrBits <= v.width(); lo += ptrBits)
+        roots.push_back(fromAddress(t.extract(v, lo + ptrBits - 1, lo)));
+    if (!slots)
+      return;
     unsigned n = dl.getTypeStoreSize(ty);
     for (unsigned i = 0; i < n; ++i)
       bytes[off + i] = t.extract(v, 8 * i + 7, 8 * i);
   };
   unpack(value, type, 0);
+  if (!slots)
+    return roots;
   uint64_t extent = dl.getTypeAllocSize(type);
   pointerSlots(type, debugType, dl, 0, extent, [&](uint64_t off) {
     if (Term p = pointers.lookup(off)) {

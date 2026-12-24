@@ -2,6 +2,7 @@
 #include "analysis/numerical.h"
 #include "analysis/writes.h"
 #include "ir/callee.h"
+#include "util/persistent_array.h"
 #include <functional>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
@@ -307,9 +308,10 @@ public:
     for (Argument &arg : entry.args()) // the caller's, whatever main's own calls pass
       if (arg.getType()->isIntegerTy())
         record(&arg, full(arg.getType()));
-    State first;
-    for (GlobalVariable *g : scalars)
-      first.push_back(valueOf(g->getInitializer()));
+    top = State::build(scalars.size(), [&](unsigned i) { return full(scalars[i]->getValueType()); });
+    State first = State::build(scalars.size(), [&](unsigned i) {
+      return valueOf(scalars[i]->getInitializer());
+    });
     enter(&entry.getEntryBlock().front(), first);
     // The queue only follows the direct uses of a register. A visit can read
     // more, such as the operands of a comparison made in an earlier block, so
@@ -344,7 +346,7 @@ public:
           for (GlobalVariable *g : deciding) {
             auto it = index.find(g);
             ConstantRange value =
-                it == index.end() ? valueOf(g->getInitializer()) : input->second.state[it->second];
+                it == index.end() ? valueOf(g->getInitializer()) : input->second.state.get(it->second);
             if (const APInt *known = value.getSingleElement())
               facts.push_back({loop->getHeader(), g, ConstantInt::get(entry.getContext(), *known)});
           }
@@ -352,7 +354,8 @@ public:
   }
 
 private:
-  using State = SmallVector<ConstantRange, 0>;
+  using State = util::PersistentArray<ConstantRange>;
+  State top; // All scalars unknown, shared by projected callee inputs.
   struct Input {
     State state;
     unsigned joins = 0, sequence = 0;
@@ -501,7 +504,7 @@ private:
     auto narrow = [&](Value *operand, const ConstantRange &now) {
       if (auto it = current.find(operand); it != current.end())
         for (unsigned n : it->second)
-          state[n] = state[n].intersectWith(now);
+          state.set(n, state.get(n).intersectWith(now));
     };
     ConstantRange zero = numerical::zeroRange(v->getType()->getIntegerBitWidth());
     auto self =
@@ -530,6 +533,23 @@ private:
     enter(&to->front(), state);
   }
 
+  // Take the selected scalars from source and keep the rest from base.
+  // Share the larger side, including the entire state for empty/full masks.
+  static State overlay(const State &base, const State &source, const BitVector &mask) {
+    if (base.same(source))
+      return base;
+    if (mask.count() <= mask.size() / 2) {
+      State out = base;
+      for (unsigned n : mask.set_bits())
+        out.set(n, source.get(n));
+      return out;
+    }
+    State out = source;
+    for (int n = mask.find_first_unset(); n >= 0; n = mask.find_next_unset(n))
+      out.set(n, base.get(n));
+    return out;
+  }
+
   void resume(Function &callee, Instruction *next) {
     auto it = returns.find(&callee);
     if (it == returns.end())
@@ -541,20 +561,25 @@ private:
                        ? value->second.first
                        : full(call->getType()));
     }
-    State state = before.find(next)->second.state;
-    for (unsigned n : writes[&callee].set_bits())
-      state[n] = it->second.state[n];
-    enter(next, state);
+    enter(next, overlay(before.find(next)->second.state, it->second.state, writes[&callee]));
   }
 
   // Joins state into the facts kept for key; whether that changed them.
   template <typename Key>
   bool merge(DenseMap<Key *, Input> &facts, Key *key, const State &state) {
-    auto [it, changed] = facts.try_emplace(key, Input{state});
-    if (!changed) {
-      for (auto [old, now] : zip_equal(it->second.state, state))
-        changed |= join(old, now, it->second.joins);
-      it->second.joins += changed;
+    auto [it, changed] = facts.try_emplace(key);
+    Input &input = it->second;
+    if (changed)
+      input.state = state;
+    else {
+      // Shared subtrees cannot grow. Every changed leaf still sees the
+      // same widening count, advanced once for the entire state.
+      input.state = State::combine(input.state, state, [&](unsigned, ConstantRange old,
+                                                           const ConstantRange &now) {
+        changed |= join(old, now, input.joins);
+        return old;
+      });
+      input.joins += changed;
     }
     grew |= changed;
     return changed;
@@ -617,7 +642,7 @@ private:
             it != index.end()) {
           for (auto &held : current)
             erase(held.second, it->second);
-          state[it->second] = get(store->getValueOperand());
+          state.set(it->second, get(store->getValueOperand()));
           current[store->getValueOperand()].push_back(it->second);
         }
         continue;
@@ -668,11 +693,7 @@ private:
         merge(before, next, state);
         // A scalar the callee never touches bypasses it, and need not make
         // it run again.
-        State input = state;
-        for (unsigned n = 0; n < scalars.size(); ++n)
-          if (!uses[f].test(n))
-            input[n] = full(scalars[n]->getValueType());
-        enter(&f->getEntryBlock().front(), input);
+        enter(&f->getEntryBlock().front(), overlay(top, state, uses[f]));
         resume(*f, next);
         // The walker can bypass a linked library body, whose effects on the
         // scalars are none.
@@ -751,7 +772,7 @@ private:
       if (it == index.end())
         return full(i.getType());
       current[&i].push_back(it->second);
-      return state[it->second];
+      return state.get(it->second);
     }
     if (auto *op = dyn_cast<BinaryOperator>(&i))
       return numerical::evalBinary(op->getOpcode(), get(op->getOperand(0)), get(op->getOperand(1)));

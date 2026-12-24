@@ -47,7 +47,8 @@ with tempfile.TemporaryDirectory(prefix="sc-native-") as temp:
             print(source.name, "native compile only: undefined behavior")
             continue
         try:
-            result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+            result = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=10, cwd=temp,
                                     env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
                                          "ASAN_OPTIONS": "detect_leaks=0"})
         except subprocess.TimeoutExpired:
@@ -105,7 +106,8 @@ __attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
         exe = str(Path(temp) / "narrow")
         subprocess.run([clang, "-g", "-fsanitize=address,undefined", "-pthread", str(ir),
                         str(hooks), "-o", exe], check=True, timeout=30)
-        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+        result = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=10, cwd=temp,
                                 env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
                                      "ASAN_OPTIONS": "detect_leaks=0"})
         assert result.returncode == 42, (source.name, result.returncode, result.stderr)
@@ -203,7 +205,8 @@ __attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
         exe = str(Path(temp) / name)
         subprocess.run([clang, "-g", "-fsanitize=address,undefined", "-pthread",
                         str(ir), str(hooks), "-o", exe], check=True, timeout=30)
-        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+        result = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=10, cwd=temp,
                                 env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
                                      "ASAN_OPTIONS": "detect_leaks=0"})
         expected = 42 if name in ("github_8007", "github_8712_shared_counter_fail",
@@ -313,7 +316,8 @@ __attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
         exe = str(Path(temp) / name)
         subprocess.run([clang, "-g", "-fsanitize=address,undefined", "-pthread",
                         str(ir), str(hooks), "-o", exe], check=True, timeout=30)
-        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+        result = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=10, cwd=temp,
                                 env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
                                      "ASAN_OPTIONS": "detect_leaks=0"})
         assert result.returncode == (0 if safe else 42), (name, result.returncode, result.stderr)
@@ -337,7 +341,8 @@ __attribute__((noreturn)) void __assert_fail(const char *expr, const char *file,
         exe = str(Path(temp) / "posix_benchmark")
         subprocess.run([clang, "-g", "-fsanitize=address,undefined", "-pthread",
                         str(source), str(hooks), "-o", exe], check=True, timeout=30)
-        result = subprocess.run([exe], capture_output=True, text=True, timeout=10, cwd=temp,
+        result = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=10, cwd=temp,
                                 env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1",
                                      "ASAN_OPTIONS": "detect_leaks=0"})
         assert result.returncode == 42, (source.name, result.returncode, result.stderr)
