@@ -1309,6 +1309,7 @@ camada::SMTExprRef Terms::exactDivision(Op op, camada::SMTExprRef a,
 
 camada::SMTExprRef Terms::floatingPoint(FPOp op,
     const std::vector<camada::SMTExprRef> &args, const camada::SMTExprRef &exact) {
+  floatOperations = true;
   if (!fpAbstraction)
     return exact;
   std::vector<camada::SMTSortRef> domain;
@@ -5413,42 +5414,45 @@ void Terms::addOrderFact(OrderRelations &relations, const void *id, bool holds) 
 
 void Terms::OrderRelations::Edges::add(Ref a, Ref b, bool strict) {
   next[a.id()].emplace_back(b.id(), strict);
-  forward = reverse = Unchecked;
+  for (auto &search : searches)
+    search.source = nullptr;
 }
 
 bool Terms::OrderRelations::Edges::reaches(Ref a, Ref b, bool strict) const {
-  if (next.empty() || !next.count(a.id()))
+  if (!next.contains(a.id()))
     return false;
-  if ((from != a.id() || to != b.id()) && (from != b.id() || to != a.id())) {
-    from = a.id();
-    to = b.id();
-    forward = reverse = Unchecked;
+  if (searches[recent].source != a.id())
+    recent ^= 1;
+  auto &search = searches[recent];
+  if (search.source != a.id()) {
+    search.source = a.id();
+    search.reached.clear();
+    search.pending.clear();
+    search.reached[a.id()] = Inclusive;
+    search.pending.push_back(a.id());
   }
-  Path &path = from == a.id() ? forward : reverse;
-  if (path == Unchecked) {
-    path = None;
-    // A strict edge anywhere makes the path strict. An inclusive path
-    // alone cannot rule out a later strict path to the same target.
-    llvm::SmallVector<std::pair<const void *, bool>, 16> work{{a.id(), false}};
-    llvm::SmallDenseMap<const void *, uint8_t, 16> seen;
-    while (!work.empty()) {
-      auto [at, pathStrict] = work.pop_back_val();
-      unsigned bit = pathStrict ? 2 : 1;
-      if (seen[at] & bit)
-        continue;
-      seen[at] |= bit;
-      if (at == b.id()) {
-        path = pathStrict ? Strict : Inclusive;
-        if (pathStrict)
-          break;
+  // Pause as soon as a sufficient path exists. A later strict query can
+  // resume the same frontier. A strict path subsumes an inclusive one, so
+  // each vertex enters the worklist at most twice, even on cycles.
+  Path needed = strict ? Strict : Inclusive;
+  while (search.reached.lookup(b.id()) < needed) {
+    if (search.pending.empty())
+      return false;
+    auto at = search.pending.pop_back_val();
+    auto it = next.find(at);
+    if (it == next.end())
+      continue;
+    Path path = search.reached.lookup(at);
+    for (auto [dest, edgeStrict] : it->second) {
+      Path via = edgeStrict ? Strict : path;
+      Path &best = search.reached[dest];
+      if (via > best) {
+        best = via;
+        search.pending.push_back(dest);
       }
-      auto it = next.find(at);
-      if (it != next.end())
-        for (auto [dest, edgeStrict] : it->second)
-          work.emplace_back(dest, pathStrict || edgeStrict);
     }
   }
-  return path == Strict || (!strict && path == Inclusive);
+  return true;
 }
 
 int Terms::orderTruth(const OrderRelations &relations, const Ref &condition, Known known) const {

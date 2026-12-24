@@ -7,9 +7,12 @@ extern float __VERIFIER_nondet_float(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assume(int);
 extern void __VERIFIER_assert(int);
+// The solver finds x and y one apart; the points that boxes try are not.
 int main(void) {
   float x = __VERIFIER_nondet_float();
   if (!(x >= 2.0f && x <= 4.0f)) return 0;
+  float y = __VERIFIER_nondet_float();
+  if (!(y - x == 1.0f)) return 0;
   float q = 0.0f, r = 0.0f;
   // A nondet n keeps the loop's exit test from folding (#1325); assuming
   // n >= 100 after the loop keeps its trip count.

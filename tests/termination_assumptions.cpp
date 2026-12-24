@@ -26,7 +26,7 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
   if (result.unbounded.empty() != proven)
     llvm::errs() << "case " << index << ": " << result.unbounded << "\n";
   assert(result.unbounded.empty() == proven);
-  assert(result.unseen.empty() == !unseen);
+  assert((result.unseen.empty() && result.callback.empty()) == !unseen);
 }
 
 int main() {

@@ -6979,6 +6979,71 @@ static void lowerErrorExits(Module &m) {
   }
 }
 
+using Initializer = std::pair<uint64_t, Constant *>;
+
+// An ELF section can register callbacks without an llvm.global_ctors entry.
+// Keep the data itself intact. Only LLVM retention lists may refer to it,
+// since an earlier callback could otherwise overwrite a later registration.
+static void appendInitArrays(Module &m, SmallVectorImpl<Initializer> &ctors) {
+  // Module assembly can contribute slots without creating a global.
+  for (const auto &fragment : m.getModuleInlineAsm())
+    for (StringRef name : {".init_array", ".preinit_array", ".fini_array", ".ctors", ".dtors"})
+      if (StringRef(fragment.Asm).contains(name))
+        throw Unsupported("module-level assembly");
+
+  SmallDenseSet<uint64_t, 8> priorities;
+  for (const auto &ctor : ctors)
+    priorities.insert(ctor.first);
+  for (GlobalObject &object : m.global_objects()) {
+    StringRef section = object.getSection();
+    if (!section.consume_front("."))
+      continue;
+    StringRef kind = section.split('.').first;
+    if (is_contained<StringRef>({"preinit_array", "fini_array", "ctors", "dtors"}, kind))
+      throw Unsupported("unsupported runtime section ." + section.str());
+    if (kind != "init_array")
+      continue;
+    unsigned priority = 65535;
+    if (section.consume_front("init_array.") &&
+        (section.getAsInteger(10, priority) || priority > 65535))
+      throw Unsupported("unsupported .init_array priority");
+    // Equal priorities in different registrations depend on linker order.
+    // Over-alignment can insert padding that the loader calls as a pointer.
+    if (!priorities.insert(priority).second)
+      throw Unsupported("ambiguous .init_array order");
+    auto *g = dyn_cast<GlobalVariable>(&object);
+    if (!m.getTargetTriple().isOSBinFormatELF() || !g || !g->hasUniqueInitializer() ||
+        g->isThreadLocal() || g->hasComdat() || g->getAddressSpace() ||
+        g->getAlign().valueOrOne().value() > m.getDataLayout().getPointerSize())
+      throw Unsupported("unsupported .init_array storage");
+    for (User *u : g->users()) {
+      auto *list = dyn_cast<ConstantArray>(u);
+      if (!list || !all_of(list->users(), [](User *user) {
+            auto *v = dyn_cast<GlobalVariable>(user);
+            return v && (v->getName() == "llvm.used" || v->getName() == "llvm.compiler.used");
+          }))
+        throw Unsupported("observable .init_array storage");
+    }
+    auto append = [&](Value *v) {
+      auto *f = dyn_cast<Function>(v);
+      if (!f || f->isDeclarationForLinker() || f->getCallingConv() != CallingConv::C ||
+          !f->getReturnType()->isVoidTy() || f->isVarArg() || f->getAddressSpace())
+        throw Unsupported("unsupported .init_array callback");
+      for (Argument &arg : f->args())
+        if (arg.getArgNo() == 0 ? !arg.getType()->isIntegerTy(32)
+                                : arg.getType() != PointerType::getUnqual(m.getContext()))
+          throw Unsupported("unsupported .init_array argument");
+      ctors.emplace_back(priority, f);
+    };
+    if (auto *array = dyn_cast<ConstantArray>(g->getInitializer())) {
+      for (Value *v : array->operands())
+        append(v);
+    } else {
+      append(g->getInitializer());
+    }
+  }
+}
+
 // Materialise the runtime entry before any reachability or termination audit.
 // Keep the public signature so argv initialisation and --function still select
 // the same entry. Inline the source main so induction sees its loops directly.
@@ -6986,7 +7051,6 @@ static CallInst *lowerGlobalInitializers(Module &m, StringRef entry) {
   Function *main = m.getFunction("main");
   if (entry != "main" || !main || main->isDeclaration())
     return nullptr;
-  using Initializer = std::pair<uint64_t, Constant *>;
   auto read = [&](StringRef name) {
     SmallVector<Initializer, 8> list;
     if (GlobalVariable *g = m.getGlobalVariable(name)) {
@@ -7004,6 +7068,8 @@ static CallInst *lowerGlobalInitializers(Module &m, StringRef entry) {
       }
       g->eraseFromParent();
     }
+    if (name == "llvm.global_ctors")
+      appendInitArrays(m, list);
     llvm::stable_sort(list, [](const Initializer &a, const Initializer &b) {
       return a.first < b.first;
     });
