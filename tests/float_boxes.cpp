@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
       case 8: f.push_back(s.mkFPSqrt(any(f), s.mkRM(camada::RM::ROUND_TO_EVEN, native))); break;
       case 9: {
         auto x = any(b), y = any(b);
-        switch (pick(15)) {
+        switch (pick(17)) {
         case 0: b.push_back(s.mkBVAdd(x, y)); break;
         case 1: b.push_back(s.mkBVSub(x, y)); break;
         case 2: b.push_back(s.mkBVMul(x, y)); break;
@@ -169,6 +169,8 @@ int main(int argc, char **argv) {
         case 12: b.push_back(s.mkBVSignExt(s.mkBVExtract(9, 2, x), 8)); break;
         case 13: b.push_back(s.mkBVZeroExt(s.mkBVExtract(15, 8, x), 8)); break;
         case 14: b.push_back(s.mkIte(any(p), s.mkBVNot(x), s.mkBVNeg(y))); break;
+        case 15: b.push_back(s.mkBVZeroExt(s.mkBVRedAnd(x), 15)); break;
+        case 16: b.push_back(s.mkBVZeroExt(s.mkBVRedOr(x), 15)); break;
         }
         break;
       }

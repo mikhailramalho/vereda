@@ -320,6 +320,7 @@ struct Formula {
     case BITWUZLA_KIND_BV_SHR: case BITWUZLA_KIND_BV_ASHR: case BITWUZLA_KIND_BV_UDIV:
     case BITWUZLA_KIND_BV_UREM: case BITWUZLA_KIND_BV_CONCAT: case BITWUZLA_KIND_BV_EXTRACT:
     case BITWUZLA_KIND_BV_ZERO_EXTEND: case BITWUZLA_KIND_BV_SIGN_EXTEND:
+    case BITWUZLA_KIND_BV_REDAND: case BITWUZLA_KIND_BV_REDOR:
     case BITWUZLA_KIND_BV_ULT: case BITWUZLA_KIND_BV_ULE: case BITWUZLA_KIND_BV_UGT:
     case BITWUZLA_KIND_BV_UGE: case BITWUZLA_KIND_BV_SLT: case BITWUZLA_KIND_BV_SLE:
     case BITWUZLA_KIND_BV_SGT: case BITWUZLA_KIND_BV_SGE:
@@ -529,6 +530,14 @@ struct Formula {
     case BITWUZLA_KIND_BV_UREM:
       return r(1).contains(APInt::getZero(n.width)) ? top(n) : Value::range(r(0).urem(r(1)));
     case BITWUZLA_KIND_BV_CONCAT: return Value::range(concat(n));
+    case BITWUZLA_KIND_BV_REDAND: case BITWUZLA_KIND_BV_REDOR: {
+      // One bit: whether every bit is set, or whether any is.
+      bool all = n.kind == BITWUZLA_KIND_BV_REDAND;
+      unsigned w = r(0).getBitWidth();
+      APInt odd = all ? APInt::getAllOnes(w) : APInt::getZero(w);
+      if (!r(0).contains(odd)) return Value::range(ConstantRange(APInt(1, !all)));
+      return r(0).isSingleElement() ? Value::range(ConstantRange(APInt(1, all))) : top(n);
+    }
     case BITWUZLA_KIND_BV_EXTRACT: {
       unsigned w = r(0).getBitWidth();
       return Value::range(r(0).lshr(APInt(w, n.y)).truncate(n.width));
