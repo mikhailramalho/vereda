@@ -761,11 +761,11 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i);
-        cast && !numericArguments.contains(cast->getPointerOperand())) {
+    if (const Value *source = ir::addressOperand(&i);
+        source && !numericArguments.contains(source)) {
       // Recovering a joined integer does not publish a pointer. Its
       // numeric address may coincide with an automatic object's storage.
-      Term pointer = enc.value(cast->getPointerOperand());
+      Term pointer = enc.value(source);
       Term check = guard;
       for (const auto &join : llvm::reverse(lifecycle)) {
         if (!join.observed || events.events[join.event].thread != trace.thread) continue;
@@ -773,7 +773,7 @@ public:
         // exact result provenance, even when byte-array reads obscure term
         // identity. Require one block and no intervening memory writer;
         // otherwise retain the symbolic publication audit.
-        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
+        auto *load = dyn_cast<LoadInst>(source);
         if (load && load->getParent() == join.call->getParent() &&
             load->getPointerOperand()->stripPointerCasts() ==
                 join.call->getArgOperand(1)->stripPointerCasts() &&
@@ -5090,10 +5090,9 @@ private:
       // Two addresses compared for equality are two pointers so compared
       // (CIL writes every pointer compare so): count it as comparesObjects
       // would, for the object v's pointer is attributed to.
-      auto *x = dyn_cast<PtrToIntOperator>(v), *y = dyn_cast<PtrToIntOperator>(other);
+      const Value *x = ir::addressOperand(v), *y = ir::addressOperand(other);
       if (x && y && isa<ICmpInst>(u) && cast<ICmpInst>(u)->isEquality()) {
-        if (identified(x->getPointerOperand()) &&
-            equalityObserves(x->getPointerOperand(), y->getPointerOperand()))
+        if (identified(x) && equalityObserves(x, y))
           return false;
         continue;
       }
@@ -5118,9 +5117,9 @@ private:
         // An address itself in the last page: an integer made from it by
         // arithmetic may be in any page.
         if (!c || !(c->getValue().ult(memory::Memory::FirstPage) ||
-                    (isa<PtrToIntOperator>(v) && pageConstant(c, pointerBits(u)))))
+                    (ir::addressOperand(v) && pageConstant(c, pointerBits(u)))))
           return false;
-        if (usesLastPage && !isa<PtrToIntOperator>(v))
+        if (usesLastPage && !ir::addressOperand(v))
           *usesLastPage = true;
         continue;
       }
@@ -5138,7 +5137,7 @@ private:
       const Value *x = work.pop_back_val();
       if (!seen.insert(x).second)
         continue;
-      if (seen.size() > 64 || isa<PtrToIntOperator>(x))
+      if (seen.size() > 64 || ir::addressOperand(x))
         return true;
       if (isa<PHINode, SelectInst, CastInst, BinaryOperator>(x) ||
           (isa<ConstantExpr>(x) && Instruction::isBinaryOp(Operator::getOpcode(x))))
@@ -5156,7 +5155,7 @@ private:
   static bool pointerDifference(const User *u) {
     auto *sub = dyn_cast<BinaryOperator>(u);
     return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
-           isa<PtrToIntOperator>(sub->getOperand(0)) && isa<PtrToIntOperator>(sub->getOperand(1));
+           ir::addressOperand(sub->getOperand(0)) && ir::addressOperand(sub->getOperand(1));
   }
   bool unobservedAddress(const User *cast, bool *usesLastPage = nullptr) {
     SmallPtrSet<const Value *, 8> seen;
@@ -5166,8 +5165,8 @@ private:
   // masks clearing low bits.
   static const Value *addressRoot(const Value *v) {
     for (unsigned depth = 0; depth < 8; ++depth) {
-      if (auto *cast = dyn_cast<PtrToIntOperator>(v))
-        return cast->getPointerOperand();
+      if (const Value *p = ir::addressOperand(v))
+        return p;
       unsigned opcode = Operator::getOpcode(v);
       if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And)
         return nullptr;
@@ -5205,7 +5204,7 @@ private:
   // can wrap into the first page, so they still require last-page reservation.
   static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen,
                              bool &offset) {
-    if (!seen.insert(v).second || isa<PtrToIntOperator>(v))
+    if (!seen.insert(v).second || ir::addressOperand(v))
       return true;
     if (auto *phi = dyn_cast<PHINode>(v))
       return all_of(phi->incoming_values(),
@@ -5319,7 +5318,7 @@ private:
             facts.lastPage |= dynamic;
           facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) && dynamic;
         } else if (auto *ce = dyn_cast<ConstantExpr>(c);
-                   ce && ce->getOpcode() == Instruction::PtrToInt) {
+                   ce && ir::addressOperand(ce)) {
           bool addrArith = false;
           if (unobservedAddress(ce, &addrArith) && addrArith)
             facts.lastPage = true;
@@ -5352,10 +5351,10 @@ private:
           if (!rebuiltAddress(inst.getOperand(0), seen, offset))
             facts.intToPtr = facts.lastPage = true;
           facts.lastPage |= offset;
-        } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
+        } else if (const Value *p = ir::addressOperand(&inst)) {
           bool addrArith = false;
-          if (!unobservedAddress(cast, &addrArith)) {
-            if (!tracked(cast->getPointerOperand()))
+          if (!unobservedAddress(&inst, &addrArith)) {
+            if (!tracked(p))
               facts.indirect = true;
           } else if (addrArith) {
             facts.lastPage = true;
@@ -5367,7 +5366,7 @@ private:
               facts.indirect = true;
           } else {
             for (unsigned i : {0u, 1u})
-              if (isa<PtrToIntOperator>(cmp->getOperand(i)))
+              if (ir::addressOperand(cmp->getOperand(i)))
                 if (auto *ci = dyn_cast<ConstantInt>(cmp->getOperand(i ^ 1)); ci && lastPageInt(ci))
                   facts.lastPage = true;
           }
@@ -5443,25 +5442,22 @@ private:
       Action captured(const Use *u, UseCaptureInfo) override {
         const User *user = u->getUser();
         if (auto *inst = dyn_cast<Instruction>(user);
-            inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
+            inst && isModel(*inst->getFunction()) &&
+            (ir::addressOperand(inst) || isa<ICmpInst>(inst)))
           return Continue;
         if (forward(*u))
           return ContinueIgnoringReturn;
-        if (auto *ce = dyn_cast<ConstantExpr>(user)) {
-          if (ce->getOpcode() == Instruction::PtrToInt) {
-            found = !walk.unobservedAddress(ce);
-            return found ? Stop : Continue;
-          }
+        if (ir::addressOperand(user)) {
+          found = !walk.unobservedAddress(user);
+          return found ? Stop : Continue;
+        }
+        if (isa<ConstantExpr>(user)) {
           escaped = true;
           return Continue;
         }
         // A volatile access through the pointer keeps its address.
         if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
           return Continue;
-        if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
-          found = !walk.unobservedAddress(cast);
-          return found ? Stop : Continue;
-        }
         if (auto *cmp = dyn_cast<ICmpInst>(user)) {
           found = walk.comparesObjects(cmp);
           return found ? Stop : Continue;
@@ -5704,21 +5700,17 @@ private:
   }
 
   static bool integerDifference(const User *u) {
-    auto *cast = dyn_cast<PtrToIntInst>(u);
-    if (!cast)
+    if (!isa<Instruction>(u) || !ir::addressOperand(u))
       return false;
-    for (const User *use : cast->users()) {
+    for (const User *use : u->users()) {
       auto *sub = dyn_cast<BinaryOperator>(use);
-      if (!sub || sub->getOpcode() != Instruction::Sub ||
-          !isa<PtrToIntInst>(sub->getOperand(0)) ||
-          !isa<PtrToIntInst>(sub->getOperand(1)) ||
-          !integerOnly(sub))
+      const Value *a = sub ? ir::addressOperand(sub->getOperand(0)) : nullptr;
+      const Value *b = sub ? ir::addressOperand(sub->getOperand(1)) : nullptr;
+      if (!a || !b || sub->getOpcode() != Instruction::Sub || !integerOnly(sub))
         return false;
       SmallPtrSet<const Function *, 8> active;
-      const Value *left = differenceObject(
-          llvm::cast<PtrToIntInst>(sub->getOperand(0))->getPointerOperand(), active);
-      const Value *right = differenceObject(
-          llvm::cast<PtrToIntInst>(sub->getOperand(1))->getPointerOperand(), active);
+      const Value *left = differenceObject(a, active);
+      const Value *right = differenceObject(b, active);
       // An integer difference between objects reveals their relative addresses,
       // even when only an assume or branch observes it. Either address can then
       // be rebuilt from the other and an independently constrained integer.
@@ -11697,7 +11689,7 @@ private:
             auto base = displacement(g->getPointerOperand());
             if (base && g->accumulateConstantOffset(header->getModule()->getDataLayout(), delta))
               return *base + delta;
-          } else if (op->getOpcode() == Instruction::PtrToInt ||
+          } else if (ir::addressOperand(op) ||
                      op->getOpcode() == Instruction::IntToPtr ||
                      op->getOpcode() == Instruction::BitCast) {
             const Value *src = op->getOperand(0);
@@ -13411,7 +13403,7 @@ private:
     }
     if (threads || opts.sequentialThreadPrefix || !scalarHistoryProperty())
       return false;
-    if (isa<PtrToIntInst, PtrToAddrInst>(inst))
+    if (ir::addressOperand(&inst))
       return true;
     // Ordered comparisons use addresses. Equality involving history is
     // abstracted independently after encoding, since tags merge generations.

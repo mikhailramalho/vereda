@@ -1,6 +1,7 @@
 #include "analysis/writes.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
+#include "ir/address_integers.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
 #include "util/assert.h"
@@ -76,12 +77,11 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   unsigned bits = dl.getPointerSizeInBits();
   if (!v->getType()->isIntegerTy(bits) || bits > 64)
     return std::nullopt;
-  if (auto *cast = dyn_cast<PtrToIntInst>(i)) {
-    if (cast->getPointerAddressSpace())
+  if (const Value *p = ir::addressOperand(i)) {
+    if (p->getType()->getPointerAddressSpace())
       return std::nullopt;
     APInt offset(bits, 0);
-    const Value *root = cast->getPointerOperand()->stripAndAccumulateConstantOffsets(
-        dl, offset, /*AllowNonInbounds=*/true);
+    const Value *root = p->stripAndAccumulateConstantOffsets(dl, offset, /*AllowNonInbounds=*/true);
     auto *a = root == formal ? actual : dyn_cast<AllocaInst>(root);
     if (!a || !a->isStaticAlloca() ||
         (root != formal && a->getFunction() != i->getFunction()) ||
@@ -393,7 +393,7 @@ bool framePrivateLocal(const AllocaInst *a) {
       return true;
     }
     Action captured(const Use *u, UseCaptureInfo ci) override {
-      if (auto *cast = dyn_cast<PtrToIntInst>(u->getUser())) {
+      if (const User *cast = u->getUser(); ir::addressOperand(cast)) {
         auto local = localInteger(cast);
         escaped |= !local || local->object != a || !integers(cast);
         return escaped ? Stop : ContinueIgnoringReturn;
@@ -1137,11 +1137,10 @@ struct Writes {
         out.append(resolve(s->getFalseValue()));
       } else if (auto *op = dyn_cast<Operator>(v)) {
         unsigned code = op->getOpcode();
-        if (code == Instruction::PtrToInt || code == Instruction::IntToPtr) {
-          Type *integer = code == Instruction::PtrToInt ? v->getType()
-                                                       : op->getOperand(0)->getType();
-          Type *pointer = code == Instruction::PtrToInt ? op->getOperand(0)->getType()
-                                                       : v->getType();
+        const Value *addressed = ir::addressOperand(op);
+        if (addressed || code == Instruction::IntToPtr) {
+          Type *integer = addressed ? v->getType() : op->getOperand(0)->getType();
+          Type *pointer = addressed ? addressed->getType() : v->getType();
           if (!integer->isIntegerTy(bits) || bits > 64 ||
               pointer->getPointerAddressSpace())
             refuse();
@@ -1149,7 +1148,7 @@ struct Writes {
           // A loaded pointer's object closure does not establish that its
           // offset is in range. An integer conversion could reassign an
           // out-of-range numeric address to a different object, even at +0.
-          if (code == Instruction::PtrToInt && llvm::any_of(out, [](const Address &a) {
+          if (addressed && llvm::any_of(out, [](const Address &a) {
                 return isa<LoadInst>(a.object);
               }))
             refuse();

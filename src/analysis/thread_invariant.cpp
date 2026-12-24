@@ -1,6 +1,7 @@
 #include "analysis/thread_invariant.h"
 #include "analysis/andersen.h"
 #include "analysis/numerical.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 #include "llvm/ADT/DenseMap.h"
@@ -470,7 +471,7 @@ struct Proof {
             ConstantFoldInstOperands(i, operands, i->getModule()->getDataLayout())));
       if (!i->getOperand(0)->getType()->isIntegerTy()) {
         auto a = get(i->getOperand(0));
-        if (a.range && isa<PtrToIntInst>(i))
+        if (a.range && ir::addressOperand(i))
           return advance(a.range->zextOrTrunc(i->getType()->getIntegerBitWidth()));
         auto *cmp = dyn_cast<ICmpInst>(i);
         auto b = cmp ? get(cmp->getOperand(1)) : Fact{};

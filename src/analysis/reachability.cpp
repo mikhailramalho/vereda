@@ -1,6 +1,7 @@
 #include "analysis/reachability.h"
 #include "analysis/numerical.h"
 #include "analysis/writes.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "util/persistent_array.h"
 #include <functional>
@@ -108,12 +109,12 @@ static Value *address(Value *v, uint64_t &offset, const DataLayout &dl) {
   if (!add || add->getOpcode() != Instruction::Add ||
       !add->getType()->isIntegerTy(dl.getPointerSizeInBits()))
     return base;
-  auto *ptr = dyn_cast<Operator>(add->getOperand(0));
+  Value *ptr = ir::addressOperand(add->getOperand(0));
   auto *delta = dyn_cast<ConstantInt>(add->getOperand(1));
-  if (!ptr || ptr->getOpcode() != Instruction::PtrToInt || !delta)
+  if (!ptr || !delta)
     return base;
   offset = delta->getZExtValue();
-  return ptr->getOperand(0);
+  return ptr;
 }
 
 // Retention in llvm.compiler.used alone does not expose a pointer.
@@ -201,7 +202,7 @@ static bool privateTable(GlobalVariable &table, PHINode &row, LoadInst *seed,
         continue;
       auto *op = dyn_cast<Operator>(u);
       if (!op || use.getOperandNo() ||
-          !(isa<GEPOperator>(op) || op->getOpcode() == Instruction::PtrToInt ||
+          !(isa<GEPOperator>(op) || ir::addressOperand(op) ||
             op->getOpcode() == Instruction::IntToPtr ||
             (op->getOpcode() == Instruction::Add && isa<ConstantInt>(op->getOperand(1)))))
         return false;

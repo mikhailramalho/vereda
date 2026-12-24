@@ -3,6 +3,7 @@
 #include "analysis/race.h"
 #include "analysis/andersen.h"
 #include "analysis/index_range.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 
@@ -158,7 +159,7 @@ bool confined(const Function &entry, const Value *root, PointerFlow flow,
           push(c);
         }
       } else if (flow == PointerFlow::Number) {
-        if (!isa<PtrToIntInst>(user))
+        if (!ir::addressOperand(user))
           return false;
       } else if (!isa<LoadInst>(user) &&
                  !(isa<StoreInst>(user) && u.getOperandNo() == StoreInst::getPointerOperandIndex()) &&
@@ -774,6 +775,7 @@ class Proof {
           if (!collectNumericPointers(entry, cast, numericPointers))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+          // A ptrtoaddr exposes no provenance, and an inttoptr is audited above.
           if (!collectNumericPointers(entry, cast->getPointerOperand(), numericPointers))
             return std::nullopt;
         } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
