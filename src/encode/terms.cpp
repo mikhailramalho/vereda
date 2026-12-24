@@ -6321,9 +6321,28 @@ Terms::BoundsUse Terms::boundsUse(Op op) {
     return BoundsUse::Arithmetic;
   case Op::Select:
     return BoundsUse::Select;
-  default:
+  case Op::Add:
+  case Op::Sub:
+  case Op::Mul:
+  case Op::Shl:
+  case Op::LShr:
+  case Op::BVAnd:
+  case Op::BVOr:
+  case Op::BVXor:
+  case Op::BVNot:
+  case Op::Concat:
+  case Op::Extract:
+  case Op::ZExt:
+  case Op::SExt:
+  case Op::And:
+  case Op::Or:
+  case Op::Xor:
+  case Op::Not:
+  case Op::Ite:
+  case Op::Store:
     return BoundsUse::None;
   }
+  llvm_unreachable("unknown op");
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
