@@ -983,15 +983,15 @@ static bool compiledByClang(const Module &m) {
   return false;
 }
 
-// Instrument typed memory accesses (load, store, atomicrmw, cmpxchg) with their
-// source-level alignment before SROA/InstCombine can eliminate misaligned
-// accesses through pointers to packed members or raise alignment from UB
-// assumptions. Direct accesses to allocas whose own alignment already satisfies
-// the access alignment are skipped so mem2reg still promotes aligned locals;
-// parameter 0 is marked non-capturing so it does not expose objects or block
-// array ownership. fromClang: the module is clang's unoptimised IR, where a
-// load, store or aggregate copy through castFromDeclaration needs the
-// alignment clang dropped.
+// Instrument typed memory accesses (load, store, atomicrmw, cmpxchg, and both
+// sides of a memcpy or memmove) with their source-level alignment before
+// SROA/InstCombine can eliminate misaligned accesses through pointers to
+// packed members or raise alignment from UB assumptions. Direct accesses to
+// allocas whose own alignment already satisfies the access alignment are
+// skipped so mem2reg still promotes aligned locals; parameter 0 is marked
+// non-capturing so it does not expose objects or block array ownership.
+// fromClang: the module is clang's unoptimised IR, where a load, store or
+// aggregate copy through castFromDeclaration needs the alignment clang dropped.
 static void checkAlignments(Module &m, bool fromClang,
                             const SmallPtrSetImpl<Function *> *only = nullptr) {
   const DataLayout &dl = m.getDataLayout();
@@ -1014,6 +1014,14 @@ static void checkAlignments(Module &m, bool fromClang,
     if (f.isDeclaration() || (only && !only->contains(&f)))
       continue;
     SmallVector<std::tuple<Instruction *, Value *, uint64_t>, 16> accesses;
+    auto add = [&](Instruction *i, Value *ptr, uint64_t align) {
+      if (align <= 1 || ptr->getType()->getPointerAddressSpace() != 0)
+        return;
+      // Direct access to an alloca whose own alignment already satisfies align.
+      if (auto *a = dyn_cast<AllocaInst>(ptr); a && a->getAlign().value() >= align)
+        return;
+      accesses.emplace_back(i, ptr, align);
+    };
     for (Instruction &i : instructions(f)) {
       Value *ptr = nullptr;
       uint64_t align = 1;
@@ -1029,33 +1037,33 @@ static void checkAlignments(Module &m, bool fromClang,
       } else if (auto *c = dyn_cast<AtomicCmpXchgInst>(&i)) {
         ptr = c->getPointerOperand();
         align = c->getAlign().value();
-      } else if (auto *c = dyn_cast<MemTransferInst>(&i); c && fromClang) {
-        // Only clang's aggregate copies are intrinsics: the front end makes a
-        // user's memcpy a library call. Such a copy needs the aggregate's
-        // alignment, as the other side has it: its type's, unless clang gave
-        // it less (a packed aggregate whose layout is natural keeps its type's).
+      } else if (auto *c = dyn_cast<MemTransferInst>(&i)) {
+        // A copy needs the alignment it claims for each side. A user's memcpy
+        // makes no false claim: the front end makes it a library call, and
+        // clang gives __builtin_memcpy the alignment of its argument's type
+        // before the conversion to void *, which -fsanitize=alignment checks
+        // too. Clang also drops the claim of an aggregate copy through
+        // castFromDeclaration. Such a copy needs the aggregate's alignment, as
+        // the other side has it: its type's, unless clang gave it less (a
+        // packed aggregate whose layout is natural keeps its type's).
         auto *length = dyn_cast<ConstantInt>(c->getLength());
         for (auto [side, sideAlign, other, otherAlign] :
-             {std::tuple(c->getRawDest(), c->getDestAlign(), c->getRawSource(), c->getSourceAlign()),
-              std::tuple(c->getRawSource(), c->getSourceAlign(), c->getRawDest(), c->getDestAlign())}) {
+             {std::tuple(c->getRawDest(), c->getDestAlign().valueOrOne(), c->getRawSource(),
+                         c->getSourceAlign().valueOrOne()),
+              std::tuple(c->getRawSource(), c->getSourceAlign().valueOrOne(), c->getRawDest(),
+                         c->getDestAlign().valueOrOne())}) {
+          Align need = sideAlign;
           Type *t = pointee(other);
-          if (!length || !t || !t->isAggregateType() || !t->isSized() ||
-              dl.getTypeAllocSize(t) != length->getZExtValue())
-            continue;
-          Align need = std::min(dl.getABITypeAlign(t), otherAlign.valueOrOne());
-          if (need > sideAlign.valueOrOne() && side->getType()->getPointerAddressSpace() == 0 &&
-              castFromDeclaration(side))
-            accesses.emplace_back(&i, side, need.value());
+          if (fromClang && length && t && t->isAggregateType() && t->isSized() &&
+              dl.getTypeAllocSize(t) == length->getZExtValue() && castFromDeclaration(side))
+            need = std::max(need, std::min(dl.getABITypeAlign(t), otherAlign));
+          add(&i, side, need.value());
         }
       }
       if (fromClang && (isa<LoadInst>(i) || isa<StoreInst>(i)) && castFromDeclaration(ptr))
         align = std::max(align, dl.getABITypeAlign(getLoadStoreType(&i)).value());
-      if (!ptr || align <= 1 || ptr->getType()->getPointerAddressSpace() != 0)
-        continue;
-      // Direct access to an alloca whose own alignment already satisfies align.
-      if (auto *a = dyn_cast<AllocaInst>(ptr); a && a->getAlign().value() >= align)
-        continue;
-      accesses.emplace_back(&i, ptr, align);
+      if (ptr)
+        add(&i, ptr, align);
     }
     for (auto &[inst, ptr, align] : accesses) {
       IRBuilder<> b(inst);
