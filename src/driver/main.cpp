@@ -1138,21 +1138,10 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         return false;
       }
       if (dumpSMTOnly || dumpSMTToo) {
-        state.terms.flushSeparations();
         auto bad = state.terms.boolean(false);
         for (const auto &check : state.checks)
           bad = state.terms.lor(bad, check.violated);
-        // Build the query first, so the exact equations cover every abstracted term.
-        auto query = state.terms.solverTerm(bad);
-        // Dump the exact formula, not one restricted to the chain order.
-        state.terms.releaseChainOrder();
-        state.solver->push();
-        state.terms.constrainDivisions();
-        state.terms.constrainFloatingPoint();
-        state.solver->addConstraint(query);
-        std::string formula;
-        state.solver->dump(formula);
-        state.solver->pop();
+        auto formula = state.terms.dumpExact(bad, /*inductionStep=*/true);
         std::string name = "step-k" + std::to_string(k);
         if (header)
           name += "-loop" + std::to_string(loop + 1);
@@ -1977,21 +1966,13 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   outs().flush(); // solving may run until a timeout kills the process
 
   if (dumpSMTOnly || dumpSMTToo) {
-    terms.flushSeparations();
     // The checks are assumptions in decide(); here their disjunction is
     // asserted, in a scope of its own, so the script stands alone.
     vereda::encode::Term anyViolated = terms.boolean(false);
     for (const vereda::checks::Check &c : checks)
       if (c.baseCandidate == SIZE_MAX)
         anyViolated = terms.lor(anyViolated, c.violated);
-    // Dump the exact formula, not one restricted to the chain order.
-    terms.releaseChainOrder();
-    solver.push();
-    terms.constrainFloatingPoint();
-    solver.addConstraint(terms.solverTerm(anyViolated));
-    std::string formula;
-    solver.dump(formula);
-    solver.pop();
+    auto formula = terms.dumpExact(anyViolated, /*inductionStep=*/false);
     std::string name = incrementalBMC ? "formula-k" + std::to_string(bound) + ".smt2" : "formula.smt2";
     if (!dump(name, [&](raw_ostream &os) {
           if (incrementalBMC)

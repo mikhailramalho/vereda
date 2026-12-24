@@ -237,13 +237,17 @@ void Memory::reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st
   st.pending.push_back(next);
 }
 
-void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &st) {
-  if (st.emitted)
+void Memory::emitFreeOrder(encode::Terms &t, unsigned ptrBits, FreeOrderState &live) {
+  if (live.emitted)
     return;
+  // The exact dump must expand the same ranges without draining the live
+  // queue. Its immutable sorted runs can be shared with the copy.
+  std::optional<FreeOrderState> snapshot;
+  auto &st = t.dumpingLayout() ? snapshot.emplace(live) : live;
   st.emitted = true;
   if (st.chainOrder) {
     t.addLayout(t.lnot(st.chainOrder));
-    if (t.chainOrder() == st.chainOrder)
+    if (!snapshot && t.chainOrder() == st.chainOrder)
       t.setChainOrder({}, {});
   }
   auto pending = std::move(st.deferred);

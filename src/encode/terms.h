@@ -183,6 +183,9 @@ public:
   Ref separationConstraint(const Separation &);
   void assertSeparation(size_t index);
   void flushSeparations();
+  // Materialize all pending layout obligations in a temporary solver scope.
+  std::string dumpExact(Ref bad, bool inductionStep);
+  bool dumpingLayout() const;
   void publishLayout();
   void observeLayout(Ref root);
   void setChainOrder(Ref lit, std::function<void()> release,

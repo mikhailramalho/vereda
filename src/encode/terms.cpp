@@ -7,6 +7,7 @@
 #include <limits>
 #include <tuple>
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/SmallPtrSet.h>
 
@@ -62,8 +63,38 @@ void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
 // assertions without passing through this builder's ConstraintMark. Only
 // the owner has an exact undo log position for the scope.
 static thread_local Terms *rollingBack;
+static thread_local const Terms *dumping;
+
+bool Terms::dumpingLayout() const { return dumping == this; }
+
+std::string Terms::dumpExact(Ref bad, bool inductionStep) {
+  // Build the query before constraining abstract operations. A dump needs
+  // exact layout constraints, but must not consume the deferred order or
+  // record any of these temporary assertions in the solver renewal log.
+  auto query = solverTerm(bad);
+  llvm::SaveAndRestore<const Terms *> scope(dumping, this);
+  s.push();
+  llvm::scope_exit pop([&] { s.pop(); });
+  for (Ref row : pendingLayout)
+    s.addConstraint(solverTerm(row));
+  for (const auto &pair : pendingSeparations)
+    if (!pair.asserted)
+      s.addConstraint(solverTerm(separationConstraint(pair)));
+  if (chainOrderRelease)
+    chainOrderRelease();
+  if (inductionStep)
+    constrainDivisions();
+  constrainFloatingPoint();
+  s.addConstraint(query);
+  std::string formula;
+  s.dump(formula);
+  return formula;
+}
 
 void Terms::poppedLayoutScope(camada::SMTSolver &s) {
+  // A dump cannot have refined any builder sharing this solver.
+  if (dumping && &dumping->s == &s)
+    return;
   auto &registry = layoutRegistry();
   std::lock_guard lock(registry.mutex);
   auto it = registry.backends.find(&s);
@@ -418,6 +449,11 @@ void Terms::rollbackConstraints(ConstraintMark mark) {
 }
 
 void Terms::addLayout(Ref constraint) {
+  if (dumpingLayout()) {
+    if (!isTrue(constraint))
+      s.addConstraint(solverTerm(constraint));
+    return;
+  }
   if (!layoutDelayed)
     return addConstraint(constraint);
   if (!isTrue(constraint)) {
