@@ -4804,6 +4804,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   // Only group multi-way joins when all arms share the same backing arrays:
   // scalar state-machine joins stay in known with one shared array fallback,
   // while array-modifying joins keep pairwise ite's array structure.
+  // trackedDead need not agree: it says something of the array dead alone, so
+  // what base knows of the one the arms share holds on every arm.
   const State &base = *arms[0].second;
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
