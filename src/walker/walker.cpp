@@ -14119,10 +14119,12 @@ private:
       return limit;
     };
     unsigned bits = value.width();
-    bool sign = cv.conv == 'd' || cv.conv == 'i';
-    uint64_t top = uint64_t(1) << (bits - 1);
-    uint64_t high = std::min(magnitude(cv.width), sign ? top - 1 : top + (top - 1));
-    uint64_t low = std::min(magnitude(cv.width - 1), sign ? top : top + (top - 1));
+    // Bound the spelling, not the signed result. A positive magnitude
+    // can set the sign bit after conversion (128 with %3hhd). Once all
+    // bit patterns are possible, match sequential scanf's havoc.
+    uint64_t high = magnitude(cv.width);
+    if (high >= (UINT64_MAX >> (64 - bits))) return t.boolean(true);
+    uint64_t low = magnitude(cv.width - 1);
     Term fits = t.ule(value, t.bv(high, bits));
     return low ? t.lor(fits, t.uge(value, t.bv(-low, bits))) : fits;
   }
@@ -16708,17 +16710,8 @@ private:
     if (auto parsed = scanString(c, f, name, guard, st))
       return *parsed;
     Term entered = guard;
-    if (sharedInput) {
-      // Competing scanf calls serialize on stdin. Ordinary loads and
-      // stores in other threads may interleave between assignments.
-      if (!stdinLock) stdinLock = t.symbol("sc_stdin_lock", s.mkBVSort(64));
-      size_t index = syncRead(stdinLock, t.bv(0, 64), guard, trace.clock);
-      auto &e = events.events[index];
-      threadRequire(guard, t.eq(e.value, t.bv(0, 64)));
-      e.kind = concurrency::Event::RMW;
-      e.readValue = e.value;
-      e.value = t.bv(1, 64);
-    }
+    // Stream input is fresh per call. There is no shared stream state
+    // to order, and stdin does not synchronize caller-owned destinations.
     unsigned arg = c.getFunctionType()->getNumParams();
     Term r = enc.fresh(c.getType(), tag);
     enc.bind(&c, r);
@@ -16843,8 +16836,6 @@ private:
     if (sharedInput) {
       // A prefix may have stopped after an earlier assignment.
       threadRequire(entered, range);
-      events.events.push_back({concurrency::Event::Write, trace.thread, events.events.size(),
-                               guard, trace.clock, stdinLock, t.bv(0, 64), 64, trace.size()});
     }
     return t.land(guard, range);
   }
@@ -19208,7 +19199,7 @@ private:
   concurrency::Events events;
   bool pendingLocal = false;
   size_t currentEvent = 0, atomicGate = 0;
-  Term atomicObject, stdinLock;
+  Term atomicObject;
   bool atomicRegions = false, atomicBalanced = true;
   DenseMap<const Instruction *, unsigned> atomicDepth;
   std::vector<Term> atomicInvalid;

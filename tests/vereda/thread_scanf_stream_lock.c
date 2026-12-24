@@ -1,7 +1,7 @@
 // RUN: -m32 --property-file %S/properties/no-data-race.prp
 // RUN: -m64 --property-file %S/properties/no-data-race.prp
-// EXPECT: ^TRUE$
-// Two scans of stdin hold the stream lock for their assignments.
+// EXPECT: ^FALSE_DATARACE$
+// The stream lock does not protect a shared destination.
 #include <pthread.h>
 #include <stdio.h>
 static int shared;
