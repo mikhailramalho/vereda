@@ -10,6 +10,12 @@ set(REGRESS_MEMORY_LIMIT 4096 CACHE STRING "Per-test memory limit in MB (address
 
 # The registration-only fixture has no verifier library or C++ toolchain.
 if(TARGET libvereda)
+  if(VEREDA_PDR)
+    add_executable(vereda-pdr pdr.cpp)
+    target_link_libraries(vereda-pdr PRIVATE libvereda)
+    add_test(NAME vereda/pdr COMMAND vereda-pdr)
+    set_tests_properties(vereda/pdr PROPERTIES LABELS vereda TIMEOUT 60)
+  endif()
   add_executable(vereda-store-peel-prefix store_peel_prefix.cpp)
   target_link_libraries(vereda-store-peel-prefix PRIVATE libvereda)
   add_test(NAME vereda/store_peel_prefix COMMAND vereda-store-peel-prefix)

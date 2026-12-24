@@ -14,6 +14,7 @@
 #include "analysis/thread_modular.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
+#include "encode/pdr.h"
 #include "ir/load.h"
 #include "ir/threads.h"
 #include "solver/float_boxes.h"
@@ -846,6 +847,37 @@ static unsigned boundedUnrollLimit(unsigned bound) {
 // A model of the original step can guide proposal selection. Only concrete
 // integers survive this step, never references into a previous solver.
 using StepInputs = std::map<const BasicBlock *, std::vector<vereda::analysis::CandidateValues>>;
+
+// Snapshot one complete integer register vector from the retained first
+// transition. A projection or an approximate image can only lose proposals.
+// The worker never has access to this solver or to the mutable walk.
+static void startPDR(BMCState &state, vereda::encode::PDR &pdr) {
+  using namespace vereda;
+  auto &t = state.terms;
+  const auto &step = state.transition;
+  if (step.entryValues.size() != 1 || t.hasAbstractDivisions() || t.hasAbstractFloatingPoint())
+    return;
+  auto &[header, start] = *step.entryValues.begin();
+  auto inputs = step.hypotheses.find(header), outputs = step.goals.find(header);
+  if (inputs == step.hypotheses.end() || outputs == step.goals.end() ||
+      inputs->second.size() != 1 || outputs->second.size() != 1)
+    return;
+  const auto &before = inputs->second.front(), &after = outputs->second.front();
+  SmallVector<encode::PDR::Register> regs;
+  for (const auto &phi : header->phis()) {
+    auto x = before.values.find(&phi), y = after.values.find(&phi);
+    auto initial = start.find(&phi);
+    if (initial == start.end() || x == before.values.end() || y == after.values.end())
+      return;
+    regs.push_back({&phi, initial->second, x->second, y->second});
+  }
+  auto bad = t.boolean(false);
+  for (const auto &c : state.checks)
+    if (c.comment == "reach_error")
+      bad = t.lor(bad, c.violated);
+  if (!regs.empty() && !t.isFalse(bad))
+    pdr.start(t, header, regs, after.guard, bad);
+}
 
 // Reuse the solved depth-one walk to sample the image of a proposed
 // affine hull. No retained terms escape the solver and neither SAT nor
@@ -3558,6 +3590,7 @@ static int run(int argc, char **argv) {
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   std::vector<bool> stepLimited(stepHeaders.size(), false);
   bool stepUnavailable = false;
+  vereda::encode::PDR pdr;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(fn->getParent(), false);
   std::vector<std::unique_ptr<Module>> marked;
@@ -4110,6 +4143,11 @@ static int run(int argc, char **argv) {
         if (depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth && samples[blockedStep])
           sampleAffineImages(*retainedSteps[blockedStep], *samples[blockedStep], affine);
+        if (workers.step() && !dumpSMTToo && !multiProperty && depth == 1 &&
+            property == Property::UnreachCall && stepHeaders.size() == 1 &&
+            stepSettled[blockedStep] && solvedDepth[blockedStep] == depth &&
+            retainedSteps[blockedStep] && samples[blockedStep])
+          startPDR(*retainedSteps[blockedStep], pdr);
         info() << "Affine analysis coordinates: " << affineStats.coordinates
                << " in " << affineStats.hulls << " hulls, " << affine.size()
                << " equalities\n";
@@ -4229,6 +4267,15 @@ static int run(int argc, char **argv) {
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         proposeToSteps(released);
       }
+      // The ordinary step already failed at this bound. A fixed point
+      // should need just one transition. Rebuild that step with fresh
+      // initiation and preservation obligations, retaining the deeper base.
+      if (!retry && stepBlocked() && workers.step())
+        if (auto c = pdr.take()) {
+          info() << "Checking property-directed clauses at depth one\n";
+          depth = 1;
+          proposeToSteps({*c});
+        }
     } while (retry);
     if (stepsHold) {
       if (int r = exactBaseAt(k); r != BoundTooSmall)
