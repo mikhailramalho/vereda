@@ -13,6 +13,13 @@ command = [sys.executable, frontend, "--bin", binary, "--clang", clang]
 writer = (("x=1",), ("y=1",))
 observer = (("a=y",), ("b=x",))
 cases = {
+    "guard": (writer, (("a=y",), ("b=x if a",))),
+    "backwards": ((("y=1",), ("x=1",)), (("a=y",), ("b=x if a",))),
+    "overwrite_guard": ((("x=1",), ("x=2",), ("y=1",)), (("a=y",), ("b=x if a",))),
+    "other_guard": (writer, (("y=1",),), (("a=y",), ("b=x if a",))),
+    "optional_guard": ((("c=y",), ("x=1 if c",), ("y=1",)), (("a=y",), ("b=x if a",))),
+    "alias_guard": (writer, (("p=1",),), (("a=y",), ("b=x if a",))),
+    "relay": ((("x=1",), ("y=1",)), (("a=y",), ("z=1 if a",)), (("b=z",), ("c=x if b",))),
     "publish": (writer, observer),
     "atomic": ((("x=1", "y=1"),), (("a=y", "b=x"),)),
     "cross": ((("x=1",), ("a=y",)), (("y=1",), ("b=x",))),
@@ -29,6 +36,12 @@ cases = {
 def outcomes(threads, target):
     """Execute one enabled thread step at a time. Reads see current memory."""
     seen = set()
+    initial = {"x": 0, "y": 0, "z": 0}
+    for worker in threads:
+        for step in worker:
+            for op in step:
+                if op[0] in "abc":
+                    initial[op[0]] = 0
 
     def visit(pending, state):
         if not any(pending):
@@ -46,7 +59,7 @@ def outcomes(threads, target):
                 after[dst] = int(src) if src.isdigit() else after[src]
             visit(pending[:tid] + (steps[1:],) + pending[tid + 1:], after)
 
-    visit(threads, {"x": 0, "y": 0})
+    visit(threads, initial)
     return sorted(seen)
 
 
@@ -59,17 +72,22 @@ def program(threads, target):
         "extern void __VERIFIER_assert(int);",
         "extern unsigned __VERIFIER_nondet_uint(void);",
         "extern void __VERIFIER_atomic_begin(void), __VERIFIER_atomic_end(void);",
-        "_Atomic unsigned x, y;",
+        "_Atomic unsigned x, y, z;",
         "unsigned a, b, c, pick;",
     ]
     for tid, steps in enumerate(threads):
         lines.append(f"void *t{tid}(void *arg) {{")
+        # Keep the observation in a local for branches. A second load
+        # of the global result would give the guard a different read.
+        lines.append("unsigned va = 0, vb = 0, vc = 0;")
         for step in steps:
             if len(step) > 1:
                 lines.append("__VERIFIER_atomic_begin();")
             for op in step:
                 assign, _, guard = op.partition(" if ")
-                prefix = f"if ({guard}) " if guard else ""
+                if assign[0] in "abc":
+                    assign = assign[0] + "=v" + assign
+                prefix = f"if (v{guard}) " if guard else ""
                 lines.append(prefix + assign.replace("p", address) + ";")
             if len(step) > 1:
                 lines.append("__VERIFIER_atomic_end();")
@@ -120,5 +138,5 @@ with tempfile.TemporaryDirectory() as directory:
         # Reversing creation order changes event construction but the
         # workers still have no ordering constraints between them.
         for order in (threads, threads[::-1]):
-            for target in (("x", "y", "symbolic") if name in ("alias", "maybe") else ("x",)):
+            for target in (("x", "y", "symbolic") if name in ("alias", "maybe", "alias_guard") else ("x",)):
                 check(Path(directory) / f"{name}.c", order, target)
