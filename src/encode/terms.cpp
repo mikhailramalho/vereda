@@ -2157,6 +2157,33 @@ Ref Terms::mul(const Ref &a0, const Ref &b0) {
     if ((ca && ca->isZero()) || (cb && cb->isZero())) return bv(0, a.width());
     if (cb && cb->isOne()) return a;
     if (ca && ca->isOne()) return b;
+    // Reassociation can turn matching monomials in a loop update into a
+    // product of sums. Expose one bilinear layer before the induction step
+    // replaces nonlinear products by unknown functions. Reuse the usual
+    // builders for cancellation, without recursively distributing products.
+    if (expandProducts && !ca && !cb) {
+      auto sum = [this](Ref x) {
+        const Node *n = node(x);
+        return n && (n->op == Op::Add || n->op == Op::Sub) ? n : nullptr;
+      };
+      const Node *left = sum(a), *right = sum(b);
+      if (left || right) {
+        llvm::SaveAndRestore<bool> noExpansion(expandProducts, false);
+        auto combine = [this](Op op, Ref x, Ref y) {
+          return op == Op::Add ? add(x, y) : sub(x, y);
+        };
+        auto times = [&](Ref x) {
+          if (!right)
+            return mul(x, b);
+          Node n = *right;
+          return combine(n.op, mul(x, n.a), mul(x, n.b));
+        };
+        if (!left)
+          return times(a);
+        Node n = *left;
+        return combine(n.op, times(n.a), times(n.b));
+      }
+    }
     // Match a negated operand as a factor of -1 before regrouping.
     if (ca || cb) {
       const Node *n = node(ca ? b : a);

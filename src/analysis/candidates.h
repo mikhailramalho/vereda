@@ -56,6 +56,7 @@ struct WitnessExpression {
   std::string origin;
   llvm::Value *result;
   bool negate = false;
+  bool productRecurrence = false;
   llvm::Value *guard = nullptr;
   bool guardValue = true;
   std::vector<std::pair<llvm::Value *, const llvm::Value *>> inputs;
