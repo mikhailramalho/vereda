@@ -417,7 +417,7 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
   SmallVector<Instruction *, 32> work;
   for (auto [f, admitted] : functions) {
     if (!admitted)
-      return recurrentRefuse("function not audited");
+      return false;
     DominatorTree dt(*f);
     for (Instruction &i : instructions(f)) {
       if (prepared && !dt.isReachableFromEntry(i.getParent()))

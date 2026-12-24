@@ -8560,9 +8560,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             out << "\n";
           }
         }
-        // The last attempt: no other audit can admit this input.
-        if (checked || endOverflows)
-          reportRecurrentRefusal(endOverflows ? "checked input" : "input");
+        // The last attempt on the input: no other audit can admit it.
+        if (checked)
+          reportRecurrentRefusal("input");
         return false;
       };
       if (admit(false)) {
