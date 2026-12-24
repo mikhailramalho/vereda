@@ -651,29 +651,15 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
     if (auto source = vereda::analysis::sourceInvariant(candidate, declarations, &bits, &cache))
       mapped.push_back({header, {source->first, source->second}});
   }
-  if (mapped.empty())
-    return {};
-
   // The fixed point covers every visit but may include infeasible paths.
-  // Use a fresh base prefix only for arrival evidence. Failure to obtain
-  // evidence omits the annotation without changing the static verdict.
-  try {
-    auto state = witnessPrefix(fn);
-    if (!state)
-      return {};
-    std::vector<vereda::witness::LoopInvariant> result;
-    std::map<const BasicBlock *, bool> reached;
-    for (auto &[header, invariant] : mapped) {
-      auto [it, inserted] = reached.try_emplace(header);
-      if (inserted)
-        it->second = state->reachedHeader(header);
-      if (it->second)
-        result.push_back(std::move(invariant));
-    }
-    return result;
-  } catch (const vereda::Unsupported &) {
-    return {};
-  }
+  // The proof is complete, so read arrivals off the IR and ask no solver.
+  // A header without evidence loses its annotation, never the verdict.
+  auto reached = vereda::analysis::certainBlocks(fn);
+  std::vector<vereda::witness::LoopInvariant> result;
+  for (auto &[header, invariant] : mapped)
+    if (reached.contains(header))
+      result.push_back(std::move(invariant));
+  return result;
 }
 
 enum class LassoResult { Open, Finished, Proven };

@@ -2,6 +2,7 @@
 // reachability with invariant loads and constant propagation for one scalar.
 #pragma once
 
+#include <llvm/ADT/DenseSet.h>
 #include <vector>
 
 namespace llvm {
@@ -24,5 +25,10 @@ enum class Exclusion { None, NoTarget, Invariant };
 Exclusion excludesErrorCalls(llvm::Function &entry, bool pragmaBounds,
                              std::vector<const llvm::Instruction *> &unknownTargets,
                              std::vector<ScalarFact> *facts);
+
+// Blocks that every execution reaches unless an earlier loop runs forever or
+// undefined behaviour ends it: those on the only path from entry, through calls
+// that must return. Other reached blocks may be missing.
+llvm::DenseSet<const llvm::BasicBlock *> certainBlocks(const llvm::Function &entry);
 
 } // namespace vereda::analysis
