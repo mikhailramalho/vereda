@@ -608,6 +608,8 @@ struct PointsTo::Graph {
       if (op->getOpcode() == Instruction::IntToPtr) {
         hasIntToPtr = true;
         markUnknown(dst);
+        if (auto *c = dyn_cast<Constant>(op->getOperand(0)))
+          scanConstant(c, nullptr);
         return;
       }
     }
@@ -741,6 +743,8 @@ struct PointsTo::Graph {
       for (const Value *op : inst.operands())
         if (op->getType()->isPointerTy())
           value(op);
+        else if (auto *c = dyn_cast<Constant>(op))
+          scanConstant(c, nullptr); // a ptrtoint in it exposes an address
       if (auto *p2i = dyn_cast<PtrToIntInst>(&inst)) {
         escapeNode(value(p2i->getPointerOperand()));
       } else if (auto *i2p = dyn_cast<IntToPtrInst>(&inst)) {
