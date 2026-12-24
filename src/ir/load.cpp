@@ -8640,6 +8640,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   for (Function &af : *module) {
     if (!af.isDeclaration() ||
         !(isAssertFail(af.getName(), af.arg_size()) ||
+          af.getName() == "__VERIFIER_is_allocated" ||
+          af.getName() == "__VERIFIER_pointer_object" ||
+          af.getName() == "__VERIFIER_pointer_offset" ||
           ((af.getName() == "__vereda_object_size" || af.getName() == "__vereda_library_held" ||
             af.getName() == "__vereda_havoc" || af.getName() == "__vereda_check_free") &&
            af.arg_size() == 1) ||

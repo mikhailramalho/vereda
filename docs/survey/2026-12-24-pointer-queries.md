@@ -1,0 +1,38 @@
+# Queries on the object of a pointer
+
+A contract such as Kani's `can_dereference` or `same_allocation` speaks of the
+object a pointer names, which no C or Rust expression can compute. Three
+functions now do:
+
+| function | value |
+|---|---|
+| `__VERIFIER_is_allocated(p, n)` | whether `n` bytes at `p` lie in one live object |
+| `__VERIFIER_pointer_object(p)` | the number of the object `p` names, 0 for null and for an address in no object |
+| `__VERIFIER_pointer_offset(p)` | the distance of `p` from that object's start, modulo the pointer width |
+
+`n` may be zero, and `p` may then be one past the end.
+
+## Soundness
+
+They read Vereda's own object, offset, size and lifetime terms, assume nothing
+and write no memory. A program that does not call them keeps its formulas.
+Before, a call to one had no body and gave any value.
+
+A pointer from outside the program, or into an object whose size the program
+does not state, has an extent Vereda does not know, and accesses through it
+are accepted. `__VERIFIER_is_allocated` then gives either answer. A first
+version gave 0, so an assumption that such a pointer is allocated ended every
+path and passed what followed.
+
+The object number holds within one run of the verifier. A program may compare
+two numbers and must not give them another meaning. The number of a freed
+object is not used again, so a new block at the same address has another number.
+Under k-induction the havocked state may name objects the walk did not make,
+so a call there ends in `VERIFICATION UNKNOWN`.
+
+## Gain
+
+GAIN The
+others call Kani's pointer predicates, which had any value before.
+
+Follow-up issues: none

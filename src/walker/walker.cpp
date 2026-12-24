@@ -15024,6 +15024,31 @@ private:
       }
       return guard;
     }
+    // What a contract says of a pointer: whether size bytes at p lie in a
+    // live object, and the object and the offset p points to.
+    if (name == "__VERIFIER_is_allocated" || name == "__VERIFIER_pointer_object" ||
+        name == "__VERIFIER_pointer_offset") {
+      if (opts.induction)
+        throw Unsupported(name.str() + " under k-induction");
+      bool allocated = name == "__VERIFIER_is_allocated";
+      if (c.arg_size() != (allocated ? 2 : 1) || !c.getArgOperand(0)->getType()->isPointerTy() ||
+          !c.getType()->isIntegerTy())
+        throw Unsupported("signature of " + name.str());
+      unsigned bits = c.getType()->getIntegerBitWidth();
+      Term p = enc.value(c.getArgOperand(0));
+      if (allocated) {
+        Term len = enc.resize(enc.value(c.getArgOperand(1)), mem.pointerBits(), false);
+        // Memory outside the program may hold them or not.
+        Term holds = enc.assuming(
+            t.ite(mem.extentUnknown(p), enc.fresh(Type::getInt1Ty(c.getContext()), "is_allocated"),
+                  mem.readable(st, p, len)));
+        enc.bind(&c, bits == 1 ? holds : t.ite(holds, t.bv(1, bits), t.bv(0, bits)));
+      } else {
+        enc.bind(&c, enc.resize(name == "__VERIFIER_pointer_object" ? mem.object(p)
+                                                                    : mem.offset(p), bits, false));
+      }
+      return guard;
+    }
     // A load whose value was unused (ir's checkUnusedLoads): its checks,
     // for the number of bytes the second argument says.
     if (name == "__vereda_check_access") {

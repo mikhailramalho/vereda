@@ -2185,9 +2185,25 @@ Term Memory::checked(Term p) {
   return matchesObjects(p, kept);
 }
 
+Term Memory::extentUnknown(Term p) {
+  SmallVector<uint64_t, 8> kept;
+  for (uint64_t o : candidates(p, /*integers=*/false))
+    if (o < objects.size() && objects[o].unchecked)
+      kept.push_back(o);
+  Term outside = t.land(t.eq(object(p), t.bv(0, ObjBits)), t.lnot(t.lor(isNull(p), garbage(p))));
+  return t.lor(outside, matchesObjects(p, kept));
+}
+
 Term Memory::readable(const State &st, Term p, uint64_t n) {
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return t.boolean(false);
+  return readable(st, p, t.bv(n, ptrBits));
+}
+
+Term Memory::readable(const State &st, Term p, Term len) {
+  std::optional<uint64_t> n;
+  if (auto *c = t.constant(len))
+    n = c->getZExtValue();
   SmallVector<uint64_t, 8> kept;
   Term commonSize, commonExists;
   bool uniformSize = true, uniformExists = true;
@@ -2208,12 +2224,11 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
   auto fits = [&](Term size) {
     if (n == 1)
       return t.ult(offset(p), size);
-    Term len = t.bv(n, ptrBits);
     return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
   };
   Term known = t.boolean(false);
-  if (!uniformSize) {
-    commonSize = decisiveSize(p, n, kept);
+  if (!uniformSize && n) {
+    commonSize = decisiveSize(p, *n, kept);
     uniformSize = bool(commonSize);
   }
   if (uniformSize && uniformExists) {

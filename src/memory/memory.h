@@ -619,11 +619,18 @@ public:
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Where p points into an object outOfBounds checks.
   encode::Term checked(encode::Term p);
+  // Where p points into memory of unknown extent, whose accesses outOfBounds
+  // accepts: outside the program, a declared object with no size, or the
+  // storage of a library model.
+  encode::Term extentUnknown(encode::Term p);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.
   // Unlike outOfBounds, unknown and unchecked objects are not accepted.
   encode::Term readable(const State &st, encode::Term p, uint64_t n);
+  // The same for len bytes, a pointer-width term. For 0 bytes, p may be one
+  // past the object's end.
+  encode::Term readable(const State &st, encode::Term p, encode::Term len);
   // Marks the object p starts as a scalar, for outOfBounds.
   void setScalar(encode::Term p);
   // Marks the heap objects p may point into as held by the C library (an
