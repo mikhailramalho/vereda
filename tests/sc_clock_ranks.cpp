@@ -623,6 +623,42 @@ int main() {
            (concurrent ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
     if (concurrent) assert(check(t.eq(read, t.bv(4, 8))) == camada::CheckResult::SAT);
   }
+  // An indivisible pair hides its first store from a foreign read only
+  // when the replacement is mandatory. A local RMW still sees that store.
+  for (bool balanced : {false, true})
+    for (int mode = 0; mode <= (balanced ? 2 : 1); ++mode) {
+      // A cut before the RMW also disables the only closing end in mode 2.
+      bool conditional = mode == 1;
+      camada::BitwuzlaSolver s;
+      encode::Terms t(s);
+      Events ledger;
+      auto x = t.bv(1, 64), yes = t.boolean(true), zero = t.bv(0, 8);
+      auto read = t.symbol("read", s.mkBVSort(8)), old = t.symbol("old", s.mkBVSort(8));
+      auto enabled = mode ? t.symbol("enabled", s.mkBoolSort()) : yes;
+      auto clock = [&](unsigned i) {
+        return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+      };
+      ledger.events = {
+          {balanced ? Event::AtomicBegin : Event::Local, 0, 0, yes, clock(0)},
+          {Event::Write, 0, 1, yes, clock(1), x, t.bv(1, 8), 8, 0, true},
+          {Event::RMW, 0, 2, enabled, clock(2), x, t.bv(2, 8), 8, 0, true, zero, old},
+          {balanced ? Event::AtomicEnd : Event::Local, 0, 3, mode == 2 ? enabled : yes, clock(3)},
+          {Event::Read, 1, 4, yes, clock(4), x, read, 8, 0, true, zero}};
+      if (!balanced) ledger.sections.push_back({0, 3});
+      concurrency::sequentiallyConsistent(t, ledger);
+      std::string formula;
+      s.dump(formula);
+      assert((formula.find("sc_source") != std::string::npos) == conditional);
+      auto check = [&](encode::Term condition) {
+        return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+      };
+      assert(check(t.land(enabled, t.lnot(t.eq(old, t.bv(1, 8))))) == camada::CheckResult::UNSAT);
+      auto first = t.eq(read, t.bv(1, 8));
+      assert(check(t.land(enabled, first)) == camada::CheckResult::UNSAT);
+      assert(check(first) == (conditional ? camada::CheckResult::SAT : camada::CheckResult::UNSAT));
+      assert(check(t.eq(read, zero)) == camada::CheckResult::SAT);
+      assert(check(t.eq(read, t.bv(2, 8))) == camada::CheckResult::SAT);
+    }
   // Repeated symbolic RMW blocks select snapshot encoding. Every byte
   // sees the preceding instruction, never its own clock's writes.
   {

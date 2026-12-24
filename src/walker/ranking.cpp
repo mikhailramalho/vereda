@@ -1142,13 +1142,30 @@ static bool objectOffsetOrbit(Loop &loop, DominatorTree &dt) {
 
 // A comparison in the update may choose which coordinate to advance.
 // Match the header terms, so branches, selects and fixed cells use the
-// same projections. The comparison only proposes a pair. Each observation
-// is computed afresh on both sides of the complete transition.
-static void addExtrema(encode::Terms &t, SmallVectorImpl<encode::Term> &pre,
-                       SmallVectorImpl<encode::Term> &post) {
+// same projections. Two changing coordinates suggest extrema. A changing
+// coordinate compared to a fixed value suggests distance to that value.
+// Only the subsequent check on the complete transition establishes progress.
+static void addComparisonRanks(Loop &loop, encode::Encoder &enc, SmallVectorImpl<encode::Term> &pre,
+                               SmallVectorImpl<encode::Term> &post) {
   using encode::Term;
-  if (pre.size() < 2)
+  if (pre.empty())
     return;
+  auto &t = enc.terms();
+  // A term absent from pre could also be a fresh input at every visit.
+  // Only reuse a nonconstant pivot bound to a loop-invariant SSA value.
+  DenseSet<const void *> invariant;
+  for (BasicBlock *bb : loop.blocks())
+    for (Instruction &inst : *bb) {
+      auto *cmp = dyn_cast<ICmpInst>(&inst);
+      if (!cmp || cmp->isEquality())
+        continue;
+      for (Value *v : cmp->operands()) {
+        if (!v->getType()->isIntegerTy() || isa<Constant>(v) || !loop.isLoopInvariant(v))
+          continue;
+        if (Term bound = enc.bound(v))
+          invariant.insert(bound.id());
+      }
+    }
   DenseMap<const void *, unsigned> index;
   for (unsigned i = 0; i < pre.size(); ++i)
     index.try_emplace(pre[i].id(), i);
@@ -1156,16 +1173,43 @@ static void addExtrema(encode::Terms &t, SmallVectorImpl<encode::Term> &pre,
     unsigned i, j;
     bool sign;
   };
+  struct Pivot {
+    unsigned i;
+    Term limit;
+    bool sign;
+  };
+  SmallVector<Pivot> pivots;
   SmallVector<Pair> pairs;
   DenseSet<std::pair<unsigned, unsigned>> seen[2];
+  DenseSet<std::pair<unsigned, const void *>> targets[2];
   t.comparisons(post, [&](Term x, Term y, bool sign) {
     auto a = index.find(x.id()), b = index.find(y.id());
-    if (a == index.end() || b == index.end() || a == b)
+    if (a == b)
       return;
+    if (a == index.end() || b == index.end()) {
+      unsigned i = a == index.end() ? b->second : a->second;
+      Term limit = a == index.end() ? x : y;
+      if ((t.constant(limit) || invariant.contains(limit.id())) &&
+          targets[sign].insert({i, limit.id()}).second)
+        pivots.push_back({i, limit, sign});
+      return;
+    }
     auto [i, j] = std::minmax(a->second, b->second);
     if (seen[sign].insert({i, j}).second)
       pairs.push_back({i, j, sign});
   });
+  // A coordinate can move towards a fixed pivot from either side.
+  // Its absolute distance fits in an unsigned word even for ordered
+  // signed endpoints at opposite extremes. Recompute it after the
+  // actual update, including any wrap, and let synthesis check progress.
+  for (auto [i, limit, sign] : pivots) {
+    auto distance = [&](Term x) {
+      Term less = sign ? t.slt(x, limit) : t.ult(x, limit);
+      return t.ite(less, t.sub(limit, x), t.sub(x, limit));
+    };
+    pre.push_back(distance(pre[i]));
+    post.push_back(distance(post[i]));
+  }
   for (auto [i, j, sign] : pairs) {
     auto append = [&](SmallVectorImpl<Term> &state) {
       Term a = state[i], b = state[j];
@@ -1538,7 +1582,7 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   size_t initial = pre.size();
   if (!prefix && !byteBase)
     addIndexedCells(*loop, tr, enc, mem, pre, post, unsatisfiable);
-  addExtrema(t, pre, post);
+  addComparisonRanks(*loop, enc, pre, post);
   return pre.size() != initial && synthesise(t, tr.next, pre, post, unsatisfiable, true);
 }
 } // namespace vereda::walker
