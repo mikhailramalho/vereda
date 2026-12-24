@@ -2594,10 +2594,22 @@ public:
                           t.bv(0, mem.pointerBits()));
       if (!threadProves(guard, aligned))
         handleInvalid.push_back(t.land(guard, t.lnot(aligned)));
+      Term attempted = guard;
+      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
+      bool checked = false;
       if (privateAddress(handle)) {
         Term readable = mem.readable(st, handle, bytes);
-        if (!threadProves(guard, readable))
+        if (!threadProves(guard, readable)) {
+          // A private out-of-bounds handle write is itself a potential
+          // valid-deref violation. Check it before spawning and keep the
+          // admission obligation on all remaining paths.
+          if (opts.property == Property::ValidMemSafety && accessChecked()) {
+            Term bad = accessChecks(c, guard, handle, type, st);
+            guard = t.land(guard, t.lnot(bad));
+            checked = true;
+          }
           handleInvalid.push_back(t.land(guard, t.lnot(readable)));
+        }
       }
       threadHandleGuards.emplace_back(handle, guard);
       if (!is_contained(threadHandles, handle))
@@ -2617,9 +2629,10 @@ public:
             is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
                                     worker.getName()))
           return;
+        // Validate the target even if the handle check stopped the spawn.
+        known = t.lor(known, match);
         Term active = t.land(guard, match);
         if (t.isFalse(active)) return;
-        known = t.lor(known, match);
         unsigned depth = 0;
         for (unsigned parent = trace.thread; parent; parent = workers[parent-1].parent)
           depth += workers[parent-1].function == &worker;
@@ -2642,12 +2655,14 @@ public:
           if (Term address = mem.globalIfAny(&fn))
             start(fn, t.eq(target, address));
       }
-      synchronizationInvalid.push_back(t.land(guard, t.lnot(known)));
+      synchronizationInvalid.push_back(t.land(attempted, t.lnot(known)));
       guard = spawned;
       events.events[currentEvent].guard = guard;
       events.events[currentEvent].kind = concurrency::Event::Create;
-      auto *type = IntegerType::get(c.getContext(), mem.pointerBits());
-      accessChecks(c, guard, handle, type, st);
+      if (!checked)
+        accessChecks(c, guard, handle, type, st);
+      if (t.isFalse(guard))
+        return guard;
       if (privateAddress(handle))
         mem.store(st, handle, id, type);
       else {
@@ -17140,11 +17155,12 @@ private:
   // nothing: p must not point into a local whose life ended
   // (Memory::expired), named when it can be only one, and the bytes must
   // fit in p's object (Memory::outOfBounds), named by the object's kind.
-  void accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
+  // Return the guarded bounds violation for callers that must stop there.
+  Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
     if (!accessChecked() ||
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
-      return;
+      return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
     std::vector<uint64_t> locals;
     Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
@@ -17177,7 +17193,7 @@ private:
     }
     Term violated = t.land(guard, enc.assuming(bounds));
     if (t.isFalse(violated))
-      return;
+      return violated;
     assertion(at, violated,
               scalar ? (heap ? "dereference failure: Access to object out of bounds: heap object"
                              : "dereference failure: Access to object out of bounds")
@@ -17186,6 +17202,7 @@ private:
               "", &boundsCheck,
               scalar ? (heap ? checks::Property::HeapObjectBounds : checks::Property::ObjectBounds)
                      : (heap ? checks::Property::HeapArrayBounds : checks::Property::ArrayBounds));
+    return violated;
   }
 
   // A write at inst through p where guard holds, which fails where p points
