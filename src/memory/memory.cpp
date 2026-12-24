@@ -3489,9 +3489,12 @@ static Term byteShift(encode::Terms &t, Term off, unsigned shift, unsigned n) {
 }
 
 State::Cell Memory::readOwn(uint64_t object, const State::Cell &own, Term at,
-                            bool withProvenance) {
+                            ReadPart part) {
   Term i = index(object, at);
   unsigned shift = shifts.lookup(object);
+  if (part == ReadPart::Provenance)
+    return {{}, shift ? own.prov : t.select(own.prov, i)};
+  bool withProvenance = part == ReadPart::Both;
   if (!shift) {
     const APInt *c = t.constant(i);
     auto lookup = [&](const TableBytes &table) {
@@ -3798,22 +3801,29 @@ void Memory::storeArrays(State &st, uint64_t object, Term at, const State::Cell 
   updateArrays(st, object, storeOwn(object, arrays, at, c));
 }
 
-State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bool projected,
+State::Cell Memory::readArrays(const State &st, Term at, ReadPart part, bool projected,
                               ReadDispatch *dispatch) {
+  bool withData = part != ReadPart::Provenance;
+  bool withProvenance = part != ReadPart::Data;
   if (!projected && nonPowerFields(at))
     return readByte(st, at, withProvenance);
   Term mapped = projected ? at : fieldPointer(at);
   if (mapped != at)
     return readByte(st, mapped, withProvenance);
+  auto shared = [&] {
+    return State::Cell{withData ? t.select(st.data, at) : Term(),
+                       withProvenance ? t.select(st.prov, at) : Term()};
+  };
   Term objTerm = object(at);
   if (const APInt *obj = t.constant(objTerm)) {
     if (const State::Cell *own = st.separate.find({obj->getZExtValue(), 0}))
-      return readOwn(obj->getZExtValue(), *own, at, withProvenance);
-    return {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
+      return readOwn(obj->getZExtValue(), *own, at, part);
+    return shared();
   }
   // A dispatch is local to a single read from an unchanged state.
-  if (dispatch && dispatch->selector == objTerm && (!withProvenance || dispatch->arrays.prov))
-    return readOwn(dispatch->object, dispatch->arrays, at, withProvenance);
+  if (dispatch && dispatch->selector == objTerm && (!withData || dispatch->arrays.data) &&
+      (!withProvenance || dispatch->arrays.prov))
+    return readOwn(dispatch->object, dispatch->arrays, at, part);
   auto objs = candidates(at);
   bool allSeparate = !objs.empty();
   llvm::SmallVector<std::pair<uint64_t, const State::Cell *>, 4> sep;
@@ -3883,30 +3893,31 @@ State::Cell Memory::readArrays(const State &st, Term at, bool withProvenance, bo
         result = t.store(result, index, value);
       return result;
     };
-    Term data = choose(&State::Cell::data, st.data);
+    Term data = withData ? choose(&State::Cell::data, st.data) : Term();
     Term prov = withProvenance ? choose(&State::Cell::prov, st.prov) : Term();
     uint64_t representative = sep.front().first;
     if (dispatch)
       *dispatch = {objTerm, representative, {data, prov}};
-    return readOwn(representative, {data, prov}, at, withProvenance);
+    return readOwn(representative, {data, prov}, at, part);
   }
   State::Cell r;
   if (!allSeparate)
-    r = {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
+    r = shared();
   for (const auto &[o, own] : sep) {
     Term is = t.eq(objTerm, t.bv(o, ObjBits));
     if (t.isFalse(is))
       continue;
-    State::Cell b = readOwn(o, *own, at, withProvenance);
+    State::Cell b = readOwn(o, *own, at, part);
     if (t.isTrue(is))
       return b;
-    if (!r.data)
+    if (!r.data && !r.prov)
       r = b;
     else
-      r = {t.ite(is, b.data, r.data), withProvenance ? t.ite(is, b.prov, r.prov) : Term()};
+      r = {withData ? t.ite(is, b.data, r.data) : Term(),
+           withProvenance ? t.ite(is, b.prov, r.prov) : Term()};
   }
-  if (!r.data)
-    r = {t.select(st.data, at), withProvenance ? t.select(st.prov, at) : Term()};
+  if (!r.data && !r.prov)
+    r = shared();
   return r;
 }
 
@@ -4265,7 +4276,8 @@ State::Cell Memory::readByte(const State &st, Term at, bool withProvenance, bool
   if (std::optional<Key> k = key(at))
     if (const State::Cell *c = st.known.find(*k))
       return *c;
-  return readArrays(st, at, withProvenance, projected, dispatch);
+  return readArrays(st, at, withProvenance ? ReadPart::Both : ReadPart::Data, projected,
+                    dispatch);
 }
 
 void Memory::writeByte(State &st, Term at, const State::Cell &c, bool projected) {
@@ -5379,7 +5391,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Key ki{k->first, (k->second + i) & mask};
       if (const State::Cell *c = st.known.find(ki))
         return *c;
-      return readArrays(st, ptr(ki), ty->isPointerTy() && i == 0);
+      return readArrays(st, ptr(ki), ty->isPointerTy() && i == 0 ? ReadPart::Both : ReadPart::Data);
     };
     first = readAt(0);
     bits = first.data;
@@ -6727,7 +6739,9 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
   // objects. Only the objects still using that array read its byObj bags.
   // Index all consumers before summarizing the first one, since several
   // partitions can share the same provenance root.
-  llvm::DenseSet<std::pair<const void *, uint64_t>> consumers;
+  using Consumers = llvm::DenseSet<std::pair<const void *, uint64_t>>;
+  Consumers consumers;
+  std::optional<Consumers> historical;
   st.separate.forEach([&](Key k, const State::Cell &c) {
     if (!shifts.count(k.first) && !owned.count(k.first) && c.prov != st.prov)
       consumers.insert({c.prov.id(), k.first});
@@ -6769,11 +6783,30 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
     }
     auto resultPtr = std::make_unique<ArraySummary>();
     ArraySummary &res = *resultPtr;
-    // Shared memory emits every bag. A historical copy can read objects
-    // that have since moved to another partition, so keep those bags too.
+    // A copy reads the snapshot's allObj bag and, for a full-pointer
+    // array, only its source object's bag. Index every historical reader
+    // before caching the first summary. Several copies can read different
+    // objects of the same snapshot even after those objects move.
+    if (!filterKnown && !rootByOffset && !historical) {
+      historical.emplace();
+      auto record = [&](const ProvEdge &edge) {
+        if (edge.fromObject && !edge.byOffset)
+          historical->insert({edge.array.id(), *edge.fromObject});
+      };
+      for (const auto &item : provBelow) {
+        for (const ProvEdge &edge : item.second.edges)
+          record(edge);
+        for (const ProvCopy &copy : item.second.copies)
+          for (const ProvEdge &source : copy.sources)
+            record(source);
+      }
+    }
     auto used = [&](uint64_t o) {
-      return !filterKnown || rootByOffset || rootArray == st.prov ||
-             consumers.contains({rootArray.id(), o});
+      if (rootByOffset)
+        return true;
+      if (!filterKnown)
+        return historical->contains({rootArray.id(), o});
+      return rootArray == st.prov || consumers.contains({rootArray.id(), o});
     };
 
     using LocalKey = std::pair<const void *, unsigned>;
@@ -6931,7 +6964,7 @@ llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> Memory::pointers(const 
           // pointer inside the overwritten range cannot keep an allocation alive.
           bool knownByte = filterKnown && k && st.known.find(*k);
           if (filterKnown && k && !knownByte)
-            v = readArrays(st, ptr(t.bv(k->first, ObjBits), t.bv(k->second, ptrBits))).prov;
+            v = readArrays(st, ptr(*k), ReadPart::Provenance).prov;
           if (v != intProv && v != envProv && v != noObjProv && v != runtimeProv &&
               !knownByte) {
             if (u.second) {
@@ -7203,8 +7236,8 @@ const char *Memory::copyRange(State &st, Term dst, Term src, ArrayRef<uint64_t> 
   State before = st;
   before.known.clear();
   auto from = copyEdges(before, sources);
-  auto value = [this, before, src](const Term &d, bool withProvenance) {
-    return readArrays(before, advance(src, d), withProvenance);
+  auto value = [this, before, src](const Term &d, bool provenance) {
+    return readArrays(before, advance(src, d), provenance ? ReadPart::Provenance : ReadPart::Data);
   };
   return writeRange(st, dst, len ? len : t.bv(n, ptrBits), "copy", value, from);
 }
@@ -7376,9 +7409,9 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
         if (directSrcData) {
           srcVal = t.select(directSrcData, index(directSrcObj, srcAt));
         } else {
-          srcVal = readArrays(srcState, srcAt, false).data;
+          srcVal = readArrays(srcState, srcAt, ReadPart::Data).data;
           for (unsigned b = 1; b < elemBytes; ++b)
-            srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), false).data, srcVal);
+            srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), ReadPart::Data).data, srcVal);
         }
         return t.isTrue(in) ? srcVal : t.ite(in, srcVal, t.select(below.data, j));
       },
@@ -7403,7 +7436,9 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
           auto [in, d] = inRange(j);
           if (t.isFalse(in))
             return t.select(below.prov, j);
-          Term srcProv = srcHasPointers ? readArrays(srcState, advance(src, d)).prov : intProv;
+          Term srcProv = srcHasPointers
+                             ? readArrays(srcState, advance(src, d), ReadPart::Provenance).prov
+                             : intProv;
           return t.isTrue(in) ? srcProv : t.ite(in, srcProv, t.select(below.prov, j));
         },
         wholeDst ? Term() : below.prov, misses);
