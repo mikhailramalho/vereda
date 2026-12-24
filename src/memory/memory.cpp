@@ -682,6 +682,19 @@ static Term mapChoiceDAG(
   return memo.lookup(root.id());
 }
 
+// What a table holds at a symbolic offset, from arms that each test one
+// offset of a complete domain. Entries with the most common value need no
+// test: another arm holds, or that value does.
+static Term tableValue(encode::Terms &t, MutableArrayRef<std::pair<Term, Term>> arms) {
+  llvm::SmallDenseMap<const void *, unsigned, 16> uses;
+  for (const auto &arm : arms)
+    ++uses[arm.second.id()];
+  std::swap(arms.front(), *llvm::max_element(arms, [&](const auto &a, const auto &b) {
+    return uses.lookup(a.second.id()) < uses.lookup(b.second.id());
+  }));
+  return t.choose(arms);
+}
+
 Term Memory::size(Term obj) {
   auto row = [this](Term o) {
     if (const APInt *id = t.constant(o); id && id->ult(objects.size()))
@@ -5555,11 +5568,11 @@ Term Memory::load(State &st, Term p, Type *ty) {
                 }
                 if (allSame)
                   return finishLoad(choiceCells[0], bits0);
-                Term res = finishLoad(choiceCells.back(), choiceBits.back());
-                for (uint64_t i = count - 1; i > 0; --i)
-                  res = t.ite(t.eq(off, t.bv(r->lo + (i - 1) * r->stride, ptrBits)),
-                              finishLoad(choiceCells[i - 1], choiceBits[i - 1]), res);
-                return res;
+                SmallVector<std::pair<Term, Term>, InlinePtrChoices> arms;
+                for (uint64_t i = count; i-- > 0;)
+                  arms.emplace_back(t.eq(off, t.bv(r->lo + i * r->stride, ptrBits)),
+                                    finishLoad(choiceCells[i], choiceBits[i]));
+                return tableValue(t, arms);
               }
             }
           }
@@ -5664,7 +5677,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
         if (last < available) {
           SmallVector<std::pair<Term, Term>, 8> entries;
           bool complete = true;
-          for (uint64_t i = 0; i <= last; ++i) {
+          for (uint64_t i = last + 1; i-- > 0;) {
             uint64_t pos = range->lo + i * stride;
             Term bits, provenance;
             for (unsigned b = 0; b < n; ++b) {
@@ -5688,12 +5701,8 @@ Term Memory::load(State &st, Term p, Type *ty) {
             entries.emplace_back(t.eq(offset(p), t.bv(pos, ptrBits)),
                                  finishLoad({{}, provenance}, bits));
           }
-          if (complete) {
-            Term result = entries.back().second;
-            for (size_t i = entries.size() - 1; i > 0; --i)
-              result = t.ite(entries[i - 1].first, entries[i - 1].second, result);
-            return result;
-          }
+          if (complete)
+            return tableValue(t, entries);
         }
       }
     }
