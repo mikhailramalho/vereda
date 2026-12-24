@@ -100,6 +100,47 @@ int main() {
     }
   }
 
+  // Resolving a possible overwrite needs the copied pointer targets but
+  // must leave the source data lazy until a byte is actually loaded.
+  for (unsigned bits : {32u, 64u}) {
+    auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+    assert(solver);
+    Terms t(**solver);
+    llvm::LLVMContext ctx;
+    llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+    Memory mem(t, dl);
+    auto st = mem.initial();
+    auto allocate = [&] { return mem.allocate(t.bv(16, bits), 8, t.boolean(true), false); };
+    Term src = allocate(), dst = allocate(), old = allocate(), now = allocate();
+    mem.own(st, src);
+    mem.own(st, dst);
+    auto sort = (*solver)->mkBVSort(bits);
+    unsigned reads = 0;
+    Term data = t.lambda((*solver)->mkArraySort(sort, (*solver)->mkBVSort(8)), "source",
+                         [&](Term) {
+                           ++reads;
+                           return t.bv(42, 8);
+                         });
+    auto set = [&](Term p, Term bytes, Term target) {
+      uint64_t id = t.constant(mem.object(p))->getZExtValue();
+      Term prov = t.store(t.constArray(sort, t.bv(-1, 32)), t.bv(0, bits), mem.object(target));
+      st.separate.set({id, 0}, {bytes, prov});
+    };
+    set(src, data, now);
+    set(dst, t.constArray(sort, t.bv(17, 8)), old);
+    Term len = t.symbol("len", sort);
+    mem.copy(st, dst, src, len, std::nullopt);
+    auto targets = mem.loopCallObjects(st, {dst});
+    assert(llvm::is_contained(targets, old));
+    assert(llvm::is_contained(targets, now));
+    assert(reads == 0);
+    Term byte = mem.load(st, dst, llvm::Type::getInt8Ty(ctx));
+    assert(reads > 0);
+    Term expected = t.ite(t.eq(len, t.bv(0, bits)), t.bv(17, 8), t.bv(42, 8));
+    assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(byte, expected)))}) ==
+           camada::CheckResult::UNSAT);
+  }
+
   // The same full-pointer provenance array can feed multiple partitions.
   // Each owner must see its own edges, including a shared-memory owner
   // when the array also backs the unpartitioned state.
@@ -125,6 +166,17 @@ int main() {
     check(a, x);
     check(b, y);
     assert(mem.loopCallObjects(st, {c}).size() == 1);
+    // Two copies share the snapshot. Replacing the live partitions
+    // must leave each copy with exactly its own source's targets.
+    Term first = allocate(), second = allocate();
+    mem.own(st, first);
+    mem.own(st, second);
+    mem.copy(st, first, a, t.bv(16, bits), std::nullopt);
+    mem.copy(st, second, b, t.bv(16, bits), std::nullopt);
+    for (Term owner : {a, b})
+      st.separate.set({t.constant(mem.object(owner))->getZExtValue(), 0}, {st.data, st.prov});
+    check(first, x);
+    check(second, y);
     st.prov = prov;
     check(c, z);
   }
