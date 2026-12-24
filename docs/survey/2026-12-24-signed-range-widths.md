@@ -23,8 +23,8 @@ in some runs only, at equal instruction counts where that could be compared.
 
 | Set | Tasks | Change in instructions |
 | --- | ---: | ---: |
-| nla-digbench, `-ll` variants | 130 | -3.4% |
-| Mixed sample | 209 | -0.9% |
+| nla-digbench, `-ll` variants | 116 of 130 | -3.4% |
+| Mixed sample | 206 of 209 | -0.9% |
 
 | Task | Before (G) | After (G) |
 | --- | ---: | ---: |
