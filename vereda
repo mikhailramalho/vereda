@@ -10,12 +10,14 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE_EXTS = (".c", ".i", ".rs")
@@ -636,8 +638,9 @@ def rust_std_bitcode(args, run):
     return cache
 
 
-def ast_declarations(stream):
-    """Decode one member of Clang's translation-unit inner array at a time."""
+def ast_declarations(stream, hook=None):
+    """Decode one member of Clang's translation-unit inner array at a time,
+    passing each JSON object to hook as json.loads does."""
     # Clang 23 prints each top-level member on its own indented lines.
     # Decode complete JSON objects, including nested scopes, and fail closed
     # on unexpected framing. A name filter would lose declaration order.
@@ -650,7 +653,7 @@ def ast_declarations(stream):
     for line in stream:
         if line == b"    },\n" or line == b"    }\n":
             member.extend(b"}")
-            yield json.loads(member)
+            yield json.loads(member, object_hook=hook)
             member.clear()
             if line == b"    }\n":
                 if stream.read().strip() != b"]\n}":
@@ -731,15 +734,51 @@ def write_race_sites(command, source, path):
                 print(*span, source, file=output)
 
 
+def nested_names(listing, members):
+    """For each file-scope declaration, the names listing may give inside it.
+
+    listing has the name of every declaration in source order and members those
+    at file scope. A local can share the name of a file-scope declaration, so
+    take all names between a member's first and the next one's last possible
+    place: this can add a neighbour's names but never miss a local.
+    """
+    def places(names, wanted):
+        place = -1
+        for name in wanted:
+            place = names.index(name, place + 1)
+            yield place
+
+    first = places(listing, members)
+    last = [len(listing) - 1 - place for place in places(listing[::-1], members[::-1])]
+    ends = last[-2::-1] + [len(listing)]
+    return [listing[begin + 1:end] for begin, end in zip(first, ends)]
+
+
 def write_witness_declarations(cmd, path, source):
-    """File-scope objects declared before each function definition.
+    """Write the file-scope objects of a C input, and how many declarations
+    in each function share their names, for the witness's invariants.
 
     Use the same Clang arguments, including the target, macros and includes.
     Preserve compilation-unit and linkage identity across llvm-link renaming.
     Omit potential local conflicts even when optimization erased their IR.
+    Debug information has no place for an extern declaration, and lacks
+    unused local typedefs and enumerators, and locals a goto or switch jumps
+    over. A syntax tree with bodies can take gigabytes, so ask for the tree
+    without them, and for the bare names of all declarations.
     """
     # Use syntax-only commands independently of the compilation output format.
     cmd = [arg for arg in cmd if arg not in ("-c", "-S", "-emit-llvm")]
+    syntax = cmd + ["-fsyntax-only", "-Xclang"]
+    line = None
+
+    def spell_line(node):
+        # Clang prints a location's line only where it differs from the last,
+        # and the one a #line directive gives it beside it.
+        nonlocal line
+        if "offset" in node:
+            line = node["line"] = node.get("presumedLine", node.get("line", line))
+        return node
+
     try:
         # A declaration alone cannot make an object-like macro safe to
         # spell. Clang's -dD emits definitions even when later undefined.
@@ -747,51 +786,62 @@ def write_witness_declarations(cmd, path, source):
         if cmd[-1].endswith(".c"):
             preprocessed = subprocess.run(cmd + ["-E", "-dD"], capture_output=True, check=False)
             if preprocessed.returncode:
-                return
+                return False
             macros = set(re.findall(rb"^#define ([a-zA-Z_][a-zA-Z_0-9]*)",
                                     preprocessed.stdout, re.MULTILINE))
+        # Listing recurses into nested statements, and each case label holds
+        # the next: some drivers have 70,000, too many for the usual stack.
+        stack = resource.getrlimit(resource.RLIMIT_STACK)[1]
+        listed = subprocess.run(  # pylint: disable=subprocess-popen-preexec-fn
+            syntax + ["-ast-list"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_STACK, (stack, stack)))
+        with subprocess.Popen(syntax + ["-skip-function-bodies", "-Xclang", "-ast-dump=json"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
+            members = []
+            for node in ast_declarations(clang.stdout, spell_line):
+                if "name" in node and not node.get("isImplicit"):
+                    node.pop("inner", None)  # a large initialiser is no use here
+                    members.append(node)
+        if clang.returncode:
+            return False
+        nested = nested_names(listed.stdout.decode().splitlines(),
+                              [node["name"] for node in members])
         objects = {}
         functions = {}
-        records = []
-        dump = cmd + ["-fsyntax-only", "-Xclang", "-ast-dump=json"]
-        with open(path, "w", encoding="ascii") as output, subprocess.Popen(
-                dump, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as clang:
-            for node in ast_declarations(clang.stdout):
-                name = node.get("name", "")
-                if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name):
-                    continue
-                if node.get("mangledName") != name:
-                    continue
-                if node["kind"] == "VarDecl" and name.encode() not in macros:
-                    ty = node.get("type", {})
-                    objects[name] = (node.get("storageClass") == "static" or
-                                     objects.get(name, (False, ""))[0],
-                                     ty.get("desugaredQualType", ty.get("qualType", "")))
-                elif node["kind"] == "FunctionDecl":
-                    functions[name] = (node.get("storageClass") == "static" or
-                                       functions.get(name, False))
-                    pending = list(node.get("inner", []))
-                    if not any(n["kind"] == "CompoundStmt" for n in pending):
-                        continue
-                    has_loop = False
-                    hidden = set()
-                    while pending:
-                        child = pending.pop()
-                        if child.get("kind") in ("WhileStmt", "DoStmt", "ForStmt"):
-                            has_loop = True
-                        if child.get("kind", "").endswith("Decl"):
-                            hidden.add(child.get("name"))
-                        pending.extend(child.get("inner", []))
-                    if not has_loop:
-                        continue
-                    visible = {obj: dict(local=objects[obj][0], type=objects[obj][1])
-                               for obj in sorted(objects.keys() - hidden)}
-                    if visible:
-                        records.append(dict(unit=os.path.abspath(source), function=name,
-                                            function_local=functions[name], objects=visible))
-            json.dump(records, output, separators=(",", ":"))
-        return clang.returncode == 0
-    except (OSError, ValueError, KeyError, RecursionError, MemoryError):
+        for order, (node, names) in enumerate(zip(members, nested)):
+            name = node["name"]
+            if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) or
+                    node.get("mangledName") != name):
+                continue
+            # A redeclaration keeps the first one's linkage and basic type.
+            local = node.get("storageClass") == "static"
+            if node["kind"] == "VarDecl" and name.encode() not in macros:
+                ty = node["type"]
+                objects.setdefault(name, dict(
+                    order=order, local=local, type=ty.get("desugaredQualType", ty["qualType"])))
+            elif node["kind"] == "FunctionDecl":
+                # The debug information's line tells which one is the definition.
+                # It places a macro's argument where the argument is written.
+                point = node["loc"]
+                if "expansionLoc" in point:
+                    argument = point["expansionLoc"].get("isMacroArgExpansion")
+                    point = point["spellingLoc" if argument else "expansionLoc"]
+                declared = functions.setdefault(name, dict(local=local, lines={}))["lines"]
+                # Clang qualifies a local enumerator with the function's type. Any
+                # other qualified name is a member of a neighbour's structure.
+                declared.setdefault(str(point["line"]), dict(order=order, nested=[]))[
+                    "nested"].extend(n.rpartition("::")[2] for n in names
+                                     if "::" not in n or n.startswith(name + "("))
+        for function in functions.values():
+            for definition in function["lines"].values():
+                definition["nested"] = dict(Counter(
+                    n for n in definition["nested"] if n in objects))
+        with open(path, "w", encoding="ascii") as output:
+            json.dump([dict(unit=os.path.abspath(source), objects=objects, functions=functions)],
+                      output, separators=(",", ":"))
+        return True
+    except (OSError, ValueError, KeyError, RecursionError, MemoryError,
+            subprocess.CalledProcessError):
         return False
 
 
