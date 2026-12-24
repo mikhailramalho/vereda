@@ -79,8 +79,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
                    name == "free" || name == "realloc") return false;
         else if (callee->isDeclaration() && name.starts_with("__VERIFIER_nondet_") &&
                  (c->arg_size() != 0 || c->getType()->isVoidTy())) return false;
-        else if (ir::hasLibrarySemantics(*callee) &&
-                 (name == "malloc" || name == "calloc" || name == "aligned_alloc")) {
+        else if (ir::hasLibrarySemantics(*callee) && ir::returnsFreshBlock(name)) {
           if (memorySafety) return false; // Memtrack is not thread-local.
           // Fresh allocations cannot invalidate existing objects. Free and
           // publication after spawn are refused separately.

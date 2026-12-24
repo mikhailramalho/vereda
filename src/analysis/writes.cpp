@@ -4,6 +4,7 @@
 #include "ir/address_integers.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "util/assert.h"
 #include "util/unsupported.h"
 
@@ -424,14 +425,7 @@ bool writesNothing(StringRef name, unsigned args) {
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
          name == "__vereda_c_locale" || name == "__vereda_threaded" ||
          name == "__vereda_library_held" || ir::isPointerQuery(name) ||
-         // The walker turns this trap into a check, with no memory write.
-         name == "llvm.ubsantrap" ||
-         // The failing branch carries the nonnull test. The walker reports
-         // it without reading the diagnostic descriptor or changing memory.
-         name == "__ubsan_handle_nonnull_arg" ||
-         name == "__ubsan_handle_divrem_overflow_abort" ||
-         name == "__ubsan_handle_invalid_builtin_abort" ||
-         name == "__ubsan_handle_float_cast_overflow_abort" ||
+         ir::isSanitizerReport(name) ||
          name.starts_with("llvm.lifetime") ||
          name.starts_with("llvm.stacksave") ||
          name.starts_with("llvm.stackrestore");
@@ -1278,8 +1272,8 @@ LoopWrites loopWrites(const Loop &l) {
 // The library calls that return a fresh heap object.
 static bool allocator(const Function &f) {
   return ir::hasLibrarySemantics(f) &&
-         is_contained<StringRef>({"malloc", "calloc", "realloc", "strdup", "strndup",
-                                  "aligned_alloc", "valloc"}, ir::libraryName(f));
+         (ir::returnsFreshBlock(ir::libraryName(f)) ||
+          is_contained<StringRef>({"realloc", "strdup", "strndup"}, ir::libraryName(f)));
 }
 
 // Keep the closure of a step identical for havoc and exact snapshots.
@@ -1435,15 +1429,7 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
           writes.unknown = true;
         else
           roots.push_back(c->getArgOperand(0));
-      } else if ((!writesNothing(n, c->arg_size()) ||
-                  (n.starts_with("__vereda_check_") &&
-                   !is_contained<StringRef>({"__vereda_check_call", "__vereda_check_alignment",
-                       "__vereda_check_nonnull", "__vereda_check_divisor",
-                       "__vereda_check_count_zero", "__vereda_check_float_cast_overflow",
-                       "__vereda_check_same_object", "__vereda_check_memory_extent",
-                       "__vereda_check_offset", "__vereda_check_access", "__vereda_check_deref",
-                       "__vereda_check_free"}, n))) &&
-                 n != "llvm.trap" && !(f->isIntrinsic() && c->onlyReadsMemory())) {
+      } else if (!writesNothing(n, c->arg_size()) && n != "llvm.trap" && !(f->isIntrinsic() && c->onlyReadsMemory())) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.
         writes.external = true;

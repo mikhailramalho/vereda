@@ -57,24 +57,19 @@ struct Prover {
 } // namespace
 
 // Bodyless functions that call no function of the program: the verifier
-// builtins, Vereda's checks and helpers, the C library's ends of a run and
-// the allocator, which the walker models. Not __vereda_unknown_target, the
-// target of an indirect call ir could not match, which may be a function of
-// the program.
+// builtins, Vereda's checks and helpers, the C library's ends of a run, and
+// the allocator and the memory functions, which the walker models. Not
+// __vereda_unknown_target, the target of an indirect call ir could not match,
+// which may be a function of the program.
 static bool callsNothing(StringRef name) {
   return name.starts_with("__VERIFIER_") || name.starts_with("__ubsan_handle_") ||
-         is_contained<StringRef>({"__vereda_check_access", "__vereda_check_alignment",
-                                  "__vereda_check_call",
-                                  "__vereda_check_count_zero",
-                                  "__vereda_check_memory_extent",
-                                  "__vereda_check_nonnull", "__vereda_check_deref", "__vereda_check_divisor",
-                                  "__vereda_check_float_cast_overflow",
-                                  "__vereda_havoc", "__vereda_object_size", "__vereda_library_held",
+         name.starts_with("__vereda_check_") ||
+         is_contained<StringRef>({"__vereda_havoc", "__vereda_object_size", "__vereda_library_held",
                                   "__vereda_c_locale",
                                   "__vereda_uninitialised", "__vereda_longjmp_unmatched",
                                   "__vereda_error_label", "__vereda_pclose_not_popen", "abort",
                                   "exit", "_Exit", "__assert_fail", "reach_error", "malloc",
-                                  "calloc", "realloc", "free"},
+                                  "calloc", "realloc", "free", "memcpy", "memmove", "memset"},
                                  name);
 }
 

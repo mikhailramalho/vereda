@@ -14503,8 +14503,8 @@ private:
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held", "__ubsan_handle_divrem_overflow_abort",
-                                   "__ubsan_handle_nonnull_arg"}, name) &&
+          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held"}, name) &&
+          !ir::isSanitizerReport(name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
           !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",

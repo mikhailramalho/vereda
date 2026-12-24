@@ -567,9 +567,8 @@ class Proof {
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
-                      name.starts_with("pthread_cond_") || name == "malloc" || name == "calloc" ||
-                      name == "aligned_alloc" || name == "valloc" || name == "free" ||
-                      name == "sleep" || name == "usleep" || name == "sched_yield")))
+                      name.starts_with("pthread_cond_") || ir::returnsFreshBlock(name) ||
+                      name == "free" || name == "sleep" || name == "usleep" || name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
@@ -699,7 +698,7 @@ class Proof {
     }
     if (name == "pthread_exit")
       return !state.depth;
-    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc") {
+    if (ir::returnsFreshBlock(name)) {
       allocators[&c].insert(spawn);
       return c.getType()->isPointerTy();
     }

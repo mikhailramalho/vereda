@@ -16,6 +16,14 @@
 
 namespace vereda::ir {
 
+// The C library functions that only return a fresh block. The models of
+// realloc, strdup and strndup also read the block they are given, and realloc
+// frees it, so a caller taking those in has more to say about them.
+inline bool returnsFreshBlock(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"malloc", "calloc", "aligned_alloc", "valloc"},
+                                             name);
+}
+
 // For declarations and linked models the walker may answer these calls
 // directly. Analyses relying on the callee body must allow for that.
 enum class StringOperation { None, Compare, Find, Length };

@@ -89,6 +89,14 @@ inline bool isSanitizerTrap(llvm::StringRef name) {
          name == "__ubsan_handle_float_cast_overflow_abort";
 }
 
+// Whether name is the call that ends a failed sanitizer check, as above or
+// the handler of a null argument or of a builtin's zero one. The walker makes
+// a check of it, which changes no memory.
+inline bool isSanitizerReport(llvm::StringRef name) {
+  return isSanitizerTrap(name) || name == "__ubsan_handle_nonnull_arg" ||
+         name == "__ubsan_handle_invalid_builtin_abort";
+}
+
 // ESBMC's comment for a division by zero, which load() gives a division
 // trap that checks only the divisor (#514), as the walker's own check.
 inline constexpr const char *DivisionByZero = "division by zero";
