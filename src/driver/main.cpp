@@ -52,6 +52,7 @@
 #include <numeric>
 #include <set>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef VEREDA_MIMALLOC
@@ -610,11 +611,26 @@ struct BMCState {
   }
 };
 
-static vereda::analysis::WitnessDeclarations witnessDeclarations() {
+static vereda::analysis::WitnessDeclarations loadDeclarations() {
+  // Only a mapped global needs Clang's declaration evidence. The front end
+  // closes its end after publishing the complete file or giving up.
+  if (const char *request = std::getenv("VEREDA_WITNESS_FD")) {
+    int fd;
+    if (StringRef(request).getAsInteger(10, fd) || fd < 3)
+      return {};
+    while (send(fd, "D", 1, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+    char ack;
+    while (recv(fd, &ack, 1, 0) < 0 && errno == EINTR) {}
+  }
   if (const char *path = std::getenv("VEREDA_WITNESS_DECLS"))
     if (auto buffer = MemoryBuffer::getFile(path))
       return vereda::analysis::WitnessDeclarations((*buffer)->getBuffer());
   return {};
+}
+
+static const vereda::analysis::WitnessDeclarations &witnessDeclarations() {
+  static const auto evidence = loadDeclarations();
+  return evidence;
 }
 
 // A satisfiable arrival in an independent prefix establishes reachability
@@ -653,7 +669,7 @@ scalarInvariants(Function &fn, ArrayRef<vereda::analysis::ScalarFact> facts,
                  const vereda::ir::WitnessBits &bits) {
   if (facts.empty())
     return {};
-  auto declarations = witnessDeclarations();
+  vereda::analysis::WitnessDeclarations declarations(witnessDeclarations);
   vereda::analysis::SourceInvariantCache cache;
   std::vector<std::pair<const BasicBlock *, vereda::witness::LoopInvariant>> mapped;
   for (const auto &[header, global, value] : facts) {
@@ -4032,7 +4048,7 @@ static int run(int argc, char **argv) {
           if (holds)
             witnessReplays.push_back(std::move(replay));
         }
-        auto declarationEvidence = witnessDeclarations();
+        vereda::analysis::WitnessDeclarations declarationEvidence(witnessDeclarations);
         vereda::analysis::SourceInvariantCache cache;
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
