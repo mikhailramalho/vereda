@@ -103,6 +103,7 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  std::map<const llvm::BasicBlock *, analysis::CandidateValues> entryValues;
   // Extending a step cannot recover a missing transition in its first
   // hypothesis. A new candidate list invalidates this record with the step.
   bool missingHistory = false;
@@ -272,6 +273,10 @@ struct Options {
   // An exhausted induction graph cannot justify a proof or a deeper retry.
   std::string *inductionStorageStop = nullptr;
   ModuleCache *moduleCache = nullptr;
+  bool userAddresses = false; // objects lie in the lower half of the address space
+  // Refuse a reached call that may call back into the program, where a loop
+  // the walk does not see may run forever (analysis::mayCallBack).
+  bool refuseCallbacks = false;
 };
 
 // Shared by sequential walks of one immutable IR module. Clear before

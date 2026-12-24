@@ -352,6 +352,33 @@ static void checkWideRace() {
   assert(!vereda::analysis::provesRaceFreedom(*entry));
 }
 
+// A ptrtoint folded into another instruction's operand exposes its object, as
+// one that is an instruction does.
+static void checkConstantInteger() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @stored = internal global i32 0
+    @added = internal global i32 0
+    @unused = internal global i32 0
+    define void @main(i64 %i) {
+      %slot = alloca i64
+      store i64 ptrtoint (ptr @stored to i64), ptr %slot
+      %sum = add i64 %i, ptrtoint (ptr @added to i64)
+      store i64 %sum, ptr %slot
+      store i32 1, ptr @unused
+      ret void
+    }
+  )",
+                                    error, context);
+  assert(module);
+  PointsTo pt(*module->getFunction("main"));
+  assert(pt.valid());
+  assert(pt.escaped(module->getNamedGlobal("stored")));
+  assert(pt.escaped(module->getNamedGlobal("added")));
+  assert(!pt.escaped(module->getNamedGlobal("unused")));
+}
+
 int main() {
   checkWideRace();
   checkObjectLimit(511);
@@ -362,6 +389,7 @@ int main() {
   check(32);
   check(64);
   checkPointsTo();
+  checkConstantInteger();
   checkBytes(32);
   checkBytes(64);
 }

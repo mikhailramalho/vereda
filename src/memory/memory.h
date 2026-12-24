@@ -238,9 +238,11 @@ public:
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
                    const llvm::DIType *debugType = nullptr);
-  // Pointer slots of a returned value, including ABI-coerced aggregates.
+  // Pointer slots of an SSA value, including ABI-coerced aggregates. At a
+  // call boundary, also recover address words in tagged integer registers.
   std::vector<encode::Term> valueRoots(encode::Term value, llvm::Type *type,
-                                     const llvm::DIType *debugType = nullptr);
+                                     const llvm::DIType *debugType = nullptr,
+                                     bool addressWords = false);
   // Set where the program can see two objects share an address: it compares
   // pointers converted to integers, or carries one beyond integer arithmetic
   // (ir::load's keepAddressCompares).
@@ -553,6 +555,10 @@ public:
   // stores its provenance too, which can double the solving time of a
   // program writing many integers to the heap or the stack.
   bool trackGarbage = false;
+  // Whether every object lies in the lower half of the address space, as
+  // those of a user program do on x86-64 and AArch64: no address of one is
+  // negative as a signed integer. Set before the first object is placed.
+  bool lowerHalf = false;
   // Where p points into a heap object the path freed (st.dead); false where
   // p is null, made from an integer, or into an object not from the heap.
   encode::Term freed(const State &st, encode::Term p);
@@ -619,6 +625,16 @@ public:
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Where p points into an object outOfBounds checks.
   encode::Term checked(encode::Term p);
+  // Where p is not null and the object it points into is unknown: outside the
+  // program, a literal address, or garbage.
+  encode::Term objectUnknown(encode::Term p);
+  // Whether len bytes at p, a pointer-width term, lie in one live object. For
+  // 0 bytes, p may be one past the object's end. It is false only where p is
+  // null, garbage, or in an object whose extent and lifetime were examined, and
+  // unknown elsewhere: memory from outside the program or of unknown size, a
+  // function, an object p may reach only through an integer loaded from
+  // memory, and one that setMayHaveEnded marked.
+  encode::Term allocated(const State &st, encode::Term p, encode::Term len, encode::Term unknown);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.
@@ -626,6 +642,9 @@ public:
   encode::Term readable(const State &st, encode::Term p, uint64_t n);
   // Marks the object p starts as a scalar, for outOfBounds.
   void setScalar(encode::Term p);
+  // Marks the object p starts as one whose life may have ended unseen, for
+  // allocated.
+  void setMayHaveEnded(encode::Term p);
   // Marks the heap objects p may point into as held by the C library (an
   // open stream), which untracked never counts lost.
   void setLibraryHeld(encode::Term p);
@@ -856,6 +875,7 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    bool mayHaveEnded = false; // setMayHaveEnded
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
@@ -873,6 +893,8 @@ private:
     bool observed = false;
   };
 
+  // The start of the last page objects may lie below.
+  encode::Term lastPage();
   encode::Term belowLastPage(encode::Term base, encode::Term size);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
   static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
@@ -1037,6 +1059,10 @@ private:
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
                          llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
+  // Where len bytes at p lie in one of the live objects ids. Leaves in ids
+  // those with a known extent.
+  encode::Term within(const State &st, encode::Term p, encode::Term len,
+                      llvm::SmallVectorImpl<uint64_t> &ids);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   // Object selectors of fromProgramAddress results.

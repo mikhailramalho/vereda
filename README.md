@@ -162,6 +162,7 @@ The main verifier flags:
 | `--witness FILE` | Write a cleanup violation at the terminating statement (YAML 2.3), a data race as two targets in one final segment (YAML 2.4) or the first counterexample reaching `reach_error` as a violation witness (YAML 2.0), and under `--property unreach-call` a TRUE answer as a correctness witness with any exportable checked loop invariants; `-` is standard output |
 | `--entry F` | Entry function (default `main`) |
 | `--property unreach-call\|no-overflow\|no-data-race\|valid-free\|termination` | Count only that property's failures and print `TRUE`, `FALSE_REACH`, `FALSE_OVERFLOW`, `FALSE_DATARACE`, `FALSE_FREE`, `FALSE_TERMINATION` or `UNKNOWN` after the verdict; `vereda-wrapper.py --property-file` sets unreach-call, no-overflow, no-data-race and termination |
+| `--user-addresses` | On a 64-bit target, assume every object lies in the lower half of the address space, as Linux user programs' objects do on x86-64 and AArch64; off by default, as it hides failures that need an object in the upper half |
 | `--force-malloc-success` | `malloc` never returns null |
 | `--no-assertions` | Disable user assertion checks; unwinding and recursion checks remain enabled |
 | `--error-label L` | Report reaching the C label `L` as a failed assertion, `error label`, as ESBMC's `--error-label` (off with `--no-assertions`) |

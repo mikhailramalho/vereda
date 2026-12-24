@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <deque>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/bit.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -866,6 +867,95 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
   }
 }
 } // namespace
+std::vector<Candidate> sampledAffineCandidates(
+    const BasicBlock &header, const CandidateValues &entry, ArrayRef<CandidateValues> failures,
+    function_ref<bool(ArrayRef<Candidate>, CandidateValues &)> successor) {
+  // Lift every observed bit pattern unsigned. Allow enough bits for a
+  // sum of up to two terms per coordinate, so a count of flags cannot wrap to one.
+  unsigned width = 1;
+  SmallVector<const Value *> coordinates;
+  for (const auto &phi : header.phis())
+    if (phi.getType()->isIntegerTy() && entry.contains(&phi) &&
+        llvm::all_of(failures, [&](const auto &f) { return f.contains(&phi); })) {
+      coordinates.push_back(&phi);
+      width = std::max(width, phi.getType()->getIntegerBitWidth());
+    }
+  if (coordinates.size() < 2 || failures.empty())
+    return {};
+  width += llvm::bit_width(2 * coordinates.size() - 1);
+  // Prefer a width expressible by a C invariant witness.
+  if (width <= 64)
+    width = llvm::bit_ceil(std::max(8u, width));
+  std::vector<Candidate> claims;
+  for (auto *v : coordinates) {
+    if (entry.at(v).getBitWidth() >= width)
+      return {};
+    Candidate c{&header, {{v, APInt(width, 1)}}, {ConstantRange(entry.at(v).zext(width))}};
+    c.zeroExtendTerms = true;
+    claims.push_back(std::move(c));
+  }
+
+  // Link equal changes by subtraction and opposite changes by addition.
+  // With three registers changing together we need both x-y and y-z.
+  // Each singleton becomes the next pivot, so n matching singletons
+  // give n-1 independent rows. Consume composite rows only once. Each
+  // coordinate then occurs at most twice across the whole family, and
+  // every successful round still removes at least one row.
+  auto excludes = [&](const CandidateValues &f) {
+    return llvm::any_of(claims, [&](const Candidate &c) { return refutedByValues(c, f); });
+  };
+  while (llvm::any_of(failures, excludes)) {
+    CandidateValues next;
+    if (!successor(claims, next))
+      return claims;
+    bool grew = false;
+    DenseMap<APInt, size_t> pending;
+    std::vector<Candidate> kept;
+    for (auto [i, c] : llvm::enumerate(claims)) {
+      APInt delta = -c.allowed.front().getLower();
+      for (const auto &[v, a] : c.terms) {
+        auto it = next.find(v);
+        if (it == next.end() || it->second.getBitWidth() >= width)
+          return {};
+        delta += a * it->second.zext(width);
+      }
+      if (delta.isZero()) {
+        kept.push_back(std::move(c));
+        continue;
+      }
+      auto opposite = pending.find(-delta);
+      bool add = opposite != pending.end();
+      auto match = add ? opposite : pending.find(delta);
+      if (match == pending.end()) {
+        pending.try_emplace(delta, i);
+        continue;
+      }
+      grew = true;
+      auto &other = claims[match->second];
+      pending.erase(match);
+      const auto &rhs = other.allowed.front().getLower();
+      APInt constant = c.allowed.front().getLower() + (add ? rhs : -rhs);
+      Candidate row{&header, {}, {ConstantRange(constant)}};
+      row.zeroExtendTerms = true;
+      if (c.terms.size() == 1) {
+        pending.try_emplace(delta, i);
+        row.terms = c.terms;
+      } else {
+        row.terms = std::move(c.terms);
+      }
+      for (const auto &[v, a] : other.terms)
+        row.terms.emplace_back(v, add ? a : -a);
+      kept.push_back(std::move(row));
+    }
+    // An independent change gives no evidence for a new relation.
+    // Avoid enumerating the remaining dimensions one at a time.
+    if (!grew)
+      return {};
+    claims = std::move(kept);
+  }
+  return {};
+}
+
 bool sameAffineEquality(const Candidate &a, const Candidate &b) {
   if (a.memoryTerms != b.memoryTerms || a.header != b.header ||
       a.allowed.size() != 1 || b.allowed.size() != 1 ||

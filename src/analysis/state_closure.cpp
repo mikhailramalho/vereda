@@ -2,14 +2,17 @@
 #include "analysis/candidates.h"
 #include "analysis/numerical.h"
 #include "ir/callee.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 using namespace llvm;
@@ -85,7 +88,39 @@ struct InputLog {
 struct State {
   Instruction *pc;
   Values globals, locals;
-  std::vector<std::pair<CallInst *, Values>> stack;
+  // Only live values need to survive a call. Saving the DenseMap directly
+  // would retain its pre-projection allocation even for an empty frame.
+  using Saved = std::vector<std::pair<Value *, Fact>>;
+  std::vector<std::pair<CallInst *, Saved>> stack;
+  DenseMap<Function *, unsigned> active;
+  size_t suspended = 0;
+
+  State(Function &entry, InputLog &inputs)
+      : pc(&entry.getEntryBlock().front()), log(&inputs) {
+    active[&entry] = 1;
+  }
+
+  bool suspend(CallInst *site, Function *callee) {
+    suspended += 1 + locals.size();
+    if (suspended > MaxSavedFacts)
+      return false;
+    ++active[callee];
+    // Each distinct function on this path contributes one acyclic activation.
+    // Retain the recursion guard only for extra simultaneous activations.
+    stack.emplace_back(site, Saved(locals.begin(), locals.end()));
+    return stack.size() + 1 - active.size() <= 32;
+  }
+
+  void resume(Function *callee, Fact value) {
+    auto &[site, saved] = stack.back();
+    if (!--active[callee])
+      active.erase(callee);
+    suspended -= 1 + saved.size();
+    locals = Values(saved.begin(), saved.end());
+    locals[site] = value;
+    pc = site->getNextNode();
+    stack.pop_back();
+  }
 
   InputLog *log;
   size_t history = 0;
@@ -157,7 +192,7 @@ struct State {
   void fresh(CallInst *call) {
     // Invalidate copies from a previous invocation before reusing the
     // symbolic name. Otherwise two unrelated inputs could compare equal.
-    auto forget = [call](Values &v) {
+    auto forget = [call](auto &v) {
       for (auto &item : v)
         if (item.second.input == call)
           item.second = {};
@@ -185,7 +220,7 @@ struct State {
 // The key includes suspended callers, since their saved values and return
 // locations affect what happens after a loop exits.
 using Key = std::vector<std::pair<Value *, Fact>>;
-void append(Key &key, const Values &values) {
+void append(Key &key, const auto &values) {
   auto start = key.size();
   for (auto [v, c] : values)
     if (c.offset || c.lo)
@@ -415,11 +450,168 @@ bool scalar(GlobalVariable *g, Type *t) {
          t->getIntegerBitWidth() % 8 == 0;
 }
 
+// Index a pure acyclic entry region by necessary conditions on each
+// argument or scalar global. Correlations can be lost at joins, so skip
+// the region only if one exit remains possible. Otherwise interpret it.
+struct Dispatch {
+  struct Variable {
+    Value *source;
+    DenseMap<ConstantInt *, unsigned> cases;
+  };
+  std::vector<Variable> vars;
+  std::vector<BasicBlock *> exits;
+  std::vector<BitVector> masks;
+  BasicBlock *select(const State &s, unsigned &steps) const {
+    if (exits.empty())
+      return nullptr;
+    BitVector possible(exits.size(), true);
+    unsigned words = (exits.size() + 63) / 64;
+    unsigned offset = 0;
+    for (const auto &var : vars) {
+      Fact fact = isa<GlobalVariable>(var.source) ? s.globals.lookup(var.source)
+                                                 : s.read(var.source);
+      if (fact.constant()) {
+        possible &= masks[offset + var.cases.lookup(fact.constant())];
+        steps += words;
+      }
+      offset += var.cases.size() + 1;
+    }
+    if (possible.count() != 1)
+      return nullptr;
+    return exits[possible.find_first()];
+  }
+
+  bool build(Function &f, const SmallPtrSetImpl<const BasicBlock *> &headers,
+             size_t &remaining) {
+    struct Test {
+      unsigned rank, value;
+      BasicBlock *yes, *no;
+    };
+    DenseMap<Value *, unsigned> ranks;
+    auto test = [&](BasicBlock *bb) -> std::optional<Test> {
+      if (auto *jump = dyn_cast<UncondBrInst>(&bb->front())) {
+        auto *dest = jump->getSuccessor(0);
+        return Test{0, 0, dest, dest};
+      }
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      if (!br)
+        return {};
+      auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
+      if (!cmp || !cmp->isEquality() || !cmp->hasOneUse() || cmp->getNextNode() != br)
+        return {};
+      Value *v = cmp->getOperand(0);
+      auto *c = dyn_cast<ConstantInt>(cmp->getOperand(1));
+      if (!c) {
+        c = dyn_cast<ConstantInt>(v);
+        v = cmp->getOperand(1);
+      }
+      if (!c)
+        return {};
+      if (auto *load = dyn_cast<LoadInst>(v)) {
+        auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+        if (load != &bb->front() || load->getNextNode() != cmp || !load->hasOneUse() ||
+            !load->isSimple() || !scalar(g, load->getType()))
+          return {};
+        v = g;
+      } else if (!isa<Argument>(v) || cmp != &bb->front())
+        return {};
+      auto [it, fresh] = ranks.try_emplace(v, ranks.size());
+      if (fresh)
+        vars.push_back({v, DenseMap<ConstantInt *, unsigned>()});
+      auto &cases = vars[it->second].cases;
+      unsigned slot = cases.try_emplace(c, cases.size() + 1).first->second;
+      bool ne = cmp->getPredicate() == ICmpInst::ICMP_NE;
+      return Test{it->second, slot, br->getSuccessor(ne), br->getSuccessor(!ne)};
+    };
+    DenseMap<BasicBlock *, unsigned> ids;
+    DenseMap<BasicBlock *, Test> tests;
+    SmallVector<BasicBlock *> work{&f.getEntryBlock()}, order;
+    while (!work.empty()) {
+      BasicBlock *b = work.back();
+      if (ids.contains(b)) {
+        work.pop_back();
+        continue;
+      }
+      if (headers.contains(b) || isa<PHINode>(b->front()))
+        return false;
+      if (!tests.contains(b)) {
+        auto t = test(b);
+        // Keep the incoming edge to a phi and every loop entry explicit.
+        auto boundary = [&](BasicBlock *dest) {
+          return headers.contains(dest) || isa<PHINode>(dest->front());
+        };
+        if (!t || boundary(t->yes) || boundary(t->no)) {
+          if (b == &f.getEntryBlock())
+            return false;
+          ids[b] = exits.size();
+          exits.push_back(b);
+          work.pop_back();
+          continue;
+        }
+        tests[b] = *t;
+      }
+      Test t = tests.lookup(b);
+      if (!ids.contains(t.yes) || !ids.contains(t.no)) {
+        auto *child = ids.contains(t.yes) ? t.no : t.yes;
+        if (tests.contains(child))
+          return false;
+        work.push_back(child);
+        continue;
+      }
+      order.push_back(b);
+      ids[b] = 0;
+      work.pop_back();
+    }
+
+    if (vars.empty())
+      return false;
+    // One bit per tested value plus the complement for each variable.
+    unsigned n = exits.size();
+    std::vector<unsigned> offset;
+    unsigned width = 0;
+    for (auto &v : vars) {
+      offset.push_back(width);
+      width += v.cases.size() + 1;
+    }
+    size_t words = size_t(width) * ((n + 63) / 64);
+    if (words > remaining || (n + order.size()) * ((width + 63) / 64) > MaxSavedFacts)
+      return false;
+    remaining -= words;
+    std::vector<BitVector> allowed(n + order.size(), BitVector(width));
+    for (unsigned i = 0; i < order.size(); ++i)
+      ids[order[i]] = n + i;
+    // Propagate possible values in topological order. An equality
+    // restricts only its own variable. A join unions the incoming sets.
+    allowed.back().set();
+    for (BasicBlock *b : llvm::reverse(order)) {
+      Test t = tests.lookup(b);
+      auto &values = allowed[ids.lookup(b)];
+      if (t.yes == t.no) {
+        allowed[ids.lookup(t.yes)] |= values;
+        continue;
+      }
+      unsigned begin = offset[t.rank], pos = begin + t.value;
+      auto yes = values;
+      yes.reset(begin, pos);
+      yes.reset(pos + 1, begin + vars[t.rank].cases.size() + 1);
+      allowed[ids.lookup(t.yes)] |= yes;
+      values.reset(pos);
+      allowed[ids.lookup(t.no)] |= values;
+    }
+    // Transpose once, so one intersection per known scalar suffices.
+    masks.assign(width, BitVector(n));
+    for (unsigned k = 0; k < n; ++k)
+      for (int v : allowed[k].set_bits())
+        masks[v].set(k);
+    return true;
+  }
+};
+
 bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracted,
              ClosurePath &path) {
   Module &m = *entry.getParent();
   InputLog log;
-  State initial{&entry.getEntryBlock().front(), Values(), Values(), {}, &log};
+  State initial(entry, log);
   unsigned mutableScalars = 0;
   for (auto &g : m.globals())
     if (scalar(&g, g.getValueType())) {
@@ -436,6 +628,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   SmallPtrSet<const BasicBlock *, 8> headers;
   SmallPtrSet<Function *, 8> scanned;
   DenseMap<Function *, std::unique_ptr<DominatorTree>> trees;
+  DenseMap<Function *, Dispatch> dispatch;
+  size_t remaining = MaxSavedFacts;
   Liveness liveness;
   auto scan = [&](Function *f) {
     if (scanned.insert(f).second) {
@@ -444,6 +638,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
       FindFunctionBackedges(*f, edges);
       for (auto edge : edges)
         headers.insert(edge.second);
+      if (!dispatch[f].build(*f, headers, remaining))
+        dispatch[f] = {};
     }
   };
   scan(&entry);
@@ -493,7 +689,29 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
     points.erase(std::unique(points.begin(), points.end()), points.end());
   }
   std::map<Key, Summary> seen;
-  // Exploration is depth first. Each pending alternative needs only
+  // When widening suggested a possible error, try new combinations of
+  // guard regions before revisiting a region with different exact values.
+  // This key only controls order. Coverage still needs the full key above.
+  std::set<Key> scheduled;
+  auto firstInRegion = [&](Key &key) {
+    for (auto &[v, f] : key) {
+      if (!f.constant() || !counters.contains(v))
+        continue;
+      auto it = cuts.find(v);
+      if (it == cuts.end()) {
+        f = {};
+        continue;
+      }
+      // Each sorted list begins at unsigned zero.
+      auto upper = llvm::upper_bound(it->second, f.constant()->getValue(),
+                                     [](const APInt &a, const APInt &b) { return a.ult(b); });
+      f = ConstantInt::get(m.getContext(), *std::prev(upper));
+    }
+    return scheduled.insert(std::move(key)).second;
+  };
+  std::deque<State> deferred;
+  bool trackEdges = true;
+  // Within a depth-first traversal each pending alternative needs only
   // the length of the shared edge prefix and its own successor. Keep
   // one active route outside the coverage key and the input budget.
   decltype(path.edges) edges;
@@ -512,30 +730,39 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
   // a large caller state before we even reach a loop header.
   auto affordable = [&](State &s, size_t copies) {
     liveness.project(s.locals, s.pc);
-    size_t size = 1 + s.globals.size() + s.locals.size();
-    for (const auto &frame : s.stack)
-      size += 1 + frame.second.size();
+    size_t size = 1 + s.globals.size() + s.locals.size() + s.suspended;
     copied += copies * size;
     return copied <= 1000000;
   };
   // Every successor is explored, covered by a previous header summary,
   // or forces fallback to ordinary BMC.
-  while (!pending.empty()) {
+  while (!pending.empty() || !deferred.empty()) {
+    bool resume = pending.empty();
+    if (resume) {
+      // The depth-first prefix is gone. The persistent input log still
+      // describes this path, so replay without the optional edge check.
+      trackEdges = false;
+      pending.emplace_back(std::move(deferred.front()), 0);
+      deferred.pop_front();
+    }
     auto [s, depth, successor] = std::move(pending.back());
     pending.pop_back();
     edges.resize(depth);
     auto take = [&](BasicBlock *to) {
-      if (s.log && edges.size() < MaxSavedFacts)
+      if (trackEdges && s.log && edges.size() < MaxSavedFacts)
         edges.emplace_back(s.pc, to);
       s.jump(to);
     };
     if (successor)
       take(successor);
     while (Instruction *i = s.pc) {
-      if (++steps > MaxSteps || pending.size() > MaxPending || s.stack.size() > 32)
+      if (++steps > MaxSteps || pending.size() + deferred.size() > MaxPending)
         return false;
-      if (headers.contains(i->getParent()) &&
-          i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
+      // A deferred header has already been entered and checked for coverage.
+      if (resume)
+        resume = false;
+      else if (headers.contains(i->getParent()) &&
+               i->getIterator() == i->getParent()->getFirstNonPHIIt()) {
         ++s.visits;
         // Only arguments, incoming phis and dominating definitions
         // can still be live from the previous iteration.
@@ -581,7 +808,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             regions.emplace(v, parts.front().first);
           }
         Numbers numbers;
-        auto project = [&](Values &facts, bool current) {
+        auto project = [&](auto &facts, bool current) {
           for (auto &[v, f] : facts) {
             if (proposals && current && counters.contains(v) &&
                 !isa_and_nonnull<CallInst>(f.input)) {
@@ -625,6 +852,15 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
         if (summary.include(numbers))
           break;
         summary.restore(s);
+        // Without arithmetic widening, explore exact header states in
+        // layers after a shortcut. Replay then needs fewer loop visits.
+        if ((!trackEdges && counters.empty() && s.log) ||
+            (!proposals && !path.inputs.empty() && !firstInRegion(key))) {
+          if (!affordable(s, 1))
+            return false;
+          deferred.push_back(std::move(s));
+          break;
+        }
       }
       if (auto *b = dyn_cast<UncondBrInst>(i)) {
         s.jump(b->getSuccessor(0));
@@ -675,7 +911,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           for (auto item : sw->cases()) {
             if (!range.contains(item.getCaseValue()->getValue()))
               continue;
-            if (pending.size() + cases.size() >= MaxPending)
+            if (pending.size() + deferred.size() + cases.size() >= MaxPending)
               return false;
             cases.emplace_back(item.getCaseValue(), item.getCaseSuccessor());
           }
@@ -701,12 +937,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
       if (auto *r = dyn_cast<ReturnInst>(i)) {
         if (s.stack.empty())
           break;
-        Fact value = r->getReturnValue() ? s.read(r->getReturnValue()) : Fact{};
-        auto [caller, locals] = std::move(s.stack.back());
-        s.stack.pop_back();
-        s.locals = std::move(locals);
-        s.locals[caller] = value;
-        s.pc = caller->getNextNode();
+        s.resume(r->getFunction(), r->getReturnValue() ? s.read(r->getReturnValue()) : Fact{});
         continue;
       }
       if (auto *call = dyn_cast<CallInst>(i)) {
@@ -717,7 +948,7 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             log.recover(s.history, s.visits, path);
             // Keep input replay available even when a long route fills
             // the optional storage. Only compare against a complete path.
-            if (edges.size() < MaxSavedFacts)
+            if (trackEdges && edges.size() < MaxSavedFacts)
               path.edges = std::move(edges);
           }
           if (proposals && abstracted)
@@ -745,10 +976,17 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
           for (Argument &a : f->args())
             args[&a] = s.read(call->getArgOperand(a.getArgNo()));
           liveness.project(s.locals, call->getNextNode());
-          s.stack.emplace_back(call, std::move(s.locals));
+          if (!s.suspend(call, f))
+            return false;
           s.locals = std::move(args);
           scan(f);
           s.pc = &f->getEntryBlock().front();
+          if (auto *dest = dispatch[f].select(s, steps)) {
+            // The edge prefix is no longer complete. Keep the input
+            // history for replay by the ordinary walker on the original IR.
+            trackEdges = false;
+            s.pc = &dest->front();
+          }
           continue;
         }
       } else if (auto *load = dyn_cast<LoadInst>(i)) {
