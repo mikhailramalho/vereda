@@ -588,6 +588,7 @@ private:
                  {Intrinsic::vastart, Intrinsic::vacopy, Intrinsic::vaend, Intrinsic::prefetch},
                  f.getIntrinsicID());
     return !name.starts_with("__vereda_") && !name.starts_with("pthread_") &&
+           !name.starts_with("register_printf_") &&
            !name.contains("setjmp") && !name.contains("longjmp") &&
            !is_contained<StringRef>({"signal", "thrd_create", "sigaction", "sigset", "bsd_signal",
                                      "fork", "vfork", "clone", "makecontext", "swapcontext",
