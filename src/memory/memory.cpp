@@ -2136,6 +2136,21 @@ Term Memory::decisiveSize(Term p, uint64_t n, ArrayRef<uint64_t> ids) {
   return {};
 }
 
+Term Memory::accessFits(Term p, Term len, ArrayRef<uint64_t> kept) {
+  std::optional<uint64_t> n;
+  if (const APInt *c = t.constant(len))
+    n = c->getZExtValue();
+  Term size = objects[kept.front()].size;
+  if (any_of(kept, [&](uint64_t o) { return objects[o].size != size; })) {
+    size = n ? decisiveSize(p, *n, kept) : Term();
+    if (!size)
+      size = this->size(object(p));
+  }
+  if (n == 1)
+    return t.ult(offset(p), size);
+  return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term obj = object(p);
   heap = scalar = true;
@@ -2149,17 +2164,11 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   bool read = false;
   bool converted = programConverted.count(obj.id());
   llvm::SmallVector<uint64_t, 8> kept;
-  Term commonSize;
-  bool uniformSize = true;
   auto ids = candidates(p, /*integers=*/converted, &read);
   for (uint64_t o : ids) {
     if (o == 0 || o >= objects.size() || objects[o].unchecked)
       continue;
     kept.push_back(o);
-    if (!commonSize)
-      commonSize = objects[o].size;
-    else if (objects[o].size != commonSize)
-      uniformSize = false;
     const APInt *size = t.constant(objects[o].size);
     heap &= objects[o].kind == Kind::Heap;
     scalar &= objects[o].kind == Kind::Heap ? size && size->getZExtValue() == n
@@ -2171,13 +2180,7 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     return t.boolean(false);
   }
   Term real = matchesObjects(p, kept, converted && !read ? ArrayRef(ids) : ArrayRef<uint64_t>());
-  Term size = uniformSize ? commonSize : decisiveSize(p, n, kept);
-  if (!size)
-    size = this->size(obj);
-  Term fits = n == 1 ? t.ult(offset(p), size)
-                     : t.land(t.ule(t.bv(n, ptrBits), size),
-                              t.ule(offset(p), t.sub(size, t.bv(n, ptrBits))));
-  return t.land(real, t.lnot(fits));
+  return t.land(real, t.lnot(accessFits(p, t.bv(n, ptrBits), kept)));
 }
 
 Term Memory::checked(Term p) {
@@ -2214,46 +2217,19 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
 }
 
 Term Memory::within(const State &st, Term p, Term len, SmallVectorImpl<uint64_t> &ids) {
-  std::optional<uint64_t> n;
-  if (auto *c = t.constant(len))
-    n = c->getZExtValue();
-  Term commonSize, commonExists;
-  bool uniformSize = true, uniformExists = true;
   llvm::erase_if(ids, [&](uint64_t o) {
     return !o || o >= objects.size() || objects[o].unchecked ||
            isa_and_nonnull<Function>(objects[o].constant);
   });
-  ArrayRef<uint64_t> kept = ids;
-  for (uint64_t o : kept) {
-    if (!commonSize) {
-      commonSize = objects[o].size;
-      commonExists = objects[o].exists;
-    }
-    uniformSize &= commonSize == objects[o].size;
-    uniformExists &= commonExists == objects[o].exists;
-  }
-  if (kept.empty())
+  if (ids.empty())
     return t.boolean(false);
-  auto fits = [&](Term size) {
-    if (n == 1)
-      return t.ult(offset(p), size);
-    return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
-  };
-  Term known = t.boolean(false);
-  if (!uniformSize && n) {
-    commonSize = decisiveSize(p, *n, kept);
-    uniformSize = bool(commonSize);
-  }
-  if (uniformSize && uniformExists) {
-    known = t.land(matchesObjects(p, kept), commonExists);
-  } else {
-    for (uint64_t o : kept) {
-      Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), objects[o].exists);
-      known = t.lor(known, uniformSize ? here : t.land(here, fits(objects[o].size)));
-    }
-  }
-  if (uniformSize)
-    known = t.land(known, fits(commonSize));
+  Term known = t.boolean(false), exists = objects[ids.front()].exists;
+  if (all_of(ids, [&](uint64_t o) { return objects[o].exists == exists; }))
+    known = t.land(matchesObjects(p, ids), exists);
+  else
+    for (uint64_t o : ids)
+      known = t.lor(known, t.land(t.eq(object(p), t.bv(o, ObjBits)), objects[o].exists));
+  known = t.land(known, accessFits(p, len, ids));
   std::vector<uint64_t> locals;
   return t.land(known, t.lnot(t.lor(freed(st, p), expired(st, p, locals))));
 }
