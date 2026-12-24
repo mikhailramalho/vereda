@@ -6476,6 +6476,8 @@ private:
       DenseMap<Function *, bool> audited;
       recurrentAudit = recurrentFunction(*stack.front(), audited) &&
                        ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
+      if (!*recurrentAudit)
+        ir::reportRecurrentRefusal("prepared program");
     }
     if (!*recurrentAudit && opts.checkedLassoIncomplete)
       *opts.checkedLassoIncomplete = true;
@@ -6491,17 +6493,29 @@ private:
   bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
     auto [it, fresh] = audited.try_emplace(&f, false);
     if (!fresh)
-      return it->second;
+      return it->second || ir::recurrentRefuse("recursion");
     for (Argument &a : f.args())
       if (!a.getType()->isIntegerTy() && !a.getType()->isPointerTy())
-        return false;
-    // Preparation can leave disconnected blocks containing bare unreachable
-    // or poison. They cannot occur in a header-to-header execution. Audit the
-    // same entry-reachable CFG that the walk uses, including both successors
-    // of every conditional branch; do not infer reachability from UB.
+        return ir::recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
+    // Preparation can leave blocks containing bare unreachable or poison
+    // that are disconnected, or behind a branch on a constant: the input
+    // audit admitted only total operations, so a pass folds a condition to a
+    // constant only when it has that value in every run. Such blocks cannot
+    // occur in a header-to-header execution. Audit the entry-reachable CFG
+    // that the walk uses, with both successors of every other conditional
+    // branch; do not infer reachability from UB.
     SmallPtrSet<BasicBlock *, 32> reachable;
-    for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
-      reachable.insert(bb);
+    SmallVector<BasicBlock *, 32> todo{&f.getEntryBlock()};
+    while (!todo.empty()) {
+      BasicBlock *bb = todo.pop_back_val();
+      if (!reachable.insert(bb).second)
+        continue;
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      if (auto *taken = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr)
+        todo.push_back(br->getSuccessor(taken->isZero()));
+      else
+        append_range(todo, successors(bb));
+    }
     // Folding a proven-safe operation can rebuild its result pair with
     // insertvalue. Only the overwritten field may be poison or undef.
     auto rebuiltPair = [](Value *v) {
@@ -6529,7 +6543,7 @@ private:
       // pointer assignments do not bound what a havoced slot can contain.
       if (opts.induction && inst.getType()->isPointerTy() &&
           !isa<AllocaInst, GetElementPtrInst>(inst))
-        return false;
+        return ir::recurrentRefuse("pointer value under induction", &inst);
       auto ends = [&](Instruction *i) {
         auto *c = dyn_cast_or_null<CallInst>(i);
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
@@ -6543,14 +6557,25 @@ private:
         continue;
       if (rebuiltPair(&inst))
         continue;
-      for (Value *v : inst.operands())
-        if (isa<UndefValue, PoisonValue>(v) ||
+      // A pass that moves a phi (FixIrreducible) gives it poison on the edges
+      // that do not lead to its uses. An integer phi may take any value
+      // there, and the walk gives it a fresh one each time: every run walked
+      // is a run of the program. No other operation may read poison.
+      auto *phi = dyn_cast<PHINode>(&inst);
+      for (Use &u : inst.operands())
+        if (Value *v = u.get();
+            phi && (!reachable.contains(phi->getIncomingBlock(u)) ||
+                    (isa<UndefValue>(v) && phi->getType()->isIntegerTy())))
+          continue;
+        else if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
              !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
-          return false;
+          return ir::recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
+                                                        : "constant that is no integer or address",
+                                     &inst);
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
           !inst.getType()->isPointerTy() && !overflowResult(&inst))
-        return false;
+        return ir::recurrentRefuse("value that is no integer or pointer", &inst);
       switch (inst.getOpcode()) {
       case Instruction::Alloca:
       case Instruction::Load:
@@ -6560,7 +6585,7 @@ private:
         break; // Checked together by recurrentMemory.
       case Instruction::ExtractValue:
         if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
-          return false;
+          return ir::recurrentRefuse("aggregate value", &inst);
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
@@ -6569,25 +6594,26 @@ private:
           break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
-          return false;
+          return ir::recurrentRefuse("indirect call", &inst);
         StringRef name = callee->getName();
         if (!callee->isDeclaration()) {
           // call() must walk the body as written, not answer for it by name.
           if (c.getFunctionType() != callee->getFunctionType() ||
               name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
               name.starts_with("__ubsan_") ||
-              ir::stringOperation(name) != ir::StringOperation::None ||
-              !recurrentFunction(*callee, audited))
+              ir::stringOperation(name) != ir::StringOperation::None)
+            return ir::recurrentRefuse("call answered by name or with another type", &inst);
+          if (!recurrentFunction(*callee, audited))
             return false;
           break;
         }
         if (!ir::recurrentBuiltin(c, *callee))
-          return false;
+          return ir::recurrentRefuse("external call", &inst);
         break;
       }
       default:
         if (!ir::recurrentOpcode(inst))
-          return false;
+          return ir::recurrentRefuse("operation", &inst);
       }
     }
     return audited[&f] = true;
