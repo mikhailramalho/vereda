@@ -9,6 +9,7 @@
 #include "analysis/intervals.h"
 #include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -1214,25 +1215,81 @@ static PHINode *storeIndex(Loop &loop, StoreInst &store, bool allowTruncation) {
   return phi;
 }
 
-// Only propose a single pointwise store indexed by the sole header phi.
+// Reuse the comparisons required by the consumer as proposals for the
+// producer. Object identity here only selects the predicate to try. The
+// actual memory transition has to prove it, including every aliasing store.
+using ElementGoals = MapVector<const Value *, Candidate::ElementGoal>;
+
+static void observeElement(ICmpInst &cmp, bool truth, ElementGoals &goals) {
+  for (unsigned side : {0u, 1u}) {
+    auto *read = dyn_cast<LoadInst>(cmp.getOperand(side));
+    if (!read || !read->isSimple() || !read->getType()->isIntegerTy())
+      continue;
+    auto *gep = dyn_cast<GetElementPtrInst>(read->getPointerOperand());
+    if (!gep || gep->getNumIndices() != 1)
+      continue;
+    auto pred = truth ? cmp.getPredicate() : cmp.getInversePredicate();
+    if (side)
+      pred = ICmpInst::getSwappedPredicate(pred);
+    auto *other = cmp.getOperand(1 - side);
+    auto *base = getUnderlyingObject(gep);
+    if (auto *c = dyn_cast<ConstantInt>(other)) {
+      auto r = ConstantRange::makeExactICmpRegion(pred, c->getValue());
+      if (!r.isFullSet() && !r.isEmptySet())
+        goals[base].range = std::move(r);
+    } else if (pred == ICmpInst::ICMP_EQ) {
+      Value *index = gep->getOperand(1);
+      if (isa<SExtInst, ZExtInst, TruncInst>(index))
+        index = cast<Instruction>(index)->getOperand(0);
+      if (index == other)
+        goals[base].equalsIndex = true;
+    }
+  }
+}
+
 // A conditional store is a proposal too. Preservation has to rule out holes.
-static void writtenPrefix(Loop &loop, std::vector<Candidate> &out) {
+static void writtenPrefix(Loop &loop, const ElementGoals &goals, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   if (loop.getParentLoop() || !loop.getSubLoops().empty() ||
       !hasSingleElement(header->phis()))
     return;
   StoreInst *store = nullptr;
+  bool multiple = false;
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &i : *bb)
       if (auto *w = dyn_cast<StoreInst>(&i)) {
-        if (store)
-          return;
+        if (store) {
+          if (goals.empty())
+            return;
+          multiple = true;
+          if (!goals.contains(getUnderlyingObject(w->getPointerOperand())) ||
+              !storeIndex(loop, *w, /*allowTruncation=*/true))
+            continue;
+        }
         store = w;
       }
   if (!store || !storeIndex(loop, *store, /*allowTruncation=*/true))
     return;
   Candidate c{header, {}, {}};
   c.prefixStore = store;
+  auto it = goals.find(getUnderlyingObject(store->getPointerOperand()));
+  if (it != goals.end()) {
+    auto goal = it->second;
+    if (goal.range && !store->getValueOperand()->getType()->isIntegerTy(goal.range->getBitWidth()))
+      goal.range.reset();
+    if (goal.range || goal.equalsIndex) {
+      goal.multipleWriters = multiple;
+      goal.includeSeed = any_of(loop.blocks(), [&](BasicBlock *bb) {
+        return any_of(*bb, [&](Instruction &i) {
+          auto *load = dyn_cast<LoadInst>(&i);
+          return load && getUnderlyingObject(load->getPointerOperand()) == it->first;
+        });
+      });
+      c.elementGoal = std::make_shared<Candidate::ElementGoal>(std::move(goal));
+    }
+  }
+  if (multiple && !c.elementGoal)
+    return;
   out.push_back(std::move(c));
 }
 
@@ -2211,12 +2268,13 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
 // the short-circuit form in which a failing arm supplies zero to a join.
 // These are proposals only. Entry and preservation must establish each one.
 static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
-                                std::vector<Candidate> &out) {
+                                ElementGoals &goals, std::vector<Candidate> &out) {
   if (loops.empty())
     return;
   DenseMap<BasicBlock *, PostCounts> counts;
   SmallPtrSet<Value *, 16> proposed;
   std::optional<ComponentRecurrences> components;
+  DenseMap<const Value *, SmallVector<const Value *, 2>> copies;
   SmallVector<std::pair<Value *, bool>> work;
   auto avoid = [&](BasicBlock *from, BasicBlock *to) {
     if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
@@ -2224,6 +2282,10 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
         work.emplace_back(br->getCondition(), br->getSuccessor(1) == to);
   };
   for (auto &i : instructions(f)) {
+    if (auto *w = dyn_cast<StoreInst>(&i))
+      if (auto *r = dyn_cast<LoadInst>(w->getValueOperand()))
+        copies[getUnderlyingObject(w->getPointerOperand())].push_back(
+            getUnderlyingObject(r->getPointerOperand()));
     auto *call = dyn_cast<CallBase>(&i);
     if (!call || !call->getCalledFunction())
       continue;
@@ -2263,12 +2325,30 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
         work.emplace_back(arg, truth);
       continue;
     }
+    if (auto *cmp = dyn_cast<ICmpInst>(i))
+      observeElement(*cmp, truth, goals);
     if (auto *cmp = dyn_cast<CmpInst>(i)) {
       postHeaderExpression(*cmp, truth, loops, dt, out, counts);
       for (Value *arg : cmp->operands())
         if (proposed.insert(arg).second)
           expressionRecurrence(arg, loops, dt, components, out, counts);
     }
+  }
+
+  // A copied array may be the only one the consumer observes. Propagate
+  // the proposal, never a proved fact. Each writer has its own obligations.
+  SmallVector<const Value *> pending;
+  for (auto &item : goals)
+    pending.push_back(item.first);
+  while (!pending.empty()) {
+    auto *dst = pending.pop_back_val();
+    auto found = copies.find(dst);
+    if (found == copies.end())
+      continue;
+    auto goal = goals.lookup(dst);
+    for (auto *src : found->second)
+      if (goals.try_emplace(src, goal).second)
+        pending.push_back(src);
   }
 }
 
@@ -2351,8 +2431,9 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // their own header, where entry and preservation can check them.
       DominatorTree dt(*f);
       LoopInfo loops(dt);
+      ElementGoals goals;
       if (calls.unreachCall)
-        postLoopComparisons(*f, loops, dt, out);
+        postLoopComparisons(*f, loops, dt, goals, out);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
@@ -2365,8 +2446,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       }
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
-        writtenPrefix(*loop, out);
-
+        writtenPrefix(*loop, goals, out);
       }
       for (auto &c : pathEqualityCandidates(*f))
         out.push_back(std::move(c));
