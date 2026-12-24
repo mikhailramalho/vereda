@@ -1,63 +1,45 @@
 #include "analysis/reachability.h"
+#include "analysis/numerical.h"
 #include "analysis/writes.h"
 #include "ir/callee.h"
+#include <functional>
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <set>
+#include <tuple>
 
 using namespace llvm;
 
 namespace vereda::analysis {
 
 // A defined object's address is private to the memory model until exposed.
-// Only direct, whole-object accesses are allowed. Exclude model state,
-// whose implicit uses need not be LLVM operands.
-static ConstantInt *invariantValue(GlobalVariable *g, GlobalVariable *&candidate) {
-  if (!g->hasDefinitiveInitializer() || g->getAddressSpace() || g->isThreadLocal() ||
-      g->getName().starts_with("__vereda_") || !g->getValueType()->isIntegerTy() ||
-      g->getValueType()->getIntegerBitWidth() % 8)
-    return nullptr;
-  bool written = false;
-  for (User *user : g->users()) {
-    if (auto *store = dyn_cast<StoreInst>(user)) {
-      if (!store->isSimple() || store->getPointerOperand() != g ||
-          store->getValueOperand()->getType() != g->getValueType())
-        return nullptr;
-      // A summarized model can also update its own globals directly.
-      if (store->getFunction()->getMetadata("vereda.linked.model"))
-        return nullptr;
-      written = true;
-      continue;
-    }
-    auto *read = dyn_cast<LoadInst>(user);
-    if (!read || !read->isSimple() || read->getType() != g->getValueType())
-      return nullptr;
-  }
-  if (written) {
-    if (!candidate)
-      candidate = g;
-    return nullptr;
-  }
-  return dyn_cast<ConstantInt>(g->getInitializer());
-}
-
-// Absence means unreachable, nullptr means unknown. A reachable point
-// can lose its constant only once, including at loop and recursive joins.
-template <typename T>
-static bool merge(DenseMap<T *, ConstantInt *> &facts, T *point, ConstantInt *value) {
-  auto [it, inserted] = facts.try_emplace(point, value);
-  if (inserted)
-    return true;
-  if (!it->second || it->second == value)
+// Only direct, whole-object accesses are allowed, and no asm may name it.
+// Exclude model state, whose implicit uses need not be LLVM operands.
+static bool privateScalar(const GlobalVariable &g) {
+  if (!g.hasDefinitiveInitializer() || g.getAddressSpace() || g.isThreadLocal() ||
+      g.getName().starts_with("__vereda_") || !g.getValueType()->isIntegerTy() ||
+      g.getValueType()->getIntegerBitWidth() % 8)
     return false;
-  it->second = nullptr;
-  return true;
+  return all_of(g.users(), [&](const User *user) {
+    if (auto *store = dyn_cast<StoreInst>(user))
+      // A summarized model can also update its own globals directly.
+      return store->isSimple() && store->getPointerOperand() == &g &&
+             store->getValueOperand()->getType() == g.getValueType() &&
+             !store->getFunction()->getMetadata("vereda.linked.model");
+    auto *read = dyn_cast<LoadInst>(user);
+    return read && read->isSimple() && read->getType() == g.getValueType();
+  });
 }
 
 // Only skip the conversion dispatch for a terminated literal and matching
@@ -309,169 +291,504 @@ static bool simpleFormat(CallBase &call, Function &f) {
   return simpleLiteral(call, f, format);
 }
 
-static Exclusion excludes(Function &entry, bool pragmaBounds, GlobalVariable *&candidate,
-                          std::vector<const Instruction *> &unknownTargets,
-                          std::vector<ScalarFact> *facts) {
-  unknownTargets.clear();
-  SmallPtrSet<const Instruction *, 4> warned;
-  GlobalVariable *tracked = candidate;
-  SmallSetVector<GlobalVariable *, 4> immutable;
-  // Auditing the uses of a global is independent of the load and path.
-  // Cache negative answers too: a widely tested mutable global would
-  // otherwise make the scan quadratic. The first eligible write still
-  // selects the same candidate for the tracked pass.
-  DenseMap<GlobalVariable *, ConstantInt *> invariants;
-  DenseMap<Instruction *, ConstantInt *> inputs;
-  DenseMap<Function *, ConstantInt *> returns;
-  DenseMap<Function *, SmallPtrSet<Instruction *, 4>> continuations;
-  SmallVector<Instruction *, 32> pending;
-  auto enqueue = [&](Instruction *point, ConstantInt *value) {
-    if (merge(inputs, point, value))
-      pending.push_back(point);
-  };
-  enqueue(&entry.getEntryBlock().front(),
-          tracked ? dyn_cast<ConstantInt>(tracked->getInitializer()) : nullptr);
-  bool pruned = false;
-  while (!pending.empty()) {
-    Instruction *start = pending.pop_back_val();
-    BasicBlock *block = start->getParent();
-    ConstantInt *value = inputs.lookup(start);
-    if (pragmaBounds) {
-      if (auto *id = block->getTerminator()->getMetadata(LLVMContext::MD_loop))
-        if (findOptionMDForLoopID(id, "llvm.loop.unroll.count"))
-          return Exclusion::None;
-    }
-    // Snapshot the value at the load, never at a later comparison. Loads
-    // outside this straight-line segment remain unknown for mutable state.
-    DenseMap<Value *, ConstantInt *> loads;
-    bool suspended = false;
-    for (Instruction &i : make_range(start->getIterator(), block->end())) {
-      if (tracked) {
-        if (auto *store = dyn_cast<StoreInst>(&i); store && store->getPointerOperand() == tracked)
-          value = dyn_cast<ConstantInt>(store->getValueOperand());
-        if (auto *load = dyn_cast<LoadInst>(&i); load && load->getPointerOperand() == tracked)
-          loads[load] = value;
-        if (isa<ReturnInst>(i) && merge(returns, i.getFunction(), value))
-          for (Instruction *next : continuations[i.getFunction()])
-            enqueue(next, returns.lookup(i.getFunction()));
-      }
-      auto *call = dyn_cast<CallBase>(&i);
-      if (!call)
-        continue;
-      if (!isa<CallInst>(call) || call->hasOperandBundles())
-        return Exclusion::None;
-      if (ir::registerOnlyAsm(*call))
-        continue;
-      Function *f = ir::calledFunction(*call);
-      if (!f)
-        return Exclusion::None;
-      StringRef name = ir::libraryName(*f);
-      if (name == "reach_error" || name == "__vereda_error_label" || name == "pthread_create")
-        return Exclusion::None;
-      if (!f->isDeclaration()) {
-        if (f->getMetadata("vereda.closed.formatter") && simpleFormat(*call, *f))
-          continue;
-        enqueue(&f->getEntryBlock().front(), value);
-        if (!tracked)
-          continue;
-        // Join all returns into every reachable caller. The walker can
-        // bypass linked library bodies, so include the input there too.
-        // A missing return alone cannot resume a normal call.
-        Instruction *next = call->getNextNode();
-        continuations[f].insert(next);
-        if (returns.contains(f))
-          enqueue(next, returns.lookup(f));
-        if (f->getMetadata("vereda.linked.model") || name.starts_with("__vereda_"))
-          enqueue(next, value);
-        suspended = true;
-        break;
-      }
-      if (name.starts_with("__vereda_unknown_target")) {
-        if (warned.insert(call).second)
-          unknownTargets.push_back(call);
-        continue;
-      }
-      // va_start and va_copy write the va_list they are given, and nothing
-      // else; va_end and a prefetch write nothing. A list is not a global
-      // whose uses are all direct loads and stores, so every tracked value
-      // survives them. Values read from the list stay unknown.
-      if (is_contained({Intrinsic::vastart, Intrinsic::vacopy, Intrinsic::vaend,
-                        Intrinsic::prefetch}, f->getIntrinsicID()))
-        continue;
-      // The walker stops the path at a trap. Following its continuation
-      // as well only adds possible targets.
-      if (!writesNothing(name, call->arg_size()) && !isa<MemIntrinsic>(call) &&
-          f->getIntrinsicID() != Intrinsic::trap &&
-          !(f->isIntrinsic() && call->onlyReadsMemory()) &&
-          !isa<LifetimeIntrinsic>(call))
+namespace {
+
+// Forward ranges of every private scalar at each program point, and of each
+// register over all its evaluations. Calls join their inputs at the callee's
+// entry. After a call, a scalar the callee may write has its joined value at
+// the callee's returns; any other keeps the value it had before the call.
+class Scan {
+public:
+  Scan(Function &entry, bool pragmaBounds, std::vector<const Instruction *> &unknownTargets)
+      : entry(entry), pragmaBounds(pragmaBounds), unknownTargets(unknownTargets) {}
+
+  Exclusion run() {
+    collect();
+    for (Argument &arg : entry.args()) // the caller's, whatever main's own calls pass
+      if (arg.getType()->isIntegerTy())
+        record(&arg, full(arg.getType()));
+    State first;
+    for (GlobalVariable *g : scalars)
+      first.push_back(valueOf(g->getInitializer()));
+    enter(&entry.getEntryBlock().front(), first);
+    while (!pending.empty()) {
+      Instruction *point = std::get<2>(*pending.begin());
+      pending.erase(pending.begin());
+      if (!visit(*point))
         return Exclusion::None;
     }
-    if (suspended)
-      continue;
-    auto known = [&](Value *operand) -> ConstantInt * {
-      if (auto *c = dyn_cast<ConstantInt>(operand))
-        return c;
-      if (auto *c = loads.lookup(operand))
-        return c;
-      auto *load = dyn_cast<LoadInst>(operand);
-      auto *g = load ? dyn_cast<GlobalVariable>(load->getPointerOperand()) : nullptr;
-      if (!g)
-        return nullptr;
-      auto [it, fresh] = invariants.try_emplace(g, nullptr);
-      if (fresh) {
-        it->second = invariantValue(g, candidate);
-        if (facts && it->second)
-          immutable.insert(g);
-      }
-      return it->second;
-    };
-    if (auto *branch = dyn_cast<CondBrInst>(block->getTerminator())) {
-      if (auto *cmp = dyn_cast<ICmpInst>(branch->getCondition())) {
-        auto *a = known(cmp->getOperand(0));
-        auto *b = known(cmp->getOperand(1));
-        if (a && b) {
-          bool taken = ICmpInst::compare(a->getValue(), b->getValue(), cmp->getPredicate());
-          enqueue(&branch->getSuccessor(taken ? 0 : 1)->front(), value);
-          pruned = true;
-          continue;
-        }
-      }
-    }
-    for (BasicBlock *succ : successors(block))
-      enqueue(&succ->front(), value);
+    return cut ? Exclusion::Invariant : Exclusion::NoTarget;
   }
-  // A back edge or another caller can take away a constant. Publish only
-  // the final input at the header, never a load or a call continuation.
-  if (facts && pruned && (tracked || !immutable.empty())) {
+
+  // A back edge or another caller can take a constant away. Export only the
+  // final input at the header, of the scalars that decided a branch.
+  void exportFacts(std::vector<ScalarFact> &facts) {
     for (Function &f : *entry.getParent()) {
       if (f.isDeclaration() || !inputs.contains(&f.getEntryBlock().front()))
         continue;
       DominatorTree dt(f);
       LoopInfo loops(dt);
-      for (Loop *loop : loops.getLoopsInPreorder()) {
-        auto *header = loop->getHeader();
-        auto input = inputs.find(&header->front());
-        if (input == inputs.end())
-          continue;
-        if (tracked && input->second)
-          facts->push_back({header, tracked, input->second});
-        for (auto *global : immutable)
-          facts->push_back({header, global, cast<ConstantInt>(global->getInitializer())});
+      for (Loop *loop : loops.getLoopsInPreorder())
+        if (auto input = inputs.find(&loop->getHeader()->front()); input != inputs.end())
+          for (GlobalVariable *g : deciding) {
+            auto it = index.find(g);
+            ConstantRange value =
+                it == index.end() ? valueOf(g->getInitializer()) : input->second.state[it->second];
+            if (const APInt *known = value.getSingleElement())
+              facts.push_back({loop->getHeader(), g, ConstantInt::get(entry.getContext(), *known)});
+          }
+    }
+  }
+
+private:
+  using State = SmallVector<ConstantRange, 0>;
+  struct Input {
+    State state;
+    unsigned joins = 0, sequence = 0;
+  };
+  // Growing joins kept exact before a range goes to its extrema, and then to
+  // every value. Either bound ends every chain of joins.
+  static constexpr unsigned ExactJoins = 8, WideJoins = 16;
+
+  static ConstantRange full(const Type *type) {
+    return ConstantRange::getFull(type->getIntegerBitWidth());
+  }
+  static ConstantRange valueOf(const Value *v) {
+    auto *c = dyn_cast<ConstantInt>(v);
+    return c ? ConstantRange(c->getValue()) : full(v->getType());
+  }
+
+  static bool join(ConstantRange &old, const ConstantRange &now, unsigned joins) {
+    if (old.contains(now))
+      return false;
+    old = joins < ExactJoins  ? numerical::joinRange(old, now)
+          : joins < WideJoins ? numerical::widenUnsignedExtrema(old, now)
+                              : ConstantRange::getFull(old.getBitWidth());
+    return true;
+  }
+
+  void collect() {
+    Module &m = *entry.getParent();
+    SmallPtrSet<const GlobalVariable *, 8> named;
+    DenseMap<Function *, SmallPtrSet<Function *, 8>> callers;
+    DenseMap<Function *, SmallSetVector<Function *, 8>> callees;
+    for (Function &f : m)
+      for (Instruction &i : instructions(f))
+        if (auto *call = dyn_cast<CallBase>(&i)) {
+          if (call->isInlineAsm())
+            named.insert_range(ir::asmMutableGlobals(*call));
+          else if (Function *callee = ir::calledFunction(*call)) {
+            callers[callee].insert(&f);
+            callees[&f].insert(callee);
+          }
+        }
+    SmallVector<Function *> calls; // callees before callers
+    SmallPtrSet<Function *, 32> seen;
+    std::function<void(Function &)> walk = [&](Function &f) {
+      if (f.isDeclaration() || !seen.insert(&f).second)
+        return;
+      for (Function *callee : callees[&f])
+        walk(*callee);
+      calls.push_back(&f);
+    };
+    walk(entry);
+    for (Function *f : reverse(calls))
+      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(f))
+        order[block] = order.size();
+    for (const auto &fragment : m.getModuleInlineAsm()) {
+      SmallVector<StringRef, 8> names;
+      ir::asmNames(fragment.Asm, names);
+      for (StringRef name : names)
+        if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(m, name)))
+          named.insert(g);
+    }
+    for (GlobalVariable &g : m.globals())
+      if (!named.contains(&g) && privateScalar(g)) {
+        // Only a scalar that changes needs a value at each point.
+        if (any_of(g.users(), IsaPred<StoreInst>)) {
+          index[&g] = scalars.size();
+          scalars.push_back(&g);
+        } else
+          fixed.insert(&g);
+      }
+    for (Function &f : m)
+      writes[&f].resize(scalars.size()), uses[&f].resize(scalars.size());
+    for (unsigned n = 0; n < scalars.size(); ++n)
+      for (User *user : scalars[n]->users()) {
+        Function *f = cast<Instruction>(user)->getFunction();
+        uses[f].set(n);
+        if (isa<StoreInst>(user))
+          writes[f].set(n);
+      }
+    // What a function touches includes what its callees do.
+    for (auto *touched : {&writes, &uses}) {
+      SmallVector<Function *> changed;
+      for (Function &f : m)
+        changed.push_back(&f);
+      while (!changed.empty()) {
+        Function *f = changed.pop_back_val();
+        for (Function *caller : callers[f])
+          if ((*touched)[f].test((*touched)[caller])) { // f touches one its caller does not
+            (*touched)[caller] |= (*touched)[f];
+            changed.push_back(caller);
+          }
       }
     }
   }
-  return pruned ? Exclusion::Invariant : Exclusion::NoTarget;
-}
+
+  void enqueue(Instruction *point) {
+    pending.insert({order.lookup(point->getParent()), inputs.find(point)->second.sequence, point});
+  }
+
+  void enter(Instruction *point, const State &state) {
+    bool fresh = !inputs.contains(point), changed = merge(inputs, point, state);
+    if (fresh) {
+      inputs.find(point)->second.sequence = sequence++;
+      points[point->getParent()].push_back(point);
+    }
+    if (changed)
+      enqueue(point);
+  }
+
+  // Joins value into the register v; its users then need another look.
+  void record(Value *v, const ConstantRange &value) {
+    auto [it, fresh] = registers.try_emplace(v, std::pair(value, 0u));
+    if (!fresh && !join(it->second.first, value, it->second.second++))
+      return;
+    for (Use &use : v->uses()) {
+      auto *user = dyn_cast<Instruction>(use.getUser());
+      if (!user)
+        continue;
+      auto *phi = dyn_cast<PHINode>(user);
+      for (Instruction *point : points.lookup(phi ? phi->getIncomingBlock(use) : user->getParent()))
+        enqueue(point);
+    }
+  }
+
+  // The value in this visit when it has been computed here, else over all. A
+  // definition dominates its uses, so it has been visited before them.
+  ConstantRange get(Value *v) {
+    if (auto it = local.find(v); it != local.end())
+      return it->second;
+    if (!isa<Instruction, Argument>(v))
+      return valueOf(v);
+    if (auto it = registers.find(v); it != registers.end())
+      return it->second.first;
+    return full(v->getType());
+  }
+
+  void set(Instruction &i, const ConstantRange &value) {
+    local.insert_or_assign(&i, value);
+    record(&i, value);
+  }
+
+  // Narrows the state by v being nonzero, or zero; false: it cannot be.
+  bool assume(Value *v, bool nonzero, State &state) {
+    if (isa<ZExtInst, SExtInst>(v))
+      return assume(cast<CastInst>(v)->getOperand(0), nonzero, state);
+    auto narrow = [&](Value *operand, const ConstantRange &now) {
+      if (auto it = current.find(operand); it != current.end())
+        for (unsigned n : it->second)
+          state[n] = state[n].intersectWith(now);
+    };
+    ConstantRange zero = numerical::zeroRange(v->getType()->getIntegerBitWidth());
+    auto self =
+        numerical::refineICmp(nonzero ? ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ, get(v), zero);
+    if (!self.feasible)
+      return false;
+    narrow(v, self.lhs);
+    auto *cmp = dyn_cast<ICmpInst>(v);
+    if (!cmp || !cmp->getOperand(0)->getType()->isIntegerTy())
+      return true;
+    auto refined = numerical::refineICmp(nonzero ? cmp->getPredicate() : cmp->getInversePredicate(),
+                                         get(cmp->getOperand(0)), get(cmp->getOperand(1)));
+    narrow(cmp->getOperand(0), refined.lhs);
+    narrow(cmp->getOperand(1), refined.rhs);
+    return refined.feasible;
+  }
+
+  void leave(BasicBlock *from, BasicBlock *to, const State &state) {
+    // Read every incoming value before writing any phi of the block.
+    SmallVector<std::pair<PHINode *, ConstantRange>, 4> phis;
+    for (PHINode &phi : to->phis())
+      if (phi.getType()->isIntegerTy())
+        phis.push_back({&phi, get(phi.getIncomingValueForBlock(from))});
+    for (auto &[phi, value] : phis)
+      record(phi, value);
+    enter(&to->front(), state);
+  }
+
+  void resume(Function &callee, Instruction *next) {
+    auto it = returns.find(&callee);
+    if (it == returns.end())
+      return;
+    auto *call = cast<CallBase>(next->getPrevNode());
+    if (call->getType()->isIntegerTy()) {
+      auto value = results.find(&callee);
+      record(call, value != results.end() && callee.getReturnType() == call->getType()
+                       ? value->second.first
+                       : full(call->getType()));
+    }
+    State state = before.find(next)->second.state;
+    for (unsigned n : writes[&callee].set_bits())
+      state[n] = it->second.state[n];
+    enter(next, state);
+  }
+
+  // Joins state into the facts kept for key; whether that changed them.
+  template <typename Key>
+  static bool merge(DenseMap<Key *, Input> &facts, Key *key, const State &state) {
+    auto [it, changed] = facts.try_emplace(key, Input{state});
+    if (!changed) {
+      for (auto [old, now] : zip_equal(it->second.state, state))
+        changed |= join(old, now, it->second.joins);
+      it->second.joins += changed;
+    }
+    return changed;
+  }
+
+  void leave(ReturnInst &inst, const State &state) {
+    Function &f = *inst.getFunction();
+    bool changed = merge(returns, &f, state);
+    if (Value *v = inst.getReturnValue(); v && v->getType()->isIntegerTy()) {
+      auto [it, fresh] = results.try_emplace(&f, std::pair(get(v), 0u));
+      changed |= fresh || join(it->second.first, get(v), it->second.second++);
+    }
+    if (changed)
+      for (Instruction *next : continuations[&f])
+        resume(f, next);
+  }
+
+  // Whether a call to a body the program lacks leaves every private scalar
+  // alone and only returns. As the walker has it, such a call may write what
+  // its arguments reach and the globals the program only declares. No private
+  // scalar is either. An unmodelled conversion writes its buffer and the
+  // objects its arguments name. Refuse what may run code of the program.
+  static bool opaque(const CallBase &call, const Function &f, StringRef name) {
+    if (writesNothing(name, call.arg_size()) || name == "__vereda_format_unsupported" ||
+        isa<MemIntrinsic, LifetimeIntrinsic>(call))
+      return true;
+    if (f.isIntrinsic()) // a trap ends the path; following it adds targets
+      return f.getIntrinsicID() == Intrinsic::trap || call.onlyReadsMemory() ||
+             is_contained(
+                 {Intrinsic::vastart, Intrinsic::vacopy, Intrinsic::vaend, Intrinsic::prefetch},
+                 f.getIntrinsicID());
+    return !name.starts_with("__vereda_") && !name.starts_with("pthread_") &&
+           !name.contains("setjmp") && !name.contains("longjmp") &&
+           !is_contained<StringRef>({"signal", "thrd_create", "sigaction", "sigset", "bsd_signal",
+                                     "fork", "vfork", "clone", "makecontext", "swapcontext",
+                                     "setcontext"},
+                                    name) &&
+           none_of(call.args(), [](const Use &arg) {
+             return arg->getType()->isPointerTy() && isa<Function>(getUnderlyingObject(arg));
+           });
+  }
+
+  // Follows the straight line from point to the end of its block, or to a
+  // call with a body. False: an effect the analysis does not know, or an
+  // error call.
+  bool visit(Instruction &point) {
+    BasicBlock *block = point.getParent();
+    State state = inputs.find(&point)->second.state;
+    local.clear();
+    current.clear();
+    if (pragmaBounds)
+      if (auto *id = block->getTerminator()->getMetadata(LLVMContext::MD_loop))
+        if (findOptionMDForLoopID(id, "llvm.loop.unroll.count"))
+          return false;
+    for (Instruction &i : make_range(point.getIterator(), block->end())) {
+      if (auto *store = dyn_cast<StoreInst>(&i)) {
+        if (auto it = index.find(dyn_cast<GlobalVariable>(store->getPointerOperand()));
+            it != index.end()) {
+          for (auto &held : current)
+            erase(held.second, it->second);
+          state[it->second] = get(store->getValueOperand());
+          current[store->getValueOperand()].push_back(it->second);
+        }
+        continue;
+      }
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        if (call->getType()->isIntegerTy())
+          local.insert_or_assign(call, full(call->getType()));
+        if (!isa<CallInst>(call) || call->hasOperandBundles())
+          return false;
+        if (call->isInlineAsm()) {
+          if (!ir::asmMemory(*call) || call->getMetadata("vereda.asm.undeclared.write"))
+            return false;
+          set(*call);
+          continue;
+        }
+        Function *f = ir::calledFunction(*call);
+        if (!f)
+          return false;
+        StringRef name = ir::libraryName(*f);
+        if (name == "reach_error" || name == "__vereda_error_label")
+          return false;
+        if (name == "pthread_create")
+          return false;
+        if (f->isDeclaration()) {
+          if (name.starts_with("__vereda_unknown_target")) {
+            if (warned.insert(call).second)
+              unknownTargets.push_back(call);
+          } else if (!opaque(*call, *f, name))
+            return false;
+          if (is_contained<StringRef>({"abort", "exit", "_Exit"}, name))
+            return true;
+          if (name == "__VERIFIER_assume" && call->arg_size() == 1 &&
+              call->getArgOperand(0)->getType()->isIntegerTy() &&
+              !assume(call->getArgOperand(0), true, state))
+            return true;
+          set(*call);
+          continue;
+        }
+        if (f->getMetadata("vereda.closed.formatter") && simpleFormat(*call, *f)) {
+          set(*call);
+          continue;
+        }
+        for (Argument &formal : f->args())
+          if (formal.getType()->isIntegerTy()) {
+            Value *actual = ir::calledArgument(*call, formal);
+            record(&formal, actual ? get(actual) : full(formal.getType()));
+          }
+        Instruction *next = call->getNextNode();
+        continuations[f].insert(next);
+        merge(before, next, state);
+        // A scalar the callee never touches bypasses it, and need not make
+        // it run again.
+        State input = state;
+        for (unsigned n = 0; n < scalars.size(); ++n)
+          if (!uses[f].test(n))
+            input[n] = full(scalars[n]->getValueType());
+        enter(&f->getEntryBlock().front(), input);
+        resume(*f, next);
+        // The walker can bypass a linked library body, whose effects on the
+        // scalars are none.
+        if (f->getMetadata("vereda.linked.model") || name.starts_with("__vereda_")) {
+          set(*call);
+          enter(next, state);
+        }
+        return true;
+      }
+      if (auto *branch = dyn_cast<CondBrInst>(&i)) {
+        for (unsigned n : {0u, 1u}) {
+          State arm = state;
+          if (assume(branch->getCondition(), !n, arm))
+            leave(block, branch->getSuccessor(n), arm);
+          else
+            decided(*branch->getCondition());
+        }
+        return true;
+      }
+      if (auto *sw = dyn_cast<SwitchInst>(&i)) {
+        ConstantRange value = get(sw->getCondition());
+        bool rest = true;
+        for (auto &arm : sw->cases()) {
+          if (!value.contains(arm.getCaseValue()->getValue()))
+            continue;
+          rest &= !value.isSingleElement();
+          leave(block, arm.getCaseSuccessor(), state);
+        }
+        if (rest)
+          leave(block, sw->getDefaultDest(), state);
+        return true;
+      }
+      if (auto *end = dyn_cast<ReturnInst>(&i)) {
+        leave(*end, state);
+        return true;
+      }
+      if (i.isTerminator()) {
+        for (BasicBlock *to : successors(block))
+          leave(block, to, state);
+        return true;
+      }
+      if (i.getType()->isIntegerTy() && !isa<PHINode>(i))
+        set(i, evaluate(i, state));
+    }
+    return true;
+  }
+
+  void set(CallBase &call) {
+    if (call.getType()->isIntegerTy())
+      set(call, full(call.getType()));
+  }
+
+  // The scalars whose comparison decided a branch, for the witness.
+  void decided(Value &condition) {
+    cut = true;
+    SmallVector<Value *, 4> pending{&condition};
+    while (!pending.empty()) {
+      Value *v = pending.pop_back_val();
+      if (auto *load = dyn_cast<LoadInst>(v)) {
+        auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+        if (fixed.contains(g) || index.contains(g))
+          deciding.insert(g);
+      } else if (isa<CmpInst, CastInst>(v))
+        pending.append(cast<User>(v)->op_begin(), cast<User>(v)->op_end());
+    }
+  }
+
+  ConstantRange evaluate(Instruction &i, const State &state) {
+    if (auto *load = dyn_cast<LoadInst>(&i)) {
+      auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
+      if (fixed.contains(g))
+        return valueOf(g->getInitializer());
+      auto it = index.find(g);
+      if (it == index.end())
+        return full(i.getType());
+      current[&i].push_back(it->second);
+      return state[it->second];
+    }
+    if (auto *op = dyn_cast<BinaryOperator>(&i))
+      return numerical::evalBinary(op->getOpcode(), get(op->getOperand(0)), get(op->getOperand(1)));
+    if (auto *cast = dyn_cast<CastInst>(&i); cast && cast->getSrcTy()->isIntegerTy())
+      return numerical::evalCast(cast->getOpcode(), get(cast->getOperand(0)),
+                                 i.getType()->getIntegerBitWidth());
+    if (auto *cmp = dyn_cast<ICmpInst>(&i); cmp && cmp->getOperand(0)->getType()->isIntegerTy())
+      return numerical::evalICmp(cmp->getPredicate(), get(cmp->getOperand(0)),
+                                 get(cmp->getOperand(1)));
+    if (auto *select = dyn_cast<SelectInst>(&i))
+      return numerical::evalSelect(get(select->getCondition()), get(select->getTrueValue()),
+                                   get(select->getFalseValue()));
+    return full(i.getType());
+  }
+
+  Function &entry;
+  bool pragmaBounds;
+  std::vector<const Instruction *> &unknownTargets;
+  std::vector<GlobalVariable *> scalars;
+  DenseMap<const GlobalVariable *, unsigned> index;
+  SmallPtrSet<const GlobalVariable *, 16> fixed; // never written
+  DenseMap<const Function *, BitVector> writes, uses;
+  DenseMap<Instruction *, Input> inputs, before;
+  DenseMap<BasicBlock *, SmallVector<Instruction *, 2>> points;
+  DenseMap<Function *, Input> returns;
+  DenseMap<Function *, SmallSetVector<Instruction *, 4>> continuations;
+  unsigned sequence = 0;
+  DenseMap<Value *, std::pair<ConstantRange, unsigned>> registers;
+  DenseMap<Function *, std::pair<ConstantRange, unsigned>> results;
+  // Callers first, and in each function predecessors first, so that most
+  // joins are complete before the point is visited.
+  DenseMap<const BasicBlock *, unsigned> order;
+  std::set<std::tuple<unsigned, unsigned, Instruction *>> pending;
+  SmallPtrSet<const Instruction *, 4> warned;
+  bool cut = false;                             // some branch lost a successor
+  SmallSetVector<GlobalVariable *, 4> deciding; // the scalars compared there
+  // Of the visit in hand: the registers it computed, and which of them hold
+  // the present value of a scalar.
+  DenseMap<Value *, ConstantRange> local;
+  DenseMap<Value *, SmallVector<unsigned, 1>> current;
+};
+
+} // namespace
 
 Exclusion excludesErrorCalls(Function &entry, bool pragmaBounds,
                              std::vector<const Instruction *> &unknownTargets,
                              std::vector<ScalarFact> *facts) {
-  // Try the read-only proof first. Limit the retry to one compared
-  // scalar to bound the additional work.
-  GlobalVariable *candidate = nullptr;
-  auto result = excludes(entry, pragmaBounds, candidate, unknownTargets, facts);
-  if (result == Exclusion::None && candidate)
-    return excludes(entry, pragmaBounds, candidate, unknownTargets, facts);
+  unknownTargets.clear();
+  Scan scan(entry, pragmaBounds, unknownTargets);
+  auto result = scan.run();
+  if (facts && result == Exclusion::Invariant)
+    scan.exportFacts(*facts);
   return result;
 }
 
@@ -493,10 +810,9 @@ static bool onlyPath(const Function &f, DenseSet<const BasicBlock *> &blocks,
       const Function *callee = ir::calledFunction(*call);
       if (!callee)
         return false;
-      if (callee->isDeclaration()
-              ? !callee->getName().starts_with("__VERIFIER_nondet_") &&
-                    !callee->hasFnAttribute(Attribute::WillReturn)
-              : !onlyPath(*callee, blocks, done))
+      if (callee->isDeclaration() ? !callee->getName().starts_with("__VERIFIER_nondet_") &&
+                                        !callee->hasFnAttribute(Attribute::WillReturn)
+                                  : !onlyPath(*callee, blocks, done))
         return false;
     }
     returns = isa<ReturnInst>(block->getTerminator());
