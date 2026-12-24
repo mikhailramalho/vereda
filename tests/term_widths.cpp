@@ -26,6 +26,33 @@ int main() {
     return t.ite(p, t.bv(lo, w), t.ite(q, t.bv(hi, w), t.bv((lo + hi) / 2, w)));
   };
 
+  // Every pair of signed intervals, the minimum and -1 included.
+  for (unsigned w = 1; w <= 4; ++w) {
+    int min = -(1 << (w - 1)), max = (1 << (w - 1)) - 1, mask = (1 << w) - 1;
+    for (int alo = min; alo <= max; ++alo)
+      for (int ahi = alo; ahi <= max; ++ahi)
+        for (int blo = min; blo <= max; ++blo)
+          for (int bhi = blo; bhi <= max; ++bhi) {
+            Term a = between(g, h, alo, ahi, w), b = between(i, j, blo, bhi, w);
+            bool sadd = false, ssub = false, smul = false, uadd = false, umul = false;
+            for (int x : {alo, (alo + ahi) / 2, ahi})
+              for (int y : {blo, (blo + bhi) / 2, bhi}) {
+                auto wraps = [&](int v) { return v < min || v > max; };
+                sadd |= wraps(x + y);
+                ssub |= wraps(x - y);
+                smul |= wraps(x * y);
+                uadd |= (x & mask) + (y & mask) > mask;
+                umul |= (x & mask) * (y & mask) > mask;
+              }
+            // The extremes decide the signed tests, so those fold exactly.
+            assert(t.isFalse(t.saddo(a, b)) == !sadd);
+            assert(t.isFalse(t.ssubo(a, b)) == !ssub);
+            assert(t.isFalse(t.smulo(a, b)) == !smul);
+            assert(!t.isFalse(t.uaddo(a, b)) || !uadd);
+            assert(!t.isFalse(t.umulo(a, b)) || !umul);
+          }
+  }
+
   // A nonzero minus one divisor, a zero divisor and the minimum are among
   // these, as are intervals that need every bit.
   auto arithmetic = [&](Term a, Term b) {
@@ -80,5 +107,11 @@ int main() {
     assert(t.decide(t.smulo(x, y), known) == 0);
     assert(!t.isFalse(t.smulo(x, y)));
     same(t.mul(x, y), s.mkBVMul(raw(x), raw(y)));
+    // A constant operand turns the test into a comparison, at times with
+    // one value only.
+    for (int c : {1, -1}) {
+      assert(t.isFalse(t.saddo(a, t.bv(c, 32))) && t.isFalse(t.ssubo(a, t.bv(c, 32))));
+      assert(t.isFalse(t.smulo(a, t.bv(c, 32))));
+    }
   }
 }

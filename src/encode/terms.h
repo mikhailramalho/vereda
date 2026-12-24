@@ -1158,6 +1158,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Bits needed for every unsigned value of e, using only global ranges
   // and structural zero extensions. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
+  // Whether the ranges of a and b under known rule out the overflow op tests.
+  bool rangesFit(Op op, const Ref &a, const Ref &b, Known known);
   bool fitsArithmetic(Op op, Ref a, Ref b);
   // zeros' results for sums and products, kept as ranges are.
   llvm::DenseMap<const void *, unsigned> zeroBits;
