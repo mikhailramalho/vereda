@@ -707,6 +707,9 @@ public:
         pendingLocal = false;
         return pointer;
       };
+    // The addresses of globals and arguments exist before any loop runs.
+    // Growth starts here, or a program with many globals extends no loop.
+    chargedSymbols = t.symbolCount();
     function(f, t.boolean(true), st);
     if (threads || mutexOnly)
       finishThreads();
