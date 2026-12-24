@@ -2442,8 +2442,12 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       result.status[c - checks.data()] = Status::Fails;
       return result;
     };
-    if (auto result = byBoxes(/*branch=*/false))
+    if (auto result = byBoxes(/*branch=*/false)) {
+      // Later questions about this prefix, such as which headers it reaches,
+      // need the exact operations.
+      terms.finishBaseFloatingPoint();
       return std::move(*result);
+    }
     std::optional<Verdict> trial;
     if (terms.hasAbstractFloatingPoint()) {
       SmallVector<APInt> inputs;
