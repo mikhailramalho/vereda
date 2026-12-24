@@ -2,8 +2,10 @@
 #undef NDEBUG
 #include "encode/terms.h"
 #include "solver/solver.h"
+#include <bit>
 #include <cassert>
 #include <string>
+#include <vector>
 using vereda::encode::Term;
 using vereda::encode::Terms;
 int main() {
@@ -104,6 +106,25 @@ int main() {
   for (uint64_t n : {0ull, 1ull, 2ull, 3ull, ~0ull})
     assert(t.substitute(limited, x, t.bv(n, 64)) ==
            t.substitute(repeated, x, t.bv(n, 64)));
+
+  // Independent choices in a sum meet in few distinct arms. The time must
+  // follow those, not the number of paths through the choices.
+  std::vector<Term> choices;
+  Term total = t.mul(x, x);
+  for (unsigned i = 0; i < 40; ++i) {
+    choices.push_back(t.symbol("choice" + std::to_string(i), s.mkBoolSort()));
+    total = t.add(total, t.mul(t.ite(choices[i], x, t.bv(3, 64)), x));
+  }
+  Term arms = t.pointwisePolynomial(total);
+  for (uint64_t mask : {0ull, 1ull, 0x5555555555ull, 0xffffffffffull}) {
+    Term value = arms;
+    for (unsigned i = 0; i < choices.size(); ++i)
+      value = t.substitute(value, choices[i], t.boolean(mask >> i & 1));
+    uint64_t taken = std::popcount(mask);
+    for (uint64_t n : {0ull, 1ull, 5ull, ~0ull})
+      assert(t.substitute(value, x, t.bv(n, 64)) ==
+             t.bv(n * n * (1 + taken) + 3 * n * (40 - taken), 64));
+  }
 
   // The first user can have the same entry index as the new symbol's
   // birth. Its older operand and a compound replacement remain valid.

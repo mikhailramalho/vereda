@@ -2331,7 +2331,10 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
 // every unsupported value. Equal choices are paired rather than multiplied.
 Ref Terms::pointwisePolynomial(Ref value) {
   llvm::DenseMap<const void *, Ref> done;
-  std::function<Ref(Op, Ref, Ref)> combine = [&](Op op, Ref a, Ref b) -> Ref {
+  // Arms of different choices often normalize to the same operands.
+  llvm::DenseMap<std::tuple<Op, const void *, const void *>, Ref> combined;
+  std::function<Ref(Op, Ref, Ref)> combine;
+  auto arms = [&](Op op, Ref a, Ref b) -> Ref {
     const Node *na = node(a), *nb = node(b);
     bool ca = na && na->op == Op::Ite, cb = nb && nb->op == Op::Ite;
     if (ca) {
@@ -2349,6 +2352,12 @@ Ref Terms::pointwisePolynomial(Ref value) {
     if (Ref r = polynomialBinary(a, b, op))
       return r;
     return op == Op::Add ? add(a, b) : op == Op::Sub ? sub(a, b) : mul(a, b);
+  };
+  combine = [&](Op op, Ref a, Ref b) {
+    std::tuple key{op, a.id(), b.id()};
+    if (Ref known = combined.lookup(key))
+      return known;
+    return combined[key] = arms(op, a, b);
   };
   Polynomials polys(*this, value.width());
   auto normalize = [&](Ref x, const Node *n, Ref a, Ref b) {
