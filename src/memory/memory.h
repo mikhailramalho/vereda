@@ -624,18 +624,18 @@ public:
   // Where p is not null and the object it points into is unknown: outside the
   // program, a literal address, or garbage.
   encode::Term objectUnknown(encode::Term p);
-  // Where p points into memory of unknown extent, whose accesses outOfBounds
-  // accepts: outside the program, a declared object with no size, or the
-  // storage of a library model.
-  encode::Term extentUnknown(encode::Term p);
+  // Whether len bytes at p, a pointer-width term, lie in one live object. For
+  // 0 bytes, p may be one past the object's end. It is false only where p is
+  // null, garbage, or in an object whose extent and lifetime were examined, and
+  // unknown elsewhere: memory from outside the program or of unknown size, a
+  // function, and an object p may reach only through an integer loaded from
+  // memory.
+  encode::Term allocated(const State &st, encode::Term p, encode::Term len, encode::Term unknown);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.
   // Unlike outOfBounds, unknown and unchecked objects are not accepted.
   encode::Term readable(const State &st, encode::Term p, uint64_t n);
-  // The same for len bytes, a pointer-width term. For 0 bytes, p may be one
-  // past the object's end.
-  encode::Term readable(const State &st, encode::Term p, encode::Term len);
   // Marks the object p starts as a scalar, for outOfBounds.
   void setScalar(encode::Term p);
   // Marks the heap objects p may point into as held by the C library (an
@@ -1049,6 +1049,10 @@ private:
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
                          llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
+  // Where len bytes at p lie in one of the live objects ids. Leaves in ids
+  // those with a known extent.
+  encode::Term within(const State &st, encode::Term p, encode::Term len,
+                      llvm::SmallVectorImpl<uint64_t> &ids);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   // Object selectors of fromProgramAddress results.

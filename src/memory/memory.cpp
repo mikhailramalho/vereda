@@ -2189,36 +2189,39 @@ Term Memory::objectUnknown(Term p) {
   return t.land(t.lnot(isNull(p)), t.lor(t.eq(object(p), t.bv(0, ObjBits)), garbage(p)));
 }
 
-Term Memory::extentUnknown(Term p) {
-  SmallVector<uint64_t, 8> kept;
-  for (uint64_t o : candidates(p, /*integers=*/false))
-    if (o < objects.size() && objects[o].unchecked)
-      kept.push_back(o);
-  return t.lor(t.land(objectUnknown(p), t.lnot(garbage(p))), matchesObjects(p, kept));
+Term Memory::allocated(const State &st, Term p, Term len, Term unknown) {
+  // As in outOfBounds, a pointer the program converted from an integer points
+  // into the object at its address. So does one whose object is known.
+  bool all = t.constant(object(p)) || programConverted.count(object(p).id());
+  auto ids = candidates(p, /*integers=*/all);
+  Term yes = within(st, p, len, ids);
+  Term no = t.lor(t.lor(isNull(p), garbage(p)), matchesObjects(p, ids));
+  return t.lor(yes, t.land(t.lnot(no), unknown));
 }
 
 Term Memory::readable(const State &st, Term p, uint64_t n) {
   if (ptrBits < 64 && n >= (uint64_t(1) << ptrBits))
     return t.boolean(false);
-  return readable(st, p, t.bv(n, ptrBits));
+  auto ids = candidates(p, /*integers=*/false);
+  return within(st, p, t.bv(n, ptrBits), ids);
 }
 
-Term Memory::readable(const State &st, Term p, Term len) {
+Term Memory::within(const State &st, Term p, Term len, SmallVectorImpl<uint64_t> &ids) {
   std::optional<uint64_t> n;
   if (auto *c = t.constant(len))
     n = c->getZExtValue();
-  SmallVector<uint64_t, 8> kept;
   Term commonSize, commonExists;
   bool uniformSize = true, uniformExists = true;
-  for (uint64_t o : candidates(p, /*integers=*/false)) {
-    if (!o || o >= objects.size() || objects[o].unchecked ||
-        isa_and_nonnull<Function>(objects[o].constant))
-      continue;
-    if (kept.empty()) {
+  llvm::erase_if(ids, [&](uint64_t o) {
+    return !o || o >= objects.size() || objects[o].unchecked ||
+           isa_and_nonnull<Function>(objects[o].constant);
+  });
+  ArrayRef<uint64_t> kept = ids;
+  for (uint64_t o : kept) {
+    if (!commonSize) {
       commonSize = objects[o].size;
       commonExists = objects[o].exists;
     }
-    kept.push_back(o);
     uniformSize &= commonSize == objects[o].size;
     uniformExists &= commonExists == objects[o].exists;
   }

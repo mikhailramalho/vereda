@@ -15042,13 +15042,19 @@ private:
           !c.getType()->isIntegerTy())
         throw Unsupported("signature of " + name.str());
       unsigned bits = c.getType()->getIntegerBitWidth();
+      // A number cut to fewer bits would make two objects one.
+      if (!allocated && bits < std::max(memory::ObjBits, mem.pointerBits()))
+        throw Unsupported("signature of " + name.str());
       Term p = enc.value(c.getArgOperand(0));
       if (allocated) {
-        Term len = enc.resize(enc.value(c.getArgOperand(1)), mem.pointerBits(), false);
-        // Memory outside the program may hold them or not.
-        Term holds = enc.assuming(
-            t.ite(mem.extentUnknown(p), enc.fresh(Type::getInt1Ty(c.getContext()), "is_allocated"),
-                  mem.readable(st, p, len)));
+        // No object has more bytes than a pointer can count.
+        Term given = enc.value(c.getArgOperand(1));
+        Term len = enc.resize(given, mem.pointerBits(), false);
+        Term fits = t.eq(enc.resize(len, given.width(), false), given);
+        if (given.width() <= mem.pointerBits())
+          fits = t.boolean(true);
+        Term unknown = enc.fresh(Type::getInt1Ty(c.getContext()), "is_allocated");
+        Term holds = enc.assuming(t.land(fits, mem.allocated(st, p, len, unknown)));
         enc.bind(&c, bits == 1 ? holds : t.ite(holds, t.bv(1, bits), t.bv(0, bits)));
       } else {
         // Two pointers whose objects are unknown may share one or not.
