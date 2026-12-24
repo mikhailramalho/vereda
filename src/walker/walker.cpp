@@ -14202,20 +14202,52 @@ private:
     return true;
   }
 
-  void threadScanStore(CallBase &c, Term value, Term assigned, memory::State &st) {
-    Value *arg = c.getArgOperand(2);
+  void threadScanStore(CallBase &c, Value *arg, Term value, Term assigned, memory::State &st) {
     Term p = enc.value(arg);
     if (mutexStorage(arg, p))
       throw Unsupported("raw mutex storage access");
-    Type *ty = Type::getInt32Ty(c.getContext());
-    if (!privateAddress(p)) {
-      threadAccess(c, p, ty, value, true, assigned, st);
-      return;
-    }
-    storeChecks(c, assigned, p, 4, st);
+    Type *ty = IntegerType::get(c.getContext(), value.width());
     memory::State written = st;
-    mem.store(written, p, value, ty);
+    if (privateAddress(p)) {
+      storeChecks(c, assigned, p, value.width() / 8, st);
+      mem.store(written, p, value, ty);
+    } else {
+      // A shared prefix write can also update the local forwarding shadow.
+      // A failed conversion must preserve both that shadow and the ledger.
+      threadAccess(c, p, ty, value, true, assigned, written);
+    }
     st = mem.ite(assigned, written, st);
+  }
+
+  // A field width counts the optional sign and any base prefix. For %i a
+  // hexadecimal spelling can fit more than decimal even after its prefix.
+  // The leading zero for octal and the C23 binary prefix cannot improve it.
+  Term scanIntegerFits(const Conversion &cv, Term value) {
+    if (!cv.width) return t.boolean(true);
+    auto largest = [](uint64_t digits, unsigned base) {
+      uint64_t v = 0;
+      while (digits--) {
+        if (v >= UINT64_MAX / base) return UINT64_MAX;
+        v = v * base + base - 1;
+      }
+      return v;
+    };
+    auto magnitude = [&](uint64_t width) {
+      unsigned base = cv.conv == 'o' ? 8 : cv.conv == 'x' || cv.conv == 'X' ? 16 : 10;
+      uint64_t limit = largest(width, base);
+      if (cv.conv == 'i' && width > 2)
+        limit = std::max(limit, largest(width - 2, 16));
+      return limit;
+    };
+    unsigned bits = value.width();
+    // Bound the spelling, not the signed result. A positive magnitude
+    // can set the sign bit after conversion (128 with %3hhd). Once all
+    // bit patterns are possible, match sequential scanf's havoc.
+    uint64_t high = magnitude(cv.width);
+    if (high >= (UINT64_MAX >> (64 - bits))) return t.boolean(true);
+    uint64_t low = magnitude(cv.width - 1);
+    Term fits = t.ule(value, t.bv(high, bits));
+    return low ? t.lor(fits, t.uge(value, t.bv(-low, bits))) : fits;
   }
 
   bool threadDecimalScan(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -14247,7 +14279,7 @@ private:
       t.addConstraint(t.land(t.sge(result, t.bv(-1, 32)), t.sle(result, t.bv(1, 32))));
     }
     enc.bind(&c, result);
-    threadScanStore(c, value, t.land(guard, t.eq(result, t.bv(1, 32))), st);
+    threadScanStore(c, c.getArgOperand(2), value, t.land(guard, t.eq(result, t.bv(1, 32))), st);
     return true;
   }
 
@@ -14548,18 +14580,24 @@ private:
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
           c.arg_size() >= 2 && c.getArgOperand(0)->getType()->isPointerTy()) {
-        // Reuse the sequential summary only for immutable formats and
-        // thread-private destinations. Shared writes require SC events.
         StringRef format;
         if (getConstantStringInfo(c.getArgOperand(0), format) &&
             formatArguments(format, true).value_or(UINT_MAX) < c.arg_size() &&
             all_of(drop_begin(c.args()), [&](Value *arg) {
-              return arg->getType()->isPointerTy() && privateAddress(enc.value(arg)) &&
-                     !mutexStorage(arg, enc.value(arg));
-            }) && all_of(conversions(format), [](const Conversion &cv) {
-              return !cv.alloc && StringRef("diouxX").contains(cv.conv);
-            }))
-          return scan(c, format, name, "scanf", guard, st);
+              return arg->getType()->isPointerTy() && !mutexStorage(arg, enc.value(arg));
+            })) {
+          bool complete;
+          auto fields = conversions(format, &complete);
+          if (complete && all_of(fields, [](const Conversion &cv) {
+                return StringRef("diouxX").contains(cv.conv) &&
+                       is_contained<StringRef>({"", "h", "hh", "l", "ll", "j", "z", "t", "q", "L"}, cv.length);
+              })) {
+            bool shared = any_of(drop_begin(c.args()), [&](Value *arg) {
+              return !privateAddress(enc.value(arg));
+            });
+            return scan(c, format, name, "scanf", guard, st, shared);
+          }
+        }
       }
       if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
         bool normal = name != "abort";
@@ -16841,7 +16879,7 @@ private:
       Value *a = c.getArgOperand(arg++);
       if (threads) {
         // Only the single %d conversion reaches this path in a thread.
-        threadScanStore(c, value, t.land(guard, active), st);
+        threadScanStore(c, a, value, t.land(guard, active), st);
       } else if (a->getType()->isPointerTy()) {
         Term p = enc.value(a);
         storeChecks(c, t.land(guard, active), p, bits / 8, st);
@@ -16867,9 +16905,12 @@ private:
   // string from a stream is checked to fit too, as some input will not. A %n is
   // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
-                  Term guard, memory::State &st) {
+            Term guard, memory::State &st, bool sharedInput = false) {
     if (auto parsed = scanString(c, f, name, guard, st))
       return *parsed;
+    Term entered = guard;
+    // Stream input is fresh per call. There is no shared stream state
+    // to order, and stdin does not synchronize caller-owned destinations.
     unsigned arg = c.getFunctionType()->getNumParams();
     Term r = enc.fresh(c.getType(), tag);
     enc.bind(&c, r);
@@ -16904,6 +16945,17 @@ private:
         n = ptr;
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
+      if (sharedInput) {
+        // Only integer fields reach this path. Give each assignment a
+        // distinct clock even when the same destination is used twice.
+        threadInstruction(c, guard);
+        mem.setContext(guard);
+        Term value = enc.fresh(IntegerType::get(c.getContext(), 8 * *n), "scanf_integer");
+        Term active = t.land(guard, done);
+        threadRequire(active, scanIntegerFits(cv, value));
+        threadScanStore(c, a, value, active, st);
+        continue;
+      }
       Term p = enc.value(a);
       if (l == "m" && (cv.conv == 's' || cv.conv == '[')) {
         // A successful POSIX %ms or %m[ assigns a fresh heap string.
@@ -16980,6 +17032,10 @@ private:
       st = mem.ite(done, written, st);
     }
     Term range = t.land(t.sge(r, t.bv(-1, bits)), t.sle(r, t.bv(assigned, bits)));
+    if (sharedInput) {
+      // A prefix may have stopped after an earlier assignment.
+      threadRequire(entered, range);
+    }
     return t.land(guard, range);
   }
 
