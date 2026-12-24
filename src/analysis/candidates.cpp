@@ -2317,7 +2317,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
     auto name = call->getCalledFunction()->getName();
     if (name == "__VERIFIER_assert" && call->arg_size() == 1)
       work.emplace_back(call->getArgOperand(0), true);
-    if (name == "reach_error" || name == "__assert_fail")
+    if (ir::reportsError(name, call->arg_size()))
       for (auto *pred : predecessors(i.getParent()))
         avoid(pred, i.getParent());
   }

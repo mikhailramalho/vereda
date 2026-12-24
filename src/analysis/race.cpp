@@ -568,7 +568,8 @@ class Proof {
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
                       name.starts_with("pthread_cond_") || ir::returnsFreshBlock(name) ||
-                      name == "free" || name == "sleep" || name == "usleep" || name == "sched_yield")))
+                      name == "free" || name == "sleep" || name == "usleep" ||
+                      name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
@@ -716,8 +717,8 @@ class Proof {
     // An arbitrary pointer has no complete targets, so its use still refuses.
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
             (!c.getType()->isPointerTy() || name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
-           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
-                                    "__assert_fail", "exit", "_exit", "sleep", "usleep",
+           ir::endsProcess(name) || isAssertFail(name, c.arg_size()) ||
+           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
                                     "sched_yield"},
                                    name);
   }

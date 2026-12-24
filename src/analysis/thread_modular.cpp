@@ -89,10 +89,8 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
                  !name.starts_with("__vereda_check_") &&
                  name != "__vereda_uninitialised" && name != "__vereda_error_label" &&
                  name != "__ubsan_handle_nonnull_arg" &&
-                 name != "__VERIFIER_assert" &&
-                 name != "__VERIFIER_assume" && name != "__VERIFIER_error" &&
-                 name != "reach_error" && name != "abort" && name != "exit" &&
-                 name != "__assert_fail") return false;
+                 name != "__VERIFIER_assert" && name != "__VERIFIER_assume" &&
+                 !ir::endsProcess(name) && !ir::reportsError(name, c->arg_size())) return false;
       } else if (isa<InvokeInst, CallBrInst>(i)) return false;
     }
   }

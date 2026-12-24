@@ -549,13 +549,13 @@ struct Proof {
     if ((name == "reach_error" && !(race && !fn->isDeclaration())) ||
         name == "__vereda_error_label")
       return false;
-    if (race && fn->isDeclaration() && name == "__assert_fail")
+    if (race && fn->isDeclaration() && isAssertFail(name, call->arg_size()))
       return true;
     bool library = fn->isDeclaration() || fn->getMetadata("vereda.linked.model");
     if (library && name.starts_with("__VERIFIER_nondet_") && call->arg_empty())
       return advance();
     // The process ends: no thread takes another step.
-    if (library && (name == "abort" || name == "exit" || name == "_Exit"))
+    if (library && ir::endsProcess(name))
       return true;
     // The thread ends as if its start function returned.
     if (library && name == "pthread_exit" && c.atomic != id) {

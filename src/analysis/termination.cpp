@@ -5,7 +5,6 @@
 #include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
-#include "util/assert.h"
 #include "util/log.h"
 
 #include <llvm/ADT/MapVector.h>
@@ -61,14 +60,14 @@ struct Prover {
 // the allocator and the memory functions, which the walker models. Not
 // __vereda_unknown_target, the target of an indirect call ir could not match,
 // which may be a function of the program.
-static bool callsNothing(StringRef name) {
+static bool callsNothing(StringRef name, unsigned args) {
   return name.starts_with("__VERIFIER_") || name.starts_with("__ubsan_handle_") ||
-         name.starts_with("__vereda_check_") ||
+         name.starts_with("__vereda_check_") || ir::endsProcess(name) ||
+         ir::reportsError(name, args) ||
          is_contained<StringRef>({"__vereda_havoc", "__vereda_object_size", "__vereda_library_held",
                                   "__vereda_c_locale",
                                   "__vereda_uninitialised", "__vereda_longjmp_unmatched",
-                                  "__vereda_error_label", "__vereda_pclose_not_popen", "abort",
-                                  "exit", "_Exit", "__assert_fail", "reach_error", "malloc",
+                                  "__vereda_error_label", "__vereda_pclose_not_popen", "malloc",
                                   "calloc", "realloc", "free", "memcpy", "memmove", "memset"},
                                  name);
 }
@@ -76,7 +75,7 @@ static bool callsNothing(StringRef name) {
 bool mayCallBack(const CallBase &c) {
   const Function *callee = ir::calledFunction(c);
   return callee && callee->isDeclaration() && !callee->isIntrinsic() &&
-         !callsNothing(callee->getName()) && !ir::terminationExcludes(c);
+         !callsNothing(callee->getName(), c.arg_size()) && !ir::terminationExcludes(c);
 }
 
 // A jump the CFG does not show: a setjmp or longjmp ir did not lower, one it
@@ -143,8 +142,8 @@ static Value *verifierCondition(Value *argument, IRBuilder<> &builder) {
 // function, and some may loop or do what the proof cannot follow.
 enum Paths : unsigned { Ends = 1, Returns = 2, Unknown = 4 };
 
-// The paths from b, through the calls they make (#361). A path ends at abort,
-// exit, _Exit or a failed assert; it may also call bodyless functions and
+// The paths from b, through the calls they make (#361). A path ends where the
+// process does or at a failed assert; it may also call bodyless functions and
 // defined functions whose own paths are known. A cycle, recursion, a bare
 // unreachable, a non-local jump or an indirect call makes it Unknown, and so
 // does a path longer than the recursion allows.
@@ -164,8 +163,7 @@ static unsigned paths(const BasicBlock &b, DenseMap<const BasicBlock *, unsigned
         (!callee->isDeclaration() && call->getFunctionType() != callee->getFunctionType()))
       return memo[&b] = Unknown;
     StringRef name = callee->getName();
-    if (callee->isDeclaration() && (is_contained({"abort", "exit", "_Exit"}, name) ||
-                                    isAssertFail(name, call->arg_size())))
+    if (ir::recurrentEnd(*callee, call->arg_size()))
       return memo[&b] = Ends;
     // A bodyless function returns or blocks, either of which ends this path
     // (see call() below), as long as no handler of the program can run. A
@@ -645,7 +643,7 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
         continue;
       if (!writesMemory)
         return refused;
-      if (callbacks && !callsNothing(symbol))
+      if (callbacks && !callsNothing(symbol, 0))
         return "call to " + symbol.str() + " from inline assembly";
       continue;
     }

@@ -671,7 +671,7 @@ private:
               unknownTargets.push_back(call);
           } else if (!opaque(*call, *f, name))
             return false;
-          if (is_contained<StringRef>({"abort", "exit", "_Exit"}, name))
+          if (ir::endsProcess(name))
             return true;
           if (name == "__VERIFIER_assume" && call->arg_size() == 1 &&
               call->getArgOperand(0)->getType()->isIntegerTy() &&

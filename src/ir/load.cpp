@@ -2881,8 +2881,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
         continue;
       StringRef name = callee ? callee->getName() : StringRef();
       if (name.starts_with("__VERIFIER_nondet_") ||
-          is_contained<StringRef>({"__VERIFIER_assume", "__VERIFIER_assert", "__VERIFIER_error",
-                                   "abort", "exit", "_Exit", "__assert_fail", "reach_error"}, name))
+          name == "__VERIFIER_assume" || name == "__VERIFIER_assert" || endsProcess(name) ||
+          reportsError(name, call->arg_size()))
         continue;
       // Calls through this same table execute the collected definitions,
       // whose stores are also inspected by this loop.
@@ -6579,8 +6579,7 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       StringRef name = g->getName();
       bool verifier = name.starts_with("__VERIFIER_nondet_") ||
                       name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
-                      name == "__VERIFIER_error" || name == "reach_error" ||
-                      name == "abort" || isAssertFail(name, c->arg_size());
+                      name == "abort" || reportsError(name, c->arg_size());
       bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
                        !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
                        name != "llvm.returnaddress" && name != "llvm.frameaddress";

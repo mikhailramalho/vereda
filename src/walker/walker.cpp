@@ -12335,14 +12335,14 @@ private:
   }
 
   // The function bb calls when all it does is end the program by calling
-  // abort, exit or _Exit; empty otherwise.
+  // one of ir::endsProcess; empty otherwise.
   static StringRef endCall(const BasicBlock &bb) {
     if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
       return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
-        !llvm::is_contained({"abort", "exit", "_Exit", "_exit", "quick_exit"}, f->getName()))
+        !ir::endsProcess(f->getName()))
       return {};
     return f->getName();
   }
@@ -14448,7 +14448,7 @@ private:
             }))
           return scan(c, format, name, "scanf", guard, st);
       }
-      if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
+      if (ir::endsProcess(name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
         if (normal && tracksLeaks() &&
@@ -14507,8 +14507,8 @@ private:
           !ir::isSanitizerReport(name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
-          !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
-                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
+          !ir::reportsError(name, c.arg_size()) &&
+          !is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
@@ -15174,7 +15174,7 @@ private:
     // returns, not the end of the run.
     if (name == "reach_error" && opts.property == Property::Termination)
       return guard;
-    if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
+    if (ir::reportsError(name, c.arg_size())) {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
       // A failed assert ends the program, which valid-memcleanup checks as
@@ -15272,7 +15272,7 @@ private:
     }
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
-    if (is_contained<StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"}, name)) {
+    if (ir::endsProcess(name)) {
       leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }

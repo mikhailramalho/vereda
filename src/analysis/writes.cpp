@@ -5,7 +5,6 @@
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
 #include "ir/sanitizer.h"
-#include "util/assert.h"
 #include "util/unsupported.h"
 
 #include <llvm/ADT/SmallPtrSet.h>
@@ -417,11 +416,10 @@ bool writesNothing(StringRef name, unsigned args) {
   return (name.starts_with("__VERIFIER_nondet_") &&
           name != "__VERIFIER_nondet_memory") ||
          name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
-         (name == "assert" && args == 1) || name == "reach_error" ||
-         name == "__VERIFIER_error" || name == "__vereda_error_label" ||
-         isAssertFail(name, args) || name == "abort" || name == "exit" ||
-         name == "_Exit" || name == "malloc" || name == "calloc" ||
-         name == "free" || name.starts_with("__vereda_check_") ||
+         (name == "assert" && args == 1) || name == "__vereda_error_label" ||
+         ir::reportsError(name, args) || ir::endsProcess(name) ||
+         name == "malloc" || name == "calloc" || name == "free" ||
+         name.starts_with("__vereda_check_") ||
          name == "__vereda_uninitialised" || name == "__vereda_object_size" ||
          name == "__vereda_c_locale" || name == "__vereda_threaded" ||
          name == "__vereda_library_held" || ir::isPointerQuery(name) ||
@@ -1429,7 +1427,8 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
           writes.unknown = true;
         else
           roots.push_back(c->getArgOperand(0));
-      } else if (!writesNothing(n, c->arg_size()) && n != "llvm.trap" && !(f->isIntrinsic() && c->onlyReadsMemory())) {
+      } else if (!writesNothing(n, c->arg_size()) && n != "llvm.trap" &&
+                 !(f->isIntrinsic() && c->onlyReadsMemory())) {
         // Bodyless model effects, such as formatted conversion stores,
         // need not be covered by the generic readonly call handling.
         writes.external = true;
