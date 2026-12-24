@@ -138,14 +138,19 @@ class Proof {
     auto *slot = dyn_cast<AllocaInst>(load->getPointerOperand());
     if (!slot)
       return;
+    // Only direct loads and stores and the create's handle argument may use
+    // the slot. Any other use of its address could name another thread.
     CallInst *create = nullptr;
-    for (User *u : slot->users()) {
-      if (isa<LoadInst, StoreInst, LifetimeIntrinsic>(u))
+    for (Use &use : slot->uses()) {
+      auto *user = use.getUser();
+      if (isa<LoadInst, LifetimeIntrinsic>(user) ||
+          (isa<StoreInst>(user) && use.getOperandNo() == StoreInst::getPointerOperandIndex()))
         continue;
-      auto *c = dyn_cast<CallInst>(u);
-      if (create || !c || !ir::calledFunction(*c) ||
-          ir::calledFunction(*c)->getName() != "pthread_create" ||
-          repeated.contains(c->getParent()) || !dom.dominates(c, load))
+      auto *c = dyn_cast<CallInst>(user);
+      auto *fn = c ? ir::calledFunction(*c) : nullptr;
+      if (create || !fn || fn->getName() != "pthread_create" || !c->isArgOperand(&use) ||
+          c->getArgOperandNo(&use) != 0 || repeated.contains(c->getParent()) ||
+          !dom.dominates(c, load))
         return;
       create = c;
     }
