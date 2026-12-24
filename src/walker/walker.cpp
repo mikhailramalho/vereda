@@ -15120,11 +15120,9 @@ private:
         return t.boolean(false);
       return guard;
     }
-    if (name == "__vereda_getopt_bounded" && isModel(*c.getFunction()) && c.arg_size() == 1 &&
-        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isIntegerTy(32)) {
-      enc.bind(&c, t.bv(t.constant(enc.value(c.getArgOperand(0))) != nullptr, 32));
+    if (name == "__getopt_exchange" && isModel(*c.getFunction()) && c.arg_size() == 2 && !threads &&
+        !mem.hasHistory() && permuteArguments(c, guard, st))
       return guard;
-    }
     if (name == "__vereda_getopt_rule" && isModel(*c.getFunction()) && c.arg_size() == 2 &&
         c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
         c.getArgOperand(1)->getType()->isIntegerTy(32)) {
@@ -18387,6 +18385,48 @@ private:
     // memcpy, memmove and memset return their destination.
     if (!c.getType()->isVoidTy())
       enc.bind(&c, enc.value(c.getArgOperand(0)));
+    return true;
+  }
+
+  // Gives argv[1..argc-1] an arbitrary order, as glibc's getopt may, by a
+  // Benes network of free swaps: at stride one, each adjacent pair sends one
+  // member to the odd positions and one to the even ones; the strides in
+  // between permute each half on its own, and a second set of swaps at
+  // stride one merges them. An odd element out stays with the even ones. An
+  // argc of n takes about n log2 n swaps, and every slot's address is known.
+  // False, with nothing done, where argc is not a positive constant or the
+  // elements do not fit in argv's object: glibc may stop before the end.
+  bool permuteArguments(CallBase &c, Term guard, memory::State &st) {
+    Term argv = enc.value(c.getArgOperand(0));
+    const APInt *argc = t.constant(enc.value(c.getArgOperand(1)));
+    const APInt *room = t.constant(t.sub(mem.size(mem.object(argv)), mem.offset(argv)));
+    Type *ty = PointerType::get(c.getContext(), 0);
+    uint64_t bytes = mem.layout().getTypeStoreSize(ty).getFixedValue();
+    if (!argc || !argc->isStrictlyPositive() || !room || room->udiv(bytes).ult(argc->getZExtValue()))
+      return false;
+    uint64_t n = argc->getZExtValue() - 1;
+    auto slot = [&](uint64_t i) { return mem.advance(argv, t.bv((i + 1) * bytes, mem.pointerBits())); };
+    SmallVector<Term> order;
+    for (uint64_t i = 0; i < n; ++i) {
+      storeChecks(c, guard, slot(i), bytes, st);
+      order.push_back(mem.load(st, slot(i), ty));
+    }
+    auto swaps = [&](uint64_t stride) {
+      for (uint64_t i = 0; i + stride < n; ++i) {
+        if (i & stride)
+          continue;
+        Term swap = enc.fresh(Type::getInt1Ty(c.getContext()), "getopt_swap"), first = order[i];
+        order[i] = t.ite(swap, order[i + stride], first);
+        order[i + stride] = t.ite(swap, first, order[i + stride]);
+      }
+    };
+    uint64_t stride = 1;
+    for (; stride * 2 < n; stride *= 2)
+      swaps(stride);
+    for (; stride; stride /= 2)
+      swaps(stride);
+    for (uint64_t i = 0; i < n; ++i)
+      mem.store(st, slot(i), order[i], ty);
     return true;
   }
 
