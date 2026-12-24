@@ -774,7 +774,7 @@ private:
         : op(op), a(a), b(b), c(c), x(x), y(y) {}
     Op op;
     // Lazy structural property of this immutable DAG, in the padding before a.
-    mutable int8_t hasProduct = -1;
+    mutable int8_t products = -1;
     Ref a, b, c;
     // Extract bounds or extension width; Store x is its parent entry plus one.
     unsigned x = 0, y = 0;
