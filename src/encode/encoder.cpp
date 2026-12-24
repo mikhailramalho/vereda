@@ -477,29 +477,27 @@ Term Encoder::value(const Value *v) {
   if (constEval)
     return encodeCompound(v);
 
+  // The direct operands of a packed aggregate or a constant expression, some
+  // of them null for an aggregate given by a constant expression.
+  auto operandsOf = [&](const Value *val) {
+    SmallVector<const Value *, 8> ops;
+    if (isPackedAggregate(val)) {
+      Type *ty = val->getType();
+      unsigned n = ty->isStructTy() ? ty->getStructNumElements()
+                                    : cast<FixedVectorType>(ty)->getNumElements();
+      for (unsigned i = 0; i < n; ++i)
+        ops.push_back(cast<Constant>(val)->getAggregateElement(i));
+    } else if (auto *ce = dyn_cast<ConstantExpr>(val)) {
+      ops.append(ce->op_begin(), ce->op_end());
+    }
+    return ops;
+  };
+
   // Fast path: when every direct operand is a leaf or already in env (the
   // common case for constant GEPs and flat aggregates), evaluate directly
   // without allocating worklist maps.
   auto isSimple = [&](const Value *op) { return !op || env.contains(op) || isLeaf(op); };
-  bool allSimple = true;
-  if (isPackedAggregate(v)) {
-    auto *c = cast<Constant>(v);
-    Type *ty = v->getType();
-    unsigned n = ty->isStructTy() ? ty->getStructNumElements()
-                                  : cast<FixedVectorType>(ty)->getNumElements();
-    for (unsigned i = 0; i < n; ++i)
-      if (!isSimple(c->getAggregateElement(i))) {
-        allSimple = false;
-        break;
-      }
-  } else if (auto *ce = dyn_cast<ConstantExpr>(v)) {
-    for (const Use &u : ce->operands())
-      if (!isSimple(u.get())) {
-        allSimple = false;
-        break;
-      }
-  }
-  if (allSimple)
+  if (all_of(operandsOf(v), isSimple))
     return encodeCompound(v);
 
   // Evaluate nested constant expressions and packed aggregate constants
@@ -522,38 +520,17 @@ Term Encoder::value(const Value *v) {
       continue;
     if (!ready) {
       work.push_back({cur, true});
-      if (isPackedAggregate(cur)) {
-        auto *c = cast<Constant>(cur);
-        Type *ty = cur->getType();
-        unsigned n = ty->isStructTy() ? ty->getStructNumElements()
-                                      : cast<FixedVectorType>(ty)->getNumElements();
-        for (unsigned i = 0; i < n; ++i)
-          if (Constant *e = c->getAggregateElement(i))
-            if (!env.contains(e) && !eval.cached.contains(e) && !isLeaf(e))
-              work.push_back({e, false});
-      } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
-        for (const Use &u : reverse(ce->operands()))
-          if (!env.contains(u.get()) && !eval.cached.contains(u.get()) && !isLeaf(u.get()))
-            work.push_back({u.get(), false});
-      }
+      auto ops = operandsOf(cur);
+      if (isa<ConstantExpr>(cur))
+        std::reverse(ops.begin(), ops.end());
+      for (const Value *op : ops)
+        if (!isSimple(op) && !eval.cached.contains(op))
+          work.push_back({op, false});
       continue;
     }
-    bool undefSubtree = false;
-    auto checkUndef = [&](const Value *op) {
-      if (op && (isa<UndefValue>(op) || hasUndef.contains(op)))
-        undefSubtree = true;
-    };
-    if (isPackedAggregate(cur)) {
-      auto *c = cast<Constant>(cur);
-      Type *ty = cur->getType();
-      unsigned n = ty->isStructTy() ? ty->getStructNumElements()
-                                    : cast<FixedVectorType>(ty)->getNumElements();
-      for (unsigned i = 0; i < n; ++i)
-        checkUndef(c->getAggregateElement(i));
-    } else if (auto *ce = dyn_cast<ConstantExpr>(cur)) {
-      for (const Use &u : ce->operands())
-        checkUndef(u.get());
-    }
+    bool undefSubtree = any_of(operandsOf(cur), [&](const Value *op) {
+      return op && (isa<UndefValue>(op) || hasUndef.contains(op));
+    });
     Term r = encodeCompound(cur);
     if (undefSubtree) {
       hasUndef.insert(cur);
