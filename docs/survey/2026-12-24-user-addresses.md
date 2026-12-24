@@ -34,4 +34,13 @@ does not fit is the allocator returning null, as before. With
 
 The bound is now set before the first global is placed, so it covers globals.
 
+## Gain
+
+Alone the flag proves no more harnesses: of 54 sampled from the Rust standard
+library, 11 pass with it and the same 11 without it. The harnesses it is meant
+for also need the queries of `__VERIFIER_is_allocated` and its companions. In
+an earlier build that had those queries and the inbounds check, 24 of the 54
+passed without the flag and 44 with it. That build still had the fault
+described above, so the 44 needs another run once the queries land.
+
 Follow-up issues: none
