@@ -311,12 +311,23 @@ public:
     for (GlobalVariable *g : scalars)
       first.push_back(valueOf(g->getInitializer()));
     enter(&entry.getEntryBlock().front(), first);
-    while (!pending.empty()) {
-      Instruction *point = std::get<2>(*pending.begin());
-      pending.erase(pending.begin());
-      if (!visit(*point))
-        return Exclusion::None;
-    }
+    // The queue only follows the direct uses of a register. A visit can read
+    // more, such as the operands of a comparison made in an earlier block, so
+    // it does not decide when the proof is done. The values are final once a
+    // visit of every reached point changes none of them.
+    do {
+      while (!pending.empty()) {
+        Instruction *point = std::get<2>(*pending.begin());
+        pending.erase(pending.begin());
+        if (!visit(*point))
+          return Exclusion::None;
+      }
+      grew = false;
+      SmallVector<Instruction *> reached(make_first_range(inputs));
+      for (Instruction *point : reached)
+        if (!visit(*point))
+          return Exclusion::None;
+    } while (grew);
     return cut ? Exclusion::Invariant : Exclusion::NoTarget;
   }
 
@@ -455,6 +466,7 @@ private:
     auto [it, fresh] = registers.try_emplace(v, std::pair(value, 0u));
     if (!fresh && !join(it->second.first, value, it->second.second++))
       return;
+    grew = true;
     for (Use &use : v->uses()) {
       auto *user = dyn_cast<Instruction>(use.getUser());
       if (!user)
@@ -537,13 +549,14 @@ private:
 
   // Joins state into the facts kept for key; whether that changed them.
   template <typename Key>
-  static bool merge(DenseMap<Key *, Input> &facts, Key *key, const State &state) {
+  bool merge(DenseMap<Key *, Input> &facts, Key *key, const State &state) {
     auto [it, changed] = facts.try_emplace(key, Input{state});
     if (!changed) {
       for (auto [old, now] : zip_equal(it->second.state, state))
         changed |= join(old, now, it->second.joins);
       it->second.joins += changed;
     }
+    grew |= changed;
     return changed;
   }
 
@@ -554,6 +567,7 @@ private:
       auto [it, fresh] = results.try_emplace(&f, std::pair(get(v), 0u));
       changed |= fresh || join(it->second.first, get(v), it->second.second++);
     }
+    grew |= changed;
     if (changed)
       for (Instruction *next : continuations[&f])
         resume(f, next);
@@ -771,6 +785,7 @@ private:
   DenseMap<const BasicBlock *, unsigned> order;
   std::set<std::tuple<unsigned, unsigned, Instruction *>> pending;
   SmallPtrSet<const Instruction *, 4> warned;
+  bool grew = false; // some value did since the last visit of all points
   bool cut = false;                             // some branch lost a successor
   SmallSetVector<GlobalVariable *, 4> deciding; // the scalars compared there
   // Of the visit in hand: the registers it computed, and which of them hold
