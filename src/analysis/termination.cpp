@@ -270,17 +270,20 @@ static bool totalIntegerSSA(const Function &f, const MDNode *origin) {
 // Use only bitvector transfers. General value tracking can also use facts
 // such as pointer alignment or the impossibility of a poison shift.
 static KnownBits indexBits(Value *v, unsigned depth = 0, Value *counter = nullptr,
-                           const APInt *point = nullptr) {
+                           const KnownBits *input = nullptr) {
   if (v == counter)
-    return KnownBits::makeConstant(*point);
+    return *input;
   unsigned width = v->getType()->getIntegerBitWidth();
   if (auto *c = dyn_cast<ConstantInt>(v))
     return KnownBits::makeConstant(c->getValue());
   auto *i = dyn_cast<Instruction>(v);
   if (!i || depth == 8)
     return KnownBits(width);
-  auto operand = [&](unsigned n) { return indexBits(i->getOperand(n), depth + 1, counter, point); };
+  auto operand = [&](unsigned n) { return indexBits(i->getOperand(n), depth + 1, counter, input); };
   switch (i->getOpcode()) {
+  case Instruction::Select:
+    // A conditional update must work on both arms.
+    return operand(1).intersectWith(operand(2));
   case Instruction::ZExt: return operand(0).zext(width);
   case Instruction::SExt: return operand(0).sext(width);
   case Instruction::Trunc: return operand(0).trunc(width);
@@ -1203,10 +1206,64 @@ static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &
   return true;
 }
 
-// A nonlinear expression need not be monotone. Find one counter
-// residue at which this or the following header must exit, leaving
-// every other input arbitrary. Zero and all ones absorb bitwise AND
-// and OR. Powers of two sample each magnitude for arithmetic guards.
+// Pull the exit region back through the update one counter bit at a
+// time. Low result bits depend only on low inputs for modular arithmetic.
+// At each split, discard images incompatible with the exit and prefer a
+// preimage that forces a required output bit. Follow both extremal paths
+// (low bits first) when the abstract preimage leaves choices open.
+//
+// Losing precision may miss an interior solution. Only an image wholly
+// disjoint from the continuation proves termination, with the remaining
+// counter bits, all other registers and the incoming edge arbitrary.
+static bool exitPreimage(ArrayRef<Value *> updates, Value *counter, const ConstantRange &allowed,
+                         bool sign) {
+  const auto exit = allowed.inverse();
+  const auto required = exit.toKnownBits();
+  bool split = false;
+  auto lift = [&](bool upper) {
+    KnownBits prefix(counter->getType()->getIntegerBitWidth());
+    for (unsigned bit = 0; bit < prefix.getBitWidth(); ++bit) {
+      auto image = [&](bool one) {
+        KnownBits input = prefix;
+        (one ? input.One : input.Zero).setBit(bit);
+        auto bits = indexBits(updates.front(), 0, counter, &input);
+        for (Value *v : updates.drop_front())
+          bits = bits.intersectWith(indexBits(v, 0, counter, &input));
+        return bits;
+      };
+      auto zero = image(false), one = image(true);
+      auto lo = ConstantRange::fromKnownBits(zero, sign);
+      auto hi = ConstantRange::fromKnownBits(one, sign);
+      if (lo.intersectWith(allowed).isEmptySet() || hi.intersectWith(allowed).isEmptySet())
+        return true;
+
+      auto possible = [&](const KnownBits &bits, const ConstantRange &range) {
+        return !bits.One.intersects(required.Zero) && !bits.Zero.intersects(required.One) &&
+               !range.intersectWith(exit).isEmptySet();
+      };
+      bool low = possible(zero, lo), high = possible(one, hi);
+      if (!low && !high)
+        return false;
+      if (low && high) {
+        // Prefer an image forcing a superset of the required bits.
+        auto forced = [&](const KnownBits &bits) {
+          return (bits.One & required.One) | (bits.Zero & required.Zero);
+        };
+        auto a = forced(zero), b = forced(one);
+        low = b.isSubsetOf(a);
+        high = a.isSubsetOf(b);
+        if (low == high) {
+          split = true;
+          high = upper;
+        }
+      }
+      (high ? prefix.One : prefix.Zero).setBit(bit);
+    }
+    return false;
+  };
+  return lift(false) || (split && lift(true));
+}
+
 static bool orbitExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
   auto *lhs = cmp.getOperand(0);
   auto *latch = loop.getLoopLatch();
@@ -1215,7 +1272,16 @@ static bool orbitExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
   // forces the next test to fail also rules out an infinite run.
   if (auto *tested = dyn_cast<PHINode>(lhs); tested && tested->getParent() == loop.getHeader())
     lhs = tested->getIncomingValueForBlock(latch);
-  if (!isa<BinaryOperator>(lhs) || !lhs->getType()->isIntegerTy())
+  if (!lhs->getType()->isIntegerTy())
+    return false;
+  // Require a single counter preimage for every incoming edge. Never
+  // expand a header PHI again, which would mix different iterations.
+  SmallVector<Value *> updates;
+  if (auto *join = dyn_cast<PHINode>(lhs); join && join->getParent() != loop.getHeader())
+    append_range(updates, join->incoming_values());
+  else if (isa<BinaryOperator, SelectInst, CastInst>(lhs))
+    updates.push_back(lhs);
+  if (updates.empty())
     return false;
   const bool sign = ICmpInst::isSigned(pred);
   auto rhs = ConstantRange::fromKnownBits(indexBits(cmp.getOperand(1)), sign);
@@ -1225,22 +1291,10 @@ static bool orbitExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
   for (auto &phi : loop.getHeader()->phis()) {
     if (!phi.getType()->isIntegerTy() || !oddStride(phi, latch))
       continue;
-    unsigned w = phi.getType()->getIntegerBitWidth();
-    // The counter and its next value both visit every bit pattern.
-    // Fix just one of them and leave all other operands arbitrary.
-    auto forcesExit = [&](const APInt &point) {
-      for (Value *counter : {static_cast<Value *>(&phi), phi.getIncomingValueForBlock(latch)}) {
-        auto bits = indexBits(lhs, 0, counter, &point);
-        if (ConstantRange::fromKnownBits(bits, sign).intersectWith(allowed).isEmptySet())
-          return true;
-      }
-      return false;
-    };
-    if (forcesExit(APInt(w, 0)) || forcesExit(APInt::getAllOnes(w)))
+    // Both the current and next counter visit every residue.
+    if (exitPreimage(updates, &phi, allowed, sign) ||
+        exitPreimage(updates, phi.getIncomingValueForBlock(latch), allowed, sign))
       return true;
-    for (unsigned i = 0; i < w; ++i)
-      if (forcesExit(APInt::getOneBitSet(w, i)))
-        return true;
   }
   return false;
 }
