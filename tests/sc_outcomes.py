@@ -18,6 +18,10 @@ cases = {
     "cross": ((("x=1",), ("a=y",)), (("y=1",), ("b=x",))),
     "late": (writer, (("a=y",), ("x=2 if a",)), (("b=x",), ("c=x",))),
     "same": (writer, (("a=x",), ("x=1",)), (("b=y",), ("c=x",))),
+    "overwrite": ((("x=1", "a=x", "x=2"),), (("b=x",), ("c=x",))),
+    "optional": ((("a=y", "x=1", "x=2 if a"),), (("y=1",), ("b=x",))),
+    "separate": ((("x=1", "y=1"), ("x=2", "y=2")), observer),
+    "maybe": ((("x=1", "p=2"),), (("a=x",), ("b=y",))),
     "alias": ((("x=1",), ("p=2",)), (("a=p",), ("b=x",), ("c=y",))),
 }
 
@@ -116,5 +120,5 @@ with tempfile.TemporaryDirectory() as directory:
         # Reversing creation order changes event construction but the
         # workers still have no ordering constraints between them.
         for order in (threads, threads[::-1]):
-            for target in (("x", "y", "symbolic") if name == "alias" else ("x",)):
+            for target in (("x", "y", "symbolic") if name in ("alias", "maybe") else ("x",)):
                 check(Path(directory) / f"{name}.c", order, target)
