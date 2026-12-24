@@ -1761,20 +1761,54 @@ static std::pair<Value *, bool> updateArm(const PHINode &phi, Loop &loop, Domina
   return {};
 }
 
-// Re-evaluate the assertion at a header, preserving LLVM widths and the
-// comparison's signedness. Only carried registers and dominating inputs
-// supply values. In particular, never substitute a later load for a cell
-// at the header or a body update for the register on entry.
+// Load the cell in the arrival snapshot. holds() checks readability,
+// alignment and initialisation even if the comparison has a guard.
+static bool appendCell(LoadInst &load, BasicBlock *header, DominatorTree &dt,
+                       SmallSetVector<Instruction *, 8> &reads) {
+  if (!load.isSimple() || load.getPointerAddressSpace())
+    return false;
+  // Rebuild only fixed addresses. In particular a post-loop index or a
+  // pointer loaded at the exit cannot serve as a header input.
+  SmallVector<Instruction *, 4> path;
+  Value *base = load.getPointerOperand();
+  while (auto *gep = dyn_cast<GEPOperator>(base)) {
+    if (!gep->hasAllConstantIndices())
+      return false;
+    if (auto *inst = dyn_cast<Instruction>(base))
+      path.push_back(inst);
+    base = gep->getPointerOperand();
+  }
+  if (auto *g = dyn_cast<GlobalVariable>(base)) {
+    if (!g->hasInitializer() || g->isThreadLocal() || g->isConstant())
+      return false;
+  } else {
+    auto *a = dyn_cast<AllocaInst>(base);
+    if (!a || !dt.dominates(a, header) || !framePrivateLocal(a))
+      return false;
+  }
+  reads.insert(path.rbegin(), path.rend());
+  reads.insert(&load);
+  return true;
+}
+
+struct PostCounts {
+  unsigned cells = 0, guards = 0;
+};
+
+// Project the comparison and its guard together. A saved load that
+// dominates the header remains an SSA input. A fixed reload after the
+// loop instead proposes a read at every arrival, subject to both checks.
 static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
                                  DominatorTree &dt, std::vector<Candidate> &out,
-                                 DenseMap<BasicBlock *, unsigned> &counts,
-                                 Value *guard = nullptr, bool polarity = true) {
+                                 DenseMap<BasicBlock *, PostCounts> &counts,
+                                 BasicBlock *header = nullptr, Value *guard = nullptr,
+                                 bool polarity = true) {
   WitnessExpression expr;
   expr.result = &cmp;
   expr.guard = guard;
   expr.guardValue = polarity;
   expr.negate = !truth;
-  BasicBlock *header = nullptr;
+  SmallVector<LoadInst *, 4> loads;
   SmallPtrSet<Value *, 16> seen;
   SmallVector<std::pair<Value *, bool>> work{{&cmp, false}};
   if (guard)
@@ -1809,16 +1843,42 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
     auto *phi = carriedRegister(v, loops);
     if (phi && !loops.getLoopFor(phi->getParent())->contains(&cmp)) {
       // Prefer the inner header when another operand is an enclosing phi.
-      if (!header || dt.dominates(header, phi->getParent()))
+      if (!guard && (!header || dt.dominates(header, phi->getParent())))
         header = phi->getParent();
       expr.inputs.emplace_back(v, phi);
-    } else if (op || isa<Argument>(v))
+    } else if (auto *load = dyn_cast<LoadInst>(v))
+      loads.push_back(load);
+    else if (op || isa<Argument>(v))
       expr.inputs.emplace_back(v, v);
     else
       return;
   }
+  // Without a carried register, find the nearest exited loop dominating
+  // the comparison. At least one load must actually follow that loop.
+  if (!header && !loads.empty())
+    for (auto *n = dt.getNode(cmp.getParent()); n; n = n->getIDom()) {
+      auto *loop = loops.getLoopFor(n->getBlock());
+      if (loop && loop->getHeader() == n->getBlock() && !loop->contains(&cmp) &&
+          any_of(loads, [&](auto *load) {
+            return dt.dominates(loop->getHeader(), load->getParent()) && !loop->contains(load);
+          })) {
+        header = loop->getHeader();
+        break;
+      }
+    }
   if (!header)
     return;
+  Loop &loop = *loops.getLoopFor(header);
+  auto &count = counts[header];
+  SmallSetVector<Instruction *, 8> reads;
+  for (auto *load : loads) {
+    if (dt.properlyDominates(load->getParent(), header))
+      expr.inputs.emplace_back(load, load);
+    else if (count.cells >= MaxProposalsPerHeader || loop.contains(load) ||
+             !dt.dominates(header, load->getParent()) || !appendCell(*load, header, dt, reads))
+      return;
+  }
+  expr.instructions.insert(expr.instructions.begin(), reads.begin(), reads.end());
   for (auto &input : expr.inputs) {
     auto *i = dyn_cast<Instruction>(input.second);
     if (i && !(isa<PHINode>(i) && i->getParent() == header) &&
@@ -1826,26 +1886,39 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
       return;
   }
   auto propose = [&](WitnessExpression claim) {
+    if (claim.guard)
+      ++count.guards;
+    if (!reads.empty() && claim.result == &cmp)
+      ++count.cells;
     Candidate c{header, {}, {}};
     c.witness = std::make_shared<WitnessExpression>(std::move(claim));
     out.push_back(std::move(c));
   };
   if (guard) {
-    if (counts.lookup(header) < MaxProposalsPerHeader) {
-      ++counts[header];
+    if (count.guards < MaxProposalsPerHeader)
       propose(std::move(expr));
-    }
     return;
   }
-  // The scalar range producer already covers a single register and a constant.
-  if (expr.instructions.size() != 1 || expr.inputs.size() != 1)
+  // Keep a direct integer comparison in the compact range representation.
+  unsigned side = isa<ConstantInt>(cmp.getOperand(0));
+  auto *k = dyn_cast<ConstantInt>(cmp.getOperand(1 - side));
+  if (k && expr.instructions.size() == 1 && expr.inputs.size() == 1) {
+    auto pred = side ? cmp.getSwappedPredicate() : cmp.getPredicate();
+    if (!truth)
+      pred = CmpInst::getInversePredicate(pred);
+    Candidate c{header, {}, {}};
+    c.terms.emplace_back(expr.inputs.front().second, APInt(k->getBitWidth(), 1));
+    c.allowed.push_back(ConstantRange::makeExactICmpRegion(pred, k->getValue()));
+    out.push_back(std::move(c));
+  } else
     propose(expr);
-  Loop &loop = *loops.getLoopFor(header);
   // A short-circuit assertion or a conditional error edge may only need
   // the comparison on one branch. Rebuild its guard with the same rules.
   for (auto *n = dt.getNode(cmp.getParent()); n && n->getBlock() != header;) {
     n = n->getIDom();
-    if (!n || loop.contains(n->getBlock()) || counts.lookup(header) >= MaxProposalsPerHeader)
+    if (!n || loop.contains(n->getBlock()) ||
+        count.guards >= MaxProposalsPerHeader ||
+        (!reads.empty() && count.cells >= MaxProposalsPerHeader))
       break;
     auto *br = dyn_cast<CondBrInst>(n->getBlock()->getTerminator());
     if (!br)
@@ -1855,14 +1928,16 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
     };
     bool yes = required(0);
     if (yes != required(1))
-      postHeaderExpression(cmp, truth, loops, dt, out, counts, br->getCondition(), yes);
+      postHeaderExpression(cmp, truth, loops, dt, out, counts, header, br->getCondition(), yes);
   }
   if (!loop.getLoopPreheader())
     return;
   for (auto &input : expr.inputs) {
+    if (!reads.empty() && count.cells >= MaxProposalsPerHeader)
+      break;
     auto *phi = dyn_cast<PHINode>(input.second);
     if (!phi || phi->getParent() != header || !phi->getType()->isIntegerTy() ||
-        counts.lookup(header) + 2 > MaxProposalsPerHeader)
+        count.guards + 2 > MaxProposalsPerHeader)
       continue;
     auto [condition, active] = updateArm(*phi, loop, dt);
     // A threshold suggests a change of phase. Equality tests such as
@@ -1880,7 +1955,6 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
     kept.guardValue = !active;
     kept.headerInputs = claim.headerInputs;
     kept.headerInstructions = claim.headerInstructions;
-    ++counts[header];
     propose(std::move(claim));
     auto *start = dyn_cast<ConstantInt>(phi->getIncomingValueForBlock(loop.getLoopPreheader()));
     if (!start)
@@ -1895,7 +1969,6 @@ static void postHeaderExpression(CmpInst &cmp, bool truth, LoopInfo &loops,
     storage->inputs.push_back(std::move(leaf));
     kept.ownedInstructions = std::move(storage);
     kept.origin = "inactive register";
-    ++counts[header];
     propose(std::move(kept));
   }
 }
@@ -1950,58 +2023,6 @@ static void registerEqualities(Loop &loop, DominatorTree &dt, std::vector<Candid
   }
 }
 
-// A reload has no header phi to identify its loop. Propose the comparison
-// at the nearest enclosing header on the dominator path that has been
-// exited before the load. Nothing assumes the exit value is the value on
-// entry: holds() evaluates the load in each arrival snapshot, including
-// validity, alignment and initialisation, before checking the comparison.
-static void postLoopCell(LoadInst &load, CmpInst &cmp, bool truth, LoopInfo &loops,
-                         DominatorTree &dt, std::vector<Candidate> &out,
-                         DenseMap<BasicBlock *, unsigned> &counts) {
-  if (!load.isSimple() || load.getPointerAddressSpace())
-    return;
-  BasicBlock *header = nullptr;
-  for (auto *n = dt.getNode(load.getParent()); n; n = n->getIDom()) {
-    auto *loop = loops.getLoopFor(n->getBlock());
-    if (loop && loop->getHeader() == n->getBlock() && !loop->contains(&load)) {
-      header = loop->getHeader();
-      break;
-    }
-  }
-  if (!header || counts.lookup(header) >= MaxProposalsPerHeader)
-    return;
-
-  // Rebuild only fixed addresses. In particular a post-loop index or a
-  // pointer loaded at the exit cannot serve as a header input.
-  SmallVector<Instruction *, 4> path;
-  Value *base = load.getPointerOperand();
-  while (auto *gep = dyn_cast<GEPOperator>(base)) {
-    if (!gep->hasAllConstantIndices())
-      return;
-    if (auto *inst = dyn_cast<Instruction>(base))
-      path.push_back(inst);
-    base = gep->getPointerOperand();
-  }
-  if (auto *g = dyn_cast<GlobalVariable>(base)) {
-    if (!g->hasInitializer() || g->isThreadLocal() || g->isConstant())
-      return;
-  } else {
-    auto *a = dyn_cast<AllocaInst>(base);
-    if (!a || !dt.dominates(a, header) || !framePrivateLocal(a))
-      return;
-  }
-  auto expr = std::make_shared<WitnessExpression>();
-  expr->instructions.assign(path.rbegin(), path.rend());
-  expr->instructions.push_back(&load);
-  expr->instructions.push_back(&cmp);
-  expr->result = &cmp;
-  expr->negate = !truth;
-  Candidate c{header, {}, {}};
-  c.witness = std::move(expr);
-  out.push_back(std::move(c));
-  ++counts[header];
-}
-
 // An assertion on a value leaving a loop sometimes holds at every visit.
 // Recover the individual comparisons forced by a successful check, including
 // the short-circuit form in which a failing arm supplies zero to a join.
@@ -2010,8 +2031,7 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
                                 std::vector<Candidate> &out) {
   if (loops.empty())
     return;
-  // Budget only emitted cell proposals. Keep visiting assertions for other headers.
-  DenseMap<BasicBlock *, unsigned> cellCounts, guardCounts;
+  DenseMap<BasicBlock *, PostCounts> counts;
   SmallVector<std::pair<Value *, bool>> work;
   auto avoid = [&](BasicBlock *from, BasicBlock *to) {
     if (auto *br = dyn_cast<CondBrInst>(from->getTerminator()))
@@ -2058,43 +2078,8 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
         work.emplace_back(arg, truth);
       continue;
     }
-    auto *cmp = dyn_cast<CmpInst>(i);
-    if (!cmp)
-      continue;
-    postHeaderExpression(*cmp, truth, loops, dt, out, guardCounts);
-    unsigned side = isa<ConstantInt, ConstantFP>(cmp->getOperand(0));
-    auto *bound = cmp->getOperand(1 - side);
-    auto *value = cmp->getOperand(side);
-    if (!isa<ConstantInt, ConstantFP>(bound))
-      continue;
-    if (auto *load = dyn_cast<LoadInst>(value)) {
-      postLoopCell(*load, *cmp, truth, loops, dt, out, cellCounts);
-      continue;
-    }
-    // Strip only single-input exit phis. A calculation after the loop,
-    // a merge with another value or a reload is not a carried register.
-    auto *phi = carriedRegister(value, loops);
-    if (!phi)
-      continue;
-    Loop *loop = loops.getLoopFor(phi->getParent());
-    if (!loop || loop->getHeader() != phi->getParent() || loop->contains(i))
-      continue;
-    Candidate c{loop->getHeader(), {}, {}};
-    if (auto *k = dyn_cast<ConstantInt>(bound)) {
-      auto pred = side ? cmp->getSwappedPredicate() : cmp->getPredicate();
-      if (!truth)
-        pred = CmpInst::getInversePredicate(pred);
-      c.terms.emplace_back(phi, APInt(k->getBitWidth(), 1));
-      c.allowed.push_back(ConstantRange::makeExactICmpRegion(pred, k->getValue()));
-    } else {
-      auto expr = std::make_shared<WitnessExpression>();
-      expr->inputs.emplace_back(value, phi);
-      expr->instructions.push_back(cmp);
-      expr->result = cmp;
-      expr->negate = !truth;
-      c.witness = std::move(expr);
-    }
-    out.push_back(std::move(c));
+    if (auto *cmp = dyn_cast<CmpInst>(i))
+      postHeaderExpression(*cmp, truth, loops, dt, out, counts);
   }
 }
 

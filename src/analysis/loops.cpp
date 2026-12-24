@@ -437,14 +437,16 @@ std::optional<Summary> Loops::match(const Loop *l) {
     sum.stride = size;
     if (sum.address) {
       auto *step = dyn_cast<SCEVConstant>(sum.address->getStepRecurrence(se));
-      if (step && body.writes.size() > 1 &&
-          step->getAPInt().isNegative() && -step->getAPInt() == size)
-        sum.descending = true;
-      else if (!step || !step->getAPInt().isStrictlyPositive() ||
-          step->getAPInt().getActiveBits() > 32 || step->getAPInt().ult(size))
+      if (!step || step->getAPInt().isZero())
         return std::nullopt;
-      else
-        sum.stride = step->getAPInt().getZExtValue();
+      // A descending stream needs the independent last-writer proof.
+      // A single store can bypass that proof, so keep it increasing.
+      sum.descending = step->getAPInt().isNegative();
+      APInt stride = step->getAPInt().abs();
+      if ((sum.descending && body.writes.size() == 1) ||
+          stride.getActiveBits() > 32 || stride.ult(size))
+        return std::nullopt;
+      sum.stride = stride.getZExtValue();
     }
     // Increasing addresses occupy disjoint byte ranges even modulo the
     // pointer width, provided the entire span fits.

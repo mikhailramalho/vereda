@@ -1,4 +1,5 @@
 #include "walker/walker.h"
+#include "walker/ranking.h"
 #include "ir/load.h"
 #include "ir/mutex.h"
 #include "ir/threads.h"
@@ -56,6 +57,47 @@ using vereda::encode::Term;
 using vereda::Unsupported;
 
 namespace vereda::walker {
+
+Constant *InputProbe::next(CallBase &call) {
+  if (auto *path = std::get_if<Closure>(&policy)) {
+    if (path->inputs.empty() || path->inputs.front().first != &call)
+      throw Unsupported("input replay left its proposed path");
+    auto *value = path->inputs.front().second;
+    path->inputs = path->inputs.drop_front();
+    return value;
+  }
+  if (auto *leak = std::get_if<Leak>(&policy)) {
+    // Fix only the first occurrence of this site, leaving other calls
+    // (including stand-ins for uninitialised memory) symbolic.
+    if (leak->consumed || leak->input.first != &call)
+      return nullptr;
+    leak->consumed = true;
+    return leak->input.second;
+  }
+  auto *type = call.getType();
+  if (auto *model = std::get_if<Model>(&policy)) {
+    auto &bits = model->bits;
+    if (bits.empty() || !type->isFloatingPointTy() ||
+        bits.front().getBitWidth() != type->getPrimitiveSizeInBits())
+      throw Unsupported("floating replay left its proposed path");
+    APFloat value(type->getFltSemantics(), bits.front());
+    bits = bits.drop_front();
+    return ConstantFP::get(call.getContext(), value);
+  }
+  if (type->isIntegerTy())
+    return ConstantInt::get(type, 0);
+  if (!type->isFloatingPointTy())
+    return nullptr;
+  // Count even an uninitialised stand-in that changes control flow before
+  // the next floating input. A different proposal could reach that input.
+  auto &proposal = std::get<Proposal>(policy);
+  proposal.used = true;
+  auto *site = proposal.sites ? proposal.sites->lookup(&call) : nullptr;
+  auto value = site ? site->getValueAPF() : proposal.value;
+  bool losesInfo;
+  value.convert(type->getFltSemantics(), APFloat::rmNearestTiesToEven, &losesInfo);
+  return ConstantFP::get(call.getContext(), value);
+}
 
 namespace {
 struct HistoricalObservationRefused {};
@@ -4124,28 +4166,14 @@ public:
   // IR is invariant, its path-simplified term need not be repeatable.
   void rankAddress(Loop &loop, LoadInst &load) {
     Value *pointer = load.getPointerOperand();
-    SmallVector<std::pair<Value *, bool>, 8> work{{pointer, false}};
-    SmallPtrSet<Value *, 8> seen;
     SmallVector<Instruction *, 8> order;
-    while (!work.empty()) {
-      auto [v, ready] = work.pop_back_val();
-      if (ready) {
-        order.push_back(cast<Instruction>(v));
-        continue;
-      }
-      if (!seen.insert(v).second)
-        continue;
-      auto *i = dyn_cast<Instruction>(v);
-      if (!i || !loop.contains(i)) {
-        enc.value(v); // Keep the same outside binding for the real walk.
-        continue;
-      }
-      if (!isa<GetElementPtrInst, SExtInst, ZExtInst, TruncInst, BinaryOperator>(i))
-        return;
-      work.emplace_back(i, true);
-      for (Value *operand : i->operands())
-        work.emplace_back(operand, false);
-    }
+    if (!rankAddressOrder(loop, pointer, order, [&](Value *v) {
+          if (auto *i = dyn_cast<Instruction>(v); i && loop.contains(i))
+            return false;
+          enc.value(v); // Keep the same outside binding for the real walk.
+          return true;
+        }))
+      return;
     auto mark = enc.markBindings();
     auto restore = scope_exit([&] { enc.restoreBindings(mark); });
     for (Instruction *i : order)
@@ -9234,6 +9262,25 @@ private:
     return true;
   }
 
+  using Copies = SmallPtrSet<const Instruction *, 4>;
+
+  // Only the next access can be an isolated integer copy. A second use,
+  // different address or different guard could expose an earlier write.
+  static const StoreInst *identityStore(ArrayRef<Access> effects, unsigned i,
+                                        uint64_t bytes) {
+    const Access &a = effects[i];
+    auto *r = dyn_cast<LoadInst>(a.site);
+    if (!r || !r->hasOneUse() || !r->getType()->isIntegerTy(bytes * 8) ||
+        i + 1 == effects.size())
+      return nullptr;
+    const Access &next = effects[i + 1];
+    auto *w = dyn_cast<StoreInst>(next.site);
+    if (!w || w->getValueOperand() != r || w->getParent() != r->getParent() ||
+        a.address != next.address || a.guard != next.guard)
+      return nullptr;
+    return w;
+  }
+
   struct Tile {
     unsigned lanes = 0;
     Term start;
@@ -9244,8 +9291,29 @@ private:
     // For each physical lane residue, periods back to its last replacement.
     // Residues with no replacement in their orbit have no entry.
     SmallVector<std::pair<unsigned, unsigned>, 4> replacements{};
-    SmallPtrSet<const Instruction *, 4> copies{};
   };
+
+  enum LaneKind : unsigned { Preserve = 1, Replace = 2 };
+
+  // One address period later the same cell may occur in another lane.
+  // Starting at each replacement, label the following identity writes
+  // up to the next replacement. Each lane is visited at most once.
+  void lowerTile(Tile &tile, Term base, unsigned bytes, ArrayRef<unsigned> kinds) {
+    unsigned lanes = kinds.size();
+    tile = {lanes, base, bytes};
+    if (!is_contained(kinds, Preserve))
+      return;
+    uint64_t period = uint64_t(1) << (mem.pointerBits() - Log2_64(bytes));
+    for (unsigned lane = 0; lane < lanes; ++lane) {
+      if (kinds[lane] != Replace)
+        continue;
+      unsigned slot = lane, back = 0;
+      do {
+        tile.replacements.emplace_back(slot, back++);
+        slot = (slot + period) % lanes;
+      } while (kinds[slot] == Preserve);
+    }
+  }
 
   // For a cell queried by Memory, identify the iteration supplying its
   // final data. An absent replacement keeps the incoming value. Whether
@@ -9316,15 +9384,36 @@ private:
     return {iteration, stored};
   }
 
-  // A left inverse on the enabled stores is enough. The two samples
-  // only propose it. Prove recovery of k on every reachable store before
-  // using the quotient, including with truncation or modular addresses.
+  // A stream proposes one candidate iteration per physical cell. Its
+  // origin may depend on runtime inputs, but never on the queried index.
   struct Stream {
     Term base, distance;
     bool reverse;
+    // A nonzero period describes the residue class of candidate visits.
+    unsigned period = 0;
+    Term limit{};
 
-    Term inverse(encode::Terms &t, Term off, unsigned width) const {
+    Term inverse(encode::Terms &t, Term off, Term trips) const {
+      unsigned width = trips.width();
       Term delta = reverse ? t.sub(base, off) : t.sub(off, base);
+      if (period) {
+        // Divide out the power of two in the stride. The odd part is
+        // invertible modulo the remaining address bits. Take the last
+        // index in this residue class at or below the proposed limit.
+        const APInt &step = *t.constant(distance);
+        unsigned shift = step.countr_zero();
+        unsigned bits = std::min(period, width);
+        APInt odd = step.lshr(shift).zextOrTrunc(bits);
+        Term residue = t.mul(t.extract(delta, shift + bits - 1, shift),
+                             t.bv(odd.multiplicativeInverse()));
+        if (bits == width)
+          return residue;
+        Term last = t.sub(trips, t.bv(1, width));
+        if (limit)
+          last = t.ite(t.ult(last, limit), last, limit);
+        Term back = t.sub(t.extract(last, bits - 1, 0), residue);
+        return t.sub(last, t.zext(back, width - bits));
+      }
       Term q = t.udiv(delta, distance);
       return width < q.width() ? t.extract(q, width - 1, 0)
              : width > q.width() ? t.zext(q, width - q.width()) : q;
@@ -9332,8 +9421,108 @@ private:
   };
   using Streams = SmallVector<Stream, 2>;
 
-  bool proveStreams(ArrayRef<Access> effects, Term k, Term start, uint64_t bytes,
-                    Streams &streams) {
+  struct WriterPlan {
+    Tile tile;
+    Streams streams;
+    Copies copies;
+  };
+  struct Source {
+    const Access *store;
+    unsigned stream;
+  };
+
+  // Complete affine streams need only a congruence check. If the lanes
+  // fill a contiguous group, use the compact ordinal representation to
+  // avoid an inverse and a separate address comparison for each lane.
+  bool lowerAffine(ArrayRef<Source> sources, Streams &streams, Term k,
+                   Term body, Term object, uint64_t bytes, WriterPlan &plan) {
+    SmallVector<Term, 4> touched(streams.size(), t.boolean(false)), replaced = touched;
+    Term bad = t.boolean(false);
+    for (auto [a, i] : sources) {
+      const Stream &p = streams[i];
+      Term delta = t.mul(p.distance, enc.resize(k, p.base.width(), false));
+      Term off = p.reverse ? t.sub(p.base, delta) : t.add(p.base, delta);
+      bad = t.lor(bad, t.land(a->guard, t.lnot(t.eq(mem.offset(a->address), off))));
+      touched[i] = t.lor(touched[i], a->guard);
+      if (!plan.copies.contains(a->site))
+        replaced[i] = t.lor(replaced[i], a->guard);
+    }
+    for (unsigned i = 0; i < streams.size(); ++i) {
+      Term all = t.isFalse(replaced[i]) ? touched[i] : replaced[i];
+      bad = t.lor(bad, t.land(body, t.lnot(all)));
+    }
+    if (!unreachable(bad))
+      return false;
+
+    // For each complete stream the last visit is the last member of
+    // its residue class before trips, including across address wrap.
+    for (Stream &p : streams)
+      p.period = p.base.width() - t.constant(p.distance)->countr_zero();
+    auto compact = [&] {
+      if (streams.size() < 2 || streams.size() > UINT32_MAX / bytes)
+        return false;
+      uint64_t origin = UINT64_MAX;
+      for (const Stream &p : streams) {
+        auto *base = t.constant(p.base);
+        if (!base || p.reverse || *t.constant(p.distance) != streams.size() * bytes)
+          return false;
+        origin = std::min(origin, base->getZExtValue());
+      }
+      SmallVector<unsigned, 4> lanes(streams.size());
+      for (auto [i, p] : llvm::enumerate(streams)) {
+        uint64_t pos = t.constant(p.base)->getZExtValue() - origin;
+        if (pos % bytes || pos / bytes >= lanes.size() || lanes[pos / bytes])
+          return false;
+        lanes[pos / bytes] = t.isFalse(replaced[i]) ? Preserve : Replace;
+      }
+      if (!is_contained(lanes, Replace))
+        return false;
+      lowerTile(plan.tile, mem.ptr(object, t.bv(origin, mem.pointerBits())), bytes, lanes);
+      return true;
+    };
+    if (!compact())
+      plan.streams = std::move(streams);
+    return true;
+  }
+
+  // Address ranges can reveal short rings. Guard boundaries can reveal
+  // the last effective visit before a run of skipped stores or copies.
+  // Neither hint is trusted until coverage holds for the actual guards.
+  Streams periodicCandidates(ArrayRef<Source> sources, ArrayRef<Stream> proposed,
+                             Term k, Term trips) {
+    Streams candidates;
+    for (auto [a, i] : sources) {
+      Stream p = proposed[i];
+      unsigned shift = t.constant(p.distance)->countr_zero();
+      auto add = [&](unsigned bits, Term limit) {
+        if (bits <= shift)
+          return;
+        p.period = bits - shift;
+        p.limit = limit;
+        if (none_of(candidates, [&](const Stream &q) {
+              return p.base == q.base && p.distance == q.distance && p.reverse == q.reverse &&
+                     p.period == q.period && p.limit == q.limit;
+            }))
+          candidates.push_back(p);
+      };
+      auto r = t.range(mem.offset(a->address));
+      auto propose = [&](Term limit) {
+        add(p.base.width(), limit);
+        if (r && std::bit_width(r->hi) < p.base.width())
+          add(std::bit_width(r->hi), limit);
+      };
+      propose({});
+      t.truths(a->guard, true, [&](Term lit, bool holds) {
+        Term limit = t.comparisonEndpoint(lit, holds, k);
+        if (limit && limit != trips)
+          propose(t.substitute(limit, k, t.bv(0, k.width())));
+      });
+    }
+    return candidates;
+  }
+
+  bool proveStreams(ArrayRef<Access> effects, Term k, Term trips, Term start,
+                    uint64_t bytes, Term body, WriterPlan &plan) {
     // Use the full physical cell range as the lambda domain. It must
     // fit in a pointer-width count, with no split fields or partial cells.
     if (bytes < 2 || !isPowerOf2_64(bytes) || mem.pointerBits() > 64 ||
@@ -9341,13 +9530,13 @@ private:
       return false;
     Term object = mem.object(start);
     Term bad = t.boolean(false);
-    Streams proposed;
-    SmallVector<const Access *, 2> unresolved;
-    for (const Access &a : effects) {
+    for (auto [i, a] : llvm::enumerate(effects)) {
       Term same = t.eq(mem.object(a.address), object);
       if (!a.store) {
-        // A read of the output could observe a different iteration.
-        bad = t.lor(bad, t.land(a.guard, same));
+        if (auto *w = identityStore(effects, i, bytes))
+          plan.copies.insert(w);
+        else
+          bad = t.lor(bad, t.land(a.guard, same));
         continue;
       }
       if (a.bytes != bytes)
@@ -9356,35 +9545,96 @@ private:
       unsigned shift = Log2_64(bytes);
       Term aligned = t.eq(t.extract(off, shift - 1, 0), t.bv(0, shift));
       bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(same, aligned))));
+    }
+    if (!unreachable(bad))
+      return false;
+
+    Term missed = t.boolean(false);
+    SmallVector<const Access *, 2> unresolved;
+    Streams proposed;
+    SmallVector<Source, 4> sources;
+    bool replacement = false;
+    for (auto [i, a] : llvm::enumerate(effects)) {
+      if (!a.store)
+        continue;
+      // The representative classifies copies by instruction. Check every
+      // occurrence, even if a helper is called at more than one site.
+      if (plan.copies.contains(a.site)) {
+        if (!i || identityStore(effects, i - 1, bytes) != a.site)
+          return false;
+      } else
+        replacement = true;
+      Term off = mem.offset(a.address);
       Term base = t.substitute(off, k, t.bv(0, k.width()));
       Term next = t.substitute(off, k, t.bv(1, k.width()));
-      auto *step = t.constant(t.sub(next, base));
-      if (!t.constant(base) || !step || step->isZero()) {
+      // Widening a wrapped source index can obscure cancellation of
+      // the runtime origin. Use a fixed step only as a proposal. The
+      // coverage check below proves it on actual enabled addresses.
+      Term guard = a.guard;
+      auto delta = single(t.sub(next, base), guard, !t.constant(base));
+      if (!delta || !*delta) {
         unresolved.push_back(&a);
         continue;
       }
-      Stream stream{base, t.bv(step->abs()), step->isNegative()};
-      Term recovered = t.eq(k, stream.inverse(t, off, k.width()));
-      bad = t.lor(bad, t.land(a.guard, t.lnot(recovered)));
-      if (none_of(proposed, [&](const Stream &p) {
-            return p.base == stream.base && p.distance == stream.distance &&
-                   p.reverse == stream.reverse;
-          }))
+      APInt step(off.width(), *delta);
+      Stream stream{base, t.bv(step.abs()), step.isNegative()};
+      Term recovered = t.eq(k, stream.inverse(t, off, trips));
+      missed = t.lor(missed, t.land(a.guard, t.lnot(recovered)));
+      auto it = llvm::find_if(proposed, [&](const Stream &p) {
+        return p.base == stream.base && p.distance == stream.distance &&
+               p.reverse == stream.reverse;
+      });
+      sources.push_back({&a, unsigned(it - proposed.begin())});
+      if (it == proposed.end())
         proposed.push_back(stream);
     }
+    if (!replacement || proposed.empty())
+      return false;
+
     // A guard can specialize the index to a constant and erase a store's
     // stride. Another stream may already visit that cell at this iteration.
     for (const Access *a : unresolved) {
       Term covered = t.boolean(false);
       for (const Stream &stream : proposed) {
-        Term i = stream.inverse(t, mem.offset(a->address), k.width());
+        Term i = stream.inverse(t, mem.offset(a->address), trips);
         covered = t.lor(covered, t.eq(k, i));
       }
-      bad = t.lor(bad, t.land(a->guard, t.lnot(covered)));
+      missed = t.lor(missed, t.land(a->guard, t.lnot(covered)));
     }
-    if (proposed.empty() || !unreachable(bad))
-      return false;
-    streams = std::move(proposed);
+    if (!unreachable(missed)) {
+      // It suffices to cover the final write to each cell. For every
+      // enabled store, prove the selector can find a real write there
+      // at or after k. Applied to the last such store this forces equality.
+      // The probe and representative still execute all intermediate checks.
+      Term target = t.symbol("writer_offset#" + std::to_string(summaryCount),
+                             s.mkBVSort(mem.pointerBits()));
+      Term written = t.boolean(false), touched = written;
+      for (const Access &a : effects) {
+        if (!a.store)
+          continue;
+        Term match = t.land(a.guard, t.eq(mem.offset(a.address), target));
+        touched = t.lor(touched, match);
+        if (!plan.copies.contains(a.site))
+          written = t.lor(written, match);
+      }
+      auto covers = [&](ArrayRef<Stream> candidates, Term stores) {
+        auto last = streamWriter(t, candidates, k, trips, target, stores, target);
+        Term fails = t.lor(t.lnot(last.replaces), t.ult(last.iteration, k));
+        return unreachable(t.land(stores, fails));
+      };
+      auto valid = [&](ArrayRef<Stream> candidates) {
+        return covers(candidates, written) &&
+               (touched == written || covers(candidates, touched));
+      };
+      if (unresolved.empty() && lowerAffine(sources, proposed, k, body, object, bytes, plan))
+        return true;
+      if (!valid(proposed)) {
+        proposed = periodicCandidates(sources, proposed, k, trips);
+        if (!valid(proposed))
+          return false;
+      }
+    }
+    plan.streams = std::move(proposed);
     return true;
   }
 
@@ -9397,9 +9647,11 @@ private:
                                  Term address) {
     LastWriter last{t.bv(0, k.width()), t.boolean(false)};
     for (const Stream &stream : streams) {
-      Term i = stream.inverse(t, address, k.width());
-      Term hit = t.land(t.ult(i, trips),
-                        t.substitute(t.substitute(written, k, i), target, address));
+      Term i = stream.inverse(t, address, trips);
+      Term reaches = t.substitute(written, k, i);
+      if (target != address)
+        reaches = t.substitute(reaches, target, address);
+      Term hit = t.land(t.ult(i, trips), reaches);
       last.iteration = t.ite(t.land(hit, t.ult(last.iteration, i)), i, last.iteration);
       last.replaces = t.lor(last.replaces, hit);
     }
@@ -9488,7 +9740,7 @@ private:
   // samples do not have to be reachable. Prove the complete set of
   // writes at an arbitrary iteration, including every lane's guard.
   bool proveTile(ArrayRef<Access> effects, Term guard, Term k, Term start,
-                 uint64_t bytes, Tile &tile) {
+                 uint64_t bytes, WriterPlan &plan) {
     // At least two bytes per lane leaves room for the complete modular
     // period in a pointer-width count. A split field may change the stride.
     if (!isPowerOf2_64(bytes) || bytes < 2 || bytes > UINT32_MAX ||
@@ -9503,14 +9755,8 @@ private:
       // An isolated read immediately stored back to the same cell cannot
       // influence control, checks or another cell. Keep both access checks.
       if (!a.store) {
-        auto *r = cast<LoadInst>(a.site);
-        if (!r->hasOneUse() || !r->getType()->isIntegerTy(bytes * 8) ||
-            i + 1 == effects.size())
-          return false;
-        const Access &next = effects[i + 1];
-        auto *w = dyn_cast<StoreInst>(next.site);
-        if (!w || w->getValueOperand() != r || w->getParent() != r->getParent() ||
-            a.address != next.address || a.guard != next.guard)
+        auto *w = identityStore(effects, i, bytes);
+        if (!w)
           return false;
         copies.insert(w);
       }
@@ -9534,7 +9780,6 @@ private:
     Term here = mem.advance(
         base, t.mul(enc.resize(k, bits, false), t.bv(lanes * bytes, bits)));
     SmallVector<Term, 8> writes(lanes, t.boolean(false));
-    enum { Preserve = 1, Replace = 2 };
     SmallVector<unsigned, 8> kinds(lanes, 0);
     Term violation = t.boolean(false);
     for (auto [i, a] : llvm::enumerate(effects)) {
@@ -9554,23 +9799,8 @@ private:
     // branches supply its value. Mixed effects need a separate proof.
     if (is_contained(kinds, Preserve | Replace) || !is_contained(kinds, Replace))
       return false;
-    tile = {lanes, base, unsigned(bytes)};
-    if (!copies.empty()) {
-      tile.copies = std::move(copies);
-      // One address period later, the same cell appears in another lane.
-      // Start at each replacement and mark consecutive identity writes
-      // until the next replacement. Each lane is visited at most once.
-      uint64_t period = uint64_t(1) << (bits - Log2_64(bytes));
-      for (unsigned lane = 0; lane < lanes; ++lane) {
-        if (kinds[lane] != Replace)
-          continue;
-        unsigned slot = lane, back = 0;
-        do {
-          tile.replacements.emplace_back(slot, back++);
-          slot = (slot + period) % lanes;
-        } while (kinds[slot] == Preserve);
-      }
-    }
+    lowerTile(plan.tile, base, bytes, kinds);
+    plan.copies = std::move(copies);
     return true;
   }
 
@@ -9829,7 +10059,8 @@ private:
   // assertions. Comparing final values would miss unchanged writes.
   bool provesFrame(FunctionInfo &fi, Loop *l, const analysis::Summary &sum,
                    const Arrival &entry, Term k, Term lower, Term trips,
-                   Term &start, Tile &tile, Streams &streams, Outputs &outputs) {
+                   Term &start, WriterPlan &plan, Outputs &outputs) {
+    Tile &tile = plan.tile;
     SmallVector<Access, 8> effects;
     if (!probeIteration(fi, l, entry, k, effects))
       return false;
@@ -9843,6 +10074,7 @@ private:
     // element address need not have a recurrence in the caller, so
     // substitute the first index to propose missing bases. The proof
     // below checks every reachable write against the entire set.
+    Term streamObject;
     if (start && concreteObject(mem.object(start)))
       outputs.push_back({start});
     for (const Access &access : effects) {
@@ -9855,8 +10087,11 @@ private:
       // Each query checks reachability along the entire path so far.
       // Ask only if the chosen arm can give a concrete non-null object.
       Term offset = mem.offset(base);
-      if (!sum.descending && !t.constant(offset))
+      if (!sum.descending && !t.constant(offset)) {
+        if (concreteObject(obj))
+          streamObject = obj;
         continue;
+      }
       if (t.projectedChoice(obj, c, x, y)) {
         if (concreteObject(x) && unreachable(t.land(entry.guard, t.lnot(c))))
           obj = x;
@@ -9868,13 +10103,27 @@ private:
           }))
         outputs.push_back({mem.ptr(obj, offset)});
     }
-    if (outputs.empty())
-      return false;
     unsigned bits = mem.pointerBits();
+    auto independentStreams = [&] {
+      // A widened runtime index may have no SCEV recurrence and no
+      // constant start. Streams only need a proposed destination object.
+      Term object = outputs.empty() ? streamObject : mem.object(start);
+      if (!object || outputs.size() > 1 || sum.filtered || !t.constant(lower)->isZero())
+        return false;
+      Term origin = mem.ptr(object, t.bv(0, bits));
+      if (!proveStreams(effects, k, trips, origin,
+                        mem.layout().getTypeStoreSize(sum.element), entry.guard, plan))
+        return false;
+      start = origin;
+      outputs.clear();
+      return true;
+    };
+    if (outputs.empty())
+      return independentStreams();
     start = outputs.front().start;
     if (outputs.size() == 1 && effects.size() > 1 && t.constant(lower)->isZero() &&
         ((!sum.descending && proveTile(effects, entry.guard, k, start,
-                                     mem.layout().getTypeStoreSize(sum.element), tile)) ||
+                                     mem.layout().getTypeStoreSize(sum.element), plan)) ||
          (sum.stride == mem.layout().getTypeStoreSize(sum.element) &&
           (proveFrontier(effects, entry.guard, k, trips, start, sum.stride,
                          sum.descending, tile) ||
@@ -9882,14 +10131,6 @@ private:
       outputs.clear();
       return true;
     }
-    auto independentStreams = [&] {
-      if (outputs.size() != 1 || sum.filtered || !t.constant(lower)->isZero() ||
-          !proveStreams(effects, k, start, mem.layout().getTypeStoreSize(sum.element), streams))
-        return false;
-      start = mem.ptr(mem.object(start), t.bv(0, bits));
-      outputs.clear();
-      return true;
-    };
     if (sum.descending)
       return independentStreams();
     auto cell = [&](Term base, Term i) {
@@ -10308,8 +10549,9 @@ private:
     Term closed;
     bool seed = false;
     Outputs outputs;
-    Tile tile;
-    Streams streams;
+    WriterPlan plan;
+    Tile &tile = plan.tile;
+    Streams &streams = plan.streams;
     std::optional<memory::State> representative;
     Scan scan;
     if (sum.bounded) {
@@ -10384,7 +10626,7 @@ private:
                : mem.ite(t.ult(zero, trips), after, st);
     } else if (sum.element && !t.isFalse(body)) {
       bool frameOK = !sum.proveFrame || provesFrame(fi, l, sum, {body, first, st, inside},
-                                                     k, lower, trips, start, tile, streams, outputs);
+                                                     k, lower, trips, start, plan, outputs);
       if (!tile.lanes && streams.empty() && sum.checkSpan) {
         unsigned bits = mem.pointerBits();
         APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, sum.stride));
@@ -10437,9 +10679,12 @@ private:
       if (sum.filtered)
         *opts.boundedReduction = true;
       summary = Summarising{k, outputs};
-      summary->copies = std::move(tile.copies);
-      if (!streams.empty())
+      summary->copies = std::move(plan.copies);
+      if (!streams.empty()) {
         summary->written = t.boolean(false);
+        if (!summary->copies.empty())
+          summary->touched = t.boolean(false);
+      }
       if (tile.lanes || !streams.empty())
         summary->target =
             t.symbol("summary_offset#" + std::to_string(summaryCount),
@@ -10473,11 +10718,18 @@ private:
               auto writer = tileWriter(t, tile, total, periodBits, k.width(), n);
               Term address = t.add(offset, t.mul(n, t.bv(tile.bytes, n.width())));
               return writer.bind(t, k, value, target, address);
-            }, memory::Memory::ProvenanceWrites::All, summary->address);
+            }, memory::Memory::ProvenanceWrites::All, {}, summary->address);
       } else if (!streams.empty()) {
         unsigned bits = mem.pointerBits();
         uint64_t bytes = mem.layout().getTypeStoreSize(sum.element);
         Term count = t.bv(uint64_t(1) << (bits - Log2_64(bytes)), bits);
+        memory::Memory::Touched touched;
+        if (summary->touched)
+          touched = [&t = t, k, trips, bytes, streams, target = summary->target,
+                     stores = summary->touched](const Term &n) {
+            Term address = t.mul(n, t.bv(bytes, n.width()));
+            return streamWriter(t, streams, k, trips, target, stores, address).replaces;
+          };
         mem.summarise(
             st, start, bytes, sum.element, count,
             [&t = t, k, trips, bytes, streams = std::move(streams),
@@ -10486,7 +10738,7 @@ private:
               Term address = t.mul(n, t.bv(bytes, n.width()));
               auto writer = streamWriter(t, streams, k, trips, target, written, address);
               return writer.bind(t, k, value, target, address);
-            }, memory::Memory::ProvenanceWrites::Stored, summary->address);
+            }, memory::Memory::ProvenanceWrites::Stored, std::move(touched), summary->address);
       }
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
@@ -10571,7 +10823,7 @@ private:
                         LastWriter writer{i, t.substitute(stored, k, i)};
                         return writer.bind(t, k, bits);
                       }, seed ? memory::Memory::ProvenanceWrites::PreserveFirst
-                              : memory::Memory::ProvenanceWrites::Stored, address);
+                              : memory::Memory::ProvenanceWrites::Stored, {}, address);
       }
     }
     if (scan.valid) {
@@ -13020,16 +13272,15 @@ private:
     if (t.isFalse(guard)) // an edge folded away is not walked
       return;
     // A unique live successor must match the private replay route.
-    if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+    if (auto *path = opts.inputProbe ? opts.inputProbe->route() : nullptr; path &&
         isa<CondBrInst, SwitchInst>(pred->getTerminator())) {
-      auto &probe = *opts.inputProbe;
-      if (probe.nextEdge == probe.edges.size() ||
-          probe.edges[probe.nextEdge] != std::pair{pred->getTerminator(), succ}) {
+      if (path->nextEdge == path->edges.size() ||
+          path->edges[path->nextEdge] != std::pair{pred->getTerminator(), succ}) {
         util::info() << "Candidate input replay diverged at "
                      << ir::location(*pred->getTerminator()).display() << "\n";
         throw Unsupported("input replay left its proposed edge");
       }
-      ++probe.nextEdge;
+      ++path->nextEdge;
     }
     // Where every path from succ ends the program, the end inspects memory
     // there (leaks) and nothing comes after, so succ is walked on arrival,
@@ -13181,7 +13432,8 @@ private:
       // When both edges remain possible the walk is no longer a single
       // route. Keep checking the inputs and let the solver validate it.
       if (opts.inputProbe && !t.isFalse(taken[0]) && !t.isFalse(taken[1]))
-        opts.inputProbe->edges = {};
+        if (auto *path = opts.inputProbe->route())
+          path->edges = {};
       arrive(frame, bb, br->getSuccessor(0), taken[0], st, edge[0]);
       arrive(frame, bb, br->getSuccessor(1), taken[1], st, edge[1]);
     } else if (auto *sw = dyn_cast<SwitchInst>(&term)) {
@@ -13228,11 +13480,11 @@ private:
       Term fallback = enc.assuming(t.lnot(anyCase));
       Term &d = taken[sw->getDefaultDest()];
       d = d ? t.lor(d, fallback) : fallback;
-      if (opts.inputProbe && !opts.inputProbe->edges.empty() &&
+      if (auto *path = opts.inputProbe ? opts.inputProbe->route() : nullptr; path &&
           llvm::count_if(taken, [&](const auto &arm) {
             return !t.isFalse(t.land(guard, arm.second));
           }) > 1)
-        opts.inputProbe->edges = {};
+        path->edges = {};
       for (auto &[succ, to] : taken)
         arrive(frame, bb, succ, t.land(guard, to), st, to);
     } else if (auto *ret = dyn_cast<ReturnInst>(&term)) {
@@ -14343,41 +14595,9 @@ private:
       // an array per call: camada gives two symbols of one name one term, and
       // two calls can share a location (a macro, IR without debug info).
       Term v;
-      // A single-site proposal leaves other inputs, including stand-ins
-      // for uninitialised memory, subject to ordinary symbolic execution.
-      auto *probe = opts.inputProbe;
-      if (probe && probe->partial &&
-          (probe->inputs.empty() || probe->inputs.front().first != &c))
-        probe = nullptr;
-      if (probe && probe->fpInputs) {
-        auto &inputs = *probe->fpInputs;
-        auto *type = c.getType();
-        if (inputs.empty() || !type->isFloatingPointTy() ||
-            inputs.front().getBitWidth() != type->getPrimitiveSizeInBits())
-          throw Unsupported("floating replay left its proposed path");
-        APFloat value(type->getFltSemantics(), inputs.front());
-        v = enc.value(ConstantFP::get(c.getContext(), value));
-        inputs = inputs.drop_front();
-      } else if (probe && !probe->value) {
-        auto &inputs = probe->inputs;
-        if (inputs.empty() || inputs.front().first != &c)
-          throw Unsupported("input replay left its proposed path");
-        v = enc.value(inputs.front().second);
-        inputs = inputs.drop_front();
-      } else if (probe && c.getType()->isFloatingPointTy()) {
-        // Count every substitution, including uninitialised stand-ins and
-        // inputs that change a branch before the next call is reached.
-        probe->used = true;
-        auto *site = probe->siteValues ? probe->siteValues->lookup(&c) : nullptr;
-        auto value = site ? site->getValueAPF() : *probe->value;
-        bool losesInfo;
-        value.convert(c.getType()->getFltSemantics(), llvm::APFloat::rmNearestTiesToEven,
-                      &losesInfo);
-        v = enc.value(llvm::ConstantFP::get(c.getContext(), value));
-      } else if (probe && c.getType()->isIntegerTy()) {
-        // The encoder represents i1 as Bool, including fixed probe inputs.
-        v = enc.value(llvm::ConstantInt::get(c.getType(), 0));
-      } else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
+      if (auto *fixed = opts.inputProbe ? opts.inputProbe->next(c) : nullptr)
+        v = enc.value(fixed);
+      else if (!opts.cycleInputs.empty() && c.getType()->isIntegerTy(32)) {
         v = t.bv(opts.cycleInputs.front(), 32);
         opts.cycleInputs = opts.cycleInputs.drop_front();
       } else
@@ -17458,9 +17678,11 @@ private:
       if (summary && !accesses && summary->target) {
         // Select the last matching store in execution order. The memory
         // lambda binds target on each read.
+        Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
+        if (summary->touched)
+          summary->touched = t.lor(summary->touched, match);
         if (!summary->copies.contains(&inst)) {
           auto &value = summary->value;
-          Term match = t.land(guard, t.eq(mem.offset(p), summary->target));
           if (summary->written)
             summary->written = t.lor(summary->written, match);
           value = value ? t.ite(match, bits, value) : bits;
@@ -18724,7 +18946,7 @@ private:
   struct Summarising {
     Term index;
     MutableArrayRef<Output> outputs{};
-    Term target{}, value{}, written{};
+    Term target{}, value{}, written{}, touched{};
     SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
     bool address = false; // a store may write an address (mayBeAddress)

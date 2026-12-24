@@ -4581,7 +4581,8 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
   return it != filled.end() ? it->second.second : Ref();
 }
 
-bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
+template <class F>
+bool Terms::allScalarNodes(llvm::ArrayRef<Ref> roots, F accept) const {
   llvm::DenseSet<const void *> seen;
   llvm::SmallVector<Ref, 32> pending(roots.begin(), roots.end());
   while (!pending.empty()) {
@@ -4591,6 +4592,26 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
     const Node *n = node(r);
     if (!n || n->op == Op::Select)
       continue;
+    if (!accept(n))
+      return false;
+    pending.append({n->a, n->b, n->c});
+  }
+  return true;
+}
+
+void Terms::comparisons(llvm::ArrayRef<Ref> roots,
+                        llvm::function_ref<void(Ref, Ref, bool)> visit) const {
+  allScalarNodes(roots, [&](const Node *n) {
+    if (n->op == Op::Slt || n->op == Op::Sle)
+      visit(n->a, n->b, true);
+    if (n->op == Op::Ult || n->op == Op::Ule)
+      visit(n->a, n->b, false);
+    return true;
+  });
+}
+
+bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
+  return allScalarNodes(roots, [&](const Node *n) {
     switch (n->op) {
     case Op::Mul: case Op::UMulO: case Op::SMulO: {
       auto shiftScale = [](const APInt *c) {
@@ -4613,9 +4634,8 @@ bool Terms::linearStep(llvm::ArrayRef<Ref> roots) const {
     default:
       break;
     }
-    pending.append({n->a, n->b, n->c});
-  }
-  return true;
+    return true;
+  });
 }
 
 bool Terms::guardStrides(const Ref &e, bool guard, bool *hasArithmetic) {
@@ -5251,6 +5271,31 @@ int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known know
   }
   std::optional<Range> x = rangeOf(a, known), y = x ? rangeOf(b, known) : std::nullopt;
   return x && y ? settle(x->lo, x->hi, y->lo, y->hi) : -1;
+}
+
+Ref Terms::comparisonEndpoint(Ref condition, bool holds, Ref index) {
+  const Node *n = node(condition);
+  if (!n || (n->a != index && n->b != index))
+    return {};
+  bool left = n->a == index;
+  bool before;
+  switch (n->op) {
+  case Op::Eq:
+    before = !holds;
+    break;
+  case Op::Slt:
+  case Op::Ult:
+  case Op::Sle:
+  case Op::Ule:
+    if (left != holds)
+      return {};
+    before = left == (n->op == Op::Slt || n->op == Op::Ult);
+    break;
+  default:
+    return {};
+  }
+  Ref bound = left ? n->b : n->a;
+  return before ? sub(bound, bv(1, index.width())) : bound;
 }
 
 bool Terms::orderQuery(const Ref &condition) const {

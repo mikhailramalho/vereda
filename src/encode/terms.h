@@ -499,6 +499,10 @@ public:
   // Reads are opaque, as in guardStrides.
   // This selects work order, never proves a term or changes its encoding.
   bool linearStep(llvm::ArrayRef<Ref> roots) const;
+  // Visit ordered scalar comparisons in a DAG, with their signedness.
+  // Reads are opaque, so this does not descend into array histories.
+  void comparisons(llvm::ArrayRef<Ref> roots,
+                   llvm::function_ref<void(Ref, Ref, bool)> visit) const;
 
   // What a path's conditions bound a term of at most 64 bits to: its least
   // and greatest value as an unsigned and as a signed number, and up to
@@ -542,6 +546,9 @@ public:
   // Read a Boolean fact by its term id, as persistent fact maps key it.
   void addOrderFact(OrderRelations &relations, const void *id, bool holds) const;
   bool orderQuery(const Ref &condition) const;
+  // A candidate last index at a comparison boundary. For an excluded
+  // point, try the preceding index. The caller must verify the candidate.
+  Ref comparisonEndpoint(Ref condition, bool holds, Ref index);
   int orderTruth(const OrderRelations &relations, const Ref &condition, Known known = {}) const;
   // The values a term of at most 64 bits may take: lo + stride * i for
   // i = 0, 1, ... up to hi, with no wrap past its width (a strided
@@ -663,6 +670,7 @@ public:
 private:
   Ref disjoin(const Ref &a, const Ref &b, bool symmetricChains);
   struct Node;
+  template <class F> bool allScalarNodes(llvm::ArrayRef<Ref> roots, F accept) const;
   // f(lit, holds) for each implied literal, expanding not, true and, false
   // or and Bool ites whose constant arm forces a side. Other connectives
   // stay opaque literals. At most 128 terms, each sign walked once, nearer

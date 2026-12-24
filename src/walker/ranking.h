@@ -22,6 +22,12 @@ struct RankingAnalysis {
       : dt(dt), li(li), loops(loops), transition(transitionAnalysis(f, dt, li, loops)) {}
 };
 
+// Collect a pure address expression in evaluation order. The caller
+// decides which outside values and loop phis can serve as inputs.
+bool rankAddressOrder(llvm::Loop &loop, llvm::Value *pointer,
+                      llvm::SmallVectorImpl<llvm::Instruction *> &order,
+                      llvm::function_ref<bool(llvm::Value *)> input);
+
 // Proves termination by a structural orbit certificate or checked ranking.
 // Includes every finite inner exit. The client must also prove every child
 // loop independently, even if the outer relation has no backedges.

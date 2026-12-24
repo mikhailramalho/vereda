@@ -444,9 +444,13 @@ public:
   bool canSummariseFields(encode::Term first, uint64_t stride, encode::Term count, unsigned bytes);
   // A seed included in the data formula keeps its original provenance.
   enum class ProvenanceWrites { Stored, PreserveFirst, All };
+  // An identity store changes the provenance even when it leaves the data
+  // intact. A sparse set of such stores supplies its own touch predicate.
+  using Touched = std::function<encode::Term(const encode::Term &)>;
   void summarise(State &st, encode::Term first, uint64_t stride, llvm::Type *ty,
                  encode::Term count, Iteration iteration,
-                 ProvenanceWrites provenance = ProvenanceWrites::Stored, bool address = false);
+                 ProvenanceWrites provenance = ProvenanceWrites::Stored,
+                 Touched touched = {}, bool address = false);
   // Install only the data of a proposed summary, or compare it at an
   // arbitrary offset. Never narrow provenance or initialization flags.
   bool prefixObject(State &st, encode::Term p, unsigned bytes);
