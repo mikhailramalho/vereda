@@ -7332,6 +7332,29 @@ static void renameRustShims(Module &m) {
   }
 }
 
+std::string rustSymbol(StringRef name) {
+  char *raw = llvm::rustDemangle(name.str());
+  std::string symbol = raw ? raw : "";
+  std::free(raw);
+  // Older rustc uses Itanium-style symbols ending in a Rust hash.
+  if (symbol.empty() && name.starts_with("_ZN") && name.size() >= 20 &&
+      name.substr(name.size() - 20, 3) == "17h" && name.ends_with("E") &&
+      name.substr(name.size() - 17, 16).find_first_not_of("0123456789abcdef") == StringRef::npos)
+    symbol = llvm::demangle(name.str());
+  return symbol;
+}
+
+// The formatting code behind a panic would otherwise stay in the module, each
+// of its functions and tables an object an address may name.
+static void dropPanicBodies(Module &m) {
+  SmallPtrSet<const GlobalObject *, 4> aliased; // an alias needs a definition
+  for (const GlobalAlias &alias : m.aliases())
+    aliased.insert(alias.getAliaseeObject());
+  for (Function &f : m)
+    if (!f.isDeclaration() && !aliased.contains(&f) && rustPanic(rustSymbol(f.getName())))
+      f.deleteBody();
+}
+
 bool runsAtLoad(const GlobalValue &g) {
   StringRef s = isa<GlobalObject>(g) ? cast<GlobalObject>(g).getSection() : "";
   return isa<GlobalIFunc>(g) || g.getName() == "llvm.global_ctors" ||
@@ -8578,6 +8601,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         }
       }
     }
+  dropPanicBodies(*module);
   pruneUnreachable(*module, entry);
   checkNonnullArguments(*module, derefCheck);
   if (derefCheck && compiledByClang(*module))

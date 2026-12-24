@@ -38,6 +38,19 @@ inline bool threadByteModel(llvm::StringRef name) {
       .Default(false);
 }
 
+// The name behind a symbol with Rust's mangling, else an empty one.
+std::string rustSymbol(llvm::StringRef name);
+
+// Whether symbol, from rustSymbol, is one of Rust's panic entry points: a call
+// to it fails and ends the path, so its body is never walked.
+inline bool rustPanic(llvm::StringRef symbol) {
+  return symbol.starts_with("core::panicking::panic") ||
+         symbol.starts_with("core::panicking::assert_failed") ||
+         symbol.starts_with("std::panicking::begin_panic") ||
+         symbol.starts_with("std::panicking::rust_panic_with_hook") ||
+         symbol == "std::panicking::panic" || symbol.starts_with("std::panicking::panic::");
+}
+
 // The functions that say what a pointer points to.
 inline bool isPointerQuery(llvm::StringRef name) {
   return name == "__VERIFIER_is_allocated" || name == "__VERIFIER_pointer_object" ||
