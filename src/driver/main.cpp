@@ -739,7 +739,8 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
   for (size_t i = 0; i < state->checks.size(); ++i) {
     const auto &c = state->checks[i];
     open |= c.isUnwinding() && !state->terms.isFalse(c.violated);
-    if (c.property == vereda::checks::Property::NonTermination) {
+    if (c.property == vereda::checks::Property::NonTermination &&
+        !state->terms.isFalse(c.violated)) {
       claims.push_back(c);
       indices.push_back(i);
     }
@@ -4279,6 +4280,7 @@ searchProof:
     // no lazy inner producer ran, so solving it again could only repeat its
     // answer. Lazy producers visit each header once; other changes drop a
     // candidate. Rejection history survives these restarts.
+    vereda::solver::ProofRound proofs(stepHeaders.size() > 1 && depth != 0);
     bool stepsHold, retry;
     do {
       retry = false;

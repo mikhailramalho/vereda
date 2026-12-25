@@ -1,6 +1,7 @@
 // RUN: --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN: incomplete: unsupported: excluded operation in threaded program .*; sequential prefix stopped at execution beyond unsupported call pthread_create$
 // Discard the failed SC encoding's fresh read; a prefix cannot pass the spawn.
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <stdlib.h>
 #include "../concurrency_native.h"
@@ -9,7 +10,7 @@ void *worker(void *a) {
   void *p = malloc(4);
   x = 1;
   free(p);
-  (void)pthread_self();
+  (void)pthread_getconcurrency();
   return 0;
 }
 int main(void) {

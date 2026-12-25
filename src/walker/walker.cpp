@@ -378,14 +378,14 @@ struct RecurrentCandidate {
 };
 
 struct RecurrentState {
-  std::shared_ptr<const RecurrentCandidate> candidates;
+  // The earlier visits, by which parts of their state are constants and by
+  // the values of those. Visits with the same constant parts and other
+  // values differ, so a state with a growing counter finds none to compare.
+  memory::Trie<std::shared_ptr<const RecurrentCandidate>> visits;
   unsigned lastVisit = UINT_MAX;
-  Term saved;
-  SmallVector<Term, 2> phis;
-  SmallVector<Term, 8> memory;
   // Pointer-valued reads carry provenance in addition to the raw bytes.
   SmallVector<Term, 2> slots;
-  bool incomplete = false;
+  bool planned = false, incomplete = false;
   SmallVector<Term, 8> addresses;
 };
 
@@ -979,6 +979,11 @@ public:
 
   static bool mutexType(Type *ty) { return ir::namedSyncType(ty, "pthread_mutex_t"); }
 
+  // pthread_once_t, or C11's once_flag, a structure around the same int.
+  static bool onceType(Type *ty) {
+    return ty->isIntegerTy(32) || ir::namedSyncType(ty, "__once_flag");
+  }
+
   static bool syncStorageType(Type *ty) {
     return ir::namedSyncType(ty, "pthread_mutex_t") ||
            ir::namedSyncType(ty, "pthread_mutexattr_t") ||
@@ -1105,7 +1110,7 @@ public:
         Term base = mem.globalIfAny(&g);
         if (base && mem.object(base) == mem.object(p) && g.hasInitializer() &&
             !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() &&
-            !ir::namedSyncType(g.getValueType(), family))
+            (!ir::namedSyncType(g.getValueType(), family) || ir::c11SyncType(g.getValueType())))
           bytes = syncExtent(g.getValueType(), offset->getZExtValue(), family);
       }
       for (auto [address, size] : stackConditions)
@@ -1120,7 +1125,8 @@ public:
       if (!offset->isZero())
         throw Unsupported("uninitialized synchronization field");
       Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
-      if (!type || (once ? !type->isIntegerTy(32) : !syncObjectType(type, family, global, local)) ||
+      if (!type || (global && ir::c11SyncType(type)) ||
+          (once ? !onceType(type) : !syncObjectType(type, family, global, local)) ||
           (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
                       global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
           (!global && (!privateAddress(p) || (!init && !once))))
@@ -1128,7 +1134,7 @@ public:
       uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
       if (!threadProves(guard, mem.readable(st, p, bytes)))
         throw Unsupported("synchronization storage is not live");
-      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
+      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, Type::getInt32Ty(c.getContext())), t.bv(0, 32))))
         throw Unsupported("once control needs PTHREAD_ONCE_INIT");
       for (const auto &event : events.events)
         if (event.object == p)
@@ -1819,11 +1825,11 @@ public:
         add(mem.ptr(object.object, t.bv(0, mem.pointerBits())));
     auto eligible = [&](Value *value, Type *type) {
       if (!once) return ir::namedSyncType(type, family);
-      if (!type->isIntegerTy(32)) return false;
+      if (!onceType(type)) return false;
       const auto *named = namedObject(value);
       const DIType *debug = named ? named->type : nullptr;
       while (debug) {
-        if (debug->getName() == "pthread_once_t") return true;
+        if (debug->getName() == "pthread_once_t" || debug->getName() == "once_flag") return true;
         auto *derived = dyn_cast<DIDerivedType>(debug);
         if (!derived) break;
         debug = derived->getBaseType();
@@ -2878,6 +2884,14 @@ public:
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
     }
+    if (name == "pthread_self") {
+      if (!c.arg_empty() || !c.getType()->isIntegerTy(mem.pointerBits()))
+        throw Unsupported("invalid pthread_self signature");
+      // The number its create stored. No create stores main's.
+      enc.bind(&c, t.bv(trace.thread ? trace.thread : uint64_t(-1), mem.pointerBits()));
+      if (!is_contained(selfHandles, &c)) selfHandles.push_back(&c);
+      return guard;
+    }
     if (name == "pthread_detach") {
       if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isIntegerTy(mem.pointerBits()))
         throw Unsupported("invalid pthread_detach signature");
@@ -2966,8 +2980,53 @@ public:
         // the same struct or table can still contain ordinary numeric data.
         continue;
       }
+      // Two handles may be compared; checkHandleComparisons looks at both.
+      if (const auto *cmp = dyn_cast<ICmpInst>(user); cmp && cmp->isEquality()) {
+        handleComparisons.insert(cmp);
+        continue;
+      }
       throw Unsupported("pthread handle observed numerically");
     }
+  }
+
+  // Private bytes written whole, without loads and stores to audit. A fill
+  // with a nonzero byte has no source.
+  struct ThreadCopy { Term to, from; uint64_t bytes; };
+
+  // The cell that a whole copy pairs with this handle cell: the one written if
+  // the cell is read, the one read if it is written. Null if the copy leaves
+  // the cell alone.
+  Term copiedCell(const ThreadCopy &copy, Term cell, bool read) {
+    Term here = read ? copy.from : copy.to, there = read ? copy.to : copy.from;
+    if (!here || mem.object(here) != mem.object(cell)) return {};
+    const APInt *start = t.constant(mem.offset(here)), *at = t.constant(mem.offset(cell));
+    if (!start || !at || (there && !t.constant(mem.offset(there))))
+      throw Unsupported("pthread handle copied at an unknown offset");
+    uint64_t s = start->getLimitedValue(), a = at->getLimitedValue();
+    if (a >= s + copy.bytes || s >= a + mem.pointerBits() / 8) return {};
+    if (!there) throw Unsupported("pthread handle overwritten numerically");
+    return mem.advance(there, t.sub(mem.offset(cell), mem.offset(here)));
+  }
+
+  // Handles are numbered by create, so two of them are equal only if they name
+  // the same thread. The other operand must be a handle as well, since the
+  // program cannot know these numbers. The C library may also give a new thread
+  // the handle of one that has ended and been joined or detached.
+  void checkHandleComparisons(const SmallPtrSetImpl<const Value *> &handles) {
+    if (handleComparisons.empty()) return;
+    for (const ICmpInst *cmp : handleComparisons)
+      if (!handles.contains(cmp->getOperand(0)) || !handles.contains(cmp->getOperand(1)))
+        throw Unsupported("pthread handle compared with a number");
+    for (const auto &op : lifecycle)
+      for (size_t i = 0; i < workers.size(); ++i) {
+        // The thread's own handle is not free before its create, nor is any
+        // handle freed by a later call of the thread that creates.
+        bool own = t.isTrue(t.eq(op.handle, t.bv(i + 1, op.handle.width())));
+        bool later = events.events[op.event].thread == workers[i].parent &&
+                     op.event > workers[i].create;
+        if (!own && !later)
+          throw Unsupported("compared pthread handles may be reused");
+      }
   }
 
   void processExit(Term guard, const memory::State &st, bool normal = true) {
@@ -3694,6 +3753,7 @@ public:
       frees.append(t, mem.object(f.pointer));
     resolveThreadMemory(frees);
     SmallPtrSet<const Value *, 32> seen;
+    for (const CallBase *self : selfHandles) auditHandle(self, seen);
     bool changed;
     do {
       changed = false;
@@ -3710,6 +3770,13 @@ public:
           auditHandle(load, seen);
           changed = true;
         }
+      for (const ThreadCopy &copy : threadCopies)
+        for (size_t i = 0; i < threadHandles.size(); ++i)
+          if (Term cell = copiedCell(copy, threadHandles[i], true);
+              cell && !is_contained(threadHandles, cell)) {
+            threadHandles.push_back(cell);
+            changed = true;
+          }
     } while (changed);
     for (Term handle : threadHandles) {
       bool storage = any_of(threadLocals, [&](auto local) { return local.second == mem.object(handle); });
@@ -3731,6 +3798,7 @@ public:
         synchronizationInvalid.push_back(t.land(access.guard, t.lnot(initialized)));
       }
     }
+    checkHandleComparisons(seen);
     auto handleValue = [&](const Value *value) {
       const auto *constant = dyn_cast<ConstantInt>(value);
       return seen.contains(value) || (constant && constant->isZero());
@@ -3808,8 +3876,18 @@ public:
         if (!t.isTrue(zero)) handleInvalid.push_back(t.lnot(zero));
       }
     };
-    for (auto [load, address] : threadLoads)
-      if (seen.contains(load)) auditCell(load, address);
+    SmallVector<std::pair<const LoadInst *, Term>, 8> handleLoads;
+    for (auto entry : threadLoads)
+      if (seen.contains(entry.first)) handleLoads.push_back(entry);
+    for (size_t i = 0; i < handleLoads.size(); ++i) {
+      auto [load, address] = handleLoads[i];
+      auditCell(load, address);
+      // Bytes that a whole copy put there come under the same rules.
+      for (const ThreadCopy &copy : threadCopies)
+        if (Term from = copiedCell(copy, address, false))
+          if (std::pair entry{load, from}; !is_contained(handleLoads, entry))
+            handleLoads.push_back(entry);
+    }
 
     // A pointer read from shared memory is decoded symbolically. For a
     // direct lifecycle use, require each read to select an audited global
@@ -6763,9 +6841,13 @@ private:
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
       recurrentAudit = recurrentFunction(*stack.front(), audited) &&
-                       ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
+                       ir::recurrentMemory(
+                           *stack.front(), audited, true, recurrentPlan,
+                           stack.front()->hasFnAttribute("vereda.recurrent.registers"));
       if (!*recurrentAudit)
         ir::reportRecurrentRefusal("prepared program");
+      else
+        recurrentDeciding = ir::recurrentDeciding(audited, recurrentPlan);
     }
     if (!*recurrentAudit && opts.checkedLassoIncomplete)
       *opts.checkedLassoIncomplete = true;
@@ -6773,6 +6855,7 @@ private:
   }
   std::optional<bool> recurrentAudit;
   ir::RecurrentMemory recurrentPlan;
+  DenseSet<const Value *> recurrentDeciding;
 
   // All reachable functions must have exact integer operations, closed
   // memory and no recursion (audited[g] is false while g is being audited).
@@ -7351,15 +7434,14 @@ private:
     if (!equalities && opts.property == Property::Termination &&
         stack.front()->hasFnAttribute("vereda.recurrent.registers"))
       recurrentSet(l, reached, phis);
-    if (state.phis.empty())
-      state.phis = phis;
     // Replay only depends on what a step can read. Simple-path pruning
     // additionally needs writes visible to a later exit, even if the loop
     // never reads them. There is one byte union for the entire call tree.
-    if (!state.saved && !state.incomplete) {
+    if (!state.planned) {
       DenseSet<std::pair<const Value *, uint64_t>> seen;
       for (const Instruction *access : analysis::headerAccesses(*l)) {
-        if (!equalities && isa<StoreInst>(access))
+        // Nor does a cycle depend on a read that decides nothing in it.
+        if (!equalities && !recurrentDeciding.contains(access))
           continue;
         auto it = recurrentPlan.find(access);
         if (it == recurrentPlan.end()) {
@@ -7396,7 +7478,7 @@ private:
         if (state.incomplete)
           break;
       }
-      state.saved = t.boolean(false);
+      state.planned = true;
     }
     if (state.incomplete) {
       if (opts.checkedLassoIncomplete)
@@ -7413,44 +7495,68 @@ private:
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
-    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
-      for (auto old = state.candidates; old; old = old->previous) {
-        Term repeats = t.boolean(true);
-        for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
-        for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
-        if (!t.isFalse(repeats)) {
-          repeats = t.land(repeats, t.land(reached, old->reached));
+    uint64_t fixed = 0, values = 0;
+    bool constant = true;
+    auto part = [&](Term x) {
+      const APInt *c = t.constant(x);
+      constant &= c != nullptr;
+      fixed = hash_combine(fixed, c != nullptr);
+      if (c)
+        values = hash_combine(values, *c);
+    };
+    for_each(phis, part);
+    for_each(bytes, part);
+    auto *found = state.visits.find({fixed, values});
+    std::shared_ptr<const RecurrentCandidate> old = found ? *found : nullptr;
+    // Calls f with the condition on which each earlier visit has this state.
+    auto compare = [&](function_ref<void(Term)> f) {
+      auto visit = [&](const RecurrentCandidate *old) {
+        for (; old; old = old->previous.get()) {
+          Term repeats = t.land(reached, old->reached);
+          for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
+            repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
+          for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
+            repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
           if (!t.isFalse(repeats))
-            (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
+            f(repeats);
         }
-      }
-      state.candidates = std::make_shared<RecurrentCandidate>(
-          RecurrentCandidate{reached, phis, bytes, state.candidates});
+      };
+      state.visits.forObjects([&](uint64_t other) {
+        if (other != fixed)
+          state.visits.forObject(other, [&](auto, const auto &old) { visit(old.get()); });
+      });
+      visit(old.get());
+    };
+    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
+      compare([&](Term repeats) {
+        (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
+      });
+      state.visits.set({fixed, values}, std::make_shared<RecurrentCandidate>(
+          RecurrentCandidate{reached, phis, bytes, old}));
       return;
     }
-    if (state.memory.empty())
-      state.memory = bytes;
-    assert(state.memory.size() == bytes.size());
-    Term repeats = t.land(reached, state.saved);
-    for (unsigned i = 0; i < phis.size(); ++i)
-      repeats = t.land(repeats, t.eq(phis[i], state.phis[i]));
-    for (unsigned i = 0; i < bytes.size(); ++i)
-      repeats = t.land(repeats, t.eq(bytes[i], state.memory[i]));
+    Term repeats = t.boolean(false);
+    compare([&](Term one) { repeats = t.lor(repeats, one); });
     // The saved state belongs to a strictly earlier visit. Independent
     // nondet calls are existential choices: repeat the finite sequence of
     // choices on this cycle forever. No fairness restriction is assumed.
     static const char recurrentClaim = 0;
     claim(checks::Property::NonTermination, loopLocation(l),
           "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
-    Term save = t.land(t.land(reached, t.lnot(state.saved)),
-                       enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
+    // One saved visit for each group. Which one is a choice, unless all of
+    // the group's visits have the same constant state.
+    auto next = std::make_shared<RecurrentCandidate>(RecurrentCandidate{
+        old ? old->reached : t.boolean(false), old ? old->phis : phis,
+        old ? old->memory : bytes, nullptr});
+    Term save = t.land(reached, t.lnot(next->reached));
+    if (!constant)
+      save = t.land(save, enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
     for (unsigned i = 0; i < phis.size(); ++i)
-      state.phis[i] = t.ite(save, phis[i], state.phis[i]);
+      next->phis[i] = t.ite(save, phis[i], next->phis[i]);
     for (unsigned i = 0; i < bytes.size(); ++i)
-      state.memory[i] = t.ite(save, bytes[i], state.memory[i]);
-    state.saved = t.lor(state.saved, save);
+      next->memory[i] = t.ite(save, bytes[i], next->memory[i]);
+    next->reached = t.lor(next->reached, save);
+    state.visits.set({fixed, values}, next);
   }
 
   // Collect every descendant, including those in direct callees. Checked
@@ -11768,7 +11874,7 @@ private:
       // Protect opaque bytes even when a raw read precedes the first call
       // in the arbitrary iteration.
       for (const GlobalVariable &g : l->getHeader()->getModule()->globals())
-        if (ir::globalMutex(g, "pthread_mutex_t") ||
+        if (ir::c11SyncType(g.getValueType()) || ir::globalMutex(g, "pthread_mutex_t") ||
             ir::globalMutex(g, "pthread_mutexattr_t") ||
             ir::globalMutex(g, "pthread_cond_t"))
           abstractSyncObjects.push_back(mem.object(mem.global(&g)));
@@ -14816,6 +14922,14 @@ private:
         enc.bind(&c, enc.fresh(c.getType(), "abstract_sync_result"));
       return guard;
     }
+    if (!threads && callee->isDeclaration() && name == "pthread_self" && c.arg_empty() &&
+        c.getType()->isIntegerTy(mem.pointerBits())) {
+      // The one thread has one identity, which glibc's handles make nonzero.
+      Term self = t.symbol("pthread_self", s.mkBVSort(mem.pointerBits()));
+      t.addConstraint(t.lnot(t.eq(self, t.bv(0, mem.pointerBits()))));
+      enc.bind(&c, self);
+      return guard;
+    }
     if ((threads || mutexOnly) && library && name == "__vereda_mutex_init")
       return mutexCall(c, "pthread_mutex_init", guard, st);
     if (mutexOnly && callee->isDeclaration() &&
@@ -15009,8 +15123,12 @@ private:
           if (source && len && privateAddress(dst) &&
               !mutexStorage(c.getArgOperand(0), dst) &&
               threadProves(guard, mem.readable(st, dst, *len)) &&
-              memoryFunction(c, transfer, guard, st))
+              memoryFunction(c, transfer, guard, st)) {
+            Term from = copy ? enc.value(c.getArgOperand(1)) : Term();
+            if (*len && (copy || !t.isTrue(t.eq(enc.value(c.getArgOperand(1)), t.bv(0, 32)))))
+              threadCopies.push_back({dst, from, *len});
             return guard;
+          }
         }
         // Walk all remaining transfers byte by byte so shared accesses
         // keep their SC events, provenance and race checks.
@@ -20137,6 +20255,9 @@ private:
   struct ProcessExit { size_t event; bool normal; };
   std::vector<ProcessExit> processExits;
   SmallVector<Term, 4> threadHandles;
+  SmallVector<const CallBase *, 2> selfHandles;
+  SmallPtrSet<const ICmpInst *, 4> handleComparisons;
+  SmallVector<ThreadCopy, 4> threadCopies;
   DenseMap<const void *, Term> pointerStores;
   DenseMap<const void *, std::pair<Term, Term>> pointerLoads;
   SmallVector<std::pair<const LoadInst *, Term>, 8> threadLoads;

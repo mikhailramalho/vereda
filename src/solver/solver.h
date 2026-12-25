@@ -7,8 +7,26 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Support/Error.h>
 #include <string>
+#include <unordered_set>
 
 namespace vereda::solver {
+
+// Reuse individual UNSAT answers within a single induction bound. No solver
+// handles or model data escape a step, even when the steps use different solvers.
+class ProofRound {
+  ProofRound *previous;
+  std::unordered_set<std::string> proved;
+  size_t reused = 0;
+public:
+  explicit ProofRound(bool enabled);
+  ~ProofRound();
+  ProofRound(const ProofRound &) = delete;
+  ProofRound &operator=(const ProofRound &) = delete;
+  size_t hits() const { return reused; }
+  bool lookup(const std::string &key);
+  void remember(std::string key);
+  void discard();
+};
 
 // Whether this build provides the requested backend, without creating it.
 bool available(camada::SolverKind kind);
