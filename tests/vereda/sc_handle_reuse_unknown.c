@@ -2,6 +2,7 @@
 // EXPECT: ^VERIFICATION UNKNOWN
 // The C library gives the second thread the handle of the first, which has been
 // joined. Natively this reaches the error.
+// NATIVE: UNDEFINED, the handle is used after its thread's lifetime
 #include <pthread.h>
 #ifdef VEREDA_NATIVE
 #include <stdlib.h>
