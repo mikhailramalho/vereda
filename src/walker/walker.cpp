@@ -3374,7 +3374,7 @@ public:
       }
       Term offset = mem.offset(access.pointer);
       bool aligned = std::has_single_bit(access.bytes) &&
-                     (access.bytes == 1 || t.zeros(offset) >= unsigned(std::countr_zero(access.bytes)));
+                     (access.bytes == 1 || t.knownBits(offset).countMinTrailingZeros() >= unsigned(std::countr_zero(access.bytes)));
       info.push_back({mem.object(access.pointer), offset, start, aligned});
       widest = std::max(widest, access.bytes);
     }
@@ -5127,9 +5127,7 @@ private:
         }
         const User *next = *at->user_begin();
         if (auto *owner = dyn_cast<GlobalVariable>(next);
-            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
-            owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
-            owner->use_empty())
+            owner && isa<ConstantArray>(at) && ir::compilerRetentionList(*owner))
           return false;
         at = next;
       }
@@ -8242,13 +8240,21 @@ private:
   // This is an ordinary candidate obligation, like writtenPrefix. Ghost
   // arithmetic is exact for stores to a contiguous whole-element prefix;
   // it never asserts a relation between arbitrary memory and a scalar.
-  BackedgeCheck predicateCount(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre) {
+  BackedgeCheck predicateCount(const Frame &frame, FunctionInfo &fi, Loop *l,
+                               SmallVectorImpl<Arrival> &entry, Arrival &pre) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck || threads) return {};
     auto &list = opts.candidates->list;
+    if (entry.empty()) return {};
+    Term element, weight;
     auto it = find_if(list, [&](const auto &c) {
-      return c.header == l->getHeader() && c.predicateCounter;
+      if (c.header != l->getHeader() || !c.predicateCounter) return false;
+      auto *ty = cast<StoreInst>(c.prefixStore)->getValueOperand()->getType();
+      element = t.symbol("ghost.element#" + std::to_string(ty->getIntegerBitWidth()),
+                         s.mkBVSort(ty->getIntegerBitWidth()));
+      weight = foldWeight(*c.predicateFold, element);
+      return bool(weight);
     });
-    if (it == list.end() || entry.empty()) return {};
+    if (it == list.end()) return {};
     const auto &c = *it;
     auto *store = cast<StoreInst>(c.prefixStore);
     auto *gep = cast<GetElementPtrInst>(store->getPointerOperand());
@@ -8270,9 +8276,19 @@ private:
     auto end = [=, this](Term i) {
       return t.mul(enc.resize(i, bits, false), t.bv(bytes, bits));
     };
+    // The index counts the visits to the header, so it never passes the
+    // trip count. At the exit it then equals the count.
+    ScalarEvolution &se = loopsFor(fi, *l->getHeader()->getParent()).scev();
+    bindInputs(fi, l, se);
+    const SCEV *count = se.getExitCount(l, l->getHeader());
+    Term trips = isa<SCEVCouldNotCompute>(count) ? Term() : evaluate(frame, fi, count, l, {});
     auto range = [=, this](Term i) {
-      return t.ule(enc.resize(i, bits, false),
-                   t.bv(APInt::getMaxValue(bits).udiv(APInt(bits, bytes))));
+      Term fits = t.ule(enc.resize(i, bits, false),
+                        t.bv(APInt::getMaxValue(bits).udiv(APInt(bits, bytes))));
+      if (!trips)
+        return fits;
+      unsigned w = std::max(iw, trips.width());
+      return t.land(fits, t.ule(enc.resize(i, w, false), enc.resize(trips, w, false)));
     };
     std::vector<uint64_t> owners;
     for (BasicBlock *bb : l->blocks())
@@ -8305,7 +8321,8 @@ private:
     };
     claim(entryBad);
     memory::State::PredicateCount g{c.id, base, end(pre.phiValues[ip]),
-                                  pre.phiValues[cp], t.boolean(true), ty, owners};
+                                  pre.phiValues[cp], t.boolean(true), ty, owners,
+                                  element, weight};
     g.refresh(pre.mem);
     pre.mem.predicateCounts.push_back(std::move(g));
     pre.guard = t.land(pre.guard, range(pre.phiValues[ip]));
@@ -8366,7 +8383,7 @@ private:
         }
       frame.arrivals[header].push_back({guard, pre, st, common(arrivals)});
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
-      if (auto count = predicateCount(l, arrivals, frame.arrivals[header].front())) {
+      if (auto count = predicateCount(frame, fi, l, arrivals, frame.arrivals[header].front())) {
         auto old = std::move(prefix);
         prefix = [old, count](auto &back) { if (old) old(back); count(back); };
       }
@@ -8974,7 +8991,7 @@ private:
           checkingInduction = true;
           assumingIteration = false;
         }
-        if (summarise(frame, fi, l, start)) {
+        if (summarise(frame, fi, l, start, selected)) {
           uncheckedCandidates(l);
           return;
         }
@@ -9078,7 +9095,7 @@ private:
         !headerIndices(header).empty();
     bool deferredNondetSummary = false;
     if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
-        summarise(frame, fi, l, start, &deferredNondetSummary)) {
+        summarise(frame, fi, l, start, /*selected=*/false, &deferredNondetSummary)) {
       uncheckedCandidates(l);
       return;
     }
@@ -10488,12 +10505,146 @@ private:
   // is a constant.
   static constexpr uint64_t UnrolledChecks = analysis::Summary::UnrolledChecks;
 
-  // A symbolic finite modular fold of a deterministic sequence. Equal
-  // DAGs at the same arbitrary index describe equal sequences. The fresh
-  // total is an overapproximation, used only by the safety induction step;
-  // it must never produce a reachable counterexample in the base walk.
-  Term foldTotal(Frame &frame, FunctionInfo &fi, Loop *l,
-                 const analysis::Summary &sum, memory::State state, Term trips) {
+  // The value phi takes after an iteration of its loop, from the header
+  // values bound in enc, with loads answered by read. The body has no inner
+  // loop, and its branches become choices. One that can leave the loop is
+  // taken to stay, as every completed iteration does. Null when a value
+  // needs anything but integer operations and loads.
+  Term latchValue(FunctionInfo &fi, const PHINode &phi, function_ref<Term(LoadInst &)> read) {
+    BasicBlock *header = const_cast<BasicBlock *>(phi.getParent());
+    Loop *l = fi.li.getLoopFor(header);
+    DenseMap<BasicBlock *, Term> reached{{header, t.boolean(true)}};
+    SmallPtrSet<const Value *, 16> done;
+    std::function<bool(Value *)> build;
+    std::function<Term(BasicBlock *, BasicBlock *)> edge = [&](BasicBlock *from,
+                                                              BasicBlock *to) -> Term {
+      Term &known = reached[from];
+      if (!known) {
+        Term any = t.boolean(false);
+        for (BasicBlock *pred : predecessors(from)) {
+          Term in = edge(pred, from);
+          if (!in)
+            return {};
+          any = t.lor(any, in);
+        }
+        reached[from] = any;
+      }
+      Term here = reached[from];
+      if (isa<UncondBrInst>(from->getTerminator()))
+        return here;
+      auto *br = dyn_cast<CondBrInst>(from->getTerminator());
+      if (!br)
+        return {};
+      BasicBlock *yes = br->getSuccessor(0), *no = br->getSuccessor(1);
+      if (yes == no || !l->contains(yes) || !l->contains(no))
+        return here;
+      if (!build(br->getCondition()))
+        return {};
+      Term c = enc.value(br->getCondition());
+      return t.land(here, to == yes ? c : t.lnot(c));
+    };
+    build = [&](Value *v) -> bool {
+      if (isa<UndefValue, PoisonValue>(v))
+        return false;
+      auto *i = dyn_cast<Instruction>(v);
+      if (!i || !l->contains(i) || (isa<PHINode>(i) && i->getParent() == header))
+        return isa<Constant>(v) || enc.bound(v);
+      if (!done.insert(v).second)
+        return bool(enc.bound(v));
+      if (auto *join = dyn_cast<PHINode>(i)) {
+        Term value;
+        for (auto [in, from] : zip(join->incoming_values(), join->blocks())) {
+          Term taken = edge(from, join->getParent());
+          if (!taken || !build(in))
+            return false;
+          value = value ? t.ite(taken, enc.value(in), value) : enc.value(in);
+        }
+        enc.bind(i, value);
+        return true;
+      }
+      auto *result = dyn_cast<ExtractValueInst>(i);
+      auto *checked = result && result->getIndices()[0] == 0
+                          ? dyn_cast<WithOverflowInst>(result->getAggregateOperand())
+                          : nullptr;
+      if (!checked && !isa<BinaryOperator, CastInst, ICmpInst, SelectInst, GetElementPtrInst,
+                           LoadInst>(i))
+        return false;
+      for (Value *op : checked ? checked->args() : i->operands())
+        if (!build(op))
+          return false;
+      if (checked) {
+        Term x = enc.value(checked->getLHS()), y = enc.value(checked->getRHS());
+        auto op = checked->getBinaryOp();
+        enc.bind(i, op == Instruction::Add   ? t.add(x, y)
+                    : op == Instruction::Sub ? t.sub(x, y)
+                                             : t.mul(x, y));
+      } else if (auto *load = dyn_cast<LoadInst>(i)) {
+        Term value = read(*load);
+        if (!value)
+          return false;
+        enc.bind(load, value);
+      } else {
+        enc.encode(*i);
+      }
+      return true;
+    };
+    Value *next = phi.getIncomingValueForBlock(l->getLoopLatch());
+    return build(next) ? enc.value(next) : Term();
+  }
+
+  // What an iteration adds to the accumulator phi, modulo its width. Null
+  // unless that amount is the same for every value of the accumulator.
+  Term foldStep(FunctionInfo &fi, const PHINode &phi, function_ref<Term(LoadInst &)> read) {
+    unsigned w = phi.getType()->getIntegerBitWidth();
+    Term before = t.symbol("fold.before#" + std::to_string(w), s.mkBVSort(w));
+    enc.bind(&phi, before);
+    Term after = latchValue(fi, phi, read);
+    if (!after || !after.isBV())
+      return {};
+    Term step = t.substitute(after, before, t.bv(0, w));
+    return unreachable(t.lnot(t.eq(after, t.add(before, step)))) ? step : Term();
+  }
+
+  // The step of the accumulator phi as a term over the element its loop
+  // reads. Any term gives an exact ghost sum, so what this one means to the
+  // reader is left to foldTotal, which compares it with the reader's step.
+  Term foldWeight(const PHINode &phi, Term element) {
+    auto mark = enc.markBindings();
+    auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
+    llvm::scope_exit restore([&] {
+      enc.restoreBindings(mark);
+      enc.facts = std::move(saved);
+    });
+    for (const PHINode &other : phi.getParent()->phis()) {
+      if (!other.getType()->isIntegerTy() || other.getType()->isIntegerTy(1))
+        return {};
+      unsigned w = other.getType()->getIntegerBitWidth();
+      enc.bind(&other, t.symbol("ghost.header#" + std::to_string(w), s.mkBVSort(w)));
+    }
+    Term step = foldStep(info(*const_cast<Function *>(phi.getFunction())), phi,
+                         [&](LoadInst &load) {
+                           return load.getType()->isIntegerTy(element.width()) ? element : Term();
+                         });
+    if (!step || t.substitute(step, element, t.bv(0, element.width())) == step)
+      return {};
+    return step;
+  }
+
+  // What iteration k of a fold adds, and what all of them add, modulo the
+  // accumulator's width.
+  struct FoldSum {
+    Term step, total;
+  };
+
+  // The final sum of a fold. A ghost sum the array's writer kept is exact
+  // when it covers the same elements of the same memory version with the
+  // same step. Otherwise folds are only related to each other, by comparing
+  // their steps at one arbitrary index, and the fresh total is an
+  // overapproximation, used only by the safety induction step; it must
+  // never produce a reachable counterexample in the base walk.
+  std::optional<FoldSum> foldTotal(Frame &frame, FunctionInfo &fi, Loop *l,
+                                   const analysis::Summary &sum, memory::State state,
+                                   Term trips, Term k, Term guard, bool selected) {
     auto mark = enc.markBindings();
     auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
     llvm::scope_exit restore([&] {
@@ -10511,75 +10662,68 @@ private:
         return {};
       enc.bind(&phi, value);
     }
-    SmallPtrSet<const Value *, 16> done;
-    auto build = [&](auto &self, Value *v) -> bool {
-      if (isa<UndefValue, PoisonValue>(v) || v == sum.fold)
-        return false;
-      auto *i = dyn_cast<Instruction>(v);
-      if (!i || !l->contains(i) || isa<PHINode>(i))
-        return true;
-      if (!done.insert(v).second)
-        return true;
-      if (!isa<BinaryOperator, CastInst, ICmpInst, SelectInst, GetElementPtrInst, LoadInst>(i))
-        return false;
-      for (Value *op : i->operands())
-        if (!self(self, op))
-          return false;
-      if (auto *load = dyn_cast<LoadInst>(i))
-        enc.bind(load, mem.load(state, enc.value(load->getPointerOperand()), load->getType()));
-      else
-        enc.encode(*i);
-      return true;
+    auto read = [&](LoadInst &load) {
+      return mem.load(state, enc.value(load.getPointerOperand()), load.getType());
     };
-    if (!build(build, sum.addend))
+    Term element = foldStep(fi, *sum.fold, read);
+    if (!element)
       return {};
-    Term element = enc.value(sum.addend);
-    if (!element.isBV())
-      return {};
-    Term total;
-    for (const auto &fold : folds)
-      if (fold.element == element && fold.trips == trips) {
-        total = fold.total;
-        break;
+    FoldSum result{t.substitute(element, index, k), {}};
+    unsigned bits = mem.pointerBits();
+    if (trips.width() <= bits)
+      for (const auto &g : state.predicateCounts) {
+        if (!g.matches(state) || g.count.width() != element.width())
+          continue;
+        unsigned bytes = mem.layout().getTypeStoreSize(g.type);
+        auto offset = [&](Term n) { return t.mul(enc.resize(n, bits, false), t.bv(bytes, bits)); };
+        auto summed = state;
+        Term value = mem.load(summed, mem.advance(g.base, offset(index)), g.type);
+        Term same = t.eq(element, t.substitute(g.weight, g.element, value));
+        Term fits = t.ule(enc.resize(trips, bits, false),
+                          t.bv(APInt::getMaxValue(bits).udiv(APInt(bits, bytes))));
+        Term valid = t.land(fits, t.land(g.valid, t.eq(g.end, offset(trips))));
+        if (unreachable(t.land(guard, t.lnot(valid))) &&
+            unreachable(t.land(t.land(guard, t.ult(index, trips)), t.lnot(same)))) {
+          result.total = g.count;
+          return result;
+        }
       }
+    // Only the loop's exit can use a total that is not known.
+    if (sum.observed)
+      return {};
+    // Two folds over the same indices whose steps always agree, or always
+    // cancel, have the same total or opposite ones.
+    Term total, zero = t.bv(0, element.width());
+    auto always = [&](Term same) {
+      return unreachable(t.land(t.ult(index, trips), t.lnot(same)));
+    };
+    for (const auto &fold : folds) {
+      if (fold.trips != trips || fold.total.width() != element.width())
+        continue;
+      if (always(t.eq(fold.element, element)))
+        total = fold.total;
+      else if (always(t.eq(t.add(fold.element, element), zero)))
+        total = t.sub(zero, fold.total);
+      else
+        continue;
+      break;
+    }
     if (!total) {
+      // A prefix can name an unknown sum so that a later fold can share
+      // or cancel it. At the step under proof, a fresh sum would discard
+      // the header invariants without supplying a relation at the exit.
+      // Keep the ordinary transition unless checked arithmetic supplies
+      // bounds on the partial and final sums below.
+      if (selected && !sum.checked)
+        return {};
       total = enc.fresh(sum.fold->getType(), "fold.total");
       folds.push_back({element, trips, total});
     }
-    return t.ite(t.eq(trips, t.bv(0, trips.width())), t.bv(0, element.width()), total);
+    result.total = t.ite(t.eq(trips, t.bv(0, trips.width())), zero, total);
+    return result;
   }
 
-  // The finite zero count is exact when its domain fits the count width.
-  // A certificate is usable only on the same immutable memory version and
-  // complete byte domain. Refusing an unproved side condition loses a fold.
-  Term predicateTotal(Frame &frame, FunctionInfo &fi, Loop *l,
-                      const analysis::Summary &sum, memory::State &state,
-                      Term trips, Term guard) {
-    auto *gep = cast<GetElementPtrInst>(sum.predicateLoad->getPointerOperand());
-    Term base = enc.value(gep->getPointerOperand());
-    unsigned w = sum.fold->getType()->getIntegerBitWidth(), bits = mem.pointerBits();
-    unsigned bytes = mem.layout().getTypeStoreSize(sum.predicateLoad->getType());
-    Value *index = gep->getOperand(1);
-    if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
-    unsigned iw = index->getType()->getIntegerBitWidth();
-    if (trips.width() > bits || iw > bits || w < 8) return {};
-    Term n = enc.resize(trips, bits, false);
-    APInt max = APInt::getMaxValue(bits).udiv(APInt(bits, bytes));
-    if (w < bits) max = APIntOps::umin(max, APInt::getMaxValue(w).zext(bits));
-    // GEP sign-extends narrow indices. Below this bound both signed and
-    // unsigned extensions implement the same checked prefix mapping.
-    max = APIntOps::umin(max, APInt::getSignedMaxValue(iw).zextOrTrunc(bits));
-    if (!unreachable(t.land(guard, t.ugt(n, t.bv(max))))) return {};
-    for (const auto &g : state.predicateCounts) {
-      if (!g.matches(state) || g.base != base || g.type != sum.predicateLoad->getType() ||
-          g.count.width() != w) continue;
-      Term valid = t.land(g.valid, t.eq(g.end, t.mul(n, t.bv(bytes, bits))));
-      if (unreachable(t.land(guard, t.lnot(valid)))) return g.count;
-    }
-    return {};
-  }
-
-  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin,
+  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin, bool selected,
                  bool *deferredNondet = nullptr) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
@@ -10599,7 +10743,11 @@ private:
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
       return false;
-    if (sum.bounded && (!opts.boundedReduction || begin || opts.induction))
+    // One accumulator can be both: a sum in the step, a bounded reduction
+    // in the base.
+    const bool fold = sum.fold && (opts.induction || !sum.bounded);
+    const bool bounded = sum.bounded && !fold;
+    if (bounded && (!opts.boundedReduction || begin || opts.induction))
       return false;
     // A preceding writer needs one frame proof per step. Inside the
     // selected loop each visit would need a fresh proof under its guard.
@@ -10608,11 +10756,11 @@ private:
                            (opts.induction && innerInvocation(l))))
       return false;
     // Abstract totals are proof hypotheses, never base-case executions.
-    if (sum.fold && (!opts.induction || begin ||
-                     (opts.property != Property::UnreachCall &&
-                      opts.property != Property::NoOverflow)))
+    if (fold && (!opts.induction || begin ||
+                 (opts.property != Property::UnreachCall &&
+                  opts.property != Property::NoOverflow)))
       return false;
-    if (!opts.summarise && !sum.fold)
+    if (!opts.summarise && !fold)
       return false;
     // A call resumes loop() at every back edge. Try the dynamic frame
     // and span proof once at entry, not on every suffix of a refused loop.
@@ -10621,14 +10769,14 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (!sum.element && !sum.fold)
+    if (!sum.element && !fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
     // With no store, no load or call (they have checks) and no exit but
     // the header's, an iteration has nothing to walk: the loop is only its
     // header's values after the last one. Its inner loops are not walked
     // either: they need only end, after the count SCEV used for those values.
-    bool walk = sum.fold || sum.element || l->getExitingBlock() != header ||
+    bool walk = fold || sum.element || l->getExitingBlock() != header ||
                 any_of(l->blocks(), [](BasicBlock *bb) {
                   return any_of(*bb, [](Instruction &i) {
                     return isa<LoadInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
@@ -10698,19 +10846,7 @@ private:
       t.setReadRanges(true);
     auto restoreReadRanges = scope_exit([&] { t.setReadRanges(readRanges); });
     ScalarEvolution &se = loops.scev();
-    // SCEV sees through the LCSSA phi that carries a value out of an
-    // earlier loop, to an AddRec of that loop or a value in it: the phi's
-    // term is what either holds as l is entered. A constant keeps its own
-    // term, which folds.
-    inputs.clear();
-    for (BasicBlock *bb : l->blocks())
-      for (Instruction &inst : *bb)
-        for (Value *op : inst.operands())
-          if (auto *i = dyn_cast<Instruction>(op);
-              i && current(fi.li, i, l) && se.isSCEVable(i->getType()))
-            if (const SCEV *e = se.getSCEV(i); !isa<SCEVConstant>(e))
-              if (Term v = enc.bound(i))
-                inputs.try_emplace(e, v);
+    bindInputs(fi, l, se);
     if (auto *div = sum.quotient) {
       auto *lhs = div->getOperand(0);
       Term x = isa<Instruction>(lhs) || isa<Argument>(lhs) ? enc.bound(lhs)
@@ -10726,7 +10862,7 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); !sum.element && !sum.fold && n && n->ule(UnrolledChecks))
+    if (const APInt *n = t.constant(trips); !sum.element && !fold && n && n->ule(UnrolledChecks))
       return false;
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
@@ -10738,28 +10874,25 @@ private:
     SmallVector<Term, 2> first;
     SmallVector<std::pair<Value *, Term>, 4> last;
     Term folded, partial, partialBound, exitBound;
-    if (sum.fold) {
+    if (fold) {
       Term guard = anyGuard(in->second);
       auto state = merged(in->second, guard);
-      Term total = sum.predicateLoad ? predicateTotal(frame, fi, l, sum, state, trips, guard)
-                                     : foldTotal(frame, fi, l, sum, state, trips);
-      if (!total)
+      auto folding = foldTotal(frame, fi, l, sum, state, trips, k, guard, selected);
+      if (!folding)
         return false;
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
-      folded = sum.subtract ? t.sub(initial, total) : t.add(initial, total);
-      if (sum.predicateLoad) {
-        // Every concrete prefix S and its next predicate P satisfy S+P<=T.
-        // Work one bit wider: a wrapped partial count cannot pass the bound.
-        if (!t.isTrue(t.eq(initial, t.bv(0, initial.width())))) return false;
-        auto *gep = cast<GetElementPtrInst>(sum.predicateLoad->getPointerOperand());
-        unsigned bytes = mem.layout().getTypeStoreSize(sum.predicateLoad->getType());
-        Term address = mem.advance(enc.value(gep->getPointerOperand()),
-            t.mul(enc.resize(k, mem.pointerBits(), false), t.bv(bytes, mem.pointerBits())));
-        Term value = mem.load(state, address, sum.predicateLoad->getType());
-        unsigned w = total.width();
-        partial = enc.fresh(sum.fold->getType(), "count.partial");
-        Term p = t.ite(t.eq(value, t.bv(0, value.width())), t.bv(1, w+1), t.bv(0, w+1));
-        partialBound = t.ule(t.add(t.zext(partial, 1), p), t.zext(total, 1));
+      folded = t.add(initial, folding->total);
+      // Unless the steps can wrap, a partial sum and the next step stay
+      // within the total. One more bit keeps that addition exact.
+      if (sum.observed && !sum.checked) {
+        partial = enc.fresh(sum.fold->getType(), "fold.partial");
+        unsigned w = partial.width(), wide = w + trips.width();
+        Term inside = t.land(guard, t.ult(k, trips));
+        Term most = t.bv(APInt::getMaxValue(w).zext(wide));
+        if (auto r = t.range(folding->step);
+            r && unreachable(t.land(inside, t.ugt(t.mul(t.zext(trips, w), t.bv(r->hi, wide)), most))))
+          partialBound = t.ule(t.add(t.zext(t.sub(partial, initial), 1), t.zext(folding->step, 1)),
+                               t.zext(folding->total, 1));
       }
       // Before the first overflow, n checked updates have moved the total
       // by n addends, each in [low, high], computed without wrapping. Bound
@@ -10773,14 +10906,14 @@ private:
           return sum.checkSigned ? t.sext(x, wide - w) : t.zext(x, wide - w);
         };
         auto power = [&](APInt c, bool up) {
-          c = sum.checkSigned ? c.sext(wide) : c.zext(wide);
+          c = c.sext(wide);
           if (up ? c.isNonPositive() : c.isNonNegative())
             return t.bv(APInt::getZero(wide));
           APInt p = APInt::getOneBitSet(wide, c.abs().ceilLogBase2());
           return t.bv(up ? p : -p);
         };
         auto moved = [&](const Term &total, const Term &n) {
-          Term d = sum.subtract ? t.sub(ext(initial), ext(total)) : t.sub(ext(total), ext(initial));
+          Term d = t.sub(ext(total), ext(initial));
           Term m = t.zext(n, wide - n.width());
           return t.land(t.sle(t.mul(m, power(sum.low, false)), d),
                         t.sle(d, t.mul(m, power(sum.high, true))));
@@ -10789,7 +10922,7 @@ private:
         exitBound = moved(folded, trips);
       }
     }
-    if (sum.bounded) {
+    if (bounded) {
       partial = enc.fresh(sum.bounded->getType(), "bounded.partial");
       folded = enc.fresh(sum.bounded->getType(), "bounded.exit");
     }
@@ -10797,7 +10930,7 @@ private:
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
-      if (v == sum.fold || v == sum.bounded)
+      if ((fold && v == sum.fold) || (bounded && v == sum.bounded))
         return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       return se.isSCEVable(v->getType())
                  ? evaluate(frame, fi,
@@ -10857,7 +10990,7 @@ private:
     Streams &streams = plan.streams;
     std::optional<memory::State> representative;
     Scan scan;
-    if (sum.bounded) {
+    if (bounded) {
       if (t.isFalse(body))
         return false;
       Term initial = enc.value(sum.bounded->getIncomingValueForBlock(l->getLoopPreheader()));
@@ -11141,7 +11274,6 @@ private:
                       return std::make_pair(t.lnot(t.substitute(valid, k, i)), folded);
                     });
     }
-    if (sum.predicateLoad) st.predicateCounts.clear();
     for (auto &[v, term] : last)
       enc.bind(v, term);
     enc.facts = facts;
@@ -11201,7 +11333,7 @@ private:
     // arrivals (including short exits) out of the hypothesis walks.
     SmallVector<Arrival, 2> visits{{guard, pre, st, facts}};
     auto bounds = entryBounds(l, fi, snapshot, visits.front());
-    auto count = predicateCount(l, countEntry, visits.front());
+    auto count = predicateCount(frame, fi, l, countEntry, visits.front());
     if (refine)
       candidates(l, fi, visits, false, true, /*inner=*/true);
     if (k) {
@@ -11268,7 +11400,7 @@ private:
     BackedgeCheck prefix, bounds;
     if (opts.inductionHeader) {
       prefix = writtenPrefix(l, arrivals, snapshot, frame.arrivals[header].front());
-      if (auto count = predicateCount(l, arrivals, frame.arrivals[header].front())) {
+      if (auto count = predicateCount(frame, fi, l, arrivals, frame.arrivals[header].front())) {
         auto old = std::move(prefix);
         prefix = [old, count](auto &back) { if (old) old(back); count(back); };
       }
@@ -12290,6 +12422,22 @@ private:
     return !l->contains(i) && (!in || in->contains(l));
   }
 
+  // SCEV sees through the LCSSA phi that carries a value out of an
+  // earlier loop, to an AddRec of that loop or a value in it: the phi's
+  // term is what either holds as l is entered. A constant keeps its own
+  // term, which folds.
+  void bindInputs(FunctionInfo &fi, const Loop *l, ScalarEvolution &se) {
+    inputs.clear();
+    for (BasicBlock *bb : l->blocks())
+      for (Instruction &inst : *bb)
+        for (Value *op : inst.operands())
+          if (auto *i = dyn_cast<Instruction>(op);
+              i && current(fi.li, i, l) && se.isSCEVable(i->getType()))
+            if (const SCEV *e = se.getSCEV(i); !isa<SCEVConstant>(e))
+              if (Term v = enc.bound(i))
+                inputs.try_emplace(e, v);
+  }
+
   // The SCEV e in iteration k of l, counted from 0 as the header is
   // reached, or null for a form not handled here, a value of another loop
   // that is not one of l's inputs, or an AddRec of l when k is null.
@@ -13057,7 +13205,13 @@ private:
         events.events.push_back({concurrency::Event::Local, 0, currentEvent,
                                  guard, trace.clock, {}, {}, 0, trace.size()});
       }
-      if (isa<CallBase>(inst)) st.predicateCounts.clear();
+      // A nondet value comes without a write. Any other call may write.
+      if (auto *call = dyn_cast<CallBase>(&inst); call && call->mayWriteToMemory()) {
+        Function *f = ir::calledFunction(*call);
+        if (!f || !f->isDeclaration() || !call->arg_empty() ||
+            !f->getName().starts_with("__VERIFIER_nondet_"))
+          st.predicateCounts.clear();
+      }
       Term arrival = guard;
       if (threads && !isa<PHINode>(inst)) {
         threadInstruction(inst, guard);

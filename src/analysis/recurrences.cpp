@@ -286,13 +286,10 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
 // Multiplying by 2^(w-k) discards all but the low k bits. Thus this
 // equality is exactly (value - start) modulo 2^k = 0, including wraparound.
 static void congruence(std::vector<Candidate> &out, BasicBlock *header, Value *value,
-                       const SCEV *start, const APInt &step) {
-  if (step.isZero() || step[0])
+                       const SCEV *start, unsigned w, unsigned k) {
+  if (!k)
     return;
-  unsigned w = step.getBitWidth();
-  APInt magnitude = step.isNegative() ? -step : step;
-  unsigned bits = magnitude.isPowerOf2() ? magnitude.logBase2() : 1;
-  APInt coefficient = APInt::getOneBitSet(w, w - bits);
+  APInt coefficient = APInt::getOneBitSet(w, w - k);
   Candidate c{header, {{value, coefficient}}, {}};
   APInt right(w, 0);
   if (auto *known = dyn_cast<SCEVConstant>(start))
@@ -827,14 +824,10 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
       unsigned w = stride.getBitWidth();
       // An unknown number of updates still preserves divisibility by
       // gcd(stride, 2^w). It does not give a fixed slope against the phi.
-      if (variable) {
-        if (!stride.isZero())
-          congruence(out, l->getHeader(), value, start,
-                     APInt::getOneBitSet(w, stride.countr_zero()));
+      if (isa<GlobalVariable>(value) && !stride.isZero())
+        congruence(out, l->getHeader(), value, start, w, stride.countr_zero());
+      if (variable)
         return;
-      }
-      if (additional)
-        congruence(out, l->getHeader(), value, start, stride);
       if (additional && stride.isNegative() && !isa<GlobalVariable>(value)) {
         Value *initial = isa<SCEVConstant>(start)
                              ? cast<SCEVConstant>(start)->getValue()
