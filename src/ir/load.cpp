@@ -1246,33 +1246,24 @@ static Instruction *guardedOperation(CallBase &call) {
 }
 
 // Whether trap, clang's check of a negation, guards abs, labs or llabs: its
-// branch tests the overflow of 0 - x, whose result a select on x < 0 takes
-// and x the other arm, as clang builds them.
+// branch tests the overflow of 0 - x, whose result goes into a select that
+// clang marks as its own. A select the program writes has no such mark.
 static bool guardsAbs(const CallBase &trap) {
   const BasicBlock *pred = trap.getParent()->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
-  Value *ok = nullptr;
-  if (!br || !match(br->getCondition(), PatternMatch::m_Not(PatternMatch::m_Value(ok))))
+  if (!br)
     return false;
-  auto *bit = dyn_cast<ExtractValueInst>(ok);
+  Value *overflow = br->getCondition();
+  match(overflow, PatternMatch::m_Not(PatternMatch::m_Value(overflow)));
+  auto *bit = dyn_cast<ExtractValueInst>(overflow);
   auto *sub = bit ? dyn_cast<IntrinsicInst>(bit->getAggregateOperand()) : nullptr;
-  if (!sub || sub->getIntrinsicID() != Intrinsic::ssub_with_overflow)
-    return false;
-  Value *x = sub->getArgOperand(1);
-  for (User *u : sub->users()) {
-    auto *neg = dyn_cast<ExtractValueInst>(u);
-    if (!neg || neg->getIndices()[0] != 0)
-      continue;
-    for (User *s : neg->users()) {
-      auto *sel = dyn_cast<SelectInst>(s);
-      auto *cmp = sel ? dyn_cast<ICmpInst>(sel->getCondition()) : nullptr;
-      auto *zero = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
-      if (zero && zero->isZero() && cmp->getPredicate() == ICmpInst::ICMP_SLT &&
-          cmp->getOperand(0) == x && sel->getTrueValue() == neg && sel->getFalseValue() == x)
-        return true;
-    }
-  }
-  return false;
+  return sub && sub->getIntrinsicID() == Intrinsic::ssub_with_overflow &&
+         any_of(sub->users(), [&](User *result) {
+           return result != bit && any_of(result->users(), [](User *u) {
+             return isa<SelectInst>(u) &&
+                    cast<Instruction>(u)->hasMetadata(LLVMContext::MD_nosanitize);
+           });
+         });
 }
 
 // The kinds a division trap's branch condition checks: a divisor compared
