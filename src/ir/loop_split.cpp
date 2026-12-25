@@ -13,9 +13,6 @@ using namespace llvm;
 
 namespace vereda::ir {
 
-// Marks a branch, and so its copies, that a split already used.
-static constexpr StringLiteral used = "vereda.split";
-
 // The way each successor of the branch counts as. Those outside the loop get none.
 static MapVector<BasicBlock *, unsigned> waysOf(Instruction &branch, const Loop &loop) {
   MapVector<BasicBlock *, unsigned> ways;
@@ -37,7 +34,7 @@ BranchHistories::BranchHistories(const Loop &loop) {
   auto *none = ConstantInt::get(ty, 0);
   for (BasicBlock *bb : loop.blocks()) {
     Instruction *branch = bb->getTerminator();
-    if (inner.contains(bb) || !isa<CondBrInst, SwitchInst>(branch) || branch->hasMetadata(used))
+    if (inner.contains(bb) || !isa<CondBrInst, SwitchInst>(branch))
       continue;
     auto ways = waysOf(*branch, loop);
     if (ways.size() < 2)
@@ -91,7 +88,6 @@ Expected<unsigned> splitLoop(Instruction &branch,
   BasicBlock *header = loop->getHeader(), *entry = loop->getLoopPreheader();
   if (!entry)
     return 1;
-  branch.setMetadata(used, MDNode::get(f.getContext(), {}));
   std::vector<BasicBlock *> blocks(loop->block_begin(), loop->block_end());
   for (BasicBlock *bb : blocks) {
     if (!isa<UncondBrInst, CondBrInst, SwitchInst>(bb->getTerminator()))

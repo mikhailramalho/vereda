@@ -2089,9 +2089,8 @@ struct SplitProgram {
   unsigned copies; // of the split loop's header
 };
 
-// A copy of fn's program with one loop split, headers mapped to it. A step on
-// a copy of the loop can do more than one on the loop only with claims of its
-// own. None when the analyses propose nothing at a loop the split made.
+// A copy of fn's program with one loop split, headers mapped to it. None for a
+// loop that cannot be copied.
 static std::optional<SplitProgram> splitProgram(Function &fn, const MissingPairs &missing,
                                                 const OriginalHeaders &headers) {
   using namespace vereda;
@@ -2102,33 +2101,15 @@ static std::optional<SplitProgram> splitProgram(Function &fn, const MissingPairs
   for (const auto &[header, original] : headers)
     if (header)
       out.headers.emplace_back(WeakVH(map.lookup(header)), original);
-  auto &branch = *cast<Instruction>(map.lookup(missing.branch));
-  Function &f = *branch.getFunction();
-  std::vector<WeakVH> before;
-  for (BasicBlock &bb : f)
-    before.emplace_back(&bb);
-  auto copies = ir::splitLoop(branch, missing.pairs);
+  auto copies = ir::splitLoop(*cast<Instruction>(map.lookup(missing.branch)), missing.pairs);
   if (!copies) {
     info() << "Cannot split the loop: " << toString(copies.takeError()) << "\n";
     return std::nullopt;
   }
+  if (*copies == 1)
+    return std::nullopt;
   out.copies = *copies;
-  DominatorTree dt(f);
-  LoopInfo loops(dt);
-  SmallPtrSet<const Value *, 8> made;
-  for (Loop *l : loops.getLoopsInPreorder())
-    if (!is_contained(before, l->getHeader()))
-      made.insert(l->getHeader());
-  analysis::CandidateCallOptions calls{property == Property::UnreachCall, multiProperty};
-  auto proposes = [&](const std::vector<analysis::Candidate> &list) {
-    return any_of(list, [&](const auto &c) { return made.contains(c.header); });
-  };
-  if (proposes(analysis::reachableCandidates(*out.entry, false, false, calls)) ||
-      proposes(analysis::reachableCandidates(*out.entry, true, false, calls)) ||
-      proposes(analysis::affineCandidates(*out.entry, calls)) ||
-      proposes(analysis::octagonCandidates(*out.entry, calls)))
-    return out;
-  return std::nullopt;
+  return out;
 }
 
 static void reportProperties(vereda::checks::Checks &checks,
@@ -3871,15 +3852,15 @@ static int run(int argc, char **argv) {
   bool firstWalk = true;
   bool baseHasAdvanced = false;
   unsigned nextExact = 8;
-  // The steps can go on with a copy of the program whose loops a split took
-  // apart (ir/loop_split.h). The base case keeps the original, its walk and
+  // The steps can go on with a copy of the program that has one loop split
+  // by its last way (ir/loop_split.h). The base case keeps the original, its walk and
   // its counterexamples. The two have the same runs. A step also checks the
   // first iterations of its loop, so all that a proof still needs from the
   // base are the runs that enter no loop of the copy with an open step.
   // Those stay within the original's finished bounds, and pass at most
   // straightened headers of a loop that was split.
-  // Each split copies the last program. State of the steps before may still
-  // refer to the older ones.
+  // Each split starts from the original. State of the steps before may still
+  // refer to the older copies.
   std::vector<std::unique_ptr<Module>> splitModules;
   vereda::walker::ModuleCache splitCache;
   Function *stepFn = fn;
@@ -3888,8 +3869,10 @@ static int run(int argc, char **argv) {
   std::vector<const BasicBlock *> baseHeaders;
   OriginalHeaders originalHeaders;
   unsigned straightened = 1, splitAt = 0;
+  // The missing pairs found at each loop of the original, without those tried.
+  std::map<const BasicBlock *, std::vector<MissingPairs>> histories;
 searchProof:
-  const bool onSplit = !splitModules.empty();
+  const bool onSplit = stepFn != fn;
   auto &stepCache = onSplit ? splitCache : moduleCache;
   vereda::walker::InductionCalls calls;
   std::vector<const BasicBlock *> stepHeaders;
@@ -3897,7 +3880,7 @@ searchProof:
     stepHeaders = vereda::walker::inductionHeaders(*stepFn, &calls, onSplit);
   if (stepHeaders.empty())
     stepHeaders.push_back(nullptr);
-  if (!onSplit) {
+  if (!onSplit && splitModules.empty()) {
     baseHeaders = stepHeaders;
     for (const BasicBlock *header : stepHeaders)
       if (header)
@@ -4022,8 +4005,11 @@ searchProof:
   }
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
-  if (!onSplit)
+  // The base walk goes on with the claims it knows when the steps come back.
+  if (splitModules.empty())
     baseCandidates = candidates;
+  else if (!onSplit)
+    candidates = baseCandidates;
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
   // The base walk checks the original's candidates only.
   auto &baseClaims = onSplit ? baseCandidates : candidates;
@@ -4089,7 +4075,6 @@ searchProof:
     return taken;
   };
   std::map<const BasicBlock *, bool> witnessReached;
-  std::set<size_t> askedHistory;
   bool inductionStorageExhausted = false;
   // Solves bound k again under the exact order if a bound deferred.
   auto exactBaseAt = [&](unsigned bound) {
@@ -4320,6 +4305,10 @@ searchProof:
           std::optional<int> baseResult;
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
+              return false;
+            // A split is one try at a proof between two bounds. The cuts it
+            // adds are no reason to move the base.
+            if (onSplit && reason == BaseYield::InnerCut)
               return false;
             if (reason == BaseYield::Exact && baseHasAdvanced)
               return false;
@@ -4671,48 +4660,70 @@ searchProof:
         proposeToSteps(released);
       }
     } while (retry);
+    // Puts the steps on another program with the same runs, from their start.
+    auto moveSteps = [&](Function *to, unsigned bound) {
+      for (auto &step : retainedSteps)
+        step.reset();
+      splitCache.clear();
+      closureProposals.clear();
+      finishedBounds.clear();
+      stepFn = to;
+      straightened = bound;
+    };
+    // A split stays only while its steps prove the program. Otherwise it adds
+    // nothing, and the steps go back to the original.
+    if (onSplit && !stepsHold && depth) {
+      info() << "Dropped the split, which proves nothing\n";
+      moveSteps(fn, 1);
+      originalHeaders.clear();
+      for (const BasicBlock *header : baseHeaders)
+        if (header)
+          originalHeaders.emplace_back(const_cast<BasicBlock *>(header), header);
+      goto searchProof;
+    }
     // Two iterations in a row may tell apart what one arbitrary state joins:
     // see whether a way of some branch never follows another. The loops that
     // lead to the blocked one come next, since what its step lacks may be a
-    // fact about the state they leave. A split puts the steps back to the
-    // first bound, so the base case advances before another one.
-    if (!stepsHold && depth && sequentialInduction && !stepUnavailable && hasSafetyStep() &&
-        property == Property::UnreachCall && !multiProperty && !threadedInput &&
-        !kInductionParallel && !dumpSMTOnly && !dumpSMTToo && walked > splitAt) {
+    // fact about the state they leave. The base case advances between two
+    // splits.
+    if (!onSplit && !stepsHold && depth && sequentialInduction && !stepUnavailable &&
+        hasSafetyStep() && property == Property::UnreachCall && !multiProperty &&
+        !threadedInput && !kInductionParallel && !dumpSMTOnly && !dumpSMTToo && walked > splitAt) {
       std::optional<SplitProgram> split;
       auto search = [&](size_t j) {
-        if (retired[j] || !firstPaths[j].empty() || !askedHistory.insert(j).second)
+        if (retired[j] || !firstPaths[j].empty())
           return false;
         SmallVector<const BasicBlock *> before, done;
         for (size_t i : stepPredecessors[j])
           if (firstPaths[i].empty())
             (retired[i] ? done : before).push_back(stepHeaders[i]);
         // Without a header, the program's only outer loop is meant.
-        for (Function &f : *stepFn->getParent()) {
+        for (Function &f : *fn->getParent()) {
           if (f.isDeclaration() || (stepHeaders[j] && stepHeaders[j]->getParent() != &f))
             continue;
           DominatorTree dt(f);
           LoopInfo loops(dt);
           for (Loop *outer : loops)
             if (!stepHeaders[j] || outer->getHeader() == stepHeaders[j])
-              for (Loop *loop : outer->getLoopsInPreorder())
-                for (const auto &missing : missingPairs(*stepFn, *loop, *outer, before, done,
-                                                        stepCandidates[j].list))
-                  if ((split = splitProgram(*stepFn, missing, originalHeaders)))
+              for (Loop *loop : outer->getLoopsInPreorder()) {
+                auto [found, first] = histories.try_emplace(loop->getHeader());
+                auto &left = found->second;
+                if (first)
+                  left = missingPairs(*fn, *loop, *outer, before, done, stepCandidates[j].list);
+                while (!left.empty()) {
+                  split = splitProgram(*fn, left.front(), originalHeaders);
+                  left.erase(left.begin());
+                  if (split)
                     return true;
+                }
+              }
         }
         return false;
       };
       if (search(blockedStep) || any_of(stepPredecessors[blockedStep], search)) {
-        for (auto &step : retainedSteps)
-          step.reset();
-        splitCache.clear();
-        closureProposals.clear();
-        finishedBounds.clear();
-        stepFn = split->entry;
+        moveSteps(split->entry, split->copies);
         originalHeaders = std::move(split->headers);
         splitModules.push_back(std::move(split->module));
-        straightened *= split->copies;
         splitAt = walked;
         info() << "Split a loop by its last way\n";
         goto searchProof;

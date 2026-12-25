@@ -22,7 +22,7 @@ struct BranchHistory {
 
 // The history of each branch of a loop that has several ways back to the
 // header, kept in the program while this object lives. It changes no path.
-// Branches of inner loops, and those a split already used, are left out.
+// Branches of inner loops are left out.
 class BranchHistories {
 public:
   explicit BranchHistories(const llvm::Loop &loop);
