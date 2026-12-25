@@ -1,6 +1,7 @@
 // Stage ir: identifies direct callees independently of the call's function
 // type, and the C library calls' string arguments.
 #pragma once
+#include "util/assert.h"
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/ADT/StringExtras.h>
@@ -15,6 +16,29 @@
 #include <optional>
 
 namespace vereda::ir {
+
+// The calls that report an error: the property's own, __VERIFIER_error and a
+// failed assert. The walker ends the path there, except under
+// --multi-property and, for reach_error, under termination.
+inline bool reportsError(llvm::StringRef name, unsigned args) {
+  return name == "reach_error" || name == "__VERIFIER_error" || isAssertFail(name, args);
+}
+
+// The C library functions that end the process, where the walker ends the
+// path. They differ in what runs before: ir puts the atexit handlers in front
+// of exit, and the leak checks tell abort from the others.
+inline bool endsProcess(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"},
+                                             name);
+}
+
+// The C library functions that only return a fresh block. The models of
+// realloc, strdup and strndup also read the block they are given, and realloc
+// frees it, so a caller taking those in has more to say about them.
+inline bool returnsFreshBlock(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"malloc", "calloc", "aligned_alloc", "valloc"},
+                                             name);
+}
 
 // For declarations and linked models the walker may answer these calls
 // directly. Analyses relying on the callee body must allow for that.
