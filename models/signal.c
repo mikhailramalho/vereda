@@ -6,7 +6,7 @@
 // __vereda_sigevent and its relatives. A signal from outside the program is
 // not considered. What is not modelled calls __vereda_signal_unsupported,
 // where the walk answers UNKNOWN: a handler that could run at any later
-// point, a signal mask the program sets, stopping, and SA_SIGINFO.
+// point, a signal mask the program sets, and SA_SIGINFO.
 #include <aio.h>
 #include <errno.h>
 #include <pthread.h>
@@ -99,8 +99,12 @@ __attribute__((noinline)) void __vereda_signal_call(int s, handler h) {
   if (h == SIG_DFL) {
     if (ignoredByDefault(s))
       return;
-    if (s == SIGSTOP || s == SIGTSTP || s == SIGTTIN || s == SIGTTOU)
-      __vereda_signal_unsupported();
+    if (s == SIGSTOP || s == SIGTSTP || s == SIGTTIN || s == SIGTTOU) {
+      // The process goes on here once another one sends SIGCONT.
+      if (isFunction(handlers[SIGCONT]))
+        __vereda_signal_unsupported();
+      return;
+    }
     abort();
   }
   h(s);
