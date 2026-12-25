@@ -174,65 +174,92 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
-// A fresh, full-width integer per store can be represented by arbitrary
-// bytes. Prove that each store covers a dense interval, working outwards
-// from one element to one row and then to the entire nest. Intervals may
-// overlap because no value is observed until all stores have finished.
-SmallVector<Loops::InitialRange, 2> Loops::initializers(Loop *l, LoopInfo &li) {
-  auto *sum = summary(l);
-  if (!sum || !sum->nondet || !sum->element || sum->filtered || sum->fold ||
-      sum->bounded || sum->reduction || l->getExitingBlock() != l->getHeader())
-    return {};
+// Visit the unmodified innermost body at an arbitrary tuple. Every
+// enclosing loop must execute the next one exactly once per iteration.
+// Its control and scalar recurrences may contribute to the body, but no
+// memory effect, check or fresh input can be lost by skipping that level.
+std::optional<Loops::Domain> Loops::writerDomain(Loop *l) {
+  Domain d;
+  auto *leaf = l;
+  uint64_t limit = maxIntN(l->getHeader()->getDataLayout().getPointerSizeInBits());
+  for (;;) {
+    if (!leaf->getLoopLatch() || !leaf->getExitBlock() ||
+        leaf->getExitingBlock() != leaf->getHeader())
+      return std::nullopt;
+    auto *n = dyn_cast<SCEVConstant>(se.getExitCount(leaf, leaf->getHeader()));
+    if (!n || n->isZero() || n->getAPInt().ugt(limit / d.size))
+      return std::nullopt;
+    d.axes.push_back({leaf, n->getAPInt().getZExtValue()});
+    d.size *= d.axes.back().count;
+    if (leaf->isInnermost())
+      break;
+    if (leaf->getSubLoops().size() != 1)
+      return std::nullopt;
+    Loop *next = leaf->getSubLoops().front();
+    if (!dt.dominates(next->getHeader(), leaf->getLoopLatch()))
+      return std::nullopt;
+    leaf = next;
+  }
+  auto sum = match(l, leaf);
+  if (!sum || !sum->element || sum->reduction || sum->fold || sum->bounded)
+    return std::nullopt;
+  d.effect = std::move(*sum);
   const auto &dl = l->getHeader()->getDataLayout();
-  SmallVector<InitialRange, 2> ranges;
-  for (BasicBlock *bb : l->blocks()) {
+  for (BasicBlock *bb : l->blocks())
     for (Instruction &i : *bb) {
-      if (auto *call = dyn_cast<CallInst>(&i)) {
-        Function *f = ir::calledFunction(*call);
-        if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
-            !call->hasOneUse() || !isa<StoreInst>(*call->user_begin()))
-          return {};
+      if (!leaf->contains(bb) || bb == leaf->getHeader()) {
+        if (isa<CallBase, FreezeInst>(i) || i.mayReadOrWriteMemory())
+          return std::nullopt;
         continue;
+      }
+      if (auto *c = dyn_cast<CallBase>(&i)) {
+        auto *f = ir::calledFunction(*c);
+        if (!f || !f->isDeclaration() ||
+            !(f->getName().starts_with("__VERIFIER_nondet_") || ir::assumeSignature(*c, *f)))
+          return std::nullopt;
       }
       auto *store = dyn_cast<StoreInst>(&i);
-      if (!store) {
-        if (i.mayHaveSideEffects() || i.mayReadFromMemory())
-          return {};
+      auto *load = dyn_cast<LoadInst>(&i);
+      if (!store && !load)
         continue;
-      }
-      auto *source = dyn_cast<CallInst>(store->getValueOperand());
-      if (!source || li.getLoopFor(source->getParent()) != li.getLoopFor(bb))
-        return {};
-      uint64_t span = dl.getTypeStoreSize(source->getType());
-      uint64_t align = store->getAlign().value();
-      if (source->getType()->getIntegerBitWidth() != 8 * span || span % align)
-        return {};
-      const SCEV *address = se.getSCEV(store->getPointerOperand());
-      BasicBlock *site = bb;
-      for (Loop *sub = li.getLoopFor(bb);; sub = sub->getParentLoop()) {
-        if (sub->getExitingBlock() != sub->getHeader() || !sub->getLoopLatch() ||
-            site == sub->getHeader() || !dt.dominates(site, sub->getLoopLatch()))
-          return {};
+      Type *ty = store ? store->getValueOperand()->getType() : load->getType();
+      uint64_t width = dl.getTypeStoreSize(ty);
+      if (!width)
+        return std::nullopt;
+      Domain::Stream stream{};
+      stream.read = load;
+      stream.bytes = width;
+      stream.align = store ? store->getAlign().value() : load->getAlign().value();
+      const SCEV *address = se.getSCEV(store ? store->getPointerOperand()
+                                              : load->getPointerOperand());
+      // Each step must clear the entire inner footprint. Padded rows
+      // leave holes that the memory lambda must preserve. No two visits
+      // to this stream can touch the same byte.
+      for (auto [loop, count] : reverse(d.axes)) {
         auto *ar = dyn_cast<SCEVAddRecExpr>(address);
-        auto *count = dyn_cast<SCEVConstant>(se.getBackedgeTakenCount(sub));
-        if (!ar || ar->getLoop() != sub || !ar->isAffine() || !count || count->isZero())
-          return {};
+        if (!ar || ar->getLoop() != loop || !ar->isAffine())
+          return std::nullopt;
         auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
-        if (!step || step->getAPInt() != span ||
-            count->getAPInt().ugt(maxIntN(dl.getPointerSizeInBits()) / span))
-          return {};
-        span *= count->getAPInt().getZExtValue();
+        if (!step || step->getAPInt().ugt(limit / count))
+          return std::nullopt;
+        uint64_t pitch = step->getAPInt().getZExtValue();
+        if (!stream.stride)
+          stream.stride = pitch;
+        if (pitch < stream.bytes || pitch % stream.stride || pitch % stream.align)
+          return std::nullopt;
+        stream.projection.emplace_back(count, pitch / stream.stride);
+        stream.bytes += (count - 1) * pitch;
         address = ar->getStart();
-        site = sub->getHeader();
-        if (sub == l)
-          break;
       }
       if (!se.isLoopInvariant(address, l))
-        return {};
-      ranges.push_back({address, span, align});
+        return std::nullopt;
+      stream.start = address;
+      stream.cells = (stream.bytes - width) / stream.stride + 1;
+      if (stream.cells == d.size)
+        stream.projection.clear();
+      d.streams.push_back(std::move(stream));
     }
-  }
-  return ranges;
+  return d;
 }
 
 // Project completed subloops out of the latch, then exponentiate the
@@ -390,7 +417,7 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
   return found;
 }
 
-std::optional<Summary> Loops::match(const Loop *l) {
+std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   BasicBlock *header = l->getHeader();
   auto *br = dyn_cast<CondBrInst>(header->getTerminator());
   if (threads || !l->getLoopPreheader() || !l->getLoopLatch() || !br ||
@@ -442,7 +469,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
       if (!collect(inst, 0, body))
         return std::nullopt;
   if (body.filtered && !body.writes.empty()) {
-    if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
+    if (!body.nondet || (!leaf && !l->isInnermost()) || !body.nested.empty() ||
         body.writes.empty() || !body.reads.empty())
       return std::nullopt;
     // The image replaces a rejected input at every output. Each object
@@ -450,7 +477,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     SmallPtrSet<const Value *, 4> destinations;
     for (StoreInst *store : body.writes) {
       if (store->getFunction() != header->getParent() ||
-          !dt.dominates(store->getParent(), l->getLoopLatch()))
+          !dt.dominates(store->getParent(), (leaf ? leaf : l)->getLoopLatch()))
         return std::nullopt;
       auto *destination = base(store->getPointerOperand(), l);
       if (!destination || !destinations.insert(destination).second)

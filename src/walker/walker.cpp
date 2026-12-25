@@ -8938,11 +8938,20 @@ private:
         (opts.inductionPath.empty() ||
          llvm::equal(opts.inductionPath, map_range(reverse(callStack),
              [](const Caller &caller) { return caller.state.call; })));
-    // Keep the joint exit state of short finite loops, including memory
-    // that a scalar transition cannot havoc. SCEV only budgets the work.
-    // Every back edge must disappear under ordinary guarded execution.
     if (opts.inductionHeader && !start &&
         (exactNest || (!checkingInduction && !innerInvocation(l)))) {
+      // The base still visits the original checks and records witness
+      // inputs. The induction prefix only needs the completed effect.
+      if (!selected && !checkingInduction && !innerInvocation(l) &&
+          opts.induction && opts.summarise && !opts.uninitCheck &&
+          !opts.inputProbe && opts.cycleInputs.empty()) {
+        auto domain = loopsFor(fi, *header->getParent()).writerDomain(l);
+        if (domain && summarise(frame, fi, l, start, false, nullptr, &*domain))
+          return;
+      }
+      // Without a proved summary keep the joint exit state of short
+      // finite loops. SCEV only budgets this work. Every back edge must
+      // disappear under ordinary guarded execution.
       uint64_t work = 0;
       uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work);
       // The base case ran this loop and its children to their ends from
@@ -8959,15 +8968,6 @@ private:
           limit = std::max(limit, n->getAPInt().getLimitedValue());
       }
       if (limit) {
-        if (!selected && !checkingInduction && !innerInvocation(l) &&
-            opts.induction && opts.summarise && !opts.uninitCheck &&
-            !opts.inputProbe && opts.cycleInputs.empty()) {
-          // A completed initializer can feed the selected header directly.
-          // The base still visits its checks and records witness inputs.
-          auto ranges = loopsFor(fi, *header->getParent()).initializers(l, fi.li);
-          if (!ranges.empty() && summarise(frame, fi, l, start, false, nullptr, ranges))
-            return;
-        }
         if (selected) {
           checkingInduction = true;
           assumingIteration = false;
@@ -10326,6 +10326,7 @@ private:
 
   struct Output {
     Term start, written{}, value{};
+    const analysis::Loops::Domain::Stream *stream = nullptr;
   };
   using Outputs = SmallVector<Output, 2>;
 
@@ -10752,7 +10753,7 @@ private:
 
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin, bool selected,
                  bool *deferredNondet = nullptr,
-                 ArrayRef<analysis::Loops::InitialRange> ranges = {}) {
+                 const analysis::Loops::Domain *domain = nullptr) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
     if (threads || summary || (iterated && l->contains(iterated)))
@@ -10762,11 +10763,11 @@ private:
     if (in == frame.arrivals.end() || in->second.empty())
       return false;
     analysis::Loops &loops = loopsFor(fi, *header->getParent());
-    const analysis::Summary *found = loops.summary(l);
+    const analysis::Summary *found = domain ? &domain->effect : loops.summary(l);
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (sum.filtered && (!opts.boundedReduction || begin))
+    if (sum.filtered && !domain && (!opts.boundedReduction || begin))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
                           analysis::selfByteCopy(*sum.reduction)))
@@ -10810,8 +10811,7 @@ private:
                     return isa<LoadInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
                   });
                 });
-    if (!ranges.empty())
-      walk = false;
+    Loop *iteration = domain ? domain->axes.back().loop : l;
     SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
     for (Function *f : sum.nestedCallees)
       for (Loop *inner : info(*f).li)
@@ -10822,7 +10822,7 @@ private:
       // the representative index that can be reused at every element.
       if (is_contained(opts.abstractInner, sub->getHeader()))
         return false;
-      if (!walk) {
+      if (!walk || domain) {
         if (isa<SCEVCouldNotCompute>(loops.scev().getBackedgeTakenCount(sub)))
           return false;
         nested.append(sub->getSubLoops().begin(), sub->getSubLoops().end());
@@ -10897,7 +10897,7 @@ private:
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
-                             s.mkBVSort(trips.width()))
+                             s.mkBVSort(domain ? mem.pointerBits() : trips.width()))
                   : Term();
     // The header's phis in iteration k and after the last one, and the
     // values the exit takes from the header.
@@ -10969,13 +10969,45 @@ private:
                  : Term();
     };
     for (PHINode &phi : header->phis()) {
-      if (walk)
+      if (walk && !domain)
         first.push_back(at(&phi, k));
       last.push_back({&phi, at(&phi, trips)});
     }
     for (PHINode &phi : sum.exit->phis())
       if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
         last.push_back({v, at(v, trips)});
+    SmallVector<std::pair<Value *, Term>, 4> coordinates;
+    if (domain) {
+      // Keep the scalar exit at the outer trip count. Only the store
+      // lambdas and fresh inputs use the product of all trip counts.
+      trips = t.bv(domain->size, k.width());
+      DenseMap<const Loop *, Term> indices;
+      Term q = k;
+      for (auto [axis, count] : reverse(domain->axes)) {
+        Term n = t.bv(count, k.width());
+        indices[axis] = axis == l ? q : t.urem(q, n);
+        if (axis != l)
+          q = t.udiv(q, n);
+      }
+      auto coordinate = [&](Value *v) {
+        return se.isSCEVable(v->getType())
+                   ? evaluate(frame, fi, se.getSCEV(v), l, {}, &indices)
+                   : Term();
+      };
+      for (auto &phi : iteration->getHeader()->phis())
+        first.push_back(coordinate(&phi));
+      SmallPtrSet<Value *, 8> seen;
+      for (auto *bb : iteration->blocks())
+        for (auto &inst : *bb)
+          for (Value *op : inst.operands())
+            if (auto *i = dyn_cast<Instruction>(op);
+                i && l->contains(i) && !iteration->contains(i) && seen.insert(i).second) {
+              Term v = coordinate(i);
+              if (!v)
+                return false;
+              coordinates.emplace_back(i, v);
+            }
+    }
     // The trip count has the loop's own width; a resume point it cannot
     // represent leaves the loop unrolled.
     if (trips.width() < 32 && begin >> trips.width())
@@ -10983,7 +11015,7 @@ private:
     Term lower = t.bv(begin, trips.width());
     Term remaining = t.ite(t.ult(lower, trips), t.sub(trips, lower), t.bv(0, trips.width()));
     Term start;
-    if (sum.address) {
+    if (sum.address && !domain) {
       start = evaluate(frame, fi, sum.address->getStart(), l, {});
       if (start)
         start = mem.advance(start, t.bv(uint64_t(begin) * sum.stride, mem.pointerBits()));
@@ -10995,14 +11027,6 @@ private:
     auto &arrivals = in->second;
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
-    for (const auto &range : ranges) {
-      Term p = evaluate(frame, fi, range.start, l, {});
-      if (!p || !mem.flatObject(p) || !t.constant(mem.offset(p)) ||
-          !mem.readOnly(p).empty() || !t.isTrue(mem.readable(st, p, range.bytes)) ||
-          !t.isTrue(mem.aligned(p, range.align)))
-        return false;
-      mem.havoc(st, p, range.bytes, /*environment=*/false);
-    }
     // The iteration's facts hold only in it, and the loop may not run.
     encode::Encoder::Facts facts = common(arrivals), inside = facts;
     Term body = t.boolean(false);
@@ -11023,6 +11047,7 @@ private:
     Term closed;
     bool seed = false;
     Outputs outputs;
+    DenseMap<const LoadInst *, Term> linearReads;
     WriterPlan plan;
     Tile &tile = plan.tile;
     Streams &streams = plan.streams;
@@ -11098,6 +11123,34 @@ private:
       st = unreachable(t.land(guard, t.eq(zero, trips)))
                ? after
                : mem.ite(t.ult(zero, trips), after, st);
+    } else if (domain) {
+      // One advancing stream per destination object. A load may only
+      // observe an object unchanged throughout the entire nest.
+      DenseSet<uint64_t> reads, writes;
+      for (const auto &range : domain->streams) {
+        Term p = evaluate(frame, fi, range.start, l, {});
+        if (!p || !mem.flatObject(p) || !t.constant(mem.offset(p)) ||
+            !t.isTrue(mem.readable(st, p, range.bytes)) ||
+            !t.isTrue(mem.aligned(p, range.align)))
+          return false;
+        uint64_t id = t.constant(mem.object(p))->getZExtValue();
+        if (!range.read) {
+          if (!mem.readOnly(p).empty() || reads.contains(id) || !writes.insert(id).second)
+            return false;
+          outputs.push_back({p, {}, {}, &range});
+        } else {
+          if (writes.contains(id))
+            return false;
+          reads.insert(id);
+          // For a linear stream the address is already known as a
+          // function of k. Reconstructing and then recombining every
+          // coordinate would put a divider into every later read.
+          if (range.projection.empty())
+            linearReads[range.read] = mem.advance(p, t.mul(k, t.bv(range.stride, k.width())));
+        }
+      }
+      for (auto &[value, term] : coordinates)
+        enc.bind(value, term);
     } else if (sum.element && !t.isFalse(body)) {
       bool frameOK = !sum.proveFrame || provesFrame(fi, l, sum, {body, first, st, inside},
                                                      k, lower, trips, start, plan, outputs);
@@ -11148,11 +11201,13 @@ private:
       // Keep exits from the prefix separate from this iteration's exit.
       SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
       frame.arrivals.erase(sum.exit);
-      frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
+      auto *bodyHeader = iteration->getHeader();
+      frame.arrivals[bodyHeader].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
-      if (sum.filtered)
+      if (sum.filtered && !domain)
         *opts.boundedReduction = true;
       summary = Summarising{k, outputs};
+      summary->linearReads = std::move(linearReads);
       summary->copies = std::move(plan.copies);
       if (!streams.empty()) {
         summary->written = t.boolean(false);
@@ -11165,8 +11220,8 @@ private:
                      s.mkBVSort(mem.pointerBits()));
       summary->filtered = sum.filtered;
       size_t baseDepth = callStack.size();
-      region(frame, fi, l);
-      drive(frame, l, baseDepth);
+      region(frame, fi, iteration);
+      drive(frame, iteration, baseDepth);
       // Counterexamples also need to distinguish a symbolic iteration from
       // a concrete prefix, including when no witness was requested.
       if (!opts.induction && (sum.element || sum.nondet))
@@ -11215,7 +11270,9 @@ private:
             }, memory::Memory::ProvenanceWrites::Stored, std::move(touched), summary->address);
       }
       // Drop the back edge and the iteration's own exit.
-      frame.arrivals.erase(header);
+      frame.arrivals.erase(bodyHeader);
+      if (iteration != l)
+        frame.arrivals.erase(iteration->getExitBlock());
       frame.arrivals[sum.exit] = std::move(prefixExits);
       if (sum.filtered) {
         // All outputs must preserve the same nondeterministic inputs on
@@ -11270,31 +11327,50 @@ private:
           continue;
         Term start = out.start, stored = out.written, bits = out.value;
         unsigned width = k.width(), ptrBits = mem.pointerBits();
+        uint64_t stride = out.stream ? out.stream->stride : sum.stride;
+        SmallVector<std::pair<uint64_t, uint64_t>, 2> axes;
+        if (out.stream)
+          axes = out.stream->projection;
         // An unconditional contiguous zero fill needs no indexed lambda. A later concrete
         // update can otherwise leave the entire computation symbolic.
-        if (outputs.size() > 1 && stored == body && t.constant(bits) &&
-            t.constant(bits)->isZero() && sum.element->getIntegerBitWidth() == 8 * sum.stride &&
+        if (axes.empty() && outputs.size() > 1 && stored == body && t.constant(bits) &&
+            t.constant(bits)->isZero() && sum.element->getIntegerBitWidth() == 8 * stride &&
             mem.flatObject(start)) {
           const APInt *count = t.constant(remaining);
           if (count && count->getActiveBits() <= 64 &&
-              count->getZExtValue() <= UINT64_MAX / sum.stride) {
-            mem.set(st, start, t.bv(0, 8), count->getZExtValue() * sum.stride);
+              count->getZExtValue() <= UINT64_MAX / stride) {
+            mem.set(st, start, t.bv(0, 8), count->getZExtValue() * stride);
             continue;
           }
         }
-        Term count = enc.resize(remaining, ptrBits, false);
+        Term count = out.stream ? t.bv(out.stream->cells, ptrBits)
+                                : enc.resize(remaining, ptrBits, false);
         if (seed) {
           start = mem.ptr(mem.object(start), t.bv(0, ptrBits));
           count = t.add(count, t.bv(1, ptrBits));
         }
-        mem.summarise(st, start, sum.stride, sum.element, count,
-                      [&t = t, k, lower, width, ptrBits, stored, bits](const Term &n) {
+        mem.summarise(st, start, stride, sum.element, count,
+                      [&t = t, k, lower, width, ptrBits, stored, bits,
+                       axes = std::move(axes)](Term n) {
                         Term i = width < ptrBits   ? t.extract(n, width - 1, 0)
                                        : width > ptrBits ? t.zext(n, width - ptrBits)
                                                          : n;
                         // Memory numbers elements from the suffix start.
+                        Term hit = t.boolean(true);
+                        if (!axes.empty()) {
+                          // Recover the tuple from the physical offset.
+                          // Out-of-range coordinates name padding.
+                          i = t.bv(0, width);
+                          for (auto [count, pitch] : reverse(axes)) {
+                            Term step = t.bv(pitch, width), size = t.bv(count, width);
+                            Term x = t.udiv(n, step);
+                            n = t.urem(n, step);
+                            hit = t.land(hit, t.ult(x, size));
+                            i = t.add(t.mul(i, size), x);
+                          }
+                        }
                         i = t.add(i, lower);
-                        LastWriter writer{i, t.substitute(stored, k, i)};
+                        LastWriter writer{i, t.land(hit, t.substitute(stored, k, i))};
                         return writer.bind(t, k, bits);
                       }, seed ? memory::Memory::ProvenanceWrites::PreserveFirst
                               : memory::Memory::ProvenanceWrites::Stored, {}, address);
@@ -12487,7 +12563,7 @@ private:
   // reached, or null for a form not handled here, a value of another loop
   // that is not one of l's inputs, or an AddRec of l when k is null.
   Term evaluate(const Frame &frame, FunctionInfo &fi, const SCEV *root, const Loop *l,
-                const Term &k) {
+                const Term &k, const DenseMap<const Loop *, Term> *indices = nullptr) {
     ScalarEvolution &se = fi.loops->scev();
     unsigned ptrBits = mem.pointerBits();
     DenseMap<const SCEV *, Term> memo;
@@ -12582,7 +12658,9 @@ private:
         auto *ar = cast<SCEVAddRecExpr>(e);
         // An enclosing loop's AddRec takes the iteration of it being walked.
         Term n = k;
-        if (ar->getLoop() != l) {
+        if (indices && indices->contains(ar->getLoop()))
+          n = indices->lookup(ar->getLoop());
+        else if (ar->getLoop() != l) {
           auto it = frame.iteration.find(ar->getLoop());
           n = it == frame.iteration.end() ? Term() : t.bv(APInt(64, it->second));
         }
@@ -18598,6 +18676,9 @@ private:
     // Shared atomics use SC events; private atomics use ordinary memory.
     if (auto *l = dyn_cast<LoadInst>(&inst)) {
       Term p = enc.value(l->getPointerOperand());
+      if (summary)
+        if (Term linear = summary->linearReads.lookup(l))
+          p = linear;
       sequentialMutexAccess(p, mem.layout().getTypeStoreSize(l->getType()).getFixedValue(), guard);
       if ((threads || mutexOnly) && mutexStorage(l->getPointerOperand(), p))
         throw Unsupported("raw mutex storage access");
@@ -20181,6 +20262,7 @@ private:
     bool filtered = false;
     bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};
+    DenseMap<const LoadInst *, Term> linearReads{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
   std::optional<Summarising> summary;
