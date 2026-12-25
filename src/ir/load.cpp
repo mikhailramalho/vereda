@@ -1215,10 +1215,17 @@ static std::string floatCastComment(const Instruction &cast) {
          (cast.getOpcode() == Instruction::FPToSI ? "signedbv" : "unsignedbv") + " on typecast";
 }
 
-// The operation a clang sanitizer check at call guards: the first
-// instrumented one on from the branch into the check's block, past the
-// checks clang chains in front of it (whose blocks end in unreachable).
+// The operation a clang sanitizer check at call guards: the first of the
+// kind it checks on from the branch into the check's block, past the checks
+// clang chains in front of it (whose blocks end in unreachable). Optimised
+// code moves an operation past the checks of others, and leaves their
+// arithmetic unmarked, so operations of another kind are passed over.
 static Instruction *guardedOperation(CallBase &call) {
+  StringRef callee = calledFunction(call)->getName();
+  unsigned code = callee == "llvm.ubsantrap"
+                      ? cast<ConstantInt>(call.getArgOperand(0))->getZExtValue()
+                  : callee == "__ubsan_handle_divrem_overflow_abort" ? 3
+                                                                     : 5;
   BasicBlock *check = call.getParent();
   BasicBlock *pred = check->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
@@ -1229,9 +1236,18 @@ static Instruction *guardedOperation(CallBase &call) {
         continue;
       switch (i.getOpcode()) {
       case Instruction::SDiv: case Instruction::SRem: case Instruction::UDiv:
-      case Instruction::URem: case Instruction::Shl: case Instruction::LShr:
-      case Instruction::AShr: case Instruction::FPToSI: case Instruction::FPToUI:
-        return &i;
+      case Instruction::URem:
+        if (code == 3) // DivremOverflow
+          return &i;
+        break;
+      case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
+        if (code == 20) // ShiftOutOfBounds
+          return &i;
+        break;
+      case Instruction::FPToSI: case Instruction::FPToUI:
+        if (code == 5) // FloatCastOverflow
+          return &i;
+        break;
       }
     }
     br = dyn_cast<CondBrInst>(next->getTerminator());
@@ -1505,18 +1521,18 @@ static void nameSanitizerChecks(Module &m) {
       continue;
     switch (op->getOpcode()) {
     case Instruction::SDiv:
-    case Instruction::SRem: {
-      if (callee != "__ubsan_handle_divrem_overflow_abort" &&
-          !(code && code->equalsInt(3))) // DivremOverflow
-        break;
+    case Instruction::SRem:
+    case Instruction::UDiv:
+    case Instruction::URem: {
       // A trap whose branches check only the divisor is a division by zero.
+      // The operation does not tell: a signed one may be gone, its trap kept.
       std::set<std::string> names;
       if (code)
         for (BasicBlock *pred : predecessors(c->getParent()))
           trapSanitizers(*c, pred, names);
       if (names.size() == 1 && names.count("integer-divide-by-zero"))
         nameCheck(*c, DivisionByZero);
-      else
+      else if (op->getOpcode() == Instruction::SDiv || op->getOpcode() == Instruction::SRem)
         nameCheck(*c, std::string("arithmetic overflow on ") +
                           (op->getOpcode() == Instruction::SDiv ? "div" : "modulus"));
       break;
@@ -1524,8 +1540,6 @@ static void nameSanitizerChecks(Module &m) {
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr: {
-      if (!code || !code->equalsInt(20)) // ShiftOutOfBounds
-        break;
       nameCheck(*c, Twine("undefined behavior on shift operation ") + op->getOpcodeName());
       // Split only clang's signed shl shape: the predecessor branches on
       // exponent-ok and a phi of the base check, straight into the shl's
@@ -1567,8 +1581,7 @@ static void nameSanitizerChecks(Module &m) {
     }
     case Instruction::FPToSI:
     case Instruction::FPToUI:
-      if (callee == "__ubsan_handle_float_cast_overflow_abort")
-        nameCheck(*c, floatCastComment(*op));
+      nameCheck(*c, floatCastComment(*op));
       break;
     }
   }
