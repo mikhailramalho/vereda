@@ -15,8 +15,6 @@ struct RankingAnalysis {
   std::optional<bool> totalFunction, supportedPrefix;
   llvm::SmallVector<llvm::Function *> pureHelpers;
   std::shared_ptr<const EntrySigns> signs;
-  // The last successful call used a structural orbit certificate, not a rank.
-  bool objectOrbit = false;
   RankingAnalysis(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
                   analysis::Loops &loops)
       : dt(dt), li(li), loops(loops), transition(transitionAnalysis(f, dt, li, loops)) {}
@@ -28,11 +26,9 @@ bool rankAddressOrder(llvm::Loop &loop, llvm::Value *pointer,
                       llvm::SmallVectorImpl<llvm::Instruction *> &order,
                       llvm::function_ref<bool(llvm::Value *)> input);
 
-// Proves termination by a structural orbit certificate or checked ranking.
+// Proves termination by a checked ranking.
 // Includes every finite inner exit. The client must also prove every child
 // loop independently, even if the outer relation has no backedges.
-// Object-offset orbit certificates use the termination property's in-bounds-access
-// premise. They never assume that signed arithmetic cannot overflow.
 // unsatisfiable answers one query; for a satisfiable one it fills values with
 // its model's value of each term of watch, or leaves it empty if one is unknown.
 bool ranking(llvm::Loop &loop, const Options &options, encode::Encoder &enc,

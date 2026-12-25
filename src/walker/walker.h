@@ -230,6 +230,8 @@ struct Options {
   bool inductInner = false;
   // Set when a refutation-only walk omitted any induction obligations.
   bool *partialInner = nullptr;
+  // Set when a step introduces an arbitrary loop state.
+  bool *arbitraryHeader = nullptr;
   // Permit proof-only overapproximations in the sequential base. A walk
   // using one must be discarded unless it proves all program obligations.
   bool *boundedReduction = nullptr;

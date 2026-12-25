@@ -1,14 +1,12 @@
 // RUN: -m32 --k-induction --max-k-step 16
 // RUN: -m64 --k-induction --max-k-step 16
-// EXPECT: Loop invariant candidate %\S+ \+ -1\*%\S+ \+ -1\*0 \+ 5 in \[0,1\)
-// EXPECT: Loop invariant candidate %\S+ \+ -1\*%\S+ \+ -1\*0 \+ %\S+ in \[0,1\)
-// EXPECT-NOT: Loop invariant candidate %\S+ \+ -1\*%\S+ in \[-5,-4\)
-// EXPECT-NOT: Loop invariant candidate %\S+ (\+ -1\*%\S+ )?\+ %\S+( \+ -1\*%\S+)? in \[0,1\)
+// EXPECT: Loop invariant candidate %\S+ \+ -1\*%\S+ in \[-5,-4\)$
+// EXPECT: Loop invariant candidate %\S+ \+ -1\*%\S+ \+ %\S+ in \[0,1\)$
+// EXPECT-NOT: Loop invariant candidate .* -1\*0 \+
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// The differences and the recurrences tie these counters in other written
-// forms (constant starts as terms or folded, terms in another order); each
-// equality is proposed once.
+// The recurrences tie these counters with constant starts folded into the
+// range; no producer adds the same equality with the start as a term.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);
 int main(void) {

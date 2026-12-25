@@ -15,7 +15,6 @@
 #include "checks/checks.h"
 #include "encode/backward.h"
 #include "encode/encoder.h"
-#include "encode/pdr.h"
 #include "ir/load.h"
 #include "ir/loop_split.h"
 #include "ir/threads.h"
@@ -536,6 +535,7 @@ struct BMCState {
   std::map<size_t, EntryBound> entryChecks;
   std::vector<std::pair<const GlobalVariable *, vereda::encode::Term>> entryProbes;
   bool partialInner = false;
+  bool arbitraryHeader = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
   bool checkedLassoRequested = false;
@@ -853,37 +853,6 @@ static unsigned boundedUnrollLimit(unsigned bound) {
 // A model of the original step can guide proposal selection. Only concrete
 // integers survive this step, never references into a previous solver.
 using StepInputs = std::map<const BasicBlock *, std::vector<vereda::analysis::CandidateValues>>;
-
-// Snapshot one complete integer register vector from the retained first
-// transition. A projection or an approximate image can only lose proposals.
-// The worker never has access to this solver or to the mutable walk.
-static void startPDR(BMCState &state, vereda::encode::PDR &pdr) {
-  using namespace vereda;
-  auto &t = state.terms;
-  const auto &step = state.transition;
-  if (step.entryValues.size() != 1 || t.hasAbstractDivisions() || t.hasAbstractFloatingPoint())
-    return;
-  auto &[header, start] = *step.entryValues.begin();
-  auto inputs = step.hypotheses.find(header), outputs = step.goals.find(header);
-  if (inputs == step.hypotheses.end() || outputs == step.goals.end() ||
-      inputs->second.size() != 1 || outputs->second.size() != 1)
-    return;
-  const auto &before = inputs->second.front(), &after = outputs->second.front();
-  SmallVector<encode::PDR::Register> regs;
-  for (const auto &phi : header->phis()) {
-    auto x = before.values.find(&phi), y = after.values.find(&phi);
-    auto initial = start.find(&phi);
-    if (initial == start.end() || x == before.values.end() || y == after.values.end())
-      return;
-    regs.push_back({&phi, initial->second, x->second, y->second});
-  }
-  auto bad = t.boolean(false);
-  for (const auto &c : state.checks)
-    if (c.comment == "reach_error")
-      bad = t.lor(bad, c.violated);
-  if (!regs.empty() && !t.isFalse(bad))
-    pdr.start(t, header, regs, after.guard, bad);
-}
 
 // Reuse the solved depth-one walk to sample the image of a proposed
 // affine hull. No retained terms escape the solver and neither SAT nor
@@ -1267,7 +1236,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         state.terms.abstractProducts(prefixes, any_of(candidates.list, [](const auto &c) {
           return c.witness && c.witness->productRecurrence;
         }));
-      state.terms.abstractFloatingPoint();
       if (state.resumable())
         stepInfo() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
@@ -1305,6 +1273,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (k != 1 || abstractInner.empty() || sample)
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
+      opts.arbitraryHeader = &state.arbitraryHeader;
       opts.inductionPath = path;
       opts.finishedBounds = &finishedBounds;
       opts.abstractInner = abstractInner;
@@ -1635,8 +1604,9 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         return result;
       };
       // Boxes first, since even the abstract query keeps exact additions. A
-      // point reached is a model of the exact step. No branching: with the
-      // whole state as inputs it proved no step, and it can take long.
+      // point reached is a model of the exact step. Branch only for a
+      // fully executed loop, where the inputs still come from the
+      // prefix. Splitting an arbitrary header state can be exponential.
       auto byBoxes = [&]() -> std::optional<vereda::solver::Verdict> {
         using vereda::solver::BoxResult;
         using vereda::solver::Status;
@@ -1676,7 +1646,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           extend = confirm;
         vereda::solver::Verdict result;
         result.status.assign(state.checks.size(), Status::Holds);
-        auto property = tryBoxes(state.terms, properties, /*branch=*/false, stepInfo, extend);
+        auto property = tryBoxes(state.terms, properties, !state.arbitraryHeader, stepInfo, extend);
         if (property.kind == BoxResult::Open)
           return {};
         if (property.kind == BoxResult::Reached) {
@@ -2211,8 +2181,8 @@ static void reportProperties(vereda::checks::Checks &checks,
 
 // A scalar summary cannot be reconstructed from its modular model. Look
 // for a concrete witness in the shortest nonempty loop execution instead.
-// This is a private, post-SAT query. Its failure never changes a verdict.
-// The verdict is printed after it, so a hard query may not hold that up.
+// This is a private, post-SAT query. Its failure never changes a verdict,
+// and it may not end, so the verdict is printed before it.
 static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
                              function_ref<void(vereda::solver::Model &,
                                                const vereda::walker::Trace &,
@@ -2222,7 +2192,6 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
     consumeError(solver.takeError());
     return false;
   }
-  (*solver)->setTimeout(2000); // milliseconds a query; the first unknown ends it
   BMCState replay(std::move(*solver), fn);
   vereda::walker::Options opts;
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
@@ -2770,6 +2739,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // The time so far goes before each error trace, which is not solving
   // time, and after solving when there is no trace.
   bool traced = false, witnessWritten = false;
+  // The search for a concrete witness, run once the verdict is out.
+  std::function<void()> replayWitness;
   auto solvingTime = [&] {
     std::string msg;
     raw_string_ostream(msg) << "Solving time: " << solveTime.elapsed() << " (peak memory "
@@ -2792,6 +2763,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     model.assumeTrue(c.violated);
     auto emit = [&](vereda::solver::Model &model, const vereda::walker::Trace &trace,
                     const vereda::checks::Checks &checks, size_t idx) {
+      const vereda::checks::Check &c = checks[idx];
       vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
       if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
@@ -2826,17 +2798,29 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         // Match violationWitness, which also refuses an unknown guard.
         if (auto *entered = model.value(step.guard); entered && entered->isZero())
           continue;
-        if (mayReplay) {
+        // The model does not outlive this call, so keep the trace as text.
+        std::string text;
+        raw_string_ostream os(text);
+        vereda::witness::printCounterexample(model, trace, checks, idx, os, showLibraryStates);
+        auto refuse = [text = std::move(text), at = trace.loc(step).display()] {
+          outs() << text;
+          errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
+                    "scalar loop summary at " << at << "\n";
+        };
+        if (!mayReplay) {
+          refuse();
+          return;
+        }
+        replayWitness = [&fn, goal = c, emit, refuse = std::move(refuse)] {
+          outs().flush();
           try {
-            if (compactViolation(fn, c, emit))
+            if (compactViolation(fn, goal, emit))
               return;
           } catch (const vereda::Unsupported &) {
             // Retain the original trace and the scalar witness refusal.
           }
-        }
-        vereda::witness::printCounterexample(model, trace, checks, idx, outs(), showLibraryStates);
-        errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
-                  "scalar loop summary at " << trace.loc(step).display() << "\n";
+          refuse();
+        };
         return;
       }
     }
@@ -3139,6 +3123,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                    (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
            : property == Property::ValidMemSafety ? "FALSE_DEREF"
                                                   : "FALSE_OVERFLOW");
+    if (replayWitness)
+      replayWitness();
     return finish(1);
   }
   if (kInduction)
@@ -3502,7 +3488,6 @@ static int run(int argc, char **argv) {
   }
   if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
-    bool orbitBounded = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
@@ -3553,18 +3538,17 @@ static int run(int argc, char **argv) {
             }
             return answer == camada::CheckResult::UNSAT;
           }, rankingAnalysis.get());
-      orbitBounded |= proven && rankingAnalysis->objectOrbit;
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen, callback] =
+    auto [unbounded, unseen, callback, leavesObject] =
         vereda::analysis::termination(*rankingEntry, proveLoop);
     if (!unseen.empty())
       return finish(unknown(unseen));
     callbackRefusal = callback;
     if (unbounded.empty()) {
       results();
-      if (orbitBounded)
+      if (leavesObject)
         outs() << "\nObject-offset orbits and loop bounds prove termination\n\n";
       else if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
@@ -3983,7 +3967,6 @@ searchProof:
   std::vector<unsigned> solvedDepth(stepHeaders.size(), 0);
   std::vector<bool> stepLimited(stepHeaders.size(), false);
   bool stepUnavailable = false;
-  vereda::encode::PDR pdr;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(stepFn->getParent(), false);
   vereda::walker::Candidates candidates;
@@ -3991,6 +3974,29 @@ searchProof:
     candidates.list = vereda::analysis::reachableCandidates(
         *stepFn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  std::vector<vereda::analysis::Candidate> affine;
+  // The first step gets the plain differences between counters. The other
+  // equalities can be slow to check, so they wait for the retry below. This
+  // is the split the separate difference producer had.
+  if (sequentialInduction) {
+    vereda::util::Stopwatch affineTime;
+    info() << "Starting affine analysis\n";
+    outs().flush();
+    vereda::analysis::AffineStats affineStats;
+    affine = vereda::analysis::affineCandidates(
+        *stepFn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+    info() << "Affine analysis coordinates: " << affineStats.coordinates
+           << " in " << affineStats.hulls << " hulls, " << affine.size()
+           << " equalities\n";
+    for (const auto &c : affine)
+      if (vereda::analysis::isDifference(c) &&
+          llvm::none_of(candidates.list, [&](const auto &known) {
+            return vereda::analysis::sameAffineEquality(known, c);
+          }))
+        candidates.list.push_back(c);
+    info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
+    outs().flush();
+  }
   for (auto &c : closureProposals)
     candidates.list.push_back(std::move(c));
   if (sequentialInduction && !invariantMarkers.empty()) {
@@ -4097,11 +4103,12 @@ searchProof:
   };
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!inductionStorageStop.empty()) {
-      if (workers.step())
-        return finish(unknown(inductionStorageStop));
       info() << "Abandoning induction after retained storage exhaustion; continuing base checks\n";
+      outs().flush();
       for (auto &step : retainedSteps)
         step.reset();
+      if (workers.step())
+        retained.reset(); // Only the base process still needs its prefix.
       inductionStorageExhausted = true;
       inductionStorageStop.clear();
     }
@@ -4125,7 +4132,12 @@ searchProof:
     const size_t flags = sizeof(k) + 2;
     const size_t width = flags + 2 * stepHeaders.size() + candidates.list.size();
     if (workers.step()) {
+      // The step is the parent. Claiming UNKNOWN here would kill a live
+      // base. Drain its bounds until the ordinary handshake forwards its
+      // verdict (including UNKNOWN), or the worker disconnects.
       auto data = workers.next();
+      while (inductionStorageExhausted && !data.empty())
+        data = workers.next();
       if (data.empty())
         return finish(unknown("base worker lost after completed bounds"));
       std::memcpy(&k, data.data(), sizeof(k));
@@ -4536,26 +4548,10 @@ searchProof:
               return true;
           return false;
         };
-        vereda::util::Stopwatch affineTime;
-        info() << "Starting affine analysis\n";
-        outs().flush();
-        vereda::analysis::AffineStats affineStats;
-        auto affine = vereda::analysis::affineCandidates(
-            *stepFn, {property == Property::UnreachCall, multiProperty}, &affineStats);
         if (depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth && samples[blockedStep])
           sampleAffineImages(*retainedSteps[blockedStep], *samples[blockedStep], affine);
-        if (workers.step() && !dumpSMTToo && !multiProperty && depth == 1 &&
-            property == Property::UnreachCall && stepHeaders.size() == 1 &&
-            stepSettled[blockedStep] && solvedDepth[blockedStep] == depth &&
-            retainedSteps[blockedStep] && samples[blockedStep])
-          startPDR(*retainedSteps[blockedStep], pdr);
-        info() << "Affine analysis coordinates: " << affineStats.coordinates
-               << " in " << affineStats.hulls << " hulls, " << affine.size()
-               << " equalities\n";
         for (auto &c : affine) {
-          if (!relevantHeader(c))
-            continue;
           auto equivalent = [&](const auto &known) {
             return vereda::analysis::sameAffineEquality(known, c);
           };
@@ -4566,8 +4562,6 @@ searchProof:
         // even when a queued claim already excludes the step sample. Keep
         // them for the base and preservation checks rather than using that
         // single sample to discard the whole affine family.
-        info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
-        outs().flush();
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
@@ -4676,15 +4670,6 @@ searchProof:
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         proposeToSteps(released);
       }
-      // The ordinary step already failed at this bound. A fixed point
-      // should need just one transition. Rebuild that step with fresh
-      // initiation and preservation obligations, retaining the deeper base.
-      if (!retry && stepBlocked() && workers.step())
-        if (auto c = pdr.take()) {
-          info() << "Checking property-directed clauses at depth one\n";
-          depth = 1;
-          proposeToSteps({*c});
-        }
     } while (retry);
     // Two iterations in a row may tell apart what one arbitrary state joins:
     // see whether a way of some branch never follows another. The loops that
