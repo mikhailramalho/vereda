@@ -1105,7 +1105,7 @@ static bool strengthenStep(const StepInputs &inputs,
 static vereda::solver::BoxResult tryBoxes(vereda::encode::Terms &terms,
                                           ArrayRef<const vereda::checks::Check *> checks,
                                           bool branch, function_ref<raw_ostream &()> log,
-                                          function_ref<bool(size_t)> confirm = {}) {
+                                          function_ref<std::optional<bool>(size_t)> confirm = {}) {
   vereda::util::Stopwatch time;
   std::vector<camada::SMTExprRef> claims;
   for (const auto *c : checks)
@@ -1666,7 +1666,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           observe(*properties[i], model);
           return true;
         };
-        function_ref<bool(size_t)> extend;
+        function_ref<std::optional<bool>(size_t)> extend;
         if (sample || !state.entryProbes.empty())
           extend = confirm;
         vereda::solver::Verdict result;
@@ -2673,8 +2673,13 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     auto byBoxes = [&](bool branch) -> std::optional<Verdict> {
       if (multiProperty || !terms.hasFloatOperations())
         return {};
+      // Before the scope, as in the step below.
+      if (branch)
+        terms.hasDeferredFreeOrder();
       state->solver->push();
       auto restore = scope_exit([&] { state->solver->pop(); });
+      if (branch)
+        terms.constrainDivisions();
       terms.constrainFloatingPoint();
       // Program claims first, then the cuts.
       SmallVector<const vereda::checks::Check *> claims;
@@ -2682,7 +2687,24 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         for (const auto &c : checks)
           if (c.isUnwinding() == cut && (cut || c.baseCandidate == SIZE_MAX))
             claims.push_back(&c);
-      auto boxes = tryBoxes(terms, claims, branch, info);
+      // At the point the solver has only the rest of the run to find, and its
+      // model is the counterexample. A cut needs none.
+      const vereda::checks::Check *failed = nullptr;
+      auto confirm = [&](size_t i) -> std::optional<bool> {
+        if (claims[i]->isUnwinding())
+          return {};
+        if (vereda::encode::checked(*state->solver, state->solver->checkSatAssuming(
+                terms.withChainOrder({terms.solverTerm(claims[i]->violated)}))) !=
+            camada::CheckResult::SAT)
+          return false;
+        vereda::solver::Model model(*state->solver, terms);
+        model.assumeTrue(claims[i]->violated);
+        failed = &checks[selectViolation(claims[i] - checks.data(), model)];
+        onViolated(*failed, model);
+        return true;
+      };
+      auto boxes = branch ? tryBoxes(terms, claims, branch, info, confirm)
+                          : tryBoxes(terms, claims, branch, info);
       Verdict result;
       result.status.assign(checks.size(), Status::NotChecked);
       for (const auto *c : ArrayRef(claims).take_front(boxes.claim)) {
@@ -2692,6 +2714,12 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       }
       if (boxes.kind == BoxResult::Refuted) {
         state->abstractBaseProof = true;
+        return result;
+      }
+      if (failed) {
+        result.kind = Verdict::Violated;
+        result.check = failed;
+        result.status[failed - checks.data()] = Status::Fails;
         return result;
       }
       // A cut that seems open only asks for a larger bound, so it needs no

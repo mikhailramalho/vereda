@@ -1067,7 +1067,7 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
 }
 
 BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given, bool branch,
-                        function_ref<bool(size_t)> confirm) {
+                        function_ref<std::optional<bool>(size_t)> confirm) {
   BoxResult out;
   if (given.empty()) {
     out.kind = BoxResult::Refuted;
@@ -1141,11 +1141,14 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
     bool unknown = llvm::any_of(f.inputs, [&](unsigned i) {
       return f.nodes[i].kind != BITWUZLA_KIND_CONSTANT;
     });
+    std::optional<bool> confirmed;
     if (out.kind == BoxResult::Reached && confirm) {
       f.assertPoint(instance); // in the scope opened above
-      if (!confirm(claim))
+      confirmed = confirm(claim);
+      if (confirmed == false)
         out.kind = BoxResult::Open;
-    } else if (out.kind == BoxResult::Reached && (unknown || !others.empty())) {
+    }
+    if (out.kind == BoxResult::Reached && !confirmed && (unknown || !others.empty())) {
       // Facts left out, or the operation an input stands for, may exclude the
       // point. The solver decides that. The values given fold the arithmetic,
       // but only in a solver that has not taken in the assertions yet.
@@ -1176,7 +1179,7 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
 }
 #else
 BoxResult refuteByBoxes(camada::SMTSolver &, ArrayRef<camada::SMTExprRef>, bool,
-                        function_ref<bool(size_t)>) {
+                        function_ref<std::optional<bool>(size_t)>) {
   return {};
 }
 #endif
