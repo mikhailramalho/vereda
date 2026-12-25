@@ -71,4 +71,44 @@ initialization and one-dimensional scans. Neither proof is available
 with this branch alone. Stopping the producer one element early prevented
 all four proofs. The read-prefix implementation remains in #2719.
 
+## Review against main c4da7ad83
+
+If a replay is available, a filtered loop retains its exact joint state.
+For instance, replacing every rejected input with a fixed value can lose
+the relation between a cell and its row and column. The three controls
+using a varying lower bound, a bound depending on two indices, and a
+conditional assumption each proved at bound 1 at both widths.
+
+When all streams have the same padded projection, use their physical
+cell number as the iteration index. The span bounds the outer coordinate.
+Each inner coordinate must still be inside its axis. Apply this guard
+both to the representative body and to each installed output, including
+a filtered output whose written guard was replaced. The direct physical
+read then preserves source and destination correspondence without
+composing the inverse projection with the source address.
+
+With ILP32, incremental BMC and k-induction, the 20 array-multidimensional
+tasks had seven proofs on both builds within 12 seconds each. The 60
+standard ground tasks with unreach-call in array-examples had 27 proofs
+and 19 violations each within six seconds per task. No benchmark changed
+verdict or gained a solution. The reviewed branch lost copy-partial-2-n-u.
+It now proves at bound 1 in 3.0–3.1 seconds of verifier time, still slower
+than main's 0.6 seconds at bound 501. Add, copy, diff and init on the
+dense two-dimensional examples also prove at bound 1.
+
+Among 33 local controls at bound 513 and eight seconds each, main proved
+seven on ILP32 and the revision proved 15. Both found the same 15
+violations. LP64 matched the revised ILP32 verdicts. Two additional adverse controls at each width checked shared
+row padding, distinct store guards, the first cell beyond the span and
+a common fresh value. The safe versions proved at bound 1 and changing
+the expected value of a hole exposed the violation. All 87 focused
+regressions passed.
+
+Giving existing exact replay priority on every finished loop restored
+the base proof on the partial copy but also lost the dense addition
+proof at bound 1 to retained storage exhaustion. Giving it priority
+only on padded footprints still needed the division queries. The base
+has completed the dense initializer at that point, but the partial
+copy has no completed replay available.
+
 Follow-up issues: #1736, #2752

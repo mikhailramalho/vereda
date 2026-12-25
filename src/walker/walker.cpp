@@ -9037,16 +9037,7 @@ private:
              [](const Caller &caller) { return caller.state.call; })));
     if (opts.inductionHeader && !start &&
         (exactNest || (!checkingInduction && !innerInvocation(l)))) {
-      // The base still visits the original checks and records witness
-      // inputs. The induction prefix only needs the completed effect.
-      if (!selected && !checkingInduction && !innerInvocation(l) &&
-          opts.induction && opts.summarise && !opts.uninitCheck &&
-          !opts.inputProbe && opts.cycleInputs.empty()) {
-        auto domain = loopsFor(fi, *header->getParent()).writerDomain(l);
-        if (domain && summarise(frame, fi, l, start, false, nullptr, &*domain))
-          return;
-      }
-      // Without a proved summary keep the joint exit state of short
+      // Prefer the exact joint exit state for filtered, short
       // finite loops. SCEV only budgets this work. Every back edge must
       // disappear under ordinary guarded execution.
       uint64_t work = 0;
@@ -9063,6 +9054,19 @@ private:
         if (auto *n = dyn_cast<SCEVConstant>(loopsFor(fi, *header->getParent())
                                                  .scev().getConstantMaxBackedgeTakenCount(l)))
           limit = std::max(limit, n->getAPInt().getLimitedValue());
+      }
+      // The base still visits the original checks and records witness
+      // inputs. The induction prefix only needs the completed effect.
+      if (!selected && !checkingInduction && !innerInvocation(l) &&
+          opts.induction && opts.summarise && !opts.uninitCheck &&
+          !opts.inputProbe && opts.cycleInputs.empty()) {
+        auto domain = loopsFor(fi, *header->getParent()).writerDomain(l);
+        // A filtered summary can admit extra values at an index where
+        // its replacement tuple fails the assumption. Keep the exact
+        // joint state whenever the original replay can construct it.
+        if (domain && !(limit && domain->effect.filtered) &&
+            summarise(frame, fi, l, start, false, nullptr, &*domain))
+          return;
       }
       if (limit) {
         if (selected) {
@@ -11074,17 +11078,41 @@ private:
       if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
         last.push_back({v, at(v, trips)});
     SmallVector<std::pair<Value *, Term>, 4> coordinates;
+    bool physical = false;
+    Term footprint = t.boolean(true);
     if (domain) {
-      // Keep the scalar exit at the outer trip count. Only the store
-      // lambdas and fresh inputs use the product of all trip counts.
-      trips = t.bv(domain->size, k.width());
+      // Streams sharing a projection can all use the physical cell
+      // number. This avoids converting a source address to coordinates
+      // and back when reading a previously copied element.
+      const auto &reference = domain->streams.front();
+      physical = !reference.projection.empty() &&
+          llvm::all_of(domain->streams, [&](const auto &stream) {
+            return stream.projection == reference.projection;
+          });
+      trips = t.bv(physical ? reference.cells : domain->size, k.width());
       DenseMap<const Loop *, Term> indices;
       Term q = k;
-      for (auto [axis, count] : reverse(domain->axes)) {
-        Term n = t.bv(count, k.width());
-        indices[axis] = axis == l ? q : t.urem(q, n);
-        if (axis != l)
-          q = t.udiv(q, n);
+      if (physical) {
+        // Only cells inside the span are observed. Compute quotient
+        // and remainder at the width of the largest possible cell.
+        t.bound(k, reference.cells);
+        for (auto [axis, dimension] :
+             llvm::zip_equal(domain->axes, reverse(reference.projection))) {
+          Term pitch = t.bv(dimension.second, k.width());
+          Term x = t.udiv(q, pitch);
+          q = t.urem(q, pitch);
+          indices[axis.loop] = x;
+          // The enclosing span already bounds the outer coordinate.
+          if (axis.loop != l)
+            footprint = t.land(footprint, t.ult(x, t.bv(axis.count, k.width())));
+        }
+      } else {
+        for (auto [axis, count] : reverse(domain->axes)) {
+          Term n = t.bv(count, k.width());
+          indices[axis] = axis == l ? q : t.urem(q, n);
+          if (axis != l)
+            q = t.udiv(q, n);
+        }
       }
       auto coordinate = [&](Value *v) {
         return se.isSCEVable(v->getType())
@@ -11131,6 +11159,7 @@ private:
       // k remains an absolute iteration number; the checkpoint already owns
       // every effect before begin, including its checks and nondet bindings.
       Term inRange = t.land(t.lnot(t.ult(k, lower)), t.ult(k, trips));
+      inRange = t.land(inRange, footprint);
       body = t.land(guard, inRange);
       if (partialBound)
         body = t.land(body, partialBound);
@@ -11242,7 +11271,7 @@ private:
           // For a linear stream the address is already known as a
           // function of k. Reconstructing and then recombining every
           // coordinate would put a divider into every later read.
-          if (range.projection.empty())
+          if (physical || range.projection.empty())
             linearReads[range.read] = mem.advance(p, t.mul(k, t.bv(range.stride, k.width())));
         }
       }
@@ -11426,11 +11455,13 @@ private:
         unsigned width = k.width(), ptrBits = mem.pointerBits();
         uint64_t stride = out.stream ? out.stream->stride : sum.stride;
         SmallVector<std::pair<uint64_t, uint64_t>, 2> axes;
-        if (out.stream)
+        if (physical)
+          stored = t.land(stored, footprint);
+        else if (out.stream)
           axes = out.stream->projection;
         // An unconditional contiguous zero fill needs no indexed lambda. A later concrete
         // update can otherwise leave the entire computation symbolic.
-        if (axes.empty() && outputs.size() > 1 && stored == body && t.constant(bits) &&
+        if (!physical && axes.empty() && outputs.size() > 1 && stored == body && t.constant(bits) &&
             t.constant(bits)->isZero() && sum.element->getIntegerBitWidth() == 8 * stride &&
             mem.flatObject(start)) {
           const APInt *count = t.constant(remaining);
