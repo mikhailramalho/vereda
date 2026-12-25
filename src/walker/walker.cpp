@@ -8070,12 +8070,22 @@ private:
     return p;
   }
 
+  // What the written prefix claims of an arrival, and whether that fixes the
+  // value of every element of the array at base.
+  struct WrittenClaim {
+    std::function<Term(Arrival &)> holds;
+    Term base;
+    bool exact;
+  };
+
   BackedgeCheck prefixes(const Frame &frame, FunctionInfo &fi, Loop *l,
                          SmallVectorImpl<Arrival> &entry, const memory::State &snapshot,
                          Arrival &pre) {
-    SmallVector<BackedgeCheck, 3> checks{writtenPrefix(l, entry, snapshot, pre),
-                                         predicateCount(frame, fi, l, entry, pre),
-                                         readPrefixes(l, entry, pre)};
+    std::optional<WrittenClaim> written;
+    SmallVector<BackedgeCheck, 3> checks{writtenPrefix(l, entry, snapshot, pre, written),
+                                         readPrefixes(l, entry, pre, written)};
+    // The count describes the array as the claims above leave it.
+    checks.push_back(predicateCount(frame, fi, l, entry, pre));
     erase_if(checks, [](const auto &check) { return !check; });
     if (checks.empty())
       return {};
@@ -8091,7 +8101,8 @@ private:
   // to the comparison's other operand. An array that satisfies the claim is
   // unchanged, so no state it describes is lost. The checks use one arbitrary
   // element and the array as it is.
-  BackedgeCheck readPrefixes(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre) {
+  BackedgeCheck readPrefixes(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre,
+                             const std::optional<WrittenClaim> &written) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
     struct Read {
@@ -8212,6 +8223,18 @@ private:
       std::swap(enc.facts, pre.facts);
       if (!mem.prefixObject(pre.mem, base, bytes))
         continue;
+      // Exact elements already decide a claim about nothing else that the
+      // loop changes.
+      auto changes = [l](const Instruction *i) {
+        return isa<LoadInst>(i) || any_of(i->operands(), [l](const Use &use) {
+          auto *v = dyn_cast<Instruction>(use);
+          return v && l->contains(v);
+        });
+      };
+      auto *cmp = cast<Instruction>(list[n].prefixStore);
+      if (written && written->exact && written->base == base && !changes(cmp) &&
+          none_of(goal->instructions, changes))
+        continue;
       // Every index below the counter, without its sign bit, so that the later
       // code may extend it either way.
       unsigned width = std::min(goal->counter->getType()->getIntegerBitWidth() - 1,
@@ -8249,8 +8272,9 @@ private:
       return {};
     check(reads, entry);
     // Two claims about one element can undo each other's replacement. State
-    // them again for the element the checks use and for the first one.
-    Term facts = t.boolean(true);
+    // them again for the element the checks use and for the first one. Without
+    // this, a false claim here would also refute a true written prefix.
+    Term facts = written ? written->holds(pre) : t.boolean(true);
     for (const Read &read : reads)
       if (auto holds = obligation(read, pre)) {
         APInt first(64, list[read.n].readGoal->first);
@@ -8266,7 +8290,8 @@ private:
   // Equality claims also check the frame, including the unwritten suffix,
   // so a same-index update can use the element as it was on entry.
   BackedgeCheck writtenPrefix(Loop *l, SmallVectorImpl<Arrival> &entry,
-                            memory::State snapshot, Arrival &pre) {
+                            memory::State snapshot, Arrival &pre,
+                            std::optional<WrittenClaim> &claim) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
     auto &list = opts.candidates->list;
@@ -8405,26 +8430,28 @@ private:
       return state;
     };
     size_t n = it - list.begin();
+    Term offset = enc.fresh(IntegerType::get(ty->getContext(), bits), "prefix.offset");
+    auto holdsAt = [=, this](Arrival &a) {
+      Term cur = a.phiValues.front();
+      Term holds;
+      if (limit) {
+        Term in = t.land(t.ule(first, j), t.ult(j, cur));
+        auto context = mem.getContext();
+        mem.setContext(a.guard);
+        auto copy = a.mem;
+        Term x = mem.load(copy, mem.ptr(mem.object(base), off), ty);
+        mem.setContext(context);
+        holds = t.lor(t.lnot(in), allowed(x));
+      } else {
+        auto state = expected(cur);
+        holds = mem.prefixData(a.mem, state, base, offset);
+      }
+      return t.land(bounds(cur), holds);
+    };
     auto check = [=, this](SmallVectorImpl<Arrival> &arrivals) {
       Term bad = t.boolean(false);
-      Term offset = enc.fresh(IntegerType::get(ty->getContext(), bits), "prefix.offset");
-      for (Arrival &a : arrivals) {
-        Term cur = a.phiValues.front();
-        Term holds;
-        if (limit) {
-          Term in = t.land(t.ule(first, j), t.ult(j, cur));
-          auto context = mem.getContext();
-          mem.setContext(a.guard);
-          auto copy = a.mem;
-          Term x = mem.load(copy, mem.ptr(mem.object(base), off), ty);
-          mem.setContext(context);
-          holds = t.lor(t.lnot(in), allowed(x));
-        } else {
-          auto state = expected(cur);
-          holds = mem.prefixData(a.mem, state, base, offset);
-        }
-        bad = t.lor(bad, t.land(a.guard, t.lnot(t.land(bounds(cur), holds))));
-      }
+      for (Arrival &a : arrivals)
+        bad = t.lor(bad, t.land(a.guard, t.lnot(holdsAt(a))));
       auto &cs = *opts.candidates;
       cs.checks.resize(cs.list.size(), SIZE_MAX);
       bool was = std::exchange(assumingIteration, false);
@@ -8445,6 +8472,7 @@ private:
     }
     pre.guard = t.land(pre.guard, bounds(cur));
     mem.prefixData(pre.mem, state, base);
+    claim = {holdsAt, base, !limit};
     return check;
   }
 
