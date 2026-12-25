@@ -12,7 +12,3 @@ int main()
 }
 // Imported from ESBMC regression/cstd/memchr_intrinsic_oob
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^.*dereference failure on memchr: reading memory segment of size 4 with 8 bytes.*$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL

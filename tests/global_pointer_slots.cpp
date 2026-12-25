@@ -52,8 +52,30 @@ static void checkIndices(unsigned bits) {
       %s4 = select i1 %cond, i32 %s3, i32 %s3
       %s5 = select i1 %cond, i32 %s4, i32 %s4
       %s6 = select i1 %cond, i32 %s5, i32 %s5
-      %budget = getelementptr i8, ptr %p, i32 %s6
+      %shared = getelementptr i8, ptr %p, i32 %s6
       %product = getelementptr [4 x i8], ptr %p, i32 %limited, i32 %top
+      %three = urem i32 %x, 3
+      %flipped = xor i32 %three, 5
+      %eight = select i1 %cond, i32 0, i32 8
+      %joined = or i32 %flipped, %eight
+      %odd = getelementptr i8, ptr %p, i32 %joined
+      %far = select i1 %cond, i32 1, i32 32
+      %shifted = shl i32 5, %far
+      %overshift = getelementptr i8, ptr %p, i32 %shifted
+      %quotient = sdiv i32 -1000, %three
+      %divZero = getelementptr i8, ptr %p, i32 %quotient
+      br label %loop
+    loop:
+      %count = phi i32 [ 0, %0 ], [ %next, %loop ]
+      %ring = phi i32 [ 0, %0 ], [ %turn, %loop ]
+      %cycle = getelementptr i8, ptr %p, i32 %count
+      %next = add i32 %count, 1
+      %cell = getelementptr i8, ptr %p, i32 %ring
+      %following = add i32 %ring, 1
+      %turn = urem i32 %following, 3
+      %after = add i32 %turn, 1
+      br i1 %cond, label %loop, label %end
+    end:
       ret void
     }
   )",
@@ -63,8 +85,9 @@ static void checkIndices(unsigned bits) {
   assert(!verifyModule(*module, &errs()));
   auto *vars = module->getFunction("test")->getValueSymbolTable();
   auto offsets = [&](StringRef name) {
+    vereda::analysis::IndexValues indices(64);
     return vereda::analysis::pointerOffsets(*cast<GEPOperator>(vars->lookup(name)),
-                                            module->getDataLayout());
+                                            module->getDataLayout(), indices);
   };
   auto negative = offsets("negative");
   assert(negative.size() == 2 && is_contained(negative, APInt(bits, -128, true).getZExtValue()) &&
@@ -78,14 +101,33 @@ static void checkIndices(unsigned bits) {
   assert(offsets("exact").size() == 64);
   auto bit = offsets("bit");
   assert(bit.size() == 2 && is_contained(bit, 0) && is_contained(bit, 1));
-  for (auto name : {"partial", "bad", "tooMany", "huge", "budget", "product"})
+  // Every select has two paths to %top, but each value is visited once.
+  assert(offsets("shared").size() == 4);
+  auto odd = offsets("odd");
+  assert(odd.size() == 6);
+  for (unsigned i : {5, 4, 7, 13, 12, 15})
+    assert(is_contained(odd, i));
+  // The remainder bounds the phi whatever value the cycle feeds it.
+  assert(offsets("cell").size() == 3);
+  // The answers on a cycle do not depend on which one is asked first.
+  auto pair = [&](StringRef first, StringRef second) {
+    vereda::analysis::IndexValues indices(64);
+    auto ask = [&](StringRef name) { return indices.list(vars->lookup(name)).size(); };
+    size_t a = ask(first), b = ask(second);
+    return std::make_pair(a, b);
+  };
+  using Sizes = std::pair<size_t, size_t>;
+  assert(pair("following", "turn") == Sizes(0, 3) && pair("turn", "following") == Sizes(3, 0));
+  assert(pair("after", "turn") == Sizes(3, 3) && pair("turn", "after") == Sizes(3, 3));
+  for (auto name : {"partial", "bad", "cycle", "overshift", "divZero", "tooMany", "huge", "product"})
     assert(offsets(name).empty());
 
   auto *call = cast<CallBase>(vars->lookup("call"));
   auto *addr = call->getCalledFunction()->getValueSymbolTable()->lookup("addr");
   auto &gep = *cast<GEPOperator>(addr);
-  assert(vereda::analysis::pointerOffsets(gep, module->getDataLayout()).empty());
-  auto actual = vereda::analysis::pointerOffsets(gep, module->getDataLayout(), call);
+  vereda::analysis::IndexValues anyCall(64), oneCall(64, call);
+  assert(vereda::analysis::pointerOffsets(gep, module->getDataLayout(), anyCall).empty());
+  auto actual = vereda::analysis::pointerOffsets(gep, module->getDataLayout(), oneCall);
   assert(actual.size() == 1 && actual.front() == 5);
 }
 

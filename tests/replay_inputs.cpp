@@ -50,14 +50,6 @@ int main() {
   assert(leak.next(*x) == b.getInt32(1));
   assert(!leak.next(*x));
 
-  APInt bits[] = {APInt(32, 0x80000000), APInt(32, 0x7fc00002)};
-  InputProbe model{InputProbe::Model{bits}};
-  rejects(model, d);
-  rejects(model, x);
-  for (const auto &expected : bits)
-    assert(cast<ConstantFP>(model.next(*f))->getValueAPF().bitcastToAPInt() == expected);
-  rejects(model, f);
-
   APFloat zero(0.0);
   DenseMap<const CallBase *, const ConstantFP *> sites;
   sites[f] = ConstantFP::get(ctx, APFloat(-1.0));

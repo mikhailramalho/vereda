@@ -24,6 +24,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <bit>
 #include <cstdint>
@@ -267,14 +268,6 @@ public:
   void constrainFloatingPoint();
   // Strengthen the abstract query only after a possible violation.
   bool refineFloatingPointNaNs();
-  // A retained base prefix must stay exact across renewal and rollback.
-  void finishBaseFloatingPoint() {
-    fpAbstraction = false;
-    for (const auto &[result, exact] : fpDefinitions)
-      addDefinition(fromSolver(s.mkEqual(result, exact)));
-    fpDefinitions.clear();
-    pendingNaNs.clear();
-  }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   bool hasPreservedQueryState() const { return keepQueries; }
@@ -336,7 +329,7 @@ public:
            preservedArrays.size() + writtenArrays.size() + sharedWrite.size() +
            inWrite.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
-           givenCache.size() + scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
+           givenCache.size() + scratch.size() + sscratch.size() + bitFacts.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
            constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
            pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
@@ -366,8 +359,8 @@ public:
   Ref bvor(const Ref &a, const Ref &b);
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
-  // Number of low bits proved zero on every path.
-  unsigned zeros(const Ref &e);
+  // The bits of e proved zero or one on every path.
+  llvm::KnownBits knownBits(const Ref &e);
   // Count leading or trailing zero bits, returning the width for zero.
   Ref countZeros(const Ref &a, bool leading);
   Ref concat(const Ref &hi, const Ref &lo);
@@ -763,7 +756,6 @@ private:
   uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth);
-  friend struct PdrCircuit;
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
@@ -776,7 +768,7 @@ private:
         : op(op), a(a), b(b), c(c), x(x), y(y) {}
     Op op;
     // Lazy structural property of this immutable DAG, in the padding before a.
-    mutable int8_t hasProduct = -1;
+    mutable int8_t products = -1;
     Ref a, b, c;
     // Extract bounds or extension width; Store x is its parent entry plus one.
     unsigned x = 0, y = 0;
@@ -832,18 +824,11 @@ private:
   };
   std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
-  enum class ChoiceShape { Chain, Dag };
-  template <ChoiceShape shape, typename Visit>
-  Ref foldLeaves(const Ref &x, const Node &root, Visit visit);
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
-  bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
-  Ref extractLeaf(const Ref &e, unsigned hi, unsigned lo);
-  // Constant result of extract(e, hi, lo), or null without building terms.
-  // It must fold exactly where extract folds to a constant: the same rules,
-  // in the same order (extract's lift applies only to an ite with constant
-  // arms, which the Ite case here covers). A rule added to one goes into both.
-  Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
+  bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result);
+  // The constant that bits hi to lo of e are known to be, or null.
+  Ref knownSlice(const Ref &e, unsigned hi, unsigned lo);
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
@@ -1127,6 +1112,16 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // than 64 bits.
   std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known,
                                                     const std::optional<Bounds> *fact = nullptr);
+  // The range of arm where cond holds (or fails, when !holds), for an ite's
+  // shape: met with what cond, or each side of the conjunction it is, says
+  // of arm. The cached range of arm is left as it was, as that holds
+  // without cond.
+  std::optional<Range> armRange(const Ref &arm, const Ref &cond, bool holds, Known known);
+  // The unsigned interval of arm where cond holds (or fails), when cond
+  // compares x with a constant and arm is x, x extended as cond reads it,
+  // or 0 minus either; null when that is no one interval or never happens.
+  std::optional<std::pair<uint64_t, uint64_t>>
+  armInterval(const Ref &arm, const Ref &cond, bool holds, Known known);
   // The range of n, a term of width bits, from its operands' (range's work).
   std::optional<Range> shape(const Node &n, unsigned width, Known known,
                              llvm::ArrayRef<Ref> selected);
@@ -1157,14 +1152,16 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static bool lookInto(KnownBudget &budget, bool ite, Known known) {
     return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
-  // Bits needed for every unsigned value of e, using only global ranges
-  // and structural zero extensions. Zero needs no bits.
+  // Bits needed for every unsigned value of e, by its known bits and its
+  // range on every path. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
   // Whether the ranges of a and b under known rule out the overflow op tests.
   bool rangesFit(Op op, const Ref &a, const Ref &b, Known known);
   bool fitsArithmetic(Op op, Ref a, Ref b);
-  // zeros' results for sums and products, kept as ranges are.
-  llvm::DenseMap<const void *, unsigned> zeroBits;
+  // knownBits' results, kept as ranges are.
+  llvm::DenseMap<const void *, llvm::KnownBits> bitFacts;
+  // The operand of n that n's bits hi to lo equal, or null.
+  Ref sliceOperand(const Node &n, unsigned hi, unsigned lo);
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;
   llvm::DenseMap<const void *, std::optional<Range>> ranges;
   // srange's results, kept as range's are: on every path in sranges, under

@@ -787,7 +787,91 @@ exit:
   assert(!error && terms.isFalse(checks[0].violated) && checks[1].violated == second);
 }
 
+// The violation of a linear candidate, built over symbols and then given
+// every value they can take, against the claim's definition in
+// analysis/candidates.h: a wrapping sum, its unsigned remainder and the
+// allowed ranges. y may name the same term as x, one that shares
+// an addend with it, or a constant, and b is narrower than the sum.
+static void linearClaims(unsigned w, llvm::ArrayRef<unsigned> coefficients) {
+  using llvm::APInt, llvm::ConstantRange;
+  llvm::LLVMContext ctx;
+  llvm::Module module("claims", ctx);
+  auto *wide = llvm::IntegerType::get(ctx, w), *bit = llvm::Type::getInt1Ty(ctx);
+  auto *f = llvm::Function::Create(llvm::FunctionType::get(wide, {wide, wide, bit}, false),
+                                   llvm::GlobalValue::ExternalLinkage, "f", module);
+  auto *header = llvm::BasicBlock::Create(ctx, "", f);
+  const llvm::Value *x = f->getArg(0), *y = f->getArg(1), *b = f->getArg(2);
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto solver = std::move(*created);
+  encode::Terms t(*solver);
+  auto X = t.symbol("x", solver->mkBVSort(w)), Y = t.symbol("y", solver->mkBVSort(w));
+  auto B = t.symbol("b", solver->mkBoolSort());
+  unsigned size = 1u << w;
+  auto number = [&](unsigned n) { return APInt(w, n % size); };
+  const std::vector<llvm::SmallVector<ConstantRange, 1>> ranges{
+      {ConstantRange(number(1))},
+      {ConstantRange(number(size - 1), number(2))},
+      {ConstantRange(number(0)), ConstantRange(number(size - 1))},
+      {ConstantRange::getFull(w)}};
+  for (unsigned shape = 0; shape < 4; ++shape) {
+    auto second = shape == 0 ? Y : shape == 1 ? X : shape == 2 ? t.add(X, t.bv(1, w)) : t.bv(3, w);
+    walker::Candidates::BaseVisit visit{t.boolean(true), {}};
+    visit.values = {{x, X}, {y, second}, {b, B}};
+    for (unsigned cx : coefficients)
+      for (unsigned cy : coefficients)
+        for (unsigned cb : {0u, 1u, size - 1})
+          for (const auto &allowed : ranges)
+            for (unsigned modulus : {0u, 3u}) {
+              analysis::Candidate c{header, {{x, number(cx)}, {y, number(cy)}, {b, number(cb)}},
+                                    allowed};
+              c.zeroExtendTerms = true;
+              if (modulus)
+                c.modulus = number(modulus);
+              auto bad = walker::candidateViolationAt(c, visit, t);
+              assert(bad);
+              // The same sum with every term split into two.
+              auto split = c;
+              for (auto &[v, k] : split.terms)
+                k -= 1;
+              for (const auto *v : {x, y, b})
+                split.terms.push_back({v, number(1)});
+              auto badSplit = walker::candidateViolationAt(split, visit, t);
+              assert(badSplit);
+              for (unsigned vb : {0u, 1u}) {
+                auto atB = t.substitute(*bad, B, t.boolean(vb));
+                auto splitAtB = t.substitute(*badSplit, B, t.boolean(vb));
+                for (unsigned vx = 0; vx < size; ++vx) {
+                  auto atX = t.substitute(atB, X, t.bv(vx, w));
+                  auto splitAtX = t.substitute(splitAtB, X, t.bv(vx, w));
+                  for (unsigned vy = 0; vy < (shape ? 1 : size); ++vy) {
+                    unsigned ny = shape == 0 ? vy : shape == 1 ? vx
+                                  : shape == 2 ? (vx + 1) % size : 3;
+                    unsigned sum = (cx * vx + cy * ny + cb * vb) % size;
+                    if (modulus)
+                      sum %= modulus;
+                    bool in = llvm::any_of(allowed, [&](const ConstantRange &r) {
+                      return r.contains(number(sum));
+                    });
+                    for (const auto &term : {atX, splitAtX}) {
+                      auto result = t.substitute(term, Y, t.bv(vy, w));
+                      assert(in ? t.isFalse(result) : t.isTrue(result));
+                    }
+                  }
+                }
+              }
+            }
+  }
+  // Without the extension a narrower term leaves the claim unscreened.
+  walker::Candidates::BaseVisit visit{t.boolean(true), {}};
+  visit.values = {{b, B}};
+  analysis::Candidate narrow{header, {{b, number(1)}}, {ConstantRange(number(1))}};
+  assert(!walker::candidateViolationAt(narrow, visit, t));
+}
+
 int main() {
+  linearClaims(2, {0, 1, 2, 3});
+  linearClaims(3, {1, 4, 5, 7});
   provedBasePrefix();
   cachePolicies();
   for (bool tablesInPrefix : {false, true})

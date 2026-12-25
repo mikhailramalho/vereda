@@ -15,6 +15,26 @@ static ConstantRange single8(uint64_t v) {
 }
 
 int main() {
+  // 0. Ends that grow stop at thresholds, around the circle too.
+  {
+    std::vector<APInt> at{APInt(8, 0), APInt(8, 9), APInt(8, 100), APInt(8, 200), APInt(8, 255)};
+    assert(widenToThresholds(single8(0), single8(1), at) == range8(0, 10));
+    assert(widenToThresholds(range8(0, 10), single8(10), at) == range8(0, 101));
+    assert(widenToThresholds(range8(20, 30), single8(40), at) == range8(20, 101));
+    assert(widenToThresholds(range8(20, 30), single8(15), at) == range8(9, 30));
+    assert(widenToThresholds(range8(1, 0), single8(5), at) == range8(1, 0)); // all but 0
+    assert(widenToThresholds(range8(250, 5), single8(6), at) == range8(250, 10));
+    assert(widenToThresholds(range8(101, 100), single8(100), at).isFullSet());
+    assert(widenToThresholds(ConstantRange::getEmpty(8), single8(3), at) == single8(3));
+    ConstantRange r = single8(0);
+    for (unsigned v = 1; v < 256; ++v) {
+      ConstantRange next = widenToThresholds(r, single8(v), at);
+      assert(next.contains(r) && next.contains(single8(v)));
+      r = next;
+    }
+    assert(r.isFullSet());
+  }
+
   // 1. Wrapped arithmetic and negation.
   {
     auto maxU8 = single8(255);

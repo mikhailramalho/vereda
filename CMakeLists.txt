@@ -34,17 +34,17 @@ llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
 
 # One static library for every stage; the driver and the unit tests link it.
 add_library(libvereda STATIC
-  src/analysis/differences.cpp
   src/analysis/source_invariant.cpp
   src/analysis/andersen.cpp
+  src/analysis/pointer_bytes.cpp
   src/analysis/global_pointer_slots.cpp
   src/analysis/candidates.cpp
+  src/analysis/cells.cpp
   src/analysis/intervals.cpp
   src/analysis/numerical.cpp
   src/analysis/affine.cpp
   src/analysis/octagons.cpp
   src/analysis/loops.cpp
-  src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
   src/analysis/reachability.cpp
   src/analysis/state_closure.cpp
@@ -60,7 +60,6 @@ add_library(libvereda STATIC
   src/ir/recurrent.cpp
   src/ir/source.cpp
   src/ir/threads.cpp
-  src/encode/pdr.cpp
   src/encode/encoder.cpp
   src/encode/backward.cpp
   src/encode/terms.cpp
@@ -87,40 +86,6 @@ endif()
 # always honour; its pass-failed note is about the library, not Vereda.
 target_compile_options(libvereda PUBLIC $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>)
 target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
-
-# Reuse CaDiCaL only where the selected camada package supplies its public
-# C API. No separate SAT solver installation is required.
-include(CheckCXXSourceCompiles)
-include(CMakePushCheckState)
-get_target_property(camada_links camada::camada INTERFACE_LINK_LIBRARIES)
-foreach(lib IN LISTS camada_links)
-  if(lib MATCHES "/libcadical[.]a$" AND EXISTS "${lib}")
-    cmake_push_check_state(RESET)
-    set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    set(CMAKE_REQUIRED_LIBRARIES "${lib}")
-    unset(VEREDA_CADICAL_API CACHE)
-    check_cxx_source_compiles([[
-      #include "encode/cadical.h"
-      int main() {
-        auto *s = ccadical_init();
-        ccadical_add(s, 0);
-        ccadical_assume(s, 1);
-        ccadical_constrain(s, 0);
-        ccadical_set_terminate(s, nullptr, nullptr);
-        int result = ccadical_solve(s) + ccadical_val(s, 1);
-        ccadical_release(s);
-        return result;
-      }
-    ]] VEREDA_CADICAL_API)
-    cmake_pop_check_state()
-    if(VEREDA_CADICAL_API)
-      set(VEREDA_PDR ON)
-      set_source_files_properties(src/encode/pdr.cpp PROPERTIES COMPILE_DEFINITIONS VEREDA_CADICAL)
-      target_link_libraries(libvereda PRIVATE "${lib}")
-    endif()
-    break()
-  endif()
-endforeach()
 
 add_executable(vereda-bin src/driver/main.cpp)
 target_link_libraries(vereda-bin PRIVATE libvereda)

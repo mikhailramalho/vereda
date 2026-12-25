@@ -96,6 +96,24 @@ ConstantRange joinRange(const ConstantRange &a, const ConstantRange &b) {
   return a.unionWith(b);
 }
 
+ConstantRange widenToThresholds(const ConstantRange &oldRange, const ConstantRange &nowRange,
+                                ArrayRef<APInt> thresholds) {
+  ConstantRange joined = joinRange(oldRange, nowRange);
+  if (oldRange.isEmptySet() || joined == oldRange || joined.isFullSet())
+    return joined;
+  auto less = [](const APInt &a, const APInt &b) { return a.ult(b); };
+  APInt lo = joined.getLower(), hi = joined.getUpper() - 1, missing = lo - joined.getUpper();
+  APInt down(lo.getBitWidth(), 0), up = down;
+  if (lo != oldRange.getLower())
+    down = lo - *std::prev(llvm::upper_bound(thresholds, lo, less));
+  if (joined.getUpper() != oldRange.getUpper())
+    up = *llvm::lower_bound(thresholds, hi, less) - hi;
+  bool overflow = false;
+  if (down.uadd_ov(up, overflow).uge(missing) || overflow)
+    return ConstantRange::getFull(lo.getBitWidth());
+  return ConstantRange(lo - down, hi + up + 1);
+}
+
 ConstantRange widenUnsignedExtrema(const ConstantRange &oldRange,
                                    const ConstantRange &nowRange) {
   if (oldRange.isEmptySet())

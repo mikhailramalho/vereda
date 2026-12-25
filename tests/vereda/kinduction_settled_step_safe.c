@@ -10,7 +10,7 @@
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT-NOT: (Solving inductive step[\s\S]*){4}
-// EXPECT: \* 0ULL\) \+ 0ULL\)\) - 0ULL\)\) < 1ULL\)"
+// EXPECT: long long\)z\)+ - 0ULL\)\) < 1ULL\)"
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 void __VERIFIER_assert(int cond) { (void)cond; }

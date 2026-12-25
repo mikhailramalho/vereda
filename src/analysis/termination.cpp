@@ -7,6 +7,7 @@
 #include "ir/load.h"
 #include "util/log.h"
 
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
@@ -712,140 +713,12 @@ void Prover::call(CallBase &c, SmallVectorImpl<Function *> &callees) {
                               ", which may call a function whose address is taken");
 }
 
-// Require a direct byte GEP. The walker computes offsets at pointer width.
-static Value *byteIndex(GetElementPtrInst *g) {
-  if (!g || g->getPointerAddressSpace() || !g->getSourceElementType()->isIntegerTy(8) ||
-      g->getNumIndices() != 1 || !g->getType()->isPointerTy())
-    return nullptr;
-  return g->getOperand(1);
-}
-
-// The termination property permits assuming byte accesses stay in bounds.
-// Thus a sentinel store through byte offsets from this allocation installs
-// a fixed in-object exit point, including an interior or reverse sentinel.
-// SSA freezes the offset at the store; preservation is audited separately.
-static bool sentinelOffset(StoreInst &store, AllocaInst &a) {
-  if (!a.getAllocatedType()->isIntegerTy(8) || a.getAddressSpace())
-    return false;
-  Value *p = store.getPointerOperand();
-  while (auto *g = dyn_cast<GetElementPtrInst>(p)) {
-    if (!byteIndex(g))
-      return false;
-    p = g->getPointerOperand();
-  }
-  return p == &a;
-}
-
-// These declarations only introduce a scalar value. In particular they
-// cannot overwrite a previously installed sentinel.
+// These declarations only introduce a scalar value and write no memory.
 static bool nondetValue(Instruction &i) {
   auto *call = dyn_cast<CallInst>(&i);
   Function *f = call ? call->getCalledFunction() : nullptr;
   return f && exactNondet(*call, *f) &&
          (call->getType()->isIntegerTy() || call->getType()->isPointerTy());
-}
-
-// Audit the transitive body for writes rather than trusting memory attributes
-// on declarations. Read-only scans may therefore compose at a later call.
-static bool noClobber(Instruction &i) {
-  auto *call = dyn_cast<CallInst>(&i);
-  if (!call || call->hasOperandBundles())
-    return false;
-  SmallVector<Function *> work;
-  SmallPtrSet<Function *, 8> seen;
-  auto admit = [&](CallInst &c) {
-    if (c.hasOperandBundles())
-      return false;
-    if (nondetValue(c))
-      return true;
-    auto *f = c.getCalledFunction();
-    if (!f || f->isDeclaration() || c.getFunctionType() != f->getFunctionType())
-      return false;
-    work.push_back(f);
-    return true;
-  };
-  if (!admit(*call))
-    return false;
-  while (!work.empty()) {
-    auto *f = work.pop_back_val();
-    if (!seen.insert(f).second)
-      continue;
-    for (auto &inst : instructions(f)) {
-      if (auto *c = dyn_cast<CallInst>(&inst)) {
-        if (!admit(*c))
-          return false;
-      } else if (inst.mayWriteToMemory()) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-// All calls must see a zero that survives until the scan. The last store to
-// this object must precede the call in its block. Other stores must name a
-// different stack allocation, including copy destinations in the callee.
-static bool zeroAtCall(CallInst &call, Argument &arg) {
-  Value *actual = call.getArgOperand(arg.getArgNo());
-  while (auto *g = dyn_cast<GetElementPtrInst>(actual))
-    actual = g->getPointerOperand();
-  auto *a = dyn_cast<AllocaInst>(actual);
-  if (!a || call.paramHasAttr(arg.getArgNo(), Attribute::ByVal) || arg.hasByValAttr())
-    return false;
-  for (Instruction &i : instructions(*call.getFunction())) {
-    if (auto *intr = dyn_cast<IntrinsicInst>(&i)) {
-      if (intr->getIntrinsicID() == Intrinsic::stackrestore ||
-          (isa<LifetimeIntrinsic>(intr) && intr->getArgOperand(0)->stripPointerCasts() == a))
-        return false;
-    }
-  }
-  for (Instruction *i = call.getPrevNode(); i; i = i->getPrevNode()) {
-    if (nondetValue(*i) || noClobber(*i))
-      continue;
-    if (isa<CallBase>(i))
-      return false;
-    if (!i->mayWriteToMemory())
-      continue;
-    auto *s = dyn_cast<StoreInst>(i);
-    if (!s || !s->isSimple())
-      return false;
-    Value *p = s->getPointerOperand();
-    while (auto *g = dyn_cast<GetElementPtrInst>(p))
-      p = g->getPointerOperand();
-    if (!isa<AllocaInst>(p))
-      return false;
-    if (p == a) {
-      auto *c = dyn_cast<ConstantInt>(s->getValueOperand());
-      return c && c->getType()->isIntegerTy(8) && c->isZero() && sentinelOffset(*s, *a);
-    }
-  }
-  return false;
-}
-
-// Follow phi merges and byte offsets back to a single formal.
-static Argument *scanRoot(Value *p) {
-  SmallVector<Value *> work{p};
-  SmallPtrSet<Value *, 16> seen;
-  Argument *root = nullptr;
-  while (!work.empty()) {
-    auto *v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    if (auto *a = dyn_cast<Argument>(v)) {
-      if (root && root != a)
-        return nullptr;
-      root = a;
-    } else if (auto *phi = dyn_cast<PHINode>(v)) {
-      work.append(phi->incoming_values().begin(), phi->incoming_values().end());
-    } else if (auto *g = dyn_cast<GetElementPtrInst>(v)) {
-      if (!byteIndex(g))
-        return nullptr;
-      work.push_back(g->getPointerOperand());
-    } else {
-      return nullptr;
-    }
-  }
-  return root;
 }
 
 // An odd stride visits every residue modulo 2^width, regardless of the
@@ -857,86 +730,145 @@ static bool oddStride(PHINode &counter, BasicBlock *latch) {
          inc->getOperand(0) == &counter;
 }
 
-// The loop reads a byte through a pointer that moves by a nonzero constant
-// every trip, and a dominating branch leaves it on that byte being zero.
-// Under the termination property's in-bounds assumption the pointer cannot
-// stay inside one finite object forever, so the loop ends: the bound is the
-// object's size, not the sentinel. The sentinel and write checks below only
-// narrow which loops are accepted (they are not needed for soundness); a
-// sentinel the stride skips still terminates, by leaving the object.
-static bool sentinelScan(Loop &loop, DominatorTree &dt, Function &entry) {
+// Short-circuit joins may have a syntactic path to the latch whose boolean
+// PHI is false on exactly that path. Remove the access block and propagate
+// possible boolean values through the remaining acyclic iteration. Unknown
+// conditions allow both edges, including undef/poison: no correlation between
+// their uses is assumed. Losing correlations only adds bypass paths.
+static bool compulsoryAccess(Loop &loop, DominatorTree &dt, BasicBlock *access) {
   auto *header = loop.getHeader(), *latch = loop.getLoopLatch();
-  auto *f = header->getParent();
-  if (!latch || f == &entry || !f->hasOneUse() || loop.getParentLoop())
+  if (dt.dominates(access, latch))
+    return true;
+  if (!loop.isInnermost())
     return false;
-  auto *call = dyn_cast<CallInst>(*f->user_begin());
-  if (!call || call->getCalledFunction() != f || call->getFunction() != &entry ||
-      call->getFunctionType() != f->getFunctionType())
-    return false;
-  // In a short-circuit guard the test that excludes zero need not be
-  // the first one. Its continuing edge must dominate the unique latch.
-  Argument *src = nullptr;
-  for (BasicBlock *bb : loop.blocks()) {
-    auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-    if (!br || br->getSuccessor(0) == br->getSuccessor(1))
-      continue;
-    auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
-    if (!cmp)
-      continue;
-    auto *load = dyn_cast<LoadInst>(cmp->getOperand(0));
-    auto *limit = dyn_cast<ConstantInt>(cmp->getOperand(1));
-    if (!load || !load->isSimple() || !load->getType()->isIntegerTy(8) || !limit)
-      continue;
-    // Indexing from a fixed base visits every offset when the index has
-    // pointer width and an odd stride. The caller supplies a zero at one
-    // such offset, just as for a pointer phi.
-    bool zero = ICmpInst::compare(APInt(8, 0), limit->getValue(), cmp->getPredicate());
-    if (!dt.dominates(BasicBlockEdge(bb, br->getSuccessor(zero ? 1 : 0)), latch))
-      continue;
-    auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
-    if (auto *index = dyn_cast_or_null<PHINode>(byteIndex(gep))) {
-      auto &dl = f->getDataLayout();
-      if (index->getParent() != header || !index->getType()->isIntegerTy(dl.getPointerSizeInBits()) ||
-          dl.getIndexSizeInBits(0) != dl.getPointerSizeInBits())
+  DenseMap<BasicBlock *, unsigned> degree;
+  SmallVector<BasicBlock *> ready;
+  for (BasicBlock *b : loop.blocks())
+    for (BasicBlock *next : successors(b))
+      if (next != header && loop.contains(next))
+        ++degree[next];
+  for (BasicBlock *b : loop.blocks())
+    if (!degree.lookup(b))
+      ready.push_back(b);
+  DenseSet<std::pair<BasicBlock *, BasicBlock *>> edges;
+  DenseMap<Value *, unsigned> booleans;
+  auto values = [&](Value *v) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return c->isZero() ? 1u : 2u;
+    auto it = booleans.find(v);
+    return it == booleans.end() ? 3u : it->second;
+  };
+  unsigned processed = 0;
+  while (!ready.empty()) {
+    BasicBlock *b = ready.pop_back_val();
+    ++processed;
+    bool reachable = b == header;
+    for (BasicBlock *pred : predecessors(b))
+      if (b != header && edges.contains({pred, b}))
+        reachable = true;
+    reachable &= b != access;
+    for (PHINode &phi : b->phis()) {
+      if (!phi.getType()->isIntegerTy(1) || b == header)
         continue;
-      if (oddStride(*index, latch))
-        src = dyn_cast<Argument>(gep->getPointerOperand());
-      if (src)
-        break;
-      continue;
+      unsigned possible = 0;
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+        if (edges.contains({phi.getIncomingBlock(i), b}))
+          possible |= values(phi.getIncomingValue(i));
+      booleans[&phi] = possible;
     }
-    auto *phi = dyn_cast<PHINode>(load->getPointerOperand());
-    if (!phi || phi->getParent() != header)
-      continue;
-    auto *next = dyn_cast<GetElementPtrInst>(phi->getIncomingValueForBlock(latch));
-    auto *k = dyn_cast_or_null<ConstantInt>(byteIndex(next));
-    if (!k || !k->getValue()[0] || next->getPointerOperand() != phi)
-      continue;
-    src = scanRoot(phi);
-    if (src)
-      break;
+    auto *branch = b->getTerminator();
+    auto *conditional = dyn_cast<CondBrInst>(branch);
+    if (!conditional && !isa<UncondBrInst>(branch))
+      return false;
+    unsigned possible = conditional ? values(conditional->getCondition()) : 3;
+    for (unsigned i = 0; i < branch->getNumSuccessors(); ++i) {
+      BasicBlock *next = branch->getSuccessor(i);
+      if (reachable && (!conditional || (possible & (i ? 1u : 2u))))
+        edges.insert({b, next});
+      if (next != header && loop.contains(next) && !--degree[next])
+        ready.push_back(next);
+    }
   }
-  if (!src || !zeroAtCall(*call, *src))
+  return processed == loop.getNumBlocks() && !edges.contains({latch, header});
+}
+
+// The size of the object a pointer's base lies in, when the program fixes it.
+static std::optional<uint64_t> fixedExtent(const SCEV *base, const DataLayout &dl) {
+  auto *unknown = dyn_cast<SCEVUnknown>(base);
+  const Value *object = unknown ? getUnderlyingObject(unknown->getValue(), 0) : nullptr;
+  std::optional<TypeSize> size;
+  if (auto *a = dyn_cast_or_null<AllocaInst>(object))
+    size = a->getAllocationSize(dl);
+  else if (auto *g = dyn_cast_or_null<GlobalVariable>(object); g && g->hasDefinitiveInitializer())
+    size = dl.getTypeAllocSize(g->getValueType());
+  if (!size || size->isScalable())
+    return std::nullopt;
+  return size->getFixedValue();
+}
+
+// Accesses on every iteration whose address moves by a fixed nonzero step can
+// end the loop, as the termination property permits assuming that accesses
+// stay in bounds. SCEV gives the step modulo 2^w, w being the pointer width,
+// from wrapping arithmetic. With g the largest power of two that divides the
+// step, an endless run gives each access every address congruent to its first
+// modulo g. If the accesses together touch every residue, the run touches
+// address zero, which no object holds. Otherwise the access also reaches an
+// offset of at least 2^w - g, so an object known to be no larger ends the loop.
+// Inner loops and callees are proved on their own.
+static bool leavesObject(Loop &loop, DominatorTree &dt, ScalarEvolution &se) {
+  auto &dl = loop.getHeader()->getModule()->getDataLayout();
+  unsigned width = dl.getPointerSizeInBits(0);
+  if (!loop.getLoopLatch() || dl.getIndexSizeInBits(0) != width)
     return false;
-  for (Instruction &i : instructions(*f)) {
-    if (nondetValue(i) || noClobber(i))
-      continue;
-    if (isa<CallBase>(i))
-      return false;
-    if (!i.mayWriteToMemory() || (!loop.contains(&i) && dt.dominates(header, i.getParent())))
-      continue;
-    auto *s = dyn_cast<StoreInst>(&i);
-    auto *dst = s && s->isSimple() ? scanRoot(s->getPointerOperand()) : nullptr;
-    Value *source = call->getArgOperand(src->getArgNo());
-    while (auto *g = dyn_cast<GetElementPtrInst>(source))
-      source = g->getPointerOperand();
-    Value *destination = dst ? call->getArgOperand(dst->getArgNo()) : nullptr;
-    while (auto *g = dyn_cast_or_null<GetElementPtrInst>(destination))
-      destination = g->getPointerOperand();
-    if (!destination || !isa<AllocaInst>(destination) || destination == source)
-      return false;
+  struct Access {
+    const SCEVAddRecExpr *address;
+    uint64_t bytes;
+  };
+  SmallVector<Access> accesses;
+  for (BasicBlock *block : loop.blocks()) {
+    size_t before = accesses.size();
+    for (Instruction &inst : *block) {
+      Value *pointer = getLoadStorePointerOperand(&inst);
+      if (!pointer || inst.isVolatile() || inst.isAtomic() ||
+          pointer->getType()->getPointerAddressSpace())
+        continue;
+      TypeSize bytes = dl.getTypeStoreSize(getLoadStoreType(&inst));
+      auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(pointer));
+      // Each use of an undef may be another value, which SCEV takes as one.
+      if (!bytes.isScalable() && !bytes.isZero() && rec && rec->getLoop() == &loop &&
+          rec->isAffine() && !se.containsUndefs(rec) &&
+          se.isKnownNonZero(rec->getStepRecurrence(se)))
+        accesses.push_back({rec, bytes.getFixedValue()});
+    }
+    if (accesses.size() != before && !compulsoryAccess(loop, dt, block))
+      accesses.truncate(before);
   }
-  return true;
+  return any_of(accesses, [&](const Access &first) {
+    // A step that is not a constant has g at most 2^(w-1).
+    auto *step = dyn_cast<SCEVConstant>(first.address->getStepRecurrence(se));
+    APInt gap = step ? APInt::getOneBitSet(width, step->getAPInt().countr_zero())
+                     : APInt::getSignMask(width);
+    if (auto extent = fixedExtent(se.getPointerBase(first.address), dl);
+        extent && (-gap).uge(*extent))
+      return true;
+    if (!step)
+      return false;
+    SmallVector<std::pair<uint64_t, uint64_t>> touched; // residue, bytes
+    uint64_t total = 0;
+    for (const Access &other : accesses)
+      if (auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(other.address, first.address))) {
+        touched.push_back({(delta->getAPInt() & (gap - 1)).getZExtValue(), other.bytes});
+        total += other.bytes;
+      }
+    if (gap.ugt(total))
+      return false;
+    uint64_t residues = gap.getZExtValue();
+    BitVector covered(residues);
+    for (auto [residue, bytes] : touched)
+      for (uint64_t i = 0; i < std::min(bytes, residues); ++i)
+        covered.set((residue + i) % residues);
+    return covered.all();
+  });
 }
 
 // Prove that v cannot equal bad at a use (or on a phi edge). Translate
@@ -1366,7 +1298,7 @@ void Prover::visit(Function &entry, bool stopOnUnbounded) {
       bool freshProof = true;
       for (Loop *l : li.getLoopsInPreorder())
         if (!boundedAlone(*l, loops) && !orbitRank(*l, dt, entry) &&
-            !sentinelScan(*l, dt, entry) &&
+            !(leavesObject(*l, dt, loops.scev()) && (result.leavesObject = true)) &&
             !(proveLoop && proveLoop(*l, dt, li, loops, std::exchange(freshProof, false)))) {
           note(result.unbounded, "SCEV cannot bound the loop at " +
                                      ir::location(l->getStartLoc(), f->getName()).display());
