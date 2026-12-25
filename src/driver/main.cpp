@@ -4676,7 +4676,7 @@ searchProof:
     };
     // A split stays only while its steps prove the program. Otherwise it adds
     // nothing, and the steps go back to the original.
-    if (onSplit && !stepsHold && depth) {
+    if (onSplit && !stepsHold) {
       info() << "Dropped the split, which proves nothing\n";
       moveSteps(fn, 1);
       originalHeaders.clear();
