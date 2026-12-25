@@ -1009,7 +1009,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, ResumeMemory, InnerCut, Exact };
+enum class BaseYield { Fold, History, ResumeMemory, InnerCut, SharedCut, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -1076,8 +1076,12 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   };
   if (hints)
     for (const auto &hint : *hints) {
-      if (hint.depth >= k)
+      if (hint.depth > k)
         continue;
+      // A transition found at this depth by another header's step skips the
+      // cut that would have given the base a turn: defer that turn too.
+      if (hint.depth == k && advanceBase)
+        advanceBase(BaseYield::SharedCut);
       abstractInner.push_back(hint.header);
       if (hint.hypotheses) {
         candidateInner.push_back(hint.header);
@@ -1738,8 +1742,14 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           // unrolling. Give the base a chance to explore them before
           // switching to the abstract transition. Refining hypotheses
           // on that transition changes only the step. The same checked
-          // base prefix covers its induction depth throughout.
-          if (advanceBase && advanceBase(BaseYield::InnerCut))
+          // base prefix covers its induction depth throughout. A loop
+          // whose transition already closed another header's step may
+          // close this one too: the base's turn waits until a step fails.
+          bool shared = hints && any_of(*hints, [&](const auto &hint) {
+            return hint.header == cut->second;
+          });
+          if (advanceBase &&
+              advanceBase(shared ? BaseYield::SharedCut : BaseYield::InnerCut))
             return false;
           continue;
         }
@@ -3530,6 +3540,8 @@ static int run(int argc, char **argv) {
       firstPaths[i] = calls.firstPath(*stepHeaders[i]);
   bool repeatedEntries = any_of(firstPaths, [](const auto &path) { return !path.empty(); });
   std::vector<InnerRefinement> refinements;
+  // Base advances deferred at inner cuts whose transition closed another step.
+  unsigned owedBase = 0;
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   // LoopInfo's order is not program order. A completed loop can lose its
   // step only after every loop that can lead into it has been retired.
@@ -3874,6 +3886,10 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
+            if (reason == BaseYield::SharedCut) {
+              ++owedBase;
+              return false;
+            }
             if (reason == BaseYield::Exact && baseHasAdvanced)
               return false;
             unsigned next = nextDoublingBound(walked);
@@ -3946,7 +3962,7 @@ static int run(int argc, char **argv) {
           };
           ++invocation;
           std::optional<vereda::walker::Candidates> saved;
-          if (hints && any_of(*hints, [&](const auto &hint) { return hint.depth < depth; }))
+          if (hints && any_of(*hints, [&](const auto &hint) { return hint.depth <= depth; }))
             saved = stepCandidates[j];
           auto result = runStep();
           if (saved && result && !*result && !stepUnavailable) {
@@ -3966,6 +3982,11 @@ static int run(int argc, char **argv) {
           }
           abstracted |= usedInner;
           holds = *result;
+          // While steps close, a proof needs no deeper base. One that does
+          // not gives the base every turn deferred at a shared cut.
+          for (; !holds && owedBase; --owedBase)
+            if (advanceBase(BaseYield::InnerCut))
+              return *baseResult;
           if (path.empty())
             break;
           // Only one path's solver is live. Keep the union of candidate
