@@ -26,6 +26,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/ieee_shadowed_user_definition
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED

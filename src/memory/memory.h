@@ -69,6 +69,7 @@
 // Its backing arrays retain padding and fields not accessed by the program.
 #pragma once
 #include "encode/terms.h"
+#include "util/addresses.h"
 #include "memory/cellmap.h"
 #include <camada/camada.h>
 #include <llvm/ADT/BitVector.h>
@@ -667,7 +668,7 @@ public:
   // for it: complete for an access at p, as prepare() relies on.
   bool mayPointInto(encode::Term p, uint64_t o) { return llvm::is_contained(candidates(p), o); }
   static constexpr uint64_t MaxBytes = 1 << 20;
-  static constexpr uint64_t FirstPage = 4096;
+  static constexpr uint64_t FirstPage = PageSize;
   static constexpr uint64_t MinSeparate = 1024;
   // Budget for projecting a stored pointer onto each target in havocCall.
   // A choice of constant object IDs shares its existing branch conditions,

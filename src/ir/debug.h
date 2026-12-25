@@ -6,6 +6,7 @@
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/DebugLoc.h>
 #include <llvm/IR/DebugProgramInstruction.h>
@@ -129,7 +130,8 @@ struct DbgAssign {
 // Identity and a whole pointer value for source-variable leak roots. Anything
 // the record cannot describe exactly leaves value null, retaining the caller's
 // conservative roots for this variable instead of retiring an older value.
-using DebugRootVariable = std::pair<const llvm::DILocalVariable *, const llvm::DILocation *>;
+// A part of a variable SROA split (a fragment) counts as a variable.
+using DebugRootVariable = llvm::DebugVariable;
 struct DebugRootRecord {
   DebugRootVariable variable;
   const llvm::Value *value = nullptr;
@@ -139,12 +141,14 @@ inline std::optional<DebugRootRecord> debugRootRecord(const llvm::DbgRecord &rec
   auto *d = llvm::dyn_cast<llvm::DbgVariableRecord>(&rec);
   if (!d)
     return std::nullopt;
-  DebugRootRecord root{
-      {d->getVariable(), d->getDebugLoc() ? d->getDebugLoc()->getInlinedAt() : nullptr}};
+  DebugRootRecord root{DebugRootVariable(d)};
+  auto fragment = root.variable.getFragment();
   if (d->isDbgValue() && !d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
-      !d->getExpression()->getNumElements()) {
+      d->getExpression()->getNumElements() == (fragment ? 3 : 0)) {
     const llvm::Value *v = d->getVariableLocationOp(0);
-    if (v && v->getType()->isPointerTy() && !llvm::isa<llvm::UndefValue>(v))
+    if (v && v->getType()->isPointerTy() && !llvm::isa<llvm::UndefValue>(v) &&
+        (!fragment || fragment->SizeInBits ==
+                          d->getFunction()->getDataLayout().getTypeSizeInBits(v->getType())))
       root.value = v;
   } else if (d->isDbgValue() && !d->hasArgList() && d->getNumVariableLocationOps() == 1 &&
              d->getExpression()->isDeref()) {

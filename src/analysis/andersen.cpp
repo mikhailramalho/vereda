@@ -1,5 +1,6 @@
 #include "analysis/andersen.h"
 #include "ir/callee.h"
+#include "util/addresses.h"
 
 #include "analysis/global_pointer_slots.h"
 #include <deque>
@@ -602,6 +603,17 @@ struct PointsTo::Graph {
     }
   }
 
+  // Whether no object holds or ends at constant c: below the first heap
+  // object, or in the last page. Any other constant may be where an object
+  // the program exposed happens to lie. Other address spaces have other
+  // origins: thread-locals lie just below one.
+  bool holdsNoObject(const ConstantInt &c, const Type *pointer) const {
+    if (pointer->getPointerAddressSpace())
+      return false;
+    APInt a = c.getValue().zextOrTrunc(ptrBits);
+    return a.ult(HeapAlign) || (-a).ult(PageSize);
+  }
+
   void scanExpression(const Value *v) {
     unsigned dst = value(v);
     if (isa<ConstantPointerNull>(v)) {
@@ -653,7 +665,10 @@ struct PointsTo::Graph {
         return;
       }
       if (op->getOpcode() == Instruction::IntToPtr) {
-        hasIntToPtr = true;
+        // Where no object lies there is still memory outside the program, so
+        // the pointer is unknown, but it reaches nothing the program stored.
+        auto *integer = dyn_cast<ConstantInt>(op->getOperand(0));
+        hasIntToPtr |= !integer || !holdsNoObject(*integer, op->getType());
         markUnknown(dst);
         if (auto *c = dyn_cast<Constant>(op->getOperand(0)))
           scanConstant(c, nullptr);
@@ -804,8 +819,7 @@ struct PointsTo::Graph {
       if (auto *p2i = dyn_cast<PtrToIntInst>(&inst)) {
         escapeNode(value(p2i->getPointerOperand()));
       } else if (auto *i2p = dyn_cast<IntToPtrInst>(&inst)) {
-        hasIntToPtr = true;
-        markUnknown(value(i2p));
+        value(i2p); // scanExpression reads the integer
       } else if (auto *s = dyn_cast<StoreInst>(&inst)) {
         const Value *val = s->getValueOperand();
         unsigned ptrNode = value(s->getPointerOperand());

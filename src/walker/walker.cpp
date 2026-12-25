@@ -5,6 +5,7 @@
 #include "ir/threads.h"
 #include "ir/callee.h"
 #include "util/assert.h"
+#include "util/addresses.h"
 
 #include "analysis/andersen.h"
 #include "analysis/pointer_bytes.h"
@@ -4398,6 +4399,18 @@ public:
 
   bool resumable() const { return stopped.has_value(); }
 
+  bool coversEntry(const BasicBlock *header, unsigned depth) const {
+    // Count occurrences, since several invocations can share a claim. An
+    // earlier cut may hide an entry, an inner cut may hide a return, and
+    // a later cut may hide a check on an early exit. Require the actual
+    // cut as well as the checkpoint: a summary can also save a checkpoint.
+    return !opts.induction && pathCuts == 1 && stopped && stopped->loop &&
+           stopped->loop->getHeader() == header && stopped->iteration >= depth &&
+           any_of(checks, [&](const checks::Check &c) {
+             return c.loopHeader == header && c.boundCut && !t.isFalse(c.violated);
+           });
+  }
+
   void dischargeProgramCheck(size_t index) {
     // Ordinary BMC keeps its prefix constraints. A step can pop a solver
     // scope on resume, so its proof need not survive. A suffix can also
@@ -4676,6 +4689,9 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
+    // The base certificate applies only to the current induction depth.
+    if (opts.coveredEntry)
+      return false;
     // A cut inside an allocating prefix must be revisited before the
     // selected step. Its checkpoint would not restore the assumption mode.
     if (opts.inductionHeader && !checkingInduction && opts.property == Property::NoOverflow)
@@ -8508,7 +8524,10 @@ private:
     assumingIteration = false;
     Transition iteration;
     iterating = &iteration;
-    for (unsigned i = start; i < opts.induction; ++i) {
+    // Coverage discharges only the exact visits. The arbitrary step
+    // below still checks candidate initiation and preservation.
+    unsigned visits = opts.coveredEntry ? 0 : opts.induction;
+    for (unsigned i = start; i < visits; ++i) {
       if (frame.arrivals[header].empty())
         break;
       checkInductionStorage(frame, l);
@@ -17381,7 +17400,7 @@ private:
         memory::State written = st;
         size_t first = mem.objectCount();
         mem.observing = observedUnattributed();
-        Term buffer = mem.allocate(size, 16, touched, true, memory::Memory::Kind::Heap, &written);
+        Term buffer = mem.allocate(size, HeapAlign, touched, true, memory::Memory::Kind::Heap, &written);
         trace.heapObjects(first, mem.objectCount());
         mem.havoc(written, buffer);
         mem.store(written, mem.advance(buffer, bytes), t.bv(0, 8), Type::getInt8Ty(c.getContext()));
@@ -18261,7 +18280,12 @@ private:
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
-            values.dropped |= d.isKillLocation();
+            // A dropped integer narrower than an address held no block.
+            values.dropped |= d.isKillLocation() &&
+                (d.getNumVariableLocationOps() == 0 || any_of(d.location_ops(), [&](Value *v) {
+                  return !v->getType()->isIntegerTy() ||
+                         v->getType()->getIntegerBitWidth() >= mem.pointerBits();
+                }));
             if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
               values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
@@ -18288,6 +18312,16 @@ private:
             if (auto *def = dyn_cast_or_null<Instruction>(r->value))
               precise &= def != &i && dt.dominates(def, &i);
           }
+      // A record of one part says nothing exact about another it overlaps.
+      DenseMap<ir::DebugRootVariable, SmallVector<ir::DebugRootVariable, 2>> parts;
+      for (const auto &[part, precise] : it->second)
+        parts[{part.getVariable(), std::nullopt, part.getInlinedAt()}].push_back(part);
+      for (const auto &[whole, split] : parts)
+        for (const auto &a : split)
+          for (const auto &b : split)
+            if (!(a == b) && DIExpression::fragmentsOverlap(a.getFragmentOrDefault(),
+                                                            b.getFragmentOrDefault()))
+              it->second[a] = false;
     }
     return it->second;
   }
@@ -19883,7 +19917,7 @@ private:
     if (threads && mem.reuseFreed)
       reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
     mem.observing = observed(&c);
-    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
+    Term p = mem.allocate(size, HeapAlign, t.land(guard, ok), true, memory::Memory::Kind::Heap,
                           &st, reused, /*freshStack=*/false, t.isTrue(ok));
     trace.heapObjects(firstObject, mem.objectCount());
     if (threads || mutexOnly) {
@@ -20243,6 +20277,10 @@ void Incremental::dischargeProgramCheck(size_t index) {
 
 bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();
+}
+
+bool Incremental::coversEntry(const BasicBlock *header, unsigned depth) const {
+  return resumable() && impl->walk.coversEntry(header, depth);
 }
 
 bool Incremental::foldedContinuation() const {

@@ -217,6 +217,8 @@ struct Options {
   bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // The base case checked the selected loop's first k visits and all their exits.
+  bool coveredEntry = false;
   // Loops the base case finished at every invocation, each with the bound
   // that finished it. A sequential step unrolls them within that bound.
   const std::map<const llvm::BasicBlock *, unsigned> *finishedBounds = nullptr;
@@ -407,6 +409,8 @@ public:
   llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {},
                       llvm::function_ref<void(const llvm::Instruction *)> onHistory = {});
   bool resumable() const;
+  // The only open path in this base walk is a cut at or beyond this visit.
+  bool coversEntry(const llvm::BasicBlock *header, unsigned depth) const;
   // After an exact UNSAT proof for this guarded program check, omit its
   // unchanged prefix from the next bound. Keep the slot and trace intact.
   void dischargeProgramCheck(size_t index);
