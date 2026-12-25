@@ -78,6 +78,7 @@ struct PointsTo::Graph {
 
   const DataLayout &dl;
   unsigned ptrBits;
+  IndexValues indices{64}; // a node keeps at most 64 precise facts
   uint64_t ptrSize;
   std::deque<Node> nodes;
   DenseMap<const Value *, unsigned> objectIds;
@@ -627,7 +628,7 @@ struct PointsTo::Graph {
     if (auto *gep = dyn_cast<GEPOperator>(v)) {
       unsigned src = value(gep->getPointerOperand());
       copyObj(src, dst);
-      auto ds = pointerOffsets(*gep, dl);
+      auto ds = pointerOffsets(*gep, dl, indices);
       if (!ds.empty()) {
         for (Target t : nodes[src].facts)
           if (t.first)
