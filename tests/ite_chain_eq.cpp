@@ -278,15 +278,15 @@ int main() {
     assert(t.extract(packed, w + 31, lo + 32) == t.bv(4, 3));
   }
 
-  // A longer chain falls back to the original operation at the work limit.
+  // Bits every arm shares are known however long the chain is.
   Term odds = one;
   for (unsigned i = 1; i <= 513; ++i) {
     odds = t.ite(g(i), t.bv(8 * i + 1, 32), odds);
     if (i >= 512) {
       Term low = t.extract(odds, 0, 0), mask = t.bv(5, 32);
       Term masked = t.bvand(odds, mask);
-      assert(bool(t.constant(low)) == (i == 512));
-      assert(bool(t.constant(masked)) == (i == 512));
+      assert(t.constant(low));
+      assert(t.constant(masked));
       sameBits(low, (*solver)->mkBVExtract(0, 0, t.solverTerm(odds)));
       sameBits(masked, (*solver)->mkBVAnd(t.solverTerm(odds), t.solverTerm(mask)));
     }

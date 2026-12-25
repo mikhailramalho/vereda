@@ -4,9 +4,10 @@
 // loop. With x = {a,+,s} and y = {c,+,t}, t*x - s*y equals t*a - s*c at every
 // visit of the header, exactly in wrapping arithmetic, whatever the iteration.
 // Each recurrence is related to the header's first recurrence of its width.
-// Even strides also propose wrapping congruences as affine equalities. Constant
-// updates through conditional merges propose unsigned remainders using their
-// gcd and the constant moduli used in the loop. Candidates only (candidates.h).
+// A global with an even stride keeps its low bits, proposed as an affine
+// equality, also when a callee's loop steps it. Constant updates through
+// conditional merges propose unsigned remainders using their gcd and the
+// constant moduli used in the loop. Candidates only (candidates.h).
 // With additional set, also propose decreasing-accumulator distances,
 // guarded signed-counter exit bounds and widened unsigned count bounds.
 // Otherwise propose phi equalities and observed residues of scalar globals

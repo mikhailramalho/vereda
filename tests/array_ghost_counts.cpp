@@ -16,9 +16,11 @@ int main() {
     auto st = mem.initial();
     auto *word = llvm::Type::getInt32Ty(context);
     auto base = mem.allocate(t.bv(16, bits), 4, t.boolean(true), false);
-    auto certify = [&] {
+    auto element = t.symbol("ghost.element", (*solver)->mkBVSort(32));
+    auto zeros = t.ite(t.eq(element, t.bv(0, 32)), t.bv(1, 32), t.bv(0, 32));
+    auto certify = [&](auto weight) {
       vereda::memory::State::PredicateCount g{
-          1, base, t.bv(0, bits), t.bv(0, 32), t.boolean(true), word, {17}};
+          1, base, t.bv(0, bits), t.bv(0, 32), t.boolean(true), word, {17}, element, weight};
       g.refresh(st);
       st.predicateCounts = {g};
     };
@@ -26,7 +28,7 @@ int main() {
       assert((*solver)->checkSatAssuming({t.solverTerm(t.lnot(t.eq(x, y)))}) ==
              camada::CheckResult::UNSAT);
     };
-    certify();
+    certify(zeros);
     mem.store(st, base, t.bv(0, 32), word, 17);
     assert(st.predicateCounts.size() == 1);
     equal(st.predicateCounts[0].count, t.bv(1, 32));
@@ -46,11 +48,17 @@ int main() {
     assert(st.predicateCounts.empty());
     st = mem.ite(choose, st, right);
     assert(st.predicateCounts.empty());
-    certify();
+    certify(zeros);
     // A hole cannot silently extend the counted prefix.
     mem.store(st, mem.advance(base, t.bv(8, bits)), t.bv(0, 32), word, 17);
     equal(st.predicateCounts[0].valid, t.boolean(false));
-    certify();
+    certify(zeros);
+    // The sum follows any weight, here the element itself.
+    certify(element);
+    mem.store(st, base, t.bv(7, 32), word, 17);
+    mem.store(st, mem.advance(base, t.bv(4, bits)), t.bv(5, 32), word, 17);
+    mem.store(st, base, t.bv(3, 32), word, 17);
+    equal(st.predicateCounts[0].count, t.bv(8, 32));
     mem.havocHeader(st, {base}, false, 0, false);
     assert(st.predicateCounts.empty());
   }
