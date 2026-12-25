@@ -4725,6 +4725,9 @@ Ref Terms::rebuildDag(Ref e, Resolve known, Finish finish) const {
 }
 
 Ref Terms::substitute(const Ref &e, const Ref &from, const Ref &to) {
+  // Rebuilding a term as itself must not record it as free of from below.
+  if (from == to)
+    return e;
   // A symbol cannot occur beneath an entry made before its birth.
   // Its first possible user has exactly that index. Other replacements
   // (including compound terms) still use the ordinary structural walk.
