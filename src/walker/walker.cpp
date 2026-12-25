@@ -5127,9 +5127,7 @@ private:
         }
         const User *next = *at->user_begin();
         if (auto *owner = dyn_cast<GlobalVariable>(next);
-            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
-            owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
-            owner->use_empty())
+            owner && isa<ConstantArray>(at) && ir::compilerRetentionList(*owner))
           return false;
         at = next;
       }

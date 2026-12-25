@@ -1,6 +1,7 @@
 #include "memory/memory.h"
 #include "memory/table.h"
 #include "ir/debug.h"
+#include "ir/load.h"
 
 #include "util/unsupported.h"
 #include <llvm/ADT/DenseSet.h>
@@ -8063,8 +8064,7 @@ void Memory::initialise(State &st, const Module &m,
   for (const GlobalVariable &g : m.globals()) {
     if (!g.hasInitializer()) // extern: contents unknown
       continue;
-    if (g.getName() == "llvm.compiler.used" && g.hasAppendingLinkage() &&
-        g.getSection() == "llvm.metadata" && g.use_empty())
+    if (ir::compilerRetentionList(g))
       continue;
     const Constant *init = g.getInitializer();
     // Static storage zeroes padding, which storeConstant does not write.
