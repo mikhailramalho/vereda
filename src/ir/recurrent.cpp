@@ -1,5 +1,7 @@
 #include "ir/recurrent.h"
 #include "ir/callee.h"
+#include "ir/debug.h"
+#include "util/log.h"
 
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/IR/Dominators.h>
@@ -9,6 +11,21 @@
 using namespace llvm;
 
 namespace vereda::ir {
+
+void reportRecurrentRefusal(StringRef stage) {
+  static thread_local std::string last;
+  std::string line;
+  raw_string_ostream os(line);
+  os << "Repeated-state audit refused the " << stage << ": "
+     << (recurrentRefusal.why ? recurrentRefusal.why : "unknown reason");
+  if (const Instruction *site = recurrentRefusal.site)
+    os << " (" << site->getOpcodeName() << " in " << site->getFunction()->getName() << " at "
+       << location(*site).display() << ")";
+  recurrentRefusal = {};
+  if (line != last)
+    util::info() << line << "\n";
+  last = line;
+}
 
 bool recurrentAllocation(const CallInst &c) {
   const Function *fn = c.getCalledFunction();
@@ -411,14 +428,14 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
         if (!a->isStaticAlloca() || a->getAddressSpace() ||
             a->isUsedWithInAlloca() || a->isSwiftError() ||
             (!type->isPointerTy() && !recurrentIntegerObject(type)))
-          return false;
+          return recurrentRefuse("local of a struct, float or other type", &i);
         auto &object = audit.objects[a];
         // Clang spells alloca(sizeof(T)) as multiple bytes. Require the
         // same complete initialization and bounds checks as for [N x i8].
         auto *count = cast<ConstantInt>(a->getArraySize());
         if (!count->isOne() &&
             (!type->isIntegerTy(8) || count->isZero() || count->getValue().ugt(4096)))
-          return false;
+          return recurrentRefuse("stack array of a counted type", &i);
         object.size = dl.getTypeAllocSize(type) * count->getZExtValue();
         object.alignment = a->getAlign().value();
       } else if (auto *st = dyn_cast<StoreInst>(&i)) {
@@ -427,7 +444,9 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
       } else if (auto *c = dyn_cast<CallInst>(&i)) {
         if (recurrentAllocation(*c)) {
           if (f != &entry || !allocation(*c, audit.objects[c], prepared))
-            return false;
+            return recurrentRefuse(f != &entry ? "allocation outside the entry function"
+                                               : "allocation of unknown size or type",
+                                   &i);
         } else if (auto *fn = calledFunction(*c); fn && !fn->isDeclaration())
           audit.callers[fn].push_back(c);
         else if (auto *m = dyn_cast<MemIntrinsic>(c)) {
@@ -442,29 +461,30 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
     if (auto *ld = dyn_cast<LoadInst>(i)) {
       if (!ld->isSimple() || !audit.access(*ld, ld->getPointerOperand(), ld->getType(),
                                           ld->getAlign().value()))
-        return false;
+        return recurrentRefuse("load from an unresolved or non-integer place", i);
     } else if (auto *st = dyn_cast<StoreInst>(i)) {
       Value *v = st->getValueOperand();
       if (!st->isSimple() || !audit.access(*st, st->getPointerOperand(), v->getType(),
                                           st->getAlign().value()))
-        return false;
+        return recurrentRefuse("store to an unresolved or non-integer place", i);
       if (v->getType()->isPointerTy()) {
         Audit::Targets targets;
         if (!audit.place(v, st, 1, targets))
-          return false;
+          return recurrentRefuse("stored pointer of unknown target", i);
         for (auto target : targets)
           if (!isa<GlobalVariable>(target.root) && isa<GlobalVariable>(st->getPointerOperand()))
-            return false; // No frame or allocation escapes into a persistent slot.
+            // No frame or allocation escapes into a persistent slot.
+            return recurrentRefuse("local address stored in a global", i);
       }
     } else if (auto *gep = dyn_cast<GetElementPtrInst>(i)) {
       if (!audit.access(*gep, gep, nullptr, 1))
-        return false;
+        return recurrentRefuse("address of unknown base or unbounded index", i);
     } else if (auto *cmp = dyn_cast<ICmpInst>(i)) {
       if (!audit.test(*cmp))
-        return false;
+        return recurrentRefuse("pointer comparison", i);
     } else if (auto *ret = dyn_cast<ReturnInst>(i)) {
       if (ret->getReturnValue() && ret->getReturnValue()->getType()->isPointerTy())
-        return false;
+        return recurrentRefuse("returned pointer", i);
     }
   }
   for (auto [f, admitted] : functions) {
@@ -479,7 +499,7 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
       if (!prepared && a && !a->isArrayAllocation() && !a->getAllocatedType()->isArrayTy())
         continue;
       if (!validAccesses(&i, it->second, dt))
-        return false;
+        return recurrentRefuse("object read before it is written, or after its lifetime", &i);
     }
   }
   return true;

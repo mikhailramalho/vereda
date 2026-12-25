@@ -3,5 +3,5 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Replaying memtrack input
 // EXPECT: ^TRUE$
-// Every list is consumed. Clean private executions leave the symbolic proof necessary.
+// Every list is consumed. The full input domain must be covered.
 #include "cleanup_join_safe.c"
