@@ -273,3 +273,53 @@ void __vereda_sigevent_gai(int mode, void *list, int n, const struct sigevent *e
   if (mode == GAI_NOWAIT)
     __vereda_sigevent(e);
 }
+
+// The signal sets, so that filling in the sa_mask of a struct sigaction leaves
+// its other fields as they are. glibc keeps signal s in bit s - 1.
+#define WORD (8 * sizeof(unsigned long))
+
+static unsigned long *word(const sigset_t *set, int s) {
+  return (unsigned long *)set + (s - 1) / WORD;
+}
+
+static int invalid(void) {
+  errno = EINVAL;
+  return -1;
+}
+
+int sigemptyset(sigset_t *set) {
+  if (!set)
+    return invalid();
+  *set = (sigset_t){0};
+  return 0;
+}
+
+int sigfillset(sigset_t *set) {
+  if (!set)
+    return invalid();
+  *set = (sigset_t){0};
+  for (int s = 1; s <= 64; ++s)
+    if (valid(s))
+      *word(set, s) |= 1ul << (s - 1) % WORD;
+  return 0;
+}
+
+int sigaddset(sigset_t *set, int s) {
+  if (!set || !valid(s))
+    return invalid();
+  *word(set, s) |= 1ul << (s - 1) % WORD;
+  return 0;
+}
+
+int sigdelset(sigset_t *set, int s) {
+  if (!set || !valid(s))
+    return invalid();
+  *word(set, s) &= ~(1ul << (s - 1) % WORD);
+  return 0;
+}
+
+int sigismember(const sigset_t *set, int s) {
+  if (!set || s < 1 || s > 64)
+    return invalid();
+  return *word(set, s) >> (s - 1) % WORD & 1;
+}
