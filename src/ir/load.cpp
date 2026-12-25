@@ -6569,34 +6569,33 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // union holding arr + 100 (github_9937_nested.c) rebuilds the pointer so.
 // Until InstCombine has run, each conversion that reaches either kind of
 // comparison goes through __vereda_keep_address, which
-// keepAddressCompares(m, false) then removes. The other uses are left to
+// keepAddressCompares(m, false) then removes; settleOverflowChecks, which
+// runs InstCombine again, is wrapped the same way. The other uses are left to
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
 //
-// InstCombine also gives an integer read right after a pointer was stored
-// there that pointer, converted. That is done first, so that a comparison of
-// two such reads is kept too.
-static void convertForwardedPointers(Module &m) {
+// InstCombine also gives a load the value stored there before it in the same
+// block, converted if the types differ. That is done first, so that an
+// address compared after a trip through memory is kept too. Loads go in
+// order, so that a value stored, read and stored again is followed.
+static void forwardStoredValues(Module &m) {
   PassAnalyses analyses;
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
-    BatchAAResults aa(analyses.functions.getResult<AAManager>(f));
-    SmallVector<std::pair<LoadInst *, Value *>, 4> forwarded;
-    for (Instruction &i : instructions(f))
-      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple() &&
-          load->getType()->isIntegerTy(m.getDataLayout().getPointerSizeInBits())) {
+    AAResults &aa = analyses.functions.getResult<AAManager>(f);
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple()) {
+        // The cache of one query must not outlive the loads erased here.
+        BatchAAResults batch(aa);
         bool sameLoad = false;
-        Value *v = FindAvailableLoadedValue(load, aa, &sameLoad);
-        if (v && !sameLoad && v->getType()->isPointerTy())
-          forwarded.emplace_back(load, v);
+        Value *v = FindAvailableLoadedValue(load, batch, &sameLoad, /*MaxInstsToScan=*/~0u);
+        if (!v || sameLoad || isa<UndefValue>(v))
+          continue;
+        load->replaceAllUsesWith(IRBuilder<>(load).CreateBitOrPointerCast(v, load->getType()));
+        load->eraseFromParent();
       }
-    for (auto [load, v] : forwarded) {
-      IRBuilder<> b(load);
-      load->replaceAllUsesWith(b.CreatePtrToInt(v, load->getType()));
-      load->eraseFromParent();
-    }
   }
 }
 
@@ -6613,7 +6612,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
-  convertForwardedPointers(m);
+  forwardStoredValues(m);
   // A check, or UBSan's report of one, reads the value only to decide or
   // print the property; the program never sees what it read.
   auto reportsOnly = [](User *u) {
@@ -6771,7 +6770,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
   if (escapes || !kept.empty())
-    m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
+    m.setModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
 static Error runPipeline(Module &m, StringRef pipeline,
@@ -9735,7 +9734,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
     auto compared = holdComparedLocals(*module);
+    // Settling runs InstCombine too, on code where promoting globals may have
+    // brought two conversions together. Without the flag no address is reused.
+    bool addresses = module->getModuleFlag("vereda.address-compares");
+    if (addresses)
+      keepAddressCompares(*module, true);
     settleOverflowChecks(*module, library);
+    if (addresses)
+      keepAddressCompares(*module, false);
     releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA
