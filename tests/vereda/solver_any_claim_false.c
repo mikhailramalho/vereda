@@ -1,3 +1,5 @@
+// RUN: -m32 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction
+// RUN: -m64 --property-file %S/properties/no-overflow.prp --incremental-bmc --k-induction
 // RUN: -m32 --property-file %S/properties/no-overflow.prp --unwind 6
 // RUN: -m64 --property-file %S/properties/no-overflow.prp --unwind 6
 // EXPECT: arithmetic overflow on mul

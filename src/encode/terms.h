@@ -666,9 +666,6 @@ public:
   bool alternatives(const Ref &cond, bool holds, Ref &a, Ref &b);
   // A disjunctive claim alongside two others that share a conjunct.
   bool siblingsWithAlternatives(llvm::ArrayRef<Ref> claims) const;
-  // Whether every guard starts with the same literal or its negation,
-  // with both polarities present, including through path joins.
-  bool oppositeBranches(llvm::ArrayRef<Ref> guards) const;
   // For a failed test after a multi-way join, return its common condition
   // and the incoming paths. An empty result keeps the original query.
   Ref joinedFailure(const Ref &e, llvm::SmallVectorImpl<Ref> &paths) const;
