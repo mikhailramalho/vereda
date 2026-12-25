@@ -12,6 +12,7 @@
 #include "util/log.h"
 #include "util/unsupported.h"
 
+#include <csignal>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/Hashing.h>
@@ -27,6 +28,7 @@
 #include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
@@ -3078,6 +3080,12 @@ static bool onlyFunctions(Value *p, StringRef entry, SmallSetVector<Function *, 
   });
 }
 
+// SIG_DFL or SIG_IGN, the null pointer or a small integer made a pointer.
+static bool isDisposition(const Constant *c) {
+  auto *cast = dyn_cast<ConstantExpr>(c);
+  return c->isNullValue() || (cast && cast->getOpcode() == Instruction::IntToPtr);
+}
+
 // Indirect calls become direct ones, as CBMC's remove_function_pointers
 // pass: p(args) becomes a chain of p == @f tests, one per address-taken
 // function the call may run (see compatible), each calling f directly, and a
@@ -3107,20 +3115,29 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
   // names a function, those functions are the handler call's only targets
   // (#479); one the program never calls registered none.
   auto registered = [&](CallInst &c, SmallSetVector<Function *, 4> &handlers) {
-    StringRef run = c.getFunction()->getName(), by;
+    StringRef run = c.getFunction()->getName();
+    SmallVector<StringRef, 2> by;
+    unsigned n = 0;
     if (run == "__vereda_atexit_run")
-      by = c.arg_empty() ? "atexit" : "on_exit";
+      by = {c.arg_empty() ? "atexit" : "on_exit"};
     else if (run == "__vereda_quick_exit_run")
-      by = "at_quick_exit";
+      by = {"at_quick_exit"};
+    else if (run == "__vereda_signal_call" && !m.getFunction("__vereda_sigaction"))
+      by = {"__vereda_signal", "__vereda_sysv_signal"}, n = 1;
     else
       return false;
-    Function *add = m.getFunction(by);
-    return !add || all_of(add->users(), [&](User *u) {
-      auto *site = dyn_cast<CallInst>(u);
-      auto *f = site && site->getCalledOperand() == add
-                    ? dyn_cast<Function>(site->getArgOperand(0)->stripPointerCasts())
-                    : nullptr;
-      return f && (handlers.insert(f), compatible(c, *f, dl));
+    return all_of(by, [&](StringRef name) {
+      Function *add = m.getFunction(name);
+      return !add || all_of(add->users(), [&](User *u) {
+        auto *site = dyn_cast<CallInst>(u);
+        if (!site || site->getCalledOperand() != add || site->arg_size() <= n)
+          return false;
+        auto *given = dyn_cast<Constant>(site->getArgOperand(n)->stripPointerCasts());
+        if (n && given && isDisposition(given)) // never called
+          return true;
+        auto *f = dyn_cast_or_null<Function>(given);
+        return f && (handlers.insert(f), compatible(c, *f, dl));
+      });
     });
   };
   // Back to front, so that each split moves only the instructions up to the
@@ -6010,6 +6027,13 @@ static bool isLongjmp(StringRef n) {
   return n == "longjmp" || n == "_longjmp" || n == "siglongjmp" || n == "__longjmp_chk";
 }
 
+// The models of models/signal.c that may run a handler.
+static bool sendsSignal(StringRef n) {
+  return is_contained<StringRef>({"__vereda_raise", "__vereda_kill", "__vereda_kill_forked",
+                                  "__vereda_pthread_kill", "__vereda_signal_abort"},
+                                 n);
+}
+
 // setjmp and longjmp become ordinary control flow (#11), as ESBMC's
 // lower_longjmp does. Globals hold a jump in flight: pending, the value
 // setjmp is to return and a token naming the setjmp's frame and call site.
@@ -6073,6 +6097,14 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
       }
   }
 
+  // A signal handler that longjmps leaves the model that runs it, not a call
+  // the code below knows, so it is refused where the model returns.
+  SmallVector<CallInst *, 4> signals;
+  for (Function &f : m)
+    for (Instruction &inst : instructions(f))
+      if (Function *g = callee(inst); g && sendsSignal(g->getName()))
+        signals.push_back(cast<CallInst>(&inst));
+
   LLVMContext &ctx = m.getContext();
   Type *i8 = Type::getInt8Ty(ctx), *i32 = Type::getInt32Ty(ctx), *i64 = Type::getInt64Ty(ctx);
   auto global = [&](Type *ty, StringRef name) {
@@ -6086,6 +6118,12 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   FunctionType *voidFn = FunctionType::get(Type::getVoidTy(ctx), false);
   FunctionCallee unmatched = m.getOrInsertFunction("__vereda_longjmp_unmatched", voidFn),
                  unsupported = m.getOrInsertFunction("__vereda_longjmp_unsupported", voidFn);
+  for (CallInst *c : signals) {
+    IRBuilder<> b(c->getNextNode());
+    b.SetCurrentDebugLocation(c->getDebugLoc());
+    b.CreateCall(m.getOrInsertFunction("__vereda_signal_left", b.getVoidTy(), i8),
+                 {b.CreateLoad(i8, pending)});
+  }
 
   for (Function &f : m) {
     if (f.isDeclaration())
@@ -6594,6 +6632,33 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
+//
+// InstCombine also gives an integer read right after a pointer was stored
+// there that pointer, converted. That is done first, so that a comparison of
+// two such reads is kept too.
+static void convertForwardedPointers(Module &m) {
+  PassAnalyses analyses;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    BatchAAResults aa(analyses.functions.getResult<AAManager>(f));
+    SmallVector<std::pair<LoadInst *, Value *>, 4> forwarded;
+    for (Instruction &i : instructions(f))
+      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple() &&
+          load->getType()->isIntegerTy(m.getDataLayout().getPointerSizeInBits())) {
+        bool sameLoad = false;
+        Value *v = FindAvailableLoadedValue(load, aa, &sameLoad);
+        if (v && !sameLoad && v->getType()->isPointerTy())
+          forwarded.emplace_back(load, v);
+      }
+    for (auto [load, v] : forwarded) {
+      IRBuilder<> b(load);
+      load->replaceAllUsesWith(b.CreatePtrToInt(v, load->getType()));
+      load->eraseFromParent();
+    }
+  }
+}
+
 static void keepAddressCompares(Module &m, bool keep) {
   if (!keep) {
     for (Function &f : make_early_inc_range(m))
@@ -6607,6 +6672,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
+  convertForwardedPointers(m);
   // A check, or UBSan's report of one, reads the value only to decide or
   // print the property; the program never sees what it read.
   auto reportsOnly = [](User *u) {
@@ -7698,13 +7764,208 @@ static void runExitHandlers(Module &m, StringRef entry) {
   }
 }
 
+static void pruneUnreachable(Module &m, StringRef entry);
+
+// Prepares a program that can send itself a signal for the models of
+// models/signal.c (C17 7.14, POSIX 2.4). Its calls of signal, sigaction, raise
+// and kill go to the models. A call that makes a signal arrive later, changes
+// the signal mask or ends in abort gets a call of a model in front, which
+// answers UNKNOWN where a handler could run that the walk would miss. A
+// program that installs a handler and sends nothing is left alone: a signal
+// from outside is not considered. First of all, as glibc declares raise a leaf
+// function, which would let a pass keep a global's value across a handler.
+static void modelSignals(Module &m, StringRef entry) {
+  auto calls = [&](StringRef name) {
+    SmallVector<CallInst *, 4> found;
+    if (Function *f = m.getFunction(name); f && f->isDeclaration())
+      for (User *u : f->users())
+        if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f)
+          found.push_back(c);
+    return found;
+  };
+  auto used = [&](StringRef name) {
+    Function *f = m.getFunction(name);
+    return f && f->isDeclaration() && !f->use_empty();
+  };
+  static constexpr const char *installers[] = {"signal", "bsd_signal", "ssignal", "sysv_signal",
+                                               "__sysv_signal", "sigset", "sigaction"};
+  // Code the program never runs sends nothing.
+  if (any_of(installers, used))
+    pruneUnreachable(m, entry);
+  // The signals that may have a handler of the program, by number less one. A
+  // handler read from memory is a function of the program only if one's address
+  // is kept somewhere, not just called or given to a library function.
+  auto isInstaller = [&](const Function &f) { return is_contained(installers, f.getName()); };
+  bool kept = any_of(m, [&](Function &f) {
+    return !f.isDeclaration() && any_of(f.uses(), [&](Use &u) {
+      auto *c = dyn_cast<CallBase>(u.getUser());
+      Function *callee = c ? c->getCalledFunction() : nullptr;
+      return !c || (!c->isCallee(&u) &&
+                    (!callee || !callee->isDeclaration() || isInstaller(*callee)));
+    });
+  });
+  uint64_t handled = 0;
+  for (StringRef name : installers) {
+    if (!used(name) || !kept)
+      continue;
+    if (!m.getFunction(name)->hasNUses(calls(name).size()))
+      handled = ~0ull; // called through a pointer
+    for (CallInst *c : calls(name)) {
+      if (c->arg_size() < 2)
+        continue;
+      if (auto *h = dyn_cast<Constant>(c->getArgOperand(1)->stripPointerCasts());
+          h && isDisposition(h))
+        continue;
+      auto *s = dyn_cast<ConstantInt>(c->getArgOperand(0));
+      if (!s)
+        handled = ~0ull;
+      else if (s->getValue().uge(1) && s->getValue().ule(64))
+        handled |= 1ull << (s->getZExtValue() - 1);
+    }
+  }
+  auto handles = [&](int s) { return handled >> (s - 1) & 1; };
+
+  LLVMContext &ctx = m.getContext();
+  Type *i32 = Type::getInt32Ty(ctx);
+  auto before = [&](CallInst *c, StringRef model, ArrayRef<Value *> args) {
+    SmallVector<Type *, 4> types;
+    for (Value *a : args)
+      types.push_back(a->getType());
+    CallInst::Create(m.getOrInsertFunction(
+                         model, FunctionType::get(Type::getVoidTy(ctx), types, false)),
+                     args, "", c->getIterator())
+        ->setDebugLoc(c->getDebugLoc());
+  };
+  bool sends = used("raise") || used("gsignal") || used("kill") || used("pthread_kill");
+
+  // Calls after which a signal arrives at some later point.
+  static constexpr std::pair<const char *, int> later[] = {
+      {"alarm", SIGALRM},        {"ualarm", SIGALRM},      {"setitimer", SIGALRM},
+      {"setitimer", SIGVTALRM},  {"setitimer", SIGPROF},   {"timer_create", SIGALRM},
+      {"fork", SIGCHLD},         {"vfork", SIGCHLD},       {"system", SIGCHLD},
+      {"popen", SIGCHLD},        {"posix_spawn", SIGCHLD}, {"posix_spawnp", SIGCHLD}};
+  for (auto [name, s] : later)
+    if (handles(s))
+      for (CallInst *c : calls(name)) {
+        auto *time = c->arg_empty() ? nullptr : dyn_cast<Constant>(c->getArgOperand(0));
+        if (StringRef(name).ends_with("alarm") && time && time->isNullValue())
+          continue; // cancels the alarm
+        before(c, "__vereda_signal_arm", {ConstantInt::get(i32, s)});
+        sends = true;
+      }
+  // The same, with the argument that is the signal.
+  static constexpr std::pair<const char *, unsigned> numbered[] = {
+      {"sigqueue", 1}, {"killpg", 1}, {"tgkill", 2},
+      {"tkill", 1},    {"pthread_sigqueue", 1}, {"pidfd_send_signal", 1}};
+  for (auto [name, n] : numbered)
+    if (handled)
+      for (CallInst *c : calls(name))
+        if (c->arg_size() > n && c->getArgOperand(n)->getType() == i32) {
+          before(c, "__vereda_signal_arm", {c->getArgOperand(n)});
+          sends = true;
+        }
+  // Calls that take a sigevent, which may ask for a signal or a thread: the
+  // model and the arguments it is given.
+  static constexpr struct {
+    const char *name, *model;
+    unsigned first, count;
+  } events[] = {{"aio_read", "__vereda_sigevent_aio", 0, 1},
+                {"aio_read64", "__vereda_sigevent_aio", 0, 1},
+                {"aio_write", "__vereda_sigevent_aio", 0, 1},
+                {"aio_write64", "__vereda_sigevent_aio", 0, 1},
+                {"aio_fsync", "__vereda_sigevent_aio", 1, 1},
+                {"aio_fsync64", "__vereda_sigevent_aio", 1, 1},
+                {"lio_listio", "__vereda_sigevent_lio", 0, 4},
+                {"lio_listio64", "__vereda_sigevent_lio", 0, 4},
+                {"getaddrinfo_a", "__vereda_sigevent_gai", 0, 4}};
+  for (auto &e : events)
+    for (CallInst *c : calls(e.name))
+      if (c->arg_size() >= e.first + e.count) {
+        SmallVector<Value *, 4> args(drop_begin(c->args(), e.first));
+        before(c, e.model, args);
+        sends = true;
+      }
+  if (handles(SIGABRT)) {
+    for (CallInst *c : calls("abort")) {
+      before(c, "__vereda_signal_abort", {});
+      sends = true;
+    }
+    for (Function &f : m)
+      if (f.isDeclaration() && isAssertFail(f.getName(), f.arg_size()))
+        for (CallInst *c : calls(f.getName())) {
+          before(c, "__vereda_signal_assert", {});
+          sends = true;
+        }
+  }
+  if (!sends)
+    return;
+  for (StringRef name : {"sigprocmask", "pthread_sigmask", "sigsuspend", "sigpending", "sigwait",
+                         "sigwaitinfo", "sigtimedwait", "sighold", "sigrelse", "sigignore",
+                         "sigset", "sigpause", "__sigpause", "sigblock", "sigsetmask", "signalfd",
+                         "sigvec", "sigreturn", "setcontext", "swapcontext"})
+    for (CallInst *c : calls(name))
+      before(c, "__vereda_signal_opaque", {});
+
+  bool forks = used("fork") || used("vfork") || used("clone") || used("syscall");
+  auto to = [&](StringRef name, StringRef model) {
+    if (!used(name))
+      return;
+    Function *f = m.getFunction(name);
+    for (CallInst *c : calls(name))
+      c->setAttributes(AttributeList());
+    f->replaceAllUsesWith(m.getOrInsertFunction(model, f->getFunctionType()).getCallee());
+  };
+  if (used("kill") && !forks)
+    to("getpid", "__vereda_getpid");
+  to("kill", forks ? "__vereda_kill_forked" : "__vereda_kill");
+  to("raise", "__vereda_raise");
+  to("gsignal", "__vereda_raise");
+  to("pthread_kill", "__vereda_pthread_kill");
+  for (StringRef name : {"signal", "bsd_signal", "ssignal"})
+    to(name, "__vereda_signal");
+  for (StringRef name : {"sysv_signal", "__sysv_signal"})
+    to(name, "__vereda_sysv_signal");
+  to("sigaction", "__vereda_sigaction");
+}
+
+// Defines the function the models send a signal with. While a handler runs, its
+// signal waits, which only a handler that sends one can see, or a function it
+// calls; sigaction and System V's signal also have flags to follow. Else the
+// simple form is enough. Before linkModels.
+static void defineSignalSend(Module &m) {
+  if (none_of(m, [](Function &f) { return sendsSignal(f.getName()); }))
+    return;
+  SmallVector<Function *, 16> work;
+  SmallPtrSet<Function *, 16> seen;
+  for (Function &f : m)
+    if (!f.isDeclaration() && f.hasAddressTaken() && seen.insert(&f).second)
+      work.push_back(&f);
+  bool nested = m.getFunction("__vereda_sigaction") || m.getFunction("__vereda_sysv_signal");
+  while (!nested && !work.empty())
+    for (Instruction &i : instructions(*work.pop_back_val()))
+      if (auto *c = dyn_cast<CallBase>(&i)) {
+        Function *g = calledFunction(*c);
+        nested |= !g || sendsSignal(g->getName()) || g->getName() == "__vereda_signal_opaque";
+        if (g && !g->isDeclaration() && seen.insert(g).second)
+          work.push_back(g);
+      }
+  LLVMContext &ctx = m.getContext();
+  auto *type = FunctionType::get(Type::getVoidTy(ctx), {Type::getInt32Ty(ctx)}, false);
+  auto *send = Function::Create(type, Function::ExternalLinkage, "__vereda_signal_send", m);
+  IRBuilder<> b(BasicBlock::Create(ctx, "", send));
+  b.CreateCall(m.getOrInsertFunction(
+                   nested ? "__vereda_signal_nested" : "__vereda_signal_direct", type),
+               {send->getArg(0)});
+  b.CreateRetVoid();
+}
+
 // Functions of the C library and POSIX that run a function they are given and
 // have no model here, each with the argument that is that function or a
 // structure holding it. What they pass to it (a path, a tree node) is not
 // modelled, so a call that may run code of the program is marked, and a walk
 // that reaches the mark answers UNKNOWN. A function in neither library is
-// still taken to call nothing, as SV-COMP's driver tasks expect. signal and
-// sigaction are not listed: their handler runs at a signal, not in the call.
+// still taken to call nothing, as SV-COMP's driver tasks expect. signal,
+// sigaction and the calls that take a sigevent are modelSignals'.
 static void markLibraryCallbacks(Module &m) {
   static constexpr std::pair<const char *, unsigned> takes[] = {
       {"ftw", 1},           {"ftw64", 1},          {"nftw", 1},           {"nftw64", 1},
@@ -8838,6 +9099,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto module = std::move(*parsed);
   if (inputHasOverflowChecks)
     *inputHasOverflowChecks = hasOverflowChecks(*module);
+  modelSignals(*module, entry);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
@@ -9356,6 +9618,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   lowerErrorExits(*module);
   runExitHandlers(*module, entry);
   markLibraryCallbacks(*module);
+  defineSignalSend(*module);
   if (Function *dtors = module->getFunction("__vereda_global_dtors")) {
     SmallVector<CallInst *, 4> calls;
     for (User *u : dtors->users())

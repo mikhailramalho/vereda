@@ -7,6 +7,7 @@
 #include "util/assert.h"
 
 #include "analysis/andersen.h"
+#include "analysis/pointer_bytes.h"
 #include "analysis/loops.h"
 #include "analysis/race.h"
 #include "concurrency/events.h"
@@ -731,7 +732,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
-    mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || analysis::observesPointerBytes(f);
     // A counted relation check that prunes failures needs no order freedom:
     // surviving comparisons stay within one object.
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
@@ -4055,9 +4056,9 @@ public:
       frees.visit(t, mem.object(p), consider);
       return dead;
     };
-    // The earliest occupant reserves a fresh start. Reuse can extend
-    // beyond its original size, but every overlapping earlier allocation
-    // (including its one-past address) must already have been released.
+    // A block allocated before any release takes fresh space. A later one may
+    // go anywhere, as in Memory::allocate, but every overlapping earlier
+    // allocation (including its one-past address) must have been released.
     for (const auto &heap : threadHeap) {
       if (!heap.reused) continue;
       Term reused = t.boolean(false);
@@ -4071,8 +4072,9 @@ public:
           Term end = t.add(base, mem.size(mem.object(old.pointer)));
           Term overlap = t.land(t.ule(start, end), t.ule(base, past));
           // A valid free strictly follows its allocation, excluding ties.
-          threadRequire(t.land(prior, overlap), released(old.pointer, heap.clock, true));
-          reused = t.lor(reused, t.land(prior, t.eq(start, base)));
+          Term gone = released(old.pointer, heap.clock, true);
+          threadRequire(t.land(prior, overlap), gone);
+          reused = t.lor(reused, t.land(prior, gone));
         }
       }
       t.addConstraint(t.eq(heap.reused, reused));
@@ -8652,8 +8654,7 @@ private:
            same(a.separate, b.separate) && a.init == b.init &&
            same(a.knownInit, b.knownInit) && same(a.objInit, b.objInit) &&
            same(a.initFlushed, b.initFlushed) && a.dead == b.dead &&
-           a.deadThrough == b.deadThrough && a.freedStarts == b.freedStarts &&
-           a.heapLive == b.heapLive;
+           a.deadThrough == b.deadThrough && a.heapFreed == b.heapFreed;
   }
 
   bool stateless(Loop *l) {
@@ -15099,6 +15100,17 @@ private:
     if (name == "__vereda_callback_unsupported")
       throw Unsupported("library call that may run a function of the program at " +
                         ir::location(c).display());
+    // From models/signal.c.
+    if (name == "__vereda_signal_unsupported")
+      throw Unsupported("signal whose handling is not modelled at " +
+                        ir::location(site ? *site : c).display());
+    // A failing assert follows, then SIGABRT's handler, which is not run. The
+    // assert is the violation when it is checked.
+    if (name == "__vereda_assert_handled") {
+      if (opts.assertions && counts(false))
+        return guard;
+      throw Unsupported("handler of SIGABRT after a failing assert");
+    }
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
