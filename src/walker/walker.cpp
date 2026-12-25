@@ -970,6 +970,11 @@ public:
 
   static bool mutexType(Type *ty) { return ir::namedSyncType(ty, "pthread_mutex_t"); }
 
+  // pthread_once_t, or C11's once_flag, a structure around the same int.
+  static bool onceType(Type *ty) {
+    return ty->isIntegerTy(32) || ir::namedSyncType(ty, "__once_flag");
+  }
+
   static bool syncStorageType(Type *ty) {
     return ir::namedSyncType(ty, "pthread_mutex_t") ||
            ir::namedSyncType(ty, "pthread_mutexattr_t") ||
@@ -1096,7 +1101,7 @@ public:
         Term base = mem.globalIfAny(&g);
         if (base && mem.object(base) == mem.object(p) && g.hasInitializer() &&
             !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() &&
-            !ir::namedSyncType(g.getValueType(), family))
+            (!ir::namedSyncType(g.getValueType(), family) || ir::c11SyncType(g.getValueType())))
           bytes = syncExtent(g.getValueType(), offset->getZExtValue(), family);
       }
       for (auto [address, size] : stackConditions)
@@ -1111,7 +1116,8 @@ public:
       if (!offset->isZero())
         throw Unsupported("uninitialized synchronization field");
       Type *type = global ? global->getValueType() : local ? local->getAllocatedType() : nullptr;
-      if (!type || (once ? !type->isIntegerTy(32) : !syncObjectType(type, family, global, local)) ||
+      if (!type || (global && ir::c11SyncType(type)) ||
+          (once ? !onceType(type) : !syncObjectType(type, family, global, local)) ||
           (global && (!global->hasInitializer() || !global->getInitializer()->isNullValue() ||
                       global->isConstant() || global->isThreadLocal() || global->isExternallyInitialized())) ||
           (!global && (!privateAddress(p) || (!init && !once))))
@@ -1119,7 +1125,7 @@ public:
       uint64_t bytes = mem.layout().getTypeAllocSize(type).getFixedValue();
       if (!threadProves(guard, mem.readable(st, p, bytes)))
         throw Unsupported("synchronization storage is not live");
-      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, type), t.bv(0, 32))))
+      if (once && local && !threadProves(guard, t.eq(mem.load(st, p, Type::getInt32Ty(c.getContext())), t.bv(0, 32))))
         throw Unsupported("once control needs PTHREAD_ONCE_INIT");
       for (const auto &event : events.events)
         if (event.object == p)
@@ -1810,11 +1816,11 @@ public:
         add(mem.ptr(object.object, t.bv(0, mem.pointerBits())));
     auto eligible = [&](Value *value, Type *type) {
       if (!once) return ir::namedSyncType(type, family);
-      if (!type->isIntegerTy(32)) return false;
+      if (!onceType(type)) return false;
       const auto *named = namedObject(value);
       const DIType *debug = named ? named->type : nullptr;
       while (debug) {
-        if (debug->getName() == "pthread_once_t") return true;
+        if (debug->getName() == "pthread_once_t" || debug->getName() == "once_flag") return true;
         auto *derived = dyn_cast<DIDerivedType>(debug);
         if (!derived) break;
         debug = derived->getBaseType();
@@ -2869,6 +2875,14 @@ public:
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
     }
+    if (name == "pthread_self") {
+      if (!c.arg_empty() || !c.getType()->isIntegerTy(mem.pointerBits()))
+        throw Unsupported("invalid pthread_self signature");
+      // The number its create stored. No create stores main's.
+      enc.bind(&c, t.bv(trace.thread ? trace.thread : uint64_t(-1), mem.pointerBits()));
+      if (!is_contained(selfHandles, &c)) selfHandles.push_back(&c);
+      return guard;
+    }
     if (name == "pthread_detach") {
       if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isIntegerTy(mem.pointerBits()))
         throw Unsupported("invalid pthread_detach signature");
@@ -2955,6 +2969,12 @@ public:
         // the same struct or table can still contain ordinary numeric data.
         continue;
       }
+      // Threads that have not ended have different handles, and none is a
+      // number the program can know.
+      if (const auto *cmp = dyn_cast<ICmpInst>(user);
+          cmp && cmp->isEquality() && !isa<Constant>(cmp->getOperand(0)) &&
+          !isa<Constant>(cmp->getOperand(1)))
+        continue;
       throw Unsupported("pthread handle observed numerically");
     }
   }
@@ -3683,6 +3703,7 @@ public:
       frees.append(t, mem.object(f.pointer));
     resolveThreadMemory(frees);
     SmallPtrSet<const Value *, 32> seen;
+    for (const CallBase *self : selfHandles) auditHandle(self, seen);
     bool changed;
     do {
       changed = false;
@@ -11523,7 +11544,7 @@ private:
       // Protect opaque bytes even when a raw read precedes the first call
       // in the arbitrary iteration.
       for (const GlobalVariable &g : l->getHeader()->getModule()->globals())
-        if (ir::globalMutex(g, "pthread_mutex_t") ||
+        if (ir::c11SyncType(g.getValueType()) || ir::globalMutex(g, "pthread_mutex_t") ||
             ir::globalMutex(g, "pthread_mutexattr_t") ||
             ir::globalMutex(g, "pthread_cond_t"))
           abstractSyncObjects.push_back(mem.object(mem.global(&g)));
@@ -14545,6 +14566,14 @@ private:
       }
       if (!c.getType()->isVoidTy())
         enc.bind(&c, enc.fresh(c.getType(), "abstract_sync_result"));
+      return guard;
+    }
+    if (!threads && callee->isDeclaration() && name == "pthread_self" && c.arg_empty() &&
+        c.getType()->isIntegerTy(mem.pointerBits())) {
+      // The one thread has one identity, which glibc's handles make nonzero.
+      Term self = t.symbol("pthread_self", s.mkBVSort(mem.pointerBits()));
+      t.addConstraint(t.lnot(t.eq(self, t.bv(0, mem.pointerBits()))));
+      enc.bind(&c, self);
       return guard;
     }
     if ((threads || mutexOnly) && library && name == "__vereda_mutex_init")
@@ -19602,6 +19631,7 @@ private:
   struct ProcessExit { size_t event; bool normal; };
   std::vector<ProcessExit> processExits;
   SmallVector<Term, 4> threadHandles;
+  SmallVector<const CallBase *, 2> selfHandles;
   DenseMap<const void *, Term> pointerStores;
   DenseMap<const void *, std::pair<Term, Term>> pointerLoads;
   SmallVector<std::pair<const LoadInst *, Term>, 8> threadLoads;

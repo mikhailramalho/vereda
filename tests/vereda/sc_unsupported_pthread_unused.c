@@ -4,5 +4,5 @@
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x=0;
-void *worker(void *arg) { pthread_self(); return 0; }
+void *worker(void *arg) { pthread_getconcurrency(); return 0; }
 int main(void) { pthread_t t; pthread_create(&t,0,worker,0); pthread_join(t,0); }

@@ -33,6 +33,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc-unix/github_3449
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN

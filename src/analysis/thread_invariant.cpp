@@ -61,6 +61,8 @@ template <class T> struct Bindings {
 struct Control {
   std::vector<Thread> threads;
   Bindings<GlobalVariable> owners;
+  // The C11 objects that mtx_init or cnd_init has reached.
+  Bindings<GlobalVariable> initialized;
   Bindings<CallInst> children;
   // The thread inside a __VERIFIER_atomic_begin section, and its nesting.
   unsigned atomic = 0, depth = 0;
@@ -244,6 +246,10 @@ struct Proof {
   std::map<GlobalVariable *, std::set<uint64_t>> domains;
   SmallPtrSet<Value *, 16> finite;
   explicit Proof(bool r = false) : race(r) {}
+
+  static bool wholeMutex(const GlobalVariable &g) {
+    return ir::defaultMutex(g) || ir::c11SyncType(g.getValueType());
+  }
   std::map<Control, Assertion> invariant;
   std::deque<decltype(invariant)::iterator> pending;
 
@@ -517,6 +523,24 @@ struct Proof {
         (race && llvm::any_of(fn->args(), [](Argument &a) { return a.hasByValAttr(); })))
       return false;
     auto name = fn->getName();
+    // Zero bytes are no C11 mutex or condition: each needs its init call
+    // first. In a program with such calls, refuse storage that cannot be told
+    // to be a whole initialised global.
+    auto *sync = call->arg_empty() ? nullptr : dyn_cast<GlobalVariable>(call->getArgOperand(0));
+    if (ir::usesC11Sync(*fn->getParent()) &&
+        (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
+      auto valid = [&](Value *v, bool init) {
+        auto *g = dyn_cast<GlobalVariable>(v);
+        return g && ir::c11SyncType(g->getValueType()) && (init || c.initialized.lookup(g));
+      };
+      if (!valid(sync, name.ends_with("_init")) ||
+          (name.contains("wait") && !valid(call->getArgOperand(1), false)))
+        return false;
+      if (name.ends_with("_init") && !c.initialized.lookup(sync))
+        c.initialized.insert(sync, 1);
+      if (name.ends_with("_destroy"))
+        c.initialized.erase(sync);
+    }
     // Destruction needs a separate lifecycle domain. A condition variable
     // reached only by these calls has no ordinary access to race with, once
     // its initialization precedes every creation.
@@ -630,7 +654,7 @@ struct Proof {
         call->arg_size() == 1u + (name == "pthread_mutex_init")) {
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(0));
       // Only a free mutex may be (re)initialized or destroyed.
-      if (!m || (race && !ir::defaultMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
+      if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
           !m->getInitializer()->isNullValue() || !m->getValueType()->isAggregateType() ||
           c.owners.lookup(m) ||
           (call->arg_size() == 2 && !isa<ConstantPointerNull>(call->getArgOperand(1))))
@@ -643,7 +667,7 @@ struct Proof {
       if (call->arg_size() != 1u + wait || (wait && !fn->getMetadata("vereda.linked.model")))
         return false;
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(wait));
-      if (!m || (race && !ir::defaultMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
+      if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
           !m->getValueType()->isAggregateType())
         return false;
       if (name == "pthread_mutex_unlock" || (wait && !t.waiting)) {

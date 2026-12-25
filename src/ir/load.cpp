@@ -8543,6 +8543,118 @@ static void splitThreadAggregate(Instruction &i) {
   i.eraseFromParent();
 }
 
+// The start routine as pthread_create takes it: a copy that returns the int as
+// a pointer. A copy, and not a call of the routine, keeps the value it returns
+// in view of the checks on a thread's result.
+static Function *pointerStart(Function &f) {
+  Type *ptr = PointerType::getUnqual(f.getContext());
+  auto *type = FunctionType::get(ptr, f.getFunctionType()->params(), false);
+  Function *copy = Function::Create(type, GlobalValue::InternalLinkage, f.getName(), f.getParent());
+  ValueToValueMapTy values;
+  for (unsigned i = 0; i < f.arg_size(); ++i)
+    values[f.getArg(i)] = copy->getArg(i);
+  SmallVector<ReturnInst *, 4> returns;
+  CloneFunctionInto(copy, &f, values, CloneFunctionChangeType::LocalChangesOnly, returns);
+  copy->setAttributes(copy->getAttributes().removeAttributesAtIndex(f.getContext(), AttributeList::ReturnIndex));
+  for (ReturnInst *ret : returns) {
+    IRBuilder<> b(ret);
+    Type *word = f.getDataLayout().getIntPtrType(f.getContext());
+    ret->setOperand(0, b.CreateIntToPtr(b.CreateSExt(ret->getReturnValue(), word), ptr));
+  }
+  return copy;
+}
+
+// Put the bodies of models/threads.c in place of the C11 thread calls. Runs
+// before anything looks for threads or locks, so that no later stage needs the
+// C11 names. A name used other than by a direct call keeps its body.
+static Error mapC11Threads(Module &m, StringRef dir) {
+  static constexpr const char *names[] = {
+      "thrd_create", "thrd_join", "thrd_exit", "thrd_detach", "thrd_current", "thrd_equal",
+      "thrd_yield", "thrd_sleep", "mtx_init", "mtx_lock", "mtx_trylock", "mtx_timedlock",
+      "mtx_unlock", "mtx_destroy", "cnd_init", "cnd_wait", "cnd_timedwait", "cnd_signal",
+      "cnd_broadcast", "cnd_destroy", "call_once", "tss_create", "tss_get", "tss_set",
+      "tss_delete"};
+  if (none_of(names, [&](StringRef name) {
+        Function *f = m.getFunction(name);
+        return f && f->isDeclaration() && !f->use_empty();
+      }))
+    return Error::success();
+  SmallString<128> path(dir);
+  sys::path::append(path, "models-" + std::to_string(m.getDataLayout().getPointerSizeInBits()) +
+                              ".bc");
+  if (dir.empty() || !sys::fs::exists(path))
+    return Error::success();
+  SMDiagnostic diag;
+  std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, m.getContext());
+  if (!models)
+    return createStringError(inconvertibleErrorCode(), "cannot read " + path);
+  models->setTargetTriple(m.getTargetTriple());
+  models->setDataLayout(m.getDataLayout());
+  // Everything else a program needs of the models comes in linkModels.
+  SmallVector<StringRef, 25> mapped;
+  for (Function &f : *models) {
+    if (f.isDeclaration())
+      continue;
+    Function *used = m.getFunction(f.getName());
+    if (is_contained(names, f.getName()) && used && used->isDeclaration() &&
+        used->getFunctionType() == f.getFunctionType())
+      mapped.push_back(used->getName());
+    else
+      f.deleteBody();
+  }
+  for (GlobalVariable &g : models->globals())
+    if (!g.hasLocalLinkage() && !g.isDeclaration()) {
+      g.setInitializer(nullptr);
+      g.setLinkage(GlobalValue::ExternalLinkage);
+      g.setComdat(nullptr);
+    }
+  if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
+    return createStringError(inconvertibleErrorCode(), "cannot link " + path);
+  for (StringRef name : mapped) {
+    if (name.starts_with("mtx_") || name.starts_with("cnd_"))
+      m.getOrInsertNamedMetadata("vereda.c11.sync");
+    Function *f = m.getFunction(name);
+    f->setLinkage(GlobalValue::InternalLinkage);
+    for (User *u : make_early_inc_range(f->users()))
+      if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f) {
+        InlineFunctionInfo info;
+        InlineFunction(*c, info, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr,
+                       /*InsertLifetime=*/false);
+      }
+    if (f->use_empty())
+      f->eraseFromParent();
+  }
+  if (Function *start = m.getFunction("__vereda_c11_start")) {
+    SmallVector<std::pair<Function *, Function *>, 4> starts;
+    for (Function &f : m)
+      if (!f.isDeclaration() && !f.isVarArg() && f.getCallingConv() == CallingConv::C &&
+          f.getReturnType()->isIntegerTy(32) && f.hasAddressTaken() &&
+          (f.arg_empty() || (f.arg_size() == 1 && f.getArg(0)->getType()->isPointerTy())))
+        starts.emplace_back(&f, nullptr);
+    // A pointer to none of them stays as it is: the walker, which starts only
+    // functions that return a pointer, then answers UNKNOWN.
+    for (User *u : make_early_inc_range(start->users())) {
+      auto *c = cast<CallInst>(u);
+      Value *given = c->getArgOperand(0), *chosen = given;
+      IRBuilder<> b(c);
+      for (auto &[f, copy] : starts) {
+        if (isa<Function>(given->stripPointerCasts()) && given->stripPointerCasts() != f)
+          continue;
+        if (!copy)
+          copy = pointerStart(*f);
+        chosen = b.CreateSelect(b.CreateICmpEQ(given, f), copy, chosen);
+      }
+      c->replaceAllUsesWith(chosen);
+      c->eraseFromParent();
+    }
+    start->eraseFromParent();
+  }
+  // The walker chooses how to encode a mutex by whether this one exists.
+  if (Function *f = m.getFunction("pthread_mutexattr_settype"); f && f->use_empty())
+    f->eraseFromParent();
+  return Error::success();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -8559,6 +8671,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto module = std::move(*parsed);
   if (inputHasOverflowChecks)
     *inputHasOverflowChecks = hasOverflowChecks(*module);
+  if (Error e = mapC11Threads(*module, models))
+    return std::move(e);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
@@ -8620,7 +8734,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       StructType *fallback = nullptr;
       uint64_t size = 0, align = 0;
     } mutexLayout, condLayout;
-    // A pure unsupported operation (e.g. an unused pthread_self or relaxed
+    // A pure unsupported operation (e.g. an unused pthread_getcpuclockid or relaxed
     // atomic load) can disappear in InstCombine. Retain its execution point
     // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
     for (Function &f : *module) {
@@ -8697,7 +8811,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             DebugInfoFinder finder;
             finder.processModule(*module);
             for (DIType *dt : finder.types()) {
-              if (dt->getName() != expected) continue;
+              if (dt->getName() != expected && dt->getName() != c11SyncName(expected)) continue;
               while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
               if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
               uint64_t bytes = dt->getSizeInBits() / 8;
@@ -8772,7 +8886,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             name.starts_with("llvm.mem") ||
             (callee && hasLibrarySemantics(*callee) && name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
-                                      "pthread_attr_init", "pthread_attr_destroy",
+                                      "pthread_self", "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
                                       "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
                                       "pthread_attr_setstacksize",
