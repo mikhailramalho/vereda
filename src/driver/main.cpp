@@ -534,6 +534,7 @@ struct BMCState {
   std::map<size_t, EntryBound> entryChecks;
   std::vector<std::pair<const GlobalVariable *, vereda::encode::Term>> entryProbes;
   bool partialInner = false;
+  bool arbitraryHeader = false;
   std::vector<vereda::encode::Term> checkedLassoCandidates;
   bool checkedLassoIncomplete = false;
   bool checkedLassoRequested = false;
@@ -1234,7 +1235,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         state.terms.abstractProducts(prefixes, any_of(candidates.list, [](const auto &c) {
           return c.witness && c.witness->productRecurrence;
         }));
-      state.terms.abstractFloatingPoint();
       if (state.resumable())
         stepInfo() << "Resuming inductive step at bound " << k << "\n";
       vereda::walker::Options opts;
@@ -1272,6 +1272,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (k != 1 || abstractInner.empty() || sample)
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
+      opts.arbitraryHeader = &state.arbitraryHeader;
       opts.inductionPath = path;
       opts.finishedBounds = &finishedBounds;
       opts.abstractInner = abstractInner;
@@ -1602,8 +1603,9 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         return result;
       };
       // Boxes first, since even the abstract query keeps exact additions. A
-      // point reached is a model of the exact step. No branching: with the
-      // whole state as inputs it proved no step, and it can take long.
+      // point reached is a model of the exact step. Branch only for a
+      // fully executed loop, where the inputs still come from the
+      // prefix. Splitting an arbitrary header state can be exponential.
       auto byBoxes = [&]() -> std::optional<vereda::solver::Verdict> {
         using vereda::solver::BoxResult;
         using vereda::solver::Status;
@@ -1643,7 +1645,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           extend = confirm;
         vereda::solver::Verdict result;
         result.status.assign(state.checks.size(), Status::Holds);
-        auto property = tryBoxes(state.terms, properties, /*branch=*/false, stepInfo, extend);
+        auto property = tryBoxes(state.terms, properties, !state.arbitraryHeader, stepInfo, extend);
         if (property.kind == BoxResult::Open)
           return {};
         if (property.kind == BoxResult::Reached) {
@@ -3859,11 +3861,12 @@ static int run(int argc, char **argv) {
   };
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!inductionStorageStop.empty()) {
-      if (workers.step())
-        return finish(unknown(inductionStorageStop));
       info() << "Abandoning induction after retained storage exhaustion; continuing base checks\n";
+      outs().flush();
       for (auto &step : retainedSteps)
         step.reset();
+      if (workers.step())
+        retained.reset(); // Only the base process still needs its prefix.
       inductionStorageExhausted = true;
       inductionStorageStop.clear();
     }
@@ -3887,7 +3890,12 @@ static int run(int argc, char **argv) {
     const size_t flags = sizeof(k) + 2;
     const size_t width = flags + 2 * stepHeaders.size() + candidates.list.size();
     if (workers.step()) {
+      // The step is the parent. Claiming UNKNOWN here would kill a live
+      // base. Drain its bounds until the ordinary handshake forwards its
+      // verdict (including UNKNOWN), or the worker disconnects.
       auto data = workers.next();
+      while (inductionStorageExhausted && !data.empty())
+        data = workers.next();
       if (data.empty())
         return finish(unknown("base worker lost after completed bounds"));
       std::memcpy(&k, data.data(), sizeof(k));
