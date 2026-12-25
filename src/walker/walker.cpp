@@ -390,6 +390,13 @@ struct RecurrentState {
 };
 
 struct Frame {
+  // Quantified hypotheses describe the arbitrary header snapshot. A
+  // checkpoint restores them with the rest of the frame.
+  struct ReadFact {
+    Term start, guard, symbol, holds;
+    uint64_t stride;
+  };
+  std::vector<ReadFact> readFacts;
   DenseMap<const Loop *, RecurrentState> recurrent;
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
@@ -8234,7 +8241,7 @@ private:
     bool exact;
   };
 
-  BackedgeCheck prefixes(const Frame &frame, FunctionInfo &fi, Loop *l,
+  BackedgeCheck prefixes(Frame &frame, FunctionInfo &fi, Loop *l,
                          SmallVectorImpl<Arrival> &entry, const memory::State &snapshot,
                          Arrival &pre) {
     std::optional<WrittenClaim> written;
@@ -8257,7 +8264,7 @@ private:
   // to the comparison's other operand. An array that satisfies the claim is
   // unchanged, so no state it describes is lost. The checks use one arbitrary
   // element and the array as it is.
-  BackedgeCheck readPrefixes(const Frame &frame, FunctionInfo &fi, Loop *l,
+  BackedgeCheck readPrefixes(Frame &frame, FunctionInfo &fi, Loop *l,
                              SmallVectorImpl<Arrival> &entry, Arrival &pre,
                              const std::optional<WrittenClaim> &written) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
@@ -8492,9 +8499,19 @@ private:
     // this, a false claim here would also refute a true written prefix.
     Term facts = written ? written->holds(pre) : t.boolean(true);
     for (const Read &read : reads)
-      if (auto holds = obligation(read, pre, read.count))
+      if (auto holds = obligation(read, pre, read.count)) {
+        // Check that the final, jointly projected state still admits
+        // substitution. A later projection may itself refer to this
+        // array. Keep the ordinary check even if reuse is impossible.
+        Read other = read;
+        other.symbol = enc.fresh(IntegerType::get(l->getHeader()->getContext(),
+                                                  read.symbol.width()), "read.point");
+        if (auto again = obligation(other, pre, read.count);
+            again && t.substitute(*holds, read.symbol, other.symbol) == *again)
+          frame.readFacts.push_back({read.start, pre.guard, read.symbol, *holds, read.stride});
         facts = t.land(facts, t.land(*holds, t.substitute(*holds, read.symbol,
             t.bv(0, read.symbol.width()))));
+      }
     pre.guard = t.land(pre.guard, facts);
     return [check, reads](SmallVectorImpl<Arrival> &back) { check(reads, back, true); };
   }
@@ -11868,7 +11885,8 @@ private:
           // For a linear stream the address is already known as a
           // function of k. Reconstructing and then recombining every
           // coordinate would put a divider into every later read.
-          if (physical || range.projection.empty())
+          if (range.read->getFunction() == header->getParent() &&
+              (physical || range.projection.empty()))
             linearReads[range.read] = mem.advance(p, t.mul(k, t.bv(range.stride, k.width())));
         }
       }
@@ -19561,6 +19579,21 @@ private:
         // A read whose value nothing uses, volatile or atomic included, is
         // no use of it: MemorySanitizer reports none (#375).
         checkInitRead(p, l->getPointerOperand(), l->getType());
+      }
+      // The proof at an arbitrary index permits every instance,
+      // including the index suggested by this observation. Substitute
+      // into the original guarded formula, never into the live memory.
+      if (!frame.readFacts.empty() && !accesses && !summary) {
+        for (const auto &fact : frame.readFacts) {
+          if (mem.object(fact.start) != mem.object(p))
+            continue;
+          Term d = t.sub(mem.offset(p), mem.offset(fact.start));
+          Term j = t.udiv(d, t.bv(fact.stride, d.width()));
+          Term holds = t.substitute(fact.holds, fact.symbol,
+                                    enc.resize(j, fact.symbol.width(), false));
+          guard = t.land(guard, t.lor(t.lnot(fact.guard), holds));
+        }
+        mem.setContext(guard);
       }
       // What the path's facts settle in the value read, as an icmp's.
       auto bits = mem.load(st, p, l->getType());

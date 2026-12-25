@@ -41,6 +41,8 @@ struct Loops::Body {
   SmallVector<Function *, 2> nested;
   bool nondet = false, filtered = false;
   bool cyclic = false;
+  Summary *domain = nullptr;
+  SmallVector<const CallBase *, 4> calls;
 };
 
 bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
@@ -94,8 +96,14 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
           (i < f->arg_size() && f->hasParamAttribute(i, Attribute::ByVal)))
         return false;
     auto [it, inserted] = body.callees.try_emplace(f, false);
-    if (!inserted)
+    if (!inserted && (!it->second || !body.domain))
       return it->second;
+    // The instruction audit is context independent. For a domain,
+    // however, each invocation binds its own actual arguments.
+    if (body.domain) {
+      body.callees[f] = false;
+      body.calls.push_back(&c);
+    }
     SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 1> backEdges;
     FindFunctionBackedges(*f, backEdges);
     if (!backEdges.empty())
@@ -103,6 +111,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     for (Instruction &inst : instructions(*f))
       if (!collect(inst, depth + 1, body))
         return false;
+    if (body.domain)
+      body.calls.pop_back();
     body.callees[f] = true;
     return true;
   }
@@ -126,12 +136,69 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
   return false;
 }
 
+// Translate a callee's access into the iteration space of the caller.
+// Only the outer function owns the ScalarEvolution instance. Bind each
+// formal at its own call site before asking SCEV about any local value.
+static const SCEV *inCaller(ScalarEvolution &se, Value *v, ArrayRef<const CallBase *> calls) {
+  if (calls.empty() || isa<Constant>(v))
+    return se.getSCEV(v);
+  if (auto *arg = dyn_cast<Argument>(v))
+    return inCaller(se, calls.back()->getArgOperand(arg->getArgNo()), calls.drop_back());
+  if (auto *cast = dyn_cast<CastInst>(v)) {
+    auto op = cast->getOpcode();
+    if (op != Instruction::ZExt && op != Instruction::SExt && op != Instruction::Trunc)
+      return nullptr;
+    if (const SCEV *x = inCaller(se, cast->getOperand(0), calls))
+      return op == Instruction::SExt ? se.getTruncateOrSignExtend(x, v->getType())
+                                     : se.getTruncateOrZeroExtend(x, v->getType());
+    return nullptr;
+  }
+  auto *gep = dyn_cast<GetElementPtrInst>(v);
+  if (!gep)
+    return nullptr;
+  const SCEV *base = inCaller(se, gep->getPointerOperand(), calls);
+  const DataLayout &dl = gep->getDataLayout();
+  unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
+  APInt offset(bits, 0);
+  SmallMapVector<Value *, APInt, 4> scales;
+  if (!base || !gep->collectOffset(dl, bits, scales, offset))
+    return nullptr;
+  const SCEV *delta = se.getConstant(offset);
+  for (auto &[index, scale] : scales) {
+    const SCEV *x = inCaller(se, index, calls);
+    if (!x)
+      return nullptr;
+    x = se.getTruncateOrSignExtend(x, delta->getType());
+    delta = se.getAddExpr(delta, se.getMulExpr(x, se.getConstant(scale)));
+  }
+  return se.getAddExpr(base, delta);
+}
+
 bool Loops::collect(Instruction &inst, unsigned depth, Body &body) {
   // Undef is a fresh value per use, which one iteration would fix for all.
   if (floating(inst) || any_of(inst.operands(), [](const Use &u) { return isa<UndefValue>(u); }))
     return false;
   if (body.cyclic && inst.hasPoisonGeneratingFlags())
     return false;
+  if (body.domain) {
+    if (isa<FreezeInst>(inst))
+      return false;
+    if (auto *c = dyn_cast<CallBase>(&inst)) {
+      auto *f = ir::calledFunction(*c);
+      if (!f || (f->isDeclaration() &&
+                 !(f->getName().starts_with("__VERIFIER_nondet_") || ir::assumeSignature(*c, *f))) ||
+          (counted.call && counted.call(*f, c->arg_size()) != Counted::Call::Ordinary))
+        return false;
+    }
+    if (isa<LoadInst, StoreInst>(inst)) {
+      auto *p = isa<LoadInst>(inst) ? cast<LoadInst>(inst).getPointerOperand()
+                                   : cast<StoreInst>(inst).getPointerOperand();
+      const SCEV *address = inCaller(se, p, body.calls);
+      if (!address)
+        return false;
+      body.domain->accesses.push_back({&inst, address});
+    }
+  }
   if (auto *c = dyn_cast<CallBase>(&inst))
     return callOk(*c, depth, body);
   if (auto *l = dyn_cast<LoadInst>(&inst)) {
@@ -196,60 +263,46 @@ std::optional<Loops::Domain> Loops::writerDomain(Loop *l) {
     return std::nullopt;
   d.effect = std::move(*sum);
   const auto &dl = l->getHeader()->getDataLayout();
-  for (BasicBlock *bb : l->blocks())
-    for (Instruction &i : *bb) {
-      if (!leaf->contains(bb) || bb == leaf->getHeader()) {
-        if (isa<CallBase, FreezeInst>(i) || i.mayReadOrWriteMemory())
-          return std::nullopt;
-        continue;
-      }
-      if (auto *c = dyn_cast<CallBase>(&i)) {
-        auto *f = ir::calledFunction(*c);
-        if (!f || !f->isDeclaration() ||
-            !(f->getName().starts_with("__VERIFIER_nondet_") || ir::assumeSignature(*c, *f)))
-          return std::nullopt;
-      }
-      auto *store = dyn_cast<StoreInst>(&i);
-      auto *load = dyn_cast<LoadInst>(&i);
-      if (!store && !load)
-        continue;
-      Type *ty = store ? store->getValueOperand()->getType() : load->getType();
-      uint64_t width = dl.getTypeStoreSize(ty);
-      if (!width)
+  if (!d.effect.nestedCallees.empty())
+    return std::nullopt;
+  for (auto [inst, address] : d.effect.accesses) {
+    auto *store = dyn_cast<StoreInst>(inst);
+    auto *load = dyn_cast<LoadInst>(inst);
+    Type *ty = store ? store->getValueOperand()->getType() : load->getType();
+    uint64_t width = dl.getTypeStoreSize(ty);
+    if (!width)
+      return std::nullopt;
+    Domain::Stream stream{};
+    stream.read = load;
+    stream.bytes = width;
+    stream.align = store ? store->getAlign().value() : load->getAlign().value();
+    // Each step must clear the entire inner footprint. Padded rows
+    // leave holes that the memory lambda must preserve. No two visits
+    // to this stream can touch the same byte.
+    for (auto [loop, count] : reverse(d.axes)) {
+      auto *ar = dyn_cast<SCEVAddRecExpr>(address);
+      if (!ar || ar->getLoop() != loop || !ar->isAffine())
         return std::nullopt;
-      Domain::Stream stream{};
-      stream.read = load;
-      stream.bytes = width;
-      stream.align = store ? store->getAlign().value() : load->getAlign().value();
-      const SCEV *address = se.getSCEV(store ? store->getPointerOperand()
-                                              : load->getPointerOperand());
-      // Each step must clear the entire inner footprint. Padded rows
-      // leave holes that the memory lambda must preserve. No two visits
-      // to this stream can touch the same byte.
-      for (auto [loop, count] : reverse(d.axes)) {
-        auto *ar = dyn_cast<SCEVAddRecExpr>(address);
-        if (!ar || ar->getLoop() != loop || !ar->isAffine())
-          return std::nullopt;
-        auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
-        if (!step || step->getAPInt().ugt(limit / count))
-          return std::nullopt;
-        uint64_t pitch = step->getAPInt().getZExtValue();
-        if (!stream.stride)
-          stream.stride = pitch;
-        if (pitch < stream.bytes || pitch % stream.stride || pitch % stream.align)
-          return std::nullopt;
-        stream.projection.emplace_back(count, pitch / stream.stride);
-        stream.bytes += (count - 1) * pitch;
-        address = ar->getStart();
-      }
-      if (!se.isLoopInvariant(address, l))
+      auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+      if (!step || step->getAPInt().ugt(limit / count))
         return std::nullopt;
-      stream.start = address;
-      stream.cells = (stream.bytes - width) / stream.stride + 1;
-      if (stream.cells == d.size)
-        stream.projection.clear();
-      d.streams.push_back(std::move(stream));
+      uint64_t pitch = step->getAPInt().getZExtValue();
+      if (!stream.stride)
+        stream.stride = pitch;
+      if (pitch < stream.bytes || pitch % stream.stride || pitch % stream.align)
+        return std::nullopt;
+      stream.projection.emplace_back(count, pitch / stream.stride);
+      stream.bytes += (count - 1) * pitch;
+      address = ar->getStart();
     }
+    if (!se.isLoopInvariant(address, l))
+      return std::nullopt;
+    stream.start = address;
+    stream.cells = (stream.bytes - width) / stream.stride + 1;
+    if (stream.cells == d.size)
+      stream.projection.clear();
+    d.streams.push_back(std::move(stream));
+  }
   return d;
 }
 
@@ -433,13 +486,19 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     return std::nullopt;
   if (!test && any_of(l->blocks(), [&](BasicBlock *b) { return l->isLoopExiting(b); }))
     return std::nullopt;
+  Summary sum;
   Body body;
   body.cyclic = !test;
+  if (leaf)
+    body.domain = &sum;
   for (BasicBlock *bb : l->blocks())
-    for (Instruction &inst : *bb)
+    for (Instruction &inst : *bb) {
+      if (leaf && (!leaf->contains(bb) || bb == leaf->getHeader()) &&
+          (isa<CallBase>(inst) || inst.mayReadOrWriteMemory()))
+        return std::nullopt;
       if (!collect(inst, 0, body))
         return std::nullopt;
-  Summary sum;
+    }
   if (!test) {
     if (!body.writes.empty() || body.nondet)
       return std::nullopt;

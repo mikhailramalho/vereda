@@ -41,6 +41,13 @@ struct Summary {
   bool finalVisit = false; // the exit test runs after the header
   // SCEV treats a signed quotient evaluated in the header as unknown.
   llvm::BinaryOperator *quotient = nullptr;
+  // Each access in a memory domain, with its address in the enclosing
+  // caller. A callee instruction can occur at several call sites.
+  struct Access {
+    llvm::Instruction *instruction;
+    const llvm::SCEV *address;
+  };
+  llvm::SmallVector<Access, 4> accesses;
   // All writes must use this integer type. An affine address gives a
   // proposed element layout. Otherwise derive it from the symbolic walk.
   llvm::Type *element = nullptr;
