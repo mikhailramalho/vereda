@@ -23,9 +23,12 @@ integer was not marked, and its comparison was rewritten.
 
 The marks are computed again around `settleOverflowChecks` when the module
 flag `vereda.address-compares` is set. Without the flag the program compares
-no two addresses as integers and no address is reused. Before marking, each
-load takes the value stored earlier in its block, whatever its type and
-however far back; InstCombine makes the same replacement.
+no two addresses as integers and no address is reused. Before marking, a load
+takes the value stored earlier in its block, however far back, if that value
+is a pointer read as an integer or was computed from a converted pointer;
+InstCombine makes the same replacement. Forwarding every value instead changed
+the IR of programs that compare no address, and another proof than
+k-induction then decided the `kinduction_unread_local` tests.
 
 The other passes that run after the marks are removed (tail call elimination,
 loop-simplify, lcssa, mem2reg, function-attrs, inlining) do not rewrite
