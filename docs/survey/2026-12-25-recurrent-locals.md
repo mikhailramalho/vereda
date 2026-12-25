@@ -1,49 +1,49 @@
 # Non-termination: judge locals by what they hold
 
 The repeated-state check audits a program before it trusts a state that
-comes back. It refused a program when a local was a struct, had its address
-passed to a helper, or was reached through a pointer variable. The same
-program written with plain integers was admitted and answered at once.
+comes back. It refused a local that was a struct, had its address passed to a
+helper, or was reached through a pointer variable.
 
-## Change
+**Locals.** When the audit refuses, it now judges such a local in memory, as it
+did arrays: on every path an access must find it live, and a read must find its
+bytes written in the same lifetime, or never written, where they hold one
+arbitrary value. Only the lasso search's own copy of the module is admitted
+this way. A helper with a single call is then joined to its caller, which adds
+no code. A first version inlined every helper before the audit; helpers that
+each call the next one twice then double the program at each level.
 
-When the audit refuses the program as written, the lasso search now rewrites
-the locals on its own copy of the module and asks the audit again. A helper
-that gets a local's address is inlined, a pointer local that is always
-written before it is read becomes the address it holds, and a struct whose
-fields are only read and written whole becomes one local per field. The
-program that every other part of Vereda sees does not change.
+**Earlier states.** The search asked the solver at each bound whether the new
+state equals one of all earlier ones. These are now kept by which of their
+parts are constants and by the values of those. States with the same constant
+parts and other values differ, so a growing count finds nothing to compare and
+nothing is asked.
 
-## Why not LLVM's SROA
+**Idle bytes.** Bytes from which no branch, assumption or store address is
+computed, through any chain of values, stores and calls, are left out of the
+state. The audit admits only total operations, so they cannot end a cycle.
 
-Running LLVM's inliner and SROA by hand on three refused tasks gave the right
-answer, so the idea works. But SROA promotes as it splits: a read of an
-unwritten field becomes undef, and a phi of undef and a value folds to that
-value. The rewriting here keeps each read and write of an integer, so
-the audit still finds one that comes before the first write or after
-the end of a lifetime.
+User CPU seconds, limit 60 s:
 
-Inlining folds a helper's body with the constants a call passes. A first
-version lost a division by zero this way when the quotient was unused, and
-gave a wrong answer (`recurrent_locals_folded_trap_unknown.ll`). Now the
-rewriting starts only if every reachable operation is one the audit admits
-anyway. The same test skips programs with recursion or calls to unknown
-functions, which the audit refuses in any case, before the module is copied.
+| program | main | first version | now |
+| --- | --- | --- | --- |
+| helper ends the loop after 70,000 turns | 1.7 | no answer | 2.5 |
+| the same with a nested loop, 100,000 turns | 1.9 | no answer | 3.4 |
+| the same count with plain integers, no helper | no answer | not run | 1.1 |
+| 20 levels of helpers, each calling the next twice | 0.2 | 25 | 0.2 |
+| 24 levels | 0.2 | no answer | 0.2 |
 
-## Measurements
+Tasks answered within 60 s, termination property (main measured earlier):
 
-60 s for each task, termination property.
+| tasks | main | first version | now |
+| --- | --- | --- | --- |
+| 135 expected false, unsolved in the last nightly run | 26 | 29 | 32 |
+| 60 random expected true | 51 | 51 | 51 |
+| 60 expected true with structs, pointers or input ranges | 52 | 52 | 52 |
 
-| tasks | before | after |
-| --- | --- | --- |
-| 135 expected false, unsolved in the last nightly run | 26 false | 29 false |
-| 60 random expected true | 51 true, 9 none | 51 true, 9 none |
-| 60 expected true with structs, pointers or input ranges | 52 true, 8 none | 52 true, 8 none |
-
-The three are `call_out_param`, `memory_struct_field` and `memory_pointer` of
-`termination-input-range-*`, each in 0.3 s or less. No verdict got lost.
-
-Eight more tasks with such a refusal are `recursified_*`: they recurse, which
-the audit still refuses. An array read by a variable index is refused as before.
+Three gains take 0.2 s (`call_out_param`, `memory_struct_field`,
+`memory_pointer`); three `pals_*` tasks take 50 to 60 s, close to the limit.
+Of 1,689 random non-terminating programs the first version answered within 12
+bounds, six get no answer there now, three of them get one at a higher bound.
+In the other three a helper called twice adds up a value an overflow check tests.
 
 Follow-up issues: none

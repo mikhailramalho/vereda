@@ -247,7 +247,8 @@ bool validAccesses(const Instruction *root, const Object &object, const Dominato
 // a lifetime that has ended. As liveWhenAccessed judges a promoted local.
 bool validPlace(const AllocaInst &a, const Object &object, bool arbitrary) {
   enum : uint8_t { Dead = 1, Never = 2, Written = 4, Stale = 8 };
-  DenseMap<const BasicBlock *, SmallVector<std::pair<const Instruction *, const Access *>, 4>> uses;
+  using Use = std::pair<const Instruction *, const Access *>; // no access: a marker
+  DenseMap<const BasicBlock *, SmallVector<Use, 4>> uses;
   bool marked = false;
   for (const User *u : a.users())
     if (auto *marker = dyn_cast<LifetimeIntrinsic>(u)) {
