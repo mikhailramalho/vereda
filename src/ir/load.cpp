@@ -918,6 +918,65 @@ static void keepOverrunLocals(Module &m) {
     }
 }
 
+// The leak check takes a variable's pointer as a root for as long as the
+// variable lives, though the program never reads it again. SROA and InstCombine
+// delete a value that only a debug record uses, and InstCombine a local that is
+// only written, and leave a record without a value. Bodyless calls hold both.
+// Before SROA the values stored to locals count too, which it promotes one
+// local at a time. dropLeakRootHolds removes the calls of the values.
+static void holdLeakRoots(Module &m, bool promoted) {
+  Type *ptr = PointerType::getUnqual(m.getContext());
+  FunctionCallee keep = m.getOrInsertFunction("__vereda_uninitialised",
+                                              Type::getVoidTy(m.getContext()), ptr);
+  auto *hold = cast<Function>(m.getOrInsertFunction("__vereda_hold_root",
+                                                    Type::getVoidTy(m.getContext()), ptr)
+                                  .getCallee());
+  hold->setMemoryEffects(MemoryEffects::inaccessibleMemOnly());
+  hold->addFnAttr(Attribute::NoUnwind);
+  hold->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+  for (Function &f : m) {
+    SmallSetVector<Instruction *, 16> values;
+    SmallVector<AllocaInst *, 8> locals;
+    for (Instruction &i : instructions(f)) {
+      auto add = [&](Value *v) {
+        if (auto *def = dyn_cast_or_null<Instruction>(v); def && def->getType() == ptr)
+          values.insert(def);
+      };
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+        if (d.isDbgValue())
+          for (Value *v : d.location_ops())
+            add(v);
+      if (auto *st = dyn_cast<StoreInst>(&i);
+          !promoted && st && isa<AllocaInst>(getUnderlyingObject(st->getPointerOperand())))
+        add(st->getValueOperand());
+      if (auto *a = dyn_cast<AllocaInst>(&i); promoted && a && a->hasMetadata(DeclaredVariable))
+        locals.push_back(a);
+    }
+    auto held = [](Value *v, Value *by) {
+      return any_of(v->users(), [&](User *u) {
+        auto *c = dyn_cast<CallInst>(u);
+        return c && c->getCalledOperand() == by;
+      });
+    };
+    for (AllocaInst *a : locals)
+      if (!held(a, keep.getCallee()))
+        CallInst::Create(keep, {a}, "", std::next(a->getIterator()));
+    for (Instruction *v : values)
+      if (!isa<AllocaInst>(v) && !held(v, hold))
+        if (auto at = v->getInsertionPointAfterDef())
+          CallInst::Create(hold, {v}, "", *at);
+  }
+}
+
+static void dropLeakRootHolds(Module &m) {
+  Function *hold = m.getFunction("__vereda_hold_root");
+  if (!hold)
+    return;
+  for (User *u : make_early_inc_range(hold->users()))
+    cast<CallInst>(u)->eraseFromParent();
+  hold->eraseFromParent();
+}
+
 // After mem2reg, a check made on a pointer read from a local
 // (q = &p->a[k]; *q) has the access's own pointer: it checks its base
 // instead, or goes where that is into an alloca or a global, or not null,
@@ -7157,6 +7216,12 @@ static void normalizeRecursiveReturns(Function &f) {
       calls.push_back(c);
   bool changed = false;
   for (CallInst *call : calls) {
+    // Holding the result as a leak root would keep the call from the tail.
+    for (User *u : make_early_inc_range(call->users()))
+      if (auto *hold = dyn_cast<CallInst>(u);
+          hold && hold->getCalledFunction() &&
+          hold->getCalledFunction()->getName() == "__vereda_hold_root")
+        hold->eraseFromParent();
     auto *branch = dyn_cast_or_null<UncondBrInst>(call->getNextNode());
     if (!branch)
       continue;
@@ -7213,7 +7278,33 @@ static void normalizeRecursiveReturns(Function &f) {
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
 // their identities. Failed probes leave the original body untouched.
-static void eliminateTailRecursion(Module &m) {
+// One frame for all calls loses the variables of the waiting ones, which the
+// leak check reads as roots, so with memtrack a function changes only where
+// no root can be missed. A tail call's frame does nothing more once the call
+// returns: what it alone held is lost then in either form. Its variables
+// matter only to a leak check that runs while it waits, where the program
+// ends or another function returns. A function that calls only itself and
+// what the walker answers without a body has none, unless another thread
+// runs. Any other function changes only if its frame holds no pointer.
+static void eliminateTailRecursion(Module &m, bool memtrack, const StringSet<> &modelled) {
+  bool threads = needsThreadModel(m);
+  auto checksWhileWaiting = [&](Function &f) {
+    return threads || any_of(instructions(f), [&](Instruction &i) {
+      auto *call = dyn_cast<CallBase>(&i);
+      if (!call)
+        return false;
+      Function *callee = calledFunction(*call);
+      if (!callee)
+        return true;
+      StringRef name = callee->getName();
+      return callee != &f && !callee->isIntrinsic() &&
+             (!callee->isDeclaration() || modelled.contains(name) ||
+              !(name.starts_with("__vereda_") || name.starts_with("__VERIFIER_nondet_")));
+    });
+  };
+  auto holdsPointer = [](const Value &v) {
+    return v.getType()->isPtrOrPtrVectorTy() || v.getType()->isAggregateType();
+  };
   auto recursive = [](Function &f) {
     return any_of(instructions(f), [&](Instruction &i) {
       auto *call = dyn_cast<CallBase>(&i);
@@ -7225,7 +7316,9 @@ static void eliminateTailRecursion(Module &m) {
   passes.addPass(TailCallElimPass());
   SmallVector<Function *, 16> candidates;
   for (Function &f : m)
-    if (!f.isDeclaration() && recursive(f))
+    if (!f.isDeclaration() && recursive(f) &&
+        !(memtrack && (any_of(f.args(), holdsPointer) || any_of(instructions(f), holdsPointer)) &&
+          checksWhileWaiting(f)))
       candidates.push_back(&f);
   for (Function *f : candidates) {
     ValueToValueMapTy values;
@@ -9520,10 +9613,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepOverrunLocals(*module);
   if (bool queried = queriesPointers(*module); derefCheck || queried)
     keepExpiredLocals(*module, queried);
+  if (memtrack)
+    holdLeakRoots(*module, /*promoted=*/false);
   if (derefCheck)
     checkUnusedLoads(*module, false);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
+  if (memtrack)
+    holdLeakRoots(*module, /*promoted=*/true);
   if (derefCheck)
     checkUnusedLoads(*module, true);
   lowerCalls(*module, derefCheck, entry, recurrentStates); // before InstCombine, which folds tests of constants
@@ -9634,7 +9731,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         ConstantFoldTerminator(&bb, true);
       removeUnreachableBlocks(f);
     }
-  eliminateTailRecursion(*module);
+  eliminateTailRecursion(*module, memtrack, modelledNames);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   for (Function &f : *module)
@@ -9820,6 +9917,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       for (User *u : f.users())
         if (auto *c = dyn_cast<CallBase>(u))
           c->addParamAttr(0, noCap);
+  dropLeakRootHolds(*module);
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
   // so globals passed only to non-capturing calls are not marked exposed.
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))
@@ -9834,6 +9932,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
     auto compared = holdComparedLocals(*module);
+    if (memtrack)
+      holdLeakRoots(*module, /*promoted=*/true);
     // Settling runs InstCombine too, on code where promoting globals may have
     // brought two conversions together. Without the flag no address is reused.
     bool addresses = module->getModuleFlag("vereda.address-compares");
@@ -9842,6 +9942,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     settleOverflowChecks(*module, library);
     if (addresses)
       keepAddressCompares(*module, false);
+    dropLeakRootHolds(*module);
     releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA

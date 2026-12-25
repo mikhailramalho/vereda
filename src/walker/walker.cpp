@@ -6645,7 +6645,9 @@ private:
       bool ok = true;
       for (Loop *sub : l->getSubLoops()) {
         auto [subBe, subWork] = boundedLoop.lookup({sub, maxTrips});
-        if (!subBe || trips * (subBe + 1) > maxTrips) {
+        // maxTrips bounds each loop. The instruction estimate below
+        // already multiplies the full child cost by the parent trips.
+        if (!subBe) {
           ok = false;
           break;
         }
@@ -11743,6 +11745,13 @@ private:
   // validates disjointness from the complete union before any havoc.
   SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st,
                                    const HeaderRefinements *facts = nullptr) {
+    // Keep the concrete prefix in the base encoding. Abstracting its
+    // floating-point operations only to restore their equations adds a
+    // second expression for each result to the interval proof.
+    if (opts.arbitraryHeader) {
+      *opts.arbitraryHeader = true;
+      t.abstractFloatingPoint();
+    }
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
@@ -18265,7 +18274,12 @@ private:
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
-            values.dropped |= d.isKillLocation();
+            // A dropped integer narrower than an address held no block.
+            values.dropped |= d.isKillLocation() &&
+                (d.getNumVariableLocationOps() == 0 || any_of(d.location_ops(), [&](Value *v) {
+                  return !v->getType()->isIntegerTy() ||
+                         v->getType()->getIntegerBitWidth() >= mem.pointerBits();
+                }));
             if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
               values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
@@ -18292,6 +18306,16 @@ private:
             if (auto *def = dyn_cast_or_null<Instruction>(r->value))
               precise &= def != &i && dt.dominates(def, &i);
           }
+      // A record of one part says nothing exact about another it overlaps.
+      DenseMap<ir::DebugRootVariable, SmallVector<ir::DebugRootVariable, 2>> parts;
+      for (const auto &[part, precise] : it->second)
+        parts[{part.getVariable(), std::nullopt, part.getInlinedAt()}].push_back(part);
+      for (const auto &[whole, split] : parts)
+        for (const auto &a : split)
+          for (const auto &b : split)
+            if (!(a == b) && DIExpression::fragmentsOverlap(a.getFragmentOrDefault(),
+                                                            b.getFragmentOrDefault()))
+              it->second[a] = false;
     }
     return it->second;
   }
@@ -19365,6 +19389,37 @@ private:
       return;
     if (use.first)
       readChecks(c, t.land(guard, sure), p, use.unit, st);
+    // A zero in the last byte of p's object ends every string that starts
+    // inside it, whichever object that is and however far the first zero
+    // is: path, less the states where that byte is zero. The byte is read
+    // from the memory of this point of the walk, so a write on only some
+    // paths counts on those paths only, and bytes nothing wrote are not
+    // known to be zero. The load is for the query alone: it is no read of
+    // the program's, and makes no check. Under --ub-uninit-check the bytes
+    // before the zero need their own checks, and in a program with threads
+    // this memory lacks the other threads' writes, so nothing is taken away.
+    // Nor is it for a wide string, which one zero byte does not end, or one
+    // the call converts, whose characters settle what is sure afterwards.
+    // Only the base case asks: a step still refuses the read, as going on
+    // from an arbitrary state can cost far more than the bounds it delays.
+    const bool byteEnds = !opts.induction && !opts.uninitCheck && !threads &&
+                          use.unit == 1 && !use.converts;
+    auto mayOverrun = [&](Term path) {
+      if (!byteEnds || t.isFalse(path))
+        return path;
+      Term last = mem.advance(p, t.sub(t.sub(size, off), t.bv(1, mem.pointerBits())));
+      Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
+      return t.land(path, t.lnot(t.eq(byte, t.bv(0, 8))));
+    };
+    // Ask that before the search, whose loads and end check at a term offset
+    // stay in the formula, where they can cost the solver more than all the
+    // rest. A dead object or an offset past the end fails at the first byte,
+    // which readChecks above or the call's model reads; where the call may
+    // not get here, the search below leaves that case in doubt. Through a
+    // pointer into one of many objects, this is all that can be shown.
+    if (!exact && byteEnds && t.isTrue(sure) && (t.constant(obj) || !incomplete()) &&
+        unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
+      return;
     if (!t.constant(obj))
       return unchecked("a string read through a pointer into one of many objects at " +
                        ir::location(c).display());
@@ -19442,7 +19497,7 @@ private:
                                 t.lor(t.boolean(exceeds), reached)));
     if (!t.isFalse(bad))
       accessChecks(c, bad, mem.advance(p, room), i8, st);
-    if (!incomplete() && !unreachable(rest))
+    if (!incomplete() && !unreachable(mayOverrun(rest)))
       unchecked("a string read with no end in the first " + std::to_string(i) +
                 (use.unit == 1 ? " bytes" : " characters") + " searched at " +
                 ir::location(c).display());
@@ -19857,7 +19912,7 @@ private:
       reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
     mem.observing = observed(&c);
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
-                          &st, reused);
+                          &st, reused, /*freshStack=*/false, t.isTrue(ok));
     trace.heapObjects(firstObject, mem.objectCount());
     if (threads || mutexOnly) {
       threadHeap.push_back({p, t.land(guard, ok), trace.clock, reused});
