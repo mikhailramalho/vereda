@@ -2677,7 +2677,7 @@ public:
     if (name.starts_with("pthread_attr_"))
       return threadAttribute(c, name, guard, st);
     if (name == "pthread_create") {
-      if (c.arg_size() != 4)
+      if (c.arg_size() != 4 || !c.getArgOperand(3)->getType()->isPointerTy())
         throw Unsupported("invalid pthread_create signature");
       if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         threadAttribute(c, name, guard, st);
