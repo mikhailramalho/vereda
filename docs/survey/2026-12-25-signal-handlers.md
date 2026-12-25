@@ -20,8 +20,7 @@ SIGWINCH, which do nothing.
 The answer is UNKNOWN where a handler of the program could run and the model
 does not cover it: after `alarm`, `setitimer`, `fork`, `sigqueue` and the like
 when the signal has a handler; when a signal is sent after the program changed
-its signal mask; for SA_SIGINFO, a longjmp out of a handler, a process that
-stops, a handler of SIGABRT after an assert that is not itself checked, and
+its signal mask; for SA_SIGINFO, a longjmp out of a handler, a process that stops while SIGCONT has a handler, a handler of SIGABRT after an assert that is not itself checked, and
 programs with threads. A `sigevent` that asks for a thread, or for a signal
 with a handler, gives UNKNOWN too.
 
