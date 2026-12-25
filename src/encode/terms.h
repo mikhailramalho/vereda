@@ -722,7 +722,11 @@ private:
   };
   std::unordered_set<Bounds, BoundsHash> boundValues;
   using GuardBounds = llvm::SmallDenseMap<const void *, const Bounds *, 4>;
-  llvm::DenseMap<std::pair<const void *, unsigned>, GuardBounds> givenBounds;
+  struct GuardSummary {
+    GuardBounds bounds;
+    uint32_t oldest = 0;
+  };
+  llvm::DenseMap<std::pair<const void *, unsigned>, GuardSummary> givenBounds;
   // Cache the result of a fresh given walk only at its root. Reusing it
   // inside another walk would change which operands fit the node budget.
   // Collisions evict entries. The low bit of the stamp is the polarity.
