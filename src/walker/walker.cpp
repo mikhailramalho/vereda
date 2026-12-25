@@ -18065,7 +18065,12 @@ private:
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
-            values.dropped |= d.isKillLocation();
+            // A dropped integer narrower than an address held no block.
+            values.dropped |= d.isKillLocation() &&
+                (d.getNumVariableLocationOps() == 0 || any_of(d.location_ops(), [&](Value *v) {
+                  return !v->getType()->isIntegerTy() ||
+                         v->getType()->getIntegerBitWidth() >= mem.pointerBits();
+                }));
             if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
               values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
