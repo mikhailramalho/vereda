@@ -33,6 +33,14 @@ pointer, an index, a backward scan, and a step of either one or seven.
 as one byte does not cover the step. It now expects TRUE: a scan that skips the
 zero can go on only by reading past the array, as an odd step already could.
 
+The eight `termination_unsigned_*_safe` scans use a 32-bit unsigned index. They
+were known gaps at both pointer widths and are now proved at 32 bits, where the
+index is as wide as a pointer. At 64 bits they stay UNKNOWN, in files of their
+own (`termination_unsigned_*_64_safe`). There the index wraps before the address
+does, so the address has no fixed step, and in a large enough object the scan
+could run for ever. A proof needs an upper bound on the object's size, which
+this rule does not use.
+
 Of 433 termination tasks, 95 used one of the old matchers. On 40 of these,
 spread evenly, both versions answer TRUE for all, each in 0.2 to 0.4 s.
 
