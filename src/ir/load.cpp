@@ -42,6 +42,7 @@
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/IR/ConstantFPRange.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/InlineAsm.h>
@@ -1163,74 +1164,43 @@ static void checkAlignments(Module &m, bool fromClang,
   }
 }
 
-// True only when the immediate predecessor branches on a Clang ubsan
-// float-cast-overflow guard whose fcmp bounds provably cover this specific
-// cast's operand and required [lo, hi) range (preventing a wider guard such as
-// double->i32 from suppressing instrumentation on a narrower cast like double->i8).
-static bool hasUbsanFloatCastGuard(const CastInst &cast, const APFloat &loVal,
-                                   CmpInst::Predicate loPred, const APFloat &hiVal) {
-  const BasicBlock *bb = cast.getParent();
-  const BasicBlock *pred = bb->getSinglePredecessor();
-  if (!pred)
-    return false;
-  auto *br = dyn_cast<CondBrInst>(pred->getTerminator());
-  if (!br || br->getSuccessor(0) != bb)
-    return false;
-  bool callsHandler = false;
-  for (const Instruction &i : *br->getSuccessor(1))
-    if (auto *call = dyn_cast<CallBase>(&i))
-      if (const Function *f = calledFunction(*call))
-        if (f->getName() == "__ubsan_handle_float_cast_overflow_abort") {
-          callsHandler = true;
-          break;
-        }
-  if (!callsHandler)
-    return false;
-  auto *cond = dyn_cast<BinaryOperator>(br->getCondition());
-  if (!cond || cond->getOpcode() != Instruction::And)
-    return false;
-  const Value *src = cast.getOperand(0);
-  bool loCovered = false, hiCovered = false;
-  for (unsigned idx = 0; idx < 2; ++idx) {
-    auto *fc = dyn_cast<FCmpInst>(cond->getOperand(idx));
-    if (!fc || fc->getOperand(0) != src)
-      continue;
-    auto *cf = dyn_cast<ConstantFP>(fc->getOperand(1));
-    if (!cf)
-      continue;
-    APFloat c = cf->getValueAPF();
-    if (&c.getSemantics() != &loVal.getSemantics() || c.isNaN())
-      continue;
-    CmpInst::Predicate p = fc->getPredicate();
-    if (p == CmpInst::FCMP_OLT) {
-      if (c.compare(hiVal) != APFloat::cmpGreaterThan)
-        hiCovered = true;
-    } else if (p == CmpInst::FCMP_OLE) {
-      if (c.compare(hiVal) == APFloat::cmpLessThan)
-        hiCovered = true;
-    } else if (p == CmpInst::FCMP_OGT) {
-      if (loPred == CmpInst::FCMP_OGT) {
-        if (c.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      } else if (loPred == CmpInst::FCMP_OGE) {
-        // x > c implies x >= loVal iff nextUp(c) >= loVal (e.g. Clang's
-        // fcmp ogt float %x, nextDown(-2^31) for float -> i32).
-        APFloat next = c;
-        next.next(/*nextDown=*/false);
-        if (next.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      }
-    } else if (p == CmpInst::FCMP_OGE) {
-      if (loPred == CmpInst::FCMP_OGT) {
-        if (c.compare(loVal) == APFloat::cmpGreaterThan)
-          loCovered = true;
-      } else if (loPred == CmpInst::FCMP_OGE) {
-        if (c.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      }
-    }
-  }
-  return loCovered && hiCovered;
+// The values x may have where cond is holds, by the constants cond compares
+// it with.
+static ConstantFPRange rangeWhere(Value *cond, bool holds, const Value *x) {
+  Value *a, *b;
+  if (match(cond, PatternMatch::m_Not(PatternMatch::m_Value(a))))
+    return rangeWhere(a, !holds, x);
+  if (holds ? match(cond, PatternMatch::m_LogicalAnd(PatternMatch::m_Value(a),
+                                                     PatternMatch::m_Value(b)))
+            : match(cond, PatternMatch::m_LogicalOr(PatternMatch::m_Value(a),
+                                                    PatternMatch::m_Value(b))))
+    return rangeWhere(a, holds, x).intersectWith(rangeWhere(b, holds, x));
+  auto *cmp = dyn_cast<FCmpInst>(cond);
+  auto *c = cmp && cmp->getOperand(0) == x ? dyn_cast<ConstantFP>(cmp->getOperand(1)) : nullptr;
+  if (!c)
+    return ConstantFPRange::getFull(x->getType()->getFltSemantics());
+  return ConstantFPRange::makeAllowedFCmpRegion(
+      holds ? cmp->getPredicate() : cmp->getInversePredicate(), ConstantFPRange(c->getValueAPF()));
+}
+
+// Whether the branches that dominate cast leave its operand only values above
+// loVal (loPred) and below hiVal, so that a check of the cast could not fail.
+// Clang's own check of the cast does, alone or, once optimised, together with
+// a comparison of the program that made half of it redundant. One that leaves
+// a wider range (double to i32 before a cast to i8) does not.
+static bool branchesProveCast(const CastInst &cast, const DominatorTree &dt,
+                              const APFloat &loVal, CmpInst::Predicate loPred,
+                              const APFloat &hiVal) {
+  auto range = ConstantFPRange::getFull(loVal.getSemantics());
+  for (const DomTreeNode *n = dt.getNode(cast.getParent()); n; n = n->getIDom())
+    if (auto *br = dyn_cast<CondBrInst>(n->getBlock()->getTerminator()))
+      for (unsigned i : {0, 1})
+        if (dt.dominates(BasicBlockEdge(n->getBlock(), br->getSuccessor(i)), cast.getParent()))
+          range = range.intersectWith(rangeWhere(br->getCondition(), i == 0, cast.getOperand(0)));
+  return ConstantFPRange::makeSatisfyingFCmpRegion(loPred, ConstantFPRange(loVal))
+      .intersectWith(ConstantFPRange::makeSatisfyingFCmpRegion(CmpInst::FCMP_OLT,
+                                                               ConstantFPRange(hiVal)))
+      .contains(range);
 }
 
 // Gives a check the comment ESBMC gives the same check (ir::checkComment).
@@ -1625,6 +1595,9 @@ static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only =
       if (auto *c = dyn_cast<CastInst>(&i);
           c && (c->getOpcode() == Instruction::FPToSI || c->getOpcode() == Instruction::FPToUI))
         casts.push_back(c);
+    std::optional<DominatorTree> dt;
+    if (!casts.empty())
+      dt.emplace(f);
     for (CastInst *c : casts) {
       Value *src = c->getOperand(0);
       Type *srcTy = src->getType(), *dstTy = c->getType();
@@ -1671,7 +1644,7 @@ static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only =
         loVal.changeSign();
         loPred = CmpInst::FCMP_OGE;
       }
-      if (!isa<FixedVectorType>(srcTy) && hasUbsanFloatCastGuard(*c, loVal, loPred, hiVal))
+      if (!isa<FixedVectorType>(srcTy) && branchesProveCast(*c, *dt, loVal, loPred, hiVal))
         continue;
       IRBuilder<> b(c);
       b.SetCurrentDebugLocation(c->getDebugLoc());
