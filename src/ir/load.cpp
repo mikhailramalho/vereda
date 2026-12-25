@@ -9094,6 +9094,54 @@ static void keepOwnLibraryNames(Module &m) {
         f.addFnAttr(name);
 }
 
+// A header promises things of the library's function: that malloc returns fresh
+// memory, that strlen writes none. The program's own definition of that name
+// inherits the promise and may not keep it, and LLVM would trust it: what a
+// body does is what it shows, and function-attrs infers that again. The IR
+// does not tell a header's attribute from the program's own (tempnam's from
+// that of a function my_alloc), so the promises go from every definition and
+// its calls. nonnull binds the caller and is checked; a body that returns
+// despite noreturn ends in an unreachable, checked too.
+static void dropBodyPromises(Module &m) {
+  AttributeMask fn, ret, param;
+  for (auto k : {Attribute::Memory, Attribute::WillReturn, Attribute::AllocSize,
+                 Attribute::AllocKind, Attribute::NoFree, Attribute::NoSync,
+                 Attribute::NoCallback, Attribute::Speculatable})
+    fn.addAttribute(k);
+  for (auto k : {Attribute::NoAlias, Attribute::Alignment})
+    ret.addAttribute(k);
+  for (auto k : {Attribute::Returned, Attribute::Captures, Attribute::ReadNone,
+                 Attribute::ReadOnly, Attribute::WriteOnly, Attribute::NoFree,
+                 Attribute::AllocAlign, Attribute::AllocatedPointer, Attribute::Initializes})
+    param.addAttribute(k);
+  // Clang writes alloc_align, when the alignment is no constant, as an assume
+  // of the call's result.
+  SmallSetVector<User *, 4> alignments;
+  auto drop = [&](auto &on, unsigned args) {
+    on.removeFnAttrs(fn);
+    on.removeRetAttrs(ret);
+    for (unsigned i = 0; i < args; ++i)
+      on.removeParamAttrs(i, param);
+  };
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    drop(f, f.arg_size());
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (auto *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCastsAndAliases());
+            callee && !callee->isDeclaration()) {
+          drop(*c, c->arg_size());
+          if (c->getType()->isPointerTy())
+            for (User *u : c->users())
+              if (isa<AssumeInst>(u))
+                alignments.insert(u);
+        }
+  }
+  for (User *u : alignments)
+    cast<Instruction>(u)->eraseFromParent();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -9375,6 +9423,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
+  dropBodyPromises(*module);
 
   for (Function &f : *module)
     f.removeFnAttr("vereda.diagnostic");
