@@ -379,6 +379,92 @@ static void checkConstantInteger() {
   assert(!pt.escaped(module->getNamedGlobal("unused")));
 }
 
+// A constant address where memory puts no object exposes nothing by itself,
+// but it is an unknown pointer: what is read or written there leaves the
+// graph. Any other constant, and every computed integer, may reach what the
+// program stored.
+static void checkConstantAddress(unsigned bits, const std::string &integer, bool noObject,
+                                 const std::string &space = "") {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string word = "i" + std::to_string(bits);
+  std::string ir = R"(
+    @kept = internal global i32 0
+    @slot = internal global ptr @kept
+    @handler = internal global ptr @work
+    @lost = internal global i32 0
+    @given = internal global i32 0
+    @passed = internal global i32 0
+    @moved = internal global i32 0
+    declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+    define internal ptr @work(ptr %p) {
+      ret ptr null
+    }
+    define void @main(WORD %n, i1 %c) {
+      %tid = alloca i64
+      %copy = alloca ptr
+      %cast = inttoptr WORD INTEGER to ptrSPACE
+      %inst = CONVERT ptrSPACE %cast to ptr
+      store ptr @kept, ptr @slot
+      store ptr %inst, ptr @handler
+      %h = load ptr, ptr @handler
+      %either = select i1 %c, ptr @slot, ptr %inst
+      %read = load ptr, ptr %either
+      ret void
+    }
+    define void @accesses(WORD %n, i1 %c) {
+      %tid = alloca i64
+      %copy = alloca ptr
+      %cast = inttoptr WORD INTEGER to ptrSPACE
+      %inst = CONVERT ptrSPACE %cast to ptr
+      store ptr @kept, ptr @slot
+      %either = select i1 %c, ptr @slot, ptr %inst
+      store ptr @lost, ptr %either
+      %call = select i1 %c, ptr @work, ptr %inst
+      %r = call ptr %call(ptr @given)
+      call i32 @pthread_create(ptr %tid, ptr null, ptr %call, ptr @passed)
+      %step = getelementptr i8, ptr %inst, WORD %n
+      store ptr @moved, ptr %step
+      call void @llvm.memcpy.p0.p0.i64(ptr %copy, ptr %inst, i64 8, i1 false)
+      ret void
+    }
+  )";
+  auto replace = [&](const std::string &from, const std::string &to) {
+    for (size_t at; (at = ir.find(from)) != std::string::npos;)
+      ir.replace(at, from.size(), to);
+  };
+  replace("WORD", word);
+  replace("INTEGER", integer);
+  replace("SPACE", space);
+  replace("CONVERT", space.empty() ? "bitcast" : "addrspacecast");
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout("e-p:" + std::to_string(bits) + ":" + std::to_string(bits));
+  auto global = [&](const char *name) { return module->getNamedValue(name); };
+  auto *main = module->getFunction("main");
+  auto local = [](Function *f, const char *name) { return f->getValueSymbolTable()->lookup(name); };
+  PointsTo pt(*main);
+  assert(pt.valid());
+  assert(pt.escaped(global("kept")) == !noObject);
+  assert(!pt.targets(local(main, "inst")).complete);
+  auto handler = pt.targets(local(main, "h"));
+  assert(!handler.complete && is_contained(handler.objects, global("work")));
+  assert(!pt.functionTargets(local(main, "h")));
+  assert(!pt.exactTargets(local(main, "h")));
+  assert(!pt.singleton(local(main, "either")));
+  assert(!pt.targets(local(main, "read")).complete);
+
+  auto *accesses = module->getFunction("accesses");
+  PointsTo used(*accesses);
+  assert(used.valid());
+  assert(used.escaped(global("kept")) == !noObject);
+  for (const char *name : {"lost", "given", "passed", "moved"})
+    assert(used.escaped(global(name)));
+  assert(!used.targets(local(accesses, "step")).complete);
+  assert(!used.stored(local(accesses, "copy")).complete);
+}
+
 // What the graph does not follow must escape: a pointer that reaches
 // unknown code or an unknown value may only point to escaped objects.
 static void checkGaps() {
@@ -575,6 +661,15 @@ int main() {
   check(64);
   checkPointsTo();
   checkConstantInteger();
+  for (unsigned bits : {32, 64}) {
+    for (const char *constant : {"1", "15", "-1", "-4095"})
+      checkConstantAddress(bits, constant, true);
+    // A heap object may start at 16, and one may end where the last page starts.
+    for (const char *constant : {"16", "4095", "4096", "-4096", "%n"})
+      checkConstantAddress(bits, constant, false);
+  }
+  // A segment-relative address is no address in memory.
+  checkConstantAddress(64, "-8", false, " addrspace(257)");
   checkBytes(32);
   checkBytes(64);
 }
