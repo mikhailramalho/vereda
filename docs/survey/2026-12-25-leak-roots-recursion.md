@@ -35,7 +35,8 @@ to, and the check now reports that block; the source holds no pointer to it.
 
 Of 20 memory-safety tasks, all have the same formula size on both builds, up to
 the variation between two runs of one build. On 40 recursive tasks that use the
-heap, 60 s each, no verdict changed.
+heap, 60 s each, no verdict changed. The added checks cost solver time on one of them:
+tree_del_rec_incorrect went from about 3 s to 8 s.
 
 ## Not adopted
 
