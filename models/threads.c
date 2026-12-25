@@ -20,8 +20,15 @@ void *(*__vereda_c11_start(thrd_start_t))(void *);
 int __vereda_c11_result(int error);
 #define result __vereda_c11_result
 
+// thrd_create, mtx_init and cnd_init may fail for want of resources, with the
+// values C11 names for each. A failed call does nothing else, so what it was to
+// set up stays unset. The POSIX call itself then succeeds.
 int thrd_create(thrd_t *thread, thrd_start_t start, void *arg) {
-  return result(pthread_create(thread, 0, __vereda_c11_start(start), arg));
+  int failure = __VERIFIER_nondet_int();
+  if (failure == thrd_nomem || failure == thrd_error)
+    return failure;
+  pthread_create(thread, 0, __vereda_c11_start(start), arg);
+  return thrd_success;
 }
 int thrd_join(thrd_t thread, int *res) {
   if (!res)
@@ -57,15 +64,19 @@ int thrd_sleep(const struct timespec *duration, struct timespec *remaining) {
 }
 
 int mtx_init(mtx_t *mutex, int type) {
+  if (__VERIFIER_nondet_int())
+    return thrd_error;
   pthread_mutex_t *m = (pthread_mutex_t *)mutex;
-  if (!(type & mtx_recursive))
-    return result(pthread_mutex_init(m, 0));
+  if (!(type & mtx_recursive)) {
+    pthread_mutex_init(m, 0);
+    return thrd_success;
+  }
   pthread_mutexattr_t attr;
   pthread_mutexattr_init(&attr);
   pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-  int error = pthread_mutex_init(m, &attr);
+  pthread_mutex_init(m, &attr);
   pthread_mutexattr_destroy(&attr);
-  return result(error);
+  return thrd_success;
 }
 int mtx_lock(mtx_t *mutex) { return result(pthread_mutex_lock((pthread_mutex_t *)mutex)); }
 int mtx_trylock(mtx_t *mutex) { return result(pthread_mutex_trylock((pthread_mutex_t *)mutex)); }
@@ -85,7 +96,13 @@ int mtx_timedlock(mtx_t *mutex, const struct timespec *deadline) {
 int mtx_unlock(mtx_t *mutex) { return result(pthread_mutex_unlock((pthread_mutex_t *)mutex)); }
 void mtx_destroy(mtx_t *mutex) { pthread_mutex_destroy((pthread_mutex_t *)mutex); }
 
-int cnd_init(cnd_t *cond) { return result(pthread_cond_init((pthread_cond_t *)cond, 0)); }
+int cnd_init(cnd_t *cond) {
+  int failure = __VERIFIER_nondet_int();
+  if (failure == thrd_nomem || failure == thrd_error)
+    return failure;
+  pthread_cond_init((pthread_cond_t *)cond, 0);
+  return thrd_success;
+}
 int cnd_wait(cnd_t *cond, mtx_t *mutex) {
   return result(pthread_cond_wait((pthread_cond_t *)cond, (pthread_mutex_t *)mutex));
 }

@@ -14,8 +14,8 @@ static int worker(void *arg) {
 int main(void) {
   thrd_t a, b;
   if (__VERIFIER_nondet_int()) mtx_init(&m, mtx_plain);
-  thrd_create(&a, worker, 0);
-  thrd_create(&b, worker, 0);
+  if (thrd_create(&a, worker, 0) != thrd_success) return 0;
+  if (thrd_create(&b, worker, 0) != thrd_success) return 0;
   thrd_join(a, 0);
   thrd_join(b, 0);
   return 0;

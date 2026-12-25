@@ -21,8 +21,8 @@ static int worker(void *arg) {
 }
 int main(void) {
   thrd_t t;
-  mtx_init(&m, mtx_plain);
-  cnd_init(&c);
+  if (mtx_init(&m, mtx_plain) != thrd_success) return 0;
+  if (cnd_init(&c) != thrd_success) return 0;
   if (thrd_create(&t, worker, 0) != thrd_success) return 0;
   mtx_lock(&m);
   if (!ready) cnd_wait(&c, &m);

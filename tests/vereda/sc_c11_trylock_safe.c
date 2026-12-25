@@ -20,8 +20,8 @@ static int worker(void *arg) {
 }
 int main(void) {
   thrd_t t;
-  mtx_init(&m, mtx_timed);
-  mtx_init(&r, mtx_plain | mtx_recursive);
+  if (mtx_init(&m, mtx_timed) != thrd_success) return 0;
+  if (mtx_init(&r, mtx_plain | mtx_recursive) != thrd_success) return 0;
   mtx_lock(&m);
   mtx_lock(&r);
   if (mtx_trylock(&r) != thrd_success) reach_error();
