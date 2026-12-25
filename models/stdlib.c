@@ -719,22 +719,59 @@ long double __strtold_internal(const char *s, char **end, int group) {
 
 // C17 7.22.4.2: atexit registers f, called without arguments when the
 // program ends normally; at least 32 registrations must succeed. glibc takes
-// any number, here 32, and a 33rd fails. ir calls __vereda_atexit_run before
-// each exit and at each return of the entry function (7.22.4.4p3, 5.1.2.2.3);
-// it calls them last first, and one a handler registers runs next, as glibc.
-static void (*atexit_handlers[32])(void);
-static unsigned atexit_count;
+// any number, here 32, and a 33rd fails. on_exit (glibc) puts g on the same
+// list, called with the exit status and arg. ir calls __vereda_atexit_run
+// before each exit and at each return of the entry function (7.22.4.4p3,
+// 5.1.2.2.3); it calls them last first, and one a handler registers runs
+// next, as glibc.
+static struct {
+  void (*f)(void);
+  void (*g)(int, void *);
+  void *arg;
+} exit_handlers[32];
+static unsigned exit_count;
 
 int atexit(void (*f)(void)) {
-  if (atexit_count == 32)
+  if (exit_count == 32)
     return -1;
-  atexit_handlers[atexit_count++] = f;
+  exit_handlers[exit_count].f = f;
+  exit_handlers[exit_count++].g = 0;
   return 0;
 }
 
-void __vereda_atexit_run(void) {
-  while (atexit_count)
-    atexit_handlers[--atexit_count]();
+int on_exit(void (*g)(int, void *), void *arg) {
+  if (exit_count == 32)
+    return -1;
+  exit_handlers[exit_count].g = g;
+  exit_handlers[exit_count++].arg = arg;
+  return 0;
+}
+
+void __vereda_atexit_run(int status) {
+  while (exit_count) {
+    --exit_count;
+    if (exit_handlers[exit_count].g)
+      exit_handlers[exit_count].g(status, exit_handlers[exit_count].arg);
+    else
+      exit_handlers[exit_count].f();
+  }
+}
+
+// C17 7.22.4.3 and 7.22.4.7: quick_exit calls what at_quick_exit registered,
+// last first, and nothing atexit did. ir puts the run before each quick_exit.
+static void (*quick_handlers[32])(void);
+static unsigned quick_count;
+
+int at_quick_exit(void (*f)(void)) {
+  if (quick_count == 32)
+    return -1;
+  quick_handlers[quick_count++] = f;
+  return 0;
+}
+
+void __vereda_quick_exit_run(void) {
+  while (quick_count)
+    quick_handlers[--quick_count]();
 }
 
 unsigned long __strtoul_internal(const char *s, char **end, int base, int group) {
