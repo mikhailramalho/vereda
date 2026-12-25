@@ -76,6 +76,16 @@ public:
     return out;
   }
 
+  // a with the entries from..to-1 of b. Whole subtrees of either are shared.
+  static PersistentArray splice(const PersistentArray &a, const PersistentArray &b, uint32_t from,
+                                uint32_t to) {
+    assert(a.count == b.count);
+    PersistentArray out = a;
+    if (from < to)
+      out.root = spliceNodes(a.root, b.root, 0, a.count, from, to);
+    return out;
+  }
+
   template <class F> void forEach(F &&f) const {
     if (count > 0)
       eachNode(root.get(), 0, count, f);
@@ -240,6 +250,21 @@ private:
       return a;
     if (l == bb->left && r == bb->right)
       return b;
+    return makeBranch(std::move(l), std::move(r));
+  }
+
+  static Ptr spliceNodes(const Ptr &a, const Ptr &b, uint32_t lo, uint32_t hi, uint32_t from,
+                         uint32_t to) {
+    if (a == b || to <= lo || hi <= from)
+      return a;
+    if (from <= lo && hi <= to)
+      return b;
+    const Branch *ba = asBranch(a.get()), *bb = asBranch(b.get());
+    uint32_t mid = lo + (hi - lo) / 2;
+    Ptr l = spliceNodes(ba->left, bb->left, lo, mid, from, to);
+    Ptr r = spliceNodes(ba->right, bb->right, mid, hi, from, to);
+    if (l == ba->left && r == ba->right)
+      return a;
     return makeBranch(std::move(l), std::move(r));
   }
 

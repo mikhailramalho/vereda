@@ -554,38 +554,26 @@ struct Hull {
     auto a = expression(b->getOperand(0)), c = expression(b->getOperand(1));
     if (!a || !c)
       return std::nullopt;
-    switch (b->getOpcode()) {
-    case Instruction::Add:
-    case Instruction::Sub:
-      return combine(*a, *c, b->getOpcode() == Instruction::Sub);
-    case Instruction::Mul: {
-      auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
+    auto op = b->getOpcode();
+    if (op == Instruction::Add || op == Instruction::Sub)
+      return combine(*a, *c, op == Instruction::Sub);
+    // affineOperation leaves a product or a shift by a constant.
+    auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
+    APInt factor(width + 2, 1);
+    if (op == Instruction::Shl)
+      factor <<= k->getZExtValue();
+    else {
       if (!k) {
-        k = dyn_cast<ConstantInt>(b->getOperand(0));
+        k = cast<ConstantInt>(b->getOperand(0));
         std::swap(a, c);
       }
-      if (!k)
-        return std::nullopt;
       if (k->isZero())
         return SparseRow{};
-      APInt factor = compact(k->getValue().sext(width + 1));
-      for (auto &term : *a)
-        term.second = product(term.second, factor);
-      return a;
+      factor = compact(k->getValue().sext(width + 1));
     }
-    case Instruction::Shl: {
-      auto *k = dyn_cast<ConstantInt>(b->getOperand(1));
-      if (!k || k->getValue().uge(width))
-        return std::nullopt;
-      APInt factor(width + 2, 1);
-      factor <<= k->getZExtValue();
-      for (auto &term : *a)
-        term.second = product(term.second, factor);
-      return a;
-    }
-    default:
-      return std::nullopt; // right shifts are not affine maps
-    }
+    for (auto &term : *a)
+      term.second = product(term.second, factor);
+    return a;
   }
   // A precise, full-width store replaces the coordinate. Partial and
   // unplaced writes forget every potentially overlapping coordinate.
@@ -871,7 +859,7 @@ std::vector<Candidate> sampledAffineCandidates(
     const BasicBlock &header, const CandidateValues &entry, ArrayRef<CandidateValues> failures,
     function_ref<bool(ArrayRef<Candidate>, CandidateValues &)> successor) {
   // Lift every observed bit pattern unsigned. Allow enough bits for a
-  // sum over all the coordinates, so a count of flags cannot wrap to one.
+  // sum of up to two terms per coordinate, so a count of flags cannot wrap to one.
   unsigned width = 1;
   SmallVector<const Value *> coordinates;
   for (const auto &phi : header.phis())
@@ -882,7 +870,7 @@ std::vector<Candidate> sampledAffineCandidates(
     }
   if (coordinates.size() < 2 || failures.empty())
     return {};
-  width += llvm::bit_width(coordinates.size() - 1);
+  width += llvm::bit_width(2 * coordinates.size() - 1);
   // Prefer a width expressible by a C invariant witness.
   if (width <= 64)
     width = llvm::bit_ceil(std::max(8u, width));
@@ -895,11 +883,12 @@ std::vector<Candidate> sampledAffineCandidates(
     claims.push_back(std::move(c));
   }
 
-  // Keep a sparse family with disjoint supports. A model refuting
-  // several equations can still preserve their sum or difference.
-  // Cancel opposite residuals by addition and equal ones by subtraction.
-  // Pair each row only once so total support stays linear. This can miss
-  // overlapping relations but each round drops at least one equation.
+  // Link equal changes by subtraction and opposite changes by addition.
+  // With three registers changing together we need both x-y and y-z.
+  // Each singleton becomes the next pivot, so n matching singletons
+  // give n-1 independent rows. Consume composite rows only once. Each
+  // coordinate then occurs at most twice across the whole family, and
+  // every successful round still removes at least one row.
   auto excludes = [&](const CandidateValues &f) {
     return llvm::any_of(claims, [&](const Candidate &c) { return refutedByValues(c, f); });
   };
@@ -932,11 +921,19 @@ std::vector<Candidate> sampledAffineCandidates(
       grew = true;
       auto &other = claims[match->second];
       pending.erase(match);
-      for (auto &[v, a] : other.terms)
-        c.terms.emplace_back(v, add ? a : -a);
       const auto &rhs = other.allowed.front().getLower();
-      c.allowed.front() = ConstantRange(c.allowed.front().getLower() + (add ? rhs : -rhs));
-      kept.push_back(std::move(c));
+      APInt constant = c.allowed.front().getLower() + (add ? rhs : -rhs);
+      Candidate row{&header, {}, {ConstantRange(constant)}};
+      row.zeroExtendTerms = true;
+      if (c.terms.size() == 1) {
+        pending.try_emplace(delta, i);
+        row.terms = c.terms;
+      } else {
+        row.terms = std::move(c.terms);
+      }
+      for (const auto &[v, a] : other.terms)
+        row.terms.emplace_back(v, add ? a : -a);
+      kept.push_back(std::move(row));
     }
     // An independent change gives no evidence for a new relation.
     // Avoid enumerating the remaining dimensions one at a time.

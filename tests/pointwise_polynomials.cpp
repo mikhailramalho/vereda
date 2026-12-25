@@ -141,6 +141,17 @@ int main() {
     assert(!u.polynomialEquality(congruent, low(u.add(lhs, one), rhs), zero));
     assert(!u.polynomialEquality(premise, u.extract(lhs, w - 1, 1),
                                  u.extract(u.add(rhs, one), w - 1, 1)));
+    // Multiplying two choices with the same selector cannot mix arms.
+    Term selected = u.mul(u.ite(other, x, y), u.ite(other, z, v));
+    Term byArm = u.ite(other, u.mul(x, z), u.mul(y, v));
+    assert(u.polynomialEquality(u.boolean(true), selected, byArm));
+    assert(!u.polynomialEquality(u.boolean(true), selected, u.add(byArm, one)));
+    assert(!u.polynomialEquality(u.boolean(true), u.mul(x, x), x));
+    assert(!u.polynomialEquality(u.boolean(true), selected,
+                                 u.mul(u.ite(other, x, y), u.ite(premise, z, v))));
+    Term flipped = u.bvnot(u.mul(x, y));
+    assert(u.polynomialEquality(u.boolean(true), u.add(flipped, u.mul(x, y)), u.bv(-1, w)));
+    assert(!u.polynomialEquality(u.boolean(true), u.add(flipped, u.mul(x, y)), zero));
     Term choice = u.ite(other, sx, x);
     assert(u.polynomialEquality(scaled, choice, u.ite(other, sy, x)));
     assert(!u.polynomialEquality(scaled, choice, u.ite(other, sy, y)));

@@ -1129,6 +1129,8 @@ private:
   encode::Term deadMatch(const State &, encode::Term, Kind, std::vector<uint64_t> *);
   std::optional<encode::Terms::Range> pathRange(encode::Term, bool reuse = false);
   encode::Term decisiveSize(encode::Term, uint64_t, llvm::ArrayRef<uint64_t>);
+  // Whether len bytes at p's offset fit in p's object, which is one of kept.
+  encode::Term accessFits(encode::Term p, encode::Term len, llvm::ArrayRef<uint64_t> kept);
   encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };

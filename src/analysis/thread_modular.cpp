@@ -79,8 +79,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
                    name == "free" || name == "realloc") return false;
         else if (callee->isDeclaration() && name.starts_with("__VERIFIER_nondet_") &&
                  (c->arg_size() != 0 || c->getType()->isVoidTy())) return false;
-        else if (ir::hasLibrarySemantics(*callee) &&
-                 (name == "malloc" || name == "calloc" || name == "aligned_alloc")) {
+        else if (ir::hasLibrarySemantics(*callee) && ir::returnsFreshBlock(name)) {
           if (memorySafety) return false; // Memtrack is not thread-local.
           // Fresh allocations cannot invalidate existing objects. Free and
           // publication after spawn are refused separately.
@@ -90,10 +89,8 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
                  !name.starts_with("__vereda_check_") &&
                  name != "__vereda_uninitialised" && name != "__vereda_error_label" &&
                  name != "__ubsan_handle_nonnull_arg" &&
-                 name != "__VERIFIER_assert" &&
-                 name != "__VERIFIER_assume" && name != "__VERIFIER_error" &&
-                 name != "reach_error" && name != "abort" && name != "exit" &&
-                 name != "__assert_fail") return false;
+                 name != "__VERIFIER_assert" && name != "__VERIFIER_assume" &&
+                 !ir::endsProcess(name) && !ir::reportsError(name, c->arg_size())) return false;
       } else if (isa<InvokeInst, CallBrInst>(i)) return false;
     }
   }

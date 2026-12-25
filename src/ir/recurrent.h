@@ -1,6 +1,6 @@
 // Stage ir: eligibility checks for recurrence and termination proofs.
 #pragma once
-#include "util/assert.h"
+#include "ir/callee.h"
 #include <cstdint>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
@@ -12,18 +12,42 @@
 #include <llvm/IR/IntrinsicInst.h>
 
 namespace vereda::ir {
-// Clang annotates a spilled _Bool load with range [0,2) and noundef.
-// Those promises follow from whole-byte stores of defined Boolean values,
+// Why and where the last recurrent-state audit refused, for its diagnostic.
+struct RecurrentRefusal {
+  const char *why = nullptr;
+  const llvm::Instruction *site = nullptr;
+};
+inline thread_local RecurrentRefusal recurrentRefusal;
+inline bool recurrentRefuse(const char *why, const llvm::Instruction *site = nullptr) {
+  recurrentRefusal = {why, site};
+  return false;
+}
+// Clang annotates a _Bool load with range [0,2) and noundef. Those promises
+// follow from whole-byte stores of defined Boolean values: for a local,
 // provided the ordinary scalar-slot audit also proves initialization and
-// lifetime. Do not extend this exception to escaping or aliased storage.
+// lifetime; for a global, whose initialiser is such a value too, because
+// every use of it in the program is one of these loads and stores. Do not
+// extend this exception to escaping or aliased storage.
 inline bool recurrentBooleanLoad(const llvm::Instruction &inst) {
   auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst);
-  auto *slot = load ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
-  if (!slot || !load->isSimple() || !load->getType()->isIntegerTy(8) ||
-      slot->getAllocatedType() != load->getType() || !slot->isStaticAlloca() ||
-      !llvm::cast<llvm::ConstantInt>(slot->getArraySize())->isOne() ||
+  const llvm::Value *slot = load ? load->getPointerOperand() : nullptr;
+  auto *local = llvm::dyn_cast_or_null<llvm::AllocaInst>(slot);
+  auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(slot);
+  if (!load || !load->isSimple() || !load->getType()->isIntegerTy(8) ||
       inst.hasPoisonGeneratingFlags())
     return false;
+  if (local) {
+    if (local->getAllocatedType() != load->getType() || !local->isStaticAlloca() ||
+        !llvm::cast<llvm::ConstantInt>(local->getArraySize())->isOne())
+      return false;
+  } else {
+    auto *start = global && global->hasDefinitiveInitializer()
+                      ? llvm::dyn_cast<llvm::ConstantInt>(global->getInitializer())
+                      : nullptr;
+    if (!start || start->getType() != load->getType() || start->getValue().ugt(1) ||
+        global->isThreadLocal() || global->isExternallyInitialized())
+      return false;
+  }
   llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 4> metadata;
   inst.getAllMetadata(metadata);
   for (auto [kind, node] : metadata) {
@@ -105,6 +129,10 @@ inline bool recurrentOpcode(const llvm::Instruction &inst) {
   switch (inst.getOpcode()) {
   case Instruction::Switch:
     return true;
+  case Instruction::Freeze:
+    // The value itself: no admitted operation gives poison, and the audits
+    // refuse a poison or undef constant as its operand.
+    return true;
   case Instruction::UDiv: case Instruction::SDiv:
     // Exact division can produce poison even with a safe divisor.
     return !inst.isExact() && totalDivisor(inst);
@@ -160,9 +188,7 @@ inline bool recurrentInitialiser(const llvm::Constant *c) {
 // A call to one of these bodyless functions ends the run, and the walker
 // ends the path there, whatever the arguments.
 inline bool recurrentEnd(const llvm::Function &f, unsigned args) {
-  llvm::StringRef name = f.getName();
-  return f.isDeclaration() && (name == "abort" || name == "exit" || name == "_Exit" ||
-                               isAssertFail(name, args));
+  return f.isDeclaration() && (endsProcess(f.getName()) || isAssertFail(f.getName(), args));
 }
 // These scalar intrinsics are total, including their overflow result. Only
 // their two integer fields may escape into the recurrent register state.
@@ -211,6 +237,8 @@ using RecurrentMemory =
 // access plan. Callers have already ruled out recursion and unknown effects.
 bool recurrentMemory(llvm::Function &entry, const llvm::DenseMap<llvm::Function *, bool> &functions,
                      bool prepared, RecurrentMemory &plan);
+// Prints the refusal once per stage ("input" or "prepared program").
+void reportRecurrentRefusal(llvm::StringRef stage);
 bool recurrentAllocation(const llvm::CallInst &c);
 bool recurrentAllocationABI(llvm::CallInst &c, bool prepared);
 bool recurrentArrayCall(llvm::CallInst &c, bool prepared);
