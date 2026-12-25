@@ -16,7 +16,8 @@ static void init(void)
 int main(void)
 {
   mtx_t m;
-  assert(mtx_init(&m, mtx_plain) == thrd_success);
+  if (mtx_init(&m, mtx_plain) != thrd_success)
+    return 0;
   assert(mtx_lock(&m) == thrd_success);
   assert(mtx_unlock(&m) == thrd_success);
   mtx_destroy(&m);
@@ -38,3 +39,4 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/github_3449
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Vereda: mtx_init may fail, so the test checks it instead of asserting success.

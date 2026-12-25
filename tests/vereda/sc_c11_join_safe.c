@@ -13,7 +13,8 @@ static int returned(void *arg) { return *(int *)arg - 10; }
 static int exited(void *arg) { thrd_exit(-7); }
 int main(void) {
   thrd_t a, b;
-  int three = 3, x = 0, y = 0;
+  static int three = 3;
+  int x = 0, y = 0;
   if (thrd_create(&a, returned, &three) != thrd_success) return 0;
   if (thrd_create(&b, exited, 0) != thrd_success) return 0;
   if (thrd_join(a, &x) != thrd_success || thrd_join(b, &y) != thrd_success) reach_error();
