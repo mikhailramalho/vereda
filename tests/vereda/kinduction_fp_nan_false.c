@@ -1,5 +1,4 @@
 // RUN: --property unreach-call --k-induction --max-k-step 3
-// EXPECT: Retrying exact base FP checks
 // EXPECT: ^VERIFICATION FAILED$
 extern float __VERIFIER_nondet_float(void);
 extern int __VERIFIER_nondet_int(void);

@@ -267,14 +267,6 @@ public:
   void constrainFloatingPoint();
   // Strengthen the abstract query only after a possible violation.
   bool refineFloatingPointNaNs();
-  // A retained base prefix must stay exact across renewal and rollback.
-  void finishBaseFloatingPoint() {
-    fpAbstraction = false;
-    for (const auto &[result, exact] : fpDefinitions)
-      addDefinition(fromSolver(s.mkEqual(result, exact)));
-    fpDefinitions.clear();
-    pendingNaNs.clear();
-  }
   // Some walk queries leave search state the final solve benefits from (#452).
   void preserveQueryState() { keepQueries = true; }
   bool hasPreservedQueryState() const { return keepQueries; }
