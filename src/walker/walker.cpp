@@ -4580,7 +4580,7 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound, function_ref<void(uint64_t, bool)> callback,
+  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
     // An intervening induction step may have edited either candidate list.
     candidateHeaders.clear();
@@ -6631,7 +6631,9 @@ private:
       bool ok = true;
       for (Loop *sub : l->getSubLoops()) {
         auto [subBe, subWork] = boundedLoop.lookup({sub, maxTrips});
-        if (!subBe || trips * (subBe + 1) > maxTrips) {
+        // maxTrips bounds each loop. The instruction estimate below
+        // already multiplies the full child cost by the parent trips.
+        if (!subBe) {
           ok = false;
           break;
         }
@@ -8935,8 +8937,6 @@ private:
           checkInductionStorage(frame, l);
           if (i > limit)
             throw Unsupported("finite induction loop still has a back edge");
-          if (finished && onFold)
-            onFold(i, true);
           if (selected)
             candidates(l, fi, frame.arrivals[header], true, false);
           region(frame, fi, l);
@@ -9319,7 +9319,7 @@ private:
         exact |= prefixExact;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
-            onFold(i, false);
+            onFold(i);
           // Main's prefix remains available even after growth is exhausted,
           // but its terms must consume the later allowance: discarding them
           // would grant a second growing prefix after main would stop.
@@ -11569,6 +11569,13 @@ private:
   // validates disjointness from the complete union before any havoc.
   SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st,
                                    const HeaderRefinements *facts = nullptr) {
+    // Keep the concrete prefix in the base encoding. Abstracting its
+    // floating-point operations only to restore their equations adds a
+    // second expression for each result to the interval proof.
+    if (opts.arbitraryHeader) {
+      *opts.arbitraryHeader = true;
+      t.abstractFloatingPoint();
+    }
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
@@ -19683,7 +19690,7 @@ private:
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }
 
-  function_ref<void(uint64_t, bool)> onFold;
+  function_ref<void(unsigned)> onFold;
   function_ref<void(const Instruction *)> onHistory;
   Options opts;
   encode::Encoder &enc;
@@ -20024,7 +20031,7 @@ bool Incremental::foldedContinuation() const {
   return resumable() && impl->walk.foldedContinuation();
 }
 
-Error Incremental::advance(unsigned bound, function_ref<void(uint64_t, bool)> onFold,
+Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
                            function_ref<void(const Instruction *)> onHistory) {
   if (impl->historicalRefusal)
     return Error::success();
