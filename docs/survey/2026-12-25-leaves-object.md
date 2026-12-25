@@ -9,29 +9,36 @@ byte offset, and byte accesses that together covered the step. The argument
 behind both was the same: an in-bounds access cannot move on for ever.
 
 `leavesObject` in `src/analysis/termination.cpp` replaces them. It asks SCEV
-for the address of each plain load and store of the loop, and accepts the loop
-when one of them happens on every iteration and its address moves by a fixed
-step known not to be zero. The type read, the way the address is computed, the
-callers and the stores around the loop no longer matter.
+for the address of each plain load and store of the loop, and keeps those that
+happen on every iteration and whose address moves by a fixed step known not to
+be zero. The way the address is computed, the callers and the stores around the
+loop no longer matter.
 
 With w the pointer width and g the largest power of two dividing the step, an
-endless run visits every offset congruent to the first modulo g. One of them
-is at least 2^w - g, hence at least 2^(w-1). No object of at most PTRDIFF_MAX
-bytes has that offset, so the old demand that the accesses cover the whole
-step is not needed. `malloc` and `alloca` give no larger object in Vereda.
-clang does accept a larger global for a 32-bit target, and a step of 2^31 can
-then stay inside it for ever, so the rule refuses a module with such a global.
+endless run gives such an access every address congruent to its first modulo g.
+If the accesses together touch every residue modulo g, as one access does when
+it is at least g bytes wide, the run touches address zero, which no object
+holds. Nothing need be known of the object. Otherwise the run also reaches an
+offset of at least 2^w - g, so the rule needs an object known to be no larger:
+a stack or global object whose size the program fixes. If the object is not
+known, the rule refuses.
+
+A first version took every object to have at most PTRDIFF_MAX bytes, checking
+only the globals. That was wrong. A 32-bit `mmap` of 2.2 GB holds both
+addresses that a step of 2^31 visits, so the loop runs for ever, and that
+version answered TRUE. It also refused every loop of a module with one global
+over 2 GB.
+
 The step is computed with wrapping arithmetic: no signed-overflow premise is
 used. An index narrower than a pointer that may wrap is not a fixed step for
 SCEV and is refused.
 
-Four variants of a scan over an array of two-integer records, called in a loop
-and once more, went from UNKNOWN to TRUE at both pointer widths: a moving
-pointer, an index, a backward scan, and a step of either one or seven.
-
-`ranking_zero_scan_refuse` expected UNKNOWN for a byte scan with a step of two,
-as one byte does not cover the step. It now expects TRUE: a scan that skips the
-zero can go on only by reading past the array, as an odd step already could.
+Four variants of a scan over a local array of two-integer records, reading one
+field, are proved at both pointer widths: a moving pointer, an index, a
+backward scan, and a step of either one or seven. So are scans of bytes with a
+step of three, integers with a step of one and eight-byte integers with a step
+of three, through a helper called twice. A helper that reads one field of
+records it gets by pointer stays UNKNOWN.
 
 The eight `termination_unsigned_*_safe` scans use a 32-bit unsigned index. They
 were known gaps at both pointer widths and are now proved at 32 bits, where the

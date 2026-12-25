@@ -7,6 +7,7 @@
 #include "ir/load.h"
 #include "util/log.h"
 
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
@@ -791,39 +792,83 @@ static bool compulsoryAccess(Loop &loop, DominatorTree &dt, BasicBlock *access) 
   return processed == loop.getNumBlocks() && !edges.contains({latch, header});
 }
 
-// An access on every iteration through a pointer that moves by a fixed
-// nonzero step ends the loop, as the termination property permits assuming
-// that accesses stay in bounds. SCEV gives the step modulo 2^w, w being the
-// pointer width, from wrapping arithmetic. All the pointers of one run of the
-// loop belong to one object, and with g the largest power of two that divides
-// the step, an infinite run visits every offset congruent to the first modulo
-// g. One of them is at least 2^w - g, so at least 2^(w-1), past the end of any
-// object of at most PTRDIFF_MAX bytes. malloc and alloca give no larger one;
-// clang accepts a larger global for a 32-bit target, so check those. Inner
-// loops and callees are proved on their own.
+// The size of the object a pointer's base lies in, when the program fixes it.
+static std::optional<uint64_t> fixedExtent(const SCEV *base, const DataLayout &dl) {
+  auto *unknown = dyn_cast<SCEVUnknown>(base);
+  const Value *object = unknown ? getUnderlyingObject(unknown->getValue(), 0) : nullptr;
+  std::optional<TypeSize> size;
+  if (auto *a = dyn_cast_or_null<AllocaInst>(object))
+    size = a->getAllocationSize(dl);
+  else if (auto *g = dyn_cast_or_null<GlobalVariable>(object); g && g->hasDefinitiveInitializer())
+    size = dl.getTypeAllocSize(g->getValueType());
+  if (!size || size->isScalable())
+    return std::nullopt;
+  return size->getFixedValue();
+}
+
+// Accesses on every iteration whose address moves by a fixed nonzero step can
+// end the loop, as the termination property permits assuming that accesses
+// stay in bounds. SCEV gives the step modulo 2^w, w being the pointer width,
+// from wrapping arithmetic. With g the largest power of two that divides the
+// step, an endless run gives each access every address congruent to its first
+// modulo g. If the accesses together touch every residue, the run touches
+// address zero, which no object holds. Otherwise the access also reaches an
+// offset of at least 2^w - g, so an object known to be no larger ends the loop.
+// Inner loops and callees are proved on their own.
 static bool leavesObject(Loop &loop, DominatorTree &dt, ScalarEvolution &se) {
-  Module &m = *loop.getHeader()->getModule();
-  auto &dl = m.getDataLayout();
+  auto &dl = loop.getHeader()->getModule()->getDataLayout();
   unsigned width = dl.getPointerSizeInBits(0);
   if (!loop.getLoopLatch() || dl.getIndexSizeInBits(0) != width)
     return false;
-  auto moves = [&](Instruction &inst) {
-    Value *pointer = getLoadStorePointerOperand(&inst);
-    if (!pointer || inst.isVolatile() || inst.isAtomic() ||
-        pointer->getType()->getPointerAddressSpace() ||
-        dl.getTypeStoreSize(getLoadStoreType(&inst)).isZero())
-      return false;
-    auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(pointer));
-    // Each use of an undef may be another value, which SCEV takes as one.
-    return rec && rec->getLoop() == &loop && rec->isAffine() && !se.containsUndefs(rec) &&
-           se.isKnownNonZero(rec->getStepRecurrence(se));
+  struct Access {
+    const SCEVAddRecExpr *address;
+    uint64_t bytes;
   };
-  return any_of(loop.blocks(), [&](BasicBlock *block) {
-           return any_of(*block, moves) && compulsoryAccess(loop, dt, block);
-         }) &&
-         all_of(m.globals(), [&](GlobalVariable &g) {
-           return isUIntN(width - 1, dl.getTypeAllocSize(g.getValueType()));
-         });
+  SmallVector<Access> accesses;
+  for (BasicBlock *block : loop.blocks()) {
+    size_t before = accesses.size();
+    for (Instruction &inst : *block) {
+      Value *pointer = getLoadStorePointerOperand(&inst);
+      if (!pointer || inst.isVolatile() || inst.isAtomic() ||
+          pointer->getType()->getPointerAddressSpace())
+        continue;
+      TypeSize bytes = dl.getTypeStoreSize(getLoadStoreType(&inst));
+      auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(pointer));
+      // Each use of an undef may be another value, which SCEV takes as one.
+      if (!bytes.isScalable() && !bytes.isZero() && rec && rec->getLoop() == &loop &&
+          rec->isAffine() && !se.containsUndefs(rec) &&
+          se.isKnownNonZero(rec->getStepRecurrence(se)))
+        accesses.push_back({rec, bytes.getFixedValue()});
+    }
+    if (accesses.size() != before && !compulsoryAccess(loop, dt, block))
+      accesses.truncate(before);
+  }
+  return any_of(accesses, [&](const Access &first) {
+    // A step that is not a constant has g at most 2^(w-1).
+    auto *step = dyn_cast<SCEVConstant>(first.address->getStepRecurrence(se));
+    APInt gap = step ? APInt::getOneBitSet(width, step->getAPInt().countr_zero())
+                     : APInt::getSignMask(width);
+    if (auto extent = fixedExtent(se.getPointerBase(first.address), dl);
+        extent && (-gap).uge(*extent))
+      return true;
+    if (!step)
+      return false;
+    SmallVector<std::pair<uint64_t, uint64_t>> touched; // residue, bytes
+    uint64_t total = 0;
+    for (const Access &other : accesses)
+      if (auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(other.address, first.address))) {
+        touched.push_back({(delta->getAPInt() & (gap - 1)).getZExtValue(), other.bytes});
+        total += other.bytes;
+      }
+    if (gap.ugt(total))
+      return false;
+    uint64_t residues = gap.getZExtValue();
+    BitVector covered(residues);
+    for (auto [residue, bytes] : touched)
+      for (uint64_t i = 0; i < std::min(bytes, residues); ++i)
+        covered.set((residue + i) % residues);
+    return covered.all();
+  });
 }
 
 // Prove that v cannot equal bad at a use (or on a phi edge). Translate

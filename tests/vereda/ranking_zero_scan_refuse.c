@@ -1,8 +1,8 @@
 // RUN: -m32 -DSTRIDE --property-file %S/properties/termination.prp --max-k-step 1
 // RUN: -m64 -DSTRIDE --property-file %S/properties/termination.prp --max-k-step 1
-// EXPECT: ^TRUE$
-// The even stride may skip the zero, but the scan can then go on only by
-// reading past the array, which the termination property assumes away.
+// EXPECT: ^UNKNOWN$
+// EXPECT-NOT: ^TRUE$
+// One byte access does not cover both residues of the even stride.
 #include <alloca.h>
 extern int __VERIFIER_nondet_int(void);
 extern char __VERIFIER_nondet_char(void);
