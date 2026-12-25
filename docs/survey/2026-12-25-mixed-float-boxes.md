@@ -66,4 +66,33 @@ I repeated file 129 in isolation after two controllers shared its log.
 Amount500 files 5 and 19 and amount100 file 128 timed out on all three
 builds. The known softmax_9_unsafe loss from #2710 also remains.
 
+## Review and revision
+
+An integer comparison may choose a sign without affecting a float bound.
+The initial change stopped the reviewer's polynomial proof after five boxes.
+It left the exact solver to prove a bound that intervals can handle.
+
+The revised pass computes the truth regions of live comparisons against
+fixed bounds. When all of these integer decisions partition a common input,
+each exact cut settles a comparison on both sides. The remaining boundaries
+split the intervals they cross. This gives linearly many integer regions
+without forming a Cartesian product of independent inputs. If a wrapped
+intersection requires widening the pass keeps the aggregate rule.
+
+A trial permitting a decision to stay open on one side lost the proofs
+of float_req_bl_0920a and 0970a. Permitting independent integer partitions
+lost both wrapper file-72 cases from #2728. Requiring every predicate to
+settle at once lost compound bounds on a single input.
+
+The revision proves the reviewer's example in 218 boxes. Seven local
+variants also prove, including unsigned, equality and compound bounds.
+Both wrapper cases prove TRUE again. Their branching passes stop at
+395 boxes in 0.004 seconds each.
+
+All 195 selected tests passed. The revised pass retained all 14 gains
+attributed to #2710 and recovered the five fast cases and amount500 file 51.
+File 41 hit 60 CPU seconds under load with the same 2,391 branching boxes
+and 40,767 induction boxes as before. A separate run proved it in 50.7 CPU
+seconds.
+
 Follow-up issues: none
