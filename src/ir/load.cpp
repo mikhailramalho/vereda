@@ -3010,18 +3010,27 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
     return;
   SmallVector<Function *, 16> addressTaken;
   bool collectedAddressTaken = false;
-  // The handlers the models' __vereda_atexit_run calls are what atexit was
-  // given. When every use of atexit is a call that names a function, those
-  // functions are the handler call's only targets (#479).
-  SmallSetVector<Function *, 4> handlers;
-  Function *atexit = m.getFunction("atexit");
-  bool named = atexit && all_of(atexit->users(), [&](User *u) {
-                 auto *c = dyn_cast<CallInst>(u);
-                 auto *f = c && c->getCalledOperand() == atexit
-                               ? dyn_cast<Function>(c->getArgOperand(0)->stripPointerCasts())
-                               : nullptr;
-                 return f && (handlers.insert(f), true);
-               });
+  // The handlers the models' runs of them call are what atexit, on_exit or
+  // at_quick_exit was given. When every use of that function is a call that
+  // names a function, those functions are the handler call's only targets
+  // (#479); one the program never calls registered none.
+  auto registered = [&](CallInst &c, SmallSetVector<Function *, 4> &handlers) {
+    StringRef run = c.getFunction()->getName(), by;
+    if (run == "__vereda_atexit_run")
+      by = c.arg_empty() ? "atexit" : "on_exit";
+    else if (run == "__vereda_quick_exit_run")
+      by = "at_quick_exit";
+    else
+      return false;
+    Function *add = m.getFunction(by);
+    return !add || all_of(add->users(), [&](User *u) {
+      auto *site = dyn_cast<CallInst>(u);
+      auto *f = site && site->getCalledOperand() == add
+                    ? dyn_cast<Function>(site->getArgOperand(0)->stripPointerCasts())
+                    : nullptr;
+      return f && (handlers.insert(f), compatible(c, *f, dl));
+    });
+  };
   // Back to front, so that each split moves only the instructions up to the
   // call lowered before it, and every tail is named after the block the
   // program has, not after the tail before it: front to back, K calls in one
@@ -3094,8 +3103,8 @@ static void lowerCalls(Module &m, bool checkTargets, StringRef entry, bool termi
         result->addIncoming(r ? r : PoisonValue::get(c->getType()), b.GetInsertBlock());
     };
     LLVMContext &ctx = m.getContext();
-    bool onlyHandlers = named && head->getParent()->getName() == "__vereda_atexit_run" &&
-                        all_of(handlers, [&](Function *f) { return compatible(*c, *f, dl); });
+    SmallSetVector<Function *, 4> handlers;
+    bool onlyHandlers = registered(*c, handlers);
     SmallSetVector<Function *, 4> only;
     SmallPtrSet<Value *, 8> seen;
     bool onlyThese = !onlyHandlers && onlyFunctions(c->getCalledOperand(), entry, only, seen) &&
@@ -7335,35 +7344,110 @@ static CallInst *lowerGlobalInitializers(Module &m, StringRef entry) {
   return call;
 }
 
-// When the program calls atexit, the models' __vereda_atexit_run, which
-// calls the handlers it registered, runs before each call of exit and each
-// return of the entry function (C17 7.22.4.4p3, 5.1.2.2.3). _Exit, abort and
-// quick_exit run none. Before linkModels, which then brings in both models.
-static void runAtexitHandlers(Module &m, StringRef entry) {
-  Function *atexit = m.getFunction("atexit"), *f = m.getFunction(entry);
-  if (!atexit || !atexit->isDeclaration() || atexit->use_empty() || !f || f->isDeclaration())
+// When the program calls atexit or on_exit, the models' __vereda_atexit_run,
+// which calls the handlers they registered, runs before each call of exit and
+// each return of the entry function (C17 7.22.4.4p3, 5.1.2.2.3), with the
+// status on_exit's handlers are given. _Exit and abort run none, and
+// quick_exit those of at_quick_exit alone (7.22.4.7p2). Before linkModels,
+// which then brings in the models.
+static void runExitHandlers(Module &m, StringRef entry) {
+  auto registers = [&](StringRef name) {
+    Function *f = m.getFunction(name);
+    return f && f->isDeclaration() && !f->use_empty();
+  };
+  Function *f = m.getFunction(entry);
+  if (!f || f->isDeclaration())
     return;
-  FunctionCallee run =
-      m.getOrInsertFunction("__vereda_atexit_run", Type::getVoidTy(m.getContext()));
+  auto callsOf = [&](StringRef name) {
+    SmallVector<CallInst *, 4> calls;
+    for (Function &g : m)
+      for (Instruction &i : instructions(g))
+        if (auto *c = dyn_cast<CallInst>(&i))
+          if (Function *callee = calledFunction(*c);
+              callee && callee->isDeclaration() && callee->getName() == name)
+            calls.push_back(c);
+    return calls;
+  };
+  Type *voidTy = Type::getVoidTy(m.getContext()), *i32 = Type::getInt32Ty(m.getContext());
+  if (registers("at_quick_exit")) {
+    FunctionCallee run = m.getOrInsertFunction("__vereda_quick_exit_run", voidTy);
+    for (CallInst *c : callsOf("quick_exit"))
+      CallInst::Create(run, "", c->getIterator())->setDebugLoc(c->getDebugLoc());
+  }
+  if (!registers("atexit") && !registers("on_exit"))
+    return;
+  FunctionCallee run = m.getOrInsertFunction("__vereda_atexit_run", voidTy, i32);
+  auto runAt = [&](BasicBlock::iterator at, Value *status, DebugLoc loc) {
+    if (!status || status->getType() != i32) { // a void main leaves any status
+      auto *any = CallInst::Create(m.getOrInsertFunction("__VERIFIER_nondet_int", i32), "", at);
+      any->setDebugLoc(loc);
+      status = any;
+    }
+    CallInst::Create(run, {status}, "", at)->setDebugLoc(loc);
+  };
   Function *dtors = m.getFunction("__vereda_global_dtors");
   Function *exitAdapter = m.getFunction("__vereda_global_exit");
-  SmallVector<Instruction *, 4> at;
-  for (Function &g : m)
-    for (Instruction &i : instructions(g)) {
-      auto *c = dyn_cast<CallInst>(&i);
-      Function *callee = c ? calledFunction(*c) : nullptr;
-      if ((dtors && callee == dtors) ||
-          (callee && callee->isDeclaration() && callee->getName() == "exit" &&
-           &g != exitAdapter) ||
-          (!dtors && &g == f && isa<ReturnInst>(i)))
-        at.push_back(&i);
-    }
-  for (Instruction *i : at) {
-    CallInst::Create(run, "", i->getIterator())->setDebugLoc(i->getDebugLoc());
+  for (CallInst *c : callsOf("exit"))
+    if (c->getFunction() != exitAdapter)
+      runAt(c->getIterator(), c->arg_empty() ? nullptr : c->getArgOperand(0), c->getDebugLoc());
+  if (!dtors) {
+    for (BasicBlock &bb : *f)
+      if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+        runAt(ret->getIterator(), ret->getReturnValue(), ret->getDebugLoc());
+    return;
+  }
+  SmallVector<CallInst *, 4> finishes;
+  for (User *u : dtors->users())
+    if (auto *c = dyn_cast<CallInst>(u))
+      finishes.push_back(c);
+  for (CallInst *c : finishes) {
+    Value *status = nullptr;
+    if (Function *g = c->getFunction(); g == exitAdapter)
+      status = g->arg_empty() ? nullptr : g->getArg(0);
+    else if (auto *ret = dyn_cast<ReturnInst>(c->getParent()->getTerminator()))
+      status = ret->getReturnValue();
+    runAt(c->getIterator(), status, c->getDebugLoc());
     // A destructor can register another exit handler. The runtime drains
     // those registrations after the finalizer list has returned too.
-    if (auto *call = dyn_cast<CallInst>(i); call && calledFunction(*call) == dtors)
-      CallInst::Create(run, "", std::next(i->getIterator()));
+    runAt(std::next(c->getIterator()), status, c->getDebugLoc());
+  }
+}
+
+// Functions of the C library and POSIX that run a function they are given and
+// have no model here, each with the argument that is that function or a
+// structure holding it. What they pass to it (a path, a tree node) is not
+// modelled, so a call that may run code of the program is marked, and a walk
+// that reaches the mark answers UNKNOWN. A function in neither library is
+// still taken to call nothing, as SV-COMP's driver tasks expect. signal and
+// sigaction are not listed: their handler runs at a signal, not in the call.
+static void markLibraryCallbacks(Module &m) {
+  static constexpr std::pair<const char *, unsigned> takes[] = {
+      {"ftw", 1},           {"ftw64", 1},          {"nftw", 1},           {"nftw64", 1},
+      {"scandir64", 2},     {"scandir64", 3},      {"scandirat", 2},      {"scandirat", 3},
+      {"scandirat64", 2},   {"scandirat64", 3},    {"glob64", 2},         {"fts_open", 2},
+      {"tsearch", 2},       {"tfind", 2},          {"tdelete", 2},        {"twalk", 1},
+      {"twalk_r", 1},       {"tdestroy", 1},       {"lfind", 4},          {"lsearch", 4},
+      {"qsort_r", 3},       {"dl_iterate_phdr", 0}, {"pthread_atfork", 0}, {"pthread_atfork", 1},
+      {"pthread_atfork", 2}, {"call_once", 1},     {"thrd_create", 1},    {"tss_create", 1},
+      {"makecontext", 1},   {"clone", 0},          {"timer_create", 1},   {"mq_notify", 1},
+      {"fopencookie", 2},   {"argp_parse", 0},     {"__cxa_atexit", 0}};
+  for (auto [name, n] : takes) {
+    Function *f = m.getFunction(name);
+    if (!f || !f->isDeclaration())
+      continue;
+    for (User *u : make_early_inc_range(f->users())) {
+      auto *c = dyn_cast<CallInst>(u);
+      if (!c || c->getCalledOperand() != f || c->arg_size() <= n)
+        continue;
+      Value *given = c->getArgOperand(n)->stripPointerCasts();
+      auto *library = dyn_cast<Function>(given);
+      if (isa<ConstantPointerNull>(given) || (library && library->isDeclaration()))
+        continue;
+      CallInst::Create(m.getOrInsertFunction("__vereda_callback_unsupported",
+                                             Type::getVoidTy(m.getContext())),
+                       "", c->getIterator())
+          ->setDebugLoc(c->getDebugLoc());
+    }
   }
 }
 
@@ -8877,7 +8961,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   stripUBAssumptions(*module);
   dropUninitialisedRecords(*module);
   lowerErrorExits(*module);
-  runAtexitHandlers(*module, entry);
+  runExitHandlers(*module, entry);
+  markLibraryCallbacks(*module);
   if (Function *dtors = module->getFunction("__vereda_global_dtors")) {
     SmallVector<CallInst *, 4> calls;
     for (User *u : dtors->users())
