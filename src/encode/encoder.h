@@ -346,8 +346,10 @@ private:
   // bit-vector encoding; and such a float back as a value of type ty.
   camada::SMTExprRef bvFloat(Term x, llvm::Type *ty);
   Term fromBVFloat(const camada::SMTExprRef &f, llvm::Type *ty);
-  Term fp80ToIEEE79(Term bv80);
-  Term ieee79ToFP80(Term bv79);
+  // x86_fp80 bits without the explicit integer bit, and back; bits of any
+  // other type unchanged.
+  Term toIEEELayout(Term b, llvm::Type *ty);
+  Term fromIEEELayout(Term b, llvm::Type *ty);
   bool native() const { return fpEncoding == camada::FPEncoding::Native; }
   // Bitwuzla's native FP theory supports only IEEE interchange formats
   // (half, float, double, fp128); x86_fp80 and bfloat always use camada's
