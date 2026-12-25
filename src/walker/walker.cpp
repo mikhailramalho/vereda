@@ -301,7 +301,11 @@ struct Frame {
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
-  SmallVector<Term, 0> dynamicLocals; // its other than static allocas, for pointer queries
+  // The variable-length arrays and allocas this invocation made, in walk
+  // order, and how many there were at each llvm.stacksave, by its value:
+  // the llvm.stackrestore of that value ends the life of the later ones.
+  SmallVector<Term, 4> dynamicLocals;
+  DenseMap<const void *, size_t> stackSaves;
   SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
   DenseMap<ir::DebugRootVariable, Term> namedRoots;
   DenseSet<ir::DebugRootVariable> coarseRoots;
@@ -14751,11 +14755,31 @@ private:
         const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_rounding");
         enc.setRounding(g ? mem.load(st, mem.global(g), g->getValueType()) : Term());
       }
-      // This ends the variable-length arrays allocated since the stack was
-      // saved, but not those before.
-      if (name.starts_with("llvm.stackrestore"))
+      if (name.starts_with("llvm.stacksave")) {
+        Term saved = enc.fresh(c.getType(), "stacksave");
+        enc.bind(&c, saved);
+        frame.stackSaves[saved.id()] = frame.dynamicLocals.size();
+        return guard;
+      }
+      // A pointer query takes every one of them as possibly ended.
+      if (queriesPointers && name.starts_with("llvm.stackrestore"))
         for (const Term &p : frame.dynamicLocals)
           mem.setMayHaveEnded(p);
+      if (name.starts_with("llvm.stackrestore") && accessChecked()) {
+        // A variable-length array's life ends where its block does (C17
+        // 6.2.4p7), which is where clang restores the stack pointer it
+        // saved before allocating the array; an alloca made since goes with
+        // it, as natively. One made on another path was never allocated on
+        // this one, so ending it too changes nothing.
+        auto saved = frame.stackSaves.find(enc.value(c.getArgOperand(0)).id());
+        if (saved == frame.stackSaves.end())
+          throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
+        for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
+          if (threads) endStack(p, guard);
+          mem.setLive(st, p, false);
+        }
+        return guard;
+      }
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
@@ -18022,7 +18046,7 @@ private:
     if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
         mem.reuseStack || captured || endsLife(a))
       frame.locals.push_back(p);
-    if (queriesPointers && !a.isStaticAlloca())
+    if (!a.isStaticAlloca())
       frame.dynamicLocals.push_back(p);
   }
 
@@ -18718,10 +18742,7 @@ private:
           mem.set(st, dst, enc.resize(v, 8, false), len, bound);
       }
     } else if (name.starts_with("llvm.stackrestore")) {
-      // Changes nothing until stack objects expire (#29).
-    } else if (name.starts_with("llvm.stacksave")) {
-      enc.bind(&c, enc.fresh(c.getType(), "stacksave"));
-      return true;
+      // Without the access checks nothing reads a stack object's life.
     } else {
       return false;
     }
