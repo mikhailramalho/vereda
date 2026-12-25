@@ -38,7 +38,8 @@ Compiled with ASan and UBSan, the program ran clean on 20,000 random inputs for
 each n below 40, and the twin with one byte less overflowed.
 
 Of 60 sv-benchmarks tasks with an integer sscanf field (30 of them Juliet's),
-41 gave the same right verdict before and after, 11 timed out at 60 s in both
-and 8 do not compile. None got more than 3 s slower.
+41 gave the same verdict before and after, 11 timed out at 60 s in both
+and 8 do not compile. One of the 41 is wrong in both, a memory-tracking
+violation reported in a Juliet task expected to be safe. None got more than 3 s slower.
 
 Follow-up issues: none
