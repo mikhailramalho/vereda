@@ -40,6 +40,7 @@ add_library(libvereda STATIC
   src/analysis/pointer_bytes.cpp
   src/analysis/global_pointer_slots.cpp
   src/analysis/candidates.cpp
+  src/analysis/cells.cpp
   src/analysis/intervals.cpp
   src/analysis/numerical.cpp
   src/analysis/affine.cpp
