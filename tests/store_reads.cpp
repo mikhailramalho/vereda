@@ -141,6 +141,16 @@ int main() {
   assert(maybeChanged != v);
   equal(maybeChanged, t.ite(t.eq(k, t.bv(710, 64)), w, v));
 
+  // A symbolic barrier prevents a scalar fold. A join writing other
+  // indices must still share the select, even under an arithmetic guard.
+  Term at = t.bv(710, 64);
+  Term beforeJoin = t.select(barrier, at);
+  Term afterJoin = t.ite(costly, t.store(barrier, t.bv(711, 64), v),
+                                t.store(barrier, t.bv(712, 64), w));
+  assert(t.select(afterJoin, at) == beforeJoin);
+  equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(afterJoin), t.solverTerm(at))),
+        beforeJoin);
+
   // Joined bytes recover the original word and its conditional assignment.
   auto byteArrays = (*solver)->mkArraySort(indexSort, (*solver)->mkBVSort(8));
   for (unsigned bits : {32u, 64u}) {
