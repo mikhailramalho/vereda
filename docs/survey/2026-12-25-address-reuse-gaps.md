@@ -21,8 +21,8 @@ them. A program that frees nothing is not analysed.
 An unknown place counts as any place. Pointers that IR preparation gives to
 uninitialised locals are left out, since an access through one is undefined.
 With them counted as unknown, 12 of the 48 sampled tasks that reached the
-walker turned the flag on; without them 7 did, five from uthash. All
-seven are over-approximations or real byte reads the analysis cannot tell apart.
+walker turned the flag on; without them 7 did, five from uthash. In the first
+count each trigger was an access through a pointer with unknown targets.
 
 InstCombine also turned two integer reads that follow pointer stores into a
 comparison of pointers, which compares objects. Those reads now become
