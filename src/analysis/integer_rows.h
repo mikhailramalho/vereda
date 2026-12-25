@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringExtras.h>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace vereda::analysis::integer_rows {
@@ -58,13 +61,13 @@ inline void subtractMultiple(std::vector<APInt> &row, const std::vector<APInt> &
         row[j] = sum(row[j], negative(product(factor, other[j])));
 }
 
-// Row Hermite reduction with rightmost pivots. This keeps the free
-// coordinates in input order for the capped path proposals. Reduce each
-// later row to a centered residue in the pivot column. Swaps, sign changes
-// and integer shears preserve the full relation lattice.
-inline void reduceBasis(std::vector<std::vector<APInt>> &basis, unsigned columns) {
+// Row Hermite reduction with rightmost pivots among the leading columns.
+// Every relation has to involve one of those. Reduce each later row to a
+// centered residue in the pivot column. Swaps, sign changes and integer shears
+// preserve the full relation lattice.
+inline void reduceBasis(std::vector<std::vector<APInt>> &basis, unsigned leading) {
   unsigned end = basis.size();
-  for (unsigned col = columns; end && col-- > 0;) {
+  for (unsigned col = leading; end && col-- > 0;) {
     unsigned p = end - 1;
     for (unsigned i = 0; i < p; ++i)
       while (!basis[i][col].isZero()) {
@@ -91,12 +94,40 @@ inline void reduceBasis(std::vector<std::vector<APInt>> &basis, unsigned columns
   }
 }
 
+// Several rows can give their pivots the same expression over other leading
+// columns. Keep the first and subtract it from the rest, which leaves plain
+// differences of pivots and spans the same lattice. Rows that already are
+// differences stay.
+inline void shareTails(std::vector<std::vector<APInt>> &basis, unsigned leading) {
+  std::map<std::string, unsigned> first;
+  for (unsigned i = 0; i < basis.size(); ++i) {
+    unsigned pivot = leading;
+    while (pivot && basis[i][pivot - 1].isZero())
+      --pivot;
+    if (!pivot)
+      continue;
+    std::string tail = llvm::toString(basis[i][pivot - 1], 16, true);
+    unsigned terms = 0;
+    bool plain = true;
+    for (unsigned j = 0; j + 1 < pivot; ++j)
+      if (!basis[i][j].isZero()) {
+        tail += " " + std::to_string(j) + ":" + llvm::toString(basis[i][j], 16, true);
+        plain = plain && terms++ == 0 && sum(basis[i][j], basis[i][pivot - 1]).isZero();
+      }
+    if (plain)
+      continue;
+    auto [it, fresh] = first.try_emplace(std::move(tail), i);
+    if (!fresh)
+      subtractMultiple(basis[i], basis[it->second], APInt(2, 1));
+  }
+}
+
 // Restrict Z^columns by each equation in turn. Euclidean column operations
 // are unimodular: they preserve the entire integer lattice, rather than just
 // its rational span. Once the coefficient vector is (g,0,...), discarding
 // its first basis vector gives exactly the integer solutions of that equation.
 inline std::vector<std::vector<APInt>>
-kernel(const std::vector<std::vector<APInt>> &rows, unsigned columns) {
+kernel(const std::vector<std::vector<APInt>> &rows, unsigned columns, unsigned leading) {
   std::vector<std::vector<APInt>> basis;
   for (unsigned j = 0; j < columns; ++j) {
     std::vector<APInt> v(columns, APInt(2, 0));
@@ -129,7 +160,8 @@ kernel(const std::vector<std::vector<APInt>> &rows, unsigned columns) {
     }
     basis.erase(basis.begin() + p);
   }
-  reduceBasis(basis, columns);
+  reduceBasis(basis, leading);
+  shareTails(basis, leading);
   for (auto &v : basis) {
     auto first = llvm::find_if(v, [](const APInt &x) { return !x.isZero(); });
     if (first != v.end() && first->isNegative())

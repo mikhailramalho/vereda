@@ -3737,6 +3737,29 @@ static int run(int argc, char **argv) {
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
+  std::vector<vereda::analysis::Candidate> affine;
+  // The first step gets the plain differences between counters. The other
+  // equalities can be slow to check, so they wait for the retry below. This
+  // is the split the separate difference producer had.
+  if (sequentialInduction) {
+    vereda::util::Stopwatch affineTime;
+    info() << "Starting affine analysis\n";
+    outs().flush();
+    vereda::analysis::AffineStats affineStats;
+    affine = vereda::analysis::affineCandidates(
+        *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+    info() << "Affine analysis coordinates: " << affineStats.coordinates
+           << " in " << affineStats.hulls << " hulls, " << affine.size()
+           << " equalities\n";
+    for (const auto &c : affine)
+      if (vereda::analysis::isDifference(c) &&
+          llvm::none_of(candidates.list, [&](const auto &known) {
+            return vereda::analysis::sameAffineEquality(known, c);
+          }))
+        candidates.list.push_back(c);
+    info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
+    outs().flush();
+  }
   for (auto &c : closureProposals)
     candidates.list.push_back(std::move(c));
   if (sequentialInduction && !invariantMarkers.empty()) {
@@ -4275,21 +4298,10 @@ static int run(int argc, char **argv) {
               return true;
           return false;
         };
-        vereda::util::Stopwatch affineTime;
-        info() << "Starting affine analysis\n";
-        outs().flush();
-        vereda::analysis::AffineStats affineStats;
-        auto affine = vereda::analysis::affineCandidates(
-            *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
         if (depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth && samples[blockedStep])
           sampleAffineImages(*retainedSteps[blockedStep], *samples[blockedStep], affine);
-        info() << "Affine analysis coordinates: " << affineStats.coordinates
-               << " in " << affineStats.hulls << " hulls, " << affine.size()
-               << " equalities\n";
         for (auto &c : affine) {
-          if (!relevantHeader(c))
-            continue;
           auto equivalent = [&](const auto &known) {
             return vereda::analysis::sameAffineEquality(known, c);
           };
@@ -4300,8 +4312,6 @@ static int run(int argc, char **argv) {
         // even when a queued claim already excludes the step sample. Keep
         // them for the base and preservation checks rather than using that
         // single sample to discard the whole affine family.
-        info() << "Affine analysis time: " << affineTime.elapsed() << "\n";
-        outs().flush();
         // The reduced domain shares the ordinary prefix and transition
         // screens. A range proposed here is never an induction assumption
         // until its entry and preservation obligations have been added.
