@@ -526,15 +526,15 @@ struct Proof {
     // Zero bytes are no C11 mutex or condition: each needs its init call
     // first. In a program with such calls, refuse storage that cannot be told
     // to be a whole initialised global.
-    auto *sync = call->arg_empty() ? nullptr : dyn_cast<GlobalVariable>(call->getArgOperand(0));
     if (ir::usesC11Sync(*fn->getParent()) &&
         (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_"))) {
-      auto valid = [&](Value *v, bool init) {
-        auto *g = dyn_cast<GlobalVariable>(v);
+      auto *sync = call->arg_empty() ? nullptr : dyn_cast<GlobalVariable>(call->getArgOperand(0));
+      auto valid = [&](GlobalVariable *g, bool init) {
         return g && ir::c11SyncType(g->getValueType()) && (init || c.initialized.lookup(g));
       };
       if (!valid(sync, name.ends_with("_init")) ||
-          (name.contains("wait") && !valid(call->getArgOperand(1), false)))
+          (name.contains("wait") &&
+           !valid(dyn_cast<GlobalVariable>(call->getArgOperand(1)), false)))
         return false;
       if (name.ends_with("_init") && !c.initialized.lookup(sync))
         c.initialized.insert(sync, 1);

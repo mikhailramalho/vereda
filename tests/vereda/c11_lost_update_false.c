@@ -11,10 +11,10 @@ extern void reach_error(void);
 static mtx_t m;
 static int counter;
 static int worker(void *arg) {
-  
+
   int seen = counter;
   counter = seen + 1;
-  
+
   return 0;
 }
 int main(void) {
