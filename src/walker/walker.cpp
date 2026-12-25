@@ -321,7 +321,7 @@ struct ModuleCache::Facts {
   DenseMap<const AllocaInst *, bool> mortals;
   DenseMap<const Value *, bool> exposes;
   DenseMap<const Value *, bool> capturedProvenance;
-  std::unique_ptr<analysis::PointsTo> pointsTo;
+  std::unique_ptr<analysis::PointsTo> pointsTo, outsidePointsTo; // the second with outsideNames
   // Integers that may hold a heap address: as found where the walk loaded
   // them, and for every load that could read one.
   std::optional<ir::AddressIntegers> addresses, anyAddresses;
@@ -759,7 +759,7 @@ public:
         opaquePublicAddress = true;
       return g->isDeclaration() || exposed(g);
     }, [this](const GlobalValue *g) { return observed(g); });
-    if (!opts.induction && !addressReadAsNumber(m))
+    if (!opts.induction && !addressLeavesUnseen(m))
       for (const GlobalVariable &g : m.globals())
         if (neverLeaves(g))
           mem.keepInside(mem.global(&g));
@@ -5172,21 +5172,27 @@ private:
   }
 
   // Whether the address of g stays in the program: PointsTo follows what is
-  // passed to code without a body, stored where such code can read it or
-  // made an integer, and what can be reached from there, on every path. It
-  // does not look into the library models, so their globals do not count.
+  // passed to code without a body, stored where such code can read it, named
+  // by what such code can name, printed or made an integer, and what can be
+  // reached from there, on every path. Only ir's vereda.inside globals
+  // qualify, so none of the library models', which it does not look into.
   bool neverLeaves(const GlobalVariable &g) {
-    if (g.isDeclaration() || !g.hasLocalLinkage() || g.isConstant() || g.isThreadLocal() ||
-        g.getMetadata("vereda.linked.model") || !exposed(&g) || observed(&g))
+    if (!g.hasMetadata("vereda.inside") || g.isConstant() || g.isThreadLocal() || !exposed(&g) ||
+        observed(&g))
       return false;
-    const auto *pt = getPointsTo();
-    return pt && !pt->escaped(&g);
+    auto &pt = statics.outsidePointsTo;
+    if (!pt)
+      pt = std::make_unique<analysis::PointsTo>(*entryFn, true, /*outsideNames=*/true);
+    return !pt->escaped(&g);
   }
 
-  // Whether a call may give an address it is passed back as a number, or an
-  // asm may name a global in its text. PointsTo follows neither: it takes a
-  // call that only reads memory and returns no pointer to keep nothing.
-  static bool addressReadAsNumber(const Module &m) {
+  // Whether an address may get out where PointsTo does not see it: a call that
+  // only reads memory may give one it is passed back as a number, an asm may
+  // name a global in its text, and ir may have made a local of a global that
+  // outside code can read.
+  static bool addressLeavesUnseen(const Module &m) {
+    if (m.getNamedMetadata("vereda.outside.stores"))
+      return true;
     TargetLibraryInfoImpl impl(m.getTargetTriple());
     TargetLibraryInfo tli(impl);
     for (const Function &f : m)

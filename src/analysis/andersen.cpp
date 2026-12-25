@@ -107,7 +107,7 @@ struct PointsTo::Graph {
   unsigned escapedCell = 0, threadResults = 0;
   bool hasIntToPtr = false;
   bool exhausted = false;
-  bool uninitialisedUnknown;
+  bool uninitialisedUnknown, outsideNames;
   unsigned changes = 0;
 
   bool limit() {
@@ -533,7 +533,8 @@ struct PointsTo::Graph {
           copy(value(arg), threadResults);
       return;
     }
-    if (isKnownNoPointerStore(call, name))
+    if (isKnownNoPointerStore(call, name) &&
+        !(outsideNames && ir::outputWithoutCountStore(call, name)))
       return;
     handleOpaqueCall(call);
   }
@@ -906,13 +907,17 @@ struct PointsTo::Graph {
     }
   }
 
-  Graph(const Function &entry, bool uninitialisedUnknown)
+  Graph(const Function &entry, bool uninitialisedUnknown, bool outsideNames)
       : dl(entry.getParent()->getDataLayout()),
         ptrBits(dl.getPointerSizeInBits()),
         ptrSize(dl.getPointerSize()),
-        uninitialisedUnknown(uninitialisedUnknown) {
+        uninitialisedUnknown(uninitialisedUnknown), outsideNames(outsideNames) {
     escapedCell = make();
     markUnknown(escapedCell);
+    if (outsideNames)
+      for (const GlobalVariable &g : entry.getParent()->globals())
+        if (!g.hasMetadata("vereda.inside"))
+          escapeNode(value(&g));
     threadResults = make();
     // A pthread_join that is not called by name may ask for any result.
     if (const Function *join = entry.getParent()->getFunction("pthread_join"))
@@ -1125,8 +1130,8 @@ struct PointsTo::Graph {
   }
 };
 
-PointsTo::PointsTo(const Function &entry, bool uninitialisedUnknown)
-    : graph(std::make_unique<Graph>(entry, uninitialisedUnknown)) {}
+PointsTo::PointsTo(const Function &entry, bool uninitialisedUnknown, bool outsideNames)
+    : graph(std::make_unique<Graph>(entry, uninitialisedUnknown, outsideNames)) {}
 PointsTo::~PointsTo() = default;
 
 bool PointsTo::valid() const { return graph && !graph->exhausted; }

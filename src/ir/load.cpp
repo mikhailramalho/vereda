@@ -7721,6 +7721,7 @@ static void runExitHandlers(Module &m, StringRef entry) {
 }
 
 static void pruneUnreachable(Module &m, StringRef entry);
+static void markInsideGlobals(Module &m, StringRef entry);
 
 // Prepares a program that can send itself a signal for the models of
 // models/signal.c (C17 7.14, POSIX 2.4). Its calls of signal, sigaction, raise
@@ -8192,16 +8193,9 @@ bool runsAtLoad(const GlobalValue &g) {
          s.contains("fini_array") || s.contains("ctors") || s.contains("dtors");
 }
 
-// Drops functions, globals, aliases and ifuncs not reachable from entry
-// (plus the module's used lists and what the loader runs) before the passes
-// and model linking run.
-static void pruneUnreachable(Module &m, StringRef entry) {
-  if (entry.empty())
-    return;
-  Function *root = m.getFunction(entry);
-  if (!root || root->isDeclaration())
-    return;
-
+// What roots names, through initializers, function bodies and the text of asm.
+static SmallPtrSet<const GlobalValue *, 32> namedFrom(const Module &m,
+                                                      ArrayRef<const GlobalValue *> roots) {
   SmallPtrSet<const GlobalValue *, 32> reachable;
   SmallPtrSet<const Constant *, 32> seenConsts;
   SmallVector<const GlobalValue *, 64> work;
@@ -8224,35 +8218,8 @@ static void pruneUnreachable(Module &m, StringRef entry) {
     }
   };
 
-  mark(root);
-  // Library exits are exposed after indirect-call lowering. Keep their
-  // runtime target even when no direct exit currently references it.
-  if (Function *exit = m.getFunction("__vereda_global_exit"))
-    mark(exit);
-  for (StringRef special : {"llvm.used", "llvm.compiler.used"})
-    if (GlobalVariable *g = m.getNamedGlobal(special))
-      mark(g);
-  for (GlobalValue &g : m.global_values())
-    if (runsAtLoad(g))
-      mark(&g);
-  // A C library model linked later may call a library function the program
-  // defines, as realloc calls malloc; the program's definition must stay, or
-  // the model's or the walker's would replace it.
-  TargetLibraryInfoImpl tlii(m.getTargetTriple());
-  LibFunc lf;
-  for (Function &f : m)
-    if (!f.isDeclaration() && !f.hasLocalLinkage() && tlii.getLibFunc(f.getName(), lf))
-      mark(&f);
-  // An inline asm that may define a symbol stays, reached or not, so that an
-  // asm calling a symbol by name can tell that the program may define it.
-  for (Function &f : m)
-    if (any_of(instructions(f), [](const Instruction &inst) {
-          auto *c = dyn_cast<CallBase>(&inst);
-          auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
-          return ia && asmMayDefineSymbol(*ia);
-        }))
-      mark(&f);
-
+  for (const GlobalValue *root : roots)
+    mark(root);
   while (!work.empty()) {
     const GlobalValue *gv = work.pop_back_val();
     if (auto *f = dyn_cast<Function>(gv)) {
@@ -8287,6 +8254,69 @@ static void pruneUnreachable(Module &m, StringRef entry) {
         mark(resolver);
     }
   }
+  return reachable;
+}
+
+// Marks the globals that no code outside the program can name: outside code
+// sees every definition and alias without local linkage, but entry, and
+// everything placed in a section or kept by a used list, and so what these
+// name. Runs while the module still holds the definitions entry does not
+// reach. A global without the mark counts as named outside.
+static void markInsideGlobals(Module &m, StringRef entry) {
+  SmallVector<const GlobalValue *, 32> roots;
+  for (const GlobalValue &g : m.global_values()) {
+    auto *object = dyn_cast<GlobalObject>(&g);
+    if ((!g.isDeclaration() && !g.hasLocalLinkage() && g.getName() != entry) ||
+        (object && object->hasSection()))
+      roots.push_back(&g);
+  }
+  auto outside = namedFrom(m, roots);
+  for (GlobalVariable &g : m.globals())
+    g.setMetadata("vereda.inside", !g.isDeclaration() && !outside.contains(&g)
+                                       ? MDNode::get(m.getContext(), {}) : nullptr);
+}
+
+// Drops functions, globals, aliases and ifuncs not reachable from entry
+// (plus the module's used lists and what the loader runs) before the passes
+// and model linking run.
+static void pruneUnreachable(Module &m, StringRef entry) {
+  if (entry.empty())
+    return;
+  Function *root = m.getFunction(entry);
+  if (!root || root->isDeclaration())
+    return;
+
+  SmallVector<const GlobalValue *, 16> roots;
+  roots.push_back(root);
+  // Library exits are exposed after indirect-call lowering. Keep their
+  // runtime target even when no direct exit currently references it.
+  if (Function *exit = m.getFunction("__vereda_global_exit"))
+    roots.push_back(exit);
+  for (StringRef special : {"llvm.used", "llvm.compiler.used"})
+    if (GlobalVariable *g = m.getNamedGlobal(special))
+      roots.push_back(g);
+  for (GlobalValue &g : m.global_values())
+    if (runsAtLoad(g))
+      roots.push_back(&g);
+  // A C library model linked later may call a library function the program
+  // defines, as realloc calls malloc; the program's definition must stay, or
+  // the model's or the walker's would replace it.
+  TargetLibraryInfoImpl tlii(m.getTargetTriple());
+  LibFunc lf;
+  for (Function &f : m)
+    if (!f.isDeclaration() && !f.hasLocalLinkage() && tlii.getLibFunc(f.getName(), lf))
+      roots.push_back(&f);
+  // An inline asm that may define a symbol stays, reached or not, so that an
+  // asm calling a symbol by name can tell that the program may define it.
+  for (Function &f : m)
+    if (any_of(instructions(f), [](const Instruction &inst) {
+          auto *c = dyn_cast<CallBase>(&inst);
+          auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
+          return ia && asmMayDefineSymbol(*ia);
+        }))
+      roots.push_back(&f);
+
+  auto reachable = namedFrom(m, roots);
 
   SmallVector<Function *, 32> deadFns;
   SmallVector<GlobalVariable *, 32> deadGlobals;
@@ -8601,6 +8631,13 @@ static bool promoteEntryGlobals(Module &m, StringRef entry, bool memtrack, bool 
   DISubprogram *sp = f->getSubprogram();
   IRBuilder<> b(&*f->getEntryBlock().getFirstInsertionPt());
   for (GlobalVariable *g : promoted) {
+    // Outside code could read the global, and an address in it: nothing
+    // in the module shows that once it is a local.
+    if (!g->hasMetadata("vereda.inside") && any_of(g->users(), [](User *u) {
+          auto *s = dyn_cast<StoreInst>(u);
+          return s && !isa<ConstantData>(s->getValueOperand());
+        }))
+      m.getOrInsertNamedMetadata("vereda.outside.stores");
     AllocaInst *a = b.CreateAlloca(g->getValueType(), nullptr, g->getName());
     b.CreateStore(g->getInitializer(), a);
     SmallVector<DIGlobalVariableExpression *, 1> vars;
@@ -9338,6 +9375,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   }
   for (GlobalVariable &g : module->globals())
     g.setMetadata("vereda.linked.model", nullptr);
+  markInsideGlobals(*module, entry);
   for (Function &f : *module) {
     f.setMetadata("vereda.linked.model", nullptr);
     f.setMetadata("vereda.closed.formatter", nullptr);
