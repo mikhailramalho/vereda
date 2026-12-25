@@ -15,9 +15,10 @@ A float cast loses its check when the dominating branches leave the operand
 a range that fits the target. This is a proof about the value, so it does not
 matter whether clang or the program wrote a branch.
 
-`guardsAbs` looks for a select with clang's `nosanitize` mark. At -O2 the
-hand-written `m = -x; x < 0 ? m : x` has the same code as `abs`, without the
-mark.
+`guardsAbs` looks for a select with clang's `nosanitize` mark that chooses
+between x and its negation. At -O2 the hand-written `m = -x; x < 0 ? m : x`
+has the same code as `abs`, without the mark. The mark alone is not enough:
+in `abs(-a)` the result of `-a` goes into the marked select too.
 
 `nameSanitizerChecks` skips operations of another kind than the trap's. The
 branch, not the operation found, decides that a division trap checks only the

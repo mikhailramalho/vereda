@@ -1262,8 +1262,9 @@ static Instruction *guardedOperation(CallBase &call) {
 }
 
 // Whether trap, clang's check of a negation, guards abs, labs or llabs: its
-// branch tests the overflow of 0 - x, whose result goes into a select that
-// clang marks as its own. A select the program writes has no such mark.
+// branch tests the overflow of 0 - x, and a select that clang marks as its
+// own chooses between the result and x. A select the program writes has no
+// such mark, and that of abs(-x) chooses between -x and its negation.
 static bool guardsAbs(const CallBase &trap) {
   const BasicBlock *pred = trap.getParent()->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
@@ -1275,9 +1276,10 @@ static bool guardsAbs(const CallBase &trap) {
   auto *sub = bit ? dyn_cast<IntrinsicInst>(bit->getAggregateOperand()) : nullptr;
   return sub && sub->getIntrinsicID() == Intrinsic::ssub_with_overflow &&
          any_of(sub->users(), [&](User *result) {
-           return result != bit && any_of(result->users(), [](User *u) {
-             return isa<SelectInst>(u) &&
-                    cast<Instruction>(u)->hasMetadata(LLVMContext::MD_nosanitize);
+           return result != bit && any_of(result->users(), [&](User *u) {
+             auto *select = dyn_cast<SelectInst>(u);
+             return select && select->hasMetadata(LLVMContext::MD_nosanitize) &&
+                    is_contained(select->operands(), sub->getArgOperand(1));
            });
          });
 }
