@@ -13,7 +13,7 @@ int main(void) {
     free(q);
     return 0;
   }
-  d = p - q;
+  d = (uintptr_t)p - (uintptr_t)q;
   g = (uintptr_t)q + d;
   free(q);
   p = 0;
