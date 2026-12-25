@@ -4558,60 +4558,52 @@ static bool writtenBeforeRead(AllocaInst *a, const DominatorTree &dt, Type *ty =
 // since its latest lifetime.start: promotion then gives each load exactly the
 // value it reads. A block-scope local in a loop, ended and started again on
 // every iteration, qualifies when each iteration writes it before reading it.
-// live says the slot has no marker and is live from the start.
+// live says the slot has no marker and is live from the start. With
+// arbitrary, a load may also find the slot never written since the function
+// was entered, where it reads the one value nondetLocals gives it; never a
+// value written in a lifetime that has ended.
 static bool liveWhenAccessed(AllocaInst &a, bool live,
-                             SmallPtrSetImpl<BasicBlock *> *cuts = nullptr) {
-  enum State : uint8_t { Dead, Live, Written };
-  // What each block with an access or marker does to each state it may be
-  // entered in, and whether its accesses are then defined.
-  struct Effect {
-    State out[3];
-    bool ok[3];
-  };
+                             SmallPtrSetImpl<BasicBlock *> *cuts = nullptr,
+                             bool arbitrary = false) {
+  // What the slot may be where a block is entered: dead, never written,
+  // written in this lifetime, or written in an earlier one.
+  enum : uint8_t { Dead = 1, Never = 2, Written = 4, Stale = 8 };
   DenseMap<BasicBlock *, SmallVector<Instruction *, 4>> uses;
   for (User *u : a.users())
     uses[cast<Instruction>(u)->getParent()].push_back(cast<Instruction>(u));
-  DenseMap<BasicBlock *, Effect> effects;
-  for (auto &[bb, insts] : uses) {
+  for (auto &[bb, insts] : uses)
     sort(insts, [](Instruction *x, Instruction *y) { return x->comesBefore(y); });
-    Effect &e = effects[bb];
-    for (State from : {Dead, Live, Written}) {
-      State s = from;
-      bool ok = true;
-      for (Instruction *i : insts) {
-        if (auto *ii = dyn_cast<IntrinsicInst>(i)) {
-          s = ii->getIntrinsicID() == Intrinsic::lifetime_start ? Live : Dead;
-        } else if (isa<StoreInst>(i)) {
-          ok &= s != Dead;
-          s = Written;
-        } else {
-          ok &= s == Written;
-        }
-      }
-      e.out[from] = s;
-      e.ok[from] = ok;
-    }
-  }
-  // The weakest state each block is entered in; it only falls, so each
-  // block is visited at most three times.
+  // The states only grow, so each block is visited at most four times.
   BasicBlock *entry = &a.getFunction()->getEntryBlock();
-  DenseMap<BasicBlock *, State> in{{entry, live ? Live : Dead}};
+  DenseMap<BasicBlock *, uint8_t> in{{entry, live ? Never : Dead | Never}};
   SmallVector<BasicBlock *, 16> work{entry};
   while (!work.empty()) {
     BasicBlock *bb = work.pop_back_val();
-    State s = in.lookup(bb);
-    if (auto e = effects.find(bb); e != effects.end()) {
-      if (!e->second.ok[s]) {
-        if (!cuts)
-          return false;
-        cuts->insert(bb);
-        continue;
+    uint8_t s = in.lookup(bb);
+    bool ok = true;
+    if (auto found = uses.find(bb); found != uses.end())
+      for (Instruction *i : found->second) {
+        if (auto *ii = dyn_cast<IntrinsicInst>(i)) {
+          if (ii->getIntrinsicID() == Intrinsic::lifetime_start)
+            s = (s & Never) | (s & (Written | Stale) ? Stale : 0);
+          else
+            s |= Dead;
+        } else if (isa<StoreInst>(i)) {
+          ok &= !(s & Dead);
+          s = (s & Dead) | Written;
+        } else {
+          ok &= !(s & (Dead | Stale)) && (arbitrary || s == Written);
+        }
       }
-      s = e->second.out[s];
+    if (!ok) {
+      if (!cuts)
+        return false;
+      cuts->insert(bb);
+      continue;
     }
     for (BasicBlock *succ : successors(bb))
-      if (auto [it, inserted] = in.try_emplace(succ, s); inserted || s < it->second) {
-        it->second = s;
+      if (uint8_t &old = in[succ]; (old | s) != old) {
+        old |= s;
         work.push_back(succ);
       }
   }
@@ -5426,16 +5418,18 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
 // integer parameters and result may only carry noundef and the extension
 // attributes, which no admitted value can break. abort, exit and the libc
 // assertion failure end the run where they are called. A function with a C
-// library name is refused, since InstCombine answers a call to it by that
-// name (toascii as x & 127) whatever its body does, and so is a call that
-// promises more than its callee (willreturn, memory effects), which a pass
-// may delete.
+// library name and that function's type is refused, since InstCombine
+// answers a call to it by that name (toascii as x & 127) whatever its body
+// does; with another type (a program's own void read(void)) LLVM does not
+// take it for the library's, nor emit calls to it. A call that promises
+// more than its callee (willreturn, memory effects) is refused too, as a
+// pass may delete it.
 static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
                                    const Instruction *&site, const CallInst *&nestedAllocation,
                                    bool checkedArithmetic = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
-    return it->second;
+    return it->second || recurrentRefuse("recursion");
   site = nullptr;
   bool entry = audited.size() == 1;
   AttributeMask plain;
@@ -5444,19 +5438,26 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   LibFunc lf;
   // A variadic helper that never reads its trailing arguments has
   // ordinary scalar semantics. The audit rejects va_start and va_arg.
+  if (!f.isDeclaration() &&
+      TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f, lf))
+    return recurrentRefuse("defined function with a C library name", &f.getEntryBlock().front());
+  // The prepared audit refuses a call the walk would answer by name.
+  // Refuse it here too, so the search that avoids the call still runs.
+  if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
+    return recurrentRefuse("defined function with a string operation's name",
+                           &f.getEntryBlock().front());
   if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
-      TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f.getName(), lf) ||
       f.hasFnAttribute(Attribute::WillReturn) ||
       f.getMemoryEffects() != MemoryEffects::unknown() ||
       f.getAttributes().getRetAttrs().removeAttributes(f.getContext(), plain).hasAttributes())
-    return false;
+    return recurrentRefuse("function signature or attributes");
   for (Argument &a : f.args())
     if ((!a.getType()->isIntegerTy() && !a.getType()->isPointerTy()) ||
         f.getAttributes()
             .getParamAttrs(a.getArgNo())
             .removeAttributes(f.getContext(), plain)
             .hasAttributes())
-      return false;
+      return recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
   DominatorTree dt(f);
   for (Instruction &inst : instructions(f)) {
     site = &inst;
@@ -5465,7 +5466,10 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
         !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
         !(checkedArithmetic && canCheckOverflow(inst)))
-      return false;
+      return recurrentRefuse(isa<LoadInst>(inst)   ? "load with range or other poison metadata"
+                             : isa<CallInst>(inst) ? "call with a poison-generating attribute"
+                                                   : "arithmetic that may overflow to poison",
+                             &inst);
     auto ends = [](Instruction *i) {
       auto *c = dyn_cast_or_null<CallInst>(i);
       Function *callee = c ? calledFunction(*c) : nullptr;
@@ -5477,44 +5481,52 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     for (Value *v : inst.operands())
       if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
           !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v))
-        return false;
+        return recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
+                                                  : "constant that is no integer or address",
+                               &inst);
     if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
         !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
-      return false;
+      return recurrentRefuse("value that is no integer or pointer", &inst);
     switch (inst.getOpcode()) {
     case Instruction::Alloca: {
       auto &a = cast<AllocaInst>(inst);
       // Keep the refusal site for a restricted search on a runtime size.
       auto *count = dyn_cast<ConstantInt>(a.getArraySize());
       if (!count)
-        return false;
+        return recurrentRefuse("runtime-sized stack array", &inst);
       if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
         break;
       if (a.getParent() != &f.getEntryBlock() || !count->isOne() ||
           (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
-        return false;
-      bool marked = false;
+        return recurrentRefuse("local of a struct, float or other type", &inst);
+      // An integer local read before it is written holds one arbitrary
+      // value, which nondetLocals stores before any pass can read undef.
+      // A _Bool's range promise does not hold for that value.
+      bool marked = false, arbitrary = a.getAllocatedType()->isIntegerTy() &&
+                                       !a.getAllocatedType()->isIntegerTy(1);
       for (User *u : a.users()) {
         if (auto *ld = dyn_cast<LoadInst>(u)) {
+          arbitrary &= !ld->hasPoisonGeneratingMetadata();
           if (!ld->isSimple() || ld->getAlign() > a.getAlign() ||
               ld->getType() != a.getAllocatedType())
-            return false;
+            return recurrentRefuse("local accessed in another type", &inst);
         } else if (auto *st = dyn_cast<StoreInst>(u)) {
           if (!st->isSimple() || st->getAlign() > a.getAlign() ||
               st->getPointerOperand() != &a ||
               st->getValueOperand()->getType() != a.getAllocatedType())
-            return false;
+            return recurrentRefuse("local whose address is stored or accessed in another type", &inst);
         } else if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
           marked = true;
         } else {
-          return false;
+          return recurrentRefuse("local whose address is taken", &inst);
         }
       }
       // Disjoint branches can each initialise a slot without any single
       // store dominating the load. With markers, even a dominating store
       // may predate the current lifetime, so always check every path.
-      if ((marked || !writtenBeforeRead(&a, dt)) && !liveWhenAccessed(a, !marked))
-        return false;
+      if ((marked || !writtenBeforeRead(&a, dt)) &&
+          !liveWhenAccessed(a, !marked, nullptr, arbitrary))
+        return recurrentRefuse("local read before it is written", &inst);
       break;
     }
     case Instruction::Load:
@@ -5524,7 +5536,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       break; // Checked together by recurrentMemory.
     case Instruction::ExtractValue:
       if (!ir::recurrentOverflowField(inst))
-        return false;
+        return recurrentRefuse("aggregate value", &inst);
       break;
     case Instruction::Call: {
       auto &c = cast<CallInst>(inst);
@@ -5535,7 +5547,7 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         break;
       Function *callee = calledFunction(c);
       if (!callee || c.hasOperandBundles())
-        return false;
+        return recurrentRefuse("indirect call", &inst);
       if (!callee->isDeclaration()) {
         if (c.getFunctionType() != callee->getFunctionType() || c.doesNotReturn() ||
             (callee->isVarArg() && any_of(drop_begin(c.args(), callee->arg_size()),
@@ -5543,20 +5555,20 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
             c.hasFnAttr(Attribute::WillReturn) ||
             c.getMemoryEffects() != MemoryEffects::unknown() ||
             c.getAttributes().getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
-          return false;
+          return recurrentRefuse("call type or attributes", &inst);
         for (unsigned i = 0; i < c.arg_size(); ++i)
           if (c.getAttributes()
                   .getParamAttrs(i)
                   .removeAttributes(c.getContext(), plain)
                   .hasAttributes())
-            return false;
+            return recurrentRefuse("call type or attributes", &inst);
         if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic))
           return false;
         break;
       }
       if (c.isLifetimeStartOrEnd()) {
         if (!isa<AllocaInst>(c.getArgOperand(0)))
-          return false;
+          return recurrentRefuse("lifetime marker", &inst);
         break;
       }
       // A matching ABI extension of a narrow nondeterministic return
@@ -5566,17 +5578,17 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
       if (returns != c.getAttributes().getRetAttrs() ||
           returns.removeAttributes(c.getContext(), extensions).hasAttributes())
-        return false;
+        return recurrentRefuse("external call", &inst);
       for (unsigned i = 0; i < callee->arg_size(); ++i)
         if (callee->getAttributes().getParamAttrs(i).hasAttributes())
-          return false;
+          return recurrentRefuse("external call", &inst);
       if (!ir::recurrentBuiltin(c, *callee))
-        return false;
+        return recurrentRefuse("external call", &inst);
       break;
     }
     default:
       if (!ir::recurrentOpcode(inst))
-        return false;
+        return recurrentRefuse("operation", &inst);
     }
   }
   return audited[&f] = true;
@@ -8576,6 +8588,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             out << "\n";
           }
         }
+        // The last attempt on the input: no other audit can admit it.
+        if (checked)
+          reportRecurrentRefusal("input");
         return false;
       };
       if (admit(false)) {
