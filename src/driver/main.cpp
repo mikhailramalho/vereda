@@ -4052,6 +4052,7 @@ static int run(int argc, char **argv) {
     // no lazy inner producer ran, so solving it again could only repeat its
     // answer. Lazy producers visit each header once; other changes drop a
     // candidate. Rejection history survives these restarts.
+    vereda::solver::ProofRound proofs(stepHeaders.size() > 1 && depth != 0);
     bool stepsHold, retry;
     do {
       retry = false;

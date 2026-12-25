@@ -80,7 +80,35 @@ Verdict decide(Query &q, bool all) {
 }
 } // namespace
 
+// Each step has a fresh term manager. Equality of the numbered graphs must
+// preserve aliases across assertions and the assumption, even after pop.
+static void repeatedStep() {
+  solver::ProofRound round(true);
+  for (auto name : {"left", "right"}) {
+    auto backend = solver::create(camada::SolverKind::Bitwuzla, true, true);
+    assert(backend);
+    auto &s = **backend;
+    encode::Terms t(s);
+    auto x = t.symbol(name, s.mkBVSort(8));
+    auto y = t.symbol("independent", s.mkBVSort(8));
+    auto zero = t.bv(0, 8);
+    auto check = [&](encode::Term value) {
+      checks::Checks claims{{checks::Property::Assertion, {}, "claim", "", 1,
+                             t.eq(value, zero)}};
+      return solver::decide(t, claims, false, false, [](const auto &, solver::Model &) {}).kind;
+    };
+    s.push();
+    s.addConstraint(t.solverTerm(t.lnot(t.eq(x, zero))));
+    assert(check(x) == Verdict::Safe);
+    assert(check(y) == Verdict::Violated);
+    s.pop();
+    assert(check(x) == Verdict::Violated);
+  }
+  assert(round.hits() == 1);
+}
+
 int main() {
+  repeatedStep();
   // The static-proof path must preserve unavailable-backend errors without
   // constructing a solver merely to ask whether this build supports it.
   for (auto kind : {camada::SolverKind::Bitwuzla, camada::SolverKind::Z3,
