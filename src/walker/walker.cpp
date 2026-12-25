@@ -8954,6 +8954,8 @@ private:
     }
     if (opts.induction && innerInvocation(l) &&
         is_contained(opts.abstractInner, header)) {
+      if (opts.innerReached)
+        opts.innerReached->insert(header);
       innerTransition(frame, fi, l);
       return;
     }

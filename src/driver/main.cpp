@@ -531,6 +531,7 @@ struct BMCState {
   std::unique_ptr<vereda::encode::Encoder> encoder;
   std::unique_ptr<vereda::walker::Incremental> walk;
   std::vector<std::pair<size_t, const BasicBlock *>> innerCuts;
+  std::set<const BasicBlock *> innerReached;
   using EntryBound = vereda::walker::Candidates::EntryBound;
   std::map<size_t, EntryBound> entryChecks;
   std::vector<std::pair<const GlobalVariable *, vereda::encode::Term>> entryProbes;
@@ -1198,10 +1199,6 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
     for (const auto &hint : *hints) {
       if (hint.depth > k)
         continue;
-      // A transition found at this depth by another header's step skips the
-      // cut that would have given the base a turn: defer that turn too.
-      if (hint.depth == k && advanceBase)
-        advanceBase(BaseYield::SharedCut);
       abstractInner.push_back(hint.header);
       if (hint.hypotheses) {
         candidateInner.push_back(hint.header);
@@ -1319,6 +1316,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       opts.entryProbes = &state.entryProbes;
       opts.entryChecks = &state.entryChecks;
       opts.innerCuts = &state.innerCuts;
+      opts.innerReached = &state.innerReached;
       if (!state.walk)
         state.walk = std::make_unique<vereda::walker::Incremental>(
             fn, opts, *state.encoder, *state.memory, state.checks, state.trace);
@@ -1841,6 +1839,13 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       // before proposing any further refinement or advancing the base.
       if (reuse && !holds)
         return false;
+      // A transition another header's step found at this depth replaced the
+      // cut that would have given the base a turn. The step needs no deeper
+      // base, so that turn is only deferred.
+      if (reuse && advanceBase)
+        for (const auto &hint : *hints)
+          if (hint.depth == k && state.innerReached.contains(hint.header))
+            advanceBase(BaseYield::SharedCut);
       if (holds && hints && !reuse)
         for (auto *inner : abstractInner) {
           auto old = find_if(*hints, [&](auto &hint) { return hint.header == inner; });
@@ -1863,14 +1868,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           // unrolling. Give the base a chance to explore them before
           // switching to the abstract transition. Refining hypotheses
           // on that transition changes only the step. The same checked
-          // base prefix covers its induction depth throughout. A loop
-          // whose transition already closed another header's step may
-          // close this one too: the base's turn waits until a step fails.
-          bool shared = hints && any_of(*hints, [&](const auto &hint) {
-            return hint.header == cut->second;
-          });
-          if (advanceBase &&
-              advanceBase(shared ? BaseYield::SharedCut : BaseYield::InnerCut))
+          // base prefix covers its induction depth throughout.
+          if (advanceBase && advanceBase(BaseYield::InnerCut))
             return false;
           continue;
         }
@@ -3778,7 +3777,7 @@ static int run(int argc, char **argv) {
       firstPaths[i] = calls.firstPath(*stepHeaders[i]);
   bool repeatedEntries = any_of(firstPaths, [](const auto &path) { return !path.empty(); });
   std::vector<InnerRefinement> refinements;
-  // Base advances deferred at inner cuts whose transition closed another step.
+  // Base advances deferred by steps that held with another step's transition.
   unsigned owedBase = 0;
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   // LoopInfo's order is not program order. A completed loop can lose its
@@ -4249,14 +4248,19 @@ static int run(int argc, char **argv) {
           if (hints && any_of(*hints, [&](const auto &hint) { return hint.depth <= depth; }))
             saved = stepCandidates[j];
           auto result = runStep();
-          if (saved && result && !*result && !stepUnavailable) {
+          if (saved && result && !*result && !stepUnavailable && !baseResult) {
             info() << "Retrying inductive step without saved inner transitions\n";
             retainedSteps[j].reset();
             stepCandidates[j] = std::move(*saved);
             // Discard speculative candidate drops and stale choices. Only
             // successful ordinary refinements can repopulate the hints.
-            hints->clear();
+            // The ones that closed a step at this depth serve again later.
+            auto current = std::exchange(*hints, {});
+            llvm::erase_if(current, [&](const auto &hint) { return hint.depth < depth; });
             result = runStep();
+            for (const auto &hint : current)
+              if (none_of(*hints, [&](const auto &h) { return h.header == hint.header; }))
+                hints->push_back(hint);
           }
           if (baseResult)
             return *baseResult;

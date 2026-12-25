@@ -242,6 +242,8 @@ struct Options {
   std::map<size_t, Candidates::EntryBound> *entryChecks = nullptr;
   // Check indices and headers of inner unwinding obligations in this walk.
   std::vector<std::pair<size_t, const llvm::BasicBlock *>> *innerCuts = nullptr;
+  // Headers of abstractInner whose transition this walk used.
+  std::set<const llvm::BasicBlock *> *innerReached = nullptr;
   // Header candidates: checked without assumptions at every base visit,
   // or checked/assumed by the inductive step. None outside k-induction.
   Candidates *candidates = nullptr;
