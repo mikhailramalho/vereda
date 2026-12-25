@@ -945,6 +945,37 @@ def declaration_contracts(clang, source, ir):
         stream.write(declarations.sub(mark, text))
 
 
+def own_builtins(args, irs):
+    """The flags that keep clang from giving a function the modules define the
+    meaning of the library function of that name: it folds a call to abs, and
+    calls abs free of side effects, whatever its body does."""
+    defined = set()
+    for ir in irs:
+        with open(ir, "rb") as f:
+            text = f.read() if ir.endswith(".ll") else None
+        if text is not None:
+            defined.update(name.decode() for name in re.findall(
+                rb"^define (?!internal |private |available_externally )[^\n]*?@(\w+)\(", text, re.M))
+        else:
+            nm = llvm_tool(args.clang, "llvm-nm")
+            try:
+                listing = subprocess.run(
+                    [nm, "--defined-only", "--extern-only", "--format=just-symbols", ir],
+                    stdout=subprocess.PIPE, text=True, check=False)
+            except OSError:
+                print(f"vereda: warning: cannot run {nm}; a function the program defines under "
+                      "a library name may be taken for the library's", file=sys.stderr)
+                return []
+            defined.update(re.findall(r"^\w+$", listing.stdout, re.M))
+    query = "".join(f"#if __has_builtin({name})\n-fno-builtin-{name}\n#endif\n"
+                    for name in sorted(defined - {"main"}))
+    if not query:
+        return []
+    answer = subprocess.run([args.clang, "-E", "-P", "-undef", "-x", "c", "-"], input=query,
+                            stdout=subprocess.PIPE, text=True, check=False)
+    return answer.stdout.split()
+
+
 def compile_and_link(args, flags, inputs, tmp, run):
     """Compiles C with clang and Rust with rustc, and links several modules with
     llvm-link. Returns the IR file to verify, or None on failure."""
@@ -999,6 +1030,14 @@ def compile_and_link(args, flags, inputs, tmp, run):
             except OSError:
                 pass
         irs.append(ir)
+    if any(source.endswith((".c", ".i")) for source in inputs):
+        own = [flag for flag in own_builtins(args, irs) if flag not in flags]
+        if own:
+            flags += own + ["-w"]  # the first compilation gave the warnings
+            args.declarations.clear()
+            if args.race_sites and os.path.exists(args.race_sites):
+                os.remove(args.race_sites)  # written by appending
+            return compile_and_link(args, flags, inputs, tmp, run)
     if len(irs) == 1:
         return irs[0]
     print(tag, "Linking", len(irs), "modules")

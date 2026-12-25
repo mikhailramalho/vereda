@@ -542,7 +542,9 @@ std::optional<Summary> Loops::match(const Loop *l) {
     if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)) ||
         sum.recurrences.contains(&phi))
       continue;
-    if (sum.bounded || sum.fold)
+    // Both reductions bind the accumulator as a bit-vector. An i1 PHI
+    // is a Boolean in the encoder, including when it guards its own update.
+    if (phi.getType()->isIntegerTy(1) || sum.bounded || sum.fold)
       return std::nullopt;
     auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
     // Follow the accumulator through the body. What it may do to the next
@@ -606,7 +608,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
     // Every candidate still needs a proof over the actual transition.
     if (body.writes.empty() && !body.nondet && !body.reads.empty() &&
         body.nested.empty() && l->isInnermost() && l->getExitingBlock() == header &&
-        !phi.getType()->isIntegerTy(1) && !sum.checked &&
+        !sum.checked &&
         (body.filtered || !update || !is_contained(update->operands(), &phi))) {
       sum.bounded = &phi;
       // A contiguous read proposes an element for a min/max proof.
