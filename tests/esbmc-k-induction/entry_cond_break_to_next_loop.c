@@ -19,6 +19,3 @@ int main()
 // Imported from ESBMC regression/k-induction/entry_cond_break_to_next_loop
 // RUN: --k-induction --max-k-step 10
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
