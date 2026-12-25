@@ -401,8 +401,10 @@ private:
     std::function<void(Function &)> walk = [&](Function &f) {
       if (f.isDeclaration() || !seen.insert(&f).second)
         return;
-      for (Function *callee : callees[&f])
-        walk(*callee);
+      // A lookup that added an entry would move the sets being read above.
+      if (auto it = callees.find(&f); it != callees.end())
+        for (Function *callee : it->second)
+          walk(*callee);
       calls.push_back(&f);
     };
     walk(entry);
