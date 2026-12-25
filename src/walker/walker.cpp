@@ -19346,6 +19346,37 @@ private:
       return;
     if (use.first)
       readChecks(c, t.land(guard, sure), p, use.unit, st);
+    // A zero in the last byte of p's object ends every string that starts
+    // inside it, whichever object that is and however far the first zero
+    // is: path, less the states where that byte is zero. The byte is read
+    // from the memory of this point of the walk, so a write on only some
+    // paths counts on those paths only, and bytes nothing wrote are not
+    // known to be zero. The load is for the query alone: it is no read of
+    // the program's, and makes no check. Under --ub-uninit-check the bytes
+    // before the zero need their own checks, and in a program with threads
+    // this memory lacks the other threads' writes, so nothing is taken away.
+    // Nor is it for a wide string, which one zero byte does not end, or one
+    // the call converts, whose characters settle what is sure afterwards.
+    // Only the base case asks: a step still refuses the read, as going on
+    // from an arbitrary state can cost far more than the bounds it delays.
+    const bool byteEnds = !opts.induction && !opts.uninitCheck && !threads &&
+                          use.unit == 1 && !use.converts;
+    auto mayOverrun = [&](Term path) {
+      if (!byteEnds || t.isFalse(path))
+        return path;
+      Term last = mem.advance(p, t.sub(t.sub(size, off), t.bv(1, mem.pointerBits())));
+      Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
+      return t.land(path, t.lnot(t.eq(byte, t.bv(0, 8))));
+    };
+    // Ask that before the search, whose loads and end check at a term offset
+    // stay in the formula, where they can cost the solver more than all the
+    // rest. A dead object or an offset past the end fails at the first byte,
+    // which readChecks above or the call's model reads; where the call may
+    // not get here, the search below leaves that case in doubt. Through a
+    // pointer into one of many objects, this is all that can be shown.
+    if (!exact && byteEnds && t.isTrue(sure) && (t.constant(obj) || !incomplete()) &&
+        unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
+      return;
     if (!t.constant(obj))
       return unchecked("a string read through a pointer into one of many objects at " +
                        ir::location(c).display());
@@ -19423,7 +19454,7 @@ private:
                                 t.lor(t.boolean(exceeds), reached)));
     if (!t.isFalse(bad))
       accessChecks(c, bad, mem.advance(p, room), i8, st);
-    if (!incomplete() && !unreachable(rest))
+    if (!incomplete() && !unreachable(mayOverrun(rest)))
       unchecked("a string read with no end in the first " + std::to_string(i) +
                 (use.unit == 1 ? " bytes" : " characters") + " searched at " +
                 ir::location(c).display());
