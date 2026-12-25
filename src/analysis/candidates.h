@@ -109,16 +109,19 @@ struct Candidate {
     bool operator==(const ElementGoal &) const = default;
   };
   std::shared_ptr<const ElementGoal> elementGoal;
-  // A later comparison of an array element, claimed at this header for every
-  // element from first up to counter: what a loop learns by reading them.
+  // A later comparison of an array element, claimed at this header for the
+  // elements up to the one this loop reads next: what it learns by reading.
   // prefixStore is then the comparison. The claim is evaluated as the later
-  // code would, with index standing for the element's position and the values
-  // the loop leaves behind taken at this header.
+  // code would, with the values the loop leaves behind taken at this header.
+  // The address of read is a recurrence of the loop. What it reads in
+  // iteration j, the later code reads in iteration j + shift of the loop at
+  // later, or, without one, when index is j + shift. The claim starts where
+  // the later code does, at zero.
   struct ReadGoal {
-    const llvm::PHINode *counter;
+    const llvm::LoadInst *read, *element;
+    const llvm::BasicBlock *later;
     const llvm::Value *index;
-    uint64_t first;
-    const llvm::LoadInst *element;
+    int64_t shift;
     unsigned side; // the comparison's operand that is the element
     llvm::CmpInst::Predicate predicate;
     // What leaves the loop on its back edge, and the phi that receives it.
@@ -221,8 +224,8 @@ struct Candidate {
       os << " " << llvm::CmpInst::getPredicateName(readGoal->predicate) << " ";
       llvm::cast<llvm::CmpInst>(prefixStore)->getOperand(1 - readGoal->side)
           ->printAsOperand(os, false, slots);
-      os << " below ";
-      readGoal->counter->printAsOperand(os, false, slots);
+      os << " for ";
+      readGoal->read->printAsOperand(os, false, slots);
       os << " at ";
       header->printAsOperand(os, false, slots);
       return out;

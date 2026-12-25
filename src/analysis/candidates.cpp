@@ -1,4 +1,5 @@
 #include "analysis/loop_cache.h"
+#include "analysis/loops.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
 #include "analysis/candidates.h"
@@ -1291,32 +1292,35 @@ static void writtenPrefix(Loop &loop, const ElementGoals &goals, std::vector<Can
   out.push_back(std::move(c));
 }
 
-static const Value *withoutCasts(const Value *v) {
-  while (isa<SExtInst, ZExtInst, TruncInst>(v))
-    v = cast<Instruction>(v)->getOperand(0);
-  return v;
-}
+struct ComponentRecurrences {
+  AssumptionCache ac;
+  TargetLibraryInfoImpl tlii;
+  TargetLibraryInfo tli;
+  ScalarEvolution se;
+
+  ComponentRecurrences(Function &f, DominatorTree &dt, LoopInfo &loops)
+      : ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii), se(f, tli, ac, dt, loops) {}
+};
 
 using Goals = SmallVector<std::pair<ICmpInst *, bool>>;
 
 // Claim a later comparison of an array element for the elements an earlier
 // loop has read. The comparison may use the values that loop leaves behind,
 // other elements at the same index, and the branches that lead to it.
-static void readPrefix(Loop &loop, const Goals &goals, DominatorTree &dt,
+static void readPrefix(Loop &loop, const Goals &goals, DominatorTree &dt, ScalarEvolution &se,
                        std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
   auto *latch = loop.getLoopLatch();
   if (loop.getParentLoop() || !loop.getSubLoops().empty() || !latch)
     return;
-  SmallSetVector<std::pair<const Value *, const PHINode *>, 4> reads;
+  // One load for each distinct recurrence of addresses.
+  MapVector<const SCEVAddRecExpr *, const LoadInst *> reads;
   for (BasicBlock *bb : loop.blocks())
     for (Instruction &i : *bb)
       if (auto *load = dyn_cast<LoadInst>(&i))
-        if (auto *gep = dyn_cast<GetElementPtrInst>(load->getPointerOperand());
-            gep && gep->getNumIndices() == 1)
-          if (auto *phi = dyn_cast<PHINode>(withoutCasts(gep->getOperand(1)));
-              phi && phi->getParent() == header && counterWidth(*phi))
-            reads.insert({getUnderlyingObject(gep), phi});
+        if (auto *address = dyn_cast<SCEVAddRecExpr>(addressOf(se, load->getPointerOperand()));
+            address && address->isAffine() && address->getLoop() == &loop)
+          reads.insert({address, load});
   if (reads.empty())
     return;
   auto before = [&](const Value *v) {
@@ -1324,9 +1328,7 @@ static void readPrefix(Loop &loop, const Goals &goals, DominatorTree &dt,
     return isa<Argument>(v) || (isa<Constant>(v) && !isa<UndefValue>(v)) ||
            (i && dt.properlyDominates(i->getParent(), header));
   };
-  // The arrays that the claims so far compare.
-  SmallPtrSet<const Value *, 4> compared;
-  auto propose = [&](ICmpInst *cmp, bool truth, unsigned side, bool fresh) {
+  auto propose = [&](ICmpInst *cmp, bool truth, unsigned side) {
     auto pred = truth ? cmp->getPredicate() : cmp->getInversePredicate();
     if (side)
       pred = CmpInst::getSwappedPredicate(pred);
@@ -1336,98 +1338,110 @@ static void readPrefix(Loop &loop, const Goals &goals, DominatorTree &dt,
     if (isa<SExtInst, ZExtInst>(operand))
       operand = cast<Instruction>(operand)->getOperand(0);
     auto *element = dyn_cast<LoadInst>(operand);
-    auto *gep = element ? dyn_cast<GetElementPtrInst>(element->getPointerOperand()) : nullptr;
-    if (!gep || !element->isSimple() || gep->getNumIndices() != 1 ||
-        !before(gep->getPointerOperand()) ||
-        (fresh && compared.contains(getUnderlyingObject(gep))))
-      return false;
-    if (!element->getType()->isIntegerTy())
-      return false;
+    if (!element || !element->isSimple() || !element->getType()->isIntegerTy())
+      return;
     unsigned width = element->getType()->getIntegerBitWidth();
-    if (width < 8 || width > 64 || !isPowerOf2_32(width) ||
-        gep->getDataLayout().getTypeAllocSize(gep->getSourceElementType()) != width / 8)
-      return false;
-    const Value *index = withoutCasts(gep->getOperand(1));
-    if (isa<Constant>(index) || !index->getType()->isIntegerTy() ||
-        index->getType()->getIntegerBitWidth() < 8 || index->getType()->getIntegerBitWidth() > 64)
-      return false;
-    Candidate::ReadGoal goal{nullptr, index, 0, element, side, pred, {}, {}, {}};
-    if (auto *phi = dyn_cast<PHINode>(index))
-      for (const Value *start : phi->incoming_values())
-        if (auto *c = dyn_cast<ConstantInt>(start); c && !c->isNegative())
-          goal.first = c->getZExtValue();
-    SmallPtrSet<const Value *, 16> seen;
-    std::function<bool(const Value *)> collect = [&](const Value *v) {
-      if (v == index || v == element || before(v) || seen.contains(v))
-        return true;
-      auto *i = const_cast<Instruction *>(dyn_cast<Instruction>(v));
-      if (!i)
-        return false;
-      if (loop.contains(i)) {
-        if (isa<PHINode>(i) && i->getParent() == header)
+    if (width < 8 || width > 64 || !isPowerOf2_32(width))
+      return;
+    // The address is start + step * n, for the iteration n of a later loop
+    // or for a value n that it depends on.
+    auto claim = [&](const SCEV *start, const SCEV *step, const BasicBlock *later,
+                     const Value *index) {
+      Candidate::ReadGoal goal{nullptr, element, later, index, 0, side, pred, {}, {}, {}};
+      SmallPtrSet<const Value *, 16> seen;
+      std::function<bool(const Value *)> collect = [&](const Value *v) {
+        if (v == goal.index || v == element || before(v) || seen.contains(v))
           return true;
-        for (PHINode &phi : header->phis())
-          if (phi.getIncomingValueForBlock(latch) == v) {
-            goal.updates.push_back({v, &phi});
-            return seen.insert(v).second;
-          }
-        return false;
-      }
-      auto *load = dyn_cast<LoadInst>(i);
-      auto *phi = dyn_cast<PHINode>(i);
-      if (phi ? phi->getNumIncomingValues() != 1
-              : !(isa<BinaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst>(i) ||
-                  (load && load->isSimple() &&
-                   (i->getType()->isIntegerTy() || i->getType()->isPointerTy()))))
-        return false;
-      if (!all_of(i->operands(), [&](const Use &use) { return collect(use); }))
-        return false;
-      goal.instructions.push_back(i);
-      return seen.insert(v).second;
-    };
-    if (!collect(cmp->getOperand(0)) || !collect(cmp->getOperand(1)))
-      return false;
-    // Without a branch it cannot evaluate, the claim is only stronger.
-    BasicBlock *target = cmp->getParent();
-    for (auto *node = dt.getNode(target)->getIDom(); node && !loop.contains(node->getBlock());
-         node = node->getIDom())
-      if (auto *branch = dyn_cast<CondBrInst>(node->getBlock()->getTerminator()))
-        for (unsigned n : {0u, 1u})
-          if (dt.dominates(BasicBlockEdge(node->getBlock(), branch->getSuccessor(n)), target)) {
-            size_t mark = goal.instructions.size(), updates = goal.updates.size();
-            auto known = seen;
-            if (collect(branch->getCondition())) {
-              goal.guards.push_back({branch->getCondition(), n == 0});
-            } else {
-              goal.instructions.resize(mark);
-              goal.updates.resize(updates);
-              seen = std::move(known);
+        auto *i = const_cast<Instruction *>(dyn_cast<Instruction>(v));
+        if (!i)
+          return false;
+        if (loop.contains(i)) {
+          if (isa<PHINode>(i) && i->getParent() == header)
+            return true;
+          for (PHINode &phi : header->phis())
+            if (phi.getIncomingValueForBlock(latch) == v) {
+              goal.updates.push_back({v, &phi});
+              return seen.insert(v).second;
             }
-          }
-    bool found = false;
-    for (auto [object, counter] : reads)
-      if (object == getUnderlyingObject(gep)) {
-        goal.counter = counter;
+          return false;
+        }
+        auto *load = dyn_cast<LoadInst>(i);
+        auto *phi = dyn_cast<PHINode>(i);
+        if (phi && phi->getParent() == goal.later && se.isSCEVable(phi->getType()))
+          if (auto *r = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
+              r && r->getLoop()->getHeader() == goal.later)
+            return true;
+        if (phi ? phi->getNumIncomingValues() != 1
+                : !(isa<BinaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst>(i) ||
+                    (load && load->isSimple() &&
+                     (i->getType()->isIntegerTy() || i->getType()->isPointerTy()))))
+          return false;
+        if (!all_of(i->operands(), [&](const Use &use) { return collect(use); }))
+          return false;
+        goal.instructions.push_back(i);
+        return seen.insert(v).second;
+      };
+      if (!collect(cmp->getOperand(0)) || !collect(cmp->getOperand(1)))
+        return;
+      // Without a branch it cannot evaluate, the claim is only stronger.
+      BasicBlock *target = cmp->getParent();
+      for (auto *node = dt.getNode(target)->getIDom(); node && !loop.contains(node->getBlock());
+           node = node->getIDom())
+        if (auto *branch = dyn_cast<CondBrInst>(node->getBlock()->getTerminator()))
+          for (unsigned n : {0u, 1u})
+            if (dt.dominates(BasicBlockEdge(node->getBlock(), branch->getSuccessor(n)), target)) {
+              size_t mark = goal.instructions.size(), updates = goal.updates.size();
+              auto known = seen;
+              if (collect(branch->getCondition())) {
+                goal.guards.push_back({branch->getCondition(), n == 0});
+              } else {
+                goal.instructions.resize(mark);
+                goal.updates.resize(updates);
+                seen = std::move(known);
+              }
+            }
+      for (auto [recurrence, read] : reads) {
+        // Both read the same elements, some iterations apart. The step puts the
+        // claim in the array as one ascending run of whole elements.
+        auto *stride = dyn_cast<SCEVConstant>(recurrence->getStepRecurrence(se));
+        auto *distance = dyn_cast<SCEVConstant>(se.getMinusSCEV(recurrence->getStart(), start));
+        if (!stride || !distance || step != stride || stride->getAPInt().slt(width / 8) ||
+            !distance->getAPInt().srem(stride->getAPInt()).isZero())
+          continue;
+        goal.read = read;
+        goal.shift = distance->getAPInt().sdiv(stride->getAPInt()).getSExtValue();
         Candidate c{header, {}, {}};
         c.prefixStore = cmp;
         c.readGoal = std::make_shared<Candidate::ReadGoal>(goal);
         out.push_back(std::move(c));
-        found = true;
       }
-    if (found) {
-      compared.insert(getUnderlyingObject(gep));
-      for (Instruction *i : goal.instructions)
-        if (auto *load = dyn_cast<LoadInst>(i))
-          compared.insert(getUnderlyingObject(load->getPointerOperand()));
+    };
+    const SCEV *address = addressOf(se, element->getPointerOperand());
+    if (auto *r = dyn_cast<SCEVAddRecExpr>(address)) {
+      if (r->isAffine() && r->getLoop() != &loop)
+        claim(r->getStart(), r->getStepRecurrence(se), r->getLoop()->getHeader(), nullptr);
+      return;
     }
-    return found;
+    SmallSetVector<Value *, 2> values;
+    SCEVExprContains(address, [&](const SCEV *e) {
+      if (auto *u = dyn_cast<SCEVUnknown>(e); u && u->getType()->isIntegerTy())
+        values.insert(u->getValue());
+      return false;
+    });
+    for (Value *v : values) {
+      if (auto *i = dyn_cast<Instruction>(v); i && loop.contains(i))
+        continue;
+      auto at = [&](uint64_t n) {
+        ValueToSCEVMapTy map{{v, se.getConstant(v->getType(), n)}};
+        return SCEVParameterRewriter::rewrite(address, se, map);
+      };
+      claim(at(0), se.getMinusSCEV(at(1), at(0)), nullptr, v);
+    }
   };
-  // The step makes a claim true by replacing its element. Take that from an
-  // array no other claim compares where possible, so that no other breaks.
   for (auto [cmp, truth] : goals)
     if (!loop.contains(cmp) && dt.dominates(header, cmp->getParent()))
-      propose(cmp, truth, 0, true) || propose(cmp, truth, 1, true) ||
-          propose(cmp, truth, 0, false) || propose(cmp, truth, 1, false);
+      for (unsigned side : {0u, 1u})
+        propose(cmp, truth, side);
 }
 
 // A deliberately broad proposal: a rejected scalar or a store with holes
@@ -2040,16 +2054,6 @@ struct PostCounts {
   unsigned cells = 0, guards = 0, products = 0;
 };
 
-struct ComponentRecurrences {
-  AssumptionCache ac;
-  TargetLibraryInfoImpl tlii;
-  TargetLibraryInfo tli;
-  ScalarEvolution se;
-
-  ComponentRecurrences(Function &f, DominatorTree &dt, LoopInfo &loops)
-      : ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii), se(f, tli, ac, dt, loops) {}
-};
-
 // An expression of several changing registers can have a constant step
 // even if none of its operands does. Project each arithmetic side of a
 // post-loop property, and tie its value to an ordinary induction variable.
@@ -2614,6 +2618,9 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       Goals comparisons;
       if (calls.unreachCall)
         postLoopComparisons(*f, loops, dt, goals, comparisons, out);
+      std::optional<ComponentRecurrences> recurrences;
+      if (!comparisons.empty())
+        recurrences.emplace(*f, dt, loops);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
@@ -2627,7 +2634,8 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       for (Loop *loop : loops) {
         stackCells(*loop, dt, out);
         writtenPrefix(*loop, goals, out);
-        readPrefix(*loop, comparisons, dt, out);
+        if (!comparisons.empty())
+          readPrefix(*loop, comparisons, dt, recurrences->se, out);
       }
     }
     for (auto &c : recurrenceCandidates(*f, additionalRecurrences, &graph))

@@ -8165,10 +8165,11 @@ private:
   }
 
   // What the written prefix claims of an arrival, and whether that fixes the
-  // value of every element of the array at base.
+  // value of the element at start and of those the later iterations wrote
+  // after it.
   struct WrittenClaim {
     std::function<Term(Arrival &)> holds;
-    Term base;
+    Term start;
     bool exact;
   };
 
@@ -8177,7 +8178,7 @@ private:
                          Arrival &pre) {
     std::optional<WrittenClaim> written;
     SmallVector<BackedgeCheck, 3> checks{writtenPrefix(l, entry, snapshot, pre, written),
-                                         readPrefixes(l, entry, pre, written)};
+                                         readPrefixes(frame, fi, l, entry, pre, written)};
     // The count describes the array as the claims above leave it.
     checks.push_back(predicateCount(frame, fi, l, entry, pre));
     erase_if(checks, [](const auto &check) { return !check; });
@@ -8195,13 +8196,22 @@ private:
   // to the comparison's other operand. An array that satisfies the claim is
   // unchanged, so no state it describes is lost. The checks use one arbitrary
   // element and the array as it is.
-  BackedgeCheck readPrefixes(Loop *l, SmallVectorImpl<Arrival> &entry, Arrival &pre,
+  BackedgeCheck readPrefixes(const Frame &frame, FunctionInfo &fi, Loop *l,
+                             SmallVectorImpl<Arrival> &entry, Arrival &pre,
                              const std::optional<WrittenClaim> &written) {
     if (!opts.induction || !opts.candidates || opts.uninitCheck)
       return {};
+    // The later code reads start + stride * j for j = 0, 1, ..., and so does
+    // the loop's load in iteration j - shift. count is the number of
+    // iterations so far, symbol the j of the claim.
     struct Read {
       size_t n;
-      Term base, symbol, position;
+      Term start;
+      uint64_t stride;
+      int64_t shift;
+      Term count, symbol;
+      // The later loop's phis in its iteration number, a symbol of its own.
+      std::vector<std::pair<const PHINode *, Term>> later;
     };
     struct Claim {
       Term holds, bound;
@@ -8212,10 +8222,24 @@ private:
       BasicBlock::const_iterator first = l->getHeader()->begin();
       return a.phiValues[std::distance(first, phi->getIterator())];
     };
+    ScalarEvolution &se = loopsFor(fi, *l->getHeader()->getParent()).scev();
+    Term iteration = enc.fresh(IntegerType::get(l->getHeader()->getContext(), bits),
+                               "read.iteration");
+    // The values of a loop's phis in that iteration, where SCEV has them.
+    auto phisOf = [&](const Loop *loop) {
+      bindInputs(fi, loop, se);
+      std::vector<std::pair<const PHINode *, Term>> values;
+      for (PHINode &phi : loop->getHeader()->phis())
+        if (se.isSCEVable(phi.getType()))
+          if (auto *r = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi)); r && r->getLoop() == loop)
+            if (Term v = evaluate(frame, fi, r, loop, iteration))
+              values.push_back({&phi, v});
+      return values;
+    };
     // The claim at read.symbol, in the arrival's state. None if the memory
     // or the encoder cannot evaluate it.
-    auto evaluate = [this, l, bits, phiValue](const Read &read,
-                                              Arrival &a) -> std::optional<Claim> {
+    auto claimAt = [this, l, bits, phiValue, iteration](const Read &read,
+                                                        Arrival &a) -> std::optional<Claim> {
       const auto &c = opts.candidates->list[read.n];
       const auto &goal = *c.readGoal;
       auto *cmp = cast<CmpInst>(const_cast<Value *>(c.prefixStore));
@@ -8238,11 +8262,14 @@ private:
           enc.bind(&phi, phiValue(a, &phi));
         for (auto [value, phi] : goal.updates)
           enc.bind(value, phiValue(a, phi));
-        enc.bind(goal.index, enc.resize(read.position,
-                                        goal.index->getType()->getIntegerBitWidth(), false));
+        Term j = enc.resize(read.symbol, bits, false);
+        for (auto [phi, value] : read.later)
+          enc.bind(phi, t.substitute(value, iteration, j));
+        if (goal.index)
+          enc.bind(goal.index, enc.resize(j, goal.index->getType()->getIntegerBitWidth(), false));
         Claim claim;
-        Term offset = t.mul(read.position, t.bv(bytes, bits));
-        enc.bind(goal.element, mem.load(state, mem.ptr(mem.object(read.base), offset), ty));
+        Term offset = t.mul(j, t.bv(read.stride, bits));
+        enc.bind(goal.element, mem.load(state, mem.advance(read.start, offset), ty));
         for (Instruction *i : goal.instructions) {
           if (auto *phi = dyn_cast<PHINode>(i))
             enc.bind(phi, enc.value(phi->getIncomingValue(0)));
@@ -8270,34 +8297,47 @@ private:
         return std::nullopt;
       }
     };
-    // No counter wrap or address truncation within the prefix.
-    auto bounded = [this, bits](Term cur, unsigned bytes) {
-      unsigned capacity = bits - Log2_32(bytes);
-      APInt maximum = APInt::getSignedMaxValue(cur.width());
-      if (capacity < cur.width() - 1)
-        maximum = APInt::getOneBitSet(cur.width(), capacity);
-      return t.ule(cur, t.bv(maximum));
+    // The elements that the later code reads and that lie before the one the
+    // loop reads next.
+    auto covered = [this, bits](const Read &read, const Term &count) {
+      Term end = t.add(count, t.bv(APInt(bits, read.shift, /*isSigned=*/true)));
+      return read.shift < 0 ? t.ite(t.ult(count, t.bv(-read.shift, bits)), t.bv(0, bits), end) : end;
     };
-    auto obligation = [this, bits, phiValue, bounded, evaluate](const Read &read,
-                                                                Arrival &a) -> std::optional<Term> {
-      const auto &goal = *opts.candidates->list[read.n].readGoal;
-      Term cur = phiValue(a, goal.counter);
-      auto claim = evaluate(read, a);
+    std::swap(enc.facts, pre.facts);
+    auto phis = phisOf(l);
+    const SCEV *exit = se.getExitCount(l, l->getHeader());
+    Term trips = isa<SCEVCouldNotCompute>(exit) ? Term() : evaluate(frame, fi, exit, l, {});
+    std::swap(enc.facts, pre.facts);
+    // Of an arrival after count iterations: the phis agree with the count,
+    // which is at most the trip count and which the symbol can hold, and the
+    // claim is true if j is covered.
+    auto obligation = [this, bits, phiValue, claimAt, covered, phis, trips, iteration](
+                          const Read &read, Arrival &a, Term count) -> std::optional<Term> {
+      auto claim = claimAt(read, a);
       if (!claim)
         return std::nullopt;
-      Term in = t.land(t.ule(t.bv(APInt(64, goal.first).zextOrTrunc(bits)), read.position),
-                       t.ult(read.position, enc.resize(cur, bits, false)));
-      return t.land(bounded(cur, goal.element->getType()->getIntegerBitWidth() / 8),
-                    t.lor(t.lnot(in), claim->holds));
+      Term j = enc.resize(read.symbol, bits, false);
+      Term end = covered(read, count), most = t.bv(APInt::getLowBitsSet(bits, read.symbol.width()));
+      Term holds = t.land(t.land(t.ule(count, most), t.ule(end, most)),
+                          t.lor(t.lnot(t.ult(j, end)), claim->holds));
+      if (trips) {
+        unsigned w = std::max(bits, trips.width());
+        holds = t.land(holds, t.ule(enc.resize(count, w, false), enc.resize(trips, w, false)));
+      }
+      for (auto [phi, value] : phis)
+        holds = t.land(holds, t.eq(phiValue(a, phi), t.substitute(value, iteration, count)));
+      return holds;
     };
-    auto check = [this, l, obligation](ArrayRef<Read> reads, SmallVectorImpl<Arrival> &arrivals) {
+    auto check = [this, l, bits, obligation](ArrayRef<Read> reads,
+                                             SmallVectorImpl<Arrival> &arrivals, bool back) {
       auto &cs = *opts.candidates;
       cs.checks.resize(cs.list.size(), SIZE_MAX);
       bool was = std::exchange(assumingIteration, false);
       for (const Read &read : reads) {
         Term bad = t.boolean(false);
+        Term count = back ? t.add(read.count, t.bv(1, bits)) : t.bv(0, bits);
         for (Arrival &a : arrivals) {
-          auto holds = obligation(read, a);
+          auto holds = obligation(read, a, count);
           bad = t.lor(bad, holds ? t.land(a.guard, t.lnot(*holds)) : a.guard);
         }
         cs.checks[read.n] = claimCandidate(loopLocation(l), "read prefix", bad, cs.list[read.n], l);
@@ -8311,11 +8351,44 @@ private:
       if (!goal)
         continue;
       unsigned bytes = goal->element->getType()->getIntegerBitWidth() / 8;
+      auto *address = dyn_cast<SCEVAddRecExpr>(
+          analysis::addressOf(se, goal->read->getPointerOperand()));
+      auto *stride = address && address->isAffine() && address->getLoop() == l
+                         ? dyn_cast<SCEVConstant>(address->getStepRecurrence(se)) : nullptr;
+      auto *root = address ? dyn_cast<SCEVUnknown>(se.getPointerBase(address)) : nullptr;
+      if (!stride || !root)
+        continue;
+      Read read{n, {}, stride->getAPInt().getZExtValue(), goal->shift, {}, {}, {}};
       std::swap(enc.facts, pre.facts);
-      Term base = prefixRoot(
-          cast<GetElementPtrInst>(goal->element->getPointerOperand())->getPointerOperand());
+      bindInputs(fi, l, se);
+      if (Term offset = evaluate(frame, fi, se.removePointerBase(address->getStart()), l, {}))
+        read.start = mem.advance(prefixRoot(root->getValue()),
+            t.sub(enc.resize(offset, bits, true),
+                  t.bv(APInt(bits, read.shift * read.stride, /*isSigned=*/true,
+                             /*implicitTrunc=*/true))));
+      // Neither the count nor what the later code makes of it wraps, whichever
+      // way that code extends it.
+      unsigned width = bits - Log2_64_Ceil(read.stride);
+      auto fit = [&](const Value *v) {
+        if (v->getType()->isIntegerTy())
+          width = std::min(width, v->getType()->getIntegerBitWidth());
+      };
+      if (goal->index)
+        fit(goal->index);
+      if (goal->later) {
+        read.later = phisOf(fi.li.getLoopFor(goal->later));
+        for (auto [phi, value] : read.later)
+          fit(phi);
+      }
       std::swap(enc.facts, pre.facts);
-      if (!mem.prefixObject(pre.mem, base, bytes))
+      if (!read.start || --width == 0)
+        continue;
+      auto *index = IntegerType::get(l->getHeader()->getContext(), width);
+      read.count = enc.resize(enc.fresh(index, "read.count"), bits, false);
+      read.symbol = enc.fresh(index, "read.index");
+      Term end = covered(read, read.count);
+      Term array = mem.prefixElements(pre.mem, read.start, read.stride, end, bytes);
+      if (!array)
         continue;
       // Exact elements already decide a claim about nothing else that the
       // loop changes.
@@ -8326,22 +8399,12 @@ private:
         });
       };
       auto *cmp = cast<Instruction>(list[n].prefixStore);
-      if (written && written->exact && written->base == base && !changes(cmp) &&
-          none_of(goal->instructions, changes))
+      if (written && written->exact && written->start == read.start && read.stride == bytes &&
+          !changes(cmp) && none_of(goal->instructions, changes))
         continue;
-      // Every index below the counter, without its sign bit, so that the later
-      // code may extend it either way.
-      unsigned width = std::min(goal->counter->getType()->getIntegerBitWidth() - 1,
-                                bits - Log2_32(bytes));
-      if (width >= goal->index->getType()->getIntegerBitWidth())
-        continue;
-      auto at = [&] {
-        Term symbol = enc.fresh(IntegerType::get(l->getHeader()->getContext(), width),
-                                "read.index");
-        return Read{n, base, symbol, enc.resize(symbol, bits, false)};
-      };
-      Read read = at(), other = at();
-      auto claim = evaluate(read, pre), again = evaluate(other, pre);
+      Read other = read;
+      other.symbol = enc.fresh(index, "read.index");
+      auto claim = claimAt(read, pre), again = claimAt(other, pre);
       // The array below needs the claim at every index. Substitution does not
       // enter floating-point terms, and an unknown value differs at each
       // evaluation, so accept only a claim that it moves to another index.
@@ -8350,33 +8413,29 @@ private:
           t.substitute(claim->bound, read.symbol, other.symbol) != again->bound)
         continue;
       auto state = pre.mem;
-      Term first = t.bv(APInt(64, goal->first).zextOrTrunc(bits));
-      mem.summarise(state, base, bytes,
-                    IntegerType::get(l->getHeader()->getContext(), bytes * 8),
-                    enc.resize(phiValue(pre, goal->counter), bits, false),
-                    [&t = t, first, symbol = read.symbol, width, claim = *claim](const Term &i) {
-        auto move = [&](Term x) { return t.substitute(x, symbol, t.extract(i, width - 1, 0)); };
-        return std::make_pair(t.land(t.ule(first, i), t.lnot(move(claim.holds))),
-                              move(claim.bound));
+      mem.summarise(state, read.start, read.stride,
+                    IntegerType::get(l->getHeader()->getContext(), bytes * 8), end,
+                    [&t = t, symbol = read.symbol, width,
+                     claim = *claim](const Term &j) {
+        auto move = [&](Term x) { return t.substitute(x, symbol, t.extract(j, width - 1, 0)); };
+        return std::make_pair(t.lnot(move(claim.holds)), move(claim.bound));
       });
-      mem.prefixData(pre.mem, state, base);
-      reads.push_back(read);
+      mem.prefixData(pre.mem, state, array);
+      reads.push_back(std::move(read));
     }
     if (reads.empty())
       return {};
-    check(reads, entry);
+    check(reads, entry, false);
     // Two claims about one element can undo each other's replacement. State
     // them again for the element the checks use and for the first one. Without
     // this, a false claim here would also refute a true written prefix.
     Term facts = written ? written->holds(pre) : t.boolean(true);
     for (const Read &read : reads)
-      if (auto holds = obligation(read, pre)) {
-        APInt first(64, list[read.n].readGoal->first);
+      if (auto holds = obligation(read, pre, read.count))
         facts = t.land(facts, t.land(*holds, t.substitute(*holds, read.symbol,
-            t.bv(first.zextOrTrunc(read.symbol.width())))));
-      }
+            t.bv(0, read.symbol.width()))));
     pre.guard = t.land(pre.guard, facts);
-    return [check, reads](SmallVectorImpl<Arrival> &back) { check(reads, back); };
+    return [check, reads](SmallVectorImpl<Arrival> &back) { check(reads, back, true); };
   }
 
   // Each use gets its own entry snapshot and checks, even in a transition
@@ -8566,7 +8625,8 @@ private:
     }
     pre.guard = t.land(pre.guard, bounds(cur));
     mem.prefixData(pre.mem, state, base);
-    claim = {holdsAt, base, !limit};
+    claim = {holdsAt, mem.advance(base, t.mul(enc.resize(lo, bits, false), t.bv(bytes, bits))),
+             !limit};
     return check;
   }
 

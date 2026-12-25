@@ -4080,6 +4080,17 @@ bool Memory::prefixObject(State &st, Term p, unsigned bytes) {
   return st.separate.find({k->first, 0});
 }
 
+Term Memory::prefixElements(State &st, Term first, uint64_t stride, Term count, unsigned bytes) {
+  Term mapped = fieldPointer(first, bytes);
+  if (const APInt *id = t.constant(object(first)))
+    if (auto it = fieldStorage.find(id->getZExtValue()); it != fieldStorage.end())
+      if (mapped == first || stride % it->second.stride ||
+          !canSummariseFields(first, stride, count, bytes))
+        return {};
+  Term start = ptr(object(mapped), t.bv(0, ptrBits));
+  return prefixObject(st, start, bytes) ? start : Term();
+}
+
 Term Memory::prefixData(State &st, State &expected, Term p, Term checkOffset) {
   uint64_t o = key(p)->first;
   flush(st, o);
