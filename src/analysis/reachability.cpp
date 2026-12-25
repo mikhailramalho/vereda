@@ -1,4 +1,5 @@
 #include "analysis/reachability.h"
+#include "analysis/cells.h"
 #include "analysis/numerical.h"
 #include "analysis/writes.h"
 #include "ir/address_integers.h"
@@ -29,25 +30,6 @@ using namespace llvm;
 
 namespace vereda::analysis {
 
-// A defined object's address is private to the memory model until exposed.
-// Only direct, whole-object accesses are allowed, and no asm may name it.
-// Exclude model state, whose implicit uses need not be LLVM operands.
-static bool privateScalar(const GlobalVariable &g) {
-  if (!g.hasDefinitiveInitializer() || g.getAddressSpace() || g.isThreadLocal() ||
-      g.getName().starts_with("__vereda_") || !g.getValueType()->isIntegerTy() ||
-      g.getValueType()->getIntegerBitWidth() % 8)
-    return false;
-  return all_of(g.users(), [&](const User *user) {
-    if (auto *store = dyn_cast<StoreInst>(user))
-      // A summarized model can also update its own globals directly.
-      return store->isSimple() && store->getPointerOperand() == &g &&
-             store->getValueOperand()->getType() == g.getValueType() &&
-             !store->getFunction()->getMetadata("vereda.linked.model");
-    auto *read = dyn_cast<LoadInst>(user);
-    return read && read->isSimple() && read->getType() == g.getValueType();
-  });
-}
-
 // Only skip the conversion dispatch for a terminated literal and matching
 // promoted arguments. Other formats, including %n, need the ordinary walk.
 static bool simpleLiteral(CallBase &call, Function &f, Value *literal) {
@@ -72,32 +54,6 @@ static bool simpleLiteral(CallBase &call, Function &f, Value *literal) {
       return false;
   }
   return true;
-}
-
-// Read an exact initializer field. In particular, never fold padding or
-// partly undefined bytes to a convenient tag or pointer.
-static Constant *field(GlobalVariable &global, uint64_t offset, Type *type) {
-  const DataLayout &dl = global.getDataLayout();
-  Constant *value = global.getInitializer();
-  while (value && value->getType() != type) {
-    Type *t = value->getType();
-    if (auto *s = dyn_cast<StructType>(t)) {
-      const StructLayout *layout = dl.getStructLayout(s);
-      if (offset >= layout->getSizeInBytes())
-        return nullptr;
-      unsigned i = layout->getElementContainingOffset(offset);
-      offset -= layout->getElementOffset(i);
-      value = value->getAggregateElement(i);
-    } else if (auto *a = dyn_cast<ArrayType>(t)) {
-      uint64_t bytes = dl.getTypeAllocSize(a->getElementType());
-      if (!bytes || offset / bytes >= a->getNumElements())
-        return nullptr;
-      value = value->getAggregateElement(unsigned(offset / bytes));
-      offset %= bytes;
-    } else
-      return nullptr;
-  }
-  return offset ? nullptr : value;
 }
 
 // Accept constant GEPs and full-width pointer arithmetic. Keep the base
@@ -252,7 +208,7 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
     descriptor = dyn_cast<GlobalVariable>(address(seed->getPointerOperand(), slot, dl));
     if (!valid(descriptor) || !seed->isSimple() || seed->getPointerAddressSpace())
       return false;
-    first = field(*descriptor, slot, seed->getType());
+    first = initialField(*descriptor, slot, seed->getType());
   }
   auto *table = dyn_cast_or_null<GlobalVariable>(first);
   if (!valid(table) || table == descriptor || !privateTable(*table, *row, seed, descriptor, slot))
@@ -272,7 +228,7 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
           rhs->getBitWidth() % 8 || address(tag->getPointerOperand(), at, dl) != row ||
           at >= stride)
         continue;
-      auto *lhs = dyn_cast_or_null<ConstantInt>(field(*table, pos + at, tag->getType()));
+      auto *lhs = dyn_cast_or_null<ConstantInt>(initialField(*table, pos + at, tag->getType()));
       if (!lhs)
         continue;
       bool taken = ICmpInst::compare(lhs->getValue(), rhs->getValue(), cmp->getPredicate());
@@ -280,7 +236,7 @@ static bool tableFormat(CallBase &call, Function &f, LoadInst &format) {
       skip |= dt.dominates(excluded, call.getParent());
       stop |= dt.dominates(excluded, latch);
     }
-    if (!skip && !simpleLiteral(call, f, field(*table, pos + offset, format.getType())))
+    if (!skip && !simpleLiteral(call, f, initialField(*table, pos + offset, format.getType())))
       return false;
     if (stop)
       return true;
@@ -299,7 +255,7 @@ static bool simpleFormat(CallBase &call, Function &f) {
 
 namespace {
 
-// Forward ranges of every private scalar and register at each program point.
+// Forward ranges of every private scalar cell and register at each program point.
 // Calls join their inputs at the callee's entry. After a call, a scalar the
 // callee may write has its joined value at the callee's returns; any other
 // keeps the value it had before the call.
@@ -316,8 +272,7 @@ public:
 
   Exclusion run() {
     collect();
-    top =
-        Ranges::build(scalars.size(), [&](unsigned i) { return full(scalars[i]->getValueType()); });
+    top = Ranges::build(scalars.size(), [&](unsigned i) { return full(scalars[i]->type); });
     if (!walk({}) && (reached.empty() || !splitWalks()))
       return Exclusion::None;
     return cut ? Exclusion::Invariant : Exclusion::NoTarget;
@@ -336,16 +291,20 @@ public:
       LoopInfo loops(dt);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (auto input = at.find(&loop->getHeader()->front()); input != at.end())
-          for (GlobalVariable *g : deciding) {
-            auto it = index.find(g);
-            ConstantRange value = it == index.end()
-                                      ? valueOf(g->getInitializer())
-                                      : ConstantRange::getEmpty(width(g->getValueType()));
-            if (it != index.end())
+          for (const Cell *cell : deciding) {
+            // The witness has a name only for a whole global.
+            if (cell->base->getValueType() != cell->type)
+              continue;
+            ConstantRange value = valueOf(cell->initial);
+            if (!cell->stores.empty()) {
+              unsigned n = index.lookup(cell->loads.front());
+              value = ConstantRange::getEmpty(width(cell->type));
               for (const Point *point : input->second)
-                value = value.unionWith(point->state.scalars.get(it->second));
+                value = value.unionWith(point->state.scalars.get(n));
+            }
             if (const APInt *known = value.getSingleElement())
-              facts.push_back({loop->getHeader(), g, ConstantInt::get(entry.getContext(), *known)});
+              facts.push_back(
+                  {loop->getHeader(), cell->base, ConstantInt::get(entry.getContext(), *known)});
           }
     }
   }
@@ -400,7 +359,7 @@ private:
 
   // Joins now into old, what of is worth, whose ends then stop only at the
   // constants it may meet; whether that changed it.
-  bool join(ConstantRange &old, const ConstantRange &now, const Value &of) {
+  template <class T> bool join(ConstantRange &old, const ConstantRange &now, const T &of) {
     if (old.contains(now))
       return false;
     old = numerical::widenToThresholds(old, now, thresholds(of, old.getBitWidth()));
@@ -414,9 +373,36 @@ private:
   // signed and unsigned.
   ArrayRef<APInt> thresholds(const Value &of, unsigned width) {
     auto [it, fresh] = thresholdsOf.try_emplace(&of);
-    auto &out = it->second;
     if (!fresh)
-      return out;
+      return it->second;
+    SmallVector<const Value *> given;
+    if (auto *f = dyn_cast<Function>(&of)) {
+      for (const BasicBlock &block : *f)
+        if (auto *end = dyn_cast<ReturnInst>(block.getTerminator()))
+          given.push_back(end->getReturnValue());
+    } else if (auto *arg = dyn_cast<Argument>(&of)) {
+      for (const User *user : arg->getParent()->users())
+        if (auto *call = dyn_cast<CallBase>(user); call && call->getCalledOperand() == arg->getParent())
+          given.push_back(ir::calledArgument(*call, *arg));
+    }
+    return it->second = thresholds(given, {&of}, width);
+  }
+
+  ArrayRef<APInt> thresholds(const Cell &of, unsigned width) {
+    auto [it, fresh] = thresholdsOf.try_emplace(&of);
+    if (!fresh)
+      return it->second;
+    SmallVector<const Value *> given{of.initial};
+    for (const StoreInst *store : of.stores)
+      given.push_back(store->getValueOperand());
+    return it->second = thresholds(given, {of.loads.begin(), of.loads.end()}, width);
+  }
+
+  // Of what is given one of these values and read as those in work.
+  static SmallVector<APInt, 0> thresholds(ArrayRef<const Value *> given,
+                                          SmallVector<const Value *> work, unsigned width) {
+    SmallVector<APInt, 0> out;
+    bool results = isa<Function>(work.front());
     auto add = [&](const APInt &c) {
       if (c.getActiveBits() <= width || c.getSignificantBits() <= width) {
         APInt v = c.sextOrTrunc(width);
@@ -429,21 +415,8 @@ private:
       if (auto *c = dyn_cast_or_null<ConstantInt>(v))
         add(c->getValue());
     };
-    if (auto *g = dyn_cast<GlobalVariable>(&of)) {
-      constant(g->getInitializer());
-      for (const User *user : g->users())
-        if (auto *store = dyn_cast<StoreInst>(user))
-          constant(store->getValueOperand());
-    } else if (auto *f = dyn_cast<Function>(&of)) {
-      for (const BasicBlock &block : *f)
-        if (auto *end = dyn_cast<ReturnInst>(block.getTerminator()))
-          constant(end->getReturnValue());
-    } else if (auto *arg = dyn_cast<Argument>(&of)) {
-      for (const User *user : arg->getParent()->users())
-        if (auto *call = dyn_cast<CallBase>(user); call && call->getCalledOperand() == arg->getParent())
-          constant(ir::calledArgument(*call, *arg));
-    }
-    SmallVector<const Value *> work{&of};
+    for (const Value *v : given)
+      constant(v);
     SmallPtrSet<const Value *, 16> seen;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
@@ -455,8 +428,7 @@ private:
           for (const Value *operand : user->operands())
             constant(operand);
         } else if ((isa<PHINode, SelectInst, BinaryOperator, CastInst, FreezeInst>(user) ||
-                    (isa<GlobalVariable>(of) && isa<LoadInst>(user)) ||
-                    (isa<Function>(of) && isa<CallBase>(user))) &&
+                    (results && isa<CallBase>(user))) &&
                    seen.insert(user).second)
           work.push_back(user);
     }
@@ -467,15 +439,13 @@ private:
 
   void collect() {
     Module &m = *entry.getParent();
-    SmallPtrSet<const GlobalVariable *, 8> named;
     DenseMap<Function *, SmallPtrSet<Function *, 8>> callers;
     DenseMap<Function *, SmallSetVector<Function *, 8>> callees;
     for (Function &f : m)
       for (Instruction &i : instructions(f))
         if (auto *call = dyn_cast<CallBase>(&i)) {
-          if (call->isInlineAsm())
-            named.insert_range(ir::asmMutableGlobals(*call));
-          else if (Function *callee = ir::calledFunction(*call)) {
+          Function *callee = call->isInlineAsm() ? nullptr : ir::calledFunction(*call);
+          if (callee) {
             callers[callee].insert(&f);
             callees[&f].insert(callee);
           }
@@ -495,31 +465,27 @@ private:
     for (Function *f : reverse(calls))
       for (BasicBlock *block : ReversePostOrderTraversal<Function *>(f))
         order[block] = order.size();
-    for (const auto &fragment : m.getModuleInlineAsm()) {
-      SmallVector<StringRef, 8> names;
-      ir::asmNames(fragment.Asm, names);
-      for (StringRef name : names)
-        if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(m, name)))
-          named.insert(g);
-    }
-    for (GlobalVariable &g : m.globals())
-      if (!named.contains(&g) && privateScalar(g)) {
-        // Only a scalar that changes needs a value at each point.
-        if (any_of(g.users(), IsaPred<StoreInst>)) {
-          index[&g] = scalars.size();
-          scalars.push_back(&g);
-        } else
-          fixed.insert(&g);
+    cells = privateCells(m);
+    for (Cell &cell : cells) {
+      // Only a scalar that changes needs a value at each point.
+      if (cell.stores.empty()) {
+        for (LoadInst *load : cell.loads)
+          fixed[load] = &cell;
+        continue;
       }
+      for (LoadInst *load : cell.loads)
+        index[load] = scalars.size();
+      for (StoreInst *store : cell.stores)
+        index[store] = scalars.size();
+      scalars.push_back(&cell);
+    }
     for (Function &f : m)
       writes[&f].resize(scalars.size()), uses[&f].resize(scalars.size());
-    for (unsigned n = 0; n < scalars.size(); ++n)
-      for (User *user : scalars[n]->users()) {
-        Function *f = cast<Instruction>(user)->getFunction();
-        uses[f].set(n);
-        if (isa<StoreInst>(user))
-          writes[f].set(n);
-      }
+    for (auto [access, n] : index) {
+      uses[access->getFunction()].set(n);
+      if (isa<StoreInst>(access))
+        writes[access->getFunction()].set(n);
+    }
     // What a function touches includes what its callees do.
     for (auto *touched : {&writes, &uses}) {
       SmallVector<Function *> changed;
@@ -605,16 +571,14 @@ private:
         if (auto *c = dyn_cast<ConstantInt>(v); c && !is_contained(constants, c->getValue()))
           constants.push_back(c->getValue());
       };
-      GlobalVariable *g = scalars[*key];
-      add(g->getInitializer());
-      for (User *user : g->users())
-        if (auto *store = dyn_cast<StoreInst>(user))
-          add(store->getValueOperand());
-        else
-          for (User *test : user->users())
-            if (isa<ICmpInst, SwitchInst>(test))
-              for (Value *operand : test->operands())
-                add(operand);
+      add(scalars[*key]->initial);
+      for (StoreInst *store : scalars[*key]->stores)
+        add(store->getValueOperand());
+      for (LoadInst *load : scalars[*key]->loads)
+        for (User *test : load->users())
+          if (isa<ICmpInst, SwitchInst>(test))
+            for (Value *operand : test->operands())
+              add(operand);
     }
     contexts.clear();
     inputs = Points();
@@ -622,7 +586,7 @@ private:
     pending.clear();
     reached.clear();
     Ranges first = Ranges::build(scalars.size(),
-                                 [&](unsigned i) { return valueOf(scalars[i]->getInitializer()); });
+                                 [&](unsigned i) { return valueOf(scalars[i]->initial); });
     // The arguments are the caller's, whatever main's own calls pass.
     Context &context = contexts[{&entry, part(first)}];
     context.function = &entry;
@@ -746,7 +710,7 @@ private:
         if (!v || !seen.insert(v).second)
           continue;
         if (auto *load = dyn_cast<LoadInst>(v)) {
-          auto it = index.find(dyn_cast<GlobalVariable>(load->getPointerOperand()));
+          auto it = index.find(load);
           if (it != index.end())
             out.insert(it->second);
         } else if (auto *arg = dyn_cast<Argument>(v)) {
@@ -789,7 +753,7 @@ private:
       it->second = &points.list.back();
     } else {
       Point &point = *it->second;
-      changed |= merge<GlobalVariable>(point.state.scalars, state.scalars, scalars);
+      changed |= merge<Cell>(point.state.scalars, state.scalars, scalars);
       changed |= merge<Value>(point.state.registers, state.registers, held[context.function]);
     }
     grew |= changed;
@@ -950,7 +914,7 @@ private:
         context.returns.try_emplace(part(state.scalars), Return{state.scalars, value});
     if (!changed) {
       Return &end = it->second;
-      changed |= merge<GlobalVariable>(end.scalars, state.scalars, scalars);
+      changed |= merge<Cell>(end.scalars, state.scalars, scalars);
       changed |= join(end.value, value, *context.function);
     }
     grew |= changed;
@@ -1010,8 +974,7 @@ private:
           return false;
     for (Instruction &i : make_range(start->getIterator(), block->end())) {
       if (auto *store = dyn_cast<StoreInst>(&i)) {
-        if (auto it = index.find(dyn_cast<GlobalVariable>(store->getPointerOperand()));
-            it != index.end()) {
+        if (auto it = index.find(store); it != index.end()) {
           for (auto &held : current)
             erase(held.second, it->second);
           state.scalars.set(it->second, get(store->getValueOperand(), state));
@@ -1134,9 +1097,10 @@ private:
     while (!work.empty()) {
       Value *v = work.pop_back_val();
       if (auto *load = dyn_cast<LoadInst>(v)) {
-        auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-        if (fixed.contains(g) || index.contains(g))
-          deciding.insert(g);
+        if (Cell *cell = fixed.lookup(load))
+          deciding.insert(cell);
+        else if (auto it = index.find(load); it != index.end())
+          deciding.insert(scalars[it->second]);
       } else if (isa<CmpInst, CastInst>(v))
         work.append(cast<User>(v)->op_begin(), cast<User>(v)->op_end());
     }
@@ -1151,10 +1115,9 @@ private:
     if (!i.getType()->isIntegerTy())
       return full(i.getType());
     if (auto *load = dyn_cast<LoadInst>(&i)) {
-      auto *g = dyn_cast<GlobalVariable>(load->getPointerOperand());
-      if (fixed.contains(g))
-        return valueOf(g->getInitializer());
-      auto it = index.find(g);
+      if (const Cell *cell = fixed.lookup(load))
+        return valueOf(cell->initial);
+      auto it = index.find(load);
       if (it == index.end())
         return full(i.getType());
       current[&i].push_back(it->second);
@@ -1172,14 +1135,15 @@ private:
   Function &entry;
   bool pragmaBounds;
   std::vector<const Instruction *> &unknownTargets;
-  std::vector<GlobalVariable *> scalars;
-  DenseMap<const GlobalVariable *, unsigned> index;
-  SmallPtrSet<const GlobalVariable *, 16> fixed; // never written
+  std::vector<Cell> cells;
+  std::vector<Cell *> scalars;                   // the cells that change
+  DenseMap<const Instruction *, unsigned> index; // by their loads and stores
+  DenseMap<const LoadInst *, Cell *> fixed;      // the cell read, never written
   Ranges top; // all scalars unknown, shared by projected callee inputs
   DenseMap<const Function *, BitVector> writes, uses;
   DenseMap<const Value *, unsigned> slots; // of the registers a state holds
   DenseMap<Value *, ConstantRange> everywhere;
-  DenseMap<const Value *, SmallVector<APInt, 0>> thresholdsOf;
+  DenseMap<const void *, SmallVector<APInt, 0>> thresholdsOf;
   DenseMap<const Function *, SmallVector<Value *>> held; // by slot
   DenseMap<const Function *, Ranges> frames;
   const Ranges none;
@@ -1195,7 +1159,7 @@ private:
   DenseMap<CallBase *, SmallSetVector<unsigned, 4>> guards;
   BitVector tried;
   bool cut = false;                             // some branch lost a successor
-  SmallSetVector<GlobalVariable *, 4> deciding; // the scalars compared there
+  SmallSetVector<Cell *, 4> deciding;           // the scalars compared there
 
   // Of the walk in hand.
   std::optional<unsigned> key; // the scalar that keeps states apart
