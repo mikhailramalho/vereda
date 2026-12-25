@@ -381,8 +381,10 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
   for (bool changed = true; changed;) {
     changed = false;
     for (PHINode &phi : l->getHeader()->phis()) {
+      if (!phi.getType()->isIntegerTy() || found.contains(&phi))
+        continue;
       auto *u = dyn_cast<SCEVUnknown>(se.getSCEV(&phi));
-      if (!phi.getType()->isIntegerTy() || !u || u->getValue() != &phi || found.contains(&phi))
+      if (!u || u->getValue() != &phi)
         continue;
       Value *back = phi.getIncomingValueForBlock(l->getLoopLatch());
       while (auto *exitPhi = dyn_cast<PHINode>(back)) {
@@ -406,6 +408,18 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
     }
   }
   return found;
+}
+
+const SCEV *Loops::evolution(const Loop *l, Value *v) {
+  if (!se.isSCEVable(v->getType()))
+    return nullptr;
+  // A completed subloop can hide an outer update from ScalarEvolution.
+  // Use the same corrections for full exits and projected register facts.
+  auto [it, fresh] = corrections.try_emplace(l);
+  if (fresh)
+    it->second = recurrences(se, l);
+  const SCEV *e = se.getSCEV(v);
+  return it->second.empty() ? e : SCEVParameterRewriter::rewrite(e, se, it->second);
 }
 
 std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
@@ -438,7 +452,6 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
         return std::nullopt;
       width = std::max(width, phi.getType()->getIntegerBitWidth());
     }
-    sum.recurrences = recurrences(se, l);
     sum.trips = se.getConstant(APInt::getOneBitSet(std::max(2u, width + 1), width));
     sum.exit = nullptr;
     sum.nestedCallees = std::move(body.nested);
@@ -605,7 +618,6 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   }
   if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != test; }))
     return std::nullopt;
-  sum.recurrences = recurrences(se, l);
   // Only skip the representative walk when no instruction can observe
   // intermediate states. Require a finite exact count for every subloop.
   if (auto *n = dyn_cast<SCEVConstant>(sum.trips);
@@ -650,7 +662,7 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   };
   for (PHINode &phi : header->phis()) {
     if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi)) ||
-        sum.recurrences.contains(&phi))
+        !isa<SCEVUnknown>(evolution(l, &phi)))
       continue;
     // Both reductions bind the accumulator as a bit-vector. An i1 PHI
     // is a Boolean in the encoder, including when it guards its own update.

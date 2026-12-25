@@ -73,9 +73,6 @@ struct Summary {
   llvm::APInt low, high;
   // Exact final state for a pure loop with a constant transition count.
   llvm::ValueToSCEVMapTy finalValues;
-  // AddRecs of this loop for header phis whose update crosses a completed
-  // inner loop, which SCEV leaves unknown.
-  llvm::ValueToSCEVMapTy recurrences;
 };
 
 class Loops {
@@ -83,6 +80,9 @@ public:
   Loops(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
         const llvm::TargetLibraryInfoImpl &tlii, Counted counted, bool threads);
   llvm::ScalarEvolution &scev() { return se; }
+  // State as a function of the iteration, also available when the
+  // control or memory effects prevent a complete loop summary.
+  const llvm::SCEV *evolution(const llvm::Loop *l, llvm::Value *v);
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
 
@@ -122,6 +122,7 @@ private:
   Counted counted;
   bool threads; // the program creates threads: no summaries
   llvm::DenseMap<const llvm::Loop *, std::optional<Summary>> cache;
+  llvm::DenseMap<const llvm::Loop *, llvm::ValueToSCEVMapTy> corrections;
 };
 
 // The address as SCEV gives it, with each extension of a recurrence that does

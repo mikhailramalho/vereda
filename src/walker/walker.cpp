@@ -8795,6 +8795,106 @@ private:
     };
   }
 
+  // Project the same recurrence proposals as a complete summary onto
+  // register updates independent of the rest of the loop. Prove the
+  // projection on the original SSA, even when memory, calls or other
+  // registers prevent summarising one iteration. The index is modular:
+  // checking k + 1 also checks the wrap to zero. No trip bound is assumed.
+  void projectRegisters(Frame &frame, FunctionInfo &fi, Loop *l, ArrayRef<Arrival> entries,
+                        SmallVectorImpl<Term> &pre) {
+    BasicBlock *header = l->getHeader(), *latch = l->getLoopLatch();
+    if (!latch || !l->getLoopPreheader())
+      return;
+    unsigned bits = 0;
+    for (PHINode &phi : header->phis())
+      if (phi.getType()->isIntegerTy())
+        bits = std::max(bits, phi.getType()->getIntegerBitWidth());
+    if (bits < 2)
+      return;
+    auto &loops = loopsFor(fi, *header->getParent());
+    auto &se = loops.scev();
+    auto saved = std::move(inputs);
+    auto bindings = enc.markBindings();
+    auto facts = std::exchange(enc.facts, encode::Encoder::Facts{});
+    auto restore = scope_exit([&] {
+      inputs = std::move(saved);
+      enc.restoreBindings(bindings);
+      enc.facts = std::move(facts);
+    });
+    bindInputs(fi, l, se);
+    SmallVector<Term, 2> next(pre.size());
+    SmallVector<Term, 2> projected(pre.begin(), pre.end());
+    Term k;
+    Term always = t.boolean(true);
+    auto equal = [&](Term a, Term b) {
+      return a && b && (a == b || t.transitionEquality(always, a, b));
+    };
+    for (auto [i, phi] : llvm::enumerate(header->phis())) {
+      if (!phi.getType()->isIntegerTy() || phi.getType()->isIntegerTy(1))
+        continue;
+      auto *rec = dyn_cast_if_present<SCEVAddRecExpr>(loops.evolution(l, &phi));
+      if (!rec || rec->getLoop() != l)
+        continue;
+      Term start = evaluate(frame, fi, rec, l, t.bv(0, bits));
+      if (!start || !all_of(entries, [&](const Arrival &a) {
+            return equal(start, a.phiValues[i]);
+          }))
+        continue;
+      if (!k)
+        k = enc.fresh(IntegerType::get(header->getContext(), bits), "pre.visit");
+      Term current = evaluate(frame, fi, rec, l, k);
+      Term after = evaluate(frame, fi, rec, l, t.add(k, t.bv(1, bits)));
+      if (!current || !after)
+        continue;
+      projected[i] = current;
+      next[i] = after;
+    }
+    if (!k)
+      return;
+
+    // Only use values encoded for this visit. In particular, an old
+    // binding for a load or a nested PHI cannot justify an update.
+    SmallPtrSet<Value *, 16> available;
+    for (auto [i, phi] : llvm::enumerate(header->phis())) {
+      enc.bind(&phi, projected[i]);
+      available.insert(&phi);
+    }
+    auto known = [&](Value *v) {
+      return available.contains(v) || isa<ConstantInt>(v) ||
+             (l->isLoopInvariant(v) && isa<Instruction, Argument>(v) && enc.bound(v));
+    };
+    SmallPtrSet<Instruction *, 16> needed;
+    SmallVector<Value *> pending;
+    for (auto [i, phi] : llvm::enumerate(header->phis()))
+      if (next[i])
+        pending.push_back(phi.getIncomingValueForBlock(latch));
+    while (!pending.empty()) {
+      Value *v = pending.pop_back_val();
+      if (known(v))
+        continue;
+      auto *inst = dyn_cast<Instruction>(v);
+      if (!inst || !l->contains(inst) || isa<PHINode>(inst) ||
+          !ir::integerSSAOperands(*inst) || !ir::totalIntegerOpcode(*inst))
+        return;
+      if (needed.insert(inst).second)
+        pending.append(inst->op_begin(), inst->op_end());
+    }
+    for (BasicBlock *bb : fi.regionBlocks.find(l)->second)
+      for (Instruction &inst : *bb)
+        if (needed.contains(&inst) && all_of(inst.operands(), known)) {
+          enc.encode(inst);
+          available.insert(&inst);
+        }
+    for (auto [i, phi] : llvm::enumerate(header->phis())) {
+      if (!next[i])
+        continue;
+      Value *v = phi.getIncomingValueForBlock(latch);
+      if (!known(v) || !equal(enc.value(v), next[i]))
+        return;
+    }
+    pre.assign(projected.begin(), projected.end());
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start, bool firstOnly = false) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
@@ -8811,6 +8911,7 @@ private:
       mem.setContext(guard);
       auto snapshot = st;
       auto pre = headerState(fi, l, st);
+      projectRegisters(frame, fi, l, arrivals, pre);
       // The arbitrary header assumes every active candidate below. For a
       // pointer-set hypothesis, enumerate its values with fresh choices
       // instead of selecting arbitrary bytes at a symbolic pointer and
@@ -11531,17 +11632,13 @@ private:
       partial = enc.fresh(sum.bounded->getType(), "bounded.partial");
       folded = enc.fresh(sum.bounded->getType(), "bounded.exit");
     }
-    ValueToSCEVMapTy recurrences = sum.recurrences; // the rewriter takes it mutable
     auto at = [&](Value *v, const Term &n) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if ((fold && v == sum.fold) || (bounded && v == sum.bounded))
         return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
-      return se.isSCEVable(v->getType())
-                 ? evaluate(frame, fi,
-                            SCEVParameterRewriter::rewrite(se.getSCEV(v), se, recurrences),
-                            l, n)
-                 : Term();
+      const SCEV *e = loops.evolution(l, v);
+      return e ? evaluate(frame, fi, e, l, n) : Term();
     };
     for (PHINode &phi : header->phis()) {
       if (walk && !domain)
