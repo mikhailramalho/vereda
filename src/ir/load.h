@@ -97,6 +97,13 @@ void pruneOverflowSuffix(llvm::Function &entry);
 // Under unreach-call, share identical register-only integer calls in a block.
 llvm::Error separateInductionCalls(llvm::Function &entry, bool unreachCall);
 
+// This appending list retains definitions for the compiler. Neither a
+// linker retention list nor a list with users is private metadata.
+inline bool compilerRetentionList(const llvm::GlobalVariable &g) {
+  return g.getName() == "llvm.compiler.used" && g.hasAppendingLinkage() &&
+         g.getSection() == "llvm.metadata" && g.use_empty();
+}
+
 // Whether the loader runs code g names, outside the entry's calls: a
 // constructor or destructor list, a global placed in one of their sections,
 // or an ifunc, whose resolver runs.

@@ -227,6 +227,23 @@ public:
     prefixCursor = m.pos;
     --logDepth;
   }
+  // Visits the bindings made since the outermost mark, latest first: the
+  // value bound, the term it replaced (null if none), and how many of the
+  // marks were set before it.
+  void visitBindings(
+      llvm::function_ref<void(const llvm::Value *, const Term &, size_t)> visit) const {
+    size_t prefix = checkpointActive ? prefixCursor : undoLog.size();
+    size_t depth = logDepth;
+    for (size_t i = prefix + suffixLog.size(); depth && i-- > 0;) {
+      auto start = [&](const BindingPosition &m) { return m.inSuffix ? prefix + m.pos : m.pos; };
+      while (depth && start(bindingPositions[depth - 1]) > i)
+        --depth;
+      if (depth) {
+        const auto &[v, old] = i < prefix ? undoLog[i] : suffixLog[i - prefix];
+        visit(v, old, depth);
+      }
+    }
+  }
   CheckpointMark markCheckpoint() {
     assert(!checkpointActive);
     checkpointActive = true;
@@ -346,8 +363,10 @@ private:
   // bit-vector encoding; and such a float back as a value of type ty.
   camada::SMTExprRef bvFloat(Term x, llvm::Type *ty);
   Term fromBVFloat(const camada::SMTExprRef &f, llvm::Type *ty);
-  Term fp80ToIEEE79(Term bv80);
-  Term ieee79ToFP80(Term bv79);
+  // x86_fp80 bits without the explicit integer bit, and back; bits of any
+  // other type unchanged.
+  Term toIEEELayout(Term b, llvm::Type *ty);
+  Term fromIEEELayout(Term b, llvm::Type *ty);
   bool native() const { return fpEncoding == camada::FPEncoding::Native; }
   // Bitwuzla's native FP theory supports only IEEE interchange formats
   // (half, float, double, fp128); x86_fp80 and bfloat always use camada's

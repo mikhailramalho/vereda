@@ -1,6 +1,7 @@
 #include "analysis/thread_invariant.h"
 #include "analysis/andersen.h"
 #include "analysis/numerical.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 #include "llvm/ADT/DenseMap.h"
@@ -470,7 +471,7 @@ struct Proof {
             ConstantFoldInstOperands(i, operands, i->getModule()->getDataLayout())));
       if (!i->getOperand(0)->getType()->isIntegerTy()) {
         auto a = get(i->getOperand(0));
-        if (a.range && isa<PtrToIntInst>(i))
+        if (a.range && ir::addressOperand(i))
           return advance(a.range->zextOrTrunc(i->getType()->getIntegerBitWidth()));
         auto *cmp = dyn_cast<ICmpInst>(i);
         auto b = cmp ? get(cmp->getOperand(1)) : Fact{};
@@ -548,13 +549,13 @@ struct Proof {
     if ((name == "reach_error" && !(race && !fn->isDeclaration())) ||
         name == "__vereda_error_label")
       return false;
-    if (race && fn->isDeclaration() && name == "__assert_fail")
+    if (race && fn->isDeclaration() && isAssertFail(name, call->arg_size()))
       return true;
     bool library = fn->isDeclaration() || fn->getMetadata("vereda.linked.model");
     if (library && name.starts_with("__VERIFIER_nondet_") && call->arg_empty())
       return advance();
     // The process ends: no thread takes another step.
-    if (library && (name == "abort" || name == "exit" || name == "_Exit"))
+    if (library && ir::endsProcess(name))
       return true;
     // The thread ends as if its start function returned.
     if (library && name == "pthread_exit" && c.atomic != id) {

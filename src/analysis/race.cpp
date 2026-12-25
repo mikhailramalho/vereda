@@ -3,6 +3,7 @@
 #include "analysis/race.h"
 #include "analysis/andersen.h"
 #include "analysis/index_range.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 
@@ -64,6 +65,110 @@ bool disjoint(uint64_t begin, uint64_t end, uint64_t stride, const Access &a) {
   uint64_t gap = ((a.begin % stride) + stride - begin % stride) % stride;
   uint64_t width = end - begin, other = a.end - a.begin;
   return gap && gap >= width && stride - gap >= other;
+}
+
+// Follow an SSA pointer through joins, direct calls and returns. A TLS
+// address may be used for memory access in this thread. A number carried
+// in a pointer may cross a spawn but must never become an address.
+enum class PointerFlow { Local, Number };
+
+const Function *workerAt(const CallInst &c) {
+  const Function *f = ir::calledFunction(c);
+  if (!f || !f->isDeclaration() || f->getName() != "pthread_create" || c.arg_size() != 4)
+    return nullptr;
+  return dyn_cast<Function>(c.getArgOperand(2));
+}
+
+bool confined(const Function &entry, const Value *root, PointerFlow flow,
+              SmallPtrSetImpl<const Value *> &proved) {
+  SmallPtrSet<const Value *, 16> seen;
+  SmallVector<const Value *, 16> work;
+  auto push = [&](const Value *v) {
+    // Null has no address to follow and may be shared by unrelated uses.
+    if (!isa<ConstantPointerNull>(v) && !proved.contains(v) && seen.insert(v).second)
+      work.push_back(v);
+  };
+  push(root);
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!v->getType()->isPointerTy())
+      return false;
+    // Every source of a numeric handle must itself be a number. For
+    // TLS we start at the object and check only its uses: record checks
+    // every other possible target of a merged pointer independently.
+    if (auto *arg = dyn_cast<Argument>(v)) {
+      const Function *f = arg->getParent();
+      if (arg->hasByValAttr() || f == &entry || f->use_empty())
+        return false;
+      for (const Use &u : f->uses()) {
+        auto *c = dyn_cast<CallInst>(u.getUser());
+        if (!c)
+          return false;
+        if (c->isCallee(&u) && arg->getArgNo() < c->arg_size()) {
+          if (flow == PointerFlow::Number)
+            push(c->getArgOperand(arg->getArgNo()));
+        } else if (flow == PointerFlow::Number && workerAt(*c) == f &&
+                   &u == &c->getArgOperandUse(2) && f->arg_size() == 1) {
+          push(c->getArgOperand(3));
+        } else
+          return false;
+      }
+    } else if (flow == PointerFlow::Number) {
+      if (auto *phi = dyn_cast<PHINode>(v)) {
+        for (Value *in : phi->incoming_values())
+          push(in);
+      } else if (auto *sel = dyn_cast<SelectInst>(v)) {
+        push(sel->getTrueValue());
+        push(sel->getFalseValue());
+      } else if (auto *c = dyn_cast<CallInst>(v)) {
+        const Function *f = ir::calledFunction(*c);
+        if (!f || ir::hasLibrarySemantics(*f) || !f->getReturnType()->isPointerTy())
+          return false;
+        for (const BasicBlock &bb : *f)
+          if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+            push(ret->getReturnValue());
+      } else if (Operator::getOpcode(v) != Instruction::IntToPtr)
+        return false;
+    }
+    for (const Use &u : v->uses()) {
+      const User *user = u.getUser();
+      if (isa<PHINode, SelectInst>(user) || (flow == PointerFlow::Local && isa<GEPOperator>(user))) {
+        push(user);
+      } else if (auto *c = dyn_cast<CallInst>(user)) {
+        if (!c->isArgOperand(&u))
+          return false;
+        unsigned i = c->getArgOperandNo(&u);
+        if (c->isByValArgument(i))
+          return false;
+        const Function *f = ir::calledFunction(*c);
+        if (flow == PointerFlow::Number && i == 3 && f && f->isDeclaration()) {
+          f = workerAt(*c);
+          i = 0;
+        }
+        if (!f || ir::hasLibrarySemantics(*f) || i >= f->arg_size())
+          return false;
+        push(f->getArg(i));
+      } else if (auto *ret = dyn_cast<ReturnInst>(user)) {
+        const Function *f = ret->getFunction();
+        if (f == &entry || f->use_empty())
+          return false;
+        for (const Use &caller : f->uses()) {
+          auto *c = dyn_cast<CallInst>(caller.getUser());
+          if (!c || !c->isCallee(&caller))
+            return false;
+          push(c);
+        }
+      } else if (flow == PointerFlow::Number) {
+        if (!ir::addressOperand(user))
+          return false;
+      } else if (!isa<LoadInst>(user) &&
+                 !(isa<StoreInst>(user) && u.getOperandNo() == StoreInst::getPointerOperandIndex()) &&
+                 !(isa<AtomicRMWInst, AtomicCmpXchgInst>(user) && u.getOperandNo() == 0))
+        return false;
+    }
+  }
+  proved.insert(seen.begin(), seen.end());
+  return true;
 }
 
 class Proof {
@@ -255,108 +360,7 @@ class Proof {
     return true;
   }
 
-  // Follow an SSA pointer through joins, direct calls and returns. A TLS
-  // address may be used for memory access in this thread. A number carried
-  // in a pointer may cross a spawn but must never become an address.
-  enum class Flow { Local, Number };
   SmallPtrSet<const Value *, 16> confinedAddresses, numericPointers;
-
-  static const Function *workerAt(const CallInst &c) {
-    const Function *f = ir::calledFunction(c);
-    if (!f || !f->isDeclaration() || f->getName() != "pthread_create" || c.arg_size() != 4)
-      return nullptr;
-    return dyn_cast<Function>(c.getArgOperand(2));
-  }
-
-  bool confined(const Value *root, Flow flow) {
-    auto &proved = flow == Flow::Local ? confinedAddresses : numericPointers;
-    SmallPtrSet<const Value *, 16> seen;
-    SmallVector<const Value *, 16> work;
-    auto push = [&](const Value *v) {
-      // Null has no address to follow and may be shared by unrelated uses.
-      if (!isa<ConstantPointerNull>(v) && !proved.contains(v) && seen.insert(v).second)
-        work.push_back(v);
-    };
-    push(root);
-    while (!work.empty()) {
-      const Value *v = work.pop_back_val();
-      if (!v->getType()->isPointerTy())
-        return false;
-      // Every source of a numeric handle must itself be a number. For
-      // TLS we start at the object and check only its uses: record checks
-      // every other possible target of a merged pointer independently.
-      if (auto *arg = dyn_cast<Argument>(v)) {
-        const Function *f = arg->getParent();
-        if (f == &entry || f->use_empty())
-          return false;
-        for (const Use &u : f->uses()) {
-          auto *c = dyn_cast<CallInst>(u.getUser());
-          if (!c)
-            return false;
-          if (c->isCallee(&u) && arg->getArgNo() < c->arg_size()) {
-            if (flow == Flow::Number)
-              push(c->getArgOperand(arg->getArgNo()));
-          } else if (flow == Flow::Number && workerAt(*c) == f &&
-                     &u == &c->getArgOperandUse(2) && f->arg_size() == 1) {
-            push(c->getArgOperand(3));
-          } else
-            return false;
-        }
-      } else if (flow == Flow::Number) {
-        if (auto *phi = dyn_cast<PHINode>(v)) {
-          for (Value *in : phi->incoming_values())
-            push(in);
-        } else if (auto *sel = dyn_cast<SelectInst>(v)) {
-          push(sel->getTrueValue());
-          push(sel->getFalseValue());
-        } else if (auto *c = dyn_cast<CallInst>(v)) {
-          const Function *f = ir::calledFunction(*c);
-          if (!f || ir::hasLibrarySemantics(*f) || !f->getReturnType()->isPointerTy())
-            return false;
-          for (const BasicBlock &bb : *f)
-            if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
-              push(ret->getReturnValue());
-        } else if (Operator::getOpcode(v) != Instruction::IntToPtr)
-          return false;
-      }
-      for (const Use &u : v->uses()) {
-        const User *user = u.getUser();
-        if (isa<PHINode, SelectInst>(user) || (flow == Flow::Local && isa<GEPOperator>(user))) {
-          push(user);
-        } else if (auto *c = dyn_cast<CallInst>(user)) {
-          if (!c->isArgOperand(&u))
-            return false;
-          unsigned i = c->getArgOperandNo(&u);
-          const Function *f = ir::calledFunction(*c);
-          if (flow == Flow::Number && i == 3 && f && f->isDeclaration()) {
-            f = workerAt(*c);
-            i = 0;
-          }
-          if (!f || ir::hasLibrarySemantics(*f) || i >= f->arg_size())
-            return false;
-          push(f->getArg(i));
-        } else if (auto *ret = dyn_cast<ReturnInst>(user)) {
-          const Function *f = ret->getFunction();
-          if (f == &entry || f->use_empty())
-            return false;
-          for (const Use &caller : f->uses()) {
-            auto *c = dyn_cast<CallInst>(caller.getUser());
-            if (!c || !c->isCallee(&caller))
-              return false;
-            push(c);
-          }
-        } else if (flow == Flow::Number) {
-          if (!isa<PtrToIntInst>(user))
-            return false;
-        } else if (!isa<LoadInst>(user) &&
-                   !(isa<StoreInst>(user) && u.getOperandNo() == StoreInst::getPointerOperandIndex()) &&
-                   !(isa<AtomicRMWInst, AtomicCmpXchgInst>(user) && u.getOperandNo() == 0))
-          return false;
-      }
-    }
-    proved.insert(seen.begin(), seen.end());
-    return true;
-  }
 
   // Record an access to every object ptr may point to. When ptr has a single
   // known base object at a constant in-bounds offset, keep the exact byte
@@ -382,7 +386,8 @@ class Proof {
     auto &known = places(ptr);
     for (const Value *obj : res.objects) {
       if (auto *g = dyn_cast<GlobalVariable>(obj); g && g->isThreadLocal()) {
-        if (!g->hasInitializer() || g->isExternallyInitialized() || !confined(g, Flow::Local))
+        if (!g->hasInitializer() || g->isExternallyInitialized() ||
+            !confined(entry, g, PointerFlow::Local, confinedAddresses))
           return false;
         continue;
       }
@@ -562,9 +567,9 @@ class Proof {
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
-                      name.starts_with("pthread_cond_") || name == "malloc" || name == "calloc" ||
-                      name == "aligned_alloc" || name == "valloc" || name == "free" ||
-                      name == "sleep" || name == "usleep" || name == "sched_yield")))
+                      name.starts_with("pthread_cond_") || ir::returnsFreshBlock(name) ||
+                      name == "free" || name == "sleep" || name == "usleep" ||
+                      name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
@@ -694,7 +699,7 @@ class Proof {
     }
     if (name == "pthread_exit")
       return !state.depth;
-    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc") {
+    if (ir::returnsFreshBlock(name)) {
       allocators[&c].insert(spawn);
       return c.getType()->isPointerTy();
     }
@@ -712,8 +717,8 @@ class Proof {
     // An arbitrary pointer has no complete targets, so its use still refuses.
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
             (!c.getType()->isPointerTy() || name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
-           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
-                                    "__assert_fail", "exit", "_exit", "sleep", "usleep",
+           ir::endsProcess(name) || isAssertFail(name, c.arg_size()) ||
+           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
                                     "sched_yield"},
                                    name);
   }
@@ -767,10 +772,11 @@ class Proof {
           if (!call(*c, spawn, outer, state))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<IntToPtrInst>(&i)) {
-          if (!confined(cast, Flow::Number))
+          if (!collectNumericPointers(entry, cast, numericPointers))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
-          if (!confined(cast->getPointerOperand(), Flow::Number))
+          // A ptrtoaddr exposes no provenance, and an inttoptr is audited above.
+          if (!collectNumericPointers(entry, cast->getPointerOperand(), numericPointers))
             return std::nullopt;
         } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
           return std::nullopt;
@@ -965,6 +971,11 @@ public:
   }
 };
 } // namespace
+
+bool collectNumericPointers(const Function &entry, const Value *root,
+                            SmallPtrSetImpl<const Value *> &proved) {
+  return confined(entry, root, PointerFlow::Number, proved);
+}
 
 bool provesRaceFreedom(Function &entry) { return Proof(entry).run(); }
 } // namespace vereda::analysis

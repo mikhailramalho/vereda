@@ -1,5 +1,5 @@
-// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3
-// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3
+// RUN: -m32 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3 --no-scalar-reachability
+// RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --simple-path --max-k-step 3 --no-scalar-reachability
 // EXPECT: Proved by k-induction at bound 2
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 

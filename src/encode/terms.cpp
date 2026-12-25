@@ -12,6 +12,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 
 using llvm::APInt;
+using llvm::KnownBits;
 
 namespace vereda::encode {
 
@@ -553,7 +554,7 @@ void Terms::releaseWalkTables() {
   decltype(bounds)().swap(bounds);
   decltype(ranges)().swap(ranges);
   decltype(sranges)().swap(sranges);
-  decltype(zeroBits)().swap(zeroBits);
+  decltype(bitFacts)().swap(bitFacts);
   decltype(freeOf)().swap(freeOf);
   freeOfEntries = 0;
   decltype(polynomialVariables)().swap(polynomialVariables);
@@ -1241,7 +1242,7 @@ Ref Terms::make(Node n) {
 }
 
 Ref Terms::makeNew(Node n, uint32_t h) {
-  n.hasProduct = -1; // A rebuild may have replaced an operand.
+  n.products = -1; // A rebuild may have replaced an operand.
   Ref r;
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
@@ -1884,28 +1885,13 @@ bool Terms::sumChoice(const Ref &e, Ref &c, Ref &x, Ref &y, unsigned depth) {
   return false;
 }
 
-unsigned Terms::unsignedBits(const Ref &root) {
-  Ref e = root;
-  for (;;) {
-    if (const APInt *c = constant(e))
-      return c->getActiveBits();
-    const Node *n = node(e);
-    if (n && n->op == Op::ZExt) {
-      e = n->a;
-      continue;
-    }
-    if (n && n->op == Op::Concat)
-      if (const APInt *hi = constant(n->a)) {
-        if (!hi->isZero())
-          return n->b.width() + hi->getActiveBits();
-        e = n->b;
-        continue;
-      }
-    // Peel structural zero high bits before populating the range cache.
-    if (auto r = range(e))
-      return std::bit_width(r->hi);
-    return e.width();
-  }
+unsigned Terms::unsignedBits(const Ref &e) {
+  if (const APInt *c = constant(e))
+    return c->getActiveBits();
+  unsigned bits = knownBits(e).countMaxActiveBits();
+  if (auto r = range(e))
+    bits = std::min(bits, unsigned(std::bit_width(r->hi)));
+  return bits;
 }
 
 // Arithmetic in Z/(2^w). A monomial is a sorted multiset of atom identities.
@@ -1938,14 +1924,26 @@ struct Terms::Polynomials {
     return result;
   }
 
-  static std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
+  // Only the Boolean indicators of choices are idempotent. Even when
+  // an ordinary bit-vector occurs twice, its square must stay intact.
+  llvm::SmallDenseSet<uintptr_t, 4> indicators;
+
+  std::optional<Polynomial> combine(const Polynomial &a, const Polynomial &b, Op op) {
     Polynomial result;
     if (op == Op::Mul) {
       for (const auto &[i, x] : a)
         for (const auto &[j, y] : b) {
           if (i.size() + j.size() > MaxDegree)
             return std::nullopt;
-          accumulate(result, times(i, j), x * y);
+          Monomial m = times(i, j);
+          if (!indicators.empty()) {
+            size_t kept = 0;
+            for (uintptr_t atom : m)
+              if (!kept || atom != m[kept - 1] || !indicators.contains(atom))
+                m[kept++] = atom;
+            m.resize(kept);
+          }
+          accumulate(result, m, x * y);
           if (result.size() > MaxTerms)
             return std::nullopt;
         }
@@ -2022,6 +2020,15 @@ struct Terms::Polynomials {
         if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
           left = n->a;
           right = n->b;
+        } else if (n->op == Op::BVNot &&
+                   (kind == Walk::Product || (kind == Walk::Collect && guard))) {
+          // In the original width, ~x is exactly -1 - x.
+          left = n->a;
+          if (kind == Walk::Collect) {
+            right = left;
+            left = t.bv(APInt::getAllOnes(w));
+            n = &scale.emplace(Op::Sub, left, right);
+          }
         } else if (n->op == Op::Ite && (kind != Walk::Collect || guard)) {
           left = n->b;
           if (kind != Walk::Frame)
@@ -2056,21 +2063,27 @@ struct Terms::Polynomials {
 
   // Look through arbitrary sums, choices and constant scales. Cache both
   // answers independently of path facts and of the marked array variables.
-  bool hasProduct(Ref root) {
+  // Symbolic is a product of two non-constant factors. Any also counts
+  // constant scales, the products polynomialCondition looks for.
+  enum Products : int8_t { Symbolic = 1, Any = 2 };
+  int8_t products(Ref root) {
     auto known = [&](Ref x) {
       const Node *n = t.node(x);
-      return !n || n->hasProduct >= 0;
+      return !n || n->products >= 0;
     };
-    auto product = [&](Ref x) {
+    auto below = [&](Ref x) -> int8_t {
       const Node *n = t.node(x);
-      return n && n->hasProduct == 1;
+      return n ? n->products : 0;
     };
     walk(root, {}, Walk::Product, known, [&](Ref, const Node *n, Ref a, Ref b) {
-      n->hasProduct = (n->op == Op::Mul && !t.constant(a) && !t.constant(b)) ||
-                      product(a) || product(b);
+      n->products = below(a) | below(b);
+      if (n->op == Op::Mul && !t.constant(a) && !t.constant(b))
+        n->products |= Symbolic | Any;
+      else if (n->op == Op::Mul || (n->op == Op::Shl && a))
+        n->products |= Any;
       return true;
     });
-    return product(root);
+    return below(root);
   }
 
   std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
@@ -2085,6 +2098,7 @@ struct Terms::Polynomials {
         auto r = combine(p, q, n->op == Op::Ite ? Op::Sub : n->op);
         if (r && n->op == Op::Ite) {
           // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
+          indicators.insert(uintptr_t(n->a.id()));
           Polynomial c{{{uintptr_t(n->a.id())}, APInt(w, 1)}};
           r = combine(c, *r, Op::Mul);
           if (r)
@@ -2192,7 +2206,7 @@ bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
     return false;
   auto eq = Polynomials::equation(*this, left, right);
   Polynomials polys(*this, eq.left.width(), guard);
-  if (!polys.hasProduct(eq.left) && !polys.hasProduct(eq.right))
+  if (!((polys.products(eq.left) | polys.products(eq.right)) & Polynomials::Symbolic))
     return false;
   auto goal = polys.residual(eq);
   if (!goal)
@@ -2240,10 +2254,14 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     return {};
   cancelConditional(left, right);
   unsigned w = left.width();
+  Polynomials polys(*this, w);
+  // The projection below visits a subset of these nodes. Without a
+  // product it could only build terms that nothing uses.
+  if (!(polys.products(left) | polys.products(right)))
+    return {};
   Ref guard = boolean(true);
   llvm::DenseSet<const void *> products;
   llvm::DenseMap<const void *, Ref> done;
-  Polynomials polys(*this, w);
   auto project = [&](Ref x, const Node *n, Ref a, Ref b) {
     Ref result = x;
     if (b) {
@@ -2333,11 +2351,18 @@ Ref Terms::pointwisePolynomial(Ref value) {
   return done.lookup(value.id());
 }
 
-Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
+Terms::Width Terms::effectiveWidth(Ref x) {
+  unsigned bits = unsignedBits(x);
+  if (bits < x.width())
+    return {bits, false};
+  if (auto r = srange(x, {})) {
+    bool sign = r->first < 0;
+    int64_t magnitude = std::max(sign ? ~r->first : r->first, r->second);
+    return {unsigned(std::bit_width(uint64_t(magnitude))) + sign, sign};
+  }
   if (const Node *n = node(x); n && n->op == Op::SExt)
-    return {n->a.width(), true};
-  unsigned bits = signedOnly ? x.width() : unsignedBits(x);
-  return {bits, bits == x.width()};
+    bits = n->a.width();
+  return {bits, true};
 }
 
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
@@ -2514,7 +2539,11 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
 // if the divisor is symbolic. Signed remainder always fits. Division by
 // zero returns either -1 or 1, so retain at least two bits.
 Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
-  unsigned bits = effectiveWidth(a, /*signedOnly=*/true).bits;
+  auto signedBits = [this](Ref x) {
+    Width width = effectiveWidth(x);
+    return width.bits + !width.hasSign;
+  };
+  unsigned bits = signedBits(a);
   if (bits >= a.width())
     return {};
   if (const APInt *c = constant(b)) {
@@ -2522,7 +2551,7 @@ Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
       return {};
     bits = std::max(bits, c->getSignificantBits());
   } else {
-    bits = std::max(bits + !remainder, effectiveWidth(b, /*signedOnly=*/true).bits);
+    bits = std::max(bits + !remainder, signedBits(b));
   }
   bits = std::max(bits, 2u);
   if (bits >= a.width())
@@ -2548,18 +2577,19 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return udiv(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, false))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
-    if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
-      return make({Op::SDiv, a, b});
-    bool overflows = false;
-    APInt product = c1->smul_ov(*cb, overflows);
-    if (overflows)
-      return make({Op::SDiv, a, b});
-    b = bv(product);
-    a = n->a;
+    if (cb && cb->isStrictlyPositive() && c1 && c1->isStrictlyPositive()) {
+      bool overflows = false;
+      APInt product = c1->smul_ov(*cb, overflows);
+      if (!overflows) {
+        b = bv(product);
+        a = n->a;
+        continue;
+      }
+    }
+    Ref narrow = narrowSignedDivision(a, b, false);
+    return narrow ? narrow : make({Op::SDiv, a, b});
   }
 }
 // x % 1 is 0, and (x % c1) % c2 is x % c2 where c2 divides c1 (#708),
@@ -2617,13 +2647,13 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return urem(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, true))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
-        !c1->urem(*cb).isZero())
-      return make({Op::SRem, a, b});
+        !c1->urem(*cb).isZero()) {
+      Ref narrow = narrowSignedDivision(a, b, true);
+      return narrow ? narrow : make({Op::SRem, a, b});
+    }
     a = n->a;
   }
 }
@@ -2689,21 +2719,14 @@ Ref Terms::lshr(const Ref &a0, const Ref &b0) {
     unsigned w = a.width();
     if (cb->uge(w) || cb->uge(unsignedBits(a))) return bv(0, w);
     const Node *n = node(a);
-    // Adding a byte displacement below an aligned element cannot carry
-    // into the element index, including when the address wraps modulo 2^w.
+    // A byte displacement below an aligned element, or a mask of the bits
+    // shifted out, leaves the element index alone.
     unsigned shift = cb->getZExtValue();
-    if (n && n->op == Op::Add) {
-      Ref base = n->a;
-      const APInt *offset = constant(n->b);
-      if (!offset) {
-        base = n->b;
-        offset = constant(n->a);
-      }
-      if (offset && offset->getActiveBits() <= shift && zeros(base) >= shift) {
-        a = base;
+    if (n)
+      if (Ref same = sliceOperand(*n, w - 1, shift)) {
+        a = same;
         continue;
       }
-    }
     if (n && n->op == Op::ZExt) {
       unsigned bits = n->a.width();
       return shift >= bits ? bv(0, w) : zext(extract(n->a, bits - 1, shift), n->x + shift);
@@ -2755,70 +2778,6 @@ Ref Terms::ashr(const Ref &a0, const Ref &b0) {
   }
 }
 
-// Check every exit before building terms. Projections only follow a chain
-// with at least one constant arm per choice. Comparisons admit branching,
-// counting a shared subtree again when reached at a different depth.
-template <Terms::ChoiceShape shape, typename Visit>
-Ref Terms::foldLeaves(const Ref &x, const Node &root, Visit visit) {
-  std::optional<APInt> bits;
-  constexpr bool chain = shape == ChoiceShape::Chain;
-  llvm::SmallVector<std::pair<const Node *, unsigned>, 16> work;
-  llvm::DenseSet<std::pair<const Node *, unsigned>> seen;
-  const Node *n = &root;
-  unsigned depth = 0;
-  for (;;) {
-    if (!n || n->op != Op::Ite || depth == (chain ? 512 : 32))
-      return {};
-    if (chain || seen.insert({n, depth}).second) {
-      if (!chain && seen.size() >= 128)
-        return {};
-      const APInt *b = constant(n->b), *c = constant(n->c);
-      if constexpr (chain) {
-        for (const APInt *v : {b, c}) {
-          if (!v) continue;
-          APInt value = visit(*v);
-          if (!bits)
-            bits = std::move(value);
-          else if (*bits != value)
-            return {};
-        }
-      }
-      if (!b && !c) {
-        if (chain)
-          return {};
-        work.emplace_back(node(n->b), depth + 1);
-      }
-      if (!b || !c) {
-        n = node(c ? n->b : n->c);
-        ++depth;
-        continue;
-      }
-    }
-    if (work.empty())
-      break;
-    std::tie(n, depth) = work.pop_back_val();
-  }
-  if constexpr (chain) {
-    return bv(*bits);
-  } else {
-    // Choices can share subtrees. Memoize the comparison so the rewrite
-    // stays linear in the validated DAG rather than its unfolded tree.
-    llvm::DenseMap<const void *, Ref> folded;
-    auto fold = [&](auto &&self, const Ref &term) -> Ref {
-      if (const APInt *value = constant(term))
-        return boolean(visit(*value));
-      if (auto it = folded.find(term.id()); it != folded.end())
-        return it->second;
-      const Node *n = node(term);
-      Ref guard = n->a, yes = n->b, no = n->c;
-      Ref result = ite(guard, self(self, yes), self(self, no));
-      folded.try_emplace(term.id(), result);
-      return result;
-    };
-    return fold(fold, x);
-  }
-}
-
 Ref Terms::bvand(const Ref &a0, const Ref &b0) {
   Ref a = a0, b = b0;
   for (;;) {
@@ -2837,19 +2796,17 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
       continue;
     if (const APInt *mask = ca ? ca : cb) {
       const Ref &x = ca ? b : a;
-      unsigned z = zeros(x);
-      if (mask->getActiveBits() <= z)
-        return bv(0, a.width());
-      if ((~*mask).getActiveBits() <= z)
-        return x;
+      KnownBits k = knownBits(x);
+      if (KnownBits r = k & KnownBits::makeConstant(*mask); r.isConstant())
+        return bv(r.getConstant());
       const Node *n = node(x);
       if (n && (n->op == Op::ZExt ||
                 (n->op == Op::SExt && mask->getActiveBits() <= n->a.width())))
         return zext(bvand(n->a, bv(mask->trunc(n->a.width()))), n->x);
       // Preserve the canonical zero extension for bytes assembled with
       // leading zeroes. Comparisons can then shed the matching extensions.
-      if (mask->countr_one() && (!n || n->op != Op::Concat) &&
-          mask->countr_one() >= unsignedBits(x))
+      if ((!(*mask)[0] || !n || n->op != Op::Concat) &&
+          ((~*mask).isSubsetOf(k.Zero) || mask->countr_one() >= unsignedBits(x)))
         return x;
       if (mask->isMask()) {
         unsigned k = mask->countr_one();
@@ -2867,9 +2824,6 @@ Ref Terms::bvand(const Ref &a0, const Ref &b0) {
           return concat(bvand(n->a, bv(high)), bvand(n->b, bv(low)));
         }
       }
-      if (n && n->op == Op::Ite)
-        if (Ref v = foldLeaves<ChoiceShape::Chain>(x, *n, [&](const APInt &c) { return c & *mask; }))
-          return v;
     }
     if (!ca && !cb)
       if (Ref r = joinBits(Op::BVAnd, a, b))
@@ -2908,7 +2862,7 @@ Ref Terms::joinBits(Op op, const Ref &a, const Ref &b) {
                                           : concat(bv(mask->lshr(k).trunc(n->x)), bits);
       }
     }
-    unsigned k = zeros(high);
+    unsigned k = knownBits(high).countMinTrailingZeros();
     if (k == high.width())
       return low;
     if (k && unsignedBits(low) <= k)
@@ -3038,11 +2992,15 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
     }
     return r;
   }
-  // y[w-1:k] ++ 0^k is y when y's low k bits are zero: an offset made
-  // into an element index and back.
-  if (nh && nh->op == Op::Extract && cl && cl->isZero() && nh->y == lo.width() &&
-      nh->x + 1 == nh->a.width() && zeros(nh->a) >= nh->y)
-    return nh->a;
+  // A constant beside a slice of x extends the slice when x is known to
+  // have those bits there: an offset made into an element index and back,
+  // or a word whose bytes are partly known.
+  if (nh && nh->op == Op::Extract && cl && nh->y >= lo.width() &&
+      knownSlice(nh->a, nh->y - 1, nh->y - lo.width()) == lo)
+    return extract(nh->a, nh->x, nh->y - lo.width());
+  if (nl && nl->op == Op::Extract && ch && nl->x + hi.width() < nl->a.width() &&
+      knownSlice(nl->a, nl->x + hi.width(), nl->x + 1) == hi)
+    return extract(nl->a, nl->x + hi.width(), nl->y);
   // x[h:m+1] ++ x[m:l] is x[h:l]: bytes read back from one stored value.
   if (nh && nl && nh->op == Op::Extract && nl->op == Op::Extract &&
       nh->y == nl->x + 1) {
@@ -3056,7 +3014,7 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
               n->op == Op::BVXor || n->op == Op::BVAnd)) {
       Ref source = nh->a, result;
       unsigned high = nl->x, low = nl->y;
-      if (sliceStep(*n, source, high, low, result, false) && source == nl->a)
+      if (sliceStep(*n, source, high, low, result) && source == nl->a)
         return extract(nh->a, nh->x, nl->y);
     }
   }
@@ -3087,75 +3045,46 @@ Ref Terms::concat(const Ref &hi, const Ref &lo) {
   return make({Op::Concat, hi, lo});
 }
 
-// Both extract and its constant probe walk through single operands
-// iteratively. Return true to continue on a smaller slice. Otherwise
+// Bits hi to lo of a sum equal those of one addend where the other is zero
+// there and no carry comes from below; a difference can lose only what it
+// subtracts. A bitwise operation needs only the bits of the slice.
+Ref Terms::sliceOperand(const Node &n, unsigned hi, unsigned lo) {
+  if (n.op != Op::Add && n.op != Op::Sub && n.op != Op::BVAnd && n.op != Op::BVOr &&
+      n.op != Op::BVXor)
+    return {};
+  KnownBits a = knownBits(n.a), b = knownBits(n.b);
+  unsigned w = n.a.width();
+  APInt slice = APInt::getBitsSet(w, lo, hi + 1), below = APInt::getLowBitsSet(w, lo);
+  bool carries = (n.op == Op::Add && !below.isSubsetOf(a.Zero | b.Zero)) ||
+                 (n.op == Op::Sub && !below.isSubsetOf(a.One | b.Zero));
+  if (carries)
+    return {};
+  if (slice.isSubsetOf(n.op == Op::BVAnd ? b.One : b.Zero))
+    return n.a;
+  if (n.op != Op::Sub && slice.isSubsetOf(n.op == Op::BVAnd ? a.One : a.Zero))
+    return n.b;
+  return {};
+}
+
+// extract walks through single operands iteratively. Return true to continue on a smaller slice. Otherwise
 // result holds the folded expression, or is empty if the rule failed.
 bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
-                      Ref &result, bool constants) {
+                      Ref &result) {
   unsigned shift = 0;
   Ref base = n.a;
-  // A low slice ignores any operand divisible by 2^(hi+1). For
-  // subtraction only the subtrahend can be dropped. zeros walks its
-  // own iterative worklist and never extracts terms.
   switch (n.op) {
-  case Op::BVNot:
-    if (hi < zeros(n.a))
-      result = bv(APInt::getAllOnes(hi - lo + 1));
-    return false;
   case Op::Sub:
   case Op::Add:
   case Op::BVAnd:
   case Op::BVOr:
-  case Op::BVXor: {
-    if (n.op != Op::BVAnd) {
-      if (hi < zeros(n.b)) {
-        e = n.a;
-        return true;
-      }
-      if (n.op != Op::Sub && hi < zeros(n.a)) {
-        e = n.b;
-        return true;
-      }
-    }
-    // For AND a zero operand is covered by zeros(e). An inverted
-    // aligned value instead leaves the other operand unchanged.
-    if (n.op == Op::BVAnd) {
-      auto ones = [&](const Ref &v) {
-        const Node *x = node(v);
-        return x && x->op == Op::BVNot && hi < zeros(x->a);
-      };
-      if (ones(n.a)) {
-        e = n.b;
-        return true;
-      }
-      if (ones(n.b)) {
-        e = n.a;
-        return true;
-      }
-    }
-    if (n.op == Op::Add) return false;
-    if (n.op == Op::Sub) {
-      // Low address bits are the negative displacement modulo 2^(hi+1).
-      if (const APInt *c = constant(n.b); c && hi < zeros(n.a))
-        result = bv((-*c).extractBits(hi - lo + 1, lo));
+  case Op::BVXor:
+    // Only a low slice drops an addend, so that the slices of a stored sum
+    // still join back into it.
+    base = sliceOperand(n, hi, n.op == Op::Add || n.op == Op::Sub ? 0 : lo);
+    if (!base)
       return false;
-    }
-    const APInt *mask = constant(n.b);
-    if (!mask) {
-      mask = constant(n.a);
-      base = n.b;
-    }
-    if (!mask)
-      return false;
-    APInt bits = mask->extractBits(hi - lo + 1, lo);
-    if (n.op == Op::BVAnd ? bits.isAllOnes() : bits.isZero()) {
-      e = base;
-      return true;
-    }
-    if ((n.op == Op::BVAnd && bits.isZero()) || (n.op == Op::BVOr && bits.isAllOnes()))
-      result = bv(bits);
-    return false;
-  }
+    e = base;
+    return true;
   case Op::Extract:
     hi += n.y;
     lo += n.y;
@@ -3184,10 +3113,6 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
       e = base;
       return true;
     }
-    if (hi < shift) {
-      result = bv(0, hi - lo + 1);
-      return false;
-    }
     break;
   case Op::AShr:
   case Op::LShr: {
@@ -3205,10 +3130,6 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
       e = n.a;
       return true;
     }
-    if ((n.op == Op::ZExt || n.op == Op::LShr) && lo >= n.a.width() - shift) {
-      result = bv(0, hi - lo + 1);
-      return false;
-    }
     break;
   default:
     return false;
@@ -3222,87 +3143,34 @@ bool Terms::sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo,
     return false;
   --sliceBudget;
   FoldGuard guard(sliceDepth);
-  auto part = [&](const Ref &x, unsigned h, unsigned l) {
-    return constants ? extractConst(x, h, l) : extract(x, h, l);
-  };
   if (n.op == Op::Concat) {
     unsigned w = n.b.width();
-    if (Ref high = part(n.a, hi - w, 0))
-      if (Ref low = part(n.b, w - 1, lo))
-        result = concat(high, low);
+    Ref high = extract(n.a, hi - w, 0);
+    result = concat(high, extract(n.b, w - 1, lo));
   } else if (n.op == Op::Shl || n.op == Op::Mul) {
-    if (Ref high = part(base, hi - shift, 0))
-      result = concat(high, bv(0, shift - lo));
+    result = concat(extract(base, hi - shift, 0), bv(0, shift - lo));
   } else {
     // The high bits are zero or copies of the original sign, even when
     // the entire slice is in the sign padding.
     unsigned top = n.a.width() - 1;
     unsigned start = lo >= top - shift ? top : lo + shift;
-    if (Ref low = part(n.a, top, start)) {
-      unsigned extra = hi - lo + 1 - low.width();
-      result = n.op == Op::SExt || n.op == Op::AShr ? sext(low, extra) : zext(low, extra);
-    }
+    Ref low = extract(n.a, top, start);
+    unsigned extra = hi - lo + 1 - low.width();
+    result = n.op == Op::SExt || n.op == Op::AShr ? sext(low, extra) : zext(low, extra);
   }
   return false;
 }
 
-Ref Terms::extractLeaf(const Ref &e, unsigned hi, unsigned lo) {
-  if (const APInt *c = constant(e))
-    return lo == 0 && hi + 1 == e.width() ? e : bv(c->extractBits(hi - lo + 1, lo));
-  if (hi < zeros(e))
-    return bv(0, hi - lo + 1);
-  return {};
+Ref Terms::knownSlice(const Ref &e, unsigned hi, unsigned lo) {
+  KnownBits k = knownBits(e).extractBits(hi - lo + 1, lo);
+  return k.isConstant() ? bv(k.getConstant()) : Ref();
 }
 
-Ref Terms::extractConst(const Ref &root, unsigned hi, unsigned lo) {
-  struct Item {
-    Ref e;
-    unsigned hi, lo;
-  };
-  Ref found;
-  llvm::SmallVector<Item, 16> work{{root, hi, lo}};
-  llvm::DenseSet<std::pair<const void *, uint64_t>> seen;
-  while (!work.empty()) {
-    auto [e, h, l] = work.pop_back_val();
-    for (;;) {
-      Ref v = extractLeaf(e, h, l);
-      if (!v) {
-        const Node *n = node(e);
-        if (!n)
-          return {};
-        if (n->op == Op::Ite) {
-          const Node *b = node(n->b), *c = node(n->c);
-          if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
-            v = foldLeaves<ChoiceShape::Chain>(e, *n, [&](const APInt &a) {
-              return a.extractBits(h - l + 1, l);
-            });
-          } else {
-            uint64_t slice = (uint64_t(h) << 32) | l;
-            if (!seen.insert({e.id(), slice}).second)
-              break;
-            work.push_back({n->c, h, l});
-            e = n->b;
-            continue;
-          }
-        } else if (sliceStep(*n, e, h, l, v, true))
-          continue;
-      }
-      if (!v || (found && found != v))
-        return {};
-      found = v;
-      break;
-    }
-  }
-  return found;
-}
-
-// Keep in step with extractConst, which predicts where this folds to a
-// constant without building terms.
 Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
   Ref a = root;
   for (;;) {
     if (lo == 0 && hi + 1 == a.width()) return a;
-    if (Ref v = extractLeaf(a, hi, lo)) return v;
+    if (Ref v = knownSlice(a, hi, lo)) return v;
     if (Ref r = lift(a, [&](const Ref &x) { return extract(x, hi, lo); }))
       return r;
     if (const Node *n = node(a)) {
@@ -3311,14 +3179,9 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
         // A field that is constant on both sides of a choice of structs, as
         // the pointer of { ptr, i64 } joined where only the i64 is not: the
         // pointer stays a choice of known objects, not one read from memory.
-        // For nested choices only try the bounded constant projection.
         const Node *b = node(n->b), *c = node(n->c);
-        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite)) {
-          if (constant(n->b) || constant(n->c))
-            if (Ref v = extractConst(a, hi, lo))
-              return v;
+        if ((b && b->op == Op::Ite) || (c && c->op == Op::Ite))
           break;
-        }
         // A projected pointer choice must expose its symbolic offsets too,
         // so range queries and finite-domain loads still see those offsets.
         // As in advancePointer, only immediate small object/offset pairs.
@@ -3333,14 +3196,14 @@ Ref Terms::extract(const Ref &root, unsigned hi, unsigned lo) {
             return ite(guard, extract(yes, hi, lo), extract(no, hi, lo));
           }
         }
-        if (Ref x = extractConst(n->b, hi, lo))
-          if (Ref y = extractConst(n->c, hi, lo))
+        if (Ref x = knownSlice(n->b, hi, lo))
+          if (Ref y = knownSlice(n->c, hi, lo))
             return ite(n->a, x, y);
         break;
       }
       default: {
         Ref result;
-        if (sliceStep(*n, a, hi, lo, result, false))
+        if (sliceStep(*n, a, hi, lo, result))
           continue;
         if (result)
           return result;
@@ -3496,13 +3359,47 @@ Ref Terms::compareChoices(Op op, const Node &a, const Node &b) {
   return op == Op::Ult || op == Op::Slt ? land(left, lnot(right)) : lor(left, lnot(right));
 }
 
+// Check every exit before building terms, counting a shared subtree again
+// when reached at a different depth.
 Ref Terms::compareLeaves(const Ref &x, llvm::function_ref<bool(const APInt &)> predicate) {
-  const Node *choice = node(x);
-  const Node *yes = choice && choice->op == Op::Ite ? node(choice->b) : nullptr;
-  const Node *no = choice && choice->op == Op::Ite ? node(choice->c) : nullptr;
-  if (!((yes && yes->op == Op::Ite) || (no && no->op == Op::Ite)))
+  const Node *n = node(x);
+  if (!n || n->op != Op::Ite)
     return {};
-  return foldLeaves<ChoiceShape::Dag>(x, *choice, predicate);
+  auto choice = [&](const Ref &arm) {
+    const Node *a = node(arm);
+    return a && a->op == Op::Ite;
+  };
+  if (!choice(n->b) && !choice(n->c))
+    return {};
+  llvm::SmallVector<std::pair<const Node *, unsigned>, 16> work{{n, 0}};
+  llvm::DenseSet<std::pair<const Node *, unsigned>> seen;
+  while (!work.empty()) {
+    auto [n, depth] = work.pop_back_val();
+    if (!n || n->op != Op::Ite || depth == 32)
+      return {};
+    if (!seen.insert({n, depth}).second)
+      continue;
+    if (seen.size() >= 128)
+      return {};
+    for (const Ref &arm : {n->b, n->c})
+      if (!constant(arm))
+        work.emplace_back(node(arm), depth + 1);
+  }
+  // Choices can share subtrees. Memoize the comparison so the rewrite
+  // stays linear in the validated DAG rather than its unfolded tree.
+  llvm::DenseMap<const void *, Ref> folded;
+  auto fold = [&](auto &&self, const Ref &term) -> Ref {
+    if (const APInt *value = constant(term))
+      return boolean(predicate(*value));
+    if (auto it = folded.find(term.id()); it != folded.end())
+      return it->second;
+    const Node *n = node(term);
+    Ref guard = n->a, yes = n->b, no = n->c;
+    Ref result = ite(guard, self(self, yes), self(self, no));
+    folded.try_emplace(term.id(), result);
+    return result;
+  };
+  return fold(fold, x);
 }
 
 Ref Terms::eq(const Ref &a0, const Ref &b0) {
@@ -3604,6 +3501,9 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
             return boolean(*c1 == *c2);
       }
     }
+    KnownBits ka = knownBits(a), kb = knownBits(b);
+    if (ka.Zero.intersects(kb.One) || ka.One.intersects(kb.Zero))
+      return boolean(false);
     const Ref *c = ca ? &a : cb ? &b : nullptr;
     const Ref &x = ca ? b : a;
     if (c) {
@@ -3611,16 +3511,7 @@ Ref Terms::eq(const Ref &a0, const Ref &b0) {
       // in range keep the shared extended operand. Narrowing equality to
       // the extracted bits can make the solver rebuild the same test.
       if (const Node *nx = node(x)) {
-        const APInt &cv = *constant(*c);
-        if (nx->op == Op::BVAnd || nx->op == Op::BVOr) {
-          const APInt *mask = constant(nx->b);
-          if (!mask)
-            mask = constant(nx->a);
-          if (mask && (nx->op == Op::BVAnd ? (cv & *mask) != cv : (cv | *mask) != cv))
-            return boolean(false);
-        }
-        if ((nx->op == Op::ZExt && cv.getActiveBits() > nx->a.width()) ||
-            (nx->op == Op::SExt && !cv.isSignedIntN(nx->a.width())))
+        if (nx->op == Op::SExt && !constant(*c)->isSignedIntN(nx->a.width()))
           return boolean(false);
       }
       const Node *choice = node(x);
@@ -4205,6 +4096,9 @@ Ref Terms::addCarry(const Ref &a, const Ref &b) {
 }
 
 bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
+  if (rangesFit(op, a, b, {}))
+    return true;
+  // Ranges can miss known zero high bits, and stop at 64 bits.
   unsigned w = a.width();
   if (op == Op::UAddO)
     return unsignedBits(a) < w && unsignedBits(b) < w;
@@ -4225,19 +4119,21 @@ bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::UAddO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()) - *c));
   }
-  if (fitsArithmetic(Op::UAddO, a, b))
-    return boolean(false);
   return makeComm(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SAddO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
@@ -4247,8 +4143,6 @@ Ref Terms::saddo(const Ref &a, const Ref &b) {
       return sgt(x, bv(APInt::getSignedMaxValue(w) - *c));
     return slt(x, bv(APInt::getSignedMinValue(w) - *c));
   }
-  if (fitsArithmetic(Op::SAddO, a, b))
-    return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
@@ -4257,6 +4151,8 @@ Ref Terms::usubo(const Ref &a, const Ref &b) {
 Ref Terms::ssubo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->ssub_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SSubO, a, b))
+    return boolean(false);
   if (a == b)
     return boolean(false);
   unsigned w = a.width();
@@ -4272,26 +4168,26 @@ Ref Terms::ssubo(const Ref &a, const Ref &b) {
       return slt(b, bv(*ca - APInt::getSignedMaxValue(w)));
     return sgt(b, bv(*ca - APInt::getSignedMinValue(w)));
   }
-  if (fitsArithmetic(Op::SSubO, a, b))
-    return boolean(false);
   return make({Op::SSubO, a, b});
 }
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::UMulO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->ule(1))
       return boolean(false);
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()).udiv(*c)));
   }
-  if (fitsArithmetic(Op::UMulO, a, b))
-    return boolean(false);
   return makeComm(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SMulO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
@@ -4308,8 +4204,6 @@ Ref Terms::smulo(const Ref &a, const Ref &b) {
       return lor(slt(x, bv(smin.sdiv(*c))), sgt(x, bv(smax.sdiv(*c))));
     return lor(slt(x, bv(smax.sdiv(*c))), sgt(x, bv(smin.sdiv(*c))));
   }
-  if (fitsArithmetic(Op::SMulO, a, b))
-    return boolean(false);
   return makeComm(Op::SMulO, a, b);
 }
 #undef FOLD2
@@ -5195,6 +5089,102 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
   return cache.lookup(e.id());
 }
 
+std::optional<Terms::Range> Terms::armRange(const Ref &arm, const Ref &cond, bool holds,
+                                            Known known) {
+  std::optional<Range> r = rangeOf(arm, known);
+  unsigned w = arm.width();
+  uint64_t ulo = 0, uhi = umax(w);
+  bool met = false;
+  auto meet = [&](const Ref &part) {
+    if (auto i = armInterval(arm, part, holds, known)) {
+      ulo = std::max(ulo, i->first);
+      uhi = std::min(uhi, i->second);
+      met = true;
+    }
+  };
+  const Node *c = node(cond);
+  Ref test = cond;
+  if (c && c->op == Op::Not) {
+    holds = !holds;
+    test = c->a;
+    c = node(test);
+  }
+  if (c && c->op == (holds ? Op::And : Op::Or)) {
+    meet(c->a);
+    meet(c->b);
+  } else
+    meet(test);
+  if (!met)
+    return r;
+  if (std::optional<Bounds> f = known ? known(arm) : std::nullopt) {
+    ulo = std::max(ulo, f->ulo);
+    uhi = std::min(uhi, f->uhi);
+  }
+  if (ulo > uhi) // an arm never taken
+    return r;
+  std::optional<Bounds> f = Bounds{ulo, uhi, smin(w), smax(w)};
+  auto narrowed = rangeOf(arm, known, &f);
+  return narrowed ? narrowed : r;
+}
+
+std::optional<std::pair<uint64_t, uint64_t>>
+Terms::armInterval(const Ref &arm, const Ref &cond, bool holds, Known known) {
+  const Node *c = node(cond);
+  if (c && c->op == Op::Not) {
+    holds = !holds;
+    c = node(c->a);
+  }
+  if (!c || (c->op != Op::Slt && c->op != Op::Sle && c->op != Op::Ult && c->op != Op::Ule))
+    return std::nullopt;
+  bool sign = c->op == Op::Slt || c->op == Op::Sle;
+  const APInt *below = constant(c->a), *k = below ? below : constant(c->b);
+  if (!k)
+    return std::nullopt;
+  const Ref &x = below ? c->b : c->a;
+  const Node *n = node(arm);
+  const APInt *zero = n && n->op == Op::Sub ? constant(n->a) : nullptr;
+  bool negated = zero && zero->isZero();
+  const Ref &base = negated ? n->b : arm;
+  if (base != x)
+    if (n = node(base); !n || n->op != (sign ? Op::SExt : Op::ZExt) || n->a != x)
+      return std::nullopt;
+
+  // The values of x, as the comparison reads them, and so those of base.
+  using S = __int128;
+  unsigned xw = x.width();
+  S lo = sign ? S(smin(xw)) : 0, hi = sign ? S(smax(xw)) : S(umax(xw));
+  auto meet = [&](S l, S h) {
+    lo = std::max(lo, l);
+    hi = std::min(hi, h);
+  };
+  if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
+    sign ? meet(f->slo, f->shi) : meet(f->ulo, f->uhi);
+  if (auto v = rangeOf(x, known)) {
+    if (!sign)
+      meet(v->lo, v->hi);
+    else if (oneSide(v->lo, v->hi, xw))
+      meet(toSigned(v->lo, xw), toSigned(v->hi, xw));
+  }
+  S limit = sign ? S(k->getSExtValue()) : S(k->getZExtValue());
+  // With k on the left, k < x fails as x <= k holds.
+  bool inclusive = (c->op == Op::Sle || c->op == Op::Ule) == holds;
+  if (holds == !below)
+    meet(lo, inclusive ? limit : limit - 1);
+  else
+    meet(inclusive ? limit : limit + 1, hi);
+  if (lo > hi)
+    return std::nullopt; // the arm is never taken
+  if (negated)
+    lo = -std::exchange(hi, -lo);
+  if (hi < 0) {
+    lo += S(1) << arm.width();
+    hi += S(1) << arm.width();
+  }
+  if (lo < 0)
+    return std::nullopt; // both sides of zero, so not one unsigned interval
+  return std::make_pair(uint64_t(lo), uint64_t(hi));
+}
+
 std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known known,
                                          llvm::ArrayRef<Ref> selected) {
   using U = unsigned __int128;
@@ -5309,7 +5299,7 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::Ite:
-    if (!(a = get(n.b)) || !(b = get(n.c)))
+    if (!(a = armRange(n.b, n.a, true, known)) || !(b = armRange(n.c, n.a, false, known)))
       break;
     r = make(std::min(a->lo, b->lo), std::max(a->hi, b->hi),
              std::gcd(std::gcd(a->stride, b->stride),
@@ -5507,6 +5497,17 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
     cache.try_emplace(x.id(), r);
   }
   return cache.lookup(e.id());
+}
+
+bool Terms::rangesFit(Op op, const Ref &a, const Ref &b, Known known) {
+  if (op == Op::UAddO || op == Op::UMulO) {
+    using U = unsigned __int128;
+    std::optional<Range> x = rangeOf(a, known), y = x ? rangeOf(b, known) : std::nullopt;
+    return x && y && (op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi) <= umax(a.width());
+  }
+  auto x = srange(a, known), y = x ? srange(b, known) : std::nullopt;
+  char sign = op == Op::SAddO ? '+' : op == Op::SSubO ? '-' : '*';
+  return x && y && signedOp(sign, *x, *y, a.width());
 }
 
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
@@ -5893,12 +5894,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     if (n->op == Op::UAddO)
       if (int d = relation(UGreater); d >= 0)
         return d;
-    using U = unsigned __int128;
-    std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
-    if (!x || !y)
-      return -1;
-    U hi = n->op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi;
-    return hi <= umax(n->a.width()) ? 0 : -1;
+    return rangesFit(n->op, n->a, n->b, known) ? 0 : -1;
   }
   case Op::SAddO:
   case Op::SSubO:
@@ -5909,9 +5905,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
       return 0;
     if (n->op == Op::SAddO && !(possibleOrders() & SameSign))
       return 0;
-    auto x = srange(n->a, known), y = x ? srange(n->b, known) : std::nullopt;
-    char op = n->op == Op::SAddO ? '+' : n->op == Op::SSubO ? '-' : '*';
-    return x && y && signedOp(op, *x, *y, n->a.width()) ? 0 : -1;
+    return rangesFit(n->op, n->a, n->b, known) ? 0 : -1;
   }
   default:
     return -1;
@@ -6299,9 +6293,28 @@ Terms::BoundsUse Terms::boundsUse(Op op) {
     return BoundsUse::Arithmetic;
   case Op::Select:
     return BoundsUse::Select;
-  default:
+  case Op::Add:
+  case Op::Sub:
+  case Op::Mul:
+  case Op::Shl:
+  case Op::LShr:
+  case Op::BVAnd:
+  case Op::BVOr:
+  case Op::BVXor:
+  case Op::BVNot:
+  case Op::Concat:
+  case Op::Extract:
+  case Op::ZExt:
+  case Op::SExt:
+  case Op::And:
+  case Op::Or:
+  case Op::Xor:
+  case Op::Not:
+  case Op::Ite:
+  case Op::Store:
     return BoundsUse::None;
   }
+  llvm_unreachable("unknown op");
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {
@@ -6359,6 +6372,10 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     // reaches the formula twice, folded and not.
     b = go(b);
     Ref arr = a, i, v, at;
+    // A read the path says nothing about stays the term it is, even past
+    // stores its index never equals: another prefix would be a second read
+    // of the same value, without the facts kept for the first.
+    bool learned = b != n->b;
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
@@ -6374,9 +6391,10 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
       }
       if (d < 0)
         break;
+      learned |= !isFalse(same);
       arr = at;
     }
-    if (r == x && (arr != a || b != n->b))
+    if (r == x && learned)
       r = select(arr, b);
     break;
   }
@@ -6611,120 +6629,104 @@ Ref Terms::pushed(Op op, const Ref &a, const Ref &b) {
   return r;
 }
 
-unsigned Terms::zeros(const Ref &e) {
-  // The answer for x when it needs no walk: a constant's, 0 for anything
-  // without a trailing-zero rule, or the one kept.
-  auto get = [&](const Ref &x) -> std::optional<unsigned> {
+KnownBits Terms::knownBits(const Ref &e) {
+  // Iterative, as a sum can be deeper than the stack: each term after its
+  // operands. A term without a node is not kept, as it can be bounded later.
+  llvm::SmallVector<Ref, 32> stack;
+  auto get = [&](const Ref &x) -> std::optional<KnownBits> {
     if (const APInt *c = constant(x))
-      return c->countr_zero();
-    const Node *n = node(x);
-    if (!n)
-      return 0;
-    switch (n->op) {
+      return KnownBits::makeConstant(*c);
+    if (auto it = bitFacts.find(x.id()); it != bitFacts.end())
+      return it->second;
+    if (node(x)) {
+      stack.push_back(x);
+      return std::nullopt;
+    }
+    KnownBits k(x.width());
+    if (auto it = bounds.find(x.id()); it != bounds.end())
+      if (unsigned bits = std::bit_width(it->second.second - 1); bits < x.width())
+        k.Zero.setBitsFrom(bits);
+    return k;
+  };
+  if (auto k = get(e))
+    return *k;
+  while (!stack.empty()) {
+    Ref x = stack.back();
+    if (bitFacts.contains(x.id())) {
+      stack.pop_back();
+      continue;
+    }
+    const Node &n = *node(x);
+    unsigned w = x.width(), shift = 0;
+    KnownBits k(w);
+    if (Ref base = leftScale(n, shift)) {
+      auto a = get(base);
+      if (!a)
+        continue;
+      k.Zero = a->Zero << shift;
+      k.One = a->One << shift;
+      k.Zero.setLowBits(shift);
+    } else switch (n.op) {
     case Op::Add:
     case Op::Sub:
     case Op::Mul:
     case Op::BVAnd:
     case Op::BVOr:
     case Op::BVXor:
-    case Op::Extract:
     case Op::Concat:
-    case Op::ZExt:
-    case Op::SExt:
-    case Op::Ite:
+    case Op::Ite: {
+      auto a = get(n.op == Op::Ite ? n.b : n.a), b = get(n.op == Op::Ite ? n.c : n.b);
+      if (!a || !b)
+        continue;
+      k = n.op == Op::Add      ? KnownBits::add(*a, *b)
+          : n.op == Op::Sub    ? KnownBits::sub(*a, *b)
+          : n.op == Op::Mul    ? KnownBits::mul(*a, *b)
+          : n.op == Op::BVAnd  ? *a & *b
+          : n.op == Op::BVOr   ? *a | *b
+          : n.op == Op::BVXor  ? *a ^ *b
+          : n.op == Op::Concat ? a->concat(*b)
+                               : a->intersectWith(*b);
       break;
+    }
+    case Op::BVNot:
+    case Op::Extract:
+    case Op::ZExt:
+    case Op::SExt: {
+      auto a = get(n.a);
+      if (!a)
+        continue;
+      if (n.op == Op::BVNot)
+        std::swap(a->Zero, a->One);
+      k = n.op == Op::Extract ? a->extractBits(w, n.y)
+          : n.op == Op::ZExt  ? a->zext(w)
+          : n.op == Op::SExt  ? a->sext(w)
+                              : *a;
+      break;
+    }
     case Op::LShr:
-    case Op::Shl:
-      if (!constant(n->b))
-        return 0;
+    case Op::AShr:
+      if (const APInt *by = constant(n.b); by && by->ult(w)) {
+        auto a = get(n.a);
+        if (!a)
+          continue;
+        k = n.op == Op::LShr ? KnownBits::lshr(*a, KnownBits::makeConstant(*by))
+                             : KnownBits::ashr(*a, KnownBits::makeConstant(*by));
+      }
       break;
     default:
-      return 0;
+      break;
     }
-    if (auto it = zeroBits.find(x.id()); it != zeroBits.end())
-      return it->second;
-    return std::nullopt;
-  };
-  // Iterative, as a sum can be deeper than the stack: each term after its
-  // operands.
-  llvm::SmallVector<Ref, 32> stack{e};
-  while (!stack.empty()) {
-    Ref x = stack.back();
-    if (get(x)) {
-      stack.pop_back();
-      continue;
-    }
-    const Node *n = node(x);
-    if (n->op == Op::Extract || n->op == Op::LShr) {
-      auto a = get(n->a);
-      if (!a) {
-        stack.push_back(n->a);
-        continue;
-      }
-      unsigned skip = n->op == Op::Extract ? n->y : constant(n->b)->getZExtValue();
-      stack.pop_back();
-      zeroBits[x.id()] = *a == n->a.width() ? x.width()
-                         : *a > skip ? std::min(*a - skip, x.width()) : 0;
-      continue;
-    }
-    if (n->op == Op::Shl) {
-      // Shift amount is below x.width() because shl folds larger ones (#712).
-      const APInt *sh = constant(n->b);
-      std::optional<unsigned> a = get(n->a);
-      if (!a) {
-        stack.push_back(n->a);
-        continue;
-      }
-      stack.pop_back();
-      zeroBits[x.id()] = static_cast<unsigned>(
-          std::min<uint64_t>(static_cast<uint64_t>(*a) + sh->getZExtValue(), x.width()));
-      continue;
-    }
-    if (n->op == Op::ZExt || n->op == Op::SExt) {
-      std::optional<unsigned> a = get(n->a);
-      if (!a) {
-        stack.push_back(n->a);
-        continue;
-      }
-      stack.pop_back();
-      zeroBits[x.id()] = *a == n->a.width() ? x.width() : *a;
-      continue;
-    }
-    const Ref &lhs = n->op == Op::Ite ? n->b : n->a;
-    const Ref &rhs = n->op == Op::Ite ? n->c : n->b;
-    std::optional<unsigned> b = get(rhs);
-    if (n->op == Op::Concat && b && *b != rhs.width()) {
-      stack.pop_back();
-      zeroBits[x.id()] = *b;
-      continue;
-    }
-    std::optional<unsigned> a = get(lhs);
-    if (!a)
-      stack.push_back(lhs);
-    if (!b)
-      stack.push_back(rhs);
-    if (!a || !b)
-      continue;
     stack.pop_back();
-    unsigned res = 0;
-    if (n->op == Op::Concat)
-      res = *b == rhs.width() ? *b + *a : *b;
-    else if (n->op == Op::Mul)
-      res = std::min(*a + *b, x.width());
-    else if (n->op == Op::BVAnd)
-      res = std::max(*a, *b);
-    else
-      res = std::min(*a, *b);
-    zeroBits[x.id()] = res;
+    bitFacts.try_emplace(x.id(), std::move(k));
   }
-  return *get(e);
+  return bitFacts.lookup(e.id());
 }
 
 Ref Terms::countZeros(const Ref &a, bool leading) {
   unsigned w = a.width();
   if (const APInt *c = constant(a))
     return bv(leading ? c->countl_zero() : c->countr_zero(), w);
-  unsigned low = zeros(a), high = unsignedBits(a);
+  unsigned low = knownBits(a).countMinTrailingZeros(), high = unsignedBits(a);
   unsigned bits = std::bit_width(w);
   Ref result = bv(w, bits);
   // Later set bits override earlier ones. Only the possible nonzero

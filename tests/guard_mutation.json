@@ -643,9 +643,17 @@
   {
     "name": "leak-word-in-block",
     "file": "src/memory/memory.cpp",
-    "anchor": "Term cond = t.land(fits, in);",
+    "anchor": "Term cond = t.land(fits, in(x, from));",
     "replacement": "Term cond = t.land(fits, from);",
     "test": "tests/vereda/leak_integer_masked_false.c",
+    "baseline": "FAILED"
+  },
+  {
+    "name": "leak-pointer-in-block",
+    "file": "src/memory/memory.cpp",
+    "anchor": "cond = t.land(cond, in(x, cond));",
+    "replacement": "(void)in;",
+    "test": "tests/vereda/leak_moved_pointer_false.c",
     "baseline": "FAILED"
   },
   {

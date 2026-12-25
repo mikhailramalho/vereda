@@ -1,6 +1,7 @@
 // Stage ir: identifies direct callees independently of the call's function
 // type, and the C library calls' string arguments.
 #pragma once
+#include "util/assert.h"
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/ADT/StringExtras.h>
@@ -15,6 +16,29 @@
 #include <optional>
 
 namespace vereda::ir {
+
+// The calls that report an error: the property's own, __VERIFIER_error and a
+// failed assert. The walker ends the path there, except under
+// --multi-property and, for reach_error, under termination.
+inline bool reportsError(llvm::StringRef name, unsigned args) {
+  return name == "reach_error" || name == "__VERIFIER_error" || isAssertFail(name, args);
+}
+
+// The C library functions that end the process, where the walker ends the
+// path. They differ in what runs before: ir puts the atexit handlers in front
+// of exit, and the leak checks tell abort from the others.
+inline bool endsProcess(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"},
+                                             name);
+}
+
+// The C library functions that only return a fresh block. The models of
+// realloc, strdup and strndup also read the block they are given, and realloc
+// frees it, so a caller taking those in has more to say about them.
+inline bool returnsFreshBlock(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"malloc", "calloc", "aligned_alloc", "valloc"},
+                                             name);
+}
 
 // For declarations and linked models the walker may answer these calls
 // directly. Analyses relying on the callee body must allow for that.
@@ -36,6 +60,34 @@ inline bool threadByteModel(llvm::StringRef name) {
       .Cases({"memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero"}, true)
       .Cases({"strcpy", "strncpy", "strcat", "strncat", "strcmp", "strlen"}, true)
       .Default(false);
+}
+
+// The name behind a symbol with Rust's mangling, else an empty one.
+std::string rustSymbol(llvm::StringRef name);
+
+// Whether symbol, from rustSymbol, is one of Rust's panic entry points: a call
+// to it fails and ends the path, so its body is never walked.
+inline bool rustPanic(llvm::StringRef symbol) {
+  return symbol.starts_with("core::panicking::panic") ||
+         symbol.starts_with("core::panicking::assert_failed") ||
+         symbol.starts_with("std::panicking::begin_panic") ||
+         symbol.starts_with("std::panicking::rust_panic_with_hook") ||
+         symbol == "std::panicking::panic" || symbol.starts_with("std::panicking::panic::");
+}
+
+// The functions that say what a pointer points to.
+inline bool isPointerQuery(llvm::StringRef name) {
+  return name == "__VERIFIER_is_allocated" || name == "__VERIFIER_pointer_object" ||
+         name == "__VERIFIER_pointer_offset";
+}
+
+// Whether the program calls one. Their answers need what is otherwise kept
+// only to check accesses: where the life of a local ends, and which addresses
+// name no object.
+inline bool queriesPointers(const llvm::Module &m) {
+  return llvm::any_of(m.functions(), [](const llvm::Function &f) {
+    return isPointerQuery(f.getName()) && !f.use_empty();
+  });
 }
 
 // Old-style declarations and calls across modules can disagree on their
@@ -206,6 +258,13 @@ inline bool printsFormat(llvm::StringRef name) {
          llvm::is_contained<llvm::StringRef>({"syslog", "err", "errx", "warn", "warnx"}, name);
 }
 
+// Whether the function called name takes a wide format. LLVM's
+// getConstantStringInfo reads one as bytes, a string that ends in its first
+// character.
+inline bool takesWideFormat(llvm::StringRef name) {
+  return name.ends_with("wprintf") || name.ends_with("wscanf");
+}
+
 // The operands of call c that the C library function it calls needs to be
 // strings (null where the function allows it): the formats of the output,
 // input and diagnostic calls, and the names, paths, modes, commands and
@@ -225,7 +284,7 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
               "creat", "creat64", "access", "stat", "lstat", "chdir", "chmod", "chown", "mkdir",
               "rmdir", "unlink", "readlink", "truncate", "mkfifo", "opendir", "realpath", "execv",
               "execvp", "execve", "execvpe", "dlopen", "openlog", "getpwnam", "getgrnam",
-              "gethostbyname", "inet_addr", "glob"},
+              "gethostbyname", "inet_addr", "glob", "fputs_unlocked"},
              0b1)
       .Cases({"fprintf", "dprintf", "vfprintf", "vdprintf", "fscanf", "syslog", "vsyslog", "err",
               "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",

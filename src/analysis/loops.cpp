@@ -2,7 +2,6 @@
 #include "ir/callee.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
-#include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -44,8 +43,7 @@ static bool isErrorCall(const Instruction *inst) {
   const Function *f = callee(inst);
   StringRef name = f ? f->getName() : "";
   const auto *call = dyn_cast_or_null<CallBase>(inst);
-  return name == "reach_error" || name == "__VERIFIER_error" || name == "__vereda_error_label" ||
-         (call && isAssertFail(name, call->arg_size()));
+  return name == "__vereda_error_label" || (call && ir::reportsError(name, call->arg_size()));
 }
 
 // Inspect each callee once for effects that cannot be replayed by the
@@ -131,7 +129,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     return true;
   }
   // The abort after a violation, which already ended the path.
-  if (name == "abort" || name == "exit" || name == "_Exit") {
+  if (ir::endsProcess(name)) {
     if (!isErrorCall(c.getPrevNode()))
       return false;
     const Function *pf = callee(c.getPrevNode());
@@ -516,62 +514,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
         return sum;
     }
   }
-  // A read-only zero-count diamond. Unlike an unobserved modular fold,
-  // this needs a memory-version cardinality certificate in the walker.
-  if (!body.filtered && body.writes.empty() && !body.nondet && body.nested.empty() && l->isInnermost())
-    for (PHINode &phi : header->phis()) {
-      if (!phi.getType()->isIntegerTy() || !isa<SCEVUnknown>(se.getSCEV(&phi))) continue;
-      auto *next = dyn_cast<PHINode>(phi.getIncomingValueForBlock(l->getLoopLatch()));
-      if (!next || next->getNumIncomingValues() != 2 ||
-          !dt.dominates(next->getParent(), l->getLoopLatch())) continue;
-      for (unsigned n = 0; n < 2; ++n) {
-        auto *add = dyn_cast<BinaryOperator>(next->getIncomingValue(n));
-        auto *one = add ? dyn_cast<ConstantInt>(add->getOperand(1)) : nullptr;
-        if (!add || add->getOpcode() != Instruction::Add || add->getOperand(0) != &phi ||
-            !one || !one->isOne() || add->hasNoSignedWrap() || add->hasNoUnsignedWrap() ||
-            next->getIncomingValue(1-n) != &phi) continue;
-        BasicBlock *inc = next->getIncomingBlock(n), *test = next->getIncomingBlock(1-n);
-        auto *br = dyn_cast<CondBrInst>(test->getTerminator());
-        auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
-        auto *load = cmp ? dyn_cast<LoadInst>(cmp->getOperand(0)) : nullptr;
-        auto *zero = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
-        auto *jump = dyn_cast<UncondBrInst>(inc->getTerminator());
-        auto *gep = load ? dyn_cast<GetElementPtrInst>(load->getPointerOperand()) : nullptr;
-        if (!cmp || cmp->getPredicate() != ICmpInst::ICMP_EQ || !zero || !zero->isZero() ||
-            !load || !load->isSimple() || !gep || gep->getNumIndices() != 1 ||
-            !l->isLoopInvariant(gep->getPointerOperand()) ||
-            br->getSuccessor(0) != inc || br->getSuccessor(1) != next->getParent() ||
-            inc->getSinglePredecessor() != test || !jump ||
-            jump->getSuccessor(0) != next->getParent() || add->getParent() != inc) continue;
-        Value *index = gep->getOperand(1);
-        if (isa<SExtInst, ZExtInst>(index)) index = cast<Instruction>(index)->getOperand(0);
-        auto *ip = dyn_cast<PHINode>(index);
-        auto *ar = ip && ip->getParent() == header
-                       ? dyn_cast<SCEVAddRecExpr>(se.getSCEV(ip)) : nullptr;
-        auto *start = ar ? dyn_cast<SCEVConstant>(ar->getStart()) : nullptr;
-        auto *step = ar ? dyn_cast<SCEVConstant>(ar->getStepRecurrence(se)) : nullptr;
-        if (!start || !start->getAPInt().isZero() || !step || !step->getAPInt().isOne() ||
-            ar->getLoop() != l || dl.getTypeAllocSize(gep->getSourceElementType()) !=
-                                    dl.getTypeStoreSize(load->getType())) continue;
-        bool shape = all_of(phi.users(), [&](User *u) { return u == add || u == next; }) &&
-                     all_of(add->users(), [&](User *u) { return u == next; });
-        for (BasicBlock *bb : l->blocks()) {
-          auto *b = dyn_cast<CondBrInst>(bb->getTerminator());
-          if (b && bb != header && bb != test &&
-              l->contains(b->getSuccessor(0)) && l->contains(b->getSuccessor(1))) shape = false;
-        }
-        if (!shape) continue;
-        sum.fold = &phi;
-        sum.predicateLoad = load;
-        return sum;
-      }
-    }
-  // Recognise a deterministic modular fold independently of SCEV. The
-  // representative iteration need not know its partial total: nothing in
-  // the body may observe it except this wrapping add/subtract. Calls and
-  // writes would invalidate congruence of the scanned sequences. An
-  // overflow check, a with.overflow intrinsic whose flag only branches to
-  // a violation, keeps its branch: the walker bounds the representative
+  // An overflow check, a with.overflow intrinsic whose flag only branches
+  // to a violation, keeps its branch: the walker bounds the representative
   // partial total by the addend's range so that the check stays exact.
   auto overflowCheck = [&](const Value *v) {
     auto *ii = dyn_cast_if_present<WithOverflowInst>(v);
@@ -600,34 +544,70 @@ std::optional<Summary> Loops::match(const Loop *l) {
       continue;
     if (sum.bounded || sum.fold)
       return std::nullopt;
-    Value *next = phi.getIncomingValueForBlock(l->getLoopLatch());
-    Instruction *update = dyn_cast<BinaryOperator>(next);
-    Value *lhs = nullptr, *rhs = nullptr;
-    unsigned opcode = 0;
-    if (update) {
-      if (update->hasNoSignedWrap() || update->hasNoUnsignedWrap())
-        return std::nullopt;
-      opcode = update->getOpcode();
-      lhs = update->getOperand(0);
-      rhs = update->getOperand(1);
-    } else if (auto *ev = dyn_cast<ExtractValueInst>(next); ev && ev->getIndices()[0] == 0) {
-      if (auto *ii = dyn_cast<WithOverflowInst>(ev->getAggregateOperand());
-          overflowCheck(ii) && ii->getBinaryOp() != Instruction::Mul) {
-        update = ii;
-        opcode = ii->getBinaryOp();
-        lhs = ii->getLHS();
-        rhs = ii->getRHS();
-        sum.checked = true;
-        sum.checkSigned = ii->isSigned();
+    auto *update = dyn_cast<BinaryOperator>(phi.getIncomingValueForBlock(l->getLoopLatch()));
+    // Follow the accumulator through the body. What it may do to the next
+    // value is the walker's to prove; here only find who else sees it.
+    bool plain = true, unchecked = false;
+    SmallSetVector<Instruction *, 8> chain;
+    chain.insert(&phi);
+    for (unsigned n = 0; n < chain.size(); ++n)
+      for (User *user : chain[n]->users()) {
+        auto *i = dyn_cast<Instruction>(user);
+        if (!i || i == &phi || (isa<PHINode>(i) && i->getParent() == sum.exit))
+          continue;
+        if (!l->contains(i)) {
+          sum.observed = true;
+          continue;
+        }
+        if (auto *ii = dyn_cast<WithOverflowInst>(i)) {
+          // The bound below needs one check, of the accumulator itself.
+          if (sum.checked || ii->getBinaryOp() == Instruction::Mul || !overflowCheck(ii))
+            return std::nullopt;
+          bool left = chain.contains(dyn_cast<Instruction>(ii->getLHS()));
+          if (!left && ii->getBinaryOp() == Instruction::Sub)
+            return std::nullopt;
+          // An unbounded addend leaves every partial total arbitrary, and
+          // its check could only fail.
+          const SCEV *e = se.getSCEV(left ? ii->getRHS() : ii->getLHS());
+          ConstantRange range = ii->isSigned() ? se.getSignedRange(e) : se.getUnsignedRange(e);
+          if (range.isFullSet())
+            return std::nullopt;
+          unsigned wide = range.getBitWidth() + 1;
+          sum.checked = true;
+          sum.checkSigned = ii->isSigned();
+          sum.low = ii->isSigned() ? range.getSignedMin().sext(wide)
+                                   : range.getUnsignedMin().zext(wide);
+          sum.high = ii->isSigned() ? range.getSignedMax().sext(wide)
+                                    : range.getUnsignedMax().zext(wide);
+          if (ii->getBinaryOp() == Instruction::Sub) {
+            std::swap(sum.low, sum.high);
+            sum.low.negate();
+            sum.high.negate();
+          }
+          if (!dt.dominates(ii->getParent(), l->getLoopLatch())) {
+            sum.low = APIntOps::smin(sum.low, APInt::getZero(wide));
+            sum.high = APIntOps::smax(sum.high, APInt::getZero(wide));
+          }
+          chain.insert(i);
+        } else if (auto *ev = dyn_cast<ExtractValueInst>(i)) {
+          if (ev->getIndices()[0] == 0) // the flag only leaves the loop
+            chain.insert(i);
+        } else if (isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(i) ||
+                   (isa<PHINode>(i) && i->getParent() != header)) {
+          plain &= !i->hasPoisonGeneratingFlags();
+          unchecked |= isa<BinaryOperator, CastInst>(i);
+          chain.insert(i);
+        } else {
+          sum.observed = true;
+        }
       }
-    }
     // A read-only scan can have an assumption, a conditional update or
     // several arithmetic operations between the accumulator and the latch.
     // Every candidate still needs a proof over the actual transition.
     if (body.writes.empty() && !body.nondet && !body.reads.empty() &&
         body.nested.empty() && l->isInnermost() && l->getExitingBlock() == header &&
         !phi.getType()->isIntegerTy(1) && !sum.checked &&
-        (body.filtered || !update || (lhs != &phi && rhs != &phi))) {
+        (body.filtered || !update || !is_contained(update->operands(), &phi))) {
       sum.bounded = &phi;
       // A contiguous read proposes an element for a min/max proof.
       // It need not dominate the latch. The walker checks the relation
@@ -645,48 +625,14 @@ std::optional<Summary> Loops::match(const Loop *l) {
           break;
         }
       }
-      continue;
     }
-    if (body.filtered || !body.writes.empty() || body.nondet || !l->isInnermost() || !update ||
-        (opcode != Instruction::Add && opcode != Instruction::Sub))
+    // The bound on a checked total counts one checked addend per iteration
+    // and nothing else.
+    if (plain && !(sum.checked && unchecked) && !body.filtered && body.writes.empty() && !body.nondet && body.nested.empty() &&
+        l->isInnermost())
+      sum.fold = &phi;
+    if (!sum.fold && !sum.bounded)
       return std::nullopt;
-    Value *addend = rhs;
-    if (lhs != &phi) {
-      if (opcode != Instruction::Add || addend != &phi)
-        return std::nullopt;
-      addend = lhs;
-    }
-    if (sum.checked) {
-      // An unbounded addend leaves every partial total arbitrary, and
-      // its check could only fail.
-      const SCEV *e = se.getSCEV(addend);
-      ConstantRange range = sum.checkSigned ? se.getSignedRange(e) : se.getUnsignedRange(e);
-      if (range.isFullSet())
-        return std::nullopt;
-      sum.low = sum.checkSigned ? range.getSignedMin() : range.getUnsignedMin();
-      sum.high = sum.checkSigned ? range.getSignedMax() : range.getUnsignedMax();
-    }
-    for (User *user : phi.users())
-      if (auto *i = dyn_cast<Instruction>(user); l->contains(i) && i != update)
-        return std::nullopt;
-    for (User *user : next->users())
-      if (user != &phi)
-        return std::nullopt;
-    for (BasicBlock *bb : l->blocks()) {
-      // No conditional writes, early exits, assumptions or hidden effects.
-      // Only an overflow check may branch, to a violation.
-      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-      auto *flag = br ? dyn_cast<ExtractValueInst>(br->getCondition()) : nullptr;
-      if (bb != header && !isa<UncondBrInst>(bb->getTerminator()) &&
-          !(flag && overflowCheck(flag->getAggregateOperand())))
-        return std::nullopt;
-      for (Instruction &i : *bb)
-        if (isa<CallBase>(i) && !overflowCheck(&i))
-          return std::nullopt;
-    }
-    sum.fold = &phi;
-    sum.addend = addend;
-    sum.subtract = opcode == Instruction::Sub;
   }
   if (body.filtered && body.writes.empty() && !sum.bounded)
     return std::nullopt;

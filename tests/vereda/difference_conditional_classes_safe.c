@@ -2,11 +2,8 @@
 // RUN: -m64 --property-file %S/properties/unreach-call.prp --k-induction --max-k-step 4
 // EXPECT: Proved by k-induction at bound 1
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: Loop invariant candidate %b[.]0 [+] -1[*]%a[.]0
-// EXPECT: Loop invariant candidate %b[.]0 [+] -1[*]%c[.]0
-// EXPECT: Loop invariant candidate %b[.]0 [+] -1[*]%d[.]0
-// EXPECT-NOT: Loop invariant candidate %(a|c)[.]0
-// Candidate log: six pairs before grouping, three ties after.
+// EXPECT: Affine analysis .* 3 equalities$
+// Three equalities tie the four counters together, not one for each pair.
 // Four counters take the same conditional step, including unsigned wraparound.
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_error(void) __attribute__((noreturn));

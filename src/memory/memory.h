@@ -112,23 +112,21 @@ struct State {
   // lifetime stores can use the per-object summary. An arbitrary replacement
   // array falls back to the exact read.
   encode::Term trackedDead;
-  // Address -> a block has been released here, including zero-byte blocks.
-  encode::Term freedStarts;
-  // Address -> number of existing, live heap objects starting there.
-  // Only lifetime transitions change it: a repeated free cannot vacate
-  // a newer object that took an older object's start.
-  encode::Term heapLive;
+  // Whether a heap block, zero-byte ones included, has been released.
+  encode::Term heapFreed;
   // Concrete SC agreement marks. Copies share a bitmap until a write; semantic
   // writes remove objects and path joins intersect the sets.
   using SCForwarding = llvm::BitVector;
   std::shared_ptr<SCForwarding> scForwardable;
-  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // Proof-only modular sum, over the whole elements in [0,end), of weight,
+  // a term over the symbol element.
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
     uint64_t id;
     encode::Term base, end, count, valid;
     llvm::Type *type;
     std::vector<uint64_t> stores;
+    encode::Term element, weight;
     encode::Term data, prov;
     CellMap known, separate;
     bool matches(const State &s) const {
@@ -223,11 +221,10 @@ public:
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed. Under
-  // reuseFreed, a heap object may also start where a heap object freed in
-  // *freed starts, as an allocator may hand a freed block back (#753): one
-  // whose new extent misses all live objects. In that mode a
-  // heap allocation records its live start in the state, unless the
-  // threaded walker supplies a reuse predicate bound by the SC schedule.
+  // reuseFreed, a heap object may also go wherever it misses all live
+  // objects once *freed records a freed heap object, as an allocator may hand
+  // a freed block back, whole or in part (#753, #1677), unless the threaded
+  // walker supplies a reuse predicate bound by the SC schedule.
   // freshStack keeps implicit argument storage in the ordinary placement
   // chain while still retaining its state for stack overlap checks.
   encode::Term allocate(encode::Term size, uint64_t align,
@@ -305,6 +302,19 @@ public:
   // Explicit pointer-to-integer conversions can reuse the bytes of a
   // mixed pointer load instead of reconstructing its numeric address.
   encode::Term integerAddress(encode::Term p);
+  // Gives the address of a pointer whose value a later constraint fixes a
+  // symbol of its own, made when the address is first asked for. Reading it
+  // through the object would need the base of every object p may name.
+  void deferPointerAddress(encode::Term p, std::string name) {
+    pointerAddresses[p.id()] = {p, {}, std::move(name)};
+  }
+  bool pointerAddressRead(encode::Term p) const {
+    auto it = pointerAddresses.find(p.id());
+    return it != pointerAddresses.end() && it->second.address;
+  }
+  // The symbol, which the caller must constrain, or an empty term if nothing
+  // asked for it: the address of p then goes through its object again.
+  encode::Term settlePointerAddress(encode::Term p);
   // Whether p is a multiple of align (a power of two). Each object a choice
   // of pointers may point to is decided on its own: by the offset alone when
   // the object's alignment already is one, so no base address is needed; a
@@ -625,6 +635,16 @@ public:
   encode::Term outOfBounds(encode::Term p, uint64_t n, bool &heap, bool &scalar);
   // Where p points into an object outOfBounds checks.
   encode::Term checked(encode::Term p);
+  // Where p is not null and the object it points into is unknown: outside the
+  // program, a literal address, or garbage.
+  encode::Term objectUnknown(encode::Term p);
+  // Whether len bytes at p, a pointer-width term, lie in one live object. For
+  // 0 bytes, p may be one past the object's end. It is false only where p is
+  // null, garbage, or in an object whose extent and lifetime were examined, and
+  // unknown elsewhere: memory from outside the program or of unknown size, a
+  // function, an object p may reach only through an integer loaded from
+  // memory, and one that setMayHaveEnded marked.
+  encode::Term allocated(const State &st, encode::Term p, encode::Term len, encode::Term unknown);
   // Positive evidence for a witness-only read: p has tracked object
   // provenance, names an existing data object (live, where lifetimes are
   // tracked), and all n bytes fit.
@@ -632,6 +652,9 @@ public:
   encode::Term readable(const State &st, encode::Term p, uint64_t n);
   // Marks the object p starts as a scalar, for outOfBounds.
   void setScalar(encode::Term p);
+  // Marks the object p starts as one whose life may have ended unseen, for
+  // allocated.
+  void setMayHaveEnded(encode::Term p);
   // Marks the heap objects p may point into as held by the C library (an
   // open stream), which untracked never counts lost.
   void setLibraryHeld(encode::Term p);
@@ -862,6 +885,7 @@ private:
     bool scalar = false, unchecked = false;
     // Kept by the C library (setLibraryHeld).
     bool libraryHeld = false;
+    bool mayHaveEnded = false; // setMayHaveEnded
     // Monotone across paths and lifetime restarts. A speculative free
     // retained after rollback can only disable an address shortcut.
     bool possiblyFreed = false;
@@ -1037,6 +1061,8 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  encode::Term readTable(const State &st, encode::Term p, llvm::Type *ty,
+                         llvm::function_ref<encode::Term(const State::Cell &, encode::Term)> finish);
   enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
@@ -1045,6 +1071,10 @@ private:
   const char *writeRange(State &st, encode::Term dst, encode::Term len, const char *name,
                          const std::function<State::Cell(const encode::Term &, bool)> &value,
                          llvm::ArrayRef<ProvEdge> from, RangeWrite mode = RangeWrite::Bytes);
+  // Where len bytes at p lie in one of the live objects ids. Leaves in ids
+  // those with a known extent.
+  encode::Term within(const State &st, encode::Term p, encode::Term len,
+                      llvm::SmallVectorImpl<uint64_t> &ids);
   // The objects of the pointers fromAddress made, kept alive.
   llvm::DenseMap<const void *, encode::Term> fromInteger;
   // Object selectors of fromProgramAddress results.
@@ -1057,6 +1087,10 @@ private:
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   // Exact inverse of a completed address-range decode; keep both terms alive.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> decodedAddresses;
+  struct PointerAddress { encode::Term pointer, address; std::string name; };
+  llvm::DenseMap<const void *, PointerAddress> pointerAddresses;
+  // The pointer each such symbol is the address of, for a load of its bytes.
+  llvm::DenseMap<const void *, encode::Term> addressedPointers;
   // Like decodedAddresses, but only for explicit conversions. Stores and
   // pointer comparisons retain the ordinary object/offset expression.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> mixedAddresses;
@@ -1111,6 +1145,8 @@ private:
   encode::Term deadMatch(const State &, encode::Term, Kind, std::vector<uint64_t> *);
   std::optional<encode::Terms::Range> pathRange(encode::Term, bool reuse = false);
   encode::Term decisiveSize(encode::Term, uint64_t, llvm::ArrayRef<uint64_t>);
+  // Whether len bytes at p's offset fit in p's object, which is one of kept.
+  encode::Term accessFits(encode::Term p, encode::Term len, llvm::ArrayRef<uint64_t> kept);
   encode::Term deadAt(const State &st, uint64_t id);
   void mergeInit(encode::Term c, const State &a0, const State &b0, State &out);
 };

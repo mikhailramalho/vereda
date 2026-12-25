@@ -6,20 +6,15 @@ extern int __VERIFIER_nondet_int(void);
 extern void reach_error(void);
 static int x, y;
 static __attribute__((noinline)) void advance(int input) {
-  if (input == 1) {
-    x = 3;
-    y = 9;
-  } else if (input == 2) {
-    x = 9;
-    y = 3;
-  } else {
+  if (input < 1 || input > 2)
     reach_error();
-  }
+  x = 3 * input;
+  y = 9 - x;
 }
 
 int main(void) {
   for (;;) {
-    if (x == 9 && y == 9)
+    if (x && x + y != 9)
       reach_error();
     int input = __VERIFIER_nondet_int();
     if (input != 1 && input != 2)

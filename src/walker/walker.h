@@ -103,6 +103,8 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  encode::Term violation; // Error condition at the arbitrary depth-one header.
+  std::map<const llvm::BasicBlock *, analysis::CandidateValues> entryValues;
   // Extending a step cannot recover a missing transition in its first
   // hypothesis. A new candidate list invalidates this record with the step.
   bool missingHistory = false;
@@ -143,17 +145,18 @@ struct InputProbe {
   };
   struct Leak {
     Input input;
+    // For the residual walk exclude [input.second, last] instead of
+    // substituting a singleton. Both endpoints are unsigned.
+    llvm::ConstantInt *last = nullptr;
     bool consumed = false;
-  };
-  struct Model {
-    llvm::ArrayRef<llvm::APInt> bits;
+    enum { Unchecked, Prefix, Complete } coverage = Unchecked;
   };
   struct Proposal {
     const llvm::APFloat &value;
     const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *sites = nullptr;
     bool used = false;
   };
-  std::variant<Closure, Leak, Model, Proposal, Continuation> policy;
+  std::variant<Closure, Leak, Proposal, Continuation> policy;
 
   // Return null for an unrestricted input. Reject a divergent exact replay.
   llvm::Constant *next(llvm::CallBase &call);
@@ -221,6 +224,9 @@ struct Options {
   bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // Loops the base case finished at every invocation, each with the bound
+  // that finished it. A sequential step unrolls them within that bound.
+  const std::map<const llvm::BasicBlock *, unsigned> *finishedBounds = nullptr;
   // Select a sequential invocation by its calls, innermost first.
   std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.
@@ -262,7 +268,6 @@ struct Options {
     std::map<const llvm::BasicBlock *, size_t> cuts;
   };
   Continuation *continuation = nullptr;
-  bool traceFloatInputs = false; // Replay an abstract model even without a witness request.
   CleanupInputs *cleanupInputs = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
@@ -281,6 +286,9 @@ struct Options {
   std::function<unsigned(unsigned)> nextBound;
   // Set only after the schedule encoding and semantic admission checks finish.
   bool *allSchedules = nullptr;
+  // Permit a counterexample-only search after an admission failure. A
+  // nonempty reason means the driver must discard any other result.
+  std::string *partialSchedule = nullptr;
   bool deadlockCheck = false;
   bool dataRaceCheck = false;
   // Explore only executions before their first spawn; never certify safety.
