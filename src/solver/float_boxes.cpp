@@ -836,7 +836,7 @@ struct Formula {
 
   // The inputs that can still change an open root in the box just evaluated,
   // widest first. The arm not taken cannot.
-  SmallVector<size_t> openInputs(ArrayRef<Value> box) {
+  SmallVector<size_t> openInputs(ArrayRef<Value> box, SmallVectorImpl<unsigned> &integer) {
     matters.resize(nodes.size());
     for (const auto *part : {&live, &inputs})
       for (unsigned i : *part) matters[i] = false;
@@ -845,6 +845,12 @@ struct Formula {
     for (unsigned i : reverse(live)) {
       if (!matters[i]) continue;
       const auto &kids = nodes[i].kids;
+      // Exponents measure the range of a float, including direct views of
+      // its bits. Record the uncertain operands outside that measure.
+      if (values[i].kind == Value::Bool)
+        for (unsigned k : kids)
+          if (nodes[k].width && !nodes[k].bitsOf && !values[k].single())
+            integer.push_back(k);
       if (nodes[i].kind == BITWUZLA_KIND_ITE && values[kids[0]].single())
         mark(kids[values[kids[0]].canTrue ? 1 : 2]);
       else
@@ -1016,7 +1022,8 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     open.pop_back();
     bool certain;
     f.possible(here.box, certain);
-    auto order = f.openInputs(here.box);
+    SmallVector<unsigned> integer;
+    auto order = f.openInputs(here.box, integer);
     auto point = here.box;
     for (auto &v : point)
       v = middle(v);
@@ -1025,6 +1032,29 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
       return holds && certain ? BoxResult::Reached : BoxResult::Open;
     if (branch && f.touches(point))
       return BoxResult::Open;
+    // Splitting an independent floating input shrinks both halves of
+    // its range. Check whether that range contributes to every remaining
+    // numerical decision, without going through an integer predicate.
+    auto independent = [&](size_t at) {
+      if (integer.empty()) return true;
+      if (here.box[at].kind != Value::FP) return false;
+      SmallVector<char> depends(f.nodes.size(), false);
+      depends[f.inputs[at]] = true;
+      bool numerical = false;
+      for (unsigned i : f.live) {
+        if (!f.matters[i]) continue;
+        const auto &n = f.nodes[i];
+        bool affected = llvm::any_of(n.kids, [&](unsigned k) { return depends[k]; });
+        if (bitwuzla_term_is_bool(n.term)) {
+          if (llvm::any_of(n.kids, [&](unsigned k) { return f.nodes[k].sem && f.matters[k]; })) {
+            numerical = true;
+            if (!affected) return false;
+          }
+        } else
+          depends[i] = affected;
+      }
+      return numerical && llvm::none_of(integer, [&](unsigned k) { return depends[k]; });
+    };
     enum { None, Exponents, Conditions } best = None;
     SmallVector<Open> next;
     for (size_t at : order) {
@@ -1044,7 +1074,7 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
       }
       if (left.size() < 2)
         gain = Conditions;
-      else if (!branch)
+      else if (!branch || (gain > best && !independent(at)))
         gain = total < here.unsettled.first + here.unsettled.second ? Conditions : None;
       if (gain > best) {
         best = gain;
