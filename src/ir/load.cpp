@@ -77,6 +77,7 @@
 #include <llvm/Transforms/Utils/ValueMapper.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
+#include <map>
 #include <set>
 
 using namespace llvm;
@@ -4942,86 +4943,101 @@ static void restrictLassoArray(Instruction &a, bool scoped) {
   a.eraseFromParent();
 }
 
-// Project a private record array onto its disjoint integer fields. The
-// original layout determines legal alignments. Each column keeps the
-// same length and index, with its own initialization and value state.
+// Project a private record array onto the disjoint integers its accesses
+// touch. An access at byte row * size + field, however its address is
+// computed, is one of element row of that field's column: row may be any sum
+// of whole records, field is constant. The original layout determines legal
+// alignments. Each column keeps the same length and index, with its own
+// initialization and value state.
 static void restrictLassoRecords(AllocaInst &a, StructType &record, bool scoped) {
   const auto &dl = a.getDataLayout();
+  unsigned bits = dl.getIndexSizeInBits(0);
   if (a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
       a.hasPoisonGeneratingAnnotations() || !record.isSized() ||
-      record.isScalableTy() || !a.getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)))
+      record.isScalableTy() || !a.getArraySize()->getType()->isIntegerTy(bits))
     return;
-  auto *layout = dl.getStructLayout(&record);
-  uint64_t stride = layout->getSizeInBytes().getFixedValue();
-  if (stride > APInt::getSignedMaxValue(dl.getIndexSizeInBits(0)).getLimitedValue() /
-                   recurrentArrayLimit)
+  uint64_t stride = dl.getTypeAllocSize(&record).getFixedValue();
+  if (!stride || stride > APInt::getSignedMaxValue(bits).getLimitedValue() / recurrentArrayLimit)
     return;
-  SmallVector<GetElementPtrInst *> rows;
-  SmallVector<std::pair<GetElementPtrInst *, unsigned>> fields;
-  for (User *u : a.users()) {
-    auto *row = dyn_cast<GetElementPtrInst>(u);
-    if (!row || row->getSourceElementType() != &record || row->getNumIndices() != 1 ||
-        row->hasPoisonGeneratingMetadata() || row->use_empty() ||
-        row->getOperand(1)->getType() != a.getArraySize()->getType() ||
-        isa<UndefValue>(row->getOperand(1)))
-      return;
-    rows.push_back(row);
-    for (User *v : row->users()) {
-      auto *field = dyn_cast<GetElementPtrInst>(v);
-      if (!field || field->getSourceElementType() != &record || field->getNumIndices() != 2 ||
-          field->hasPoisonGeneratingMetadata() || !isa<ConstantInt>(field->getOperand(1)) ||
-          !cast<ConstantInt>(field->getOperand(1))->isZero() ||
-          !field->hasAllConstantIndices() || field->use_empty())
+  struct Address {
+    Value *pointer;
+    SmallMapVector<Value *, APInt, 4> scaled; // sum of value * scale, plus offset
+    APInt offset;
+  };
+  struct Access {
+    Instruction *op;
+    Address address;
+    APInt row;
+    uint64_t field;
+  };
+  SmallVector<Address> work{{&a, {}, APInt(bits, 0)}};
+  SmallVector<GetElementPtrInst *> geps;
+  SmallVector<Access> accesses;
+  std::map<uint64_t, std::pair<Type *, AllocaInst *>> columns;
+  while (!work.empty()) {
+    Address address = work.pop_back_val();
+    for (User *u : address.pointer->users()) {
+      if (auto *gep = dyn_cast<GetElementPtrInst>(u)) {
+        Address next = address;
+        next.pointer = gep;
+        if (gep->getType()->isVectorTy() || gep->hasPoisonGeneratingMetadata() ||
+            any_of(gep->indices(), [](Value *v) { return isa<UndefValue>(v); }) ||
+            !cast<GEPOperator>(gep)->collectOffset(dl, bits, next.scaled, next.offset) ||
+            any_of(next.scaled, [&](auto &term) { return term.second.srem(stride) != 0; }))
+          return;
+        geps.push_back(gep);
+        work.push_back(std::move(next));
+        continue;
+      }
+      if (getLoadStorePointerOperand(u) != address.pointer)
         return;
-      auto *id = dyn_cast<ConstantInt>(field->getOperand(2));
-      if (!id || id->getValue().uge(record.getNumElements()))
-        return;
-      unsigned index = id->getZExtValue();
-      Type *ty = record.getElementType(index);
+      Type *ty = getLoadStoreType(u);
       if (!ty->isIntegerTy() || !is_contained({8u, 16u, 32u, 64u}, ty->getIntegerBitWidth()))
         return;
-      uint64_t offset = layout->getElementOffset(index).getFixedValue();
-      Align guaranteed = commonAlignment(commonAlignment(a.getAlign(), stride), offset);
-      if (auto *i = dyn_cast<ConstantInt>(row->getOperand(1));
-          i && i->getValue().ult(recurrentArrayLimit))
-        guaranteed = commonAlignment(a.getAlign(), offset + stride * i->getZExtValue());
-      for (User *use : field->users()) {
-        if (auto *ld = dyn_cast<LoadInst>(use)) {
-          if (ld->getType() != ty || ld->getAlign() > guaranteed)
-            return;
-        } else if (auto *st = dyn_cast<StoreInst>(use)) {
-          if (st->getValueOperand()->getType() != ty || st->getAlign() > guaranteed)
-            return;
-        } else
-          return;
+      APInt size(bits, stride), row = address.offset.sdiv(size), field = address.offset.srem(size);
+      if (field.isNegative()) { // round down: (s + 1)[-1].x
+        --row;
+        field += size;
       }
-      fields.emplace_back(field, index);
+      Align guaranteed = commonAlignment(a.getAlign(), address.offset.getZExtValue());
+      if (!address.scaled.empty())
+        guaranteed = commonAlignment(guaranteed, stride);
+      auto &column = columns[field.getZExtValue()].first;
+      if ((column && column != ty) || getLoadStoreAlignment(u) > guaranteed)
+        return;
+      column = ty;
+      accesses.push_back({cast<Instruction>(u), address, row, field.getZExtValue()});
     }
   }
-  if (fields.empty())
+  uint64_t end = 0;
+  for (auto &[field, column] : columns) {
+    if (field < end)
+      return;
+    end = field + dl.getTypeStoreSize(column.first).getFixedValue();
+  }
+  if (columns.empty() || end > stride)
     return;
-  DenseMap<unsigned, AllocaInst *> columns;
-  for (auto [field, index] : fields) {
-    auto *&column = columns[index];
-    if (!column)
-      column = IRBuilder<>(&a).CreateAlloca(record.getElementType(index), a.getArraySize());
-    auto *row = cast<GetElementPtrInst>(field->getPointerOperand());
-    auto *access = IRBuilder<>(field).CreateGEP(column->getAllocatedType(), column,
-                                               row->getOperand(1));
-    for (User *use : field->users()) {
-      if (auto *ld = dyn_cast<LoadInst>(use))
-        ld->setAlignment(Align(1));
-      else
-        cast<StoreInst>(use)->setAlignment(Align(1));
+  for (auto &[field, column] : columns)
+    column.second = IRBuilder<>(&a).CreateAlloca(column.first, a.getArraySize());
+  for (auto &[op, address, constant, field] : accesses) {
+    IRBuilder<> b(op);
+    Value *row = b.getInt(constant);
+    for (auto &[v, scale] : address.scaled) {
+      Value *term = b.CreateSExtOrTrunc(v, row->getType());
+      row = b.CreateAdd(row, b.CreateMul(term, b.getInt(scale.sdiv(APInt(bits, stride)))));
     }
-    field->replaceAllUsesWith(access);
-    field->eraseFromParent();
+    auto &[ty, column] = columns[field];
+    op->replaceUsesOfWith(address.pointer, b.CreateGEP(ty, column, row));
+    if (auto *ld = dyn_cast<LoadInst>(op))
+      ld->setAlignment(Align(1));
+    else
+      cast<StoreInst>(op)->setAlignment(Align(1));
   }
-  for (auto *row : rows)
-    row->eraseFromParent();
+  for (auto *gep : reverse(geps))
+    gep->eraseFromParent();
   a.eraseFromParent();
-  for (auto [index, column] : columns)
-    restrictLassoArray(*column, scoped);
+  for (auto &[field, column] : columns)
+    restrictLassoArray(*column.second, scoped);
 }
 
 // A saved stack pointer can only be removed if restoring it has no
