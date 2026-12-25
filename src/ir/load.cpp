@@ -52,6 +52,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/IR/ReplaceConstant.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/ADT/StringSet.h>
@@ -3305,7 +3306,7 @@ static void roundInCurrentMode(Module &m) {
 
 // The functions the models (models-<bits>.bc in dir) define, read lazily:
 // their names, not their bodies.
-static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
+static StringSet<> modelled(StringRef dir, const DataLayout &dl, bool variables = false) {
   StringSet<> names;
   SmallString<128> path(dir);
   sys::path::append(path, "models-" + std::to_string(dl.getPointerSizeInBits()) + ".bc");
@@ -3313,10 +3314,15 @@ static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
     return names;
   LLVMContext ctx;
   SMDiagnostic diag;
-  if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx))
+  if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx)) {
     for (const Function &f : *models)
       if (!f.isDeclaration() && !is_contained<StringRef>({"memcpy", "memmove", "memset"}, f.getName()))
         names.insert(f.getName());
+    if (variables)
+      for (const GlobalVariable &g : models->globals())
+        if (!g.isDeclaration())
+          names.insert(g.getName());
+  }
   return names;
 }
 
@@ -7485,6 +7491,105 @@ static void dropThreadLocalAddresses(Module &m) {
       }
 }
 
+// The address of a symbol the program only declares, weakly, is null unless a
+// library outside the program defines it. Each such symbol gets a constant of
+// unknown value that says whether one does, and every use of the address
+// becomes a choice between the symbol and null by that constant, so that all
+// uses in a run agree. The symbol itself becomes an ordinary external one,
+// whose address is not null. Runs before any pass or analysis, none of which
+// then meets an extern_weak symbol. A C library symbol is always defined.
+static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef entry,
+                                    bool checkTargets) {
+  SmallVector<Constant *, 4> weak;
+  for (GlobalObject &g : m.global_objects())
+    if (g.hasExternalWeakLinkage())
+      weak.push_back(&g);
+  if (weak.empty())
+    return;
+  dropThreadLocalAddresses(m); // the intrinsic takes only a global
+  StringSet<> models = modelled(modelsDir, m.getDataLayout(), /*variables=*/true);
+  TargetLibraryInfoImpl library(m.getTargetTriple());
+  erase_if(weak, [&](Constant *c) {
+    auto *g = cast<GlobalObject>(c);
+    g->setLinkage(GlobalValue::ExternalLinkage);
+    StringRef name = g->getName();
+    LibFunc known;
+    return models.contains(name) ||
+           (isa<Function>(g) &&
+            (library.getLibFunc(name, known) || name.starts_with("__VERIFIER_") ||
+             name.starts_with("__vereda_") || name.starts_with("pthread_") ||
+             is_contained<StringRef>({"reach_error", "__assert_fail"}, name)));
+  });
+
+  // An initializer cannot choose, so the entry function stores the parts that
+  // hold such an address before anything else runs.
+  std::function<bool(Constant *)> refers = [&](Constant *c) {
+    return is_contained(weak, c) ||
+           (!isa<GlobalValue>(c) &&
+            any_of(c->operands(), [&](Value *v) {
+              auto *op = dyn_cast<Constant>(v); // a blockaddress holds a block
+              return op && refers(op);
+            }));
+  };
+  Function *start = m.getFunction(entry);
+  for (GlobalVariable &g : m.globals()) {
+    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()))
+      continue;
+    if (!start || start->isDeclaration())
+      continue; // nothing runs
+    if (g.isThreadLocal() || !start->use_empty())
+      throw Unsupported("undefined weak symbol in the initializer of " + g.getName().str());
+    g.setConstant(false);
+    IRBuilder<> b(&*start->getEntryBlock().getFirstInsertionPt());
+    b.SetCurrentDebugLocation(DebugLoc()); // no source line: not a store to show
+    std::function<void(Constant *, Value *)> store = [&](Constant *c, Value *at) {
+      if (!refers(c))
+        return;
+      if (!isa<ConstantAggregate>(c)) {
+        b.CreateStore(c, at);
+        return;
+      }
+      for (unsigned i = 0; i < c->getNumOperands(); ++i)
+        store(cast<Constant>(c->getOperand(i)),
+              b.CreateConstInBoundsGEP2_32(c->getType(), at, 0, i));
+    };
+    store(g.getInitializer(), &g);
+  }
+
+  convertUsersOfConstantsToInstructions(weak);
+  for (Constant *symbol : weak) {
+    Type *byte = Type::getInt8Ty(m.getContext());
+    auto *defined = new GlobalVariable(m, byte, /*isConstant=*/true, GlobalValue::ExternalLinkage,
+                                       nullptr, "__vereda_defined." + symbol->getName());
+    DenseMap<Function *, Value *> addresses;
+    for (Use &use : make_early_inc_range(symbol->uses())) {
+      auto *user = dyn_cast<Instruction>(use.getUser());
+      if (!user)
+        continue;
+      Value *&address = addresses[user->getFunction()];
+      if (!address) {
+        IRBuilder<> b(&*user->getFunction()->getEntryBlock().getFirstInsertionPt());
+        b.SetCurrentDebugLocation(DebugLoc());
+        address = b.CreateSelect(b.CreateIsNotNull(b.CreateLoad(byte, defined)), symbol,
+                                 Constant::getNullValue(symbol->getType()));
+      }
+      auto *call = dyn_cast<CallBase>(user);
+      if (!call || !call->isCallee(&use)) {
+        use.set(address);
+        continue;
+      }
+      // The call stays direct; one of a null pointer does not return.
+      IRBuilder<> b(call);
+      if (checkTargets)
+        b.CreateCall(m.getOrInsertFunction("__vereda_check_call", b.getVoidTy(),
+                                           address->getType()),
+                     {address});
+      b.CreateCall(m.getOrInsertFunction("__VERIFIER_assume", b.getVoidTy(), b.getInt32Ty()),
+                   {b.CreateZExt(b.CreateIsNotNull(address), b.getInt32Ty())});
+    }
+  }
+}
+
 // Rust's C main passes the source main to std::rt::lang_start. Verify that
 // function directly rather than the unavailable runtime's startup machinery.
 static void lowerRustMain(Module &m) {
@@ -8722,6 +8827,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     f.removeFnAttr("vereda.diagnostic");
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
+  resolveWeakDeclarations(*module, models, entry, derefCheck);
 
   if (endOverflows && recurrentStates && !runtimeMain)
     restrictLassoPaths(*module, entry, search);
