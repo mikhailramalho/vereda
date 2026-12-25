@@ -1,5 +1,5 @@
-// RUN: -m32 --property unreach-call --k-induction --max-k-step 1
-// RUN: -m64 --property unreach-call --k-induction --max-k-step 1
+// RUN: -m32 --property unreach-call --k-induction --max-k-step 1 --no-summarize-array-loops
+// RUN: -m64 --property unreach-call --k-induction --max-k-step 1 --no-summarize-array-loops
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // Consecutive values of x * ~x differ by -2 * (x + 1), including wrap.
