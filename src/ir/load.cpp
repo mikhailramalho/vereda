@@ -42,6 +42,7 @@
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/IR/ConstantFPRange.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/InlineAsm.h>
@@ -77,6 +78,7 @@
 #include <llvm/Transforms/Utils/ValueMapper.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
+#include <map>
 #include <set>
 
 using namespace llvm;
@@ -1162,74 +1164,43 @@ static void checkAlignments(Module &m, bool fromClang,
   }
 }
 
-// True only when the immediate predecessor branches on a Clang ubsan
-// float-cast-overflow guard whose fcmp bounds provably cover this specific
-// cast's operand and required [lo, hi) range (preventing a wider guard such as
-// double->i32 from suppressing instrumentation on a narrower cast like double->i8).
-static bool hasUbsanFloatCastGuard(const CastInst &cast, const APFloat &loVal,
-                                   CmpInst::Predicate loPred, const APFloat &hiVal) {
-  const BasicBlock *bb = cast.getParent();
-  const BasicBlock *pred = bb->getSinglePredecessor();
-  if (!pred)
-    return false;
-  auto *br = dyn_cast<CondBrInst>(pred->getTerminator());
-  if (!br || br->getSuccessor(0) != bb)
-    return false;
-  bool callsHandler = false;
-  for (const Instruction &i : *br->getSuccessor(1))
-    if (auto *call = dyn_cast<CallBase>(&i))
-      if (const Function *f = calledFunction(*call))
-        if (f->getName() == "__ubsan_handle_float_cast_overflow_abort") {
-          callsHandler = true;
-          break;
-        }
-  if (!callsHandler)
-    return false;
-  auto *cond = dyn_cast<BinaryOperator>(br->getCondition());
-  if (!cond || cond->getOpcode() != Instruction::And)
-    return false;
-  const Value *src = cast.getOperand(0);
-  bool loCovered = false, hiCovered = false;
-  for (unsigned idx = 0; idx < 2; ++idx) {
-    auto *fc = dyn_cast<FCmpInst>(cond->getOperand(idx));
-    if (!fc || fc->getOperand(0) != src)
-      continue;
-    auto *cf = dyn_cast<ConstantFP>(fc->getOperand(1));
-    if (!cf)
-      continue;
-    APFloat c = cf->getValueAPF();
-    if (&c.getSemantics() != &loVal.getSemantics() || c.isNaN())
-      continue;
-    CmpInst::Predicate p = fc->getPredicate();
-    if (p == CmpInst::FCMP_OLT) {
-      if (c.compare(hiVal) != APFloat::cmpGreaterThan)
-        hiCovered = true;
-    } else if (p == CmpInst::FCMP_OLE) {
-      if (c.compare(hiVal) == APFloat::cmpLessThan)
-        hiCovered = true;
-    } else if (p == CmpInst::FCMP_OGT) {
-      if (loPred == CmpInst::FCMP_OGT) {
-        if (c.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      } else if (loPred == CmpInst::FCMP_OGE) {
-        // x > c implies x >= loVal iff nextUp(c) >= loVal (e.g. Clang's
-        // fcmp ogt float %x, nextDown(-2^31) for float -> i32).
-        APFloat next = c;
-        next.next(/*nextDown=*/false);
-        if (next.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      }
-    } else if (p == CmpInst::FCMP_OGE) {
-      if (loPred == CmpInst::FCMP_OGT) {
-        if (c.compare(loVal) == APFloat::cmpGreaterThan)
-          loCovered = true;
-      } else if (loPred == CmpInst::FCMP_OGE) {
-        if (c.compare(loVal) != APFloat::cmpLessThan)
-          loCovered = true;
-      }
-    }
-  }
-  return loCovered && hiCovered;
+// The values x may have where cond is holds, by the constants cond compares
+// it with.
+static ConstantFPRange rangeWhere(Value *cond, bool holds, const Value *x) {
+  Value *a, *b;
+  if (match(cond, PatternMatch::m_Not(PatternMatch::m_Value(a))))
+    return rangeWhere(a, !holds, x);
+  if (holds ? match(cond, PatternMatch::m_LogicalAnd(PatternMatch::m_Value(a),
+                                                     PatternMatch::m_Value(b)))
+            : match(cond, PatternMatch::m_LogicalOr(PatternMatch::m_Value(a),
+                                                    PatternMatch::m_Value(b))))
+    return rangeWhere(a, holds, x).intersectWith(rangeWhere(b, holds, x));
+  auto *cmp = dyn_cast<FCmpInst>(cond);
+  auto *c = cmp && cmp->getOperand(0) == x ? dyn_cast<ConstantFP>(cmp->getOperand(1)) : nullptr;
+  if (!c)
+    return ConstantFPRange::getFull(x->getType()->getFltSemantics());
+  return ConstantFPRange::makeAllowedFCmpRegion(
+      holds ? cmp->getPredicate() : cmp->getInversePredicate(), ConstantFPRange(c->getValueAPF()));
+}
+
+// Whether the branches that dominate cast leave its operand only values above
+// loVal (loPred) and below hiVal, so that a check of the cast could not fail.
+// Clang's own check of the cast does, alone or, once optimised, together with
+// a comparison of the program that made half of it redundant. One that leaves
+// a wider range (double to i32 before a cast to i8) does not.
+static bool branchesProveCast(const CastInst &cast, const DominatorTree &dt,
+                              const APFloat &loVal, CmpInst::Predicate loPred,
+                              const APFloat &hiVal) {
+  auto range = ConstantFPRange::getFull(loVal.getSemantics());
+  for (const DomTreeNode *n = dt.getNode(cast.getParent()); n; n = n->getIDom())
+    if (auto *br = dyn_cast<CondBrInst>(n->getBlock()->getTerminator()))
+      for (unsigned i : {0, 1})
+        if (dt.dominates(BasicBlockEdge(n->getBlock(), br->getSuccessor(i)), cast.getParent()))
+          range = range.intersectWith(rangeWhere(br->getCondition(), i == 0, cast.getOperand(0)));
+  return ConstantFPRange::makeSatisfyingFCmpRegion(loPred, ConstantFPRange(loVal))
+      .intersectWith(ConstantFPRange::makeSatisfyingFCmpRegion(CmpInst::FCMP_OLT,
+                                                               ConstantFPRange(hiVal)))
+      .contains(range);
 }
 
 // Gives a check the comment ESBMC gives the same check (ir::checkComment).
@@ -1244,10 +1215,17 @@ static std::string floatCastComment(const Instruction &cast) {
          (cast.getOpcode() == Instruction::FPToSI ? "signedbv" : "unsignedbv") + " on typecast";
 }
 
-// The operation a clang sanitizer check at call guards: the first
-// instrumented one on from the branch into the check's block, past the
-// checks clang chains in front of it (whose blocks end in unreachable).
+// The operation a clang sanitizer check at call guards: the first of the
+// kind it checks on from the branch into the check's block, past the checks
+// clang chains in front of it (whose blocks end in unreachable). Optimised
+// code moves an operation past the checks of others, and leaves their
+// arithmetic unmarked, so operations of another kind are passed over.
 static Instruction *guardedOperation(CallBase &call) {
+  StringRef callee = calledFunction(call)->getName();
+  unsigned code = callee == "llvm.ubsantrap"
+                      ? cast<ConstantInt>(call.getArgOperand(0))->getZExtValue()
+                  : callee == "__ubsan_handle_divrem_overflow_abort" ? 3
+                                                                     : 5;
   BasicBlock *check = call.getParent();
   BasicBlock *pred = check->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
@@ -1258,9 +1236,18 @@ static Instruction *guardedOperation(CallBase &call) {
         continue;
       switch (i.getOpcode()) {
       case Instruction::SDiv: case Instruction::SRem: case Instruction::UDiv:
-      case Instruction::URem: case Instruction::Shl: case Instruction::LShr:
-      case Instruction::AShr: case Instruction::FPToSI: case Instruction::FPToUI:
-        return &i;
+      case Instruction::URem:
+        if (code == 3) // DivremOverflow
+          return &i;
+        break;
+      case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
+        if (code == 20) // ShiftOutOfBounds
+          return &i;
+        break;
+      case Instruction::FPToSI: case Instruction::FPToUI:
+        if (code == 5) // FloatCastOverflow
+          return &i;
+        break;
       }
     }
     br = dyn_cast<CondBrInst>(next->getTerminator());
@@ -1275,33 +1262,26 @@ static Instruction *guardedOperation(CallBase &call) {
 }
 
 // Whether trap, clang's check of a negation, guards abs, labs or llabs: its
-// branch tests the overflow of 0 - x, whose result a select on x < 0 takes
-// and x the other arm, as clang builds them.
+// branch tests the overflow of 0 - x, and a select that clang marks as its
+// own chooses between the result and x. A select the program writes has no
+// such mark, and that of abs(-x) chooses between -x and its negation.
 static bool guardsAbs(const CallBase &trap) {
   const BasicBlock *pred = trap.getParent()->getSinglePredecessor();
   auto *br = pred ? dyn_cast<CondBrInst>(pred->getTerminator()) : nullptr;
-  Value *ok = nullptr;
-  if (!br || !match(br->getCondition(), PatternMatch::m_Not(PatternMatch::m_Value(ok))))
+  if (!br)
     return false;
-  auto *bit = dyn_cast<ExtractValueInst>(ok);
+  Value *overflow = br->getCondition();
+  match(overflow, PatternMatch::m_Not(PatternMatch::m_Value(overflow)));
+  auto *bit = dyn_cast<ExtractValueInst>(overflow);
   auto *sub = bit ? dyn_cast<IntrinsicInst>(bit->getAggregateOperand()) : nullptr;
-  if (!sub || sub->getIntrinsicID() != Intrinsic::ssub_with_overflow)
-    return false;
-  Value *x = sub->getArgOperand(1);
-  for (User *u : sub->users()) {
-    auto *neg = dyn_cast<ExtractValueInst>(u);
-    if (!neg || neg->getIndices()[0] != 0)
-      continue;
-    for (User *s : neg->users()) {
-      auto *sel = dyn_cast<SelectInst>(s);
-      auto *cmp = sel ? dyn_cast<ICmpInst>(sel->getCondition()) : nullptr;
-      auto *zero = cmp ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
-      if (zero && zero->isZero() && cmp->getPredicate() == ICmpInst::ICMP_SLT &&
-          cmp->getOperand(0) == x && sel->getTrueValue() == neg && sel->getFalseValue() == x)
-        return true;
-    }
-  }
-  return false;
+  return sub && sub->getIntrinsicID() == Intrinsic::ssub_with_overflow &&
+         any_of(sub->users(), [&](User *result) {
+           return result != bit && any_of(result->users(), [&](User *u) {
+             auto *select = dyn_cast<SelectInst>(u);
+             return select && select->hasMetadata(LLVMContext::MD_nosanitize) &&
+                    is_contained(select->operands(), sub->getArgOperand(1));
+           });
+         });
 }
 
 // The kinds a division trap's branch condition checks: a divisor compared
@@ -1543,18 +1523,18 @@ static void nameSanitizerChecks(Module &m) {
       continue;
     switch (op->getOpcode()) {
     case Instruction::SDiv:
-    case Instruction::SRem: {
-      if (callee != "__ubsan_handle_divrem_overflow_abort" &&
-          !(code && code->equalsInt(3))) // DivremOverflow
-        break;
+    case Instruction::SRem:
+    case Instruction::UDiv:
+    case Instruction::URem: {
       // A trap whose branches check only the divisor is a division by zero.
+      // The operation does not tell: a signed one may be gone, its trap kept.
       std::set<std::string> names;
       if (code)
         for (BasicBlock *pred : predecessors(c->getParent()))
           trapSanitizers(*c, pred, names);
       if (names.size() == 1 && names.count("integer-divide-by-zero"))
         nameCheck(*c, DivisionByZero);
-      else
+      else if (op->getOpcode() == Instruction::SDiv || op->getOpcode() == Instruction::SRem)
         nameCheck(*c, std::string("arithmetic overflow on ") +
                           (op->getOpcode() == Instruction::SDiv ? "div" : "modulus"));
       break;
@@ -1562,8 +1542,6 @@ static void nameSanitizerChecks(Module &m) {
     case Instruction::Shl:
     case Instruction::LShr:
     case Instruction::AShr: {
-      if (!code || !code->equalsInt(20)) // ShiftOutOfBounds
-        break;
       nameCheck(*c, Twine("undefined behavior on shift operation ") + op->getOpcodeName());
       // Split only clang's signed shl shape: the predecessor branches on
       // exponent-ok and a phi of the base check, straight into the shl's
@@ -1605,8 +1583,7 @@ static void nameSanitizerChecks(Module &m) {
     }
     case Instruction::FPToSI:
     case Instruction::FPToUI:
-      if (callee == "__ubsan_handle_float_cast_overflow_abort")
-        nameCheck(*c, floatCastComment(*op));
+      nameCheck(*c, floatCastComment(*op));
       break;
     }
   }
@@ -1624,6 +1601,9 @@ static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only =
       if (auto *c = dyn_cast<CastInst>(&i);
           c && (c->getOpcode() == Instruction::FPToSI || c->getOpcode() == Instruction::FPToUI))
         casts.push_back(c);
+    std::optional<DominatorTree> dt;
+    if (!casts.empty())
+      dt.emplace(f);
     for (CastInst *c : casts) {
       Value *src = c->getOperand(0);
       Type *srcTy = src->getType(), *dstTy = c->getType();
@@ -1670,7 +1650,7 @@ static void checkFloatCasts(Module &m, const SmallPtrSetImpl<Function *> *only =
         loVal.changeSign();
         loPred = CmpInst::FCMP_OGE;
       }
-      if (!isa<FixedVectorType>(srcTy) && hasUbsanFloatCastGuard(*c, loVal, loPred, hiVal))
+      if (!isa<FixedVectorType>(srcTy) && branchesProveCast(*c, *dt, loVal, loPred, hiVal))
         continue;
       IRBuilder<> b(c);
       b.SetCurrentDebugLocation(c->getDebugLoc());
@@ -4942,86 +4922,101 @@ static void restrictLassoArray(Instruction &a, bool scoped) {
   a.eraseFromParent();
 }
 
-// Project a private record array onto its disjoint integer fields. The
-// original layout determines legal alignments. Each column keeps the
-// same length and index, with its own initialization and value state.
+// Project a private record array onto the disjoint integers its accesses
+// touch. An access at byte row * size + field, however its address is
+// computed, is one of element row of that field's column: row may be any sum
+// of whole records, field is constant. The original layout determines legal
+// alignments. Each column keeps the same length and index, with its own
+// initialization and value state.
 static void restrictLassoRecords(AllocaInst &a, StructType &record, bool scoped) {
   const auto &dl = a.getDataLayout();
+  unsigned bits = dl.getIndexSizeInBits(0);
   if (a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError() ||
       a.hasPoisonGeneratingAnnotations() || !record.isSized() ||
-      record.isScalableTy() || !a.getArraySize()->getType()->isIntegerTy(dl.getIndexSizeInBits(0)))
+      record.isScalableTy() || !a.getArraySize()->getType()->isIntegerTy(bits))
     return;
-  auto *layout = dl.getStructLayout(&record);
-  uint64_t stride = layout->getSizeInBytes().getFixedValue();
-  if (stride > APInt::getSignedMaxValue(dl.getIndexSizeInBits(0)).getLimitedValue() /
-                   recurrentArrayLimit)
+  uint64_t stride = dl.getTypeAllocSize(&record).getFixedValue();
+  if (!stride || stride > APInt::getSignedMaxValue(bits).getLimitedValue() / recurrentArrayLimit)
     return;
-  SmallVector<GetElementPtrInst *> rows;
-  SmallVector<std::pair<GetElementPtrInst *, unsigned>> fields;
-  for (User *u : a.users()) {
-    auto *row = dyn_cast<GetElementPtrInst>(u);
-    if (!row || row->getSourceElementType() != &record || row->getNumIndices() != 1 ||
-        row->hasPoisonGeneratingMetadata() || row->use_empty() ||
-        row->getOperand(1)->getType() != a.getArraySize()->getType() ||
-        isa<UndefValue>(row->getOperand(1)))
-      return;
-    rows.push_back(row);
-    for (User *v : row->users()) {
-      auto *field = dyn_cast<GetElementPtrInst>(v);
-      if (!field || field->getSourceElementType() != &record || field->getNumIndices() != 2 ||
-          field->hasPoisonGeneratingMetadata() || !isa<ConstantInt>(field->getOperand(1)) ||
-          !cast<ConstantInt>(field->getOperand(1))->isZero() ||
-          !field->hasAllConstantIndices() || field->use_empty())
+  struct Address {
+    Value *pointer;
+    SmallMapVector<Value *, APInt, 4> scaled; // sum of value * scale, plus offset
+    APInt offset;
+  };
+  struct Access {
+    Instruction *op;
+    Address address;
+    APInt row;
+    uint64_t field;
+  };
+  SmallVector<Address> work{{&a, {}, APInt(bits, 0)}};
+  SmallVector<GetElementPtrInst *> geps;
+  SmallVector<Access> accesses;
+  std::map<uint64_t, std::pair<Type *, AllocaInst *>> columns;
+  while (!work.empty()) {
+    Address address = work.pop_back_val();
+    for (User *u : address.pointer->users()) {
+      if (auto *gep = dyn_cast<GetElementPtrInst>(u)) {
+        Address next = address;
+        next.pointer = gep;
+        if (gep->getType()->isVectorTy() || gep->hasPoisonGeneratingMetadata() ||
+            any_of(gep->indices(), [](Value *v) { return isa<UndefValue>(v); }) ||
+            !cast<GEPOperator>(gep)->collectOffset(dl, bits, next.scaled, next.offset) ||
+            any_of(next.scaled, [&](auto &term) { return term.second.srem(stride) != 0; }))
+          return;
+        geps.push_back(gep);
+        work.push_back(std::move(next));
+        continue;
+      }
+      if (getLoadStorePointerOperand(u) != address.pointer)
         return;
-      auto *id = dyn_cast<ConstantInt>(field->getOperand(2));
-      if (!id || id->getValue().uge(record.getNumElements()))
-        return;
-      unsigned index = id->getZExtValue();
-      Type *ty = record.getElementType(index);
+      Type *ty = getLoadStoreType(u);
       if (!ty->isIntegerTy() || !is_contained({8u, 16u, 32u, 64u}, ty->getIntegerBitWidth()))
         return;
-      uint64_t offset = layout->getElementOffset(index).getFixedValue();
-      Align guaranteed = commonAlignment(commonAlignment(a.getAlign(), stride), offset);
-      if (auto *i = dyn_cast<ConstantInt>(row->getOperand(1));
-          i && i->getValue().ult(recurrentArrayLimit))
-        guaranteed = commonAlignment(a.getAlign(), offset + stride * i->getZExtValue());
-      for (User *use : field->users()) {
-        if (auto *ld = dyn_cast<LoadInst>(use)) {
-          if (ld->getType() != ty || ld->getAlign() > guaranteed)
-            return;
-        } else if (auto *st = dyn_cast<StoreInst>(use)) {
-          if (st->getValueOperand()->getType() != ty || st->getAlign() > guaranteed)
-            return;
-        } else
-          return;
+      APInt size(bits, stride), row = address.offset.sdiv(size), field = address.offset.srem(size);
+      if (field.isNegative()) { // round down: (s + 1)[-1].x
+        --row;
+        field += size;
       }
-      fields.emplace_back(field, index);
+      Align guaranteed = commonAlignment(a.getAlign(), address.offset.getZExtValue());
+      if (!address.scaled.empty())
+        guaranteed = commonAlignment(guaranteed, stride);
+      auto &column = columns[field.getZExtValue()].first;
+      if ((column && column != ty) || getLoadStoreAlignment(u) > guaranteed)
+        return;
+      column = ty;
+      accesses.push_back({cast<Instruction>(u), address, row, field.getZExtValue()});
     }
   }
-  if (fields.empty())
+  uint64_t end = 0;
+  for (auto &[field, column] : columns) {
+    if (field < end)
+      return;
+    end = field + dl.getTypeStoreSize(column.first).getFixedValue();
+  }
+  if (columns.empty() || end > stride)
     return;
-  DenseMap<unsigned, AllocaInst *> columns;
-  for (auto [field, index] : fields) {
-    auto *&column = columns[index];
-    if (!column)
-      column = IRBuilder<>(&a).CreateAlloca(record.getElementType(index), a.getArraySize());
-    auto *row = cast<GetElementPtrInst>(field->getPointerOperand());
-    auto *access = IRBuilder<>(field).CreateGEP(column->getAllocatedType(), column,
-                                               row->getOperand(1));
-    for (User *use : field->users()) {
-      if (auto *ld = dyn_cast<LoadInst>(use))
-        ld->setAlignment(Align(1));
-      else
-        cast<StoreInst>(use)->setAlignment(Align(1));
+  for (auto &[field, column] : columns)
+    column.second = IRBuilder<>(&a).CreateAlloca(column.first, a.getArraySize());
+  for (auto &[op, address, constant, field] : accesses) {
+    IRBuilder<> b(op);
+    Value *row = b.getInt(constant);
+    for (auto &[v, scale] : address.scaled) {
+      Value *term = b.CreateSExtOrTrunc(v, row->getType());
+      row = b.CreateAdd(row, b.CreateMul(term, b.getInt(scale.sdiv(APInt(bits, stride)))));
     }
-    field->replaceAllUsesWith(access);
-    field->eraseFromParent();
+    auto &[ty, column] = columns[field];
+    op->replaceUsesOfWith(address.pointer, b.CreateGEP(ty, column, row));
+    if (auto *ld = dyn_cast<LoadInst>(op))
+      ld->setAlignment(Align(1));
+    else
+      cast<StoreInst>(op)->setAlignment(Align(1));
   }
-  for (auto *row : rows)
-    row->eraseFromParent();
+  for (auto *gep : reverse(geps))
+    gep->eraseFromParent();
   a.eraseFromParent();
-  for (auto [index, column] : columns)
-    restrictLassoArray(*column, scoped);
+  for (auto &[field, column] : columns)
+    restrictLassoArray(*column.second, scoped);
 }
 
 // A saved stack pointer can only be removed if restoring it has no
@@ -6569,33 +6564,81 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // union holding arr + 100 (github_9937_nested.c) rebuilds the pointer so.
 // Until InstCombine has run, each conversion that reaches either kind of
 // comparison goes through __vereda_keep_address, which
-// keepAddressCompares(m, false) then removes. The other uses are left to
+// keepAddressCompares(m, false) then removes; settleOverflowChecks, which
+// runs InstCombine again, is wrapped the same way. The other uses are left to
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
 //
-// InstCombine also gives an integer read right after a pointer was stored
-// there that pointer, converted. That is done first, so that a comparison of
-// two such reads is kept too.
-static void convertForwardedPointers(Module &m) {
+// InstCombine also gives a load the value stored there before it in the same
+// block, converted if the types differ. That is done first for a pointer read
+// as an integer and for a value computed from a conversion, so that an
+// address compared after a trip through memory is kept too.
+
+// Integer operations InstCombine can fold an address comparison through.
+static bool carriesAddress(User *u) {
+  if (isa<BinaryOperator, PHINode, SelectInst, FreezeInst>(u) ||
+      (isa<CastInst>(u) && !isa<IntToPtrInst>(u)))
+    return true;
+  auto *ii = dyn_cast<IntrinsicInst>(u);
+  switch (ii ? ii->getIntrinsicID() : Intrinsic::not_intrinsic) {
+  case Intrinsic::bswap:
+  case Intrinsic::bitreverse:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+  case Intrinsic::abs:
+  case Intrinsic::smax:
+  case Intrinsic::smin:
+  case Intrinsic::umax:
+  case Intrinsic::umin:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void forwardStoredAddresses(Module &m) {
   PassAnalyses analyses;
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
-    BatchAAResults aa(analyses.functions.getResult<AAManager>(f));
-    SmallVector<std::pair<LoadInst *, Value *>, 4> forwarded;
-    for (Instruction &i : instructions(f))
-      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple() &&
-          load->getType()->isIntegerTy(m.getDataLayout().getPointerSizeInBits())) {
-        bool sameLoad = false;
-        Value *v = FindAvailableLoadedValue(load, aa, &sameLoad);
-        if (v && !sameLoad && v->getType()->isPointerTy())
-          forwarded.emplace_back(load, v);
+    // The values computed from a converted pointer.
+    SmallPtrSet<Value *, 16> reached;
+    auto reach = [&](Value *from) {
+      SmallVector<Value *, 8> work{from};
+      while (!work.empty()) {
+        Value *v = work.pop_back_val();
+        if (reached.insert(v).second)
+          copy_if(v->users(), std::back_inserter(work), carriesAddress);
       }
-    for (auto [load, v] : forwarded) {
-      IRBuilder<> b(load);
-      load->replaceAllUsesWith(b.CreatePtrToInt(v, load->getType()));
-      load->eraseFromParent();
+    };
+    for (Instruction &i : instructions(f))
+      if (addressOperand(&i) && i.getType()->isIntegerTy())
+        reach(&i);
+    AAResults &aa = analyses.functions.getResult<AAManager>(f);
+    // A load forwarded late may reach, through a phi, a value stored earlier.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (Instruction &i : make_early_inc_range(instructions(f))) {
+        auto *load = dyn_cast<LoadInst>(&i);
+        if (!load || !load->isSimple())
+          continue;
+        // The cache of one query must not outlive the loads erased here.
+        BatchAAResults batch(aa);
+        bool sameLoad = false;
+        Value *v = FindAvailableLoadedValue(load, batch, &sameLoad, /*MaxInstsToScan=*/~0u);
+        if (!v || sameLoad ||
+            !(reached.contains(v) || (v->getType()->isPointerTy() && load->getType()->isIntegerTy())))
+          continue;
+        Value *value = IRBuilder<>(load).CreateBitOrPointerCast(v, load->getType());
+        load->replaceAllUsesWith(value);
+        load->eraseFromParent();
+        if (value->getType()->isIntegerTy()) {
+          reached.erase(value); // it has new users
+          reach(value);
+        }
+        changed = true;
+      }
     }
   }
 }
@@ -6613,7 +6656,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
-  convertForwardedPointers(m);
+  forwardStoredAddresses(m);
   // A check, or UBSan's report of one, reads the value only to decide or
   // print the property; the program never sees what it read.
   auto reportsOnly = [](User *u) {
@@ -6621,27 +6664,6 @@ static void keepAddressCompares(Module &m, bool keep) {
     Function *callee = c ? calledFunction(*c) : nullptr;
     return callee && (callee->getName().starts_with("__ubsan_handle_") ||
                       callee->getName().starts_with("__vereda_check_"));
-  };
-  // Integer operations InstCombine can fold an address comparison through.
-  auto transparent = [](User *u) {
-    if (isa<BinaryOperator, PHINode, SelectInst, FreezeInst>(u) ||
-        (isa<CastInst>(u) && !isa<IntToPtrInst>(u)))
-      return true;
-    auto *ii = dyn_cast<IntrinsicInst>(u);
-    switch (ii ? ii->getIntrinsicID() : Intrinsic::not_intrinsic) {
-    case Intrinsic::bswap:
-    case Intrinsic::bitreverse:
-    case Intrinsic::fshl:
-    case Intrinsic::fshr:
-    case Intrinsic::abs:
-    case Intrinsic::smax:
-    case Intrinsic::smin:
-    case Intrinsic::umax:
-    case Intrinsic::umin:
-      return true;
-    default:
-      return false;
-    }
   };
   // Whether the pointer an inttoptr makes, through selects, phis and address
   // computations, is compared with a non-constant pointer, or leaves the
@@ -6705,7 +6727,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       if (!reached.insert(v).second)
         continue;
       for (User *u : v->users())
-        if (transparent(u)) {
+        if (carriesAddress(u)) {
           if (!relative(u))
             work.push_back(u);
         } else if (isa<ICmpInst, CondBrInst, SwitchInst>(u))
@@ -6771,7 +6793,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
   if (escapes || !kept.empty())
-    m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
+    m.setModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
 static Error runPipeline(Module &m, StringRef pipeline,
@@ -7995,8 +8017,45 @@ static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef en
              is_contained<StringRef>({"reach_error", "__assert_fail"}, name)));
   });
 
+  if (weak.empty())
+    return;
+
+  // Assembly names an object without an IR use.
+  std::string assembly;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *call = dyn_cast<CallBase>(&i); call && call->isInlineAsm())
+        assembly += asmText(*call) + "\n";
+  // Whether nothing that runs can read g: every chain of its users ends in
+  // private globals or in the compiler's retention list. A function, an alias,
+  // a global another module or the loader sees, and assembly can all read it.
+  auto unread = [&](const GlobalVariable &g) {
+    if (!m.getModuleInlineAsm().empty())
+      return false;
+    SmallSetVector<const Constant *, 8> holders;
+    holders.insert(&g);
+    for (unsigned i = 0; i < holders.size(); ++i) {
+      if (auto *held = dyn_cast<GlobalValue>(holders[i])) {
+        auto *var = dyn_cast<GlobalVariable>(held);
+        if (var && compilerRetentionList(*var))
+          continue;
+        if (!var || !var->hasLocalLinkage() || runsAtLoad(*var) ||
+            StringRef(assembly).contains(GlobalValue::dropLLVMManglingEscape(var->getName())))
+          return false;
+      }
+      for (const User *user : holders[i]->users()) {
+        auto *holder = dyn_cast<Constant>(user);
+        if (!holder)
+          return false;
+        holders.insert(holder);
+      }
+    }
+    return true;
+  };
+
   // An initializer cannot choose, so the entry function stores the parts that
-  // hold such an address before anything else runs.
+  // hold such an address before anything else runs. A global nothing reads
+  // keeps its initializer.
   std::function<bool(Constant *)> refers = [&](Constant *c) {
     return is_contained(weak, c) ||
            (!isa<GlobalValue>(c) &&
@@ -8007,7 +8066,8 @@ static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef en
   };
   Function *start = m.getFunction(entry);
   for (GlobalVariable &g : m.globals()) {
-    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()))
+    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()) ||
+        unread(g))
       continue;
     if (!start || start->isDeclaration())
       continue; // nothing runs
@@ -9863,7 +9923,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
     auto compared = holdComparedLocals(*module);
+    // Settling runs InstCombine too, on code where promoting globals may have
+    // brought two conversions together. Without the flag no address is reused.
+    bool addresses = module->getModuleFlag("vereda.address-compares");
+    if (addresses)
+      keepAddressCompares(*module, true);
     settleOverflowChecks(*module, library);
+    if (addresses)
+      keepAddressCompares(*module, false);
     releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA

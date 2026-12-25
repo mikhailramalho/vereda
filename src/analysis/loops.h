@@ -52,20 +52,18 @@ struct Summary {
   // the completed loop, whose stores dominate every back edge.
   bool filtered = false;
   bool nondet = false; // the body calls a __VERIFIER_nondet_ function
-  // A modular read-only fold. Only the update and loop-exit values may
-  // observe the accumulator; its arbitrary representative is never checked.
+  // An accumulator of a read-only loop. The walker proves that an iteration
+  // adds an amount that does not depend on it.
   llvm::PHINode *fold = nullptr;
+  // A branch, check, address or call in the body can see the accumulator.
+  bool observed = false;
   // A read-only reduction with a proof of its transition at an arbitrary
   // index. A scanned element may supply an extremal bound at the exit.
   llvm::PHINode *bounded = nullptr;
   const llvm::SCEVAddRecExpr *scan = nullptr;
-  llvm::Value *addend = nullptr;
-  // A zero count whose intermediate values remain observable. Requires a
-  // checked, nonwrapping cardinality certificate for this exact domain.
-  llvm::LoadInst *predicateLoad = nullptr;
-  bool subtract = false;
-  // An overflow-checked fold: every addend lies in [low, high], signed or
-  // unsigned as its check, which bounds each partial total.
+  // An overflow-checked fold: the change of each iteration lies in the
+  // signed range [low, high], one bit wider than the accumulator, which
+  // bounds each partial total.
   bool checked = false, checkSigned = false;
   llvm::APInt low, high;
   // Exact final state for a pure loop with a constant transition count.

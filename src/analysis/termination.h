@@ -26,6 +26,8 @@ struct Termination {
   // Why a walk shows it only if it reaches no such call: a bodyless
   // function that may call back into the program; empty when there is none.
   std::string callback;
+  // A loop's proof used that its accesses stay inside one object.
+  bool leavesObject = false;
 };
 
 // Whether c calls a bodyless function that may call one of the program.
