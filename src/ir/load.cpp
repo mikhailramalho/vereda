@@ -6097,7 +6097,7 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   // walker, which refuses it when reached.
   auto lowerable = [&](Instruction &inst, bool (*is)(StringRef)) {
     Function *f = callee(inst);
-    if (!f || !is(f->getName()))
+    if (!f || !f->isDeclaration() || !is(f->getName()))
       return false;
     auto &c = cast<CallInst>(inst);
     return c.arg_size() >= 1 + (is == isLongjmp) && c.getArgOperand(0)->getType()->isPointerTy() &&
@@ -6565,7 +6565,7 @@ static bool foldKeepsReads(const CallBase &c, StringRef name) {
 // Leaves the other calls to the models, which make every read.
 static void keepLibraryReads(Module &m, const StringSet<> &models) {
   for (Function &f : m) {
-    if (!models.contains(f.getName()))
+    if (!f.isDeclaration() || !models.contains(f.getName()))
       continue;
     for (User *u : f.users())
       if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f &&
@@ -9197,6 +9197,71 @@ static void splitThreadAggregate(Instruction &i) {
   i.eraseFromParent();
 }
 
+// A function the program defines under a library name does what its body
+// does. LLVM goes by the name alone, and would fold its calls or make new
+// ones: every function gets clang's -fno-builtin-<name> attribute, also in
+// the units that only declare it.
+static void keepOwnLibraryNames(Module &m) {
+  TargetLibraryInfoImpl library(m.getTargetTriple());
+  SmallVector<std::string, 4> own;
+  LibFunc known;
+  for (Function &f : m)
+    if (!f.isDeclaration() && library.getLibFunc(f.getName(), known))
+      own.push_back(("no-builtin-" + f.getName()).str());
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (const std::string &name : own)
+        f.addFnAttr(name);
+}
+
+// A header promises things of the library's function: that malloc returns fresh
+// memory, that strlen writes none. The program's own definition of that name
+// inherits the promise and may not keep it, and LLVM would trust it: what a
+// body does is what it shows, and function-attrs infers that again. The IR
+// does not tell a header's attribute from the program's own (tempnam's from
+// that of a function my_alloc), so the promises go from every definition and
+// its calls. nonnull binds the caller and is checked; a body that returns
+// despite noreturn ends in an unreachable, checked too.
+static void dropBodyPromises(Module &m) {
+  AttributeMask fn, ret, param;
+  for (auto k : {Attribute::Memory, Attribute::WillReturn, Attribute::AllocSize,
+                 Attribute::AllocKind, Attribute::NoFree, Attribute::NoSync,
+                 Attribute::NoCallback, Attribute::Speculatable})
+    fn.addAttribute(k);
+  for (auto k : {Attribute::NoAlias, Attribute::Alignment})
+    ret.addAttribute(k);
+  for (auto k : {Attribute::Returned, Attribute::Captures, Attribute::ReadNone,
+                 Attribute::ReadOnly, Attribute::WriteOnly, Attribute::NoFree,
+                 Attribute::AllocAlign, Attribute::AllocatedPointer, Attribute::Initializes})
+    param.addAttribute(k);
+  // Clang writes alloc_align, when the alignment is no constant, as an assume
+  // of the call's result.
+  SmallSetVector<User *, 4> alignments;
+  auto drop = [&](auto &on, unsigned args) {
+    on.removeFnAttrs(fn);
+    on.removeRetAttrs(ret);
+    for (unsigned i = 0; i < args; ++i)
+      on.removeParamAttrs(i, param);
+  };
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    drop(f, f.arg_size());
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (auto *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCastsAndAliases());
+            callee && !callee->isDeclaration()) {
+          drop(*c, c->arg_size());
+          if (c->getType()->isPointerTy())
+            for (User *u : c->users())
+              if (isa<AssumeInst>(u))
+                alignments.insert(u);
+        }
+  }
+  for (User *u : alignments)
+    cast<Instruction>(u)->eraseFromParent();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -9213,6 +9278,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto module = std::move(*parsed);
   if (inputHasOverflowChecks)
     *inputHasOverflowChecks = hasOverflowChecks(*module);
+  keepOwnLibraryNames(*module);
   modelSignals(*module, entry);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
@@ -9477,6 +9543,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
+  dropBodyPromises(*module);
 
   for (Function &f : *module)
     f.removeFnAttr("vereda.diagnostic");
