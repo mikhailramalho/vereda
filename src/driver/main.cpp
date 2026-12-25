@@ -4158,10 +4158,6 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
-            if (reason == BaseYield::SharedCut) {
-              ++owedBase;
-              return false;
-            }
             if (reason == BaseYield::Exact && baseHasAdvanced)
               return false;
             unsigned next = nextDoublingBound(walked);
@@ -4198,6 +4194,22 @@ static int run(int argc, char **argv) {
               baseResult = r;
             return baseResult.has_value();
           };
+          // While steps close, a proof needs no deeper base. The deferred
+          // turns come due when a step fails, or when its abstraction does
+          // and only a costlier exact query is left.
+          auto advanceOwed = [&] {
+            for (; owedBase; --owedBase)
+              if (advanceBase(BaseYield::InnerCut))
+                return true;
+            return false;
+          };
+          auto yieldToBase = [&](BaseYield reason) {
+            if (reason == BaseYield::SharedCut) {
+              ++owedBase;
+              return false;
+            }
+            return reason == BaseYield::Exact && owedBase ? advanceOwed() : advanceBase(reason);
+          };
           // Different steps can reach the same inner loop. Share the
           // producer choices, but keep each step's rejection history.
           // Leave resumable walks and diagnostic queries alone.
@@ -4229,7 +4241,7 @@ static int run(int argc, char **argv) {
                                  (!baseHasAdvanced && hasPacked) ||
                                      (additionalHypotheses && stepHeaders.size() > 1),
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
-                                 /*witnessReplay=*/false, advanceBase, hints,
+                                 /*witnessReplay=*/false, yieldToBase, hints,
                                  std::exchange(yieldAt, 0));
           };
           ++invocation;
@@ -4254,11 +4266,8 @@ static int run(int argc, char **argv) {
           }
           abstracted |= usedInner;
           holds = *result;
-          // While steps close, a proof needs no deeper base. One that does
-          // not gives the base every turn deferred at a shared cut.
-          for (; !holds && owedBase; --owedBase)
-            if (advanceBase(BaseYield::InnerCut))
-              return *baseResult;
+          if (!holds && advanceOwed())
+            return *baseResult;
           if (path.empty())
             break;
           // Only one path's solver is live. Keep the union of candidate
