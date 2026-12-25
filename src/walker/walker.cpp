@@ -6378,12 +6378,43 @@ private:
     return *fi;
   }
 
+  // Resolve the property semantics of a direct call once for both
+  // execution and effect analysis. Some targets override a definition,
+  // while ordinary assertion builtins only apply to declarations.
+  enum class CheckCall { Ordinary, Target, Label, Predicate, Report };
+  static CheckCall checkCall(Property property, const Function &f, unsigned args) {
+    StringRef name = ir::libraryName(f);
+    if (property == Property::UnreachCall && name == "reach_error")
+      return CheckCall::Target;
+    if (name == "__vereda_error_label")
+      return CheckCall::Label;
+    if (f.isDeclaration()) {
+      if (ir::reportsError(name, args))
+        return CheckCall::Report;
+      if (name == "__VERIFIER_assert" || (name == "assert" && args == 1))
+        return CheckCall::Predicate;
+    }
+    return CheckCall::Ordinary;
+  }
+
   analysis::Loops &loopsFor(FunctionInfo &fi, Function &f) {
     if (!fi.loops) {
+      bool assertions = opts.assertions && counts(false);
+      auto effect = [property = opts.property, assertions](const Function &f, unsigned args) {
+        using Call = analysis::Counted::Call;
+        switch (checkCall(property, f, args)) {
+        case CheckCall::Target: return Call::Violation;
+        case CheckCall::Label:
+          return property == Property::UnreachCall || assertions ? Call::Violation : Call::Ordinary;
+        case CheckCall::Report: return assertions ? Call::Violation : Call::Ordinary;
+        case CheckCall::Predicate: return assertions ? Call::Predicate : Call::Ordinary;
+        case CheckCall::Ordinary: return Call::Ordinary;
+        }
+        llvm_unreachable("unknown check disposition");
+      };
       fi.ownedLoops = std::make_unique<analysis::Loops>(
           f, fi.dt, fi.li, statics.tlii,
-          analysis::Counted{opts.assertions && counts(false), counts(true),
-                            opts.property == Property::UnreachCall, counts(false), accessChecked()},
+          analysis::Counted{assertions, counts(true), counts(false), effect, accessChecked()},
           threads);
       fi.loops = fi.ownedLoops.get();
     }
@@ -9504,12 +9535,20 @@ private:
   };
   SmallVector<Access, 8> *accesses = nullptr;
 
+  using ClaimKey = std::pair<const void *, const void *>;
+  struct Visit {
+    SmallVector<Arrival, 2> back;
+    DenseMap<ClaimKey, Term> hits;
+    Term failed;
+  };
+
   bool probeIteration(FunctionInfo &fi, Loop *l, const Arrival &entry, Term k,
                       SmallVector<Access, 8> &effects, StoreInst *store = nullptr,
-                      Term *result = nullptr, Arrival *transition = nullptr, bool full = false) {
+                      Term *result = nullptr, Arrival *transition = nullptr, bool full = false,
+                      Visit *visit = nullptr) {
     // Probe with private arrivals, trace, claims and candidate state.
-    // The effect audit prohibits allocations, lifetime changes, opaque
-    // calls and assumptions. Reuse the header terms but undo SSA binds.
+    // The effect audit prohibits allocations, lifetime changes and opaque
+    // calls. A visit proof also has to account for every stopped path.
     auto mark = enc.markBindings();
     auto facts = enc.facts;
     Term context = mem.getContext();
@@ -9545,10 +9584,32 @@ private:
     trial.accesses = &effects;
     Frame frame;
     frame.arrivals[l->getHeader()].push_back(entry);
+    auto symbols = t.symbolCount(), objects = mem.objectCount();
+    auto constraints = t.constraintsEpoch();
     trial.region(frame, fi, l);
     trial.drive(frame, l, 0);
     if (trial.pathCuts || trial.truncatedInner)
       return false;
+    if (visit) {
+      // A fresh input, lifetime or solver constraint could distinguish
+      // two visits with identical register state.
+      if (symbols != t.symbolCount() || objects != mem.objectCount() ||
+          constraints != t.constraintsEpoch() || trial.summary->nondets ||
+          any_of(effects, [](const Access &a) { return a.store; }))
+        return false;
+      visit->back = std::move(frame.arrivals[l->getHeader()]);
+      for (const auto &a : visit->back)
+        if (a.mem.data != entry.mem.data || a.mem.prov != entry.mem.prov ||
+            a.mem.dead != entry.mem.dead || a.mem.heapFreed != entry.mem.heapFreed ||
+            !a.mem.known.same(entry.mem.known) || !a.mem.separate.same(entry.mem.separate))
+          return false;
+      visit->failed = t.boolean(false);
+      for (auto [key, slot] : trial.claims) {
+        Term hit = scratch[slot].violated;
+        visit->hits[key] = hit;
+        visit->failed = t.lor(visit->failed, hit);
+      }
+    }
     if (result || full) {
       // Require the whole input domain to reach the back edge. A path
       // killed by an assumption or an unsupported effect cannot certify
@@ -9566,6 +9627,104 @@ private:
       *transition = std::move(back.front());
     }
     return true;
+  }
+
+  // Verify a proposed closed form against the ordinary guarded walk.
+  // The probe sees the same property, callees and memory as the walk
+  // that records the checks. No particular callee denotes a failure here.
+  bool proveVisits(FunctionInfo &fi, Loop *l, ArrayRef<Arrival> entries,
+                   const memory::State &st, Term guard, Term k, Term trips,
+                   Term &body, function_ref<Term(Value *, Term)> at) {
+    auto values = [&](Term index, SmallVectorImpl<Term> &out) {
+      for (PHINode &phi : l->getHeader()->phis()) {
+        Term v = at(&phi, index);
+        if (!v)
+          return false;
+        out.push_back(v);
+      }
+      return true;
+    };
+    auto agrees = [&](const Arrival &a, ArrayRef<Term> expected) {
+      if (a.phiValues.size() != expected.size())
+        return false;
+      Term mismatch = t.boolean(false);
+      for (auto [x, y] : zip(a.phiValues, expected))
+        mismatch = t.lor(mismatch, t.lnot(t.eq(x, y)));
+      return unreachable(t.land(a.guard, mismatch));
+    };
+    Term zero = t.bv(0, k.width());
+    SmallVector<Term, 2> initial, next;
+    if (!values(zero, initial) ||
+        !all_of(entries, [&](const Arrival &a) { return agrees(a, initial); }))
+      return false;
+    Term successor = t.add(k, t.bv(1, k.width()));
+    successor = t.ite(t.eq(successor, trips), zero, successor);
+    if (!values(successor, next))
+      return false;
+    auto probe = [&](Term index, Visit &visit) {
+      Arrival entry{t.land(guard, t.ult(index, trips)), {}, st, common(entries)};
+      SmallVector<Access, 8> effects;
+      return values(index, entry.phiValues) &&
+             probeIteration(fi, l, entry, index, effects, nullptr, nullptr, nullptr, false, &visit);
+    };
+    Visit now;
+    if (!probe(k, now) ||
+        !all_of(now.back, [&](const Arrival &a) { return agrees(a, next); }))
+      return false;
+    Term stopped = t.land(body, t.lnot(anyGuard(now.back)));
+    if (opts.multiProperty && unreachable(stopped))
+      return true;
+    // Assumptions, aborts and silent UB must not make a later check
+    // appear reachable.
+    if (!unreachable(t.land(stopped, t.lnot(now.failed))))
+      return false;
+    if (t.isFalse(now.failed))
+      return true;
+
+    // Only a different earlier failure could invalidate the reported
+    // target. Compare visits of the same execution, sharing all inputs.
+    Term j = t.symbol("prior_visit#" + std::to_string(summaryCount), s.mkBVSort(k.width()));
+    Visit prior;
+    if (!probe(j, prior))
+      return false;
+    Term conflict = t.boolean(false);
+    for (auto [key, hit] : now.hits) {
+      Term same = prior.hits.lookup(key);
+      conflict = t.lor(conflict, same ? t.land(hit, t.lnot(same)) : hit);
+    }
+    // A recorded violation can leave a live backedge. In single-error
+    // mode the earliest such violation still determines the witness.
+    auto blocks = [&](const Visit &visit) {
+      return opts.multiProperty ? t.lnot(anyGuard(visit.back)) : visit.failed;
+    };
+    Term interference = t.land(t.land(t.ult(j, k), blocks(prior)), conflict);
+    if (unreachable(interference))
+      return true;
+
+    // A model proposes where to look for an earlier stop, never which
+    // inputs to keep. Re-evaluate the stop on the very same input, both
+    // at an absolute visit and at a distance from k. Check all remaining
+    // pairs universally, falling back if a blocker is missing.
+    for (auto [key, hit] : prior.hits) {
+      Term pair = t.land(body, t.land(interference, hit));
+      auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(pair)}));
+      if (result == camada::CheckResult::UNSAT)
+        continue;
+      if (result != camada::CheckResult::SAT)
+        return false;
+      solver::Model model(s, t);
+      auto *before = model.value(j), *after = model.value(k);
+      if (!before || !after || !before->ult(*after))
+        return false;
+      for (Term index : {t.bv(*before), t.sub(k, t.bv(*after - *before))}) {
+        Visit candidate;
+        if (!probe(index, candidate))
+          return false;
+        Term blocked = t.land(t.ult(index, k), blocks(candidate));
+        body = t.land(body, t.lnot(blocked));
+      }
+    }
+    return unreachable(t.land(body, interference));
   }
 
   // Use iteration zero to propose a delta. Prove the recurrence from
@@ -10756,8 +10915,9 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
-    if (!sum.exit && (begin || opts.induction || (opts.pragmaBounds && opts.unwind) ||
-                      !opts.loopBounds.empty() || opts.property != Property::UnreachCall))
+    if (!sum.exit &&
+        (begin || opts.induction || opts.inputProbe || (opts.pragmaBounds && opts.unwind) ||
+         !opts.loopBounds.empty() || opts.property == Property::Termination))
       return false;
     if (sum.filtered && (!opts.boundedReduction || begin))
       return false;
@@ -11004,6 +11164,20 @@ private:
       // with n < remaining, so the same range holds there.
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
+    }
+    if (!sum.exit && !t.isFalse(body)) {
+      // A declined probe must not leave solver constraints on the prefix.
+      auto constraints = t.markConstraints();
+      auto layout = mem.markLayout();
+      auto objects = mem.markObjects();
+      auto restore = scope_exit([&] {
+        t.rollbackConstraints(constraints);
+        unsatGuards.clear();
+        mem.rollbackObjects(objects);
+        mem.rollbackLayout(std::move(layout));
+      });
+      if (!proveVisits(fi, l, arrivals, st, guard, k, trips, body, at))
+        return false;
     }
     Term closed;
     bool seed = false;
@@ -15156,13 +15330,14 @@ private:
     // does, which goes on under --multi-property as an assertion does. Under
     // unreach-call it is the error location the property names; where no
     // check counts it, it is nothing.
-    if (name == "__vereda_error_label") {
+    CheckCall action = checkCall(opts.property, *callee, c.arg_size());
+    if (action == CheckCall::Label) {
       if (opts.property != Property::UnreachCall && !(opts.assertions && counts(false)))
         return guard;
       assertion(c, guard, "error label", "");
       return opts.multiProperty ? guard : t.boolean(false);
     }
-    if (opts.property == Property::UnreachCall && name == "reach_error") {
+    if (action == CheckCall::Target) {
       assertion(c, guard, name.str(), "");
       return t.boolean(false);
     }
@@ -15710,7 +15885,7 @@ private:
     // returns, not the end of the run.
     if (name == "reach_error" && opts.property == Property::Termination)
       return guard;
-    if (ir::reportsError(name, c.arg_size())) {
+    if (action == CheckCall::Report) {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
       // A failed assert ends the program, which valid-memcleanup checks as
@@ -15720,7 +15895,7 @@ private:
       // Under --multi-property the path goes on past the failure, as ESBMC's does.
       return opts.multiProperty ? guard : t.boolean(false);
     }
-    if (name == "__VERIFIER_assert" || (name == "assert" && c.arg_size() == 1)) {
+    if (action == CheckCall::Predicate) {
       if (!opts.assertions)
         return guard;
       // assert without <assert.h> is an implicitly declared function; ESBMC's
@@ -18343,7 +18518,6 @@ private:
     return false;
   }
 
-  using ClaimKey = std::pair<const void *, const void *>;
   using CandidateClaimKey = std::pair<uint64_t, const Loop *>;
 
   unsigned recordClaim(checks::Property property, const ir::SourceLoc &loc, std::string comment,

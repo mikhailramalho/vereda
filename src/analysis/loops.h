@@ -1,14 +1,15 @@
 // Stage analysis: the loops the walker replaces by their effect instead of
 // unrolling them (issue #36), after ESBMC's array loop summaries
-// (esbmc/esbmc#10563). Such a loop exits only at its header, after a number
-// of iterations SCEV computes, or at a block that reports a violation; its
-// header phis have evaluable recurrences. For a writing loop the walker
-// must first prove that each iteration changes its own element or tile and
+// (esbmc/esbmc#10563). SCEV supplies the number of backedges to an exit.
+// In a loop without an exit the walker checks the proposed period against
+// the actual transition, with the same body audit as for finite loops.
+// For a writing loop the walker must first prove that each iteration changes its own element or tile and
 // reads no other iteration's element. A complete write-only tile can wrap
 // because only the final writer matters. Its checks and exact final store
 // then describe every iteration. Unsupported effects keep normal unrolling.
 #pragma once
 #include <llvm/ADT/DenseMap.h>
+#include <functional>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
@@ -23,10 +24,12 @@ namespace vereda::analysis {
 // other end of a path in a loop body stops the loop early, which a summary
 // cannot express.
 struct Counted {
-  bool assertions; // assert, __VERIFIER_assert, __assert_fail, a bodyless reach_error
+  bool assertions; // assert, __VERIFIER_assert, __assert_fail, error calls
   bool traps;      // llvm.ubsantrap, a clang sanitizer check
-  bool reachError; // reach_error by name, under unreach-call
   bool preconditions; // integer divisors and undefined count-zero arguments
+  // Resolved by the same dispatcher that records the program checks.
+  enum class Call { Ordinary, Predicate, Violation };
+  std::function<Call(const llvm::Function &, unsigned)> call;
   bool dereferences = false; // pointer access and lifetime checks
 };
 

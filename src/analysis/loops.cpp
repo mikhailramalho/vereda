@@ -32,20 +32,6 @@ static bool floating(const Instruction &inst) {
   return fp(inst.getType()) || any_of(inst.operands(), [&](const Use &u) { return fp(u->getType()); });
 }
 
-// The function inst calls directly, if it is a call: a K&R call has a
-// mismatched type, which only the cast hides.
-static const Function *callee(const Instruction *inst) {
-  auto *c = dyn_cast_or_null<CallBase>(inst);
-  return c ? ir::calledFunction(*c) : nullptr;
-}
-
-static bool isErrorCall(const Instruction *inst) {
-  const Function *f = callee(inst);
-  StringRef name = f ? f->getName() : "";
-  const auto *call = dyn_cast_or_null<CallBase>(inst);
-  return name == "__vereda_error_label" || (call && ir::reportsError(name, call->arg_size()));
-}
-
 // Inspect each callee once for effects that cannot be replayed by the
 // lambda. The frame proof itself observes every dynamic invocation.
 struct Loops::Body {
@@ -54,12 +40,15 @@ struct Loops::Body {
   DenseMap<const Function *, bool> callees;
   SmallVector<Function *, 2> nested;
   bool nondet = false, filtered = false;
+  bool cyclic = false;
 };
 
 bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
   Function *f = ir::calledFunction(c);
   if (!f || !isa<CallInst>(c) || c.hasOperandBundles())
     return false;
+  if (counted.call && counted.call(*f, c.arg_size()) != Counted::Call::Ordinary)
+    return true;
   StringRef name = f->getName();
   if (!f->isDeclaration() && (name.starts_with("__vereda_") || name.starts_with("__ubsan_")))
     return false;
@@ -92,8 +81,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
                : f->getIntrinsicID() == Intrinsic::prefetch ||
                      (f->doesNotAccessMemory() && !c.doesNotReturn() &&
                       f->getIntrinsicID() != Intrinsic::returnaddress);
-  if ((name == "reach_error" || name == "__vereda_error_label") && counted.reachError)
-    return true;
+
   // Reject recursion. The walker must fully expand any callee loops.
   if (!f->isDeclaration()) {
     if (depth >= 4 || f->isVarArg() || c.getFunctionType() != f->getFunctionType() ||
@@ -122,21 +110,18 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     body.nondet = true;
     return c.arg_empty() && c.getType()->isIntegerTy();
   }
-  if (name == "__VERIFIER_assert" || (name == "assert" && c.arg_size() == 1) || isErrorCall(&c))
-    return counted.assertions;
-  if (ir::assumeSignature(c, *f) ||
-      (name == "abort" && !isErrorCall(c.getPrevNode()))) {
+  // Ending the process after an unconditional violation cannot hide
+  // a later check. Otherwise an abort acts like a path filter.
+  if (ir::endsProcess(name)) {
+    auto *prev = dyn_cast_or_null<CallBase>(c.getPrevNode());
+    auto *target = prev ? ir::calledFunction(*prev) : nullptr;
+    if (target && counted.call &&
+        counted.call(*target, prev->arg_size()) == Counted::Call::Violation)
+      return true;
+  }
+  if (ir::assumeSignature(c, *f) || name == "abort") {
     body.filtered = true;
     return true;
-  }
-  // The abort after a violation, which already ended the path.
-  if (ir::endsProcess(name)) {
-    if (!isErrorCall(c.getPrevNode()))
-      return false;
-    const Function *pf = callee(c.getPrevNode());
-    if (pf->getName() == "reach_error" && counted.reachError)
-      return true;
-    return pf->isDeclaration() && counted.assertions;
   }
   return false;
 }
@@ -144,6 +129,8 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
 bool Loops::collect(Instruction &inst, unsigned depth, Body &body) {
   // Undef is a fresh value per use, which one iteration would fix for all.
   if (floating(inst) || any_of(inst.operands(), [](const Use &u) { return isa<UndefValue>(u); }))
+    return false;
+  if (body.cyclic && inst.hasPoisonGeneratingFlags())
     return false;
   if (auto *c = dyn_cast<CallBase>(&inst))
     return callOk(*c, depth, body);
@@ -162,6 +149,9 @@ bool Loops::collect(Instruction &inst, unsigned depth, Body &body) {
   }
   if (inst.isTerminator())
     return isa<UncondBrInst, CondBrInst, SwitchInst, ReturnInst>(inst);
+  if (body.cyclic && (canCreateUndefOrPoison(cast<Operator>(&inst)) ||
+                      (inst.isIntDivRem() && !ir::totalDivisor(inst))))
+    return false;
   return !isa<AllocaInst>(inst) && !inst.mayHaveSideEffects() && !inst.mayReadFromMemory();
 }
 
@@ -330,48 +320,6 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
   return found;
 }
 
-// A tuple of affine integer recurrences repeats after 2^w visits, where
-// w is the widest component. No earlier visit may stop the execution
-// silently. With only one error site, even an earlier hit on the path
-// to a chosen visit reaches the very same witness target.
-static std::optional<Summary> periodic(const Loop *l, ScalarEvolution &se) {
-  if (!l->isInnermost())
-    return std::nullopt;
-  unsigned width = 0;
-  for (PHINode &phi : l->getHeader()->phis()) {
-    if (!phi.getType()->isIntegerTy())
-      return std::nullopt;
-    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
-    if (!ar || ar->getLoop() != l || !ar->isAffine())
-      return std::nullopt;
-    width = std::max(width, phi.getType()->getIntegerBitWidth());
-  }
-  bool target = false;
-  for (BasicBlock *bb : l->blocks()) {
-    if (l->isLoopExiting(bb))
-      return std::nullopt;
-    for (Instruction &i : *bb) {
-      if (auto *call = dyn_cast<CallInst>(&i)) {
-        auto *f = call->getCalledFunction();
-        if (target || !f || f->getName() != "reach_error" || !call->arg_empty() ||
-            !call->getType()->isVoidTy())
-          return std::nullopt;
-        target = true;
-        continue;
-      }
-      if (!ir::integerSSAOperands(i) || i.hasPoisonGeneratingFlags() ||
-          (!isa<ICmpInst>(i) && !ir::recurrentOpcode(i)))
-        return std::nullopt;
-    }
-  }
-  if (!width || !target)
-    return std::nullopt;
-  Summary sum;
-  sum.trips = se.getConstant(APInt::getOneBitSet(width + 1, width));
-  sum.exit = nullptr;
-  return sum;
-}
-
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   if (threads || !l->getLoopPreheader() || !l->getLoopLatch())
@@ -379,15 +327,39 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // Every completed iteration reaches this test. An exit away from the
   // header also executes part of the next iteration, even for zero trips.
   BasicBlock *test = l->isLoopExiting(header) ? header : l->getExitingBlock();
-  if (!test && counted.reachError)
-    return periodic(l, se);
-  if (!test || !dt.dominates(test, l->getLoopLatch()))
+  if (test && !dt.dominates(test, l->getLoopLatch()))
     return std::nullopt;
+  if (!test && any_of(l->blocks(), [&](BasicBlock *b) { return l->isLoopExiting(b); }))
+    return std::nullopt;
+  Body body;
+  body.cyclic = !test;
+  for (BasicBlock *bb : l->blocks())
+    for (Instruction &inst : *bb)
+      if (!collect(inst, 0, body))
+        return std::nullopt;
+  Summary sum;
+  if (!test) {
+    if (!body.writes.empty() || body.nondet)
+      return std::nullopt;
+    // The widest integer supplies a candidate period. The walker must
+    // prove the initial state, transition and wrap to visit zero before
+    // trusting it, including for recurrences inferred through callees.
+    unsigned width = 0;
+    for (PHINode &phi : header->phis()) {
+      if (!phi.getType()->isIntegerTy())
+        return std::nullopt;
+      width = std::max(width, phi.getType()->getIntegerBitWidth());
+    }
+    sum.recurrences = recurrences(se, l);
+    sum.trips = se.getConstant(APInt::getOneBitSet(std::max(2u, width + 1), width));
+    sum.exit = nullptr;
+    sum.nestedCallees = std::move(body.nested);
+    return sum;
+  }
   auto *br = dyn_cast<CondBrInst>(test->getTerminator());
   if (!br ||
       l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
     return std::nullopt;
-  Summary sum;
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
   sum.finalVisit = test != header;
   sum.trips = se.getExitCount(l, test);
@@ -430,11 +402,6 @@ std::optional<Summary> Loops::match(const Loop *l) {
   if (!sum.finalVisit && any_of(*header, [](Instruction &i) { return i.mayReadOrWriteMemory() || isa<CallBase>(i); }))
     return std::nullopt;
   const DataLayout &dl = header->getDataLayout();
-  Body body;
-  for (BasicBlock *bb : l->blocks())
-    for (Instruction &inst : *bb)
-      if (!collect(inst, 0, body))
-        return std::nullopt;
   if (body.filtered && !body.writes.empty()) {
     if (!body.nondet || !l->isInnermost() || !body.nested.empty() ||
         body.writes.empty() || !body.reads.empty())
