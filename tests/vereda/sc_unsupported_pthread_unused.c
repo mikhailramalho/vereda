@@ -1,6 +1,7 @@
 // RUN: --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN
 // An unused excluded operation must survive optimization as a capability cut.
+#define _GNU_SOURCE
 #include <pthread.h>
 #include "../concurrency_native.h"
 int x=0;
