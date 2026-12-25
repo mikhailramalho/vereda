@@ -34,18 +34,17 @@ llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
 
 # One static library for every stage; the driver and the unit tests link it.
 add_library(libvereda STATIC
-  src/analysis/differences.cpp
   src/analysis/source_invariant.cpp
   src/analysis/andersen.cpp
   src/analysis/pointer_bytes.cpp
   src/analysis/global_pointer_slots.cpp
   src/analysis/candidates.cpp
+  src/analysis/cells.cpp
   src/analysis/intervals.cpp
   src/analysis/numerical.cpp
   src/analysis/affine.cpp
   src/analysis/octagons.cpp
   src/analysis/loops.cpp
-  src/analysis/path_equalities.cpp
   src/analysis/recurrences.cpp
   src/analysis/reachability.cpp
   src/analysis/state_closure.cpp
