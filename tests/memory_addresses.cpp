@@ -64,6 +64,45 @@ static void knownGlobal(unsigned bits) {
   assert(sample(word) == llvm::APInt(64, 0xf7f6f5f4f3f2f1f0ULL));
 }
 
+// Decoding skips every object but a heap one for an address below the first
+// page. Compare with full modular containment, whatever the layout allows.
+static void lowAddresses(unsigned bits, bool observed, bool reuseStack) {
+  using Memory = vereda::memory::Memory;
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  Memory mem(t, dl);
+  mem.reuseStack = reuseStack;
+  auto st = mem.initial();
+  auto sat = [&](Term x) {
+    return (*solver)->checkSatAssuming({t.queryTerm(x)}) == camada::CheckResult::SAT;
+  };
+  Term live = t.symbol("live", (*solver)->mkBoolSort());
+  llvm::SmallVector<std::pair<Memory::Kind, Term>, 8> objects;
+  for (auto kind : {Memory::Kind::Heap, Memory::Kind::Static, Memory::Kind::Code,
+                    Memory::Kind::Stack}) {
+    mem.observing = observed;
+    objects.push_back({kind, mem.allocate(t.bv(4, bits), 1, live, true, kind,
+                                          kind == Memory::Kind::Stack ? &st : nullptr)});
+  }
+  for (uint64_t address : {uint64_t(1), Memory::FirstPage - 1, Memory::FirstPage + 1}) {
+    Term a = t.bv(address, bits), result = mem.fromAddress(a);
+    Term none = t.boolean(true);
+    for (auto [kind, p] : objects) {
+      Term offset = t.sub(a, mem.address(p));
+      Term strictly = t.land(live, t.ult(offset, t.bv(4, bits)));
+      // Hidden objects keep their order: only the first can start the page.
+      if (address < Memory::FirstPage || kind == Memory::Kind::Static)
+        assert(sat(strictly) == (address >= Memory::FirstPage || kind == Memory::Kind::Heap));
+      assert(!sat(t.land(strictly, t.lnot(t.eq(result, mem.advance(p, offset))))));
+      none = t.land(none, t.lnot(t.land(live, t.ule(offset, t.bv(4, bits)))));
+    }
+    Term outside = mem.ptr(t.bv(0, mem.object(result).width()), a);
+    assert(sat(none) && !sat(t.land(none, t.lnot(t.eq(result, outside)))));
+  }
+}
+
 // Compare the symbolic address lookup with full modular containment. In
 // particular a code entry beats one-past of an adjacent object in either
 // allocation order, and an absent object cannot affect the chosen offset.
@@ -565,6 +604,10 @@ int main(int argc, char **argv) {
   assert(argc == 1);
   knownGlobal(32);
   knownGlobal(64);
+  for (unsigned bits : {32u, 64u})
+    for (bool observed : {false, true})
+      for (bool reuseStack : {false, true})
+        lowAddresses(bits, observed, reuseStack);
 
   // Both ordinary and observed placements stop before the reserved error page.
   // Symbolic extents must preserve the exact boundary, reject wrapping ranges,

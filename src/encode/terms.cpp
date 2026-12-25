@@ -5242,6 +5242,102 @@ std::optional<Terms::Range> Terms::shapes(const Ref &e, Known known,
   return cache.lookup(e.id());
 }
 
+std::optional<Terms::Range> Terms::armRange(const Ref &arm, const Ref &cond, bool holds,
+                                            Known known) {
+  std::optional<Range> r = rangeOf(arm, known);
+  unsigned w = arm.width();
+  uint64_t ulo = 0, uhi = umax(w);
+  bool met = false;
+  auto meet = [&](const Ref &part) {
+    if (auto i = armInterval(arm, part, holds, known)) {
+      ulo = std::max(ulo, i->first);
+      uhi = std::min(uhi, i->second);
+      met = true;
+    }
+  };
+  const Node *c = node(cond);
+  Ref test = cond;
+  if (c && c->op == Op::Not) {
+    holds = !holds;
+    test = c->a;
+    c = node(test);
+  }
+  if (c && c->op == (holds ? Op::And : Op::Or)) {
+    meet(c->a);
+    meet(c->b);
+  } else
+    meet(test);
+  if (!met)
+    return r;
+  if (std::optional<Bounds> f = known ? known(arm) : std::nullopt) {
+    ulo = std::max(ulo, f->ulo);
+    uhi = std::min(uhi, f->uhi);
+  }
+  if (ulo > uhi) // an arm never taken
+    return r;
+  std::optional<Bounds> f = Bounds{ulo, uhi, smin(w), smax(w)};
+  auto narrowed = rangeOf(arm, known, &f);
+  return narrowed ? narrowed : r;
+}
+
+std::optional<std::pair<uint64_t, uint64_t>>
+Terms::armInterval(const Ref &arm, const Ref &cond, bool holds, Known known) {
+  const Node *c = node(cond);
+  if (c && c->op == Op::Not) {
+    holds = !holds;
+    c = node(c->a);
+  }
+  if (!c || (c->op != Op::Slt && c->op != Op::Sle && c->op != Op::Ult && c->op != Op::Ule))
+    return std::nullopt;
+  bool sign = c->op == Op::Slt || c->op == Op::Sle;
+  const APInt *below = constant(c->a), *k = below ? below : constant(c->b);
+  if (!k)
+    return std::nullopt;
+  const Ref &x = below ? c->b : c->a;
+  const Node *n = node(arm);
+  const APInt *zero = n && n->op == Op::Sub ? constant(n->a) : nullptr;
+  bool negated = zero && zero->isZero();
+  const Ref &base = negated ? n->b : arm;
+  if (base != x)
+    if (n = node(base); !n || n->op != (sign ? Op::SExt : Op::ZExt) || n->a != x)
+      return std::nullopt;
+
+  // The values of x, as the comparison reads them, and so those of base.
+  using S = __int128;
+  unsigned xw = x.width();
+  S lo = sign ? S(smin(xw)) : 0, hi = sign ? S(smax(xw)) : S(umax(xw));
+  auto meet = [&](S l, S h) {
+    lo = std::max(lo, l);
+    hi = std::min(hi, h);
+  };
+  if (std::optional<Bounds> f = known ? known(x) : std::nullopt)
+    sign ? meet(f->slo, f->shi) : meet(f->ulo, f->uhi);
+  if (auto v = rangeOf(x, known)) {
+    if (!sign)
+      meet(v->lo, v->hi);
+    else if (oneSide(v->lo, v->hi, xw))
+      meet(toSigned(v->lo, xw), toSigned(v->hi, xw));
+  }
+  S limit = sign ? S(k->getSExtValue()) : S(k->getZExtValue());
+  // With k on the left, k < x fails as x <= k holds.
+  bool inclusive = (c->op == Op::Sle || c->op == Op::Ule) == holds;
+  if (holds == !below)
+    meet(lo, inclusive ? limit : limit - 1);
+  else
+    meet(inclusive ? limit : limit + 1, hi);
+  if (lo > hi)
+    return std::nullopt; // the arm is never taken
+  if (negated)
+    lo = -std::exchange(hi, -lo);
+  if (hi < 0) {
+    lo += S(1) << arm.width();
+    hi += S(1) << arm.width();
+  }
+  if (lo < 0)
+    return std::nullopt; // both sides of zero, so not one unsigned interval
+  return std::make_pair(uint64_t(lo), uint64_t(hi));
+}
+
 std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known known,
                                          llvm::ArrayRef<Ref> selected) {
   using U = unsigned __int128;
@@ -5356,7 +5452,7 @@ std::optional<Terms::Range> Terms::shape(const Node &n, unsigned width, Known kn
     }
     break;
   case Op::Ite:
-    if (!(a = get(n.b)) || !(b = get(n.c)))
+    if (!(a = armRange(n.b, n.a, true, known)) || !(b = armRange(n.c, n.a, false, known)))
       break;
     r = make(std::min(a->lo, b->lo), std::max(a->hi, b->hi),
              std::gcd(std::gcd(a->stride, b->stride),

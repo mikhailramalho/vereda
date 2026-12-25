@@ -300,6 +300,19 @@ public:
   // Explicit pointer-to-integer conversions can reuse the bytes of a
   // mixed pointer load instead of reconstructing its numeric address.
   encode::Term integerAddress(encode::Term p);
+  // Gives the address of a pointer whose value a later constraint fixes a
+  // symbol of its own, made when the address is first asked for. Reading it
+  // through the object would need the base of every object p may name.
+  void deferPointerAddress(encode::Term p, std::string name) {
+    pointerAddresses[p.id()] = {p, {}, std::move(name)};
+  }
+  bool pointerAddressRead(encode::Term p) const {
+    auto it = pointerAddresses.find(p.id());
+    return it != pointerAddresses.end() && it->second.address;
+  }
+  // The symbol, which the caller must constrain, or an empty term if nothing
+  // asked for it: the address of p then goes through its object again.
+  encode::Term settlePointerAddress(encode::Term p);
   // Whether p is a multiple of align (a power of two). Each object a choice
   // of pointers may point to is decided on its own: by the offset alone when
   // the object's alignment already is one, so no base address is needed; a
@@ -1070,6 +1083,10 @@ private:
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> nullEq;
   // Exact inverse of a completed address-range decode; keep both terms alive.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> decodedAddresses;
+  struct PointerAddress { encode::Term pointer, address; std::string name; };
+  llvm::DenseMap<const void *, PointerAddress> pointerAddresses;
+  // The pointer each such symbol is the address of, for a load of its bytes.
+  llvm::DenseMap<const void *, encode::Term> addressedPointers;
   // Like decodedAddresses, but only for explicit conversions. Stores and
   // pointer comparisons retain the ordinary object/offset expression.
   llvm::DenseMap<const void *, std::pair<encode::Term, encode::Term>> mixedAddresses;

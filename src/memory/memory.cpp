@@ -1085,7 +1085,25 @@ Term Memory::integerAddress(Term p) {
   return address(p);
 }
 
+Term Memory::settlePointerAddress(Term p) {
+  auto it = pointerAddresses.find(p.id());
+  if (it == pointerAddresses.end())
+    return {};
+  Term address = it->second.address;
+  if (!address)
+    pointerAddresses.erase(it);
+  return address;
+}
+
 Term Memory::address(Term p) {
+  if (auto it = pointerAddresses.find(p.id()); it != pointerAddresses.end()) {
+    auto &named = it->second;
+    if (!named.address) {
+      named.address = t.symbol(named.name, s.mkBVSort(ptrBits));
+      addressedPointers[named.address.id()] = p;
+    }
+    return named.address;
+  }
   if (auto it = decodedAddresses.find(p.id()); it != decodedAddresses.end()) {
     // Keep row publication and lazy-layout effects of observing this base.
     base(object(p));
@@ -1693,7 +1711,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term tmpA, tmpB, tmpC;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
+    // Only a heap object can start below the first page (see place()), and an
+    // object that exists does not wrap, so no other one holds such an address:
+    // a small integer kept in a pointer, say a thread's result.
+    bool low = t.isTrue(t.ult(a, t.bv(FirstPage, ptrBits)));
     for (uint64_t id : ArrayRef(exposedObjects).drop_front()) {
+      if (low && objects[id].kind != Kind::Heap)
+        continue;
       if (objects[id].observed && !t.isFalse(objects[id].exists))
         ++observedCount;
       ensureLayout(id);
@@ -5328,9 +5352,14 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = conv;
       if (!t.isTrue(isInt)) {
-        Term b = base(obj);
-        Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
-        r = ptr(obj, off);
+        if (auto it = addressedPointers.find(bits.id());
+            it != addressedPointers.end() && object(it->second) == obj) {
+          r = it->second;
+        } else {
+          Term b = base(obj);
+          Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
+          r = ptr(obj, off);
+        }
         if (conv) {
           Term typed = r;
           r = t.ite(isInt, conv, typed);
