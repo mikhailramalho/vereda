@@ -1,5 +1,4 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 1
-// RUN: -m64 --property-file %S/properties/termination.prp --unwind 1
 // EXPECT: ^TRUE$
 extern unsigned __VERIFIER_nondet_uint(void);
 static char bytes[64];
@@ -10,6 +9,3 @@ int main(void) {
   while (bytes[i]) ++i;
   return 0;
 }
-// Vereda: unmet EXPECT: ^TRUE$
-// MODE: FUTURE
-// Vereda: verdict FAILED

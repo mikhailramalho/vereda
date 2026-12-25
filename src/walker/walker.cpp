@@ -3374,7 +3374,7 @@ public:
       }
       Term offset = mem.offset(access.pointer);
       bool aligned = std::has_single_bit(access.bytes) &&
-                     (access.bytes == 1 || t.zeros(offset) >= unsigned(std::countr_zero(access.bytes)));
+                     (access.bytes == 1 || t.knownBits(offset).countMinTrailingZeros() >= unsigned(std::countr_zero(access.bytes)));
       info.push_back({mem.object(access.pointer), offset, start, aligned});
       widest = std::max(widest, access.bytes);
     }
@@ -5127,9 +5127,7 @@ private:
         }
         const User *next = *at->user_begin();
         if (auto *owner = dyn_cast<GlobalVariable>(next);
-            owner && owner->getName() == "llvm.compiler.used" && isa<ConstantArray>(at) &&
-            owner->hasAppendingLinkage() && owner->getSection() == "llvm.metadata" &&
-            owner->use_empty())
+            owner && isa<ConstantArray>(at) && ir::compilerRetentionList(*owner))
           return false;
         at = next;
       }
