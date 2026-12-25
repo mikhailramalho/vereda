@@ -2726,7 +2726,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           (obj.kind == Kind::Heap && offHeap(uniform) && wholePointers(st, o)))
         continue;
       const APInt *size = t.constant(obj.size);
-      if (!size && obj.kind != Kind::Heap)
+      if (!size && obj.kind != Kind::Heap && hasRootPointers(obj.rootType, obj.rootDebugType))
         throw Unsupported("memtrack root with a symbolic storage extent");
       SmallVector<uint64_t, 4> targets;
       bool converted = edges.contains(uint32_t(AddressProvenance));
@@ -2762,7 +2762,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
               it->second = t.lor(it->second, cond);
           }
       };
-      if (obj.kind != Kind::Heap)
+      if (obj.kind != Kind::Heap && size)
         pointerSlots(obj.rootType, obj.rootDebugType, dl, 0, size->getZExtValue(), scanSlot);
       // As LeakSanitizer, any other aligned word of the root or block holds
       // a pointer to x, whatever the declared type of the storage, when the
@@ -2872,6 +2872,9 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         for (Term off : offsets)
           scan(off);
       } else if (!size) {
+        // An edge from a root that may not be there would hide a leak.
+        if (obj.kind != Kind::Heap)
+          throw Unsupported("memtrack root with a symbolic storage extent");
         // The words cannot be listed. An edge wherever any byte may belong
         // to an address leaves every leak found real, but proves nothing
         // where both blocks are live and no root refers to the target.
