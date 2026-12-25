@@ -392,10 +392,10 @@ public:
   ~Incremental();
   // Bounds must not decrease while the walk is resumable. An inconclusive
   // walk may resume at the same bound after candidate lists change.
-  // Report the iteration before folding beyond the ordinary unwind bound.
+  // Report the backedge count and whether it is from replay of a finished loop.
   // Report a covered load before introducing an independent historical
   // value. Both callbacks are borrowed only for this advance, even on resume.
-  llvm::Error advance(unsigned bound, llvm::function_ref<void(unsigned)> onFold = {},
+  llvm::Error advance(unsigned bound, llvm::function_ref<void(uint64_t, bool)> onFold = {},
                       llvm::function_ref<void(const llvm::Instruction *)> onHistory = {});
   bool resumable() const;
   // After an exact UNSAT proof for this guarded program check, omit its

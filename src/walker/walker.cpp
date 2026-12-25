@@ -4580,7 +4580,7 @@ public:
     }
   }
 
-  void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
+  void advance(Function &f, unsigned bound, function_ref<void(uint64_t, bool)> callback,
                function_ref<void(const Instruction *)> history) {
     // An intervening induction step may have edited either candidate list.
     candidateHeaders.clear();
@@ -8935,6 +8935,8 @@ private:
           checkInductionStorage(frame, l);
           if (i > limit)
             throw Unsupported("finite induction loop still has a back edge");
+          if (finished && onFold)
+            onFold(i, true);
           if (selected)
             candidates(l, fi, frame.arrivals[header], true, false);
           region(frame, fi, l);
@@ -9317,7 +9319,7 @@ private:
         exact |= prefixExact;
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
-            onFold(i);
+            onFold(i, false);
           // Main's prefix remains available even after growth is exhausted,
           // but its terms must consume the later allowance: discarding them
           // would grant a second growing prefix after main would stop.
@@ -19681,7 +19683,7 @@ private:
     enc.bind(&c, t.ite(ok, p, mem.null()));
   }
 
-  function_ref<void(unsigned)> onFold;
+  function_ref<void(uint64_t, bool)> onFold;
   function_ref<void(const Instruction *)> onHistory;
   Options opts;
   encode::Encoder &enc;
@@ -20022,7 +20024,7 @@ bool Incremental::foldedContinuation() const {
   return resumable() && impl->walk.foldedContinuation();
 }
 
-Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
+Error Incremental::advance(unsigned bound, function_ref<void(uint64_t, bool)> onFold,
                            function_ref<void(const Instruction *)> onHistory) {
   if (impl->historicalRefusal)
     return Error::success();

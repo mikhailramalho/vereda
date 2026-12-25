@@ -1097,7 +1097,7 @@ struct InnerRefinement {
   bool hypotheses, comparisons;
 };
 
-enum class BaseYield { Fold, History, ResumeMemory, InnerCut, Exact };
+enum class BaseYield { Replay, Fold, History, ResumeMemory, InnerCut, Exact };
 
 // A separate solver keeps arbitrary-state hypotheses out of the reachable
 // base case. A satisfiable step is never a program counterexample.
@@ -1116,7 +1116,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                                     bool witnessReplay = false,
                                     function_ref<bool(BaseYield)> advanceBase = {},
                                     std::vector<InnerRefinement> *hints = nullptr,
-                                    unsigned yieldAt = 0) {
+                                    const unsigned *baseBound = nullptr) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -1289,11 +1289,16 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       stepInfo() << "Walking inductive step k = " << k << "\n";
       outs().flush();
       vereda::util::Stopwatch walkTime;
-      // An inner loop may fold past the current depth. When it reaches
-      // the next base bound, let the reachable walk catch up. Give the
-      // first walk one such yield, retaining every step obligation.
-      auto onFold = [&](unsigned iteration) {
-        if (yieldAt && iteration >= yieldAt) {
+      // Give the first fold one turn at the next configured bound. During
+      // exact replay of a finished loop, keep the finite base caught up
+      // with work the step is already doing. Consult the live bound so
+      // repeated visits or sibling loops never charge the same depth twice.
+      unsigned yieldAt = baseBound ? nextDoublingBound(*baseBound) : 0;
+      auto onFold = [&](uint64_t iteration, bool replay) {
+        if (replay) {
+          if (iteration > *baseBound && advanceBase(BaseYield::Replay))
+            throw BaseFinished{};
+        } else if (yieldAt && iteration >= yieldAt && *baseBound < yieldAt) {
           yieldAt = 0;
           if (advanceBase(BaseYield::Fold))
             throw BaseFinished{};
@@ -1317,7 +1322,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           throw BaseFinished{};
       };
       Error e = yieldAt ? state.walk->advance(k, onFold, onHistory) : state.walk->advance(k);
-      yieldAt = 0;
+      baseBound = nullptr;
       if (e) {
         unavailable = abstractInner.empty();
         stepInfo() << "Inductive step unavailable: " << toString(std::move(e)) << "\n";
@@ -4050,6 +4055,8 @@ static int run(int argc, char **argv) {
           auto advanceBase = [&](BaseYield reason) {
             if (workers.step() || !incomplete.empty())
               return false;
+            if (reason == BaseYield::Replay && !latestFiniteBase)
+              return false;
             if (reason == BaseYield::Exact && baseHasAdvanced)
               return false;
             unsigned next = nextDoublingBound(walked);
@@ -4072,6 +4079,7 @@ static int run(int argc, char **argv) {
             const char *phase = reason == BaseYield::Exact ? " before exact inductive solving" :
                                 reason == BaseYield::ResumeMemory ? " before resuming memory induction" :
                                 reason == BaseYield::History ? " during historical read" :
+                                reason == BaseYield::Replay ? " during finished loop replay" :
                                 reason == BaseYield::Fold ? " during inductive walk" :
                                                           " between inductive retries";
             progress("Checking base bound k = " + std::to_string(next) + phase);
@@ -4104,8 +4112,8 @@ static int run(int argc, char **argv) {
               }) && advanceBase(BaseYield::ResumeMemory))
             return *baseResult;
           auto *hints = dumpSMTOnly || dumpSMTToo || linearOnly || resume ? nullptr : &refinements;
-          unsigned yieldAt = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
-                                 ? nextDoublingBound(walked) : 0;
+          const unsigned *baseBound = firstWalk && !workers.step() && !dumpSMTOnly && !dumpSMTToo
+                                          ? &walked : nullptr;
           firstWalk = false;
           auto runStep = [&] {
             bool hasPacked = any_of(stepCandidates[j].list, [](const auto &c) {
@@ -4118,7 +4126,7 @@ static int run(int argc, char **argv) {
                                      (additionalHypotheses && stepHeaders.size() > 1),
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
-                                 std::exchange(yieldAt, 0));
+                                 std::exchange(baseBound, nullptr));
           };
           ++invocation;
           std::optional<vereda::walker::Candidates> saved;
