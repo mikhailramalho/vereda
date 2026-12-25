@@ -3899,6 +3899,7 @@ static int run(int argc, char **argv) {
   std::vector<std::unique_ptr<Module>> splitModules;
   vereda::walker::ModuleCache splitCache;
   Function *stepFn = fn;
+  std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates baseCandidates;
   std::vector<const BasicBlock *> baseHeaders;
   OriginalHeaders originalHeaders;
@@ -3985,7 +3986,6 @@ searchProof:
   vereda::encode::PDR pdr;
   bool additionalRecurrences = false;
   ModuleSlotTracker candidateSlots(stepFn->getParent(), false);
-  std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates candidates;
   if (sequentialInduction)
     candidates.list = vereda::analysis::reachableCandidates(
@@ -4021,10 +4021,12 @@ searchProof:
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
   // The base walk checks the original's candidates only.
   auto &baseClaims = onSplit ? baseCandidates : candidates;
-  auto baseFinished = [&](ArrayRef<const BasicBlock *> finished, const BasicBlock *header) {
-    return any_of(originalHeaders, [&](const auto &entry) {
-      return entry.first == header && llvm::is_contained(finished, entry.second);
-    });
+  // The header the base walk knows a step's loop by; none for one a split made.
+  auto original = [&](const BasicBlock *header) -> const BasicBlock * {
+    for (const auto &[current, known] : originalHeaders)
+      if (current == header)
+        return known;
+    return nullptr;
   };
   // A proof can finish before a later call is reached by the base.
   // Keep one source property table across all copies of the candidates.
@@ -4207,7 +4209,7 @@ searchProof:
         // walked proved, and its retired predecessors leave no invocation
         // beyond that walk.
         if (!retired[j] && stepHeaders[j] &&
-            baseFinished(finishedLoops, stepHeaders[j]) &&
+            llvm::is_contained(finishedLoops, original(stepHeaders[j])) &&
             llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; })) {
           retired[j] = true;
           finishedBounds[stepHeaders[j]] = k;
@@ -4742,8 +4744,7 @@ searchProof:
       std::vector<vereda::witness::LoopInvariant> invariants;
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
-      // After a split, a claim at a header holds for one copy of the source loop only.
-      if (witnessInfo && property == Property::UnreachCall && retained && !onSplit) {
+      if (witnessInfo && property == Property::UnreachCall && retained) {
         std::vector<vereda::walker::Candidates> witnessReplays;
         vereda::analysis::WitnessProposals proposals;
         // A proof with candidates already supplies witness evidence. Only
@@ -4808,6 +4809,9 @@ searchProof:
         // miss a later visit, so retain the full query as a fallback.
         std::optional<std::unique_ptr<BMCState>> prefix;
         auto reached = [&](const BasicBlock *header) {
+          // A claim at a loop a split made holds for part of the source loop.
+          if (onSplit && !(header = original(header)))
+            return false;
           auto it = witnessReached.find(header);
           if (it == witnessReached.end()) {
             if (retained->boxedBaseProof && !prefix)
