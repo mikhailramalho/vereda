@@ -7,6 +7,7 @@
 #include "util/assert.h"
 
 #include "analysis/andersen.h"
+#include "analysis/pointer_bytes.h"
 #include "analysis/loops.h"
 #include "analysis/race.h"
 #include "concurrency/events.h"
@@ -731,7 +732,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
-    mem.reuseFreed = m.getModuleFlag("vereda.address-compares");
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || analysis::observesPointerBytes(f);
     // A counted relation check that prunes failures needs no order freedom:
     // surviving comparisons stay within one object.
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
@@ -4055,9 +4056,9 @@ public:
       frees.visit(t, mem.object(p), consider);
       return dead;
     };
-    // The earliest occupant reserves a fresh start. Reuse can extend
-    // beyond its original size, but every overlapping earlier allocation
-    // (including its one-past address) must already have been released.
+    // A block allocated before any release takes fresh space. A later one may
+    // go anywhere, as in Memory::allocate, but every overlapping earlier
+    // allocation (including its one-past address) must have been released.
     for (const auto &heap : threadHeap) {
       if (!heap.reused) continue;
       Term reused = t.boolean(false);
@@ -4071,8 +4072,9 @@ public:
           Term end = t.add(base, mem.size(mem.object(old.pointer)));
           Term overlap = t.land(t.ule(start, end), t.ule(base, past));
           // A valid free strictly follows its allocation, excluding ties.
-          threadRequire(t.land(prior, overlap), released(old.pointer, heap.clock, true));
-          reused = t.lor(reused, t.land(prior, t.eq(start, base)));
+          Term gone = released(old.pointer, heap.clock, true);
+          threadRequire(t.land(prior, overlap), gone);
+          reused = t.lor(reused, t.land(prior, gone));
         }
       }
       t.addConstraint(t.eq(heap.reused, reused));
@@ -8665,8 +8667,7 @@ private:
            same(a.separate, b.separate) && a.init == b.init &&
            same(a.knownInit, b.knownInit) && same(a.objInit, b.objInit) &&
            same(a.initFlushed, b.initFlushed) && a.dead == b.dead &&
-           a.deadThrough == b.deadThrough && a.freedStarts == b.freedStarts &&
-           a.heapLive == b.heapLive;
+           a.deadThrough == b.deadThrough && a.heapFreed == b.heapFreed;
   }
 
   bool stateless(Loop *l) {
@@ -15114,6 +15115,17 @@ private:
     if (name == "__vereda_callback_unsupported")
       throw Unsupported("library call that may run a function of the program at " +
                         ir::location(c).display());
+    // From models/signal.c.
+    if (name == "__vereda_signal_unsupported")
+      throw Unsupported("signal whose handling is not modelled at " +
+                        ir::location(site ? *site : c).display());
+    // A failing assert follows, then SIGABRT's handler, which is not run. The
+    // assert is the violation when it is checked.
+    if (name == "__vereda_assert_handled") {
+      if (opts.assertions && counts(false))
+        return guard;
+      throw Unsupported("handler of SIGABRT after a failing assert");
+    }
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
@@ -17826,12 +17838,60 @@ private:
     }
   }
 
+  // The values each active invocation of a recursive function has bound. The
+  // encoder holds one binding per value, the latest invocation's; its undo
+  // journal holds what each recursive call replaced.
+  struct ActivationBindings {
+    // Of a recursive call's invocation, by its place on the stack, only what
+    // it bound itself: the encoder still shows its callers' other values.
+    DenseMap<size_t, DenseMap<const Value *, Term>> own;
+    // The values of a function's first invocation that later ones replaced.
+    DenseMap<const Value *, Term> first;
+
+    Term lookup(size_t k, const Value *v, encode::Encoder &enc) const {
+      if (auto it = own.find(k); it != own.end())
+        return it->second.lookup(v);
+      if (auto it = first.find(v); it != first.end())
+        return it->second;
+      return enc.bound(v);
+    }
+  };
+
+  ActivationBindings activationBindings() {
+    ActivationBindings result;
+    // Each function's recursive invocations, and the marks set before each.
+    DenseMap<const Function *, SmallVector<std::pair<size_t, size_t>, 4>> active;
+    for (size_t k = 1; k < stack.size(); ++k)
+      if (const auto &mark = callStack[k - 1].state.bindingsMark) {
+        active[stack[k]].push_back({k, mark->depth + 1});
+        result.own.try_emplace(k);
+      }
+    if (active.empty())
+      return result;
+    enc.visitBindings([&](const Value *v, const Term &old, size_t marks) {
+      auto *arg = dyn_cast<Argument>(v);
+      auto it = active.find(arg ? arg->getParent() : cast<Instruction>(v)->getFunction());
+      if (it == active.end())
+        return;
+      while (!it->second.empty() && it->second.back().second > marks)
+        it->second.pop_back();
+      if (it->second.empty())
+        return; // the first invocation's own
+      auto [now, inserted] = result.first.try_emplace(v);
+      if (inserted)
+        now->second = enc.bound(v);
+      result.own[it->second.back().first].try_emplace(v, now->second);
+      now->second = old;
+    });
+    return result;
+  }
+
   // At exit, only active frames contribute stack contents and register roots.
   // Whole-pointer debug updates retain each source variable's current value;
   // unsupported debug records use the conservative function-wide fallback.
   // SSA values used after the suspended instruction remain roots independently.
-  // Main's return has no active-frame roots. Recursive frames or pointer-valued
-  // aggregates that cannot be recovered conservatively suppress the check.
+  // Main's return has no active-frame roots. Pointer-valued aggregates that
+  // cannot be recovered conservatively suppress the check.
   Term captureLeakRoots(const Frame &frame, const Instruction &inst, const memory::State &st,
                         Term guard, memory::Memory::LeakGraph *graph, bool suspended = false) {
     bool returning = !suspended && isa<ReturnInst>(inst);
@@ -17904,19 +17964,23 @@ private:
       addLocals(caller.frame);
     for (const VarArgs &va : varArgs)
       stackRoots.push_back(va.stack);
-    SmallPtrSet<const Function *, 8> seen;
-    for (size_t k = 0; k < stack.size() - (returning ? 1 : 0); ++k) {
+    const ActivationBindings bindings = activationBindings();
+    size_t frames = stack.size() - (returning ? 1 : 0);
+    bool recursive = any_of(bindings.own, [&](const auto &e) { return e.first < frames; });
+    for (size_t k = 0; k < frames; ++k) {
       const Function *f = stack[k];
-      if (!seen.insert(f).second) {
-        if (opts.induction)
-          throw Unsupported("recursive induction leak roots");
-        return t.boolean(false);
-      }
       const Frame &active = k + 1 == stack.size() ? frame : callStack[k].frame;
       // The lifetime audit preserves stack scope across arbitrary headers.
       // Debug updates have no such guarantee. A skipped iteration could
       // have overwritten a variable even when its SSA binding survives.
       const RootValues &values = rootValues(*f);
+      // A variable whose value a pass dropped may hold any block. Only a
+      // stack without recursion is checked in spite of that.
+      if (recursive && values.dropped) {
+        if (opts.induction)
+          throw Unsupported("recursive induction leak roots");
+        return t.boolean(false);
+      }
       for (const auto &[variable, p] : active.namedRoots)
         if (!values.loopAssigned.contains(variable))
           roots.push_back(p);
@@ -17964,7 +18028,7 @@ private:
         bool integer = addressWords(v);
         if (!integer && !pointer)
           continue;
-        Term p = enc.bound(v);
+        Term p = bindings.lookup(k, v, enc);
         if (!p || ((suspended || !named.count(v)) && !usedAfter(*v)))
           continue;
         // A binding from another path or an earlier iteration need not
@@ -17995,6 +18059,7 @@ private:
     std::vector<std::pair<const Value *, bool>> registers; // value, contains pointers
     DenseSet<ir::DebugRootVariable> loopAssigned;
     std::vector<std::pair<ir::DebugRootVariable, const Value *>> named;
+    bool dropped = false; // a record without the variable's value
   };
 
   // What untracked reads from f's IR at every return and exit, read once.
@@ -18015,6 +18080,7 @@ private:
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
+            values.dropped |= d.isKillLocation();
             if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
               values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())

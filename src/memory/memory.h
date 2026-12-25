@@ -112,12 +112,8 @@ struct State {
   // lifetime stores can use the per-object summary. An arbitrary replacement
   // array falls back to the exact read.
   encode::Term trackedDead;
-  // Address -> a block has been released here, including zero-byte blocks.
-  encode::Term freedStarts;
-  // Address -> number of existing, live heap objects starting there.
-  // Only lifetime transitions change it: a repeated free cannot vacate
-  // a newer object that took an older object's start.
-  encode::Term heapLive;
+  // Whether a heap block, zero-byte ones included, has been released.
+  encode::Term heapFreed;
   // Concrete SC agreement marks. Copies share a bitmap until a write; semantic
   // writes remove objects and path joins intersect the sets.
   using SCForwarding = llvm::BitVector;
@@ -223,11 +219,10 @@ public:
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed. Under
-  // reuseFreed, a heap object may also start where a heap object freed in
-  // *freed starts, as an allocator may hand a freed block back (#753): one
-  // whose new extent misses all live objects. In that mode a
-  // heap allocation records its live start in the state, unless the
-  // threaded walker supplies a reuse predicate bound by the SC schedule.
+  // reuseFreed, a heap object may also go wherever it misses all live
+  // objects once *freed records a freed heap object, as an allocator may hand
+  // a freed block back, whole or in part (#753, #1677), unless the threaded
+  // walker supplies a reuse predicate bound by the SC schedule.
   // freshStack keeps implicit argument storage in the ordinary placement
   // chain while still retaining its state for stack overlap checks.
   encode::Term allocate(encode::Term size, uint64_t align,
