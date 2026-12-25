@@ -1,6 +1,7 @@
 // RUN: --property-file %S/properties/unreach-call.prp
 // EXPECT: ^VERIFICATION UNKNOWN
 // A thread that detached itself frees its handle for the next one.
+// NATIVE: UNDEFINED, the handle is used after its thread's lifetime
 #include <threads.h>
 #ifdef VEREDA_NATIVE
 #include <stdlib.h>

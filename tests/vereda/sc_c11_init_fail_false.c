@@ -6,6 +6,9 @@
 #ifdef VEREDA_NATIVE
 #include <stdlib.h>
 static void reach_error(void) { _Exit(42); }
+// The native replay forces the failures.
+#define mtx_init(m, type) thrd_error
+#define cnd_init(c) thrd_nomem
 #else
 extern void reach_error(void);
 #endif
