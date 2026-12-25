@@ -27,13 +27,15 @@ struct Counted {
   bool traps;      // llvm.ubsantrap, a clang sanitizer check
   bool reachError; // reach_error by name, under unreach-call
   bool preconditions; // integer divisors and undefined count-zero arguments
+  bool dereferences = false; // pointer access and lifetime checks
 };
 
 struct Summary {
   // The walker unrolls small scalar loops at constant indices.
   static constexpr uint64_t UnrolledChecks = 256;
-  const llvm::SCEV *trips; // iterations of the body: the header's exit count
-  llvm::BasicBlock *exit;  // where the header leaves the loop
+  const llvm::SCEV *trips; // complete iterations before the exit visit
+  llvm::BasicBlock *exit;  // destination of the normal exit edge
+  bool finalVisit = false; // the exit test runs after the header
   // SCEV treats a signed quotient evaluated in the header as unknown.
   llvm::BinaryOperator *quotient = nullptr;
   // All writes must use this integer type. An affine address gives a

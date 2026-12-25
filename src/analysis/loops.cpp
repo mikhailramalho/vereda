@@ -68,9 +68,10 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     auto *ok = dyn_cast<ConstantInt>(c.getArgOperand(0));
     return (ok && ok->isOne()) || counted.preconditions;
   }
+  if (name == "__vereda_check_deref" || name == "__vereda_check_access")
+    return counted.preconditions || counted.dereferences;
   if (name == "__ubsan_handle_nonnull_arg" || name == "__vereda_check_nonnull" ||
       name == "__vereda_check_call" || name == "__vereda_check_alignment" ||
-      name == "__vereda_check_deref" || name == "__vereda_check_access" ||
       name == "__vereda_check_same_object" || name == "__vereda_check_offset")
     return counted.preconditions;
   if (name == "__ubsan_handle_divrem_overflow_abort")
@@ -331,13 +332,23 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
 
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
-  auto *br = dyn_cast<CondBrInst>(header->getTerminator());
-  if (threads || !l->getLoopPreheader() || !l->getLoopLatch() || !br ||
+  if (threads || !l->getLoopPreheader() || !l->getLoopLatch())
+    return std::nullopt;
+  // Every completed iteration reaches this test. An exit away from the
+  // header also executes part of the next iteration, even for zero trips.
+  BasicBlock *test = l->isLoopExiting(header) ? header : l->getExitingBlock();
+  if (!test || !dt.dominates(test, l->getLoopLatch()))
+    return std::nullopt;
+  auto *br = dyn_cast<CondBrInst>(test->getTerminator());
+  if (!br ||
       l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
     return std::nullopt;
   Summary sum;
   sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
-  sum.trips = se.getExitCount(l, header);
+  sum.finalVisit = test != header;
+  sum.trips = se.getExitCount(l, test);
+  if (sum.finalVisit && isa<SCEVCouldNotCompute>(sum.trips))
+    return std::nullopt;
   // For a signed inclusive upper bound, a unit induction can wrap if
   // the last value is INT_MAX. A quotient by a constant greater than one
   // excludes this endpoint. max(start, limit+1) - start then fits in an
@@ -372,7 +383,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
 
   // The header runs once more than the body. The symbolic iteration
   // excludes that final visit, so even a load could lose an access check.
-  if (any_of(*header, [](Instruction &i) { return i.mayReadOrWriteMemory() || isa<CallBase>(i); }))
+  if (!sum.finalVisit && any_of(*header, [](Instruction &i) { return i.mayReadOrWriteMemory() || isa<CallBase>(i); }))
     return std::nullopt;
   const DataLayout &dl = header->getDataLayout();
   Body body;
@@ -493,7 +504,7 @@ std::optional<Summary> Loops::match(const Loop *l) {
         (sum.element && !failure.reads.empty()))
       return std::nullopt;
   }
-  if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != header; }))
+  if (any_of(predecessors(sum.exit), [&](BasicBlock *p) { return p != test; }))
     return std::nullopt;
   sum.recurrences = recurrences(se, l);
   // Only skip the representative walk when no instruction can observe
@@ -636,6 +647,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
     if (!sum.fold && !sum.bounded)
       return std::nullopt;
   }
+  if (sum.finalVisit && (sum.fold || sum.bounded || sum.filtered))
+    return std::nullopt;
   if (body.filtered && body.writes.empty() && !sum.bounded)
     return std::nullopt;
   return sum;

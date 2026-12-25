@@ -6383,7 +6383,7 @@ private:
       fi.ownedLoops = std::make_unique<analysis::Loops>(
           f, fi.dt, fi.li, statics.tlii,
           analysis::Counted{opts.assertions && counts(false), counts(true),
-                            opts.property == Property::UnreachCall, counts(false)},
+                            opts.property == Property::UnreachCall, counts(false), accessChecked()},
           threads);
       fi.loops = fi.ownedLoops.get();
     }
@@ -10961,9 +10961,10 @@ private:
         first.push_back(at(&phi, k));
       last.push_back({&phi, at(&phi, trips)});
     }
-    for (PHINode &phi : sum.exit->phis())
-      if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
-        last.push_back({v, at(v, trips)});
+    if (!sum.finalVisit)
+      for (PHINode &phi : sum.exit->phis())
+        if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
+          last.push_back({v, at(v, trips)});
     // The trip count has the loop's own width; a resume point it cannot
     // represent leaves the loop unrolled.
     if (trips.width() < 32 && begin >> trips.width())
@@ -11292,10 +11293,25 @@ private:
                       return std::make_pair(t.lnot(t.substitute(valid, k, i)), folded);
                     });
     }
-    for (auto &[v, term] : last)
-      enc.bind(v, term);
     enc.facts = facts;
-    arrive(frame, header, sum.exit, exitBound ? t.land(guard, exitBound) : guard, st);
+    if (sum.finalVisit) {
+      // The representative covers complete iterations only. Run the
+      // exiting visit with their accumulated memory and the exact header
+      // values so its guards, checks, stores and exit PHIs all take effect.
+      SmallVector<Term, 2> values;
+      for (const auto &binding : last)
+        values.push_back(binding.second);
+      frame.arrivals[header].push_back({guard, values, st, facts});
+      size_t depth = callStack.size();
+      region(frame, fi, l);
+      drive(frame, l, depth);
+      // SCEV's exact exit count excludes a further back edge.
+      frame.arrivals.erase(header);
+    } else {
+      for (auto &[v, term] : last)
+        enc.bind(v, term);
+      arrive(frame, header, sum.exit, exitBound ? t.land(guard, exitBound) : guard, st);
+    }
     summarised.insert(l);
     return true;
   }
