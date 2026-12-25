@@ -4399,6 +4399,18 @@ public:
 
   bool resumable() const { return stopped.has_value(); }
 
+  bool coversEntry(const BasicBlock *header, unsigned depth) const {
+    // Count occurrences, since several invocations can share a claim. An
+    // earlier cut may hide an entry, an inner cut may hide a return, and
+    // a later cut may hide a check on an early exit. Require the actual
+    // cut as well as the checkpoint: a summary can also save a checkpoint.
+    return !opts.induction && pathCuts == 1 && stopped && stopped->loop &&
+           stopped->loop->getHeader() == header && stopped->iteration >= depth &&
+           any_of(checks, [&](const checks::Check &c) {
+             return c.loopHeader == header && c.boundCut && !t.isFalse(c.violated);
+           });
+  }
+
   void dischargeProgramCheck(size_t index) {
     // Ordinary BMC keeps its prefix constraints. A step can pop a solver
     // scope on resume, so its proof need not survive. A suffix can also
@@ -4677,6 +4689,9 @@ public:
 
 private:
   bool canCheckpoint(Term guard) const {
+    // The base certificate applies only to the current induction depth.
+    if (opts.coveredEntry)
+      return false;
     // A cut inside an allocating prefix must be revisited before the
     // selected step. Its checkpoint would not restore the assumption mode.
     if (opts.inductionHeader && !checkingInduction && opts.property == Property::NoOverflow)
@@ -8496,7 +8511,10 @@ private:
     assumingIteration = false;
     Transition iteration;
     iterating = &iteration;
-    for (unsigned i = start; i < opts.induction; ++i) {
+    // Coverage discharges only the exact visits. The arbitrary step
+    // below still checks candidate initiation and preservation.
+    unsigned visits = opts.coveredEntry ? 0 : opts.induction;
+    for (unsigned i = start; i < visits; ++i) {
       if (frame.arrivals[header].empty())
         break;
       checkInductionStorage(frame, l);
@@ -20244,6 +20262,10 @@ void Incremental::dischargeProgramCheck(size_t index) {
 
 bool Incremental::resumable() const {
   return !impl->historicalRefusal && impl->walk.resumable();
+}
+
+bool Incremental::coversEntry(const BasicBlock *header, unsigned depth) const {
+  return resumable() && impl->walk.coversEntry(header, depth);
 }
 
 bool Incremental::foldedContinuation() const {
