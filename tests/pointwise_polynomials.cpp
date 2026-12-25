@@ -65,6 +65,20 @@ int main() {
     assert(s.checkSatAssuming({t.solverTerm(required), mismatch}) == camada::CheckResult::UNSAT);
     assert(s.checkSatAssuming({t.solverTerm(written), mismatch}) == camada::CheckResult::SAT);
     assert(s.checkSatAssuming({t.solverTerm(t.eq(lifted, i)), mismatch}) == camada::CheckResult::SAT);
+    // A constant scale counts as a product here, a shift included.
+    for (Term scale : {t.mul(i, t.bv(3, 8)), t.shl(i, t.bv(2, 8))}) {
+      Term narrow = t.substitute(scale, i, lifted);
+      Term choice = t.ite(written, narrow, t.bv(7, 8));
+      Term proof = t.polynomialCondition(choice, scale);
+      assert(proof && !t.isFalse(proof));
+      auto wrong = s.mkNot(s.mkEqual(t.solverTerm(choice), t.solverTerm(scale)));
+      assert(s.checkSatAssuming({t.solverTerm(proof), wrong}) == camada::CheckResult::UNSAT);
+    }
+    // Without one there is nothing to prove, and no term is built.
+    Term sum = t.ite(written, t.add(lifted, t.bv(1, 8)), t.bv(7, 8)), next = t.add(i, t.bv(1, 8));
+    size_t terms = t.retainedCount();
+    assert(!t.polynomialCondition(sum, next));
+    assert(t.retainedCount() == terms);
   }
   Term x = t.symbol("limited.x", s.mkBVSort(64));
   Term shifted = t.add(x, t.bv(1, 64)), dense32 = shifted;

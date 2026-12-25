@@ -8636,11 +8636,30 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // Recomputing a constant displacement from the same frame argument or
+  // storage object after waking preserves the address. A reloaded pointer
+  // or a changing subscript would require a separate invariant.
+  static Value *waitBase(Value *p) {
+    while (auto *gep = dyn_cast<GEPOperator>(p)) {
+      if (!gep->hasAllConstantIndices()) return nullptr;
+      p = gep->getPointerOperand();
+    }
+    if (isa<GlobalVariable, Argument>(p)) return p;
+    auto *local = dyn_cast<AllocaInst>(p);
+    return local && local->isStaticAlloca() ? local : nullptr;
+  }
+
   // A wrapper may construct a private deadline and check the return
   // value. Its calls must have no observable effect except the wait and
   // checks, and every return must follow the wait. One invocation then
   // covers every choice of timeout or spurious return, including errors.
-  GlobalVariable *transparentWaitMutex(Loop *l, CallBase &site) {
+  Value *transparentWaitMutex(Loop *l, CallBase &site) {
+    // The direct wait has no deadline or wrapper assertions. Both
+    // addresses still undergo ordinary synchronization admission.
+    Function &callee = *site.getCalledFunction();
+    if (threads && callee.getMetadata("vereda.linked.model") &&
+        callee.getName() == "pthread_cond_wait" && site.arg_size() == 2)
+      return waitBase(site.getArgOperand(0)) ? waitBase(site.getArgOperand(1)) : nullptr;
     // An argument derived from a fresh predicate read could change a
     // helper's assertion on a later failed test.
     for (Value *arg : site.args())
@@ -8701,15 +8720,16 @@ private:
   // tests. Inspect the whole module independently of thread walk order.
   // Only direct probes on distinct global objects are disjoint. An
   // address-taken probe or an unresolved mutex may observe this lock.
-  static bool hasMutexProbe(const GlobalVariable &mutex) {
+  static bool hasMutexProbe(Module &module, Value *base) {
+    auto *mutex = dyn_cast<GlobalVariable>(base);
     for (StringRef name : {"pthread_mutex_trylock", "pthread_mutex_timedlock"})
-      if (auto *probe = mutex.getParent()->getNamedValue(name))
+      if (auto *probe = module.getNamedValue(name))
         for (const Use &use : probe->uses()) {
           auto *call = dyn_cast<CallBase>(use.getUser());
           if (!call || !call->isCallee(&use) || call->arg_empty())
             return true;
           auto *other = dyn_cast<GlobalVariable>(call->getArgOperand(0));
-          if (!other || other == &mutex || other->isDeclaration() || mutex.isDeclaration())
+          if (!mutex || !other || other == mutex || other->isDeclaration() || mutex->isDeclaration())
             return true;
         }
     return false;
@@ -8728,7 +8748,7 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false, onlySCLoads = true;
+    bool readsInLatch = false, onlySCLoads = true, fields = false;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
@@ -8742,8 +8762,14 @@ private:
           if (!global || !global->hasInitializer() ||
               !global->getValueType()->isIntegerTy() ||
               load->getType() != global->getValueType() ||
-              !isa<ConstantInt>(global->getInitializer()))
-            return false;
+              !isa<ConstantInt>(global->getInitializer())) {
+            if (!load->getType()->isIntegerTy() || !waitBase(load->getPointerOperand()))
+              return false;
+            fields = true;
+          }
+        } else if (auto *gep = dyn_cast<GetElementPtrInst>(&i)) {
+          if (!waitBase(gep)) return 0;
+          fields = true;
         } else if (auto *call = dyn_cast<CallBase>(&i)) {
           if (!call->use_empty() || !call->getCalledFunction() ||
               bb == l->getHeader() || bb != latch ||
@@ -8772,6 +8798,9 @@ private:
           return false;
         }
       }
+    // Only a condition wait retains the complete predicate recheck.
+    if (fields && (!threads || sync.size() != 1))
+      return 0;
     // For a read-only SC poll, the first traversal keeps every
     // short-circuit exit and the schedule between its loads. A failed
     // traversal changes no state, so other threads can take the same
@@ -8792,7 +8821,7 @@ private:
       // error-checking unlock can fail. Walk these loops normally.
       if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
-      GlobalVariable *mutex = nullptr;
+      Value *mutex = nullptr;
       if (sync.size() == 1)
         mutex = transparentWaitMutex(l, *sync[0]);
       else if (sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
@@ -8801,7 +8830,7 @@ private:
         mutex = dyn_cast<GlobalVariable>(sync[0]->getArgOperand(0));
       if (!mutex || !reads)
         return 0;
-      observableAwait = hasMutexProbe(*mutex);
+      observableAwait = hasMutexProbe(*sync[0]->getModule(), mutex);
       return 2;
     }
     return reads ? 1 : 0;
@@ -16438,6 +16467,23 @@ private:
     Term active = guard;
     auto maximum = [&](Term a, Term b) { return t.ite(t.ult(a, b), b, a); };
     auto minimum = [&](Term a, Term b) { return t.ite(t.ult(a, b), a, b); };
+    // An item of the format, a literal byte or a whole conversion with its
+    // padding, starts at least `first` bytes into the text and ends at most
+    // `most` bytes into it on this path, so it can only store between them.
+    // After an item of unknown length the text's length may wrap, so every
+    // byte up to `limit` stays reachable.
+    auto known = [&](const Term &v) { return enc.known(enc.facts, v); };
+    uint64_t first = 0, least = 0, most = 0, limit = room;
+    if (auto r = t.range(enc.assuming(n), known))
+      limit = std::min(limit, r->hi);
+    auto item = [&](Term size) {
+      auto r = t.range(enc.assuming(size), known);
+      first = least;
+      least = SaturatingAdd(least, r ? r->lo : 0);
+      most = SaturatingAdd(most, r ? r->hi : UINT64_MAX);
+      if (most == UINT64_MAX)
+        first = least = 0;
+    };
     auto append = [&](Term count, auto character) {
       Term end = t.add(len, count);
       Term writesBytes =
@@ -16450,7 +16496,7 @@ private:
       Term last = t.sub(minimum(cap, end), one);
       storeChecks(c, writesBytes,
                   mem.advance(dest, enc.resize(last, w, false)), 1, st);
-      for (uint64_t k = 0; k < room; ++k) {
+      for (uint64_t k = first; k < std::min(most, limit); ++k) {
         Term index = t.bv(k, 64);
         Term touched = t.land(
             active, t.land(t.ult(index, cap),
@@ -16482,6 +16528,7 @@ private:
     };
     for (size_t i = 0; i < f.size(); ++i) {
       if (f[i] != '%' || f[++i] == '%') {
+        item(one);
         repeat(one, f[i]);
         continue;
       }
@@ -16575,18 +16622,20 @@ private:
                         ? t.ite(nonzero, t.bv(2, 64), zero)
                         : zero;
       Term text = t.add(t.add(digits, sign), prefix);
-      Term fill = t.sub(maximum(width, text), text);
+      Term total = maximum(width, text), fill = t.sub(total, text);
       Term padZeros =
           t.land(t.boolean(zeroFill), t.land(t.lnot(left), t.lnot(specified)));
       if (cv == 'c') {
         if (!l.empty())
           throw Unsupported("wide buffered character conversion");
-        Term fill = t.sub(maximum(width, one), one);
+        Term total = maximum(width, one), fill = t.sub(total, one);
+        item(total);
         repeat(t.ite(left, zero, fill), ' ');
         append(one, [&](Term) { return enc.resize(enc.value(a), 8, false); });
         repeat(t.ite(left, fill, zero), ' ');
         continue;
       }
+      item(total);
       repeat(t.ite(t.lor(left, padZeros), zero, fill), ' ');
       append(sign, [&](Term) {
         return t.ite(negative, t.bv('-', 8), t.bv(plus ? '+' : ' ', 8));

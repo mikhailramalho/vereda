@@ -1241,7 +1241,7 @@ Ref Terms::make(Node n) {
 }
 
 Ref Terms::makeNew(Node n, uint32_t h) {
-  n.hasProduct = -1; // A rebuild may have replaced an operand.
+  n.products = -1; // A rebuild may have replaced an operand.
   Ref r;
   if (auto *d = n.a.deferred(); n.op == Op::Extract && d)
     r = Ref(&deferred.emplace_back(Term::Deferred{
@@ -2077,21 +2077,27 @@ struct Terms::Polynomials {
 
   // Look through arbitrary sums, choices and constant scales. Cache both
   // answers independently of path facts and of the marked array variables.
-  bool hasProduct(Ref root) {
+  // Symbolic is a product of two non-constant factors. Any also counts
+  // constant scales, the products polynomialCondition looks for.
+  enum Products : int8_t { Symbolic = 1, Any = 2 };
+  int8_t products(Ref root) {
     auto known = [&](Ref x) {
       const Node *n = t.node(x);
-      return !n || n->hasProduct >= 0;
+      return !n || n->products >= 0;
     };
-    auto product = [&](Ref x) {
+    auto below = [&](Ref x) -> int8_t {
       const Node *n = t.node(x);
-      return n && n->hasProduct == 1;
+      return n ? n->products : 0;
     };
     walk(root, {}, Walk::Product, known, [&](Ref, const Node *n, Ref a, Ref b) {
-      n->hasProduct = (n->op == Op::Mul && !t.constant(a) && !t.constant(b)) ||
-                      product(a) || product(b);
+      n->products = below(a) | below(b);
+      if (n->op == Op::Mul && !t.constant(a) && !t.constant(b))
+        n->products |= Symbolic | Any;
+      else if (n->op == Op::Mul || (n->op == Op::Shl && a))
+        n->products |= Any;
       return true;
     });
-    return product(root);
+    return below(root);
   }
 
   std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
@@ -2214,7 +2220,7 @@ bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
     return false;
   auto eq = Polynomials::equation(*this, left, right);
   Polynomials polys(*this, eq.left.width(), guard);
-  if (!polys.hasProduct(eq.left) && !polys.hasProduct(eq.right))
+  if (!((polys.products(eq.left) | polys.products(eq.right)) & Polynomials::Symbolic))
     return false;
   auto goal = polys.residual(eq);
   if (!goal)
@@ -2262,10 +2268,14 @@ Ref Terms::polynomialCondition(Ref left, Ref right) {
     return {};
   cancelConditional(left, right);
   unsigned w = left.width();
+  Polynomials polys(*this, w);
+  // The projection below visits a subset of these nodes. Without a
+  // product it could only build terms that nothing uses.
+  if (!(polys.products(left) | polys.products(right)))
+    return {};
   Ref guard = boolean(true);
   llvm::DenseSet<const void *> products;
   llvm::DenseMap<const void *, Ref> done;
-  Polynomials polys(*this, w);
   auto project = [&](Ref x, const Node *n, Ref a, Ref b) {
     Ref result = x;
     if (b) {
