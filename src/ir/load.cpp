@@ -3686,9 +3686,13 @@ static Value *lowerKernelAtomic(CallInst *c, std::string code, StringRef shape, 
 // Whether an asm calls through a function pointer in a global the program
 // declares without defining, as the kernel's paravirt calls do through
 // pv_irq_ops: its code is "call *$n", operand n a constant ("i") address in
-// such a global. kinds and operands are those of lowerInlineAsm.
+// such a global. kinds and operands are those of lowerInlineAsm. outside holds
+// the globals already proved to be such: the proof asks nothing about c, and
+// lowering an asm adds no name or use of the global that the proof refuses.
+// It can remove one, so a refusal is not kept.
 static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kinds,
-                         ArrayRef<StringRef> operands) {
+                         ArrayRef<StringRef> operands,
+                         SmallPtrSetImpl<const GlobalVariable *> &outside) {
   unsigned n;
   if (!code.consume_front("call *$") || code.getAsInteger(10, n) || n >= operands.size() ||
       operands[n] != "i")
@@ -3698,6 +3702,8 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
                                         : nullptr;
   if (!g || !g->isDeclaration())
     return false;
+  if (outside.contains(g))
+    return true;
   // Assembly definitions and textual stores have no LLVM use of g.
   auto namesGlobal = [&](ArrayRef<StringRef> names) {
     return any_of(names, [&](StringRef name) { return asmSymbol(*c->getModule(), name) == g; });
@@ -3755,6 +3761,7 @@ static bool callsOutside(CallInst *c, StringRef code, ArrayRef<std::string> kind
         return false;
     }
   }
+  outside.insert(g);
   return true;
 }
 
@@ -4306,6 +4313,7 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
   SmallPtrSet<Instruction *, 8> made;
   DenseMap<FunctionType *, Function *> unknown; // one per type
   SmallVector<CallInst *, 8> asms;
+  SmallPtrSet<const GlobalVariable *, 4> outside; // see callsOutside
   SmallVector<StringRef, 4> macros;
   for (const auto &fragment : m.getModuleInlineAsm())
     asmDefinedMacros(fragment.Asm, macros);
@@ -4461,7 +4469,7 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
                (startsThreads(m) &&
                 ((flagsOnly(code) && (shape == "=*m" || !StringRef(shape).contains("*m"))) ||
                 (irqFlagsCall(c, code) && !StringRef(shape).contains("*m") &&
-                 callsOutside(c, code, kinds, operands))))) {
+                 callsOutside(c, code, kinds, operands, outside))))) {
       // Per-thread flag state only: drop the barrier, keep register outputs.
       // The one memory output pushf ; pop may have becomes a plain store.
       // A paravirt call reaches no program code (callsOutside).
@@ -4492,7 +4500,8 @@ static SmallPtrSet<Instruction *, 8> lowerInlineAsm(Module &m) {
       // A register-indirect bit update without a declared memory operand
       // can already have had its following load folded by the optimizer.
       c->setMetadata("vereda.asm.undeclared.write", MDNode::get(m.getContext(), {}));
-    } else if (!StringRef(shape).contains("*m") && callsOutside(c, code, kinds, operands)) {
+    } else if (!StringRef(shape).contains("*m") &&
+               callsOutside(c, code, kinds, operands, outside)) {
       auto *ft = FunctionType::get(b.getVoidTy(), ia->getFunctionType()->params(), false);
       Function *&f = unknown[ft];
       if (!f)
