@@ -1127,6 +1127,16 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // than 64 bits.
   std::optional<std::pair<int64_t, int64_t>> srange(const Ref &e, Known known,
                                                     const std::optional<Bounds> *fact = nullptr);
+  // The range of arm where cond holds (or fails, when !holds), for an ite's
+  // shape: met with what cond, or each side of the conjunction it is, says
+  // of arm. The cached range of arm is left as it was, as that holds
+  // without cond.
+  std::optional<Range> armRange(const Ref &arm, const Ref &cond, bool holds, Known known);
+  // The unsigned interval of arm where cond holds (or fails), when cond
+  // compares x with a constant and arm is x, x extended as cond reads it,
+  // or 0 minus either; null when that is no one interval or never happens.
+  std::optional<std::pair<uint64_t, uint64_t>>
+  armInterval(const Ref &arm, const Ref &cond, bool holds, Known known);
   // The range of n, a term of width bits, from its operands' (range's work).
   std::optional<Range> shape(const Node &n, unsigned width, Known known,
                              llvm::ArrayRef<Ref> selected);
