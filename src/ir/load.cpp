@@ -52,6 +52,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/IR/ReplaceConstant.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/ADT/StringSet.h>
@@ -592,41 +593,59 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
 // only loads inside their local (keepOverrunLocals), every load has the
 // call before it too; dropLoadChecks erases the ones whose load survived
 // the passes.
+//
+// SROA and InstCombine erase a memcpy, memmove or memset too, into a local
+// nothing reads (#2686), or split it into loads of the parts read. The call
+// before SROA, so with all unset, checks each pointer of one the same way.
 static void checkUnusedLoads(Module &m, bool all) {
   LLVMContext &ctx = m.getContext();
   const DataLayout &dl = m.getDataLayout();
   Function *check = nullptr;
+  // Checks the length bytes at p, unless LLVM knows they are in a live object.
+  auto checkAccess = [&](Instruction *i, Value *p, Value *length) {
+    // LLVM takes a local to be alive wherever it is read: one whose life
+    // may have ended by then (keepExpiredLocals) keeps the check.
+    auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(p));
+    auto *n = dyn_cast<ConstantInt>(length);
+    if (n && (n->isZero() ||
+              (!(local && local->getMetadata(AccessedAfterEnd)) &&
+               isDereferenceablePointer(
+                   p, APInt(dl.getIndexTypeSizeInBits(p->getType()), n->getZExtValue()),
+                   SimplifyQuery(dl, i)))))
+      return;
+    if (!check) {
+      check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
+                                                   PointerType::getUnqual(ctx),
+                                                   Type::getInt64Ty(ctx))
+                                 .getCallee());
+      check->setDoesNotThrow();
+      check->setOnlyAccessesInaccessibleMemory();
+      check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+    }
+    IRBuilder<> b(i);
+    b.CreateCall(check, {p, b.CreateZExtOrTrunc(length, b.getInt64Ty())});
+  };
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
+      if (auto *mi = dyn_cast<MemIntrinsic>(&i); mi && !all && !mi->isVolatile()) {
+        checkAccess(mi, mi->getRawDest(), mi->getLength());
+        if (auto *mt = dyn_cast<MemTransferInst>(mi))
+          checkAccess(mt, mt->getRawSource(), mt->getLength());
+      }
       auto *l = dyn_cast<LoadInst>(&i);
       if (!l || !(all || l->use_empty()) || !l->isSimple())
         continue;
-      // LLVM takes a local to be alive wherever it is read: one whose life
-      // may have ended by then (keepExpiredLocals) keeps the check.
-      auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(l->getPointerOperand()));
-      if (!(local && local->getMetadata(AccessedAfterEnd)) &&
-          isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
-        continue;
-      if (!check) {
-        check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
-                                                     PointerType::getUnqual(ctx),
-                                                     Type::getInt64Ty(ctx))
-                                   .getCallee());
-        check->setDoesNotThrow();
-        check->setOnlyAccessesInaccessibleMemory();
-        check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
-      }
-      IRBuilder<> b(l);
-      b.CreateCall(check, {l->getPointerOperand(),
-                           b.getInt64(dl.getTypeStoreSize(l->getType()).getFixedValue())});
+      checkAccess(l, l->getPointerOperand(),
+                  ConstantInt::get(Type::getInt64Ty(ctx),
+                                   dl.getTypeStoreSize(l->getType()).getFixedValue()));
       if (l->use_empty())
         l->eraseFromParent();
     }
 }
 
 // Once no later pass deletes a load: a __vereda_check_access repeats the
-// checks of a load or store through its pointer, of at least its bytes, in
-// its block, when only instructions that are not calls lie between them,
+// checks of a load, store or memory intrinsic through its pointer, of at
+// least its bytes, in its block, when only instructions that are not calls lie between them,
 // so the object cannot have been freed or its life ended. That is the load
 // itself when it survived, or the access InstCombine forwarded its value
 // from. Other checks may lie between: a path the erased check fails on
@@ -640,11 +659,22 @@ static void dropLoadChecks(Module &m) {
     auto *c = dyn_cast<CallInst>(u);
     if (!c)
       continue;
+    Value *p = c->getArgOperand(0), *length = c->getArgOperand(1);
+    auto *bytes = dyn_cast<ConstantInt>(length);
+    auto sameLength = [&](Value *n) {
+      auto *wide = dyn_cast<ZExtInst>(length); // from 32 bits, by checkUnusedLoads
+      return n == length || (wide && n == wide->getOperand(0));
+    };
     auto repeats = [&](Instruction *i) {
-      Value *p = getLoadStorePointerOperand(i);
-      return p == c->getArgOperand(0) &&
-             dl.getTypeStoreSize(getLoadStoreType(i)).getFixedValue() >=
-                 cast<ConstantInt>(c->getArgOperand(1))->getZExtValue();
+      if (auto *mi = dyn_cast<MemIntrinsic>(i)) {
+        auto *mt = dyn_cast<MemTransferInst>(mi);
+        auto *n = dyn_cast<ConstantInt>(mi->getLength());
+        return (mi->getRawDest() == p || (mt && mt->getRawSource() == p)) &&
+               (sameLength(mi->getLength()) ||
+                (n && bytes && n->getZExtValue() >= bytes->getZExtValue()));
+      }
+      return bytes && getLoadStorePointerOperand(i) == p &&
+             dl.getTypeStoreSize(getLoadStoreType(i)).getFixedValue() >= bytes->getZExtValue();
     };
     auto between = [](Instruction *i) {
       auto *call = dyn_cast<CallBase>(i);
@@ -3296,7 +3326,7 @@ static void roundInCurrentMode(Module &m) {
 
 // The functions the models (models-<bits>.bc in dir) define, read lazily:
 // their names, not their bodies.
-static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
+static StringSet<> modelled(StringRef dir, const DataLayout &dl, bool variables = false) {
   StringSet<> names;
   SmallString<128> path(dir);
   sys::path::append(path, "models-" + std::to_string(dl.getPointerSizeInBits()) + ".bc");
@@ -3304,10 +3334,15 @@ static StringSet<> modelled(StringRef dir, const DataLayout &dl) {
     return names;
   LLVMContext ctx;
   SMDiagnostic diag;
-  if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx))
+  if (std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, ctx)) {
     for (const Function &f : *models)
       if (!f.isDeclaration() && !is_contained<StringRef>({"memcpy", "memmove", "memset"}, f.getName()))
         names.insert(f.getName());
+    if (variables)
+      for (const GlobalVariable &g : models->globals())
+        if (!g.isDeclaration())
+          names.insert(g.getName());
+  }
   return names;
 }
 
@@ -5920,6 +5955,14 @@ static bool isLongjmp(StringRef n) {
 // a longjmp to a setjmp no longer active, undefined behaviour by
 // 7.13.2.1p2, as ESBMC does.
 //
+// The jump leaves the blocks entered since the setjmp, and so ends their
+// locals (C17 6.2.4p6), but skips the markers that say so. Where the resume
+// block starts, a local whose block, by the debug information, does not
+// enclose the setjmp ends: without a jump it is not alive there anyway. So
+// do the variable-length arrays made since, as the jump goes back to before
+// their declaration (6.2.4p7), by a llvm.stackrestore. The locals of the
+// functions the jump leaves end where the dispatch returns from them.
+//
 // This runs before mem2reg, which gives each local that is not volatile
 // the value it had at the longjmp when the jump arrives. 7.13.2.1p3 makes
 // those changed since the setjmp indeterminate; the value they had is the
@@ -6000,12 +6043,39 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
           a->moveBefore(first->getIterator());
       entry.splitBasicBlock(first);
     }
+    // The locals whose life clang marks, with their blocks. Without its
+    // markers a local would not start again where its block is entered again.
+    SmallVector<std::pair<AllocaInst *, const DILocalScope *>, 8> scoped;
+    bool dynamic = false;
+    if (!setjmps.empty())
+      for (Instruction &i : instructions(f))
+        if (auto *a = dyn_cast<AllocaInst>(&i)) {
+          dynamic |= !a->isStaticAlloca();
+          auto declares = findDVRDeclares(a);
+          if (!declares.empty() &&
+              any_of(a->users(), [](User *u) { return isa<LifetimeIntrinsic>(u); }))
+            scoped.emplace_back(
+                a, declares.front()->getVariable()->getScope()->getNonLexicalBlockFileScope());
+        }
+    auto encloses = [](const DILocalScope *block, const DebugLoc &at) {
+      const DIScope *s = at ? at->getScope() : block;
+      while (s && s != block)
+        s = s->getScope();
+      return s != nullptr;
+    };
     DebugLoc loopLoc = setjmps.empty() ? DebugLoc() : setjmps.front()->getDebugLoc();
     for (CallInst *c : setjmps) {
       IRBuilder<> b(entry.getTerminator());
       AllocaInst *slot = b.CreateAlloca(i64);
       b.CreateStore(b.getInt64(0), slot);
+      AllocaInst *stack = nullptr;
+      if (dynamic) {
+        stack = b.CreateAlloca(b.getPtrTy());
+        b.CreateStore(ConstantPointerNull::get(b.getPtrTy()), stack);
+      }
       b.SetInsertPoint(c);
+      if (stack)
+        b.CreateStore(b.CreateStackSave(), stack);
       Value *next = b.CreateAdd(b.CreateLoad(i64, counter), b.getInt64(1));
       Value *old = b.CreateLoad(i64, slot);
       Value *n = b.CreateSelect(b.CreateIsNull(old), next, old);
@@ -6020,6 +6090,12 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
         result->addIncoming(ConstantInt::get(c->getType(), 0), from);
         c->replaceAllUsesWith(result);
       }
+      b.SetInsertPoint(c);
+      for (auto [a, scope] : scoped)
+        if (!encloses(scope, c->getDebugLoc()))
+          b.CreateLifetimeEnd(a);
+      if (stack)
+        b.CreateStackRestore(b.CreateLoad(b.getPtrTy(), stack));
       c->eraseFromParent();
       sites.push_back({slot, resume, result});
     }
@@ -7479,6 +7555,105 @@ static void dropThreadLocalAddresses(Module &m) {
       }
 }
 
+// The address of a symbol the program only declares, weakly, is null unless a
+// library outside the program defines it. Each such symbol gets a constant of
+// unknown value that says whether one does, and every use of the address
+// becomes a choice between the symbol and null by that constant, so that all
+// uses in a run agree. The symbol itself becomes an ordinary external one,
+// whose address is not null. Runs before any pass or analysis, none of which
+// then meets an extern_weak symbol. A C library symbol is always defined.
+static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef entry,
+                                    bool checkTargets) {
+  SmallVector<Constant *, 4> weak;
+  for (GlobalObject &g : m.global_objects())
+    if (g.hasExternalWeakLinkage())
+      weak.push_back(&g);
+  if (weak.empty())
+    return;
+  dropThreadLocalAddresses(m); // the intrinsic takes only a global
+  StringSet<> models = modelled(modelsDir, m.getDataLayout(), /*variables=*/true);
+  TargetLibraryInfoImpl library(m.getTargetTriple());
+  erase_if(weak, [&](Constant *c) {
+    auto *g = cast<GlobalObject>(c);
+    g->setLinkage(GlobalValue::ExternalLinkage);
+    StringRef name = g->getName();
+    LibFunc known;
+    return models.contains(name) ||
+           (isa<Function>(g) &&
+            (library.getLibFunc(name, known) || name.starts_with("__VERIFIER_") ||
+             name.starts_with("__vereda_") || name.starts_with("pthread_") ||
+             is_contained<StringRef>({"reach_error", "__assert_fail"}, name)));
+  });
+
+  // An initializer cannot choose, so the entry function stores the parts that
+  // hold such an address before anything else runs.
+  std::function<bool(Constant *)> refers = [&](Constant *c) {
+    return is_contained(weak, c) ||
+           (!isa<GlobalValue>(c) &&
+            any_of(c->operands(), [&](Value *v) {
+              auto *op = dyn_cast<Constant>(v); // a blockaddress holds a block
+              return op && refers(op);
+            }));
+  };
+  Function *start = m.getFunction(entry);
+  for (GlobalVariable &g : m.globals()) {
+    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()))
+      continue;
+    if (!start || start->isDeclaration())
+      continue; // nothing runs
+    if (g.isThreadLocal() || !start->use_empty())
+      throw Unsupported("undefined weak symbol in the initializer of " + g.getName().str());
+    g.setConstant(false);
+    IRBuilder<> b(&*start->getEntryBlock().getFirstInsertionPt());
+    b.SetCurrentDebugLocation(DebugLoc()); // no source line: not a store to show
+    std::function<void(Constant *, Value *)> store = [&](Constant *c, Value *at) {
+      if (!refers(c))
+        return;
+      if (!isa<ConstantAggregate>(c)) {
+        b.CreateStore(c, at);
+        return;
+      }
+      for (unsigned i = 0; i < c->getNumOperands(); ++i)
+        store(cast<Constant>(c->getOperand(i)),
+              b.CreateConstInBoundsGEP2_32(c->getType(), at, 0, i));
+    };
+    store(g.getInitializer(), &g);
+  }
+
+  convertUsersOfConstantsToInstructions(weak);
+  for (Constant *symbol : weak) {
+    Type *byte = Type::getInt8Ty(m.getContext());
+    auto *defined = new GlobalVariable(m, byte, /*isConstant=*/true, GlobalValue::ExternalLinkage,
+                                       nullptr, "__vereda_defined." + symbol->getName());
+    DenseMap<Function *, Value *> addresses;
+    for (Use &use : make_early_inc_range(symbol->uses())) {
+      auto *user = dyn_cast<Instruction>(use.getUser());
+      if (!user)
+        continue;
+      Value *&address = addresses[user->getFunction()];
+      if (!address) {
+        IRBuilder<> b(&*user->getFunction()->getEntryBlock().getFirstInsertionPt());
+        b.SetCurrentDebugLocation(DebugLoc());
+        address = b.CreateSelect(b.CreateIsNotNull(b.CreateLoad(byte, defined)), symbol,
+                                 Constant::getNullValue(symbol->getType()));
+      }
+      auto *call = dyn_cast<CallBase>(user);
+      if (!call || !call->isCallee(&use)) {
+        use.set(address);
+        continue;
+      }
+      // The call stays direct; one of a null pointer does not return.
+      IRBuilder<> b(call);
+      if (checkTargets)
+        b.CreateCall(m.getOrInsertFunction("__vereda_check_call", b.getVoidTy(),
+                                           address->getType()),
+                     {address});
+      b.CreateCall(m.getOrInsertFunction("__VERIFIER_assume", b.getVoidTy(), b.getInt32Ty()),
+                   {b.CreateZExt(b.CreateIsNotNull(address), b.getInt32Ty())});
+    }
+  }
+}
+
 // Rust's C main passes the source main to std::rt::lang_start. Verify that
 // function directly rather than the unavailable runtime's startup machinery.
 static void lowerRustMain(Module &m) {
@@ -8716,6 +8891,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     f.removeFnAttr("vereda.diagnostic");
   lowerErrorExits(*module);
   CallInst *runtimeMain = lowerGlobalInitializers(*module, entry);
+  resolveWeakDeclarations(*module, models, entry, derefCheck);
 
   if (endOverflows && recurrentStates && !runtimeMain)
     restrictLassoPaths(*module, entry, search);

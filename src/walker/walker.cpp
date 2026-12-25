@@ -137,14 +137,114 @@ Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) 
   return results.lookup(value.id());
 }
 
-// Both the live step and a saved base visit test the same modular sum.
-// The latter validates widths before using the recorded terms.
 Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) {
   if (c.modulus)
     sum = t.urem(sum, t.bv(*c.modulus));
   Term in = t.boolean(false);
   for (const ConstantRange &r : c.allowed)
     in = t.lor(in, candidateInRange(t, sum, r));
+  return in;
+}
+
+// Whether a linear candidate's sum (terms, allowed, modulus) holds for the
+// values input gives. The live step, which checks and then assumes the claim,
+// and the screens on recorded visits share it, so that they state the same
+// claim. Null where input has no value or one of another width.
+Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
+                          function_ref<Term(const Value *)> input) {
+  SmallVector<std::pair<Term, APInt>, 4> terms;
+  unsigned w = c.allowed[0].getBitWidth();
+  APInt constantSum(w, 0);
+  const bool wide = c.terms.size() > terms.capacity();
+  DenseMap<const void *, unsigned> positions;
+  for (const auto &[v, coefficient] : c.terms) {
+    Term x = input(v);
+    if (!x || coefficient.getBitWidth() != w || (!x.isBV() && !x.isBool()) ||
+        (x.width() != w && (!c.zeroExtendTerms || x.width() > w)))
+      return {};
+    if (x.isBool())
+      x = t.ite(x, t.bv(1, w), t.bv(0, w));
+    else if (x.width() < w)
+      x = t.zext(x, w - x.width());
+    if (const APInt *k = t.constant(x)) {
+      constantSum += coefficient * (*k);
+      continue;
+    }
+    if (wide) {
+      auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
+      if (!inserted) {
+        terms[it->second].second += coefficient;
+        continue;
+      }
+    } else {
+      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+      if (it != terms.end()) {
+        it->second += coefficient;
+        continue;
+      }
+    }
+    terms.emplace_back(x, coefficient);
+  }
+  llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
+  Term in = t.boolean(false);
+  if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+    // Cancel the common update before moving terms to opposite sides of
+    // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
+    // modulo 2^w, even when k is its own negative.
+    if (terms.size() <= 4) {
+      for (size_t i = 0; i < terms.size(); ++i)
+        for (size_t j = i + 1; j < terms.size(); ++j)
+          if (terms[i].second == -terms[j].second)
+            t.cancelConditional(terms[i].first, terms[j].first);
+    } else {
+      // Cancellation mutates operands. Preserve the original pair order,
+      // including coefficients that are their own modular negatives.
+      DenseMap<APInt, SmallVector<unsigned, 2>> partners;
+      for (unsigned i = 0; i < terms.size(); ++i)
+        partners[terms[i].second].push_back(i);
+      for (unsigned i = 0; i < terms.size(); ++i) {
+        auto it = partners.find(-terms[i].second);
+        if (it == partners.end()) continue;
+        const auto &indices = it->second;
+        for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
+          t.cancelConditional(terms[i].first, terms[*j].first);
+      }
+    }
+    APInt rhsConst = c.allowed[0].getLower() - constantSum;
+    auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
+    if (terms.empty()) {
+      in = t.boolean(rhsConst.isZero());
+    } else if (terms.size() == 1 && isUnit(terms[0].second)) {
+      APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
+      in = t.eq(terms[0].first, t.bv(val));
+    } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
+               terms[0].second == -terms[1].second) {
+      in = t.eq(terms[0].first, terms[1].first);
+    } else {
+      // Move negative coefficients to the right in the same bit-vector
+      // width. Negation is modular even for the minimum signed coefficient.
+      Term left, right;
+      if (!rhsConst.isZero())
+        right = t.bv(rhsConst);
+      for (const auto &[x, coeff] : terms) {
+        bool negative = coeff.isNegative();
+        APInt magnitude = negative ? -coeff : coeff;
+        Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
+        Term &side = negative ? right : left;
+        side = side ? t.add(side, term) : term;
+      }
+      in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
+    }
+  } else {
+    Term sum;
+    for (const auto &[x, coeff] : terms) {
+      Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+      sum = sum ? t.add(sum, term) : term;
+    }
+    if (!constantSum.isZero() || !sum)
+      sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
+    in = candidateAllowed(t, c, sum);
+  }
   return in;
 }
 
@@ -4063,8 +4163,10 @@ public:
     SmallVector<std::pair<Term, bool>> globals;
     if (!threadMemoryAdmission.empty())
       for (const GlobalVariable &g : threadMain->getParent()->globals())
-        if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
-            (reads || !g.isConstant()) && !mutexType(g.getValueType()))
+        // A constant without an initializer has one unknown value in a run.
+        if ((g.hasInitializer() ? !g.isExternallyInitialized()
+                                : g.isConstant() && g.getValueType()->isSized()) &&
+            !g.isThreadLocal() && (reads || !g.isConstant()) && !mutexType(g.getValueType()))
           globals.emplace_back(mem.global(&g), g.isConstant());
     auto ownerId = [&](const auto &entry) { return mem.object(entry.pointer); };
     auto globalIndex = index(globals, [&](auto entry) { return mem.object(entry.first); });
@@ -4780,7 +4882,7 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck[2] = {}, leakCheck = 0, formatCheck = 0;
   // Tells apart the historical allocation claims of one instruction.
   static constexpr char historyCheck = 0;
   static bool decimalScan(const CallBase &c) {
@@ -7670,96 +7772,9 @@ private:
       Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
       return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
     }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    const bool wide = c.terms.size() > terms.capacity();
-    DenseMap<const void *, unsigned> positions;
-    for (const auto &[v, coefficient] : c.terms) {
-      Term x = input(v);
-      if (c.zeroExtendTerms)
-        x = enc.resize(x, w, false);
-      if (coefficient.getBitWidth() == 1) // a boolean term
-        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
-      if (const APInt *k = t.constant(x)) {
-        constantSum += coefficient * (*k);
-        continue;
-      }
-      if (wide) {
-        auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
-        if (!inserted) {
-          terms[it->second].second += coefficient;
-          continue;
-        }
-      } else {
-        auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
-        if (it != terms.end()) {
-          it->second += coefficient;
-          continue;
-        }
-      }
-      terms.emplace_back(x, coefficient);
-    }
-    llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
-    Term in = t.boolean(false);
-    if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
-      // Cancel the common update before moving terms to opposite sides of
-      // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
-      // modulo 2^w, even when k is its own negative.
-      if (terms.size() <= 4) {
-        for (size_t i = 0; i < terms.size(); ++i)
-          for (size_t j = i + 1; j < terms.size(); ++j)
-            if (terms[i].second == -terms[j].second)
-              t.cancelConditional(terms[i].first, terms[j].first);
-      } else {
-        // Cancellation mutates operands. Preserve the original pair order,
-        // including coefficients that are their own modular negatives.
-        DenseMap<APInt, SmallVector<unsigned, 2>> partners;
-        for (unsigned i = 0; i < terms.size(); ++i)
-          partners[terms[i].second].push_back(i);
-        for (unsigned i = 0; i < terms.size(); ++i) {
-          auto it = partners.find(-terms[i].second);
-          if (it == partners.end()) continue;
-          const auto &indices = it->second;
-          for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
-            t.cancelConditional(terms[i].first, terms[*j].first);
-        }
-      }
-      APInt rhsConst = c.allowed[0].getLower() - constantSum;
-      auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
-      if (terms.empty()) {
-        in = t.boolean(rhsConst.isZero());
-      } else if (terms.size() == 1 && isUnit(terms[0].second)) {
-        APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
-        in = t.eq(terms[0].first, t.bv(val));
-      } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
-                 terms[0].second == -terms[1].second) {
-        in = t.eq(terms[0].first, terms[1].first);
-      } else {
-        // Move negative coefficients to the right in the same bit-vector
-        // width. Negation is modular even for the minimum signed coefficient.
-        Term left, right;
-        if (!rhsConst.isZero())
-          right = t.bv(rhsConst);
-        for (const auto &[x, coeff] : terms) {
-          bool negative = coeff.isNegative();
-          APInt magnitude = negative ? -coeff : coeff;
-          Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
-          Term &side = negative ? right : left;
-          side = side ? t.add(side, term) : term;
-        }
-        in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
-      }
-    } else {
-      Term sum;
-      for (const auto &[x, coeff] : terms) {
-        Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
-        sum = sum ? t.add(sum, term) : term;
-      }
-      if (!constantSum.isZero() || !sum)
-        sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
-      in = candidateAllowed(t, c, sum);
-    }
+    // Evaluable has checked every width and named only values input knows.
+    Term in = linearCandidateHolds(t, c, input);
+    assert(in && "an evaluable linear candidate");
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
     return in;
@@ -14779,7 +14794,7 @@ private:
         // saved before allocating the array; an alloca made since goes with
         // it, as natively. One made on another path was never allocated on
         // this one, so ending it too changes nothing.
-        auto saved = frame.stackSaves.find(enc.value(c.getArgOperand(0)).id());
+        auto saved = frame.stackSaves.find(enc.assuming(enc.value(c.getArgOperand(0))).id());
         if (saved == frame.stackSaves.end())
           throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
         for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
@@ -14936,17 +14951,22 @@ private:
     if (operation == StringOperation::Compare && c.arg_size() == 3 &&
         c.getArgOperand(0)->getType()->isPointerTy() &&
         c.getArgOperand(1)->getType()->isPointerTy() &&
-        c.getArgOperand(2)->getType()->isIntegerTy())
-      lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
-                  {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
-                  "dereference failure: memcmp length exceeds object bounds",
+        c.getArgOperand(2)->getType()->isIntegerTy()) {
+      Term a = enc.value(c.getArgOperand(0)), b = enc.value(c.getArgOperand(1));
+      Term n = enc.value(c.getArgOperand(2));
+      lifeChecks(c, guard, n, {a, b}, st);
+      lengthCheck(c, guard, n, {a, b}, "dereference failure: memcmp length exceeds object bounds",
                   checks::Property::MemcmpBounds);
+    }
     // memcmp, bcmp and memchr from the models or bodyless: the walker reads
     // the range whole, which costs no unwinding (#67), and the model's loop
     // runs only when it cannot. A program's own memcmp is walked as written.
     if ((operation == StringOperation::Compare || operation == StringOperation::Find) &&
-        stringFunction(c, operation == StringOperation::Find, guard, st))
+        stringFunction(c, operation == StringOperation::Find, guard, st)) {
+      if (operation == StringOperation::Find)
+        lifeChecks(c, guard, enc.value(c.getArgOperand(2)), {enc.value(c.getArgOperand(0))}, st);
       return guard;
+    }
     if (operation == StringOperation::Length && strlenFunction(c, guard, st))
       return guard;
     // The strings a library call reads where nothing the walker enters reads
@@ -15325,15 +15345,27 @@ private:
       }
       return guard;
     }
-    // A load whose value was unused (ir's checkUnusedLoads): its checks,
-    // for the number of bytes the second argument says.
+    // A load, memcpy, memmove or memset that nothing may need the result of
+    // (ir's checkUnusedLoads): its checks, for the number of bytes the
+    // second argument says.
     if (name == "__vereda_check_access") {
-      uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       Term p = enc.value(c.getArgOperand(0));
+      auto *length = dyn_cast<ConstantInt>(c.getArgOperand(1));
+      if (!length) {
+        if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+          throw Unsupported("unused copy of a symbolic length in a threaded program");
+        Term n = enc.value(c.getArgOperand(1));
+        lifeChecks(c, guard, n, {p}, st);
+        lengthCheck(c, guard, n, {p},
+                    "dereference failure: memory access length exceeds object bounds",
+                    checks::Property::MemcpyBounds);
+        return guard;
+      }
+      uint64_t bytes = length->getZExtValue();
       if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
         threadAccessCheck(c, p, bytes, false, guard);
       else
-        accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
+        accessChecks(c, guard, p, ArrayType::get(Type::getInt8Ty(c.getContext()), bytes), st);
       return guard;
     }
     // A load or store through c's pointer argument follows (ir's
@@ -17478,10 +17510,26 @@ private:
     return opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety);
   }
 
+  // The check of an access at p where guard holds that p does not point into
+  // a local whose life ended (Memory::expired), named when it can be only
+  // one. An instruction with two such pointers tells them apart by which.
+  void lifeCheck(const Instruction &at, Term guard, Term p, const memory::State &st,
+                 unsigned which = 0) {
+    std::vector<uint64_t> locals;
+    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
+    if (t.isFalse(expired))
+      return;
+    std::string comment = "dereference failure: accessed expired variable pointer";
+    if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
+      comment += " `" + name->name + "'";
+    assertion(at, expired, std::move(comment), "", &expiredCheck[which],
+              checks::Property::ExpiredPointer);
+  }
+
   // ESBMC's checks of an access of a ty at p where guard holds, which prune
   // nothing: p must not point into a local whose life ended
-  // (Memory::expired), named when it can be only one, and the bytes must
-  // fit in p's object (Memory::outOfBounds), named by the object's kind.
+  // (lifeCheck), and the bytes must fit in p's object (Memory::outOfBounds),
+  // named by the object's kind.
   // Return the guarded bounds violation for callers that must stop there.
   Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
@@ -17489,15 +17537,7 @@ private:
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
       return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    std::vector<uint64_t> locals;
-    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
-    if (!t.isFalse(expired)) {
-      std::string comment = "dereference failure: accessed expired variable pointer";
-      if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
-        comment += " `" + name->name + "'";
-      assertion(at, expired, std::move(comment), "", &expiredCheck,
-                checks::Property::ExpiredPointer);
-    }
+    lifeCheck(at, guard, p, st);
     bool heap, scalar;
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     // What the path's facts settle, as for a branch: an index the path
@@ -18640,6 +18680,18 @@ private:
     enc.bind(&rmw, old);
   }
 
+  // The lifeCheck of each of ptrs, through which a memory function accesses
+  // len bytes.
+  void lifeChecks(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                  const memory::State &st) {
+    if (!accessChecked())
+      return;
+    Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
+    for (auto [i, p] : enumerate(ptrs))
+      if (!threads || opts.property != Property::ValidMemSafety || privateAddress(p))
+        lifeCheck(c.getDebugLoc() || !site ? c : *site, touched, p, st, i);
+  }
+
   // ESBMC's length checks of memory functions: the n bytes from each of
   // ptrs stay within its object. Object 0, null or memory outside the
   // program, has checks of its own.
@@ -18689,6 +18741,7 @@ private:
         }
         observeGrowth(len);
       }
+      lifeChecks(c, guard, len, copy ? ArrayRef<Term>{dst, v} : ArrayRef<Term>{dst}, st);
       bool checkLength = false;
       if (copy)
         checkLength = lengthCheck(c, guard, len, {dst, v},
@@ -19759,27 +19812,19 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
   if (c.allowed.empty() || c.ifSignedLE)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
-  auto sum = t.bv(0, width);
-  for (const auto &[value, coefficient] : c.terms) {
-    encode::Term x;
-    if (auto *constant = dyn_cast<ConstantInt>(value))
-      x = t.bv(constant->getValue());
-    else if (auto it = visit.values.find(value); it != visit.values.end())
-      x = it->second;
-    if (!x || coefficient.getBitWidth() != width || (!x.isBV() && !x.isBool()) ||
-        (x.width() != width && (!c.zeroExtendTerms || x.width() > width)))
-      return std::nullopt;
-    if (x.isBool())
-      x = t.ite(x, t.bv(1, width), t.bv(0, width));
-    else if (c.zeroExtendTerms && x.width() < width)
-      x = t.zext(x, width - x.width());
-    sum = t.add(sum, t.mul(t.bv(coefficient), x));
-  }
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
   if (any_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() != width; }))
     return std::nullopt;
-  return t.land(visit.guard, t.lnot(candidateAllowed(t, c, sum)));
+  auto in = linearCandidateHolds(t, c, [&](const Value *v) -> encode::Term {
+    if (auto *constant = dyn_cast<ConstantInt>(v))
+      return t.bv(constant->getValue());
+    auto it = visit.values.find(v);
+    return it == visit.values.end() ? encode::Term{} : it->second;
+  });
+  if (!in)
+    return std::nullopt;
+  return t.land(visit.guard, t.lnot(in));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
