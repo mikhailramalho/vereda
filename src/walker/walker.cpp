@@ -9520,7 +9520,7 @@ private:
         // A filtered summary can admit extra values at an index where
         // its replacement tuple fails the assumption. Keep the exact
         // joint state whenever the original replay can construct it.
-        if (domain && !(limit && domain->effect.filtered) &&
+        if (domain && !(limit && domain->filtered) &&
             summarise(frame, fi, l, start, false, nullptr, &*domain))
           return;
       }
@@ -11015,7 +11015,7 @@ private:
 
   struct Output {
     Term start, written{}, value{};
-    const analysis::Loops::Domain::Stream *stream = nullptr;
+    const analysis::IterationDomain::Coordinates::Stream *stream = nullptr;
   };
   using Outputs = SmallVector<Output, 2>;
 
@@ -11442,7 +11442,7 @@ private:
 
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin, bool selected,
                  bool *deferredNondet = nullptr,
-                 const analysis::Loops::Domain *domain = nullptr) {
+                 const analysis::Summary *proposal = nullptr) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
     if (threads || summary || (iterated && l->contains(iterated)))
@@ -11452,7 +11452,8 @@ private:
     if (in == frame.arrivals.end() || in->second.empty())
       return false;
     analysis::Loops &loops = loopsFor(fi, *header->getParent());
-    const analysis::Summary *found = domain ? &domain->effect : loops.summary(l);
+    const analysis::Summary *found = proposal ? proposal : loops.summary(l);
+    const auto *domain = found && found->coordinates ? &*found->coordinates : nullptr;
     if (!found)
       return false;
     const analysis::Summary &sum = *found;

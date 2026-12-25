@@ -236,8 +236,8 @@ const Value *Loops::base(const Value *p, const Loop *l) {
 // enclosing loop must execute the next one exactly once per iteration.
 // Its control and scalar recurrences may contribute to the body, but no
 // memory effect, check or fresh input can be lost by skipping that level.
-std::optional<Loops::Domain> Loops::writerDomain(Loop *l) {
-  Domain d;
+std::optional<Summary> Loops::writerDomain(Loop *l) {
+  IterationDomain::Coordinates d;
   auto *leaf = l;
   uint64_t limit = maxIntN(l->getHeader()->getDataLayout().getPointerSizeInBits());
   for (;;) {
@@ -261,18 +261,17 @@ std::optional<Loops::Domain> Loops::writerDomain(Loop *l) {
   auto sum = match(l, leaf);
   if (!sum || !sum->element || sum->reduction || sum->fold || sum->bounded)
     return std::nullopt;
-  d.effect = std::move(*sum);
   const auto &dl = l->getHeader()->getDataLayout();
-  if (!d.effect.nestedCallees.empty())
+  if (!sum->nestedCallees.empty())
     return std::nullopt;
-  for (auto [inst, address] : d.effect.accesses) {
+  for (auto [inst, address] : sum->accesses) {
     auto *store = dyn_cast<StoreInst>(inst);
     auto *load = dyn_cast<LoadInst>(inst);
     Type *ty = store ? store->getValueOperand()->getType() : load->getType();
     uint64_t width = dl.getTypeStoreSize(ty);
     if (!width)
       return std::nullopt;
-    Domain::Stream stream{};
+    IterationDomain::Coordinates::Stream stream{};
     stream.read = load;
     stream.bytes = width;
     stream.align = store ? store->getAlign().value() : load->getAlign().value();
@@ -303,7 +302,8 @@ std::optional<Loops::Domain> Loops::writerDomain(Loop *l) {
       stream.projection.clear();
     d.streams.push_back(std::move(stream));
   }
-  return d;
+  sum->coordinates = std::move(d);
+  return sum;
 }
 
 // Project completed subloops out of the latch, then exponentiate the

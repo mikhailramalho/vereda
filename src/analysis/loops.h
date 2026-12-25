@@ -33,12 +33,38 @@ struct Counted {
   bool dereferences = false; // pointer access and lifetime checks
 };
 
-struct Summary {
+// One coordinate denotes a complete visit, a tuple of nested visits,
+// or a residue modulo a proved period. The final partial visit, when
+// present, executes in the original control flow at the endpoint.
+struct IterationDomain {
+  // A single iteration number names a tuple of header visits. Each
+  // stream supplies the footprint whose values the ordinary summary binds.
+  struct Coordinates {
+    struct Axis {
+      llvm::Loop *loop;
+      uint64_t count;
+    };
+    struct Stream {
+      const llvm::SCEV *start;
+      uint64_t bytes, align, stride, cells;
+      const llvm::LoadInst *read;
+      // Inside out, the count and displacement in physical cells.
+      // Empty when the logical iteration already is the physical index.
+      llvm::SmallVector<std::pair<uint64_t, uint64_t>, 2> projection;
+    };
+    llvm::SmallVector<Axis, 2> axes;
+    llvm::SmallVector<Stream, 0> streams;
+    uint64_t size = 1;
+  };
+  const llvm::SCEV *trips = nullptr; // complete iterations or one full period
+  llvm::BasicBlock *exit = nullptr;  // null for an exitless periodic loop
+  bool finalVisit = false; // the exit test runs after the header
+  std::optional<Coordinates> coordinates;
+};
+
+struct Summary : IterationDomain {
   // The walker unrolls small scalar loops at constant indices.
   static constexpr uint64_t UnrolledChecks = 256;
-  const llvm::SCEV *trips; // complete iterations or one full period
-  llvm::BasicBlock *exit;  // null for an exitless periodic loop
-  bool finalVisit = false; // the exit test runs after the header
   // SCEV treats a signed quotient evaluated in the header as unknown.
   llvm::BinaryOperator *quotient = nullptr;
   // Each access in a memory domain, with its address in the enclosing
@@ -93,27 +119,7 @@ public:
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
 
-  // A single iteration number names a tuple of header visits. Each
-  // stream supplies the footprint whose values the ordinary summary binds.
-  struct Domain {
-    Summary effect;
-    struct Axis {
-      llvm::Loop *loop;
-      uint64_t count;
-    };
-    struct Stream {
-      const llvm::SCEV *start;
-      uint64_t bytes, align, stride, cells;
-      const llvm::LoadInst *read;
-      // Inside out, the count and displacement in physical cells.
-      // Empty when the logical iteration already is the physical index.
-      llvm::SmallVector<std::pair<uint64_t, uint64_t>, 2> projection;
-    };
-    llvm::SmallVector<Axis, 2> axes;
-    llvm::SmallVector<Stream, 2> streams;
-    uint64_t size = 1;
-  };
-  std::optional<Domain> writerDomain(llvm::Loop *l);
+  std::optional<Summary> writerDomain(llvm::Loop *l);
 
 private:
   std::optional<Summary> match(const llvm::Loop *l, const llvm::Loop *leaf = nullptr);
