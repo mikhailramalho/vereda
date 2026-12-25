@@ -81,8 +81,30 @@ public:
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
 
+  // A single iteration number names a tuple of header visits. Each
+  // stream supplies the footprint whose values the ordinary summary binds.
+  struct Domain {
+    Summary effect;
+    struct Axis {
+      llvm::Loop *loop;
+      uint64_t count;
+    };
+    struct Stream {
+      const llvm::SCEV *start;
+      uint64_t bytes, align, stride, cells;
+      const llvm::LoadInst *read;
+      // Inside out, the count and displacement in physical cells.
+      // Empty when the logical iteration already is the physical index.
+      llvm::SmallVector<std::pair<uint64_t, uint64_t>, 2> projection;
+    };
+    llvm::SmallVector<Axis, 2> axes;
+    llvm::SmallVector<Stream, 2> streams;
+    uint64_t size = 1;
+  };
+  std::optional<Domain> writerDomain(llvm::Loop *l);
+
 private:
-  std::optional<Summary> match(const llvm::Loop *l);
+  std::optional<Summary> match(const llvm::Loop *l, const llvm::Loop *leaf = nullptr);
   struct Body;
   bool callOk(const llvm::CallBase &c, unsigned depth, Body &body);
   bool collect(llvm::Instruction &inst, unsigned depth, Body &body);
