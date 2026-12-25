@@ -185,6 +185,7 @@ class Proof {
   // Mutexes that some thread may unlock without owning exclude nobody.
   std::set<Lock> distrusted;
   std::set<Lock> mutexes;
+  std::set<Lock> c11Locks;
   std::map<Lock, uint64_t> lockWidths;
   std::map<Lock, uint64_t> lockAlignments;
   using ThreadKey = std::tuple<const Thread *, CallInst *, Instruction *>;
@@ -492,6 +493,11 @@ class Proof {
 
   // Only a unique, exact points-to fact identifies a lock. In particular,
   // a symbolic index into one global array is not a singleton lock.
+  static bool isMutexInit(const Instruction &i) {
+    const Function *f = ir::calledFunction(cast<CallBase>(i));
+    return f && (f->getName() == "pthread_mutex_init" || f->getName() == "__vereda_mutex_init");
+  }
+
   std::optional<Lock> resolveMutex(Value *ptr) {
     auto target = pt.singleton(ptr);
     if (!target)
@@ -512,9 +518,14 @@ class Proof {
     uint64_t off = target->second;
     while (true) {
       if (auto *st = dyn_cast<StructType>(ty)) {
-        if (st->hasName() && (st->getName() == "union.pthread_mutex_t" ||
-                              st->getName() == "struct.pthread_mutex_t"))
-          return off == 0 ? found(st) : std::nullopt;
+        if (ir::namedSyncType(st, "pthread_mutex_t")) {
+          if (off)
+            return std::nullopt;
+          auto lock = found(st);
+          if (ir::c11SyncType(st))
+            c11Locks.insert(*lock);
+          return lock;
+        }
         if (st->isOpaque() || st->isPacked())
           return std::nullopt;
         auto *layout = dl.getStructLayout(st);
@@ -922,6 +933,16 @@ public:
       for (auto &[key, thread] : threads)
         if (!thread->parent && afterSpawn(thread->site, init))
           return false;
+    // Zero bytes are no C11 mutex: main must have initialised it by a call of
+    // its own on every way to the first spawn.
+    for (Lock m : mutexes)
+      if (c11Locks.contains(m))
+        for (auto &[key, thread] : threads)
+          if (!thread->parent && none_of(mutexInits, [&](const auto &init) {
+                return init.first == m && isMutexInit(*init.second) &&
+                       dom(entry).dominates(init.second, thread->site);
+              }))
+            return false;
     for (Instruction *init : unknownInits)
       for (auto &[key, thread] : threads)
         if (!thread->parent && afterSpawn(thread->site, init))
