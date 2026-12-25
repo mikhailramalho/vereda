@@ -16,13 +16,11 @@ int __vereda_sync_cond_timeout(const struct timespec *);
 // pointer, as pthread_create expects.
 void *(*__vereda_c11_start(thrd_start_t))(void *);
 
-__attribute__((always_inline)) static inline int result(int error) {
-  return error == 0           ? thrd_success
-         : error == EBUSY     ? thrd_busy
-         : error == ENOMEM    ? thrd_nomem
-         : error == ETIMEDOUT ? thrd_timedout
-                              : thrd_error;
-}
+// The C11 result for an errno value. ir puts selects in its place: branches
+// would stay in the program where the result is unused, and hide the shape of
+// a wait loop.
+int __vereda_c11_result(int error);
+#define result __vereda_c11_result
 
 int thrd_create(thrd_t *thread, thrd_start_t start, void *arg) {
   return result(pthread_create(thread, 0, __vereda_c11_start(start), arg));

@@ -8694,6 +8694,20 @@ static Error mapC11Threads(Module &m, StringRef dir) {
     if (f->use_empty())
       f->eraseFromParent();
   }
+  if (Function *result = m.getFunction("__vereda_c11_result")) {
+    // thrd_success is 0, thrd_busy 1, thrd_error 2, thrd_nomem 3 and
+    // thrd_timedout 4.
+    for (User *u : make_early_inc_range(result->users())) {
+      auto *c = cast<CallInst>(u);
+      IRBuilder<> b(c);
+      Value *error = c->getArgOperand(0), *value = b.getInt32(2);
+      for (auto [from, to] : {std::pair{110, 4}, {12, 3}, {16, 1}, {0, 0}})
+        value = b.CreateSelect(b.CreateICmpEQ(error, b.getInt32(from)), b.getInt32(to), value);
+      c->replaceAllUsesWith(value);
+      c->eraseFromParent();
+    }
+    result->eraseFromParent();
+  }
   if (Function *start = m.getFunction("__vereda_c11_start")) {
     SmallVector<std::pair<Function *, Function *>, 4> starts;
     for (Function &f : m)
