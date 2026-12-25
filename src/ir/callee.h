@@ -258,6 +258,13 @@ inline bool printsFormat(llvm::StringRef name) {
          llvm::is_contained<llvm::StringRef>({"syslog", "err", "errx", "warn", "warnx"}, name);
 }
 
+// Whether the function called name takes a wide format. LLVM's
+// getConstantStringInfo reads one as bytes, a string that ends in its first
+// character.
+inline bool takesWideFormat(llvm::StringRef name) {
+  return name.ends_with("wprintf") || name.ends_with("wscanf");
+}
+
 // The operands of call c that the C library function it calls needs to be
 // strings (null where the function allows it): the formats of the output,
 // input and diagnostic calls, and the names, paths, modes, commands and
@@ -277,7 +284,7 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
               "creat", "creat64", "access", "stat", "lstat", "chdir", "chmod", "chown", "mkdir",
               "rmdir", "unlink", "readlink", "truncate", "mkfifo", "opendir", "realpath", "execv",
               "execvp", "execve", "execvpe", "dlopen", "openlog", "getpwnam", "getgrnam",
-              "gethostbyname", "inet_addr", "glob"},
+              "gethostbyname", "inet_addr", "glob", "fputs_unlocked"},
              0b1)
       .Cases({"fprintf", "dprintf", "vfprintf", "vdprintf", "fscanf", "syslog", "vsyslog", "err",
               "errx", "verr", "verrx", "setlocale", "fdopen", "openat", "openat64", "faccessat",

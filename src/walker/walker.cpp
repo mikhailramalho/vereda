@@ -509,6 +509,22 @@ static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = null
   return out;
 }
 
+// The constant wide format v (wchar_t is 32 bits on Linux) as a narrow one of
+// as many characters, for the same scanner. Only ASCII ones have a meaning in
+// a format, so any other reads as \x01, which is plain text too.
+static bool wideFormat(const Value *v, std::string &text) {
+  ConstantDataArraySlice slice;
+  if (!v->getType()->isPointerTy() || !getConstantDataArrayInfo(v, slice, 32))
+    return false;
+  for (uint64_t i = 0; i < slice.Length; ++i) {
+    uint64_t ch = slice.Array ? slice[i] : 0;
+    if (!ch)
+      return true;
+    text += ch < 128 ? char(ch) : '\x01';
+  }
+  return false;
+}
+
 // One-based argument positions after the format. A star precision takes
 // its limit from a second argument.
 struct PrintString {
@@ -15018,7 +15034,12 @@ private:
                    !is_contained<StringRef>({"puts", "fputs", "perror"}, name);
       Term read = t.land(guard, logged(c, st));
       for (unsigned i : ir::stringOperands(c))
-        stringRead(c, read, enc.value(c.getArgOperand(i)), st, UINT64_MAX, first);
+        stringRead(c, read, enc.value(c.getArgOperand(i)), st, {.first = first});
+      // fputws reads its string to the end before it looks at the stream.
+      if (callee->isDeclaration() && c.arg_size() == 2 &&
+          is_contained<StringRef>({"fputws", "fputws_unlocked"}, name) &&
+          c.getArgOperand(0)->getType()->isPointerTy())
+        stringRead(c, read, enc.value(c.getArgOperand(0)), st, {.first = true, .unit = 4});
       for (unsigned i : ir::stringArrayOperands(c))
         stringArrayRead(c, guard, c.getArgOperand(i), st);
     }
@@ -15601,7 +15622,8 @@ private:
     trace.heapAliases = false;
     unsigned params = c.getFunctionType()->getNumParams(), end = c.arg_size();
     StringRef f;
-    bool format = c.getFunctionType()->isVarArg() && params &&
+    bool wide = ir::takesWideFormat(name);
+    bool format = c.getFunctionType()->isVarArg() && params && !wide &&
                   getConstantStringInfo(c.getArgOperand(params - 1), f);
     SmallVector<std::pair<Term, std::string>, 4> formats;
     bool unresolvedFormat = false;
@@ -15683,6 +15705,13 @@ private:
       format = !unresolvedFormat;
       if (unresolvedFormat)
         formats.clear();
+    }
+    // A wide format's strings are checked here. The call itself stays an
+    // opaque one, so its %n stores and result keep every value.
+    if (std::string text; wide && outputFormat && c.getFunctionType()->isVarArg() && params &&
+                          wideFormat(c.getArgOperand(params - 1), text)) {
+      memory::State after = st, input = st;
+      printed(c, text, tag(), guard, after, input, true);
     }
     bool scanf = format && inputFormat;
     bool print = format && outputFormat;
@@ -16052,8 +16081,10 @@ private:
   // Other lengths stay nondet, as they may pass INT_MAX, where
   // glibc stores -1. A *
   // width or precision takes an argument of its own, and glibc's %m none.
+  // With wideOutput set, f is a wide format (wideFormat), and characters
+  // written are wide ones.
   Term printed(CallBase &c, StringRef f, const std::string &tag, Term guard,
-               memory::State &st, memory::State &input) {
+               memory::State &st, memory::State &input, bool wideOutput = false) {
     unsigned arg = c.getFunctionType()->getNumParams();
     uint64_t ptr = c.getDataLayout().getPointerSize();
     LibFunc lib;
@@ -16061,8 +16092,12 @@ private:
     bool libc = callee && callee->isDeclaration() &&
                 callee->getCallingConv() == CallingConv::C && c.getCallingConv() == CallingConv::C &&
                 c.getFunctionType() == callee->getFunctionType() &&
-                callee->getReturnType()->isIntegerTy(32) && statics.tlii.getLibFunc(*callee, lib);
+                callee->getReturnType()->isIntegerTy(32) &&
+                (wideOutput || statics.tlii.getLibFunc(*callee, lib));
     Term reached = t.land(guard, logged(c, input));
+    // Whether every character converted so far, from wide to multibyte or
+    // back, is ASCII: another may fail, and the call then ends there.
+    Term sure = t.boolean(true);
     SmallVector<std::tuple<Value *, bool, Term>, 2> wide;
     std::optional<uint64_t> count = 0;
     std::optional<uint64_t> upper = 0;
@@ -16181,19 +16216,33 @@ private:
         break;
       Value *a = c.getArgOperand(valueArg);
       if (f[i] != 'n') {
-        // A string is read through its end or its precision, unless a wide
-        // conversion before it may have failed first.
-        const APInt *digits = precision ? t.constant(precision) : nullptr;
-        bool checked = f[i] == 's' && l.empty() && wide.empty() && (!precision || digits) &&
-                       a->getType()->isPointerTy();
-        if (checked)
+        // A string is read through its end or its precision. One of the
+        // other width than the output is converted on the way.
+        bool string = f[i] == 's' || f[i] == 'S', wideArg = l == "l" || f[i] == 'S' || f[i] == 'C';
+        bool checked = string && (l.empty() || wideArg) && a->getType()->isPointerTy() &&
+                       (!precision || precision.width() == 32);
+        if (checked) {
+          // swprintf ends once its buffer is full, known here only from the
+          // most the conversions before this one may have written.
+          Term certain = sure;
+          if (wideOutput && callee && callee->getName() == "swprintf") {
+            Term room = enc.value(c.getArgOperand(1));
+            certain = upper ? t.land(sure, t.ugt(room, t.bv(*upper, room.width())))
+                            : t.boolean(false);
+          }
           stringRead(c, t.land(guard, reached), enc.value(a), input,
-                     digits && !digits->isNegative() ? digits->getZExtValue() : UINT64_MAX, true);
+                     {.precision = precision, .first = true, .unit = wideArg ? 4u : 1u,
+                      .converts = wideArg != wideOutput, .sure = &certain});
+          sure = t.land(sure, certain);
+        } else if (f[i] != 's' && f[i] != 'S' && !wideOutput && wideArg &&
+                   (f[i] == 'c' || f[i] == 'C') && a->getType()->isIntegerTy(32)) {
+          sure = t.land(sure, t.ule(enc.value(a), t.bv(127, 32)));
+        }
         // Whether stringRead checks that the string ends inside its object,
         // or makes the run incomplete where it cannot (unchecked).
         checked &= accessChecked();
         // Examined at the next %n, so none after the last.
-        if ((l == "l" && (f[i] == 's' || f[i] == 'c')) || f[i] == 'S' || f[i] == 'C')
+        if (!wideOutput && wideArg && (string || f[i] == 'c' || f[i] == 'C'))
           wide.push_back({a, f[i] == 's' || f[i] == 'S', precision});
         if (f[i] == 'c' && l.empty() && !star && count)
           *count += std::max<uint64_t>(width, 1);
@@ -16282,7 +16331,7 @@ private:
                    std::max(fieldWidth.value_or(limit), most + prefix), exact);
             boundedOutput = true;
           }
-        } else if (libc && f[i] == 's' && l.empty() && wide.empty() &&
+        } else if (libc && !wideOutput && f[i] == 's' && l.empty() && wide.empty() &&
                    a->getType()->isPointerTy() && field) {
           auto bytes = stringBytes(c.getContext(), enc.value(a), input,
                                    UINT64_MAX, MaxStringRead);
@@ -16306,7 +16355,7 @@ private:
                        : std::nullopt,
                  size);
           boundedOutput = true;
-        } else if (auto n = libc && fieldWidth
+        } else if (auto n = libc && fieldWidth && !(wideOutput && string)
                                 ? conversionLength(
                                       f[i], l, a, precision, alternate, sign,
                                       grouped, ptr, cNumeric, checked,
@@ -16368,7 +16417,7 @@ private:
       st = mem.ite(reached, written, st);
       input = mem.ite(reached, writtenInput, input);
     }
-    if (c.getType()->isVoidTy())
+    if (c.getType()->isVoidTy() || wideOutput)
       return {};
     Term result = enc.fresh(c.getType(), tag + ".result", true);
     // Stream failure must have a negative return, including a failure before
@@ -16471,7 +16520,7 @@ private:
     }
     // The byte summary replaces the model's format loads as well as its
     // stores, so retain the format's terminator and initialization checks.
-    stringRead(c, guard, enc.value(c.getArgOperand(fixed - 1)), st);
+    stringRead(c, guard, enc.value(c.getArgOperand(fixed - 1)), st, {});
     unsigned w = mem.pointerBits(), arg = fixed;
     Type *i8 = Type::getInt8Ty(c.getContext());
     Term zero = t.bv(0, 64), one = t.bv(1, 64), len = zero;
@@ -18952,8 +19001,24 @@ private:
                               mem.expired(st, p, locals)));
   }
 
+  // How a library call reads a string.
+  struct StringUse {
+    Term precision;      // reads at most as many characters, when not negative
+    bool first = false;  // check the first character's read too
+    unsigned unit = 1;   // bytes of a character: 4 for wchar_t
+    // The call converts the characters to the other width: one that is not
+    // ASCII may fail, ending the call. Several bytes may make one wide
+    // character, so the bytes read may exceed the precision; a wide
+    // character makes at least one byte.
+    bool converts = false;
+    // Where the call is certain to reach the string. A bad read elsewhere
+    // is not reported but leaves the run incomplete. Afterwards, where it is
+    // certain to get past the string as well.
+    Term *sure = nullptr;
+  };
+
   // The string a library call reads at p: puts, fputs, perror, a %s of a
-  // bodyless printf, which reads at most limit bytes for a precision (C17
+  // bodyless printf, which reads at most its precision in characters (C17
   // 7.21.6.1p8), and the strings of the other calls ir::stringOperands
   // names, which read through a zero. The first byte's read is checked here
   // when first, for the calls whose models do not read it; a dead object
@@ -18987,25 +19052,40 @@ private:
                 checks::Property::UninitialisedRead);
     return ok;
   }
-  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
-                  uint64_t limit = UINT64_MAX, bool first = false) {
+  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, StringUse use) {
     unsigned leaves = MaxStringChoices;
+    Term sure = t.boolean(true);
+    if (!use.sure)
+      use.sure = &sure;
     // This traversal only emits access, initialisation and incompleteness
     // checks; none affects a property that does not count memory accesses.
-    if (accessChecked() && limit)
-      stringRead(c, guard, p, st, limit, first, leaves);
+    if (accessChecked())
+      stringRead(c, guard, p, st, use, leaves);
   }
-  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st, uint64_t limit,
-                  bool first, unsigned &leaves) {
-    Term ok, x, y;
+  void stringRead(const Instruction &c, Term guard, Term p, memory::State &st,
+                  const StringUse &use, unsigned &leaves) {
+    Term ok, x, y, &sure = *use.sure;
+    uint64_t limit = UINT64_MAX;
+    if (const APInt *v = use.precision ? t.constant(use.precision) : nullptr)
+      limit = v->isNegative() ? UINT64_MAX : v->getZExtValue();
+    // Whether the precision lets the call read n characters and one more.
+    auto within = [&](Term n) {
+      if (!use.precision || (limit == UINT64_MAX && t.constant(use.precision)))
+        return t.boolean(true);
+      unsigned bits = std::max(n.width(), 32u);
+      return t.lor(t.slt(use.precision, t.bv(0, 32)),
+                   t.ult(enc.resize(n, bits, false), enc.resize(use.precision, bits, false)));
+    };
+    const bool exceeds = use.converts && use.unit == 1;
+    guard = t.land(guard, within(t.bv(0, 32)));
     if (t.isFalse(guard) || t.isTrue(mem.equal(p, mem.null())))
       return;
     // A choice of offsets in one object is read as one symbolic offset:
     // json-c's print of a pointer some loop moved made a leaf per step.
     if (leaves > 1 && !t.constant(mem.object(p)) && pointerChoice(p, ok, x, y)) {
       --leaves;
-      stringRead(c, t.land(guard, ok), x, st, limit, first, leaves);
-      stringRead(c, t.land(guard, t.lnot(ok)), y, st, limit, first, leaves);
+      stringRead(c, t.land(guard, ok), x, st, use, leaves);
+      stringRead(c, t.land(guard, t.lnot(ok)), y, st, use, leaves);
       return;
     }
     Term obj = mem.object(p), off = mem.offset(p), size = mem.size(obj);
@@ -19017,8 +19097,8 @@ private:
     // json-c's prints, each of a choice of more pointers, made a query each.
     if (!t.constant(obj) && !incomplete() && unreachable(guard))
       return;
-    if (first)
-      readChecks(c, guard, p, 1, st);
+    if (use.first)
+      readChecks(c, t.land(guard, sure), p, use.unit, st);
     if (!t.constant(obj))
       return unchecked("a string read through a pointer into one of many objects at " +
                        ir::location(c).display());
@@ -19028,9 +19108,14 @@ private:
     Term all = t.land(t.land(guard, t.lnot(dead(p, st))),
                       enc.assuming(t.land(t.lnot(t.eq(obj, t.bv(0, obj.width()))),
                                           t.ult(off, size))));
+    // doubt: a bad read the call may not get to.
+    Term doubt = t.land(t.land(guard, t.lnot(sure)), t.lnot(all));
     Term room = enc.assuming(t.sub(size, off)), rest = t.boolean(false);
     Type *i8 = Type::getInt8Ty(c.getContext());
-    uint64_t i = 0, most = std::min(limit, exact ? MaxStringRead : MaxSymbolicStringRead);
+    Type *character = Type::getIntNTy(c.getContext(), 8 * use.unit);
+    uint64_t i = 0, most = exact ? MaxStringRead : MaxSymbolicStringRead;
+    if (!exceeds)
+      most = std::min(limit, most);
     // A string literal or an object defined const keeps its initialiser's
     // bytes: a write into it fails a check of its own (writes), or is
     // assumed away where that check does not count. Its bytes in memory
@@ -19045,42 +19130,59 @@ private:
                            ro[0].first->hasDefinitiveInitializer()
                        ? dyn_cast<ConstantDataSequential>(ro[0].first->getInitializer())
                        : nullptr;
-      if (data && data->getElementType()->isIntegerTy(8)) {
+      if (data && data->getElementType() == character &&
+          (use.unit == 1 || (o && o->urem(use.unit) == 0))) {
         zeros.emplace();
-        for (auto [k, byte] : enumerate(data->getRawDataValues()))
-          if (!byte)
-            zeros->push_back(k);
+        for (uint64_t k = 0; k < data->getNumElements(); ++k)
+          if (!data->getElementAsInteger(k))
+            zeros->push_back(k * use.unit);
       }
     }
     // An object of known size has no byte past it, wherever p is in it.
     bool bounded = false;
+    auto lastByte = [&] { return i * use.unit + use.unit - 1; };
     for (; i < most && !t.isFalse(all) && !bounded; ++i) {
-      Term within = enc.assuming(t.ult(t.bv(i, w), room));
-      if ((bounded = t.isFalse(within) || (n && n->ule(i))))
+      Term inside = enc.assuming(t.ult(t.bv(lastByte(), w), room));
+      if ((bounded = t.isFalse(inside) || (n && n->ule(lastByte()))))
         break;
-      Term at = mem.advance(p, t.bv(i, w)), zero = t.boolean(false);
-      Term initialised = initialisedRead(c, t.land(all, within), at, 1, st);
-      all = t.land(all, t.lor(t.lnot(within), initialised));
+      Term at = mem.advance(p, t.bv(i * use.unit, w)), zero = t.boolean(false), ch;
+      Term reads = t.land(t.land(all, inside), within(t.bv(i, 32)));
+      Term initialised = initialisedRead(c, t.land(reads, sure), at, use.unit, st);
+      doubt = t.lor(doubt, t.land(t.land(reads, t.lnot(sure)), t.lnot(initialised)));
+      all = t.land(all, t.lor(t.lnot(inside), initialised));
+      if (!zeros || use.converts)
+        ch = enc.assuming(mem.load(st, at, character));
       if (!zeros)
-        zero = t.eq(enc.assuming(mem.load(st, at, i8)), t.bv(0, 8));
+        zero = t.eq(ch, t.bv(0, 8 * use.unit));
       for (uint64_t k : zeros ? *zeros : SmallVector<uint64_t, 1>())
         zero = t.lor(zero, t.eq(mem.offset(at), t.bv(k, w)));
-      all = t.land(all, t.lor(t.lnot(within), t.lnot(zero)));
+      if (use.converts)
+        sure = t.land(sure, t.lor(t.lnot(reads), t.ule(ch, t.bv(127, 8 * use.unit))));
+      if (exceeds) // past the precision only a string of other characters is read
+        all = t.land(all, t.lor(t.lnot(inside), t.lor(within(t.bv(i, 32)), t.lnot(sure))));
+      all = t.land(all, t.lor(t.lnot(inside), t.lnot(zero)));
       bounded = t.isTrue(zero);
     }
     Term end = all;
     if (!bounded) {
-      end = t.land(end, t.ule(room, t.bv(i, w)));
-      if (i < limit)
-        rest = t.land(all, t.ugt(room, t.bv(i, w)));
+      end = t.land(end, t.ule(room, t.bv(lastByte(), w)));
+      rest = t.land(all, t.ugt(room, t.bv(lastByte(), w)));
+      if (!exceeds)
+        rest = t.land(rest, within(t.bv(i, 32)));
     }
-    if (limit != UINT64_MAX)
-      end = t.land(end, t.ult(room, t.bv(limit, w)));
-    if (!t.isFalse(end))
-      accessChecks(c, end, mem.advance(p, room), i8, st);
+    Term reached = within(use.unit == 1 ? room : t.lshr(room, t.bv(2, w)));
+    Term bad = t.land(t.land(end, reached), sure);
+    doubt = t.lor(doubt, t.land(t.land(end, t.lnot(sure)),
+                                t.lor(t.boolean(exceeds), reached)));
+    if (!t.isFalse(bad))
+      accessChecks(c, bad, mem.advance(p, room), i8, st);
     if (!incomplete() && !unreachable(rest))
       unchecked("a string read with no end in the first " + std::to_string(i) +
-                " bytes searched at " + ir::location(c).display());
+                (use.unit == 1 ? " bytes" : " characters") + " searched at " +
+                ir::location(c).display());
+    if (!incomplete() && !unreachable(doubt))
+      unchecked("a bad string read that a conversion before it may prevent at " +
+                ir::location(c).display());
   }
 
   bool incomplete() const { return opts.incomplete && !opts.incomplete->empty(); }
@@ -19174,7 +19276,7 @@ private:
       guard = t.land(guard, initialisedRead(c, guard, at, w, st));
       Term e = enc.assuming(mem.load(st, at, ptrTy));
       guard = t.land(guard, enc.assuming(t.lnot(mem.equal(e, mem.null()))));
-      stringRead(c, guard, e, st, UINT64_MAX, true);
+      stringRead(c, guard, e, st, {.first = true});
     }
   }
 

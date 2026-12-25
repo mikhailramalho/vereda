@@ -2212,8 +2212,11 @@ static int formatArgument(StringRef name) {
 }
 
 // Whether argument n of the C library function called name must not be
-// null whatever its declaration says: its stream or its format.
+// null whatever its declaration says: its stream, its format, or the string
+// an output call reads that has no model to read it.
 static bool contracted(StringRef name, unsigned n) {
+  if (n == 0 && is_contained<StringRef>({"fputs_unlocked", "fputws", "fputws_unlocked"}, name))
+    return true;
   return int(n) == streamArgument(name) || int(n) == formatArgument(name);
 }
 
@@ -9409,7 +9412,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         for (unsigned i = params; i < call->arg_size(); ++i)
           if (call->getArgOperand(i)->getType()->isPointerTy())
             call->addParamAttr(i, noCap);
-      if (print && params < call->arg_size() &&
+      if (print && !takesWideFormat(name) && params < call->arg_size() &&
           getConstantStringInfo(call->getArgOperand(params - 1), f) && !pointsOrCounts(f))
         for (unsigned i = params; i < call->arg_size(); ++i)
           if (call->getArgOperand(i)->getType()->isPointerTy()) {
