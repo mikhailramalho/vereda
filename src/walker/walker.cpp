@@ -407,7 +407,11 @@ struct Frame {
   uint32_t traceInvocation = 0; // trace identity only; copied with checkpoints
   Term returnAddress; // opaque integer address, stable within this activation
   SmallVector<Term, 4> locals; // mortal objects allocated by this invocation
-  SmallVector<Term, 0> dynamicLocals; // its other than static allocas, for pointer queries
+  // The variable-length arrays and allocas this invocation made, in walk
+  // order, and how many there were at each llvm.stacksave, by its value:
+  // the llvm.stackrestore of that value ends the life of the later ones.
+  SmallVector<Term, 4> dynamicLocals;
+  DenseMap<const void *, size_t> stackSaves;
   SmallVector<std::pair<Term, Term>, 4> leakLocals; // object and live-scope guard
   DenseMap<ir::DebugRootVariable, Term> namedRoots;
   DenseSet<ir::DebugRootVariable> coarseRoots;
@@ -868,11 +872,11 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (auto *cast = dyn_cast<PtrToIntInst>(&i);
-        cast && !numericArguments.contains(cast->getPointerOperand())) {
+    if (const Value *source = ir::addressOperand(&i);
+        source && !numericArguments.contains(source)) {
       // Recovering a joined integer does not publish a pointer. Its
       // numeric address may coincide with an automatic object's storage.
-      Term pointer = enc.value(cast->getPointerOperand());
+      Term pointer = enc.value(source);
       Term check = guard;
       for (const auto &join : llvm::reverse(lifecycle)) {
         if (!join.observed || events.events[join.event].thread != trace.thread) continue;
@@ -880,7 +884,7 @@ public:
         // exact result provenance, even when byte-array reads obscure term
         // identity. Require one block and no intervening memory writer;
         // otherwise retain the symbolic publication audit.
-        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
+        auto *load = dyn_cast<LoadInst>(source);
         if (load && load->getParent() == join.call->getParent() &&
             load->getPointerOperand()->stripPointerCasts() ==
                 join.call->getArgOperand(1)->stripPointerCasts() &&
@@ -2779,7 +2783,7 @@ public:
     if (name.starts_with("pthread_attr_"))
       return threadAttribute(c, name, guard, st);
     if (name == "pthread_create") {
-      if (c.arg_size() != 4)
+      if (c.arg_size() != 4 || !c.getArgOperand(3)->getType()->isPointerTy())
         throw Unsupported("invalid pthread_create signature");
       if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         threadAttribute(c, name, guard, st);
@@ -5299,10 +5303,9 @@ private:
       // Two addresses compared for equality are two pointers so compared
       // (CIL writes every pointer compare so): count it as comparesObjects
       // would, for the object v's pointer is attributed to.
-      auto *x = dyn_cast<PtrToIntOperator>(v), *y = dyn_cast<PtrToIntOperator>(other);
+      const Value *x = ir::addressOperand(v), *y = ir::addressOperand(other);
       if (x && y && isa<ICmpInst>(u) && cast<ICmpInst>(u)->isEquality()) {
-        if (identified(x->getPointerOperand()) &&
-            equalityObserves(x->getPointerOperand(), y->getPointerOperand()))
+        if (identified(x) && equalityObserves(x, y))
           return false;
         continue;
       }
@@ -5327,9 +5330,9 @@ private:
         // An address itself in the last page: an integer made from it by
         // arithmetic may be in any page.
         if (!c || !(c->getValue().ult(memory::Memory::FirstPage) ||
-                    (isa<PtrToIntOperator>(v) && pageConstant(c, pointerBits(u)))))
+                    (ir::addressOperand(v) && pageConstant(c, pointerBits(u)))))
           return false;
-        if (usesLastPage && !isa<PtrToIntOperator>(v))
+        if (usesLastPage && !ir::addressOperand(v))
           *usesLastPage = true;
         continue;
       }
@@ -5347,7 +5350,7 @@ private:
       const Value *x = work.pop_back_val();
       if (!seen.insert(x).second)
         continue;
-      if (seen.size() > 64 || isa<PtrToIntOperator>(x))
+      if (seen.size() > 64 || ir::addressOperand(x))
         return true;
       if (isa<PHINode, SelectInst, CastInst, BinaryOperator>(x) ||
           (isa<ConstantExpr>(x) && Instruction::isBinaryOp(Operator::getOpcode(x))))
@@ -5365,7 +5368,7 @@ private:
   static bool pointerDifference(const User *u) {
     auto *sub = dyn_cast<BinaryOperator>(u);
     return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
-           isa<PtrToIntOperator>(sub->getOperand(0)) && isa<PtrToIntOperator>(sub->getOperand(1));
+           ir::addressOperand(sub->getOperand(0)) && ir::addressOperand(sub->getOperand(1));
   }
   bool unobservedAddress(const User *cast, bool *usesLastPage = nullptr) {
     SmallPtrSet<const Value *, 8> seen;
@@ -5375,8 +5378,8 @@ private:
   // masks clearing low bits.
   static const Value *addressRoot(const Value *v) {
     for (unsigned depth = 0; depth < 8; ++depth) {
-      if (auto *cast = dyn_cast<PtrToIntOperator>(v))
-        return cast->getPointerOperand();
+      if (const Value *p = ir::addressOperand(v))
+        return p;
       unsigned opcode = Operator::getOpcode(v);
       if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And)
         return nullptr;
@@ -5414,7 +5417,7 @@ private:
   // can wrap into the first page, so they still require last-page reservation.
   static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen,
                              bool &offset) {
-    if (!seen.insert(v).second || isa<PtrToIntOperator>(v))
+    if (!seen.insert(v).second || ir::addressOperand(v))
       return true;
     if (auto *phi = dyn_cast<PHINode>(v))
       return all_of(phi->incoming_values(),
@@ -5528,7 +5531,7 @@ private:
             facts.lastPage |= dynamic;
           facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) && dynamic;
         } else if (auto *ce = dyn_cast<ConstantExpr>(c);
-                   ce && ce->getOpcode() == Instruction::PtrToInt) {
+                   ce && ir::addressOperand(ce)) {
           bool addrArith = false;
           if (unobservedAddress(ce, &addrArith) && addrArith)
             facts.lastPage = true;
@@ -5561,10 +5564,10 @@ private:
           if (!rebuiltAddress(inst.getOperand(0), seen, offset))
             facts.intToPtr = facts.lastPage = true;
           facts.lastPage |= offset;
-        } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
+        } else if (const Value *p = ir::addressOperand(&inst)) {
           bool addrArith = false;
-          if (!unobservedAddress(cast, &addrArith)) {
-            if (!tracked(cast->getPointerOperand()))
+          if (!unobservedAddress(&inst, &addrArith)) {
+            if (!tracked(p))
               facts.indirect = true;
           } else if (addrArith) {
             facts.lastPage = true;
@@ -5576,7 +5579,7 @@ private:
               facts.indirect = true;
           } else {
             for (unsigned i : {0u, 1u})
-              if (isa<PtrToIntOperator>(cmp->getOperand(i)))
+              if (ir::addressOperand(cmp->getOperand(i)))
                 if (auto *ci = dyn_cast<ConstantInt>(cmp->getOperand(i ^ 1)); ci && lastPageInt(ci))
                   facts.lastPage = true;
           }
@@ -5652,25 +5655,22 @@ private:
       Action captured(const Use *u, UseCaptureInfo) override {
         const User *user = u->getUser();
         if (auto *inst = dyn_cast<Instruction>(user);
-            inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
+            inst && isModel(*inst->getFunction()) &&
+            (ir::addressOperand(inst) || isa<ICmpInst>(inst)))
           return Continue;
         if (forward(*u))
           return ContinueIgnoringReturn;
-        if (auto *ce = dyn_cast<ConstantExpr>(user)) {
-          if (ce->getOpcode() == Instruction::PtrToInt) {
-            found = !walk.unobservedAddress(ce);
-            return found ? Stop : Continue;
-          }
+        if (ir::addressOperand(user)) {
+          found = !walk.unobservedAddress(user);
+          return found ? Stop : Continue;
+        }
+        if (isa<ConstantExpr>(user)) {
           escaped = true;
           return Continue;
         }
         // A volatile access through the pointer keeps its address.
         if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
           return Continue;
-        if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
-          found = !walk.unobservedAddress(cast);
-          return found ? Stop : Continue;
-        }
         if (auto *cmp = dyn_cast<ICmpInst>(user)) {
           found = walk.comparesObjects(cmp);
           return found ? Stop : Continue;
@@ -5913,21 +5913,17 @@ private:
   }
 
   static bool integerDifference(const User *u) {
-    auto *cast = dyn_cast<PtrToIntInst>(u);
-    if (!cast)
+    if (!isa<Instruction>(u) || !ir::addressOperand(u))
       return false;
-    for (const User *use : cast->users()) {
+    for (const User *use : u->users()) {
       auto *sub = dyn_cast<BinaryOperator>(use);
-      if (!sub || sub->getOpcode() != Instruction::Sub ||
-          !isa<PtrToIntInst>(sub->getOperand(0)) ||
-          !isa<PtrToIntInst>(sub->getOperand(1)) ||
-          !integerOnly(sub))
+      const Value *a = sub ? ir::addressOperand(sub->getOperand(0)) : nullptr;
+      const Value *b = sub ? ir::addressOperand(sub->getOperand(1)) : nullptr;
+      if (!a || !b || sub->getOpcode() != Instruction::Sub || !integerOnly(sub))
         return false;
       SmallPtrSet<const Function *, 8> active;
-      const Value *left = differenceObject(
-          llvm::cast<PtrToIntInst>(sub->getOperand(0))->getPointerOperand(), active);
-      const Value *right = differenceObject(
-          llvm::cast<PtrToIntInst>(sub->getOperand(1))->getPointerOperand(), active);
+      const Value *left = differenceObject(a, active);
+      const Value *right = differenceObject(b, active);
       // An integer difference between objects reveals their relative addresses,
       // even when only an assume or branch observes it. Either address can then
       // be rebuilt from the other and an independently constrained integer.
@@ -6714,6 +6710,8 @@ private:
       DenseMap<Function *, bool> audited;
       recurrentAudit = recurrentFunction(*stack.front(), audited) &&
                        ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
+      if (!*recurrentAudit)
+        ir::reportRecurrentRefusal("prepared program");
     }
     if (!*recurrentAudit && opts.checkedLassoIncomplete)
       *opts.checkedLassoIncomplete = true;
@@ -6729,17 +6727,29 @@ private:
   bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
     auto [it, fresh] = audited.try_emplace(&f, false);
     if (!fresh)
-      return it->second;
+      return it->second || ir::recurrentRefuse("recursion");
     for (Argument &a : f.args())
       if (!a.getType()->isIntegerTy() && !a.getType()->isPointerTy())
-        return false;
-    // Preparation can leave disconnected blocks containing bare unreachable
-    // or poison. They cannot occur in a header-to-header execution. Audit the
-    // same entry-reachable CFG that the walk uses, including both successors
-    // of every conditional branch; do not infer reachability from UB.
+        return ir::recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
+    // Preparation can leave blocks containing bare unreachable or poison
+    // that are disconnected, or behind a branch on a constant: the input
+    // audit admitted only total operations, so a pass folds a condition to a
+    // constant only when it has that value in every run. Such blocks cannot
+    // occur in a header-to-header execution. Audit the entry-reachable CFG
+    // that the walk uses, with both successors of every other conditional
+    // branch; do not infer reachability from UB.
     SmallPtrSet<BasicBlock *, 32> reachable;
-    for (BasicBlock *bb : ReversePostOrderTraversal<Function *>(&f))
-      reachable.insert(bb);
+    SmallVector<BasicBlock *, 32> todo{&f.getEntryBlock()};
+    while (!todo.empty()) {
+      BasicBlock *bb = todo.pop_back_val();
+      if (!reachable.insert(bb).second)
+        continue;
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      if (auto *taken = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr)
+        todo.push_back(br->getSuccessor(taken->isZero()));
+      else
+        append_range(todo, successors(bb));
+    }
     // Folding a proven-safe operation can rebuild its result pair with
     // insertvalue. Only the overwritten field may be poison or undef.
     auto rebuiltPair = [](Value *v) {
@@ -6767,7 +6777,7 @@ private:
       // pointer assignments do not bound what a havoced slot can contain.
       if (opts.induction && inst.getType()->isPointerTy() &&
           !isa<AllocaInst, GetElementPtrInst>(inst))
-        return false;
+        return ir::recurrentRefuse("pointer value under induction", &inst);
       auto ends = [&](Instruction *i) {
         auto *c = dyn_cast_or_null<CallInst>(i);
         Function *callee = c ? ir::calledFunction(*c) : nullptr;
@@ -6781,14 +6791,25 @@ private:
         continue;
       if (rebuiltPair(&inst))
         continue;
-      for (Value *v : inst.operands())
-        if (isa<UndefValue, PoisonValue>(v) ||
+      // A pass that moves a phi (FixIrreducible) gives it poison on the edges
+      // that do not lead to its uses. An integer phi may take any value
+      // there, and the walk gives it a fresh one each time: every run walked
+      // is a run of the program. No other operation may read poison.
+      auto *phi = dyn_cast<PHINode>(&inst);
+      for (Use &u : inst.operands())
+        if (Value *v = u.get();
+            phi && (!reachable.contains(phi->getIncomingBlock(u)) ||
+                    (isa<UndefValue>(v) && phi->getType()->isIntegerTy())))
+          continue;
+        else if (isa<UndefValue, PoisonValue>(v) ||
             (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
              !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
-          return false;
+          return ir::recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
+                                                        : "constant that is no integer or address",
+                                     &inst);
       if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
           !inst.getType()->isPointerTy() && !overflowResult(&inst))
-        return false;
+        return ir::recurrentRefuse("value that is no integer or pointer", &inst);
       switch (inst.getOpcode()) {
       case Instruction::Alloca:
       case Instruction::Load:
@@ -6798,7 +6819,7 @@ private:
         break; // Checked together by recurrentMemory.
       case Instruction::ExtractValue:
         if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
-          return false;
+          return ir::recurrentRefuse("aggregate value", &inst);
         break;
       case Instruction::Call: {
         auto &c = cast<CallInst>(inst);
@@ -6807,25 +6828,26 @@ private:
           break;
         Function *callee = ir::calledFunction(c);
         if (!callee || c.hasOperandBundles())
-          return false;
+          return ir::recurrentRefuse("indirect call", &inst);
         StringRef name = callee->getName();
         if (!callee->isDeclaration()) {
           // call() must walk the body as written, not answer for it by name.
           if (c.getFunctionType() != callee->getFunctionType() ||
               name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
               name.starts_with("__ubsan_") ||
-              ir::stringOperation(name) != ir::StringOperation::None ||
-              !recurrentFunction(*callee, audited))
+              ir::stringOperation(name) != ir::StringOperation::None)
+            return ir::recurrentRefuse("call answered by name or with another type", &inst);
+          if (!recurrentFunction(*callee, audited))
             return false;
           break;
         }
         if (!ir::recurrentBuiltin(c, *callee))
-          return false;
+          return ir::recurrentRefuse("external call", &inst);
         break;
       }
       default:
         if (!ir::recurrentOpcode(inst))
-          return false;
+          return ir::recurrentRefuse("operation", &inst);
       }
     }
     return audited[&f] = true;
@@ -8379,6 +8401,8 @@ private:
       region(frame, fi, nullptr, header);
       drive(frame, nullptr, depth);
       if (assumingIteration) {
+        if (opts.induction == 1 && opts.candidateTransition)
+          opts.candidateTransition->violation = assumedViolations;
         for (Arrival &a : back)
           a.guard = t.land(a.guard, t.lnot(assumedViolations));
         // A path that leaves the loop in an assumed iteration ends where its
@@ -11817,7 +11841,7 @@ private:
             auto base = displacement(g->getPointerOperand());
             if (base && g->accumulateConstantOffset(header->getModule()->getDataLayout(), delta))
               return *base + delta;
-          } else if (op->getOpcode() == Instruction::PtrToInt ||
+          } else if (ir::addressOperand(op) ||
                      op->getOpcode() == Instruction::IntToPtr ||
                      op->getOpcode() == Instruction::BitCast) {
             const Value *src = op->getOperand(0);
@@ -12463,14 +12487,14 @@ private:
   }
 
   // The function bb calls when all it does is end the program by calling
-  // abort, exit or _Exit; empty otherwise.
+  // one of ir::endsProcess; empty otherwise.
   static StringRef endCall(const BasicBlock &bb) {
     if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
       return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
-        !llvm::is_contained({"abort", "exit", "_Exit", "_exit", "quick_exit"}, f->getName()))
+        !ir::endsProcess(f->getName()))
       return {};
     return f->getName();
   }
@@ -13531,7 +13555,7 @@ private:
     }
     if (threads || opts.sequentialThreadPrefix || !scalarHistoryProperty())
       return false;
-    if (isa<PtrToIntInst, PtrToAddrInst>(inst))
+    if (ir::addressOperand(&inst))
       return true;
     // Ordered comparisons use addresses. Equality involving history is
     // abstracted independently after encoding, since tags merge generations.
@@ -14217,20 +14241,52 @@ private:
     return true;
   }
 
-  void threadScanStore(CallBase &c, Term value, Term assigned, memory::State &st) {
-    Value *arg = c.getArgOperand(2);
+  void threadScanStore(CallBase &c, Value *arg, Term value, Term assigned, memory::State &st) {
     Term p = enc.value(arg);
     if (mutexStorage(arg, p))
       throw Unsupported("raw mutex storage access");
-    Type *ty = Type::getInt32Ty(c.getContext());
-    if (!privateAddress(p)) {
-      threadAccess(c, p, ty, value, true, assigned, st);
-      return;
-    }
-    storeChecks(c, assigned, p, 4, st);
+    Type *ty = IntegerType::get(c.getContext(), value.width());
     memory::State written = st;
-    mem.store(written, p, value, ty);
+    if (privateAddress(p)) {
+      storeChecks(c, assigned, p, value.width() / 8, st);
+      mem.store(written, p, value, ty);
+    } else {
+      // A shared prefix write can also update the local forwarding shadow.
+      // A failed conversion must preserve both that shadow and the ledger.
+      threadAccess(c, p, ty, value, true, assigned, written);
+    }
     st = mem.ite(assigned, written, st);
+  }
+
+  // A field width counts the optional sign and any base prefix. For %i a
+  // hexadecimal spelling can fit more than decimal even after its prefix.
+  // The leading zero for octal and the C23 binary prefix cannot improve it.
+  Term scanIntegerFits(const Conversion &cv, Term value) {
+    if (!cv.width) return t.boolean(true);
+    auto largest = [](uint64_t digits, unsigned base) {
+      uint64_t v = 0;
+      while (digits--) {
+        if (v >= UINT64_MAX / base) return UINT64_MAX;
+        v = v * base + base - 1;
+      }
+      return v;
+    };
+    auto magnitude = [&](uint64_t width) {
+      unsigned base = cv.conv == 'o' ? 8 : cv.conv == 'x' || cv.conv == 'X' ? 16 : 10;
+      uint64_t limit = largest(width, base);
+      if (cv.conv == 'i' && width > 2)
+        limit = std::max(limit, largest(width - 2, 16));
+      return limit;
+    };
+    unsigned bits = value.width();
+    // Bound the spelling, not the signed result. A positive magnitude
+    // can set the sign bit after conversion (128 with %3hhd). Once all
+    // bit patterns are possible, match sequential scanf's havoc.
+    uint64_t high = magnitude(cv.width);
+    if (high >= (UINT64_MAX >> (64 - bits))) return t.boolean(true);
+    uint64_t low = magnitude(cv.width - 1);
+    Term fits = t.ule(value, t.bv(high, bits));
+    return low ? t.lor(fits, t.uge(value, t.bv(-low, bits))) : fits;
   }
 
   bool threadDecimalScan(CallBase &c, StringRef name, Term guard, memory::State &st) {
@@ -14262,7 +14318,7 @@ private:
       t.addConstraint(t.land(t.sge(result, t.bv(-1, 32)), t.sle(result, t.bv(1, 32))));
     }
     enc.bind(&c, result);
-    threadScanStore(c, value, t.land(guard, t.eq(result, t.bv(1, 32))), st);
+    threadScanStore(c, c.getArgOperand(2), value, t.land(guard, t.eq(result, t.bv(1, 32))), st);
     return true;
   }
 
@@ -14563,20 +14619,26 @@ private:
           is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
           c.arg_size() >= 2 && c.getArgOperand(0)->getType()->isPointerTy()) {
-        // Reuse the sequential summary only for immutable formats and
-        // thread-private destinations. Shared writes require SC events.
         StringRef format;
         if (getConstantStringInfo(c.getArgOperand(0), format) &&
             formatArguments(format, true).value_or(UINT_MAX) < c.arg_size() &&
             all_of(drop_begin(c.args()), [&](Value *arg) {
-              return arg->getType()->isPointerTy() && privateAddress(enc.value(arg)) &&
-                     !mutexStorage(arg, enc.value(arg));
-            }) && all_of(conversions(format), [](const Conversion &cv) {
-              return !cv.alloc && StringRef("diouxX").contains(cv.conv);
-            }))
-          return scan(c, format, name, "scanf", guard, st);
+              return arg->getType()->isPointerTy() && !mutexStorage(arg, enc.value(arg));
+            })) {
+          bool complete;
+          auto fields = conversions(format, &complete);
+          if (complete && all_of(fields, [](const Conversion &cv) {
+                return StringRef("diouxX").contains(cv.conv) &&
+                       is_contained<StringRef>({"", "h", "hh", "l", "ll", "j", "z", "t", "q", "L"}, cv.length);
+              })) {
+            bool shared = any_of(drop_begin(c.args()), [&](Value *arg) {
+              return !privateAddress(enc.value(arg));
+            });
+            return scan(c, format, name, "scanf", guard, st, shared);
+          }
+        }
       }
-      if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
+      if (ir::endsProcess(name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
         if (normal && tracksLeaks() &&
@@ -14631,12 +14693,12 @@ private:
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held", "__ubsan_handle_divrem_overflow_abort",
-                                   "__ubsan_handle_nonnull_arg"}, name) &&
+          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held"}, name) &&
+          !ir::isSanitizerReport(name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
-          !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
-                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
+          !ir::reportsError(name, c.arg_size()) &&
+          !is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
@@ -14702,11 +14764,31 @@ private:
         const GlobalVariable *g = c.getModule()->getNamedGlobal("__vereda_rounding");
         enc.setRounding(g ? mem.load(st, mem.global(g), g->getValueType()) : Term());
       }
-      // This ends the variable-length arrays allocated since the stack was
-      // saved, but not those before.
-      if (name.starts_with("llvm.stackrestore"))
+      if (name.starts_with("llvm.stacksave")) {
+        Term saved = enc.fresh(c.getType(), "stacksave");
+        enc.bind(&c, saved);
+        frame.stackSaves[saved.id()] = frame.dynamicLocals.size();
+        return guard;
+      }
+      // A pointer query takes every one of them as possibly ended.
+      if (queriesPointers && name.starts_with("llvm.stackrestore"))
         for (const Term &p : frame.dynamicLocals)
           mem.setMayHaveEnded(p);
+      if (name.starts_with("llvm.stackrestore") && accessChecked()) {
+        // A variable-length array's life ends where its block does (C17
+        // 6.2.4p7), which is where clang restores the stack pointer it
+        // saved before allocating the array; an alloca made since goes with
+        // it, as natively. One made on another path was never allocated on
+        // this one, so ending it too changes nothing.
+        auto saved = frame.stackSaves.find(enc.value(c.getArgOperand(0)).id());
+        if (saved == frame.stackSaves.end())
+          throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
+        for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
+          if (threads) endStack(p, guard);
+          mem.setLive(st, p, false);
+        }
+        return guard;
+      }
       if (enc.intrinsic(c) || memoryFunction(c, name, guard, st))
         return guard;
       if (name.starts_with("llvm.lifetime")) {
@@ -15315,7 +15397,7 @@ private:
     // returns, not the end of the run.
     if (name == "reach_error" && opts.property == Property::Termination)
       return guard;
-    if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
+    if (ir::reportsError(name, c.arg_size())) {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
       // A failed assert ends the program, which valid-memcleanup checks as
@@ -15413,7 +15495,7 @@ private:
     }
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
-    if (is_contained<StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"}, name)) {
+    if (ir::endsProcess(name)) {
       leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
@@ -16605,25 +16687,49 @@ private:
         }
       }
     }
-    // Narrow fields scan the input once per conversion. Integer parsing
-    // repeatedly selects bytes at a symbolic cursor, so keep its smaller
-    // domain when any digit may be symbolic.
-    bool strings = any_of(items, [](const Conversion &cv) {
-      return cv.conv == 's' || cv.conv == '[';
-    }) && all_of(items, [](const Conversion &cv) {
-      return StringRef("cs[n").contains(cv.conv);
+    source = enc.assuming(t.given(source, guard, true));
+    auto input = stringBytes(c.getContext(), source, st, MaxStringRead, UINT64_MAX);
+    if (!input) {
+      // A symbolic suffix can end at different indices on different paths.
+      // Require an actual zero inside the object on every path into the call.
+      auto *obj = t.constant(mem.object(source));
+      if (!obj || obj->isZero())
+        return std::nullopt;
+      Term size = mem.size(mem.object(source)), off = mem.offset(source);
+      auto known = [&](const Term &x) { return enc.known(enc.facts, x); };
+      auto sizes = t.range(size, known), offsets = t.range(off, known);
+      if (!sizes || !offsets || offsets->lo >= sizes->hi ||
+          sizes->hi - offsets->lo > MaxStringRead)
+        return std::nullopt;
+      input.emplace();
+      input->room = sizes->hi - offsets->lo;
+      Term room = t.sub(size, off), found = t.boolean(false);
+      Type *i8 = Type::getInt8Ty(c.getContext());
+      for (uint64_t j = 0; j < input->room; ++j) {
+        Term at = t.bv(j, mem.pointerBits());
+        Term ch = enc.assuming(mem.load(st, mem.advance(source, at), i8));
+        input->bytes.push_back(ch);
+        found = t.lor(found, t.land(t.ult(at, room), t.eq(ch, t.bv(0, 8))));
+        if (t.isTrue(found))
+          break;
+      }
+      Term terminated = t.land(t.ult(off, size), found);
+      input->terminated = unreachable(t.land(guard, t.lnot(terminated)));
+    }
+    if (!input->terminated)
+      return std::nullopt;
+    // A fixed cursor avoids quadratic selection, but each possible
+    // integer digit still adds arithmetic to the solver. Charge the
+    // existing symbolic read limit only for bytes whose values can vary.
+    bool integers = any_of(items, [](const Conversion &cv) {
+      return StringRef("diuoxX").contains(cv.conv);
     });
-    auto input = stringBytes(c.getContext(), source, st,
-                             strings ? MaxStringRead : UINT64_MAX,
-                             strings ? UINT64_MAX : MaxStringRead);
-    // The byte at the object boundary is not an implicit end of input.
-    if (!input || !input->terminated)
-      return std::nullopt;
-    if (!strings && input->bytes.size() > MaxSymbolicStringRead &&
-        any_of(input->bytes, [&](Term b) { return !t.constant(b); }))
-      return std::nullopt;
-    for (Term &b : input->bytes)
+    unsigned symbolic = 0;
+    for (Term &b : input->bytes) {
       b = enc.assuming(t.given(b, guard, true));
+      if (integers && !t.constant(b) && ++symbolic > MaxSymbolicStringRead)
+        return std::nullopt;
+    }
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
     Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
     Term eof = t.boolean(false);
@@ -16646,6 +16752,17 @@ private:
         Term here = t.land(active, t.eq(pos, number(j)));
         pos = t.ite(t.land(here, space(ch)), number(j + 1), pos);
       }
+    };
+    // Each field scans fixed source positions once. The match can start
+    // only at start, so a mismatch never restarts it farther along. Count
+    // an optional sign and base prefix against the original field width.
+    auto consume = [&](Term start, Term begin, uint64_t width, uint64_t j,
+                       Term match, Term &reading) {
+      if (width && width < input->bytes.size())
+        match = t.land(match, t.ult(t.sub(number(j), begin), number(width)));
+      Term here = t.land(active, t.eq(start, number(j)));
+      reading = t.land(t.lor(reading, here), match);
+      pos = t.ite(reading, number(j + 1), pos);
     };
     auto stop = [&](Term ok, Term empty) {
       eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
@@ -16728,11 +16845,7 @@ private:
             }
             match = t.land(match, inverted ? t.lnot(member) : member);
           }
-          if (field && field < input->bytes.size())
-            match = t.land(match, t.ult(t.sub(number(j), start), number(field)));
-          Term here = t.land(active, t.eq(start, number(j)));
-          reading = t.land(t.lor(reading, here), match);
-          pos = t.ite(reading, number(j + 1), pos);
+          consume(start, start, field, j, match, reading);
         }
         Term count = t.sub(pos, start);
         stop(t.lnot(t.eq(count, number(0))), empty);
@@ -16768,32 +16881,28 @@ private:
         Term negative = is(ch, '-');
         Term sign = t.lor(negative, is(ch, '+'));
         pos = t.ite(t.land(active, sign), t.add(pos, number(1)), pos);
-        auto room = [&] {
-          return width ? t.ult(enc.resize(t.sub(pos, begin), 64, false),
-                               t.bv(width, 64))
-                       : t.boolean(true);
-        };
         ch = byte(pos);
-        Term leadingZero = t.land(room(), is(ch, '0'));
-        Term next = byte(t.add(pos, number(1)));
-        Term prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
-        if (width)
-          prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
-                                        number(width)));
-        if (cv != 'i' && cv != 'x' && cv != 'X')
-          prefix = t.boolean(false);
-        Term base =
-            cv == 'i' ? t.ite(prefix, t.bv(16, bits),
-                              t.ite(leadingZero, t.bv(8, bits), t.bv(10, bits)))
-                      : t.bv(cv == 'o'                ? 8
-                             : cv == 'x' || cv == 'X' ? 16
-                                                      : 10,
-                             bits);
+        Term leadingZero = is(ch, '0');
+        Term prefix = t.boolean(false);
+        if (cv == 'i' || cv == 'x' || cv == 'X') {
+          Term next = byte(t.add(pos, number(1)));
+          prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
+          if (width && width < input->bytes.size())
+            prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
+                                          number(width)));
+        }
+        // Match glibc's conversion through long or long long before
+        // narrowing to the destination. A result outside the destination
+        // type is undefined in C17 (7.21.6.2p10).
+        unsigned precision = std::max(w, bits);
+        auto radix = [&](unsigned n) { return t.bv(n, precision); };
+        Term base = cv == 'i' ? t.ite(prefix, radix(16),
+                                      t.ite(leadingZero, radix(8), radix(10)))
+                              : radix(cv == 'o' ? 8 : cv == 'x' || cv == 'X' ? 16 : 10);
         pos = t.ite(t.land(active, prefix), t.add(pos, number(2)), pos);
-        Term any = t.boolean(false), reading = active,
-             magnitude = t.bv(0, bits);
-        for (size_t j = 0; j < input->bytes.size(); ++j) {
-          ch = byte(pos);
+        Term start = pos, reading = t.boolean(false), magnitude = radix(0);
+        Term overflow = t.boolean(false);
+        for (auto [j, ch] : enumerate(input->bytes)) {
           Term decimal =
               t.land(t.uge(ch, t.bv('0', 8)), t.ule(ch, t.bv('9', 8)));
           Term low = t.land(t.uge(ch, t.bv('a', 8)), t.ule(ch, t.bv('f', 8)));
@@ -16802,23 +16911,25 @@ private:
               t.ite(decimal, t.sub(ch, t.bv('0', 8)),
                     t.ite(low, t.add(t.sub(ch, t.bv('a', 8)), t.bv(10, 8)),
                           t.add(t.sub(ch, t.bv('A', 8)), t.bv(10, 8)))),
-              bits, false);
-          reading = t.land(
-              reading, t.land(room(), t.land(t.lor(decimal, t.lor(low, high)),
-                                             t.ult(digit, base))));
-          // A defined scanf integer conversion has a representable result
-          // (C17 7.21.6.2p10), so accumulation in that representation is exact.
-          Term accumulated = t.add(t.mul(magnitude, base), digit);
-          magnitude = t.ite(reading, accumulated, magnitude);
-          pos = t.ite(reading, t.add(pos, number(1)), pos);
-          any = t.lor(any, reading);
-          if (t.isFalse(reading))
-            break;
+              precision, false);
+          Term match = t.land(t.lor(decimal, t.lor(low, high)), t.ult(digit, base));
+          consume(start, begin, width, j, match, reading);
+          if (suppressed || t.isFalse(reading))
+            continue;
+          Term product = t.mul(magnitude, base);
+          Term wraps = t.lor(t.umulo(magnitude, base), t.uaddo(product, digit));
+          overflow = t.lor(overflow, t.land(reading, wraps));
+          magnitude = t.ite(reading, t.add(product, digit), magnitude);
         }
-        stop(any, empty);
-        value = enc.resize(
-            t.ite(negative, t.sub(t.bv(0, bits), magnitude), magnitude), bits,
-            false);
+        stop(t.lnot(t.eq(pos, start)), empty);
+        Term result = t.ite(negative, t.sub(radix(0), magnitude), magnitude);
+        Term limit = t.bv(APInt::getMaxValue(precision));
+        if (cv == 'd' || cv == 'i') {
+          limit = t.ite(negative, t.bv(APInt::getSignedMinValue(precision)),
+                        t.bv(APInt::getSignedMaxValue(precision)));
+          overflow = t.lor(overflow, t.ugt(magnitude, limit));
+        }
+        value = enc.resize(t.ite(overflow, limit, result), bits, false);
       }
       if (suppressed)
         continue;
@@ -16827,7 +16938,7 @@ private:
       Value *a = c.getArgOperand(arg++);
       if (threads) {
         // Only the single %d conversion reaches this path in a thread.
-        threadScanStore(c, value, t.land(guard, active), st);
+        threadScanStore(c, a, value, t.land(guard, active), st);
       } else if (a->getType()->isPointerTy()) {
         Term p = enc.value(a);
         storeChecks(c, t.land(guard, active), p, bits / 8, st);
@@ -16853,9 +16964,12 @@ private:
   // string from a stream is checked to fit too, as some input will not. A %n is
   // written only when the conversions before it were, if any.
   Term scan(CallBase &c, StringRef f, StringRef name, const std::string &tag,
-                  Term guard, memory::State &st) {
+            Term guard, memory::State &st, bool sharedInput = false) {
     if (auto parsed = scanString(c, f, name, guard, st))
       return *parsed;
+    Term entered = guard;
+    // Stream input is fresh per call. There is no shared stream state
+    // to order, and stdin does not synchronize caller-owned destinations.
     unsigned arg = c.getFunctionType()->getNumParams();
     Term r = enc.fresh(c.getType(), tag);
     enc.bind(&c, r);
@@ -16890,6 +17004,17 @@ private:
         n = ptr;
       else if (cv.conv == 'c')
         n = (cv.width ? cv.width : 1) * wide;
+      if (sharedInput) {
+        // Only integer fields reach this path. Give each assignment a
+        // distinct clock even when the same destination is used twice.
+        threadInstruction(c, guard);
+        mem.setContext(guard);
+        Term value = enc.fresh(IntegerType::get(c.getContext(), 8 * *n), "scanf_integer");
+        Term active = t.land(guard, done);
+        threadRequire(active, scanIntegerFits(cv, value));
+        threadScanStore(c, a, value, active, st);
+        continue;
+      }
       Term p = enc.value(a);
       if (l == "m" && (cv.conv == 's' || cv.conv == '[')) {
         // A successful POSIX %ms or %m[ assigns a fresh heap string.
@@ -16966,6 +17091,10 @@ private:
       st = mem.ite(done, written, st);
     }
     Term range = t.land(t.sge(r, t.bv(-1, bits)), t.sle(r, t.bv(assigned, bits)));
+    if (sharedInput) {
+      // A prefix may have stopped after an earlier assignment.
+      threadRequire(entered, range);
+    }
     return t.land(guard, range);
   }
 
@@ -17926,7 +18055,7 @@ private:
     if ((threads && (stack.size() > 1 || sharedSites.contains(&a))) ||
         mem.reuseStack || captured || endsLife(a))
       frame.locals.push_back(p);
-    if (queriesPointers && !a.isStaticAlloca())
+    if (!a.isStaticAlloca())
       frame.dynamicLocals.push_back(p);
   }
 
@@ -18622,10 +18751,7 @@ private:
           mem.set(st, dst, enc.resize(v, 8, false), len, bound);
       }
     } else if (name.starts_with("llvm.stackrestore")) {
-      // Changes nothing until stack objects expire (#29).
-    } else if (name.starts_with("llvm.stacksave")) {
-      enc.bind(&c, enc.fresh(c.getType(), "stacksave"));
-      return true;
+      // Without the access checks nothing reads a stack object's life.
     } else {
       return false;
     }

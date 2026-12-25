@@ -276,9 +276,13 @@ int main() {
       continue;
     }
     assert(used && v.kind == Verdict::Violated && !v.deferred);
-    assert(v.check == &checks[mode == Later ? 1 : 0]);
-    assert(v.status[0] == (mode == Later ? Status::Holds : Status::Fails));
-    assert(v.status[1] == (mode == Later ? Status::Fails : Status::NotChecked));
+    // Once the probe misses, both claims can fail in exact order under
+    // Reverse and Retry: either model is the verdict. No claim is proved
+    // on the way to a violation.
+    bool later = mode == Later || (mode != Hit && v.check == &checks[1]);
+    assert(v.check == &checks[later ? 1 : 0]);
+    assert(v.status[0] == (later ? Status::NotChecked : Status::Fails));
+    assert(v.status[1] == (later ? Status::Fails : Status::NotChecked));
     if (mode == Retry)
       assert(t.hasDeferredFreeOrder());
     if (mode == Hit)
@@ -520,9 +524,9 @@ int main() {
     }
   }
 
-  // Non-incremental single-property solving narrows to the lowest failing
-  // group by binary search, keeping solver push depth at most 1 and preserving
-  // a satisfying model for the reported check.
+  // Non-incremental single-property solving reports a claim that the model
+  // of the phase's disjunction violates, with no further query: a search for
+  // a lower failing claim would have to prove the claims before it (#2662).
   {
     struct Narrowing : camada::BitwuzlaSolver {
       unsigned checks = 0, pushDepth = 0, maxPushDepth = 0;
@@ -564,15 +568,12 @@ int main() {
         used);
     assert(used);
     assert(v.kind == Verdict::Violated);
-    assert(v.check == &checks[6]);
-    assert(reportedIdx == 6);
+    assert(reportedIdx >= 6 && reportedIdx < 16);
+    assert(v.check == &checks[reportedIdx]);
     assert(modelMatches);
-    assert(raw->maxPushDepth <= 1);
-    for (size_t i = 0; i < 6; ++i)
-      assert(v.status[i] == Status::Holds);
-    assert(v.status[6] == Status::Fails);
-    for (size_t i = 7; i < 16; ++i)
-      assert(v.status[i] == Status::NotChecked);
+    assert(raw->checks == 1 && raw->maxPushDepth == 0);
+    for (size_t i = 0; i < 16; ++i)
+      assert(v.status[i] == (i == reportedIdx ? Status::Fails : Status::NotChecked));
   }
   // Under all, the three checks one model violates get the same Model, whose
   // values are that model's (#559).

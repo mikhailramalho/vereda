@@ -2264,10 +2264,6 @@ bool Encoder::intrinsic(CallBase &c) {
   Term a = value(c.getArgOperand(0)), b = value(c.getArgOperand(1));
   // {result, overflow bit}: the overflow bit packs above the result.
   Term flag = (t.*overflow)(a, b);
-  // Even before the first branch, operand ranges can rule out overflow.
-  // assuming() skips its path walk when there are no facts.
-  if (!facts.size() && t.decide(flag, {}) == 0)
-    flag = t.boolean(false);
   bind(&c, t.concat(fromBool(assuming(flag), 1), (t.*op)(a, b)));
   return true;
 }

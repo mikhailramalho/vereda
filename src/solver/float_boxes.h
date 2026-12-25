@@ -4,6 +4,7 @@
 #include <camada/camada.h>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <optional>
 
 namespace vereda::solver {
 
@@ -23,8 +24,9 @@ struct BoxResult {
 // assertions, up to the first that is not refuted. The number of boxes is
 // polynomial in the size of the formula unless branch is set. When given,
 // confirm is called with a claim reached, while the solver holds the point,
-// and says whether the claim is satisfiable there.
+// and says whether the claim is satisfiable there. Without an answer the
+// point is checked as if confirm were not given.
 BoxResult refuteByBoxes(camada::SMTSolver &s, llvm::ArrayRef<camada::SMTExprRef> claims, bool branch,
-                        llvm::function_ref<bool(size_t)> confirm = {});
+                        llvm::function_ref<std::optional<bool>(size_t)> confirm = {});
 
 } // namespace vereda::solver

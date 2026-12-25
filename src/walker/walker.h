@@ -103,6 +103,7 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  encode::Term violation; // Error condition at the arbitrary depth-one header.
   std::map<const llvm::BasicBlock *, analysis::CandidateValues> entryValues;
   // Extending a step cannot recover a missing transition in its first
   // hypothesis. A new candidate list invalidates this record with the step.
