@@ -2785,6 +2785,8 @@ public:
       bool hasResult = !t.isTrue(mem.equal(address, mem.null()));
       bool observed = hasResult && !unusedThreadResult(c.getArgOperand(1));
       Term result = t.symbol("sc_result_" + std::to_string(currentEvent), mem.pointerSort());
+      // The workers are walked later, so the result can name any object yet.
+      mem.deferPointerAddress(result, "sc_result_address_" + std::to_string(currentEvent));
       lifecycle.push_back({value, result, guard, threadAttempt, currentEvent, &c, observed});
       events.events[currentEvent].kind = concurrency::Event::Join;
       if (hasResult) {
@@ -3568,7 +3570,7 @@ public:
         returned = t.lor(returned, r.guard);
         t.addConstraint(t.lor(t.lnot(r.guard), t.eq(value, r.value)));
       }
-      threadReturns.clear();
+      workers[index].returns = std::exchange(threadReturns, {});
       returned = destroyKeys(returned);
       size_t end = events.events.size();
       Term clock = enc.fresh(Type::getInt64Ty(worker.function->getContext()), "sc_end");
@@ -3763,6 +3765,19 @@ public:
             t.land(read.attempt, t.lnot(read.initialized)), {read.load, &read});
       t.addConstraint(t.lor(t.lnot(read.completed), read.initialized));
     }
+    // A worker can return the result of its own join. Build every returned
+    // address before settling which results had theirs read.
+    if (any_of(lifecycle, [&](const auto &join) {
+          return join.result && mem.pointerAddressRead(join.result);
+        }))
+      for (auto &worker : workers) {
+        worker.address = t.bv(0, mem.pointerBits());
+        for (const auto &r : worker.returns)
+          worker.address = t.ite(r.guard, mem.address(r.value), worker.address);
+      }
+    for (auto &join : lifecycle)
+      if (join.result)
+        join.address = mem.settlePointerAddress(join.result);
     for (const auto &join : lifecycle) {
       if (!seen.contains(join.call->getArgOperand(0)))
         throw Unsupported(join.detach ? "pthread_detach handle lacks create provenance"
@@ -3810,7 +3825,9 @@ public:
                   t.land(end.guard, t.lnot(resultAllowed)))), {join.call, &worker});
         complete = t.lor(complete, t.land(selected, t.land(exists,
             t.land(t.land(end.guard, resultAllowed), t.land(t.ult(end.clock, event.clock),
-                                     t.eq(join.result, worker.result))))));
+                                     t.land(t.eq(join.result, worker.result),
+                                            join.address ? t.eq(join.address, worker.address)
+                                                         : t.boolean(true)))))));
       }
       claim(checks::Property::Unwinding, ir::location(*join.call),
             join.detach ? "pthread_detach requires a joinable thread"
@@ -19559,6 +19576,7 @@ private:
   SmallPtrSet<const Value *, 8> auditedArguments, numericArguments;
   DenseMap<const Value *, Term> copiedProvenance;
 
+  struct ThreadReturn { Term guard, value; size_t event; };
   struct Worker {
     Function *function;
     Term argument, guard;
@@ -19566,6 +19584,8 @@ private:
     unsigned parent = 0;
     size_t end = 0;
     Term result, defined;
+    Term address; // of the result, once a join result's address is asked for
+    std::vector<ThreadReturn> returns;
     // The creator's mutex initialization certificates at the create.
     std::vector<std::pair<Term, Term>> initialized;
   };
@@ -19577,9 +19597,9 @@ private:
     CallBase *call;
     bool observed;
     bool detach = false;
+    Term address{}; // the result's own address symbol, if anything read it
   };
   std::vector<LifecycleCall> lifecycle;
-  struct ThreadReturn { Term guard, value; size_t event; };
   std::vector<ThreadReturn> threadReturns;
   struct ProcessExit { size_t event; bool normal; };
   std::vector<ProcessExit> processExits;
