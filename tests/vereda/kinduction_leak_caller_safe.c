@@ -1,5 +1,6 @@
-// RUN: -m32 --k-induction --max-k-step 2 --memory-leak-check --no-reachable-memory-leak
-// RUN: -m64 --k-induction --max-k-step 2 --memory-leak-check --no-reachable-memory-leak
+// Exercise induction even when the latch exit admits an exact summary.
+// RUN: -m32 --k-induction --max-k-step 2 --memory-leak-check --no-reachable-memory-leak --no-summarize-array-loops
+// RUN: -m64 --k-induction --max-k-step 2 --memory-leak-check --no-reachable-memory-leak --no-summarize-array-loops
 // RUN: -m64 --k-induction --max-k-step 2 --property-file %S/properties/valid-memsafety.prp
 // EXPECT: Proved by k-induction
 // EXPECT: ^VERIFICATION SUCCESSFUL$
