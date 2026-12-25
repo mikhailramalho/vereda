@@ -6564,33 +6564,81 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // union holding arr + 100 (github_9937_nested.c) rebuilds the pointer so.
 // Until InstCombine has run, each conversion that reaches either kind of
 // comparison goes through __vereda_keep_address, which
-// keepAddressCompares(m, false) then removes. The other uses are left to
+// keepAddressCompares(m, false) then removes; settleOverflowChecks, which
+// runs InstCombine again, is wrapped the same way. The other uses are left to
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
 //
-// InstCombine also gives an integer read right after a pointer was stored
-// there that pointer, converted. That is done first, so that a comparison of
-// two such reads is kept too.
-static void convertForwardedPointers(Module &m) {
+// InstCombine also gives a load the value stored there before it in the same
+// block, converted if the types differ. That is done first for a pointer read
+// as an integer and for a value computed from a conversion, so that an
+// address compared after a trip through memory is kept too.
+
+// Integer operations InstCombine can fold an address comparison through.
+static bool carriesAddress(User *u) {
+  if (isa<BinaryOperator, PHINode, SelectInst, FreezeInst>(u) ||
+      (isa<CastInst>(u) && !isa<IntToPtrInst>(u)))
+    return true;
+  auto *ii = dyn_cast<IntrinsicInst>(u);
+  switch (ii ? ii->getIntrinsicID() : Intrinsic::not_intrinsic) {
+  case Intrinsic::bswap:
+  case Intrinsic::bitreverse:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+  case Intrinsic::abs:
+  case Intrinsic::smax:
+  case Intrinsic::smin:
+  case Intrinsic::umax:
+  case Intrinsic::umin:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void forwardStoredAddresses(Module &m) {
   PassAnalyses analyses;
   for (Function &f : m) {
     if (f.isDeclaration())
       continue;
-    BatchAAResults aa(analyses.functions.getResult<AAManager>(f));
-    SmallVector<std::pair<LoadInst *, Value *>, 4> forwarded;
-    for (Instruction &i : instructions(f))
-      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple() &&
-          load->getType()->isIntegerTy(m.getDataLayout().getPointerSizeInBits())) {
-        bool sameLoad = false;
-        Value *v = FindAvailableLoadedValue(load, aa, &sameLoad);
-        if (v && !sameLoad && v->getType()->isPointerTy())
-          forwarded.emplace_back(load, v);
+    // The values computed from a converted pointer.
+    SmallPtrSet<Value *, 16> reached;
+    auto reach = [&](Value *from) {
+      SmallVector<Value *, 8> work{from};
+      while (!work.empty()) {
+        Value *v = work.pop_back_val();
+        if (reached.insert(v).second)
+          copy_if(v->users(), std::back_inserter(work), carriesAddress);
       }
-    for (auto [load, v] : forwarded) {
-      IRBuilder<> b(load);
-      load->replaceAllUsesWith(b.CreatePtrToInt(v, load->getType()));
-      load->eraseFromParent();
+    };
+    for (Instruction &i : instructions(f))
+      if (addressOperand(&i) && i.getType()->isIntegerTy())
+        reach(&i);
+    AAResults &aa = analyses.functions.getResult<AAManager>(f);
+    // A load forwarded late may reach, through a phi, a value stored earlier.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (Instruction &i : make_early_inc_range(instructions(f))) {
+        auto *load = dyn_cast<LoadInst>(&i);
+        if (!load || !load->isSimple())
+          continue;
+        // The cache of one query must not outlive the loads erased here.
+        BatchAAResults batch(aa);
+        bool sameLoad = false;
+        Value *v = FindAvailableLoadedValue(load, batch, &sameLoad, /*MaxInstsToScan=*/~0u);
+        if (!v || sameLoad ||
+            !(reached.contains(v) || (v->getType()->isPointerTy() && load->getType()->isIntegerTy())))
+          continue;
+        Value *value = IRBuilder<>(load).CreateBitOrPointerCast(v, load->getType());
+        load->replaceAllUsesWith(value);
+        load->eraseFromParent();
+        if (value->getType()->isIntegerTy()) {
+          reached.erase(value); // it has new users
+          reach(value);
+        }
+        changed = true;
+      }
     }
   }
 }
@@ -6608,7 +6656,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
-  convertForwardedPointers(m);
+  forwardStoredAddresses(m);
   // A check, or UBSan's report of one, reads the value only to decide or
   // print the property; the program never sees what it read.
   auto reportsOnly = [](User *u) {
@@ -6616,27 +6664,6 @@ static void keepAddressCompares(Module &m, bool keep) {
     Function *callee = c ? calledFunction(*c) : nullptr;
     return callee && (callee->getName().starts_with("__ubsan_handle_") ||
                       callee->getName().starts_with("__vereda_check_"));
-  };
-  // Integer operations InstCombine can fold an address comparison through.
-  auto transparent = [](User *u) {
-    if (isa<BinaryOperator, PHINode, SelectInst, FreezeInst>(u) ||
-        (isa<CastInst>(u) && !isa<IntToPtrInst>(u)))
-      return true;
-    auto *ii = dyn_cast<IntrinsicInst>(u);
-    switch (ii ? ii->getIntrinsicID() : Intrinsic::not_intrinsic) {
-    case Intrinsic::bswap:
-    case Intrinsic::bitreverse:
-    case Intrinsic::fshl:
-    case Intrinsic::fshr:
-    case Intrinsic::abs:
-    case Intrinsic::smax:
-    case Intrinsic::smin:
-    case Intrinsic::umax:
-    case Intrinsic::umin:
-      return true;
-    default:
-      return false;
-    }
   };
   // Whether the pointer an inttoptr makes, through selects, phis and address
   // computations, is compared with a non-constant pointer, or leaves the
@@ -6700,7 +6727,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       if (!reached.insert(v).second)
         continue;
       for (User *u : v->users())
-        if (transparent(u)) {
+        if (carriesAddress(u)) {
           if (!relative(u))
             work.push_back(u);
         } else if (isa<ICmpInst, CondBrInst, SwitchInst>(u))
@@ -6766,7 +6793,7 @@ static void keepAddressCompares(Module &m, bool keep) {
     pi->replaceUsesWithIf(c, [c](Use &u) { return u.getUser() != c; });
   }
   if (escapes || !kept.empty())
-    m.addModuleFlag(Module::Max, "vereda.address-compares", 1);
+    m.setModuleFlag(Module::Max, "vereda.address-compares", 1);
 }
 
 static Error runPipeline(Module &m, StringRef pipeline,
@@ -9768,7 +9795,14 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
     auto compared = holdComparedLocals(*module);
+    // Settling runs InstCombine too, on code where promoting globals may have
+    // brought two conversions together. Without the flag no address is reused.
+    bool addresses = module->getModuleFlag("vereda.address-compares");
+    if (addresses)
+      keepAddressCompares(*module, true);
     settleOverflowChecks(*module, library);
+    if (addresses)
+      keepAddressCompares(*module, false);
     releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA
