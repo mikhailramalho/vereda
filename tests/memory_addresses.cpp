@@ -482,7 +482,8 @@ static void delayedHeap(unsigned bits) {
   mem.reuseFreed = true;
   auto st = mem.initial();
   auto heap = [&](unsigned size) {
-    return mem.allocate(t.bv(size, bits), 4, t.boolean(true), true, Memory::Kind::Heap, &st);
+    return mem.allocate(t.bv(size, bits), 4, t.boolean(true), true, Memory::Kind::Heap,
+                        &st, {}, /*freshStack=*/false, /*guaranteed=*/true);
   };
   auto old = heap(32), live = heap(4);
   mem.free(st, old);

@@ -810,7 +810,7 @@ Term Memory::fits(Term size) {
 }
 
 Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind kind,
-                      State *freed, Term scheduledReuse, bool freshStack) {
+                      State *freed, Term scheduledReuse, bool freshStack, bool guaranteed) {
   rootAddressReads.clear();
   addressScans.clear();
   if (objects.size() >= uint32_t(GarbageProvenance))
@@ -901,6 +901,11 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   // checks every laid-out pair.
   bool stackReuse = reuseStack && !freshStack && kind == Kind::Stack && freed && !t.isFalse(exists);
   Term reused = scheduledReuse ? scheduledReuse : t.boolean(stackReuse);
+  // Preserve solver order for fresh allocations that succeed whenever
+  // reached. An independent allocation choice couples the placement chain
+  // to path feasibility, so defer those rows as well as potential reuses.
+  bool freshChain = reuse && guaranteed && reusedObjects.empty() && t.isFalse(freed->heapFreed);
+  if (freshChain) t.flushLayoutRows();
   if (scheduledReuse || reuse) {
     // The threaded walker supplies its own placement constraints.
     if (scheduledReuse) t.publishLayout();
@@ -939,6 +944,7 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     objects.back().allocationDeadThrough = freed->deadThrough;
   }
   place(objects.back(), past, scheduledReuse ? nullptr : freed);
+  if (freshChain) t.flushLayoutRows();
   if (allBaseRows)
     pinBase(id);
   if (allSizeRows)

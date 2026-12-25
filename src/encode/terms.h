@@ -192,6 +192,9 @@ public:
   // Materialize all pending layout obligations in a temporary solver scope.
   std::string dumpExact(Ref bad, bool inductionStep);
   bool dumpingLayout() const;
+  // Assert fresh chain rows without consuming the base tracking needed
+  // to detect later observations of a potentially reusable address.
+  void flushLayoutRows();
   void publishLayout();
   void observeLayout(Ref root);
   void setChainOrder(Ref lit, std::function<void()> release,

@@ -228,7 +228,8 @@ public:
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, State *freed = nullptr,
-                              encode::Term scheduledReuse = {}, bool freshStack = false);
+                              encode::Term scheduledReuse = {}, bool freshStack = false,
+                              bool guaranteed = false);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,

@@ -464,13 +464,18 @@ void Terms::addLayout(Ref constraint) {
   }
 }
 
+void Terms::flushLayoutRows() {
+  llvm::SaveAndRestore<bool> pause(layoutDelayed, false);
+  for (Ref row : pendingLayout)
+    addConstraint(row);
+  pendingLayout.clear();
+}
+
 void Terms::publishLayout() {
   if (!layoutDelayed)
     return;
   layoutDelayed = false;
-  for (Ref row : pendingLayout)
-    addConstraint(row);
-  pendingLayout.clear();
+  flushLayoutRows();
   for (auto &emit : pendingEmitters) emit();
   pendingEmitters.clear();
   baseFree.clear();
