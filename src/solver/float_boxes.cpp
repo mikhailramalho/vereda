@@ -836,7 +836,7 @@ struct Formula {
 
   // The inputs that can still change an open root in the box just evaluated,
   // widest first. The arm not taken cannot.
-  SmallVector<size_t> openInputs(ArrayRef<Value> box) {
+  SmallVector<size_t> openInputs(ArrayRef<Value> box, bool &canBranch) {
     matters.resize(nodes.size());
     for (const auto *part : {&live, &inputs})
       for (unsigned i : *part) matters[i] = false;
@@ -845,6 +845,15 @@ struct Formula {
     for (unsigned i : reverse(live)) {
       if (!matters[i]) continue;
       const auto &kids = nodes[i].kids;
+      // count() tracks the exponent range of a float, including the source
+      // of a direct view of its bits. It has no measure for integer ranges.
+      // While an open decision depends on such a range, shrinking exponents
+      // alone can duplicate the same integer problem in both halves. Require
+      // progress across the whole frontier until the decision settles.
+      if (canBranch && values[i].kind == Value::Bool)
+        for (unsigned k : kids)
+          if (nodes[k].width && !nodes[k].bitsOf && !values[k].single())
+            canBranch = false;
       if (nodes[i].kind == BITWUZLA_KIND_ITE && values[kids[0]].single())
         mark(kids[values[kids[0]].canTrue ? 1 : 2]);
       else
@@ -1016,7 +1025,8 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     open.pop_back();
     bool certain;
     f.possible(here.box, certain);
-    auto order = f.openInputs(here.box);
+    bool canBranch = branch;
+    auto order = f.openInputs(here.box, canBranch);
     auto point = here.box;
     for (auto &v : point)
       v = middle(v);
@@ -1044,7 +1054,7 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
       }
       if (left.size() < 2)
         gain = Conditions;
-      else if (!branch)
+      else if (!canBranch)
         gain = total < here.unsettled.first + here.unsettled.second ? Conditions : None;
       if (gain > best) {
         best = gain;
