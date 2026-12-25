@@ -360,6 +360,9 @@ static bool violationWitnesses() {
 static std::string incomplete;
 // Resource exhaustion in a step must not suppress later base counterexamples.
 static std::string inductionStorageStop;
+// The loops the base case finished at every invocation, with its bound.
+// A step runs them again instead of replacing them by a transition.
+static std::map<const BasicBlock *, unsigned> finishedBounds;
 // The termination prover met a call that may call back into the program:
 // a walk that reaches one answers UNKNOWN.
 static bool refuseCallbacks = false;
@@ -1302,6 +1305,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
       opts.inductionPath = path;
+      opts.finishedBounds = &finishedBounds;
       opts.abstractInner = abstractInner;
       opts.candidateInner = candidateInner;
       opts.inductInner = inductInner;
@@ -2853,9 +2857,15 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     // Only a separate step can retire. A nested loop may finish in this
     // prefix, but its candidates are checked by the enclosing transition.
     // Solving them here cannot supply evidence to any retired step.
-    for (const auto *header : stepHeaders)
-      if (auto it = discharged.find(header); it != discharged.end() && it->second)
-        finishedLoops->push_back(header);
+    // A call past an open recursion cut may enter any loop again.
+    bool recursionOpen = false;
+    for (size_t i = 0; i < checks.size(); ++i)
+      recursionOpen |= checks[i].isUnwinding() && !checks[i].loopHeader &&
+                       verdict.status[i] != Status::Holds;
+    if (!recursionOpen)
+      for (const auto *header : stepHeaders)
+        if (auto it = discharged.find(header); it != discharged.end() && it->second)
+          finishedLoops->push_back(header);
   }
 
   bool bug = false;
@@ -3761,24 +3771,54 @@ static int run(int argc, char **argv) {
   std::vector<std::unique_ptr<BMCState>> retainedSteps(stepHeaders.size());
   // LoopInfo's order is not program order. A completed loop can lose its
   // step only after every loop that can lead into it has been retired.
+  // Control leads from an instruction to the end of its block and on to the
+  // successors, into the functions named on the way and, from a function
+  // not entered that way, back to just after every instruction that names
+  // it. A use that is not an instruction leaves the callers unknown: every
+  // loop leads into such a function, and a loop that returns from one leads
+  // into every other loop. With threads a loop also leads into every loop
+  // of another function.
   std::vector<std::vector<size_t>> stepPredecessors(stepHeaders.size());
   for (size_t i = 0; i < stepHeaders.size(); ++i) {
     if (!stepHeaders[i])
       continue;
-    std::set<const BasicBlock *> reached;
-    std::vector<const BasicBlock *> pending{stepHeaders[i]};
+    std::set<std::pair<const Instruction *, bool>> reached;
+    std::vector<std::pair<const Instruction *, bool>> pending{{&stepHeaders[i]->front(), true}};
+    bool anywhere = false;
+    for (const Function &f : **module)
+      if (!f.isDeclaration() &&
+          llvm::any_of(f.users(), [](const User *user) { return !isa<Instruction>(user); }))
+        pending.push_back({&f.getEntryBlock().front(), false});
     while (!pending.empty()) {
-      const BasicBlock *bb = pending.back();
+      auto [from, returns] = pending.back();
       pending.pop_back();
-      if (reached.insert(bb).second)
-        for (const BasicBlock *next : successors(bb))
-          pending.push_back(next);
+      if (!reached.insert({from, returns}).second)
+        continue;
+      const BasicBlock *bb = from->getParent();
+      for (const Instruction &inst : make_range(from->getIterator(), bb->end()))
+        for (const Use &op : inst.operands())
+          if (const auto *callee = dyn_cast<Function>(op->stripPointerCasts());
+              callee && !callee->isDeclaration())
+            pending.push_back({&callee->getEntryBlock().front(), false});
+      for (const BasicBlock *next : successors(bb))
+        pending.push_back({&next->front(), returns});
+      if (returns)
+        for (const User *user : bb->getParent()->users()) {
+          const auto *inst = dyn_cast<Instruction>(user);
+          if (!inst)
+            anywhere = true;
+          else if (const Instruction *after = inst->getNextNode())
+            pending.push_back({after, true});
+          else
+            for (const BasicBlock *next : successors(inst->getParent()))
+              pending.push_back({&next->front(), true});
+        }
     }
-    // The search stays in one function, so a loop in another function
-    // counts as a predecessor either way.
     for (size_t j = 0; j < stepHeaders.size(); ++j)
-      if (i != j && (stepHeaders[i]->getParent() != stepHeaders[j]->getParent() ||
-                     reached.contains(stepHeaders[j])))
+      if (i != j && (anywhere ||
+                     (threadedInput && stepHeaders[i]->getParent() != stepHeaders[j]->getParent()) ||
+                     reached.contains({&stepHeaders[j]->front(), true}) ||
+                     reached.contains({&stepHeaders[j]->front(), false})))
         stepPredecessors[j].push_back(i);
   }
   std::vector<bool> retired(stepHeaders.size(), false), stepHolds(stepHeaders.size(), false),
@@ -4002,11 +4042,14 @@ static int run(int argc, char **argv) {
     do {
       retiredMore = false;
       for (size_t j = 0; j < stepHeaders.size(); ++j) {
-        // Completion of one invocation need not cover the other entries.
-        if (!retired[j] && stepHeaders[j] && firstPaths[j].empty() &&
+        // A finished header has every claim of every invocation the base
+        // walked proved, and its retired predecessors leave no invocation
+        // beyond that walk.
+        if (!retired[j] && stepHeaders[j] &&
             llvm::is_contained(finishedLoops, stepHeaders[j]) &&
             llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; })) {
           retired[j] = true;
+          finishedBounds[stepHeaders[j]] = k;
           changed = retiredMore = true;
           info() << "Loop " << j << " finished by base case at bound " << k << "\n";
           for (size_t n = 0; n < candidates.list.size(); ++n)

@@ -2922,8 +2922,8 @@ static bool functionObject(LoadInst &load, StringRef entry,
         continue;
       StringRef name = callee ? callee->getName() : StringRef();
       if (name.starts_with("__VERIFIER_nondet_") ||
-          name == "__VERIFIER_assume" || name == "__VERIFIER_assert" || endsProcess(name) ||
-          reportsError(name, call->arg_size()))
+          is_contained<StringRef>({"__VERIFIER_assume", "__VERIFIER_assert", "__VERIFIER_error",
+                                   "abort", "exit", "_Exit", "__assert_fail", "reach_error"}, name))
         continue;
       // Calls through this same table execute the collected definitions,
       // whose stores are also inspected by this loop.
@@ -6331,9 +6331,9 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // A program sees that a heap block took a freed block's address (#753) only
 // through pointers converted to integers. The module flag
 // vereda.address-compares, which turns on Memory::reuseFreed, is set where
-// the value of a ptrtoint or ptrtoaddr, through integer arithmetic, selects,
-// phis, casts other than inttoptr, freeze and the integer intrinsics
-// InstCombine sees through, either
+// the value of a ptrtoint, through integer arithmetic, selects, phis, casts
+// other than inttoptr, freeze and the integer intrinsics InstCombine sees
+// through, either
 //   - leaves them for anything but a comparison, a branch or a check: a
 //     store, call, return, inttoptr or address computation. From there it
 //     may meet a later conversion, in another iteration or function (#1667);
@@ -6430,21 +6430,20 @@ static void keepAddressCompares(Module &m, bool keep) {
     auto *sub = dyn_cast<BinaryOperator>(u);
     if (!sub || sub->getOpcode() != Instruction::Sub || !sub->getType()->isIntegerTy())
       return false;
-    const Value *a = addressOperand(sub->getOperand(0));
-    const Value *b = addressOperand(sub->getOperand(1));
-    if (!a || !b || a->getType()->getPointerAddressSpace() ||
-        b->getType()->getPointerAddressSpace())
+    auto *a = dyn_cast<PtrToIntInst>(sub->getOperand(0));
+    auto *b = dyn_cast<PtrToIntInst>(sub->getOperand(1));
+    if (!a || !b || a->getPointerAddressSpace() || b->getPointerAddressSpace())
       return false;
     const DataLayout &dl = m.getDataLayout();
     unsigned bits = dl.getIndexSizeInBits(0);
     if (sub->getType()->getIntegerBitWidth() > bits)
       return false;
     APInt x(bits, 0), y(bits, 0);
-    auto *base = a->stripAndAccumulateConstantOffsets(dl, x, true);
+    auto *base = a->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, x, true);
     return !isa<UndefValue>(base) &&
-           base == b->stripAndAccumulateConstantOffsets(dl, y, true);
+           base == b->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, y, true);
   };
-  SetVector<Instruction *> kept;
+  SetVector<PtrToIntInst *> kept;
   bool escapes = false;
   for (Function &f : m) {
     // The values a converted pointer flows into, and the comparisons they
@@ -6455,8 +6454,8 @@ static void keepAddressCompares(Module &m, bool keep) {
     SetVector<User *> compares, rebuilt;
     SmallVector<Value *, 8> work;
     for (Instruction &i : instructions(f))
-      if (addressOperand(&i) && i.getType()->isIntegerTy())
-        work.push_back(&i);
+      if (auto *pi = dyn_cast<PtrToIntInst>(&i); pi && pi->getType()->isIntegerTy())
+        work.push_back(pi);
     while (!work.empty()) {
       Value *v = work.pop_back_val();
       if (!reached.insert(v).second)
@@ -6491,11 +6490,11 @@ static void keepAddressCompares(Module &m, bool keep) {
     };
     // Every reached node in a single-source, PHI-free walk has the same
     // source. Reuse it when another comparison shares part of the expression.
-    DenseMap<Value *, Instruction *> single;
+    DenseMap<Value *, PtrToIntInst *> single;
     for (User *u : compares) {
       work.assign(u->op_begin(), u->op_end());
       SmallPtrSet<Value *, 16> seen;
-      SetVector<Instruction *> from;
+      SetVector<PtrToIntInst *> from;
       bool phi = false;
       while (!work.empty()) {
         Value *v = work.pop_back_val();
@@ -6503,8 +6502,8 @@ static void keepAddressCompares(Module &m, bool keep) {
           continue;
         if (auto *source = single.lookup(v)) {
           from.insert(source);
-        } else if (addressOperand(v)) {
-          from.insert(cast<Instruction>(v));
+        } else if (auto *pi = dyn_cast<PtrToIntInst>(v)) {
+          from.insert(pi);
         } else {
           phi |= isa<PHINode>(v);
           append_range(work, cast<Instruction>(v)->operands());
@@ -6514,13 +6513,13 @@ static void keepAddressCompares(Module &m, bool keep) {
         for (Value *v : seen)
           single.try_emplace(v, from.front());
       if (from.size() > 1 || phi ||
-          (rebuilt.contains(u) && any_of(from, [&](Instruction *pi) {
+          (rebuilt.contains(u) && any_of(from, [&](PtrToIntInst *pi) {
              return mayFreeBetween(pi, cast<Instruction>(u));
            })))
         kept.insert(from.begin(), from.end());
     }
   }
-  for (Instruction *pi : kept) {
+  for (PtrToIntInst *pi : kept) {
     Type *ty = pi->getType();
     FunctionCallee k = m.getOrInsertFunction(
         ("__vereda_keep_address." + Twine(ty->getIntegerBitWidth())).str(), ty, ty);
@@ -6686,7 +6685,8 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       StringRef name = g->getName();
       bool verifier = name.starts_with("__VERIFIER_nondet_") ||
                       name == "__VERIFIER_assume" || name == "__VERIFIER_assert" ||
-                      name == "abort" || reportsError(name, c->arg_size());
+                      name == "__VERIFIER_error" || name == "reach_error" ||
+                      name == "abort" || isAssertFail(name, c->arg_size());
       bool intrinsic = g->isIntrinsic() && !name.starts_with("llvm.lifetime") &&
                        !name.starts_with("llvm.stack") && !name.starts_with("llvm.va") &&
                        name != "llvm.returnaddress" && name != "llvm.frameaddress";

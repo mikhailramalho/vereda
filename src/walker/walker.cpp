@@ -766,11 +766,11 @@ public:
       trace.clock = enc.fresh(Type::getInt64Ty(i.getContext()), "sc_clock");
     bool observation = threadObservation(i);
     pendingLocal = !observation;
-    if (const Value *source = ir::addressOperand(&i);
-        source && !numericArguments.contains(source)) {
+    if (auto *cast = dyn_cast<PtrToIntInst>(&i);
+        cast && !numericArguments.contains(cast->getPointerOperand())) {
       // Recovering a joined integer does not publish a pointer. Its
       // numeric address may coincide with an automatic object's storage.
-      Term pointer = enc.value(source);
+      Term pointer = enc.value(cast->getPointerOperand());
       Term check = guard;
       for (const auto &join : llvm::reverse(lifecycle)) {
         if (!join.observed || events.events[join.event].thread != trace.thread) continue;
@@ -778,7 +778,7 @@ public:
         // exact result provenance, even when byte-array reads obscure term
         // identity. Require one block and no intervening memory writer;
         // otherwise retain the symbolic publication audit.
-        auto *load = dyn_cast<LoadInst>(source);
+        auto *load = dyn_cast<LoadInst>(cast->getPointerOperand());
         if (load && load->getParent() == join.call->getParent() &&
             load->getPointerOperand()->stripPointerCasts() ==
                 join.call->getArgOperand(1)->stripPointerCasts() &&
@@ -2677,7 +2677,7 @@ public:
     if (name.starts_with("pthread_attr_"))
       return threadAttribute(c, name, guard, st);
     if (name == "pthread_create") {
-      if (c.arg_size() != 4 || !c.getArgOperand(3)->getType()->isPointerTy())
+      if (c.arg_size() != 4)
         throw Unsupported("invalid pthread_create signature");
       if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
         threadAttribute(c, name, guard, st);
@@ -5197,9 +5197,10 @@ private:
       // Two addresses compared for equality are two pointers so compared
       // (CIL writes every pointer compare so): count it as comparesObjects
       // would, for the object v's pointer is attributed to.
-      const Value *x = ir::addressOperand(v), *y = ir::addressOperand(other);
+      auto *x = dyn_cast<PtrToIntOperator>(v), *y = dyn_cast<PtrToIntOperator>(other);
       if (x && y && isa<ICmpInst>(u) && cast<ICmpInst>(u)->isEquality()) {
-        if (identified(x) && equalityObserves(x, y))
+        if (identified(x->getPointerOperand()) &&
+            equalityObserves(x->getPointerOperand(), y->getPointerOperand()))
           return false;
         continue;
       }
@@ -5224,9 +5225,9 @@ private:
         // An address itself in the last page: an integer made from it by
         // arithmetic may be in any page.
         if (!c || !(c->getValue().ult(memory::Memory::FirstPage) ||
-                    (ir::addressOperand(v) && pageConstant(c, pointerBits(u)))))
+                    (isa<PtrToIntOperator>(v) && pageConstant(c, pointerBits(u)))))
           return false;
-        if (usesLastPage && !ir::addressOperand(v))
+        if (usesLastPage && !isa<PtrToIntOperator>(v))
           *usesLastPage = true;
         continue;
       }
@@ -5244,7 +5245,7 @@ private:
       const Value *x = work.pop_back_val();
       if (!seen.insert(x).second)
         continue;
-      if (seen.size() > 64 || ir::addressOperand(x))
+      if (seen.size() > 64 || isa<PtrToIntOperator>(x))
         return true;
       if (isa<PHINode, SelectInst, CastInst, BinaryOperator>(x) ||
           (isa<ConstantExpr>(x) && Instruction::isBinaryOp(Operator::getOpcode(x))))
@@ -5262,7 +5263,7 @@ private:
   static bool pointerDifference(const User *u) {
     auto *sub = dyn_cast<BinaryOperator>(u);
     return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
-           ir::addressOperand(sub->getOperand(0)) && ir::addressOperand(sub->getOperand(1));
+           isa<PtrToIntOperator>(sub->getOperand(0)) && isa<PtrToIntOperator>(sub->getOperand(1));
   }
   bool unobservedAddress(const User *cast, bool *usesLastPage = nullptr) {
     SmallPtrSet<const Value *, 8> seen;
@@ -5272,8 +5273,8 @@ private:
   // masks clearing low bits.
   static const Value *addressRoot(const Value *v) {
     for (unsigned depth = 0; depth < 8; ++depth) {
-      if (const Value *p = ir::addressOperand(v))
-        return p;
+      if (auto *cast = dyn_cast<PtrToIntOperator>(v))
+        return cast->getPointerOperand();
       unsigned opcode = Operator::getOpcode(v);
       if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And)
         return nullptr;
@@ -5311,7 +5312,7 @@ private:
   // can wrap into the first page, so they still require last-page reservation.
   static bool rebuiltAddress(const Value *v, SmallPtrSetImpl<const Value *> &seen,
                              bool &offset) {
-    if (!seen.insert(v).second || ir::addressOperand(v))
+    if (!seen.insert(v).second || isa<PtrToIntOperator>(v))
       return true;
     if (auto *phi = dyn_cast<PHINode>(v))
       return all_of(phi->incoming_values(),
@@ -5425,7 +5426,7 @@ private:
             facts.lastPage |= dynamic;
           facts.intToPtr |= !lowConstant(ce, mem.pointerBits()) && dynamic;
         } else if (auto *ce = dyn_cast<ConstantExpr>(c);
-                   ce && ir::addressOperand(ce)) {
+                   ce && ce->getOpcode() == Instruction::PtrToInt) {
           bool addrArith = false;
           if (unobservedAddress(ce, &addrArith) && addrArith)
             facts.lastPage = true;
@@ -5458,10 +5459,10 @@ private:
           if (!rebuiltAddress(inst.getOperand(0), seen, offset))
             facts.intToPtr = facts.lastPage = true;
           facts.lastPage |= offset;
-        } else if (const Value *p = ir::addressOperand(&inst)) {
+        } else if (auto *cast = dyn_cast<PtrToIntInst>(&inst)) {
           bool addrArith = false;
-          if (!unobservedAddress(&inst, &addrArith)) {
-            if (!tracked(p))
+          if (!unobservedAddress(cast, &addrArith)) {
+            if (!tracked(cast->getPointerOperand()))
               facts.indirect = true;
           } else if (addrArith) {
             facts.lastPage = true;
@@ -5473,7 +5474,7 @@ private:
               facts.indirect = true;
           } else {
             for (unsigned i : {0u, 1u})
-              if (ir::addressOperand(cmp->getOperand(i)))
+              if (isa<PtrToIntOperator>(cmp->getOperand(i)))
                 if (auto *ci = dyn_cast<ConstantInt>(cmp->getOperand(i ^ 1)); ci && lastPageInt(ci))
                   facts.lastPage = true;
           }
@@ -5549,22 +5550,25 @@ private:
       Action captured(const Use *u, UseCaptureInfo) override {
         const User *user = u->getUser();
         if (auto *inst = dyn_cast<Instruction>(user);
-            inst && isModel(*inst->getFunction()) &&
-            (ir::addressOperand(inst) || isa<ICmpInst>(inst)))
+            inst && isModel(*inst->getFunction()) && isa<PtrToIntInst, ICmpInst>(inst))
           return Continue;
         if (forward(*u))
           return ContinueIgnoringReturn;
-        if (ir::addressOperand(user)) {
-          found = !walk.unobservedAddress(user);
-          return found ? Stop : Continue;
-        }
-        if (isa<ConstantExpr>(user)) {
+        if (auto *ce = dyn_cast<ConstantExpr>(user)) {
+          if (ce->getOpcode() == Instruction::PtrToInt) {
+            found = !walk.unobservedAddress(ce);
+            return found ? Stop : Continue;
+          }
           escaped = true;
           return Continue;
         }
         // A volatile access through the pointer keeps its address.
         if (isa<LoadInst>(user) || (isa<StoreInst>(user) && u->getOperandNo() == 1))
           return Continue;
+        if (auto *cast = dyn_cast<PtrToIntInst>(user)) {
+          found = !walk.unobservedAddress(cast);
+          return found ? Stop : Continue;
+        }
         if (auto *cmp = dyn_cast<ICmpInst>(user)) {
           found = walk.comparesObjects(cmp);
           return found ? Stop : Continue;
@@ -5807,17 +5811,21 @@ private:
   }
 
   static bool integerDifference(const User *u) {
-    if (!isa<Instruction>(u) || !ir::addressOperand(u))
+    auto *cast = dyn_cast<PtrToIntInst>(u);
+    if (!cast)
       return false;
-    for (const User *use : u->users()) {
+    for (const User *use : cast->users()) {
       auto *sub = dyn_cast<BinaryOperator>(use);
-      const Value *a = sub ? ir::addressOperand(sub->getOperand(0)) : nullptr;
-      const Value *b = sub ? ir::addressOperand(sub->getOperand(1)) : nullptr;
-      if (!a || !b || sub->getOpcode() != Instruction::Sub || !integerOnly(sub))
+      if (!sub || sub->getOpcode() != Instruction::Sub ||
+          !isa<PtrToIntInst>(sub->getOperand(0)) ||
+          !isa<PtrToIntInst>(sub->getOperand(1)) ||
+          !integerOnly(sub))
         return false;
       SmallPtrSet<const Function *, 8> active;
-      const Value *left = differenceObject(a, active);
-      const Value *right = differenceObject(b, active);
+      const Value *left = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(0))->getPointerOperand(), active);
+      const Value *right = differenceObject(
+          llvm::cast<PtrToIntInst>(sub->getOperand(1))->getPointerOperand(), active);
       // An integer difference between objects reveals their relative addresses,
       // even when only an assume or branch observes it. Either address can then
       // be rebuilt from the other and an independently constrained integer.
@@ -8840,12 +8848,27 @@ private:
     if (opts.inductionHeader && !start &&
         (exactNest || (!checkingInduction && !innerInvocation(l)))) {
       uint64_t work = 0;
-      if (uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work)) {
+      uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work);
+      // The base case ran this loop and its children to their ends from
+      // the same exact prefix. It passes its bound only for a count SCEV
+      // knows, so the larger of the two serves here.
+      uint64_t finished = finishedNest;
+      if (opts.finishedBounds)
+        if (auto it = opts.finishedBounds->find(header); it != opts.finishedBounds->end())
+          finished = it->second;
+      if (!limit && finished) {
+        limit = finished;
+        if (auto *n = dyn_cast<SCEVConstant>(loopsFor(fi, *header->getParent())
+                                                 .scev().getConstantMaxBackedgeTakenCount(l)))
+          limit = std::max(limit, n->getAPInt().getLimitedValue());
+      }
+      if (limit) {
         if (selected) {
           checkingInduction = true;
           assumingIteration = false;
         }
         bool outer = std::exchange(exactNest, true);
+        uint64_t outerFinished = std::exchange(finishedNest, finished);
         size_t depth = callStack.size();
         for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
           checkInductionStorage(frame, l);
@@ -8857,6 +8880,7 @@ private:
           drive(frame, l, depth);
         }
         exactNest = outer;
+        finishedNest = outerFinished;
         return;
       }
     }
@@ -11824,7 +11848,7 @@ private:
             auto base = displacement(g->getPointerOperand());
             if (base && g->accumulateConstantOffset(header->getModule()->getDataLayout(), delta))
               return *base + delta;
-          } else if (ir::addressOperand(op) ||
+          } else if (op->getOpcode() == Instruction::PtrToInt ||
                      op->getOpcode() == Instruction::IntToPtr ||
                      op->getOpcode() == Instruction::BitCast) {
             const Value *src = op->getOperand(0);
@@ -12470,14 +12494,14 @@ private:
   }
 
   // The function bb calls when all it does is end the program by calling
-  // one of ir::endsProcess; empty otherwise.
+  // abort, exit or _Exit; empty otherwise.
   static StringRef endCall(const BasicBlock &bb) {
     if (bb.size() != 2 || !isa<UnreachableInst>(bb.back()))
       return {};
     const auto *c = dyn_cast<CallInst>(&bb.front());
     const Function *f = c ? ir::calledFunction(*c) : nullptr;
     if (!f || !f->isDeclaration() ||
-        !ir::endsProcess(f->getName()))
+        !llvm::is_contained({"abort", "exit", "_Exit", "_exit", "quick_exit"}, f->getName()))
       return {};
     return f->getName();
   }
@@ -13538,7 +13562,7 @@ private:
     }
     if (threads || opts.sequentialThreadPrefix || !scalarHistoryProperty())
       return false;
-    if (ir::addressOperand(&inst))
+    if (isa<PtrToIntInst, PtrToAddrInst>(inst))
       return true;
     // Ordered comparisons use addresses. Equality involving history is
     // abstracted independently after encoding, since tags merge generations.
@@ -14621,7 +14645,7 @@ private:
           }
         }
       }
-      if (ir::endsProcess(name)) {
+      if (is_contained<StringRef>({"exit", "_Exit", "_exit", "quick_exit", "abort"}, name)) {
         bool normal = name != "abort";
         processExit(guard, st, normal);
         if (normal && tracksLeaks() &&
@@ -14676,12 +14700,12 @@ private:
                                    "__vereda_excluded_process_operation"}, name))
         throw Unsupported("unsupported threaded call " + name.str());
       if (callee->isDeclaration() && !callee->isIntrinsic() &&
-          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held"}, name) &&
-          !ir::isSanitizerReport(name) &&
+          !is_contained<StringRef>({"malloc", "calloc", "__vereda_library_held", "__ubsan_handle_divrem_overflow_abort",
+                                   "__ubsan_handle_nonnull_arg"}, name) &&
           !(name.starts_with("__VERIFIER_nondet_") && c.arg_size() == 0) &&
           !name.starts_with("__vereda_check_") &&
-          !ir::reportsError(name, c.arg_size()) &&
-          !is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume",
+          !is_contained<StringRef>({"reach_error", "__assert_fail", "__assert_rtn", "abort",
+                                    "__VERIFIER_error", "__VERIFIER_assert", "__VERIFIER_assume",
                                     "__vereda_uninitialised"}, name))
         throw Unsupported("unmodelled threaded call " + name.str());
       if (!callee->isDeclaration() && callee->getMetadata("vereda.linked.model") &&
@@ -15380,7 +15404,7 @@ private:
     // returns, not the end of the run.
     if (name == "reach_error" && opts.property == Property::Termination)
       return guard;
-    if (ir::reportsError(name, c.arg_size())) {
+    if (isAssertFail(name, c.arg_size()) || name == "reach_error" || name == "__VERIFIER_error") {
       if (opts.assertions && counts(false))
         assertion(c, guard, name.str(), "");
       // A failed assert ends the program, which valid-memcleanup checks as
@@ -15478,7 +15502,7 @@ private:
     }
     // abort ends the program too, and valid-memcleanup checks it as SV-COMP
     // and ESBMC do.
-    if (ir::endsProcess(name)) {
+    if (is_contained<StringRef>({"abort", "exit", "_Exit", "_exit", "quick_exit"}, name)) {
       leaks(frame, c, guard, st, name == "abort");
       return t.boolean(false);
     }
@@ -19651,6 +19675,7 @@ private:
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
   bool exactNest = false;
+  uint64_t finishedNest = 0; // the base bound of the enclosing finished loop
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;

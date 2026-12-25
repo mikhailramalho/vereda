@@ -12,17 +12,6 @@
 
 namespace vereda::ir {
 
-// The pointer whose address v is: the operand of a ptrtoint or of a
-// ptrtoaddr, as an instruction or a constant. Both give the same number, and
-// only a ptrtoint exposes the pointer's provenance. A caller asking about the
-// provenance needs LLVM's capture information instead.
-inline llvm::Value *addressOperand(const llvm::Value *v) {
-  unsigned opcode = llvm::Operator::getOpcode(v);
-  return opcode == llvm::Instruction::PtrToInt || opcode == llvm::Instruction::PtrToAddr
-             ? llvm::cast<llvm::User>(v)->getOperand(0)
-             : nullptr;
-}
-
 // Integers computed from a pointer, whatever the arithmetic between: the
 // leak check tests the address an integer in memory holds, so a value that
 // is no address after all only costs that test. A load is not followed from
@@ -32,8 +21,9 @@ public:
   explicit AddressIntegers(const llvm::Module &m) {
     for (const llvm::Function &f : m)
       for (const llvm::Instruction &i : llvm::instructions(f))
-        if (const llvm::Value *p = addressOperand(&i);
-            p && !llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(llvm::getUnderlyingObject(p)))
+        if (llvm::isa<llvm::PtrToIntInst, llvm::PtrToAddrInst>(i) &&
+            !llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(
+                llvm::getUnderlyingObject(i.getOperand(0))))
           add(&i);
   }
 
@@ -139,10 +129,10 @@ private:
       return false;
     const llvm::Value *object[2];
     for (auto [n, v] : llvm::enumerate(i.operands())) {
-      const llvm::Value *p = addressOperand(v);
-      if (!p)
+      auto *c = llvm::dyn_cast<llvm::CastInst>(v);
+      if (!llvm::isa_and_nonnull<llvm::PtrToIntInst, llvm::PtrToAddrInst>(c))
         return false;
-      object[n] = llvm::getUnderlyingObject(p, 0);
+      object[n] = llvm::getUnderlyingObject(c->getOperand(0), 0);
     }
     return object[0] == object[1];
   }

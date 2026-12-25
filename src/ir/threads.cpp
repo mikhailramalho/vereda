@@ -109,7 +109,8 @@ bool eraseTotalSynchronization(Function &f) {
       calls.push_back(c);
     } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&
                   c->arg_empty() && c->getType()->isIntegerTy()) ||
-                 n == "__VERIFIER_assume" || endsProcess(n) || reportsError(n, c->arg_size()) ||
+                 is_contained<StringRef>({"__VERIFIER_assume", "reach_error", "__VERIFIER_error",
+                     "__assert_fail", "__assert_rtn", "abort", "exit", "_Exit", "_exit", "quick_exit"}, n) ||
                  (callee->isIntrinsic() && !n.starts_with("llvm.mem") &&
                   !n.starts_with("llvm.sideeffect")))) {
       return false;

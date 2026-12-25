@@ -220,6 +220,9 @@ struct Options {
   bool simplePath = false;
   // Select a loop for a sequential-loop step; null keeps the single-loop mode.
   const llvm::BasicBlock *inductionHeader = nullptr;
+  // Loops the base case finished at every invocation, each with the bound
+  // that finished it. A sequential step unrolls them within that bound.
+  const std::map<const llvm::BasicBlock *, unsigned> *finishedBounds = nullptr;
   // Select a sequential invocation by its calls, innermost first.
   std::vector<const llvm::CallBase *> inductionPath;
   // Inner loops whose reachable checked cut requested a transition instead.

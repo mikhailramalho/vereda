@@ -2,6 +2,7 @@
 #include "ir/callee.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
+#include "util/assert.h"
 
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -43,7 +44,8 @@ static bool isErrorCall(const Instruction *inst) {
   const Function *f = callee(inst);
   StringRef name = f ? f->getName() : "";
   const auto *call = dyn_cast_or_null<CallBase>(inst);
-  return name == "__vereda_error_label" || (call && ir::reportsError(name, call->arg_size()));
+  return name == "reach_error" || name == "__VERIFIER_error" || name == "__vereda_error_label" ||
+         (call && isAssertFail(name, call->arg_size()));
 }
 
 // Inspect each callee once for effects that cannot be replayed by the
@@ -129,7 +131,7 @@ bool Loops::callOk(const CallBase &c, unsigned depth, Body &body) {
     return true;
   }
   // The abort after a violation, which already ended the path.
-  if (ir::endsProcess(name)) {
+  if (name == "abort" || name == "exit" || name == "_Exit") {
     if (!isErrorCall(c.getPrevNode()))
       return false;
     const Function *pf = callee(c.getPrevNode());
