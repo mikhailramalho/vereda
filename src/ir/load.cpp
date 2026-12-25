@@ -27,6 +27,7 @@
 #include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
 #include <llvm/Analysis/LazyValueInfo.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/Loads.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
@@ -6364,6 +6365,33 @@ static void keepNullChoices(Module &m, const StringSet<> &models) {
 // InstCombine, which cannot see through memory, calls or returns; keeping
 // every conversion made IR-built pointer tables
 // (mem_roundtrip_table_safe.c) look each address up.
+//
+// InstCombine also gives an integer read right after a pointer was stored
+// there that pointer, converted. That is done first, so that a comparison of
+// two such reads is kept too.
+static void convertForwardedPointers(Module &m) {
+  PassAnalyses analyses;
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    BatchAAResults aa(analyses.functions.getResult<AAManager>(f));
+    SmallVector<std::pair<LoadInst *, Value *>, 4> forwarded;
+    for (Instruction &i : instructions(f))
+      if (auto *load = dyn_cast<LoadInst>(&i); load && load->isSimple() &&
+          load->getType()->isIntegerTy(m.getDataLayout().getPointerSizeInBits())) {
+        bool sameLoad = false;
+        Value *v = FindAvailableLoadedValue(load, aa, &sameLoad);
+        if (v && !sameLoad && v->getType()->isPointerTy())
+          forwarded.emplace_back(load, v);
+      }
+    for (auto [load, v] : forwarded) {
+      IRBuilder<> b(load);
+      load->replaceAllUsesWith(b.CreatePtrToInt(v, load->getType()));
+      load->eraseFromParent();
+    }
+  }
+}
+
 static void keepAddressCompares(Module &m, bool keep) {
   if (!keep) {
     for (Function &f : make_early_inc_range(m))
@@ -6377,6 +6405,7 @@ static void keepAddressCompares(Module &m, bool keep) {
       }
     return;
   }
+  convertForwardedPointers(m);
   // A check, or UBSan's report of one, reads the value only to decide or
   // print the property; the program never sees what it read.
   auto reportsOnly = [](User *u) {
