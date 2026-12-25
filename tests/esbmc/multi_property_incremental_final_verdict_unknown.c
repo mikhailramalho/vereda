@@ -12,10 +12,8 @@ int main()
   }
 }
 // Imported from ESBMC regression/esbmc/multi_property_incremental_final_verdict_unknown
-// RUN: --incremental-bmc --multi-property --max-k-step 6
-// EXPECT: ^Unable to prove or falsify the program, giving up\.$
-// EXPECT: ^VERIFICATION UNKNOWN$
-// EXPECT: \A(?![\s\S]*VERIFICATION FAILED)[\s\S]*\Z
-// Vereda: unmet EXPECT: ^Unable to prove or falsify the program, giving up\.$
-// MODE: FUTURE
-// Vereda: verdict UNKNOWN
+// Exercise bound exhaustion without the exact periodic summary.
+// RUN: --incremental-bmc --multi-property --max-k-step 6 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 6$
+// EXPECT-NOT: VERIFICATION FAILED
+// EXPECT-NOT: VERIFICATION SUCCESSFUL
