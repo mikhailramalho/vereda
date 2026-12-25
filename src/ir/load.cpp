@@ -7454,6 +7454,13 @@ static Error linkModels(Module &m, StringRef dir, bool divByZeroCheck, bool coun
     for (StringRef name : {"memcpy", "memmove", "memset"})
       if (Function *model = models->getFunction(name))
         model->deleteBody();
+  // The walker keeps the keys of a program with threads, or whose main ends by
+  // pthread_exit, which runs their destructors.
+  if (needsThreadModel(m))
+    for (StringRef name : {"pthread_key_create", "pthread_key_delete", "pthread_getspecific",
+                           "pthread_setspecific"})
+      if (Function *model = models->getFunction(name))
+        model->deleteBody();
   // An intrinsic still has LLVM transfer semantics when the program
   // supplies its own C function. Give just these calls a separate model.
   // Port wrappers in the input can likewise define insb and friends.
