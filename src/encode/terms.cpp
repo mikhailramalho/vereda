@@ -1914,6 +1914,7 @@ struct Terms::Polynomials {
   // The pointwise array rewrite reconstructs a univariate expression.
   // Guarded comparison proofs may use any number of distinct atoms.
   Ref guard, variable;
+  bool transition = false;
   llvm::DenseMap<const void *, Polynomial> done;
 
   Polynomials(Terms &t, unsigned w, Ref guard = {}) : t(t), w(w), guard(guard) {}
@@ -2023,7 +2024,7 @@ struct Terms::Polynomials {
       const Node *n = t.node(x);
       std::optional<Node> scale;
       Ref left, right;
-      if (n && (kind == Walk::Product || kind == Walk::Frame ||
+      if (n && (transition || kind == Walk::Product || kind == Walk::Frame ||
                 !t.polynomialVariables.count(x.id()))) {
         if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
           left = n->a;
@@ -2051,7 +2052,16 @@ struct Terms::Polynomials {
               n = &scale.emplace(Op::Mul, left, right);
             }
           }
-        } else if (kind == Walk::Collect && guard && n->op == Op::SExt)
+        } else if (transition && n->op == Op::Extract && !n->y) {
+          // Reduction to the result ring commutes with arithmetic, including
+          // wrapping operations evaluated in a wider ring. Never drop high
+          // slices or cross a wrap below the width being compared.
+          left = n->a;
+        } else if (transition && (n->op == Op::ZExt || n->op == Op::SExt) && n->a.width() >= w)
+          left = n->a;
+        else if (transition && n->op == Op::Concat && n->b.width() >= w)
+          left = n->b;
+        else if (kind == Walk::Collect && guard && n->op == Op::SExt && x.width() == w)
           left = lifted(x);
       }
       if (left && !seen(left)) {
@@ -2096,10 +2106,10 @@ struct Terms::Polynomials {
 
   std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
     auto emit = [&](Ref x, const Node *n, Ref left, Ref right) {
-      if (!x.isBV() || x.width() != w)
+      if (!x.isBV() || (transition ? x.width() < w : x.width() != w))
         return false;
       if (const APInt *c = t.constant(x)) {
-        accumulate(done[x.id()], {}, *c);
+        accumulate(done[x.id()], {}, c->trunc(w));
       } else if (right) {
         const auto &p = done.find(left.id())->second;
         const auto &q = done.find(right.id())->second;
@@ -2208,6 +2218,18 @@ struct Terms::Polynomials {
     return same || opposite;
   }
 };
+
+bool Terms::transitionEquality(Ref guard, Ref left, Ref right) {
+  if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return false;
+  if (left == right)
+    return true;
+  auto eq = Polynomials::equation(*this, left, right);
+  Polynomials polys(*this, eq.bits, guard);
+  polys.transition = true;
+  auto goal = polys.collect(eq.left, eq.right, Op::Sub);
+  return goal && goal->empty();
+}
 
 bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
   if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())

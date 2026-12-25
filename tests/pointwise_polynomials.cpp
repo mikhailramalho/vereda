@@ -20,6 +20,21 @@ int main() {
     Term shifted = t.sub(x, k(1));
     assert(t.mul(shifted, shifted) != expanded);
     assert(t.pointwisePolynomial(t.mul(shifted, shifted)) == expanded);
+    // A PHI is opaque for pointwise reconstruction but its definition
+    // remains an exact identity when proving a loop transition.
+    t.polynomialVariable(shifted);
+    auto agrees = [&](Term a, Term b) { return t.transitionEquality(t.boolean(true), a, b); };
+    assert(agrees(t.mul(shifted, shifted), expanded));
+    assert(agrees(t.add(shifted, shifted), t.sub(t.add(x, x), k(2))));
+    assert(!agrees(t.add(shifted, shifted), t.sub(t.add(x, x), k(1))));
+    // Extracting low bits commutes with multiplication regardless of wrap.
+    Term wide = t.zext(x, 1);
+    Term previous = t.sub(wide, t.bv(1, w + 1));
+    Term product = t.mul(previous, previous);
+    assert(agrees(t.extract(product, w - 1, 0), expanded));
+    assert(!agrees(t.extract(product, w, 1), expanded));
+    // At x == 0 the subtraction below wraps before the zero extension.
+    assert(!agrees(t.zext(shifted, 1), previous));
     // Full-width inputs include negative values and wrapping coefficients.
     for (uint64_t a : {0ull, 1ull, 2ull, 7ull, ~0ull}) {
       Term left = t.add(x, k(a)), right = t.sub(x, k(a));
