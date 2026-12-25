@@ -379,7 +379,192 @@ static void checkConstantInteger() {
   assert(!pt.escaped(module->getNamedGlobal("unused")));
 }
 
+// What the graph does not follow must escape: a pointer that reaches
+// unknown code or an unknown value may only point to escaped objects.
+static void checkGaps() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @kept = internal global i32 0
+    @result = internal global i32 0
+    @joined = internal global i32 0
+    @left = internal global i32 0
+    @late = internal global i32 0
+    @lateSlot = internal global ptr null
+    @spawner = internal global ptr @spawn
+    @asInt = internal global i32 0
+    @retyped = internal global i32 0
+    @bundled = internal global i32 0
+    @intResult = internal global i32 0
+    @inStruct = internal global i32 0
+    @inVector = internal global i32 0
+    @inConstant = internal global i32 0
+    @aliased = internal global i32 0
+    @alias = internal alias i32, ptr @aliased
+    @swapped = internal global i32 0
+    @swapSlot = internal global ptr @swapped
+    declare void @opaque(ptr)
+    declare void @pthread_exit(ptr)
+    declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+    declare i32 @pthread_join(i64, ptr)
+    define internal ptr @giver() {
+      ret ptr @result
+    }
+    define internal ptr @joiner(ptr %a) {
+      ret ptr @joined
+    }
+    define internal ptr @leaver(ptr %a) {
+      call void @pthread_exit(ptr @left)
+      unreachable
+    }
+    define internal ptr @lateWorker(ptr %a) {
+      store ptr @late, ptr %a
+      ret ptr null
+    }
+    define internal void @spawn(ptr %start) {
+      %tid = alloca i64
+      call i32 @pthread_create(ptr %tid, ptr null, ptr %start, ptr @lateSlot)
+      ret void
+    }
+    define internal ptr @numbered(ptr %a) {
+      store i32 1, ptr %a
+      ret ptr null
+    }
+    define internal void @takesInt(i64 %x) {
+      ret void
+    }
+    define internal void @takesPtr(ptr %p) {
+      store i32 1, ptr %p
+      ret void
+    }
+    define internal void @direct() {
+      ret void
+    }
+    define internal ptr @givesInt() {
+      ret ptr @intResult
+    }
+    define internal void @takesStruct({ ptr, i64 } %s) {
+      ret void
+    }
+    define void @main(i64 %n) {
+      %tid = alloca i64
+      store i32 1, ptr @kept
+      call void @opaque(ptr @giver)
+      call i32 @pthread_create(ptr %tid, ptr null, ptr @joiner, ptr null)
+      call i32 @pthread_create(ptr %tid, ptr null, ptr @leaver, ptr null)
+      %result = alloca ptr
+      call i32 @pthread_join(i64 0, ptr %result)
+      %spawn = load ptr, ptr @spawner
+      call void %spawn(ptr @lateWorker)
+      call i32 (ptr, ptr, ptr, i64) @pthread_create(ptr %tid, ptr null, ptr @numbered, i64 %n)
+      call void (ptr) @takesInt(ptr @asInt)
+      %far = addrspacecast ptr @retyped to ptr addrspace(1)
+      call void (ptr addrspace(1)) @takesPtr(ptr addrspace(1) %far)
+      call void @direct() [ "deopt"(ptr @bundled) ]
+      %word = call i64 () @givesInt()
+      %struct = insertvalue { ptr, i64 } poison, ptr @inStruct, 0
+      %vector = insertelement <2 x ptr> poison, ptr @inVector, i32 0
+      call void @takesStruct({ ptr, i64 } { ptr @inConstant, i64 0 })
+      store i32 1, ptr @alias
+      %old = cmpxchg ptr @swapSlot, ptr null, ptr null seq_cst seq_cst
+      ret void
+    }
+  )",
+                                    error, context);
+  assert(module);
+  PointsTo pt(*module->getFunction("main"));
+  assert(pt.valid());
+  auto escaped = [&](const char *name) { return pt.escaped(module->getNamedGlobal(name)); };
+  assert(!escaped("kept"));
+  // The result of a function unknown code may call, and what a thread
+  // returns or leaves with pthread_exit for a pthread_join that asks for it.
+  assert(escaped("result"));
+  assert(escaped("joined"));
+  assert(escaped("left"));
+  // A start routine already known when its pthread_create is scanned still
+  // gets the argument, and one given a number has an unknown argument.
+  assert(is_contained(pt.stored(module->getNamedGlobal("lateSlot")).objects,
+                      module->getNamedGlobal("late")));
+  assert(!pt.targets(module->getFunction("numbered")->getArg(0)).complete);
+  // Arguments and results that change type between the call and the callee.
+  assert(escaped("asInt"));
+  assert(escaped("retyped"));
+  assert(!pt.targets(module->getFunction("takesPtr")->getArg(0)).complete);
+  assert(escaped("intResult"));
+  assert(escaped("bundled"));
+  // Pointers inside aggregates, vectors and constants no rule follows.
+  assert(escaped("inStruct"));
+  assert(escaped("inVector"));
+  assert(escaped("inConstant"));
+  assert(escaped("aliased"));
+  // The old value a cmpxchg returns was read from its address.
+  assert(escaped("swapped"));
+}
+
+// Wiring a call through a pointer can add targets to that same pointer
+// while its targets are being read: @each, found only once its callers'
+// targets are known, passes its second parameter on to its first.
+static void checkCalleeGrowth() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"(
+    @table = internal global ptr @each
+    define internal void @a0(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a1(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a2(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a3(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a4(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a5(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a6(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @a7(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @more(ptr %p, ptr %q) {
+      ret void
+    }
+    define internal void @each(ptr %p, ptr %q) {
+      call void %p(ptr %q, ptr %q)
+      ret void
+    }
+    define void @main() {
+      %each = load ptr, ptr @table
+      call void %each(ptr @each, ptr @more)
+      call void %each(ptr @a0, ptr @more)
+      call void %each(ptr @a1, ptr @more)
+      call void %each(ptr @a2, ptr @more)
+      call void %each(ptr @a3, ptr @more)
+      call void %each(ptr @a4, ptr @more)
+      call void %each(ptr @a5, ptr @more)
+      call void %each(ptr @a6, ptr @more)
+      call void %each(ptr @a7, ptr @more)
+      ret void
+    }
+  )",
+                                    error, context);
+  assert(module);
+  PointsTo pt(*module->getFunction("main"));
+  assert(pt.valid());
+  auto targets = pt.targets(module->getFunction("each")->getArg(0));
+  assert(targets.complete && targets.objects.size() == 10);
+}
+
 int main() {
+  checkCalleeGrowth();
+  checkGaps();
   checkWideRace();
   checkObjectLimit(511);
   checkObjectLimit(512);

@@ -33,7 +33,7 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
            "pthread_cond_timedwait", "pthread_cond_signal",
            "pthread_cond_broadcast", "pthread_cond_init",
            "pthread_cond_destroy", "pthread_barrier_init",
-           "pthread_barrier_wait", "pthread_barrier_destroy", "pthread_exit",
+           "pthread_barrier_wait", "pthread_barrier_destroy",
            "__VERIFIER_atomic_begin", "__VERIFIER_atomic_end",
            "__VERIFIER_assert", "__VERIFIER_assume", "abort", "__assert_fail",
            "exit", "_exit", "sleep", "usleep", "sched_yield"},
@@ -101,7 +101,7 @@ struct PointsTo::Graph {
   SmallVector<unsigned, 16> pendingUnknownOffset;
   SmallVector<unsigned, 16> pendingEscape;
   SmallVector<unsigned, 16> storedPtrNodes;
-  unsigned escapedCell = 0;
+  unsigned escapedCell = 0, threadResults = 0;
   bool hasIntToPtr = false;
   bool exhausted = false;
   unsigned changes = 0;
@@ -317,6 +317,9 @@ struct PointsTo::Graph {
       for (const Argument &arg : callback->args())
         if (arg.getType()->isPointerTy())
           markUnknown(value(&arg));
+      // Its caller may be outside code, or a call through an unknown pointer.
+      if (callback->getReturnType()->isPointerTy())
+        escapeNode(result(callback));
     }
     collapseObject(obj);
     addObj(escapedCell, obj);
@@ -374,9 +377,15 @@ struct PointsTo::Graph {
           escapeNode(value(call.getArgOperand(i)));
     }
     for (const Argument &arg : callee->args()) {
+      const Value *actual = ir::calledArgument(call, arg);
+      // A pointer taken as a number, or as a pointer of another type,
+      // leaves the graph.
+      if (!actual && arg.getArgNo() < call.arg_size() &&
+          call.getArgOperand(arg.getArgNo())->getType()->isPointerTy())
+        escapeNode(value(call.getArgOperand(arg.getArgNo())));
       if (!arg.getType()->isPointerTy())
         continue;
-      if (const Value *actual = ir::calledArgument(call, arg))
+      if (actual)
         copy(value(actual), value(&arg));
       else
         markUnknown(value(&arg));
@@ -386,7 +395,25 @@ struct PointsTo::Graph {
         copy(result(callee), value(&call));
       else
         markUnknown(value(&call));
+    } else if (!call.getType()->isVoidTy() && callee->getReturnType()->isPointerTy()) {
+      escapeNode(result(callee)); // as the argument above
     }
+  }
+
+  // A pthread_join that asks for the result reads it as an unknown pointer,
+  // which may only point to what has escaped.
+  void startThread(const Function *worker, unsigned argNode) {
+    if (worker->isDeclaration()) {
+      escapeNode(argNode);
+      return;
+    }
+    functions.insert(worker);
+    if (worker->arg_size() >= 1 && worker->getArg(0)->getType()->isPointerTy())
+      copy(argNode, value(worker->getArg(0)));
+    else
+      escapeNode(argNode);
+    if (worker->getReturnType()->isPointerTy())
+      copy(result(worker), threadResults);
   }
 
   void handleOpaqueCall(const CallBase &call) {
@@ -458,24 +485,27 @@ struct PointsTo::Graph {
       const Value *start = call.getArgOperand(2);
       const Value *arg = call.getArgOperand(3);
       unsigned argNode = arg->getType()->isPointerTy() ? value(arg) : make();
+      if (!arg->getType()->isPointerTy())
+        markUnknown(argNode);
       if (auto *worker = dyn_cast<Function>(start->stripPointerCasts())) {
-        if (!worker->isDeclaration()) {
-          functions.insert(worker);
-          if (worker->arg_size() >= 1 && worker->getArg(0)->getType()->isPointerTy())
-            copy(argNode, value(worker->getArg(0)));
-        } else {
-          escapeNode(argNode);
-        }
+        startThread(worker, argNode);
       } else {
         unsigned startNode = value(start);
         nodes[startNode].threadStarts.emplace_back(&call, argNode);
         if (nodes[startNode].unknown)
           escapeNode(argNode);
+        SmallVector<const Value *, 4> known(nodes[startNode].objects.begin(),
+                                            nodes[startNode].objects.end());
+        for (const Value *obj : known)
+          if (auto *worker = dyn_cast<Function>(obj))
+            startThread(worker, argNode);
       }
       return;
     }
     if (name == "pthread_join" && call.arg_size() >= 2) {
       const Value *retSlot = call.getArgOperand(1);
+      if (!isa<ConstantPointerNull>(retSlot))
+        escapeNode(threadResults);
       if (retSlot->getType()->isPointerTy() && !isa<ConstantPointerNull>(retSlot)) {
         // Any thread return value may be written into *retSlot.
         unsigned slotNode = value(retSlot);
@@ -486,6 +516,13 @@ struct PointsTo::Graph {
         if (nodes[slotNode].unknown)
           escapeNode(unknownVal);
       }
+      return;
+    }
+    if (name == "pthread_exit") {
+      // Its argument is the thread's result, as in startThread.
+      for (const Value *arg : call.args())
+        if (arg->getType()->isPointerTy())
+          copy(value(arg), threadResults);
       return;
     }
     if (isKnownNoPointerStore(call, name))
@@ -502,6 +539,8 @@ struct PointsTo::Graph {
       Type *ty = cur->getType();
       if (ty->isPointerTy()) {
         unsigned src = value(cur);
+        if (!owner)
+          escapeNode(src); // inside an operand that is no pointer
         if (owner) {
           copy(src, cell(owner));
           if (off) {
@@ -647,6 +686,15 @@ struct PointsTo::Graph {
     }
     if (isa<Argument, CallBase>(v))
       return;
+    // A constant of a kind not followed (an alias, an ifunc, ...) may name
+    // what its operands do.
+    if (auto *c = dyn_cast<Constant>(v))
+      for (const Value *op : c->operands()) {
+        if (op->getType()->isPointerTy())
+          escapeNode(value(op));
+        else
+          scanConstant(cast<Constant>(op), nullptr);
+      }
     // Any other pointer-producing instruction (e.g., extractvalue from aggregate
     // load) conservatively yields unknown.
     markUnknown(dst);
@@ -784,9 +832,11 @@ struct PointsTo::Graph {
           invalidateBytes(value(rmw->getPointerOperand()), sz);
         }
       } else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-        if (cx->getNewValOperand()->getType()->isPointerTy())
+        if (cx->getNewValOperand()->getType()->isPointerTy()) {
+          // The old value comes back inside a struct, where nothing follows it.
+          readBytes(cx->getPointerOperand());
           wireStore(value(cx->getPointerOperand()), value(cx->getNewValOperand()));
-        else {
+        } else {
           uint64_t sz = fixedStoreSize(cx->getNewValOperand()->getType());
           readBytes(cx->getPointerOperand(), sz);
           invalidateBytes(value(cx->getPointerOperand()), sz);
@@ -795,6 +845,11 @@ struct PointsTo::Graph {
         if (f->getReturnType()->isPointerTy())
           copy(value(ret->getReturnValue()), result(f));
       } else if (auto *call = dyn_cast<CallBase>(&inst)) {
+        // No callee is known to leave an operand bundle's pointers alone.
+        if (!isa<AssumeInst>(call))
+          for (const Use &use : call->operands())
+            if (call->isBundleOperand(&use) && use->getType()->isPointerTy())
+              escapeNode(value(use));
         if (call->isInlineAsm()) {
           handleOpaqueCall(*call);
           continue;
@@ -806,10 +861,21 @@ struct PointsTo::Graph {
           nodes[calleeNode].indirectCalls.push_back(call);
           if (nodes[calleeNode].unknown)
             handleOpaqueCall(*call);
-          for (const Value *obj : nodes[calleeNode].objects)
+          SmallVector<const Value *, 4> known(nodes[calleeNode].objects.begin(),
+                                              nodes[calleeNode].objects.end());
+          for (const Value *obj : known)
             if (auto *fn = dyn_cast<Function>(obj))
               wireDirectCall(*call, fn);
         }
+      } else if (!isa<ICmpInst>(inst) &&
+                 !(inst.getType()->isPointerTy() &&
+                   isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, FreezeInst, PHINode,
+                       SelectInst>(inst))) {
+        // Nothing follows a pointer put in an aggregate or a vector, or
+        // through any other instruction: what reads it back is unknown.
+        for (const Value *op : inst.operands())
+          if (op->getType()->isPointerTy())
+            escapeNode(value(op));
       }
     }
   }
@@ -838,6 +904,14 @@ struct PointsTo::Graph {
         ptrSize(dl.getPointerSize()) {
     escapedCell = make();
     markUnknown(escapedCell);
+    threadResults = make();
+    // A pthread_join that is not called by name may ask for any result.
+    if (const Function *join = entry.getParent()->getFunction("pthread_join"))
+      if (any_of(join->uses(), [](const Use &use) {
+            auto *call = dyn_cast<CallBase>(use.getUser());
+            return !call || !call->isCallee(&use);
+          }))
+        escapeNode(threadResults);
     functions.insert(&entry);
     for (const Argument &arg : entry.args())
       if (arg.getType()->isPointerTy())
@@ -868,7 +942,10 @@ struct PointsTo::Graph {
       }
       while (!pendingEscape.empty() && !exhausted) {
         unsigned id = pendingEscape.pop_back_val();
-        for (const Value *obj : nodes[id].objects)
+        // Escaping an object that points to itself adds to this list.
+        SmallVector<const Value *, 4> objects(nodes[id].objects.begin(),
+                                              nodes[id].objects.end());
+        for (const Value *obj : objects)
           escapeObject(obj);
         progress = true;
       }
@@ -971,15 +1048,8 @@ struct PointsTo::Graph {
         if (auto *fn = dyn_cast<Function>(obj)) {
           for (const CallBase *call : n.indirectCalls)
             wireDirectCall(*call, fn);
-          for (auto [call, argNode] : n.threadStarts) {
-            if (!fn->isDeclaration()) {
-              functions.insert(fn);
-              if (fn->arg_size() >= 1 && fn->getArg(0)->getType()->isPointerTy())
-                copy(argNode, value(fn->getArg(0)));
-            } else {
-              escapeNode(argNode);
-            }
-          }
+          for (auto [call, argNode] : n.threadStarts)
+            startThread(fn, argNode);
         }
         progress = true;
       }

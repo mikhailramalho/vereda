@@ -1,9 +1,9 @@
 // RUN: -m32 --property-file %S/properties/no-data-race.prp
 // RUN: -m64 --property-file %S/properties/no-data-race.prp
 // EXPECT-NOT: Static race check|Protocol invariant
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_DATARACE$
 // A shared alternative remains subject to the conflict check.
-// The bounded walk cannot yet combine private and shared storage here.
+// Both workers may select right, even when the TLS alternative is unsupported.
 #include <pthread.h>
 static _Thread_local int left[2];
 static int right[2];

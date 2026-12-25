@@ -2136,6 +2136,21 @@ Term Memory::decisiveSize(Term p, uint64_t n, ArrayRef<uint64_t> ids) {
   return {};
 }
 
+Term Memory::accessFits(Term p, Term len, ArrayRef<uint64_t> kept) {
+  std::optional<uint64_t> n;
+  if (const APInt *c = t.constant(len))
+    n = c->getZExtValue();
+  Term size = objects[kept.front()].size;
+  if (any_of(kept, [&](uint64_t o) { return objects[o].size != size; })) {
+    size = n ? decisiveSize(p, *n, kept) : Term();
+    if (!size)
+      size = this->size(object(p));
+  }
+  if (n == 1)
+    return t.ult(offset(p), size);
+  return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
+}
+
 Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   Term obj = object(p);
   heap = scalar = true;
@@ -2149,17 +2164,11 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
   bool read = false;
   bool converted = programConverted.count(obj.id());
   llvm::SmallVector<uint64_t, 8> kept;
-  Term commonSize;
-  bool uniformSize = true;
   auto ids = candidates(p, /*integers=*/converted, &read);
   for (uint64_t o : ids) {
     if (o == 0 || o >= objects.size() || objects[o].unchecked)
       continue;
     kept.push_back(o);
-    if (!commonSize)
-      commonSize = objects[o].size;
-    else if (objects[o].size != commonSize)
-      uniformSize = false;
     const APInt *size = t.constant(objects[o].size);
     heap &= objects[o].kind == Kind::Heap;
     scalar &= objects[o].kind == Kind::Heap ? size && size->getZExtValue() == n
@@ -2171,13 +2180,7 @@ Term Memory::outOfBounds(Term p, uint64_t n, bool &heap, bool &scalar) {
     return t.boolean(false);
   }
   Term real = matchesObjects(p, kept, converted && !read ? ArrayRef(ids) : ArrayRef<uint64_t>());
-  Term size = uniformSize ? commonSize : decisiveSize(p, n, kept);
-  if (!size)
-    size = this->size(obj);
-  Term fits = n == 1 ? t.ult(offset(p), size)
-                     : t.land(t.ule(t.bv(n, ptrBits), size),
-                              t.ule(offset(p), t.sub(size, t.bv(n, ptrBits))));
-  return t.land(real, t.lnot(fits));
+  return t.land(real, t.lnot(accessFits(p, t.bv(n, ptrBits), kept)));
 }
 
 Term Memory::checked(Term p) {
@@ -2214,46 +2217,19 @@ Term Memory::readable(const State &st, Term p, uint64_t n) {
 }
 
 Term Memory::within(const State &st, Term p, Term len, SmallVectorImpl<uint64_t> &ids) {
-  std::optional<uint64_t> n;
-  if (auto *c = t.constant(len))
-    n = c->getZExtValue();
-  Term commonSize, commonExists;
-  bool uniformSize = true, uniformExists = true;
   llvm::erase_if(ids, [&](uint64_t o) {
     return !o || o >= objects.size() || objects[o].unchecked ||
            isa_and_nonnull<Function>(objects[o].constant);
   });
-  ArrayRef<uint64_t> kept = ids;
-  for (uint64_t o : kept) {
-    if (!commonSize) {
-      commonSize = objects[o].size;
-      commonExists = objects[o].exists;
-    }
-    uniformSize &= commonSize == objects[o].size;
-    uniformExists &= commonExists == objects[o].exists;
-  }
-  if (kept.empty())
+  if (ids.empty())
     return t.boolean(false);
-  auto fits = [&](Term size) {
-    if (n == 1)
-      return t.ult(offset(p), size);
-    return t.land(t.ule(len, size), t.ule(offset(p), t.sub(size, len)));
-  };
-  Term known = t.boolean(false);
-  if (!uniformSize && n) {
-    commonSize = decisiveSize(p, *n, kept);
-    uniformSize = bool(commonSize);
-  }
-  if (uniformSize && uniformExists) {
-    known = t.land(matchesObjects(p, kept), commonExists);
-  } else {
-    for (uint64_t o : kept) {
-      Term here = t.land(t.eq(object(p), t.bv(o, ObjBits)), objects[o].exists);
-      known = t.lor(known, uniformSize ? here : t.land(here, fits(objects[o].size)));
-    }
-  }
-  if (uniformSize)
-    known = t.land(known, fits(commonSize));
+  Term known = t.boolean(false), exists = objects[ids.front()].exists;
+  if (all_of(ids, [&](uint64_t o) { return objects[o].exists == exists; }))
+    known = t.land(matchesObjects(p, ids), exists);
+  else
+    for (uint64_t o : ids)
+      known = t.lor(known, t.land(t.eq(object(p), t.bv(o, ObjBits)), objects[o].exists));
+  known = t.land(known, accessFits(p, len, ids));
   std::vector<uint64_t> locals;
   return t.land(known, t.lnot(t.lor(freed(st, p), expired(st, p, locals))));
 }
@@ -4828,6 +4804,8 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
   // Only group multi-way joins when all arms share the same backing arrays:
   // scalar state-machine joins stay in known with one shared array fallback,
   // while array-modifying joins keep pairwise ite's array structure.
+  // trackedDead need not agree: it says something of the array dead alone, so
+  // what base knows of the one the arms share holds on every arm.
   const State &base = *arms[0].second;
   for (size_t i = 1; i < arms.size(); ++i) {
     const State &s = *arms[i].second;
@@ -5766,6 +5744,26 @@ void Memory::fill(State &st, uint64_t o, Term byte) {
   st.separate.set({o, 0}, {t.constArray(index, elem), shift ? prov : t.constArray(index, prov)});
 }
 
+// The definition of an array one range write changed: value inside the range,
+// the element of below outside. inRange gives the test and the displacement
+// from the range's start, which is unset where the test folds to false.
+template <class InRange, class Value>
+static encode::Terms::Def rangeDef(encode::Terms &t, Term below, InRange inRange, Value value) {
+  return [=, &t](const Term &j) {
+    auto [in, d] = inRange(j);
+    if (t.isFalse(in))
+      return t.select(below, j);
+    Term v = value(j, d);
+    return t.isTrue(in) ? v : t.ite(in, v, t.select(below, j));
+  };
+}
+
+// Whether index can lie in none of the n indices from lo, which do not wrap.
+static bool outsideRange(encode::Terms &t, Term index, uint64_t lo, uint64_t n) {
+  std::optional<encode::Terms::Range> v = t.range(index);
+  return v && (v->hi < lo || (v->lo >= lo && v->lo - lo >= n));
+}
+
 bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *name,
                         std::function<Term(const Term &, const Term &)> valueAt,
                         Term prov) {
@@ -5795,10 +5793,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
     unsigned idxBits = ptrBits - shift;
     uint64_t eLo = k->second >> shift, eCount = n >> shift;
     Term eStart = t.bv(eLo, idxBits), eLen = t.bv(eCount, idxBits);
-    misses = [this, eLo, eCount](const Term &j) {
-      std::optional<encode::Terms::Range> v = t.range(j);
-      return v && (v->hi < eLo || v->lo >= eLo + eCount);
-    };
+    misses = [this, eLo, eCount](const Term &j) { return outsideRange(t, j, eLo, eCount); };
     inRange = [this, eStart, eLen](const Term &j) -> std::pair<Term, Term> {
       Term d = t.sub(j, eStart);
       return {t.ult(d, eLen), d};
@@ -5809,11 +5804,7 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
     misses = [this, byOffset, objectId, from, n](const Term &j) {
       if (!byOffset && t.isFalse(t.eq(object(j), objectId)))
         return true;
-      if (!from)
-        return false;
-      Term off = byOffset ? j : offset(j);
-      std::optional<encode::Terms::Range> v = t.range(off);
-      return v && (v->hi < *from || v->lo >= U(*from) + U(n));
+      return from && outsideRange(t, byOffset ? j : offset(j), *from, n);
     };
     inRange = [this, byOffset, objectId, start, len](const Term &j) -> std::pair<Term, Term> {
       Term inObj = byOffset ? t.boolean(true) : t.eq(object(j), objectId);
@@ -5833,13 +5824,8 @@ bool Memory::applyRange(State &st, uint64_t o, Term p, uint64_t n, const char *n
     after.data = t.havoc(dataSort, dataName, below.data,
                          [inRange](const Term &j) { return inRange(j).first; }, misses);
   } else {
-    after.data = t.lambda(dataSort, dataName, [this, inRange, valueAt, below](const Term &j) {
-      auto [in, d] = inRange(j);
-      if (t.isFalse(in))
-        return t.select(below.data, j);
-      Term v = valueAt(j, d);
-      return t.isTrue(in) ? v : t.ite(in, v, t.select(below.data, j));
-    }, below.data, misses);
+    after.data = t.lambda(dataSort, dataName, rangeDef(t, below.data, inRange, valueAt),
+                          below.data, misses);
   }
   if (!shift && t.filledWith(below.prov) != intProv) {
     after.prov = t.lambda(s.mkArraySort(index, s.mkBVSort(ObjBits)),
@@ -7714,12 +7700,9 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
         return true;
       if (!dstOffC)
         return false;
-      std::optional<encode::Terms::Range> v = t.range(offsetOf(j));
-      if (!v)
-        return false;
       using U = unsigned __int128;
-      U lo = dstOffC->getZExtValue(), end = lo + U(n);
-      return end <= (U(1) << ptrBits) && (v->hi < lo || v->lo >= end);
+      uint64_t lo = dstOffC->getZExtValue();
+      return U(lo) + n <= (U(1) << ptrBits) && outsideRange(t, offsetOf(j), lo, n);
     };
   }
 
@@ -7746,21 +7729,15 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
   std::string id = std::to_string(fresh++);
   Term newData = t.lambda(
       s.mkArraySort(indexSort, s.mkBVSort(8u << shift)), "copy#" + id,
-      [=, this](const Term &j) {
-        auto [in, d] = inRange(j);
-        if (t.isFalse(in))
-          return t.select(below.data, j);
+      rangeDef(t, below.data, inRange, [=, this](const Term &, const Term &d) {
         Term srcAt = advance(src, d);
-        Term srcVal;
-        if (directSrcData) {
-          srcVal = t.select(directSrcData, index(directSrcObj, srcAt));
-        } else {
-          srcVal = readArrays(srcState, srcAt, ReadPart::Data).data;
-          for (unsigned b = 1; b < elemBytes; ++b)
-            srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), ReadPart::Data).data, srcVal);
-        }
-        return t.isTrue(in) ? srcVal : t.ite(in, srcVal, t.select(below.data, j));
-      },
+        if (directSrcData)
+          return t.select(directSrcData, index(directSrcObj, srcAt));
+        Term srcVal = readArrays(srcState, srcAt, ReadPart::Data).data;
+        for (unsigned b = 1; b < elemBytes; ++b)
+          srcVal = t.concat(readArrays(srcState, bytePtr(srcAt, b), ReadPart::Data).data, srcVal);
+        return srcVal;
+      }),
       wholeDst ? Term() : below.data, misses);
 
   if (shift) {
@@ -7778,15 +7755,11 @@ bool Memory::copyArray(State &st, Term dst, Term src, uint64_t n, bool backing) 
   } else {
     newProv = t.lambda(
         s.mkArraySort(indexSort, s.mkBVSort(ObjBits)), "copy_provenance#" + id,
-        [=, this](const Term &j) {
-          auto [in, d] = inRange(j);
-          if (t.isFalse(in))
-            return t.select(below.prov, j);
-          Term srcProv = srcHasPointers
-                             ? readArrays(srcState, advance(src, d), ReadPart::Provenance).prov
-                             : intProv;
-          return t.isTrue(in) ? srcProv : t.ite(in, srcProv, t.select(below.prov, j));
-        },
+        rangeDef(t, below.prov, inRange, [=, this](const Term &, const Term &d) {
+          return srcHasPointers
+                     ? readArrays(srcState, advance(src, d), ReadPart::Provenance).prov
+                     : intProv;
+        }),
         wholeDst ? Term() : below.prov, misses);
     if (!wholeDst)
       provEdges.push_back({below.prov, std::nullopt, byOffset});
@@ -8053,15 +8026,11 @@ const char *Memory::writeRange(State &st, Term dst, Term len, const char *name,
     }
     auto misses = [=, this](const Term &j) { return t.isFalse(inRange(j).first); };
     auto def = [=, this](bool prov) {
-      return [=, this](const Term &j) {
-        auto [in, d] = inRange(j);
-        if (t.isFalse(in))
-          return t.select(prov ? below.prov : below.data, j);
-        State::Cell c = value(d, prov);
-        Term written = prov ? c.prov : c.data;
-        return t.isTrue(in) ? written
-                            : t.ite(in, written, t.select(prov ? below.prov : below.data, j));
-      };
+      return rangeDef(t, prov ? below.prov : below.data, inRange,
+                      [value, prov](const Term &, const Term &d) {
+                        State::Cell c = value(d, prov);
+                        return prov ? c.prov : c.data;
+                      });
     };
     // A fresh array supplies independent bytes or aligned elements
     // inside the range. Runtime pointer bytes still need their definition.

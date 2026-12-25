@@ -199,7 +199,7 @@ public:
       return true;
     if (!callee.isDeclaration())
       return false;
-    return call.doesNotReturn() || name == "abort" || name == "exit" || name == "_Exit" ||
+    return call.doesNotReturn() || ir::endsProcess(name) ||
            (!calls.multiProperty && (name == "__VERIFIER_error" || isAssertFail(name, call.arg_size())));
   }
 

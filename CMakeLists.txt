@@ -60,7 +60,9 @@ add_library(libvereda STATIC
   src/ir/recurrent.cpp
   src/ir/source.cpp
   src/ir/threads.cpp
+  src/encode/pdr.cpp
   src/encode/encoder.cpp
+  src/encode/backward.cpp
   src/encode/terms.cpp
   src/concurrency/sc.cpp
   src/memory/memory.cpp
@@ -85,6 +87,40 @@ endif()
 # always honour; its pass-failed note is about the library, not Vereda.
 target_compile_options(libvereda PUBLIC $<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>)
 target_link_libraries(libvereda PUBLIC ${llvm_libs} camada::camada)
+
+# Reuse CaDiCaL only where the selected camada package supplies its public
+# C API. No separate SAT solver installation is required.
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+get_target_property(camada_links camada::camada INTERFACE_LINK_LIBRARIES)
+foreach(lib IN LISTS camada_links)
+  if(lib MATCHES "/libcadical[.]a$" AND EXISTS "${lib}")
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    set(CMAKE_REQUIRED_LIBRARIES "${lib}")
+    unset(VEREDA_CADICAL_API CACHE)
+    check_cxx_source_compiles([[
+      #include "encode/cadical.h"
+      int main() {
+        auto *s = ccadical_init();
+        ccadical_add(s, 0);
+        ccadical_assume(s, 1);
+        ccadical_constrain(s, 0);
+        ccadical_set_terminate(s, nullptr, nullptr);
+        int result = ccadical_solve(s) + ccadical_val(s, 1);
+        ccadical_release(s);
+        return result;
+      }
+    ]] VEREDA_CADICAL_API)
+    cmake_pop_check_state()
+    if(VEREDA_CADICAL_API)
+      set(VEREDA_PDR ON)
+      set_source_files_properties(src/encode/pdr.cpp PROPERTIES COMPILE_DEFINITIONS VEREDA_CADICAL)
+      target_link_libraries(libvereda PRIVATE "${lib}")
+    endif()
+    break()
+  endif()
+endforeach()
 
 add_executable(vereda-bin src/driver/main.cpp)
 target_link_libraries(vereda-bin PRIVATE libvereda)
