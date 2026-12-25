@@ -914,6 +914,61 @@ static void keepOverrunLocals(Module &m) {
     }
 }
 
+// The leak check takes a variable's pointer as a root for as long as the
+// variable lives, though the program never reads it again. SROA and InstCombine
+// delete a value that only a debug record uses, and InstCombine a local that is
+// only written, and leave a record without a value. Bodyless calls hold both.
+// Before SROA the values stored to locals count too, which it promotes one
+// local at a time. dropLeakRootHolds removes the calls of the values.
+static void holdLeakRoots(Module &m, bool promoted) {
+  Type *ptr = PointerType::getUnqual(m.getContext());
+  FunctionCallee keep = m.getOrInsertFunction("__vereda_uninitialised",
+                                              Type::getVoidTy(m.getContext()), ptr);
+  auto *hold = cast<Function>(m.getOrInsertFunction("__vereda_hold_root",
+                                                    Type::getVoidTy(m.getContext()), ptr)
+                                  .getCallee());
+  hold->setMemoryEffects(MemoryEffects::inaccessibleMemOnly());
+  hold->addFnAttr(Attribute::NoUnwind);
+  hold->addParamAttr(0, Attribute::getWithCaptureInfo(m.getContext(), CaptureInfo::none()));
+  for (Function &f : m) {
+    SmallSetVector<Instruction *, 16> values;
+    SmallVector<AllocaInst *, 8> locals;
+    for (Instruction &i : instructions(f)) {
+      auto add = [&](Value *v) {
+        if (auto *def = dyn_cast_or_null<Instruction>(v); def && def->getType() == ptr)
+          values.insert(def);
+      };
+      for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
+        if (d.isDbgValue())
+          for (Value *v : d.location_ops())
+            add(v);
+      if (auto *st = dyn_cast<StoreInst>(&i);
+          !promoted && st && isa<AllocaInst>(getUnderlyingObject(st->getPointerOperand())))
+        add(st->getValueOperand());
+      if (auto *a = dyn_cast<AllocaInst>(&i); promoted && a && a->hasMetadata(DeclaredVariable))
+        locals.push_back(a);
+    }
+    for (AllocaInst *a : locals)
+      CallInst::Create(keep, {a}, "", std::next(a->getIterator()));
+    for (Instruction *v : values)
+      if (!isa<AllocaInst>(v) && none_of(v->users(), [&](User *u) {
+            auto *c = dyn_cast<CallInst>(u);
+            return c && c->getCalledFunction() == hold;
+          }))
+        if (auto at = v->getInsertionPointAfterDef())
+          CallInst::Create(hold, {v}, "", *at);
+  }
+}
+
+static void dropLeakRootHolds(Module &m) {
+  Function *hold = m.getFunction("__vereda_hold_root");
+  if (!hold)
+    return;
+  for (User *u : make_early_inc_range(hold->users()))
+    cast<CallInst>(u)->eraseFromParent();
+  hold->eraseFromParent();
+}
+
 // After mem2reg, a check made on a pointer read from a local
 // (q = &p->a[k]; *q) has the access's own pointer: it checks its base
 // instead, or goes where that is into an alloca or a global, or not null,
@@ -9161,8 +9216,12 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     keepExpiredLocals(*module, queried);
   if (derefCheck)
     checkUnusedLoads(*module, false);
+  if (memtrack)
+    holdLeakRoots(*module, /*promoted=*/false);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
+  if (memtrack)
+    holdLeakRoots(*module, /*promoted=*/true);
   if (derefCheck)
     checkUnusedLoads(*module, true);
   lowerCalls(*module, derefCheck, entry, recurrentStates); // before InstCombine, which folds tests of constants
@@ -9225,6 +9284,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     witnessBits(*module, *bits);
   if (Error e = runPipeline(*module, "function(bdce)"))
     return std::move(e);
+  dropLeakRootHolds(*module);
   stripUBAssumptions(*module);
   if (Error e = runPipeline(*module,
                             "function(scalarizer<load-store;variable-insert-extract>)"))
@@ -9273,7 +9333,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         ConstantFoldTerminator(&bb, true);
       removeUnreachableBlocks(f);
     }
-  eliminateTailRecursion(*module);
+  // The leak check needs the variables of every waiting call.
+  if (!memtrack)
+    eliminateTailRecursion(*module);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   for (Function &f : *module)
