@@ -1976,8 +1976,8 @@ static void reportProperties(vereda::checks::Checks &checks,
 
 // A scalar summary cannot be reconstructed from its modular model. Look
 // for a concrete witness in the shortest nonempty loop execution instead.
-// This is a private, post-SAT query. Its failure never changes a verdict.
-// The verdict is printed after it, so a hard query may not hold that up.
+// This is a private, post-SAT query. Its failure never changes a verdict,
+// and it may not end, so the verdict is printed before it.
 static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
                              function_ref<void(vereda::solver::Model &,
                                                const vereda::walker::Trace &,
@@ -1987,7 +1987,6 @@ static bool compactViolation(Function &fn, const vereda::checks::Check &goal,
     consumeError(solver.takeError());
     return false;
   }
-  (*solver)->setTimeout(2000); // milliseconds a query; the first unknown ends it
   BMCState replay(std::move(*solver), fn);
   vereda::walker::Options opts;
   opts.unwind = 2; // One header visit to enter the body, one to take the exit.
@@ -2535,6 +2534,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // The time so far goes before each error trace, which is not solving
   // time, and after solving when there is no trace.
   bool traced = false, witnessWritten = false;
+  // The search for a concrete witness, run once the verdict is out.
+  std::function<void()> replayWitness;
   auto solvingTime = [&] {
     std::string msg;
     raw_string_ostream(msg) << "Solving time: " << solveTime.elapsed() << " (peak memory "
@@ -2557,6 +2558,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     model.assumeTrue(c.violated);
     auto emit = [&](vereda::solver::Model &model, const vereda::walker::Trace &trace,
                     const vereda::checks::Checks &checks, size_t idx) {
+      const vereda::checks::Check &c = checks[idx];
       vereda::witness::printCounterexample(model, trace, checks, idx, outs(),
                                            showLibraryStates);
       if (c.property == vereda::checks::Property::NonTermination && witnessInfo)
@@ -2591,17 +2593,29 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         // Match violationWitness, which also refuses an unknown guard.
         if (auto *entered = model.value(step.guard); entered && entered->isZero())
           continue;
-        if (mayReplay) {
+        // The model does not outlive this call, so keep the trace as text.
+        std::string text;
+        raw_string_ostream os(text);
+        vereda::witness::printCounterexample(model, trace, checks, idx, os, showLibraryStates);
+        auto refuse = [text = std::move(text), at = trace.loc(step).display()] {
+          outs() << text;
+          errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
+                    "scalar loop summary at " << at << "\n";
+        };
+        if (!mayReplay) {
+          refuse();
+          return;
+        }
+        replayWitness = [&fn, goal = c, emit, refuse = std::move(refuse)] {
+          outs().flush();
           try {
-            if (compactViolation(fn, c, emit))
+            if (compactViolation(fn, goal, emit))
               return;
           } catch (const vereda::Unsupported &) {
             // Retain the original trace and the scalar witness refusal.
           }
-        }
-        vereda::witness::printCounterexample(model, trace, checks, idx, outs(), showLibraryStates);
-        errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
-                  "scalar loop summary at " << trace.loc(step).display() << "\n";
+          refuse();
+        };
         return;
       }
     }
@@ -2904,6 +2918,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                    (property == Property::ValidMemSafety && !deref()) ? "FALSE_FREE"
            : property == Property::ValidMemSafety ? "FALSE_DEREF"
                                                   : "FALSE_OVERFLOW");
+    if (replayWitness)
+      replayWitness();
     return finish(1);
   }
   if (kInduction)
