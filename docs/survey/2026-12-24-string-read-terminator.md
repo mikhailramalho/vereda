@@ -36,7 +36,11 @@ precision (`%.5s`) is ignored by the query, which only makes it ask for more
 than needed. Under `--ub-uninit-check` the bytes before the zero need their
 own checks, so the query is not made. In a program with threads the memory
 at the read lacks the other threads' writes, so the query is not made there
-either. Wide strings never reach this check.
+either. Nor is it made for a wide string, which one zero byte does not end
+(the last byte of `L'a'` is zero), for a string the call converts to the other
+width, whose characters decide what the call certainly reaches afterwards, or
+where a conversion before it may have ended the call. An inductive step does
+not ask either; see "The inductive step".
 `strlen`, `strcmp`, `strcpy` and the like are walked through their models and
 are not affected.
 
@@ -77,17 +81,21 @@ comparison into a test of the first byte (#2676).
 
 ## Measurements
 
-Every task whose nightly log has one of the two messages, 60 s each, with
-`--incremental-bmc --k-induction`:
+Every task whose nightly log has one of the two messages, with
+`--incremental-bmc --k-induction` and 60 s of processor time each, against
+main of 2026-12-25 (times are processor time):
 
 | task | before | after |
 |---|---|---|
-| radare2Fixed | UNKNOWN, 54 s | **TRUE**, 46 s |
-| gpac_16Found | **FALSE**, 1 s | timeout |
-| liblouis, libredwg_1Fixed, sofia-sipFixed, readlink-2, instrumented_cksum_comb, instrumented_interval_cksum_comb | UNKNOWN, 3 to 57 s | timeout |
-| json-c, stb, zstdFixed | UNKNOWN | UNKNOWN |
+| radare2Fixed | UNKNOWN, 42 s | **TRUE**, 42 to 57 s |
+| gpac_16Found | FALSE, 0.5 s | FALSE, 0.5 s |
+| liblouis, libredwg_1Fixed, sofia-sipFixed, readlink-2, instrumented_cksum_comb, instrumented_interval_cksum_comb | UNKNOWN, 2 to 53 s | timeout |
+| stb, zstdFixed | UNKNOWN | UNKNOWN |
 | MojoJson, gpac_7, jq, libredwg_1, sofia-sip | FALSE | FALSE |
-| NanoNNG, NanoNNGFixed, gpac_16Fixed, krb5Fixed, realpath-1 | timeout | timeout |
+| NanoNNG, NanoNNGFixed, gpac_16Fixed, json-c, krb5Fixed, realpath-1 | timeout | timeout |
+
+radare2Fixed is close to the limit; its three runs retired the same 146
+billion instructions, so the spread is load.
 
 radare2Fixed is labelled true. Its read is `printf("%s", obj->data)` where
 `obj->type == TYPE_INT`; such an object comes only from `get_int_object`,
@@ -96,36 +104,51 @@ length + 1, "%d", i)`, so the last byte is the zero. The pointer may name
 the `strdup` copies of the other object kinds as well, which is why the
 walker could not search.
 
-gpac_16Found is labelled false, and the change loses it, with 900 s as with
-60. The violation needs bound 8. On main the read stops the inductive step
-(`Inductive step unavailable`), so only the base case runs and it reaches
-bound 8 in a second. With the read proved the step runs at every bound first.
+## The inductive step
 
-Part of its cost was the string read itself. The search for the zero left its
-loads and its end check in the formula: at k = 1 the solver does not finish
-that check alone in 60 s, while each check that fails takes a few seconds. At a
-term offset or size the last byte is therefore asked about before the search,
-which then does not run. Time to solve the step:
+gpac_16Found is labelled false, and its violation needs bound 8. On main the
+read stops the inductive step (`Inductive step unavailable`), so only the base
+case runs and it gets to bound 8 in under a second. While the step used the
+last byte too, it ran at every bound first and the violation was lost, with
+900 s as with 60.
 
-| k | search first | last byte first |
+The step was not made cheaper. These are the seconds its solver takes at each
+bound, on main of 2026-12-25 with its known bits, table reads and array sums:
+
+| k | whole step | the failing claim alone |
 |---|---|---|
-| 2 | 51 s | 5 to 7 s |
-| 3 | not done after 60 s | 16 to 18 s |
-| 4 | | 210 s |
-| 5 | | 549 s |
-| 6 | | not done at 900 s in all |
+| 2 | 3.8 | 2.0 |
+| 3 | 13.5 to 18.7 | 4.3 |
+| 4 | 172 | 25 |
+| 5 | | 96 |
 
-What is left is the program's own: each step unrolls a loop in a loop, so the
-formula holds about k * k copies of a body with two allocations and two copies
-of symbolic length (34 objects at k = 2, 170 at k = 6), and the step fails at
-every one of these bounds.
+The step proves two bounds checks on the loop's reads and then finds that a
+third fails, the same one at every bound. The time goes to SAT search over
+the program's own indices: each is a sum of bytes read at earlier such sums,
+over about 2 * k * k copies of the loop body. What was tried:
+
+- Reusing at k + 1 what was proved at k. The second column is the most this
+  could give, and it still grows too fast.
+- One query for any failing claim, as #2662 does in the base case: 54 s at
+  k = 3.
+- Leaving out the integers a leak check decodes as addresses (they made most
+  of the formula's terms, each compared with every object): the walks took a
+  quarter of the time, the solver no less. This was unsound and only a
+  measurement.
+- Fixing the paths of the earlier iterations, as a counterexample carried over
+  from bound k would: 39 s at k = 4.
+
+So the step does not ask about the last byte and refuses the read, as on main.
+A refusal in a step proves nothing and claims nothing, so this is sound. It
+costs the proofs that would need the fact in a step; none of the 21 tasks has
+one. radare2Fixed is proved by the base case, whose loops end at bound 3.
 
 The six tasks that now time out no longer stop at the read: they go on to
 deeper bounds (liblouis reaches k = 131 in 180 s, where it stopped at 33)
-and reach no verdict. With 180 s the eleven UNKNOWN tasks give the same
-picture: radare2Fixed proved, six timeouts, three unchanged.
+and reach no verdict. With 180 s, on an earlier main, the eleven UNKNOWN tasks gave the same
+picture: radare2Fixed proved, six timeouts, the rest unchanged.
 
-On 115 tasks with string reads that main solves (55 MemSafety, 60
+Before steps stopped asking, on 115 tasks with string reads that main solves (55 MemSafety, 60
 ReachSafety) no verdict changed; the total time went from 501 s to 474 s.
 One task at the limit, softsign_w16_r3_case_0_safe, took 57 s before and
 ran out of time after; run again side by side it took 72 s before and 61 s

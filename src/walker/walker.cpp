@@ -19330,8 +19330,10 @@ private:
     // this memory lacks the other threads' writes, so nothing is taken away.
     // Nor is it for a wide string, which one zero byte does not end, or one
     // the call converts, whose characters settle what is sure afterwards.
-    const bool byteEnds =
-        !opts.uninitCheck && !threads && use.unit == 1 && !use.converts;
+    // Only the base case asks: a step still refuses the read, as going on
+    // from an arbitrary state can cost far more than the bounds it delays.
+    const bool byteEnds = !opts.induction && !opts.uninitCheck && !threads &&
+                          use.unit == 1 && !use.converts;
     auto mayOverrun = [&](Term path) {
       if (!byteEnds || t.isFalse(path))
         return path;
