@@ -3,11 +3,14 @@
 // each of 40 levels, so its low three bits fold to 0 while its fourth bit
 // (1 from the first level on) does not; e(k+1) = e(k) + e(k) from y * 8,
 // 40 levels, folds the same way in linear time although each level reads
-// e(k) twice (2^40 paths).
+// e(k) twice (2^40 paths). The other bits known of a term are tested too.
 #undef NDEBUG
 #include "encode/terms.h"
 #include "solver/solver.h"
 #include <cassert>
+#include <random>
+#include <string>
+#include <vector>
 
 using vereda::encode::Term;
 using vereda::encode::Terms;
@@ -62,7 +65,7 @@ int main() {
   // Solver soundness check: for every trailing-zero rule and spread of
   // constants (including 0, 1, -1/all-ones, INT64_MIN, width-1, width),
   // Bitwuzla must not find any input with fewer trailing zero bits than
-  // Terms::zeros inferred.
+  // the known bits say.
   auto checkZerosSound = [&](Term expr) {
     unsigned w = expr.width();
     unsigned inferred = 0;
@@ -141,5 +144,88 @@ int main() {
   checkWrap(t.sub(t.add(c1, x), c2), (*solver)->mkBVSub((*solver)->mkBVAdd(sc1, sx), sc2));
   checkWrap(t.sub(t.sub(c1, x), c2), (*solver)->mkBVSub((*solver)->mkBVSub(sc1, sx), sc2));
   checkWrap(t.sub(c1, t.sub(c1, x)), (*solver)->mkBVSub(sc1, (*solver)->mkBVSub(sc1, sx)));
+
+  // Known ones and bits above the lowest set one fold too.
+  Term m = t.symbol("m", word), n = t.symbol("n", word), k8 = t.bv(8, 64);
+  Term field = t.add(t.mul(m, k8), t.bv(4, 64));
+  assert(t.extract(field, 2, 0) == t.bv(4, 3));
+  assert(t.isFalse(t.eq(field, t.mul(n, k8))));
+  assert(t.isFalse(t.eq(t.bvand(t.bvor(m, t.bv(16, 64)), t.bv(255, 64)), t.bv(0, 64))));
+  assert(!t.constant(t.eq(field, t.add(t.mul(n, k8), t.bv(12, 64)))));
+  // A displacement below the element size need not be a constant, and a word
+  // whose low bits are known is whole again after a split.
+  Term byte = t.zext(t.extract(n, 2, 0), 61);
+  assert(t.lshr(t.add(t.mul(m, k8), byte), t.bv(3, 64)) == t.lshr(t.mul(m, k8), t.bv(3, 64)));
+  assert(t.concat(t.extract(field, 63, 3), t.extract(field, 2, 0)) == field);
+  Term small = t.add(t.zext(t.extract(m, 7, 0), 24), t.zext(t.extract(n, 7, 0), 24));
+  assert(t.concat(t.extract(small, 31, 16), t.extract(small, 15, 0)) == small);
+  // A carry or a borrow out of the low bits keeps the slice as it is.
+  Term three = t.zext(t.extract(m, 2, 0), 61);
+  assert(t.lshr(t.add(three, byte), t.bv(3, 64)) != t.bv(0, 64));
+
+  // Random terms: the solver finds no value that breaks a known bit, and
+  // each built operation still equals the solver's own.
+  std::mt19937 random(1);
+  for (unsigned w : {8u, 13u, 64u, 96u}) {
+    auto sort = (*solver)->mkBVSort(w);
+    std::vector<Term> pool{t.symbol("r0_" + std::to_string(w), sort),
+                           t.symbol("r1_" + std::to_string(w), sort)};
+    Term guard = t.symbol("rg_" + std::to_string(w), (*solver)->mkBoolSort());
+    auto pick = [&] {
+      if (random() % 3)
+        return pool[random() % pool.size()];
+      llvm::APInt c = llvm::APInt(64, random()).zextOrTrunc(w);
+      return t.bv(random() % 2 ? c.shl(random() % w) : llvm::APInt(w, random() % w));
+    };
+    for (unsigned round = 0; round < 150; ++round) {
+      Term a = pick(), b = pick(), by = t.bv(random() % w, w);
+      auto x = t.solverTerm(a), y = t.solverTerm(b), z = t.solverTerm(by);
+      auto &s = **solver;
+      Term built;
+      camada::SMTExprRef raw;
+      unsigned cut = 1 + random() % (w - 1);
+      switch (random() % 13) {
+      case 0: built = t.add(a, b), raw = s.mkBVAdd(x, y); break;
+      case 1: built = t.sub(a, b), raw = s.mkBVSub(x, y); break;
+      case 2: built = t.bvand(a, b), raw = s.mkBVAnd(x, y); break;
+      case 3: built = t.bvor(a, b), raw = s.mkBVOr(x, y); break;
+      case 4: built = t.bvxor(a, b), raw = s.mkBVXor(x, y); break;
+      case 5: built = t.shl(a, by), raw = s.mkBVShl(x, z); break;
+      case 6: built = t.lshr(a, by), raw = s.mkBVLshr(x, z); break;
+      case 7: built = t.ashr(a, by), raw = s.mkBVAshr(x, z); break;
+      case 8: built = t.bvnot(a), raw = s.mkBVNot(x); break;
+      case 9:
+        built = t.concat(t.extract(a, cut - 1, 0), t.extract(b, w - 1, cut));
+        raw = s.mkBVConcat(s.mkBVExtract(cut - 1, 0, x), s.mkBVExtract(w - 1, cut, y));
+        break;
+      case 10:
+        built = t.sext(t.extract(a, cut - 1, 0), w - cut);
+        raw = s.mkBVSignExt(s.mkBVExtract(cut - 1, 0, x), w - cut);
+        break;
+      case 11:
+        built = t.ite(guard, a, b), raw = s.mkIte(t.solverTerm(guard), x, y);
+        break;
+      default: {
+        llvm::APInt k(w, random() % 2 ? 1 + random() % 20 : 1u << random() % 7);
+        built = t.mul(a, t.bv(k)), raw = s.mkBVMul(x, t.solverTerm(t.bv(k)));
+      }
+      }
+      auto facts = t.knownBits(built);
+      auto broken = s.mkOr(
+          s.mkNot(s.mkEqual(t.solverTerm(built), raw)),
+          s.mkOr(s.mkNot(s.mkEqual(s.mkBVAnd(raw, t.solverTerm(t.bv(facts.Zero))),
+                                   t.solverTerm(t.bv(0, w)))),
+                 s.mkNot(s.mkEqual(s.mkBVAnd(raw, t.solverTerm(t.bv(facts.One))),
+                                   t.solverTerm(t.bv(facts.One))))));
+      assert(s.checkSatAssuming({broken}) == camada::CheckResult::UNSAT);
+      Term same = t.eq(built, a);
+      auto wrong = s.mkNot(s.mkEqual(t.solverTerm(same), s.mkEqual(raw, x)));
+      assert(s.checkSatAssuming({wrong}) == camada::CheckResult::UNSAT);
+      if (pool.size() < 40)
+        pool.push_back(built);
+      else
+        pool[2 + random() % 38] = built;
+    }
+  }
   return 0;
 }

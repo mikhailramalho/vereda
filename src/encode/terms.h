@@ -24,6 +24,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <bit>
 #include <cstdint>
@@ -328,7 +329,7 @@ public:
            preservedArrays.size() + writtenArrays.size() + sharedWrite.size() +
            inWrite.size() + under.size() + constrained.size() + reduced.size() +
            selects.size() + pinnedSelects.size() + pinnedSelectOrder.size() +
-           givenCache.size() + scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
+           givenCache.size() + scratch.size() + sscratch.size() + bitFacts.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
            constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
            pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
@@ -358,8 +359,8 @@ public:
   Ref bvor(const Ref &a, const Ref &b);
   Ref bvxor(const Ref &a, const Ref &b);
   Ref bvnot(const Ref &a);
-  // Number of low bits proved zero on every path.
-  unsigned zeros(const Ref &e);
+  // The bits of e proved zero or one on every path.
+  llvm::KnownBits knownBits(const Ref &e);
   // Count leading or trailing zero bits, returning the width for zero.
   Ref countZeros(const Ref &a, bool leading);
   Ref concat(const Ref &hi, const Ref &lo);
@@ -823,18 +824,11 @@ private:
   };
   std::optional<Bijection> bijection(const Ref &x) const;
   std::pair<Ref, llvm::APInt> splitOffset(const Ref &e) const;
-  enum class ChoiceShape { Chain, Dag };
-  template <ChoiceShape shape, typename Visit>
-  Ref foldLeaves(const Ref &x, const Node &root, Visit visit);
   Ref leftScale(const Node &n, unsigned &shift);
   bool differentPrefix(const Ref &index, const llvm::APInt &value);
-  bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result, bool constants);
-  Ref extractLeaf(const Ref &e, unsigned hi, unsigned lo);
-  // Constant result of extract(e, hi, lo), or null without building terms.
-  // It must fold exactly where extract folds to a constant: the same rules,
-  // in the same order (extract's lift applies only to an ite with constant
-  // arms, which the Ite case here covers). A rule added to one goes into both.
-  Ref extractConst(const Ref &e, unsigned hi, unsigned lo);
+  bool sliceStep(const Node &n, Ref &e, unsigned &hi, unsigned &lo, Ref &result);
+  // The constant that bits hi to lo of e are known to be, or null.
+  Ref knownSlice(const Ref &e, unsigned hi, unsigned lo);
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
@@ -1158,14 +1152,16 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   static bool lookInto(KnownBudget &budget, bool ite, Known known) {
     return !known || ((!ite || (budget.ites && budget.ites--)) && budget.nodes && budget.nodes--);
   }
-  // Bits needed for every unsigned value of e, using only global ranges
-  // and structural zero extensions. Zero needs no bits.
+  // Bits needed for every unsigned value of e, by its known bits and its
+  // range on every path. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
   // Whether the ranges of a and b under known rule out the overflow op tests.
   bool rangesFit(Op op, const Ref &a, const Ref &b, Known known);
   bool fitsArithmetic(Op op, Ref a, Ref b);
-  // zeros' results for sums and products, kept as ranges are.
-  llvm::DenseMap<const void *, unsigned> zeroBits;
+  // knownBits' results, kept as ranges are.
+  llvm::DenseMap<const void *, llvm::KnownBits> bitFacts;
+  // The operand of n that n's bits hi to lo equal, or null.
+  Ref sliceOperand(const Node &n, unsigned hi, unsigned lo);
   llvm::DenseMap<const void *, std::pair<Ref, uint64_t>> bounds;
   llvm::DenseMap<const void *, std::optional<Range>> ranges;
   // srange's results, kept as range's are: on every path in sranges, under
