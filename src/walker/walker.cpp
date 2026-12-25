@@ -19838,7 +19838,7 @@ private:
       reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
     mem.observing = observed(&c);
     Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
-                          &st, reused);
+                          &st, reused, /*freshStack=*/false, t.isTrue(ok));
     trace.heapObjects(firstObject, mem.objectCount());
     if (threads || mutexOnly) {
       threadHeap.push_back({p, t.land(guard, ok), trace.clock, reused});
