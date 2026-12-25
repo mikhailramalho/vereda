@@ -132,6 +132,27 @@ body:
       });
 }
 
+static bool rankTerms(camada::SMTSolver &s, encode::Terms &t, encode::Term next,
+                      ArrayRef<encode::Term> pre, ArrayRef<encode::Term> post,
+                      unsigned &proofs) {
+  return walker::synthesise(t, next, pre, post,
+      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
+        auto answer = s.checkSatAssuming({t.solverTerm(query)});
+        if (answer == camada::CheckResult::UNSAT) {
+          ++proofs;
+          return true;
+        }
+        assert(answer == camada::CheckResult::SAT);
+        solver::Model model(s, t);
+        for (auto term : watch) {
+          auto *v = model.value(term);
+          assert(v);
+          values.push_back(*v);
+        }
+        return false;
+      });
+}
+
 // Lexicographic descent needs no coefficient as large as the range of
 // the second coordinate. One transition can reset it to any 64-bit value.
 // The callback counts two distinct nonincrease certificates followed by
@@ -149,23 +170,48 @@ static void arbitraryReset() {
   auto nx = t.ite(reset, t.sub(x, one), x);
   auto ny = t.ite(reset, fresh, t.sub(y, one));
   unsigned proofs = 0;
-  bool ranked = walker::synthesise(t, t.ugt(x, zero), {x, y}, {nx, ny},
-      [&](encode::Term query, ArrayRef<encode::Term> watch, std::vector<APInt> &values) {
-        auto answer = s.checkSatAssuming({t.solverTerm(query)});
-        if (answer == camada::CheckResult::UNSAT) {
-          ++proofs;
-          return true;
-        }
-        assert(answer == camada::CheckResult::SAT);
-        solver::Model model(s, t);
-        for (auto term : watch) {
-          auto *v = model.value(term);
-          assert(v);
-          values.push_back(*v);
-        }
-        return false;
-      });
+  bool ranked = rankTerms(s, t, t.ugt(x, zero), {x, y}, {nx, ny}, proofs);
   assert(ranked && proofs == 3);
+}
+
+// Every step may also set any of the idle columns to any value. The cycling
+// columns are pairs of a mode bit and a byte that counts down on
+// every second step, from 0 to 255 again, so no rank exists. The two
+// others trade one unit for two, in either direction, until one is below
+// two. Only a weighted sum of them falls on every step.
+static bool amongIdle(bool cycle) {
+  auto created = solver::create(camada::SolverKind::Bitwuzla, true);
+  assert(created);
+  auto &s = **created;
+  encode::Terms t(s);
+  auto bit = s.mkBVSort(1), byte = s.mkBVSort(8);
+  SmallVector<encode::Term> pre, post;
+  auto next = t.boolean(true);
+  auto name = [](const char *base, unsigned i) { return base + std::to_string(i); };
+  for (unsigned i = 0; i < 24; ++i) {
+    pre.push_back(t.symbol(name("idle", i), byte));
+    post.push_back(t.symbol(name("set", i), byte));
+  }
+  auto one = t.bv(1, 8), two = t.bv(2, 8);
+  if (cycle) {
+    for (unsigned i = 0; i < 5; ++i) {
+      auto mode = t.symbol(name("mode", i), bit), n = t.symbol(name("n", i), byte);
+      auto counts = t.eq(mode, t.bv(1, 1));
+      pre.append({mode, n});
+      post.append({t.bvxor(mode, t.bv(1, 1)), t.ite(counts, t.sub(n, one), n)});
+    }
+  } else {
+    auto x = t.symbol("x", byte), y = t.symbol("y", byte);
+    auto swap = t.eq(t.symbol("swap", bit), t.bv(1, 1));
+    auto limit = t.bv(100, 8);
+    next = t.land(t.land(t.ule(two, x), t.ule(two, y)),
+                  t.land(t.ule(x, limit), t.ule(y, limit)));
+    pre.append({x, y});
+    post.append({t.ite(swap, t.sub(x, two), t.add(x, one)),
+                 t.ite(swap, t.add(y, one), t.sub(y, two))});
+  }
+  unsigned proofs = 0;
+  return rankTerms(s, t, next, pre, post, proofs);
 }
 
 static bool rankInner(LLVMContext &context, const std::string &text) {
@@ -289,6 +335,8 @@ exit:
 
 int main() {
   arbitraryReset();
+  assert(!amongIdle(true));
+  assert(amongIdle(false));
   for (bool inside : {false, true}) {
     assert(swapEntry(true, inside));
     assert(!swapEntry(false, inside));

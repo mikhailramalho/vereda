@@ -593,41 +593,59 @@ static void checkDereferences(Module &m, const SmallPtrSetImpl<Function *> *only
 // only loads inside their local (keepOverrunLocals), every load has the
 // call before it too; dropLoadChecks erases the ones whose load survived
 // the passes.
+//
+// SROA and InstCombine erase a memcpy, memmove or memset too, into a local
+// nothing reads (#2686), or split it into loads of the parts read. The call
+// before SROA, so with all unset, checks each pointer of one the same way.
 static void checkUnusedLoads(Module &m, bool all) {
   LLVMContext &ctx = m.getContext();
   const DataLayout &dl = m.getDataLayout();
   Function *check = nullptr;
+  // Checks the length bytes at p, unless LLVM knows they are in a live object.
+  auto checkAccess = [&](Instruction *i, Value *p, Value *length) {
+    // LLVM takes a local to be alive wherever it is read: one whose life
+    // may have ended by then (keepExpiredLocals) keeps the check.
+    auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(p));
+    auto *n = dyn_cast<ConstantInt>(length);
+    if (n && (n->isZero() ||
+              (!(local && local->getMetadata(AccessedAfterEnd)) &&
+               isDereferenceablePointer(
+                   p, APInt(dl.getIndexTypeSizeInBits(p->getType()), n->getZExtValue()),
+                   SimplifyQuery(dl, i)))))
+      return;
+    if (!check) {
+      check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
+                                                   PointerType::getUnqual(ctx),
+                                                   Type::getInt64Ty(ctx))
+                                 .getCallee());
+      check->setDoesNotThrow();
+      check->setOnlyAccessesInaccessibleMemory();
+      check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
+    }
+    IRBuilder<> b(i);
+    b.CreateCall(check, {p, b.CreateZExtOrTrunc(length, b.getInt64Ty())});
+  };
   for (Function &f : m)
     for (Instruction &i : make_early_inc_range(instructions(f))) {
+      if (auto *mi = dyn_cast<MemIntrinsic>(&i); mi && !all && !mi->isVolatile()) {
+        checkAccess(mi, mi->getRawDest(), mi->getLength());
+        if (auto *mt = dyn_cast<MemTransferInst>(mi))
+          checkAccess(mt, mt->getRawSource(), mt->getLength());
+      }
       auto *l = dyn_cast<LoadInst>(&i);
       if (!l || !(all || l->use_empty()) || !l->isSimple())
         continue;
-      // LLVM takes a local to be alive wherever it is read: one whose life
-      // may have ended by then (keepExpiredLocals) keeps the check.
-      auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(l->getPointerOperand()));
-      if (!(local && local->getMetadata(AccessedAfterEnd)) &&
-          isDereferenceablePointer(l->getPointerOperand(), l->getType(), SimplifyQuery(dl, l)))
-        continue;
-      if (!check) {
-        check = cast<Function>(m.getOrInsertFunction("__vereda_check_access", Type::getVoidTy(ctx),
-                                                     PointerType::getUnqual(ctx),
-                                                     Type::getInt64Ty(ctx))
-                                   .getCallee());
-        check->setDoesNotThrow();
-        check->setOnlyAccessesInaccessibleMemory();
-        check->addParamAttr(0, Attribute::getWithCaptureInfo(ctx, CaptureInfo::none()));
-      }
-      IRBuilder<> b(l);
-      b.CreateCall(check, {l->getPointerOperand(),
-                           b.getInt64(dl.getTypeStoreSize(l->getType()).getFixedValue())});
+      checkAccess(l, l->getPointerOperand(),
+                  ConstantInt::get(Type::getInt64Ty(ctx),
+                                   dl.getTypeStoreSize(l->getType()).getFixedValue()));
       if (l->use_empty())
         l->eraseFromParent();
     }
 }
 
 // Once no later pass deletes a load: a __vereda_check_access repeats the
-// checks of a load or store through its pointer, of at least its bytes, in
-// its block, when only instructions that are not calls lie between them,
+// checks of a load, store or memory intrinsic through its pointer, of at
+// least its bytes, in its block, when only instructions that are not calls lie between them,
 // so the object cannot have been freed or its life ended. That is the load
 // itself when it survived, or the access InstCombine forwarded its value
 // from. Other checks may lie between: a path the erased check fails on
@@ -641,11 +659,22 @@ static void dropLoadChecks(Module &m) {
     auto *c = dyn_cast<CallInst>(u);
     if (!c)
       continue;
+    Value *p = c->getArgOperand(0), *length = c->getArgOperand(1);
+    auto *bytes = dyn_cast<ConstantInt>(length);
+    auto sameLength = [&](Value *n) {
+      auto *wide = dyn_cast<ZExtInst>(length); // from 32 bits, by checkUnusedLoads
+      return n == length || (wide && n == wide->getOperand(0));
+    };
     auto repeats = [&](Instruction *i) {
-      Value *p = getLoadStorePointerOperand(i);
-      return p == c->getArgOperand(0) &&
-             dl.getTypeStoreSize(getLoadStoreType(i)).getFixedValue() >=
-                 cast<ConstantInt>(c->getArgOperand(1))->getZExtValue();
+      if (auto *mi = dyn_cast<MemIntrinsic>(i)) {
+        auto *mt = dyn_cast<MemTransferInst>(mi);
+        auto *n = dyn_cast<ConstantInt>(mi->getLength());
+        return (mi->getRawDest() == p || (mt && mt->getRawSource() == p)) &&
+               (sameLength(mi->getLength()) ||
+                (n && bytes && n->getZExtValue() >= bytes->getZExtValue()));
+      }
+      return bytes && getLoadStorePointerOperand(i) == p &&
+             dl.getTypeStoreSize(getLoadStoreType(i)).getFixedValue() >= bytes->getZExtValue();
     };
     auto between = [](Instruction *i) {
       auto *call = dyn_cast<CallBase>(i);
@@ -5935,6 +5964,14 @@ static bool isLongjmp(StringRef n) {
 // a longjmp to a setjmp no longer active, undefined behaviour by
 // 7.13.2.1p2, as ESBMC does.
 //
+// The jump leaves the blocks entered since the setjmp, and so ends their
+// locals (C17 6.2.4p6), but skips the markers that say so. Where the resume
+// block starts, a local whose block, by the debug information, does not
+// enclose the setjmp ends: without a jump it is not alive there anyway. So
+// do the variable-length arrays made since, as the jump goes back to before
+// their declaration (6.2.4p7), by a llvm.stackrestore. The locals of the
+// functions the jump leaves end where the dispatch returns from them.
+//
 // This runs before mem2reg, which gives each local that is not volatile
 // the value it had at the longjmp when the jump arrives. 7.13.2.1p3 makes
 // those changed since the setjmp indeterminate; the value they had is the
@@ -6015,12 +6052,39 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
           a->moveBefore(first->getIterator());
       entry.splitBasicBlock(first);
     }
+    // The locals whose life clang marks, with their blocks. Without its
+    // markers a local would not start again where its block is entered again.
+    SmallVector<std::pair<AllocaInst *, const DILocalScope *>, 8> scoped;
+    bool dynamic = false;
+    if (!setjmps.empty())
+      for (Instruction &i : instructions(f))
+        if (auto *a = dyn_cast<AllocaInst>(&i)) {
+          dynamic |= !a->isStaticAlloca();
+          auto declares = findDVRDeclares(a);
+          if (!declares.empty() &&
+              any_of(a->users(), [](User *u) { return isa<LifetimeIntrinsic>(u); }))
+            scoped.emplace_back(
+                a, declares.front()->getVariable()->getScope()->getNonLexicalBlockFileScope());
+        }
+    auto encloses = [](const DILocalScope *block, const DebugLoc &at) {
+      const DIScope *s = at ? at->getScope() : block;
+      while (s && s != block)
+        s = s->getScope();
+      return s != nullptr;
+    };
     DebugLoc loopLoc = setjmps.empty() ? DebugLoc() : setjmps.front()->getDebugLoc();
     for (CallInst *c : setjmps) {
       IRBuilder<> b(entry.getTerminator());
       AllocaInst *slot = b.CreateAlloca(i64);
       b.CreateStore(b.getInt64(0), slot);
+      AllocaInst *stack = nullptr;
+      if (dynamic) {
+        stack = b.CreateAlloca(b.getPtrTy());
+        b.CreateStore(ConstantPointerNull::get(b.getPtrTy()), stack);
+      }
       b.SetInsertPoint(c);
+      if (stack)
+        b.CreateStore(b.CreateStackSave(), stack);
       Value *next = b.CreateAdd(b.CreateLoad(i64, counter), b.getInt64(1));
       Value *old = b.CreateLoad(i64, slot);
       Value *n = b.CreateSelect(b.CreateIsNull(old), next, old);
@@ -6035,6 +6099,12 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
         result->addIncoming(ConstantInt::get(c->getType(), 0), from);
         c->replaceAllUsesWith(result);
       }
+      b.SetInsertPoint(c);
+      for (auto [a, scope] : scoped)
+        if (!encloses(scope, c->getDebugLoc()))
+          b.CreateLifetimeEnd(a);
+      if (stack)
+        b.CreateStackRestore(b.CreateLoad(b.getPtrTy(), stack));
       c->eraseFromParent();
       sites.push_back({slot, resume, result});
     }
@@ -6291,6 +6361,95 @@ static void keepModelledCalls(Module &m, const StringSet<> &models) {
         c->removeFnAttrs(fn);
         c->removeRetAttrs(ret);
       }
+  }
+}
+
+// Whether v names, on every path, constant bytes a library call may read: at
+// least size elements of the given width or, with no size, up to a zero, and
+// with something before that zero when nonempty.
+static bool readsConstant(const Value *v, unsigned width, std::optional<uint64_t> size,
+                          bool nonempty, SmallPtrSetImpl<const Value *> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  auto same = [&](const Value *in) { return readsConstant(in, width, size, nonempty, seen); };
+  if (auto *s = dyn_cast<SelectInst>(v))
+    return same(s->getTrueValue()) && same(s->getFalseValue());
+  if (auto *phi = dyn_cast<PHINode>(v))
+    return all_of(phi->incoming_values(), [&](const Use &in) { return same(in); });
+  ConstantDataArraySlice bytes;
+  if (!getConstantDataArrayInfo(v, bytes, width) || !bytes.Length)
+    return false;
+  if (size)
+    return *size <= bytes.Length;
+  if (!bytes.Array) // all zero
+    return !nonempty;
+  for (uint64_t i = 0; i < bytes.Length; ++i)
+    if (!bytes[i])
+      return i || !nonempty;
+  return false;
+}
+
+// Whether v decides anything but values nothing uses.
+static bool matters(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+  return seen.insert(v).second && any_of(v->users(), [&](const User *u) {
+    auto *i = cast<Instruction>(u);
+    return i->isTerminator() || i->mayHaveSideEffects() || matters(i, seen);
+  });
+}
+
+// Whether InstCombine folds this call to the C library function called name
+// without losing a read that may fail. It takes a string to end and a range
+// to be readable, so strlen(s) == 0 becomes a test of the first byte,
+// strchr(s, c) == s and memchr(s, c, n) == s too, strcmp(s, s) is 0 and
+// strcat(s, "") is s. Those folds are right where the bytes read are constant
+// and hold the end.
+static bool foldKeepsReads(const CallBase &c, StringRef name) {
+  auto known = [&](unsigned i, std::optional<uint64_t> size = {}, bool nonempty = false) {
+    SmallPtrSet<const Value *, 4> seen;
+    return readsConstant(c.getArgOperand(i), name == "wcslen" ? 32 : 8, size, nonempty, seen);
+  };
+  auto constant = [&](unsigned i) {
+    auto *n = dyn_cast<ConstantInt>(c.getArgOperand(i));
+    return n ? n->getValue().getLimitedValue() : 0;
+  };
+  if (is_contained<StringRef>({"strlen", "wcslen", "strnlen", "strchr", "strrchr", "strspn",
+                               "strcspn", "strpbrk"}, name))
+    return known(0);
+  if (name == "strstr")
+    return known(0) && known(1);
+  if (name == "strcpy" || name == "stpcpy")
+    return known(1);
+  if (name == "strcat")
+    return known(1, {}, true);
+  if (name == "strncat")
+    return constant(2) && known(1, {}, true);
+  if (name == "memchr")
+    return constant(2) && known(0, constant(2));
+  // Against one constant string no two operands are the same, and the fold
+  // to a memcmp needs the other to have the bytes. The loads that makes, or
+  // the one of an empty string, go when nothing uses the result.
+  SmallPtrSet<const Value *, 8> seen;
+  if (is_contained<StringRef>({"strcmp", "strncmp", "memcmp", "bcmp"}, name) && !matters(&c, seen))
+    return false;
+  if (name == "strcmp")
+    return known(0) || known(1);
+  if (name == "strncmp")
+    return constant(2) && (known(0) || known(1));
+  if (name == "memcmp" || name == "bcmp")
+    return constant(2) && (known(0, constant(2)) || known(1, constant(2)));
+  return true;
+}
+
+// Leaves the other calls to the models, which make every read.
+static void keepLibraryReads(Module &m, const StringSet<> &models) {
+  for (Function &f : m) {
+    if (!models.contains(f.getName()))
+      continue;
+    for (User *u : f.users())
+      if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f &&
+                                           c->getFunctionType() == f.getFunctionType() &&
+                                           !foldKeepsReads(*c, f.getName()))
+        c->addFnAttr(Attribute::NoBuiltin);
   }
 }
 
@@ -6592,6 +6751,57 @@ static void releaseExpiredLocals(Module &m, ArrayRef<WeakVH> held) {
       c->eraseFromParent();
   if (Function *check = m.getFunction("__vereda_check_deref"); check && check->use_empty())
     check->eraseFromParent();
+}
+
+// Where only comparisons use a local's address, InstCombine takes the local
+// to lie elsewhere and folds an equality with any other address to false. In
+// C the local may lie there (#2622). A call that captures the address holds
+// back that fold and leaves the known bits, so an alignment test still folds,
+// as does a comparison with null. releaseComparedLocals removes the calls.
+static SmallVector<WeakVH, 4> holdComparedLocals(Module &m) {
+  auto foreign = [](AllocaInst *a) {
+    SmallPtrSet<Value *, 8> reached{a};
+    SmallVector<Value *, 8> work{a};
+    SmallVector<ICmpInst *, 4> compares;
+    while (!work.empty())
+      for (User *u : work.pop_back_val()->users()) {
+        auto *op = dyn_cast<BinaryOperator>(u);
+        if (auto *cmp = dyn_cast<ICmpInst>(u)) {
+          if (cmp->isEquality())
+            compares.push_back(cmp);
+        } else if ((isa<GEPOperator, CastInst, PHINode, SelectInst, FreezeInst>(u) ||
+                    (op && is_contained({Instruction::Add, Instruction::Sub, Instruction::Xor},
+                                        op->getOpcode()))) &&
+                   reached.insert(u).second) {
+          work.push_back(u);
+        }
+      }
+    return any_of(compares, [&](ICmpInst *cmp) {
+      Value *x = cmp->getOperand(0), *y = cmp->getOperand(1);
+      return !isa<ConstantPointerNull>(x) && !isa<ConstantPointerNull>(y) &&
+             reached.contains(x) != reached.contains(y);
+    });
+  };
+  SmallVector<WeakVH, 4> held;
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *a = dyn_cast<AllocaInst>(&i); a && foreign(a)) {
+        FunctionCallee hold = m.getOrInsertFunction(
+            "__vereda_hold_address", Type::getVoidTy(m.getContext()), a->getType());
+        auto *fn = cast<Function>(hold.getCallee());
+        fn->setDoesNotThrow();
+        fn->setOnlyAccessesInaccessibleMemory();
+        held.push_back(CallInst::Create(hold, {a}, "", std::next(a->getIterator())));
+      }
+  return held;
+}
+
+static void releaseComparedLocals(Module &m, ArrayRef<WeakVH> held) {
+  for (const WeakVH &h : held)
+    if (auto *c = cast_or_null<CallInst>(h))
+      c->eraseFromParent();
+  if (Function *hold = m.getFunction("__vereda_hold_address"))
+    hold->eraseFromParent();
 }
 
 static Error runLatePromotion(Module &m, StringRef pipeline) {
@@ -8989,6 +9199,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       library.setUnavailable(fn);
   }
   keepModelledCalls(*module, modelledNames);
+  if (derefCheck)
+    keepLibraryReads(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
@@ -8998,8 +9210,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // after beforeCombine has observed the unanchored IR, before the first
   // InstCombine.
   auto witnessAnchors = bits ? keepWitnessState(*module) : SmallVector<WeakTrackingVH, 4>();
+  auto compared = holdComparedLocals(*module);
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)", &library))
     return std::move(e);
+  releaseComparedLocals(*module, compared);
   restoreMissingArguments(missingArguments);
   // Each combining pass can infer poison-generating flags again. Do not let
   // the next pass use them to discard behaviour the walker must check.
@@ -9254,7 +9468,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
+    auto compared = holdComparedLocals(*module);
     settleOverflowChecks(*module, library);
+    releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:

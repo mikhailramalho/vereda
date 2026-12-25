@@ -1,4 +1,5 @@
 #include "walker/synthesis.h"
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DynamicAPInt.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/Support/raw_ostream.h>
@@ -199,8 +200,51 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
     return false;
   bool checkedStutter = checkStutterFirst;
   std::vector<APInt> model;
+  // Once no single column ranks a component, collect samples afresh and
+  // let only the 'moving' columns change in them. The candidates then
+  // weigh those columns alone, and samples that cancel, which refute every
+  // rank, are found in that small space. A column joins only when the
+  // current candidate ranks all transitions that leave it at rest, hence
+  // at most once. True means that no transition at all satisfies 'bad'.
+  bool mixed = false;
+  BitVector moving(pre.size());
+  auto refuted = [&](encode::Term bad) {
+    auto relation = t.land(next, bad);
+    auto rest = [&](size_t i) { return t.eq(pre[i], post[i]); };
+    model.clear();
+    if (mixed && moving.any() && !moving.all()) {
+      auto resting = relation;
+      for (size_t i = 0; i < pre.size(); ++i)
+        if (!moving[i])
+          resting = t.land(resting, rest(i));
+      if (!query(resting, watch, model))
+        return false;
+      model.clear();
+    }
+    if (query(relation, watch, model))
+      return true;
+    if (!mixed)
+      return false;
+    for (size_t i = 0; i < pre.size() && model.size() == watch.size(); ++i) {
+      if (moving[i])
+        continue;
+      auto trial = t.land(relation, rest(i));
+      if (model[i] != model[i + pre.size()]) {
+        std::vector<APInt> found;
+        if (query(trial, watch, found)) {
+          moving.set(i);
+          continue;
+        }
+        model = std::move(found);
+      }
+      relation = trial;
+    }
+    return false;
+  };
   while (!query(next, watch, model)) {
     std::vector<Vector> samples;
+    mixed = false;
+    moving.reset();
     for (;;) {
       if (model.size() != watch.size())
         return false;
@@ -220,8 +264,7 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
         if (*found < 0)
           std::swap(x, y);
         auto increase = j < pre.size() ? t.ult(x, y) : t.slt(x, y);
-        model.clear();
-        if (query(t.land(next, increase), watch, model)) {
+        if (refuted(increase)) {
           next = t.land(next, t.eq(x, y));
           break;
         }
@@ -230,12 +273,19 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
       if (!checkedStutter && canStutter())
         return false;
       checkedStutter = true;
+      if (!mixed) {
+        mixed = true;
+        samples.clear();
+        if (refuted(t.boolean(true)))
+          return false;
+        continue;
+      }
 
       // A transition increasing at least one weighted term while
       // decreasing none refutes every rank with these coefficient signs.
       // This comparison-only query can reject a large multiplier before
       // building it. UNSAT here is never enough to accept a candidate.
-      auto noDecrease = next;
+      auto noDecrease = t.boolean(true);
       auto changed = t.boolean(false);
       for (size_t j = 0; j < weights.size(); ++j) {
         if (weights[j] == 0)
@@ -247,8 +297,7 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
         noDecrease = t.land(noDecrease, j < pre.size() ? t.ule(x, y) : t.sle(x, y));
         changed = t.lor(changed, t.lnot(t.eq(x, y)));
       }
-      model.clear();
-      if (!query(t.land(noDecrease, changed), watch, model))
+      if (!refuted(t.land(noDecrease, changed)))
         continue;
       // The exact signed width of pre - post is w + 1 for either
       // interpretation. Build the high bit separately so that common
@@ -290,8 +339,7 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
         auto d = t.concat(high, t.sub(x, y));
         gap = t.add(gap, t.mul(t.sext(d, width - d.width()), t.bv(coeff[j].sext(width))));
       }
-      model.clear();
-      if (query(t.land(next, t.slt(gap, zero)), watch, model)) {
+      if (refuted(t.slt(gap, zero))) {
         next = t.land(next, t.eq(gap, zero));
         break;
       }
