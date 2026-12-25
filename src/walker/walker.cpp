@@ -137,14 +137,114 @@ Term candidateInRange(encode::Terms &t, Term value, const ConstantRange &range) 
   return results.lookup(value.id());
 }
 
-// Both the live step and a saved base visit test the same modular sum.
-// The latter validates widths before using the recorded terms.
 Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) {
   if (c.modulus)
     sum = t.urem(sum, t.bv(*c.modulus));
   Term in = t.boolean(false);
   for (const ConstantRange &r : c.allowed)
     in = t.lor(in, candidateInRange(t, sum, r));
+  return in;
+}
+
+// Whether a linear candidate's sum (terms, allowed, modulus) holds for the
+// values input gives. The live step, which checks and then assumes the claim,
+// and the screens on recorded visits share it, so that they state the same
+// claim. Null where input has no value or one of another width.
+Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
+                          function_ref<Term(const Value *)> input) {
+  SmallVector<std::pair<Term, APInt>, 4> terms;
+  unsigned w = c.allowed[0].getBitWidth();
+  APInt constantSum(w, 0);
+  const bool wide = c.terms.size() > terms.capacity();
+  DenseMap<const void *, unsigned> positions;
+  for (const auto &[v, coefficient] : c.terms) {
+    Term x = input(v);
+    if (!x || coefficient.getBitWidth() != w || (!x.isBV() && !x.isBool()) ||
+        (x.width() != w && (!c.zeroExtendTerms || x.width() > w)))
+      return {};
+    if (x.isBool())
+      x = t.ite(x, t.bv(1, w), t.bv(0, w));
+    else if (x.width() < w)
+      x = t.zext(x, w - x.width());
+    if (const APInt *k = t.constant(x)) {
+      constantSum += coefficient * (*k);
+      continue;
+    }
+    if (wide) {
+      auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
+      if (!inserted) {
+        terms[it->second].second += coefficient;
+        continue;
+      }
+    } else {
+      auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
+      if (it != terms.end()) {
+        it->second += coefficient;
+        continue;
+      }
+    }
+    terms.emplace_back(x, coefficient);
+  }
+  llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
+  Term in = t.boolean(false);
+  if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
+    // Cancel the common update before moving terms to opposite sides of
+    // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
+    // modulo 2^w, even when k is its own negative.
+    if (terms.size() <= 4) {
+      for (size_t i = 0; i < terms.size(); ++i)
+        for (size_t j = i + 1; j < terms.size(); ++j)
+          if (terms[i].second == -terms[j].second)
+            t.cancelConditional(terms[i].first, terms[j].first);
+    } else {
+      // Cancellation mutates operands. Preserve the original pair order,
+      // including coefficients that are their own modular negatives.
+      DenseMap<APInt, SmallVector<unsigned, 2>> partners;
+      for (unsigned i = 0; i < terms.size(); ++i)
+        partners[terms[i].second].push_back(i);
+      for (unsigned i = 0; i < terms.size(); ++i) {
+        auto it = partners.find(-terms[i].second);
+        if (it == partners.end()) continue;
+        const auto &indices = it->second;
+        for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
+          t.cancelConditional(terms[i].first, terms[*j].first);
+      }
+    }
+    APInt rhsConst = c.allowed[0].getLower() - constantSum;
+    auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
+    if (terms.empty()) {
+      in = t.boolean(rhsConst.isZero());
+    } else if (terms.size() == 1 && isUnit(terms[0].second)) {
+      APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
+      in = t.eq(terms[0].first, t.bv(val));
+    } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
+               terms[0].second == -terms[1].second) {
+      in = t.eq(terms[0].first, terms[1].first);
+    } else {
+      // Move negative coefficients to the right in the same bit-vector
+      // width. Negation is modular even for the minimum signed coefficient.
+      Term left, right;
+      if (!rhsConst.isZero())
+        right = t.bv(rhsConst);
+      for (const auto &[x, coeff] : terms) {
+        bool negative = coeff.isNegative();
+        APInt magnitude = negative ? -coeff : coeff;
+        Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
+        Term &side = negative ? right : left;
+        side = side ? t.add(side, term) : term;
+      }
+      in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
+    }
+  } else {
+    Term sum;
+    for (const auto &[x, coeff] : terms) {
+      Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
+      sum = sum ? t.add(sum, term) : term;
+    }
+    if (!constantSum.isZero() || !sum)
+      sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
+    in = candidateAllowed(t, c, sum);
+  }
   return in;
 }
 
@@ -4080,8 +4180,10 @@ public:
     SmallVector<std::pair<Term, bool>> globals;
     if (!threadMemoryAdmission.empty())
       for (const GlobalVariable &g : threadMain->getParent()->globals())
-        if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
-            (reads || !g.isConstant()) && !mutexType(g.getValueType()))
+        // A constant without an initializer has one unknown value in a run.
+        if ((g.hasInitializer() ? !g.isExternallyInitialized()
+                                : g.isConstant() && g.getValueType()->isSized()) &&
+            !g.isThreadLocal() && (reads || !g.isConstant()) && !mutexType(g.getValueType()))
           globals.emplace_back(mem.global(&g), g.isConstant());
     auto ownerId = [&](const auto &entry) { return mem.object(entry.pointer); };
     auto globalIndex = index(globals, [&](auto entry) { return mem.object(entry.first); });
@@ -7687,96 +7789,9 @@ private:
       Term x = enc.value(left), y = enc.value(right), zero = t.bv(0, x.width());
       return t.land(t.land(t.slt(zero, x), t.slt(zero, y)), t.lnot(t.smulo(x, y)));
     }
-    SmallVector<std::pair<Term, APInt>, 4> terms;
-    unsigned w = c.allowed[0].getBitWidth();
-    APInt constantSum(w, 0);
-    const bool wide = c.terms.size() > terms.capacity();
-    DenseMap<const void *, unsigned> positions;
-    for (const auto &[v, coefficient] : c.terms) {
-      Term x = input(v);
-      if (c.zeroExtendTerms)
-        x = enc.resize(x, w, false);
-      if (coefficient.getBitWidth() == 1) // a boolean term
-        x = t.ite(x, t.bv(1, 1), t.bv(0, 1));
-      if (const APInt *k = t.constant(x)) {
-        constantSum += coefficient * (*k);
-        continue;
-      }
-      if (wide) {
-        auto [it, inserted] = positions.try_emplace(x.id(), terms.size());
-        if (!inserted) {
-          terms[it->second].second += coefficient;
-          continue;
-        }
-      } else {
-        auto it = llvm::find_if(terms, [&](const auto &p) { return p.first == x; });
-        if (it != terms.end()) {
-          it->second += coefficient;
-          continue;
-        }
-      }
-      terms.emplace_back(x, coefficient);
-    }
-    llvm::erase_if(terms, [](const auto &p) { return p.second.isZero(); });
-    Term in = t.boolean(false);
-    if (!c.modulus && c.allowed.size() == 1 && c.allowed[0].isSingleElement()) {
-      // Cancel the common update before moving terms to opposite sides of
-      // the equality. For any coefficient k, k*x + (-k)*y is k*(x-y)
-      // modulo 2^w, even when k is its own negative.
-      if (terms.size() <= 4) {
-        for (size_t i = 0; i < terms.size(); ++i)
-          for (size_t j = i + 1; j < terms.size(); ++j)
-            if (terms[i].second == -terms[j].second)
-              t.cancelConditional(terms[i].first, terms[j].first);
-      } else {
-        // Cancellation mutates operands. Preserve the original pair order,
-        // including coefficients that are their own modular negatives.
-        DenseMap<APInt, SmallVector<unsigned, 2>> partners;
-        for (unsigned i = 0; i < terms.size(); ++i)
-          partners[terms[i].second].push_back(i);
-        for (unsigned i = 0; i < terms.size(); ++i) {
-          auto it = partners.find(-terms[i].second);
-          if (it == partners.end()) continue;
-          const auto &indices = it->second;
-          for (auto j = llvm::upper_bound(indices, i); j != indices.end(); ++j)
-            t.cancelConditional(terms[i].first, terms[*j].first);
-        }
-      }
-      APInt rhsConst = c.allowed[0].getLower() - constantSum;
-      auto isUnit = [](const APInt &k) { return k.isOne() || (-k).isOne(); };
-      if (terms.empty()) {
-        in = t.boolean(rhsConst.isZero());
-      } else if (terms.size() == 1 && isUnit(terms[0].second)) {
-        APInt val = terms[0].second.isOne() ? rhsConst : -rhsConst;
-        in = t.eq(terms[0].first, t.bv(val));
-      } else if (terms.size() == 2 && rhsConst.isZero() && isUnit(terms[0].second) &&
-                 terms[0].second == -terms[1].second) {
-        in = t.eq(terms[0].first, terms[1].first);
-      } else {
-        // Move negative coefficients to the right in the same bit-vector
-        // width. Negation is modular even for the minimum signed coefficient.
-        Term left, right;
-        if (!rhsConst.isZero())
-          right = t.bv(rhsConst);
-        for (const auto &[x, coeff] : terms) {
-          bool negative = coeff.isNegative();
-          APInt magnitude = negative ? -coeff : coeff;
-          Term term = magnitude.isOne() ? x : t.mul(t.bv(magnitude), x);
-          Term &side = negative ? right : left;
-          side = side ? t.add(side, term) : term;
-        }
-        in = t.eq(left ? left : t.bv(0, w), right ? right : t.bv(0, w));
-      }
-    } else {
-      Term sum;
-      for (const auto &[x, coeff] : terms) {
-        Term term = coeff.isOne() ? x : t.mul(t.bv(coeff), x);
-        sum = sum ? t.add(sum, term) : term;
-      }
-      if (!constantSum.isZero() || !sum)
-        sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
-      in = candidateAllowed(t, c, sum);
-    }
+    // Evaluable has checked every width and named only values input knows.
+    Term in = linearCandidateHolds(t, c, input);
+    assert(in && "an evaluable linear candidate");
     if (c.ifSignedLE)
       in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
     return in;
@@ -8638,11 +8653,30 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // Recomputing a constant displacement from the same frame argument or
+  // storage object after waking preserves the address. A reloaded pointer
+  // or a changing subscript would require a separate invariant.
+  static Value *waitBase(Value *p) {
+    while (auto *gep = dyn_cast<GEPOperator>(p)) {
+      if (!gep->hasAllConstantIndices()) return nullptr;
+      p = gep->getPointerOperand();
+    }
+    if (isa<GlobalVariable, Argument>(p)) return p;
+    auto *local = dyn_cast<AllocaInst>(p);
+    return local && local->isStaticAlloca() ? local : nullptr;
+  }
+
   // A wrapper may construct a private deadline and check the return
   // value. Its calls must have no observable effect except the wait and
   // checks, and every return must follow the wait. One invocation then
   // covers every choice of timeout or spurious return, including errors.
-  GlobalVariable *transparentWaitMutex(Loop *l, CallBase &site) {
+  Value *transparentWaitMutex(Loop *l, CallBase &site) {
+    // The direct wait has no deadline or wrapper assertions. Both
+    // addresses still undergo ordinary synchronization admission.
+    Function &callee = *site.getCalledFunction();
+    if (threads && callee.getMetadata("vereda.linked.model") &&
+        callee.getName() == "pthread_cond_wait" && site.arg_size() == 2)
+      return waitBase(site.getArgOperand(0)) ? waitBase(site.getArgOperand(1)) : nullptr;
     // An argument derived from a fresh predicate read could change a
     // helper's assertion on a later failed test.
     for (Value *arg : site.args())
@@ -8703,15 +8737,16 @@ private:
   // tests. Inspect the whole module independently of thread walk order.
   // Only direct probes on distinct global objects are disjoint. An
   // address-taken probe or an unresolved mutex may observe this lock.
-  static bool hasMutexProbe(const GlobalVariable &mutex) {
+  static bool hasMutexProbe(Module &module, Value *base) {
+    auto *mutex = dyn_cast<GlobalVariable>(base);
     for (StringRef name : {"pthread_mutex_trylock", "pthread_mutex_timedlock"})
-      if (auto *probe = mutex.getParent()->getNamedValue(name))
+      if (auto *probe = module.getNamedValue(name))
         for (const Use &use : probe->uses()) {
           auto *call = dyn_cast<CallBase>(use.getUser());
           if (!call || !call->isCallee(&use) || call->arg_empty())
             return true;
           auto *other = dyn_cast<GlobalVariable>(call->getArgOperand(0));
-          if (!other || other == &mutex || other->isDeclaration() || mutex.isDeclaration())
+          if (!mutex || !other || other == mutex || other->isDeclaration() || mutex->isDeclaration())
             return true;
         }
     return false;
@@ -8730,7 +8765,7 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false, onlySCLoads = true;
+    bool readsInLatch = false, onlySCLoads = true, fields = false;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
@@ -8744,8 +8779,14 @@ private:
           if (!global || !global->hasInitializer() ||
               !global->getValueType()->isIntegerTy() ||
               load->getType() != global->getValueType() ||
-              !isa<ConstantInt>(global->getInitializer()))
-            return false;
+              !isa<ConstantInt>(global->getInitializer())) {
+            if (!load->getType()->isIntegerTy() || !waitBase(load->getPointerOperand()))
+              return false;
+            fields = true;
+          }
+        } else if (auto *gep = dyn_cast<GetElementPtrInst>(&i)) {
+          if (!waitBase(gep)) return 0;
+          fields = true;
         } else if (auto *call = dyn_cast<CallBase>(&i)) {
           if (!call->use_empty() || !call->getCalledFunction() ||
               bb == l->getHeader() || bb != latch ||
@@ -8774,6 +8815,9 @@ private:
           return false;
         }
       }
+    // Only a condition wait retains the complete predicate recheck.
+    if (fields && (!threads || sync.size() != 1))
+      return 0;
     // For a read-only SC poll, the first traversal keeps every
     // short-circuit exit and the schedule between its loads. A failed
     // traversal changes no state, so other threads can take the same
@@ -8794,7 +8838,7 @@ private:
       // error-checking unlock can fail. Walk these loops normally.
       if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
-      GlobalVariable *mutex = nullptr;
+      Value *mutex = nullptr;
       if (sync.size() == 1)
         mutex = transparentWaitMutex(l, *sync[0]);
       else if (sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
@@ -8803,7 +8847,7 @@ private:
         mutex = dyn_cast<GlobalVariable>(sync[0]->getArgOperand(0));
       if (!mutex || !reads)
         return 0;
-      observableAwait = hasMutexProbe(*mutex);
+      observableAwait = hasMutexProbe(*sync[0]->getModule(), mutex);
       return 2;
     }
     return reads ? 1 : 0;
@@ -16426,6 +16470,23 @@ private:
     Term active = guard;
     auto maximum = [&](Term a, Term b) { return t.ite(t.ult(a, b), b, a); };
     auto minimum = [&](Term a, Term b) { return t.ite(t.ult(a, b), a, b); };
+    // An item of the format, a literal byte or a whole conversion with its
+    // padding, starts at least `first` bytes into the text and ends at most
+    // `most` bytes into it on this path, so it can only store between them.
+    // After an item of unknown length the text's length may wrap, so every
+    // byte up to `limit` stays reachable.
+    auto known = [&](const Term &v) { return enc.known(enc.facts, v); };
+    uint64_t first = 0, least = 0, most = 0, limit = room;
+    if (auto r = t.range(enc.assuming(n), known))
+      limit = std::min(limit, r->hi);
+    auto item = [&](Term size) {
+      auto r = t.range(enc.assuming(size), known);
+      first = least;
+      least = SaturatingAdd(least, r ? r->lo : 0);
+      most = SaturatingAdd(most, r ? r->hi : UINT64_MAX);
+      if (most == UINT64_MAX)
+        first = least = 0;
+    };
     auto append = [&](Term count, auto character) {
       Term end = t.add(len, count);
       Term writesBytes =
@@ -16438,7 +16499,7 @@ private:
       Term last = t.sub(minimum(cap, end), one);
       storeChecks(c, writesBytes,
                   mem.advance(dest, enc.resize(last, w, false)), 1, st);
-      for (uint64_t k = 0; k < room; ++k) {
+      for (uint64_t k = first; k < std::min(most, limit); ++k) {
         Term index = t.bv(k, 64);
         Term touched = t.land(
             active, t.land(t.ult(index, cap),
@@ -16470,6 +16531,7 @@ private:
     };
     for (size_t i = 0; i < f.size(); ++i) {
       if (f[i] != '%' || f[++i] == '%') {
+        item(one);
         repeat(one, f[i]);
         continue;
       }
@@ -16563,18 +16625,20 @@ private:
                         ? t.ite(nonzero, t.bv(2, 64), zero)
                         : zero;
       Term text = t.add(t.add(digits, sign), prefix);
-      Term fill = t.sub(maximum(width, text), text);
+      Term total = maximum(width, text), fill = t.sub(total, text);
       Term padZeros =
           t.land(t.boolean(zeroFill), t.land(t.lnot(left), t.lnot(specified)));
       if (cv == 'c') {
         if (!l.empty())
           throw Unsupported("wide buffered character conversion");
-        Term fill = t.sub(maximum(width, one), one);
+        Term total = maximum(width, one), fill = t.sub(total, one);
+        item(total);
         repeat(t.ite(left, zero, fill), ' ');
         append(one, [&](Term) { return enc.resize(enc.value(a), 8, false); });
         repeat(t.ite(left, fill, zero), ' ');
         continue;
       }
+      item(total);
       repeat(t.ite(t.lor(left, padZeros), zero, fill), ' ');
       append(sign, [&](Term) {
         return t.ite(negative, t.bv('-', 8), t.bv(plus ? '+' : ' ', 8));
@@ -19772,27 +19836,19 @@ std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
   if (c.allowed.empty() || c.ifSignedLE)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
-  auto sum = t.bv(0, width);
-  for (const auto &[value, coefficient] : c.terms) {
-    encode::Term x;
-    if (auto *constant = dyn_cast<ConstantInt>(value))
-      x = t.bv(constant->getValue());
-    else if (auto it = visit.values.find(value); it != visit.values.end())
-      x = it->second;
-    if (!x || coefficient.getBitWidth() != width || (!x.isBV() && !x.isBool()) ||
-        (x.width() != width && (!c.zeroExtendTerms || x.width() > width)))
-      return std::nullopt;
-    if (x.isBool())
-      x = t.ite(x, t.bv(1, width), t.bv(0, width));
-    else if (c.zeroExtendTerms && x.width() < width)
-      x = t.zext(x, width - x.width());
-    sum = t.add(sum, t.mul(t.bv(coefficient), x));
-  }
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
     return std::nullopt;
   if (any_of(c.allowed, [&](const ConstantRange &r) { return r.getBitWidth() != width; }))
     return std::nullopt;
-  return t.land(visit.guard, t.lnot(candidateAllowed(t, c, sum)));
+  auto in = linearCandidateHolds(t, c, [&](const Value *v) -> encode::Term {
+    if (auto *constant = dyn_cast<ConstantInt>(v))
+      return t.bv(constant->getValue());
+    auto it = visit.values.find(v);
+    return it == visit.values.end() ? encode::Term{} : it->second;
+  });
+  if (!in)
+    return std::nullopt;
+  return t.land(visit.guard, t.lnot(in));
 }
 
 Error walk(Function &entry, const Options &opts, encode::Encoder &enc, memory::Memory &mem,
