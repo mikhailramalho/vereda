@@ -15033,6 +15033,17 @@ private:
     if (name == "__vereda_callback_unsupported")
       throw Unsupported("library call that may run a function of the program at " +
                         ir::location(c).display());
+    // From models/signal.c.
+    if (name == "__vereda_signal_unsupported")
+      throw Unsupported("signal whose handling is not modelled at " +
+                        ir::location(site ? *site : c).display());
+    // A failing assert follows, then SIGABRT's handler, which is not run. The
+    // assert is the violation when it is checked.
+    if (name == "__vereda_assert_handled") {
+      if (opts.assertions && counts(false))
+        return guard;
+      throw Unsupported("handler of SIGABRT after a failing assert");
+    }
     if (name == "__vereda_input_unsupported")
       throw Unsupported("recv or recvfrom flags");
     if (name == "__vereda_longjmp_unsupported")
