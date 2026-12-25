@@ -8993,7 +8993,7 @@ private:
           checkingInduction = true;
           assumingIteration = false;
         }
-        if (summarise(frame, fi, l, start)) {
+        if (summarise(frame, fi, l, start, selected)) {
           uncheckedCandidates(l);
           return;
         }
@@ -9097,7 +9097,7 @@ private:
         !headerIndices(header).empty();
     bool deferredNondetSummary = false;
     if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
-        summarise(frame, fi, l, start, &deferredNondetSummary)) {
+        summarise(frame, fi, l, start, /*selected=*/false, &deferredNondetSummary)) {
       uncheckedCandidates(l);
       return;
     }
@@ -10646,7 +10646,7 @@ private:
   // never produce a reachable counterexample in the base walk.
   std::optional<FoldSum> foldTotal(Frame &frame, FunctionInfo &fi, Loop *l,
                                    const analysis::Summary &sum, memory::State state,
-                                   Term trips, Term k, Term guard) {
+                                   Term trips, Term k, Term guard, bool selected) {
     auto mark = enc.markBindings();
     auto saved = std::exchange(enc.facts, encode::Encoder::Facts{});
     llvm::scope_exit restore([&] {
@@ -10711,6 +10711,13 @@ private:
       break;
     }
     if (!total) {
+      // A prefix can name an unknown sum so that a later fold can share
+      // or cancel it. At the step under proof, a fresh sum would discard
+      // the header invariants without supplying a relation at the exit.
+      // Keep the ordinary transition unless checked arithmetic supplies
+      // bounds on the partial and final sums below.
+      if (selected && !sum.checked)
+        return {};
       total = enc.fresh(sum.fold->getType(), "fold.total");
       folds.push_back({element, trips, total});
     }
@@ -10718,7 +10725,7 @@ private:
     return result;
   }
 
-  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin,
+  bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin, bool selected,
                  bool *deferredNondet = nullptr) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
@@ -10872,7 +10879,7 @@ private:
     if (fold) {
       Term guard = anyGuard(in->second);
       auto state = merged(in->second, guard);
-      auto folding = foldTotal(frame, fi, l, sum, state, trips, k, guard);
+      auto folding = foldTotal(frame, fi, l, sum, state, trips, k, guard, selected);
       if (!folding)
         return false;
       Term initial = enc.value(sum.fold->getIncomingValueForBlock(l->getLoopPreheader()));
