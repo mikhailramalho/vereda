@@ -109,10 +109,12 @@ struct Candidate {
     bool operator==(const ElementGoal &) const = default;
   };
   std::shared_ptr<const ElementGoal> elementGoal;
-  // With prefixStore, propose a scalar equal to the modular zero count of
-  // the initialized prefix indexed by predicateIndex.
+  // With prefixStore, propose a scalar equal to the modular sum, over the
+  // initialized prefix indexed by predicateIndex, of what the later loop
+  // that accumulates predicateFold adds for each element.
   const llvm::PHINode *predicateCounter = nullptr;
   const llvm::PHINode *predicateIndex = nullptr;
+  const llvm::PHINode *predicateFold = nullptr;
 
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
@@ -149,7 +151,8 @@ struct Candidate {
            (elementGoal == other.elementGoal ||
             (elementGoal && other.elementGoal && *elementGoal == *other.elementGoal)) &&
            prefixStore == other.prefixStore && predicateCounter == other.predicateCounter &&
-           predicateIndex == other.predicateIndex && terms == other.terms &&
+           predicateIndex == other.predicateIndex &&
+           predicateFold == other.predicateFold && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }

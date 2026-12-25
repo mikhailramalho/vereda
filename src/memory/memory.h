@@ -118,13 +118,15 @@ struct State {
   // writes remove objects and path joins intersect the sets.
   using SCForwarding = llvm::BitVector;
   std::shared_ptr<SCForwarding> scForwardable;
-  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // Proof-only modular sum, over the whole elements in [0,end), of weight,
+  // a term over the symbol element.
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
     uint64_t id;
     encode::Term base, end, count, valid;
     llvm::Type *type;
     std::vector<uint64_t> stores;
+    encode::Term element, weight;
     encode::Term data, prov;
     CellMap known, separate;
     bool matches(const State &s) const {
