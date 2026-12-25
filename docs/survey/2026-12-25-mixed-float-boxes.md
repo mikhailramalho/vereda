@@ -11,7 +11,7 @@ floating-point expression, even when both inherit an unresolved integer
 comparison. The progress measure tracks Boolean decisions and float
 exponents. It has no component for integer ranges.
 
-During the existing backward traversal of an open box, check whether a
+In the first revision, during the existing backward traversal of an open box, check whether a
 relevant decision still compares an uncertain integer. In that case require
 both halves together to reduce the outstanding work, as in the first pass.
 Splits eliminating a half still work. Reconsider the decision in each child.
@@ -20,8 +20,8 @@ Treating those views as independent integer computations lost the proof of
 `tanh_w4_r2_case_0_safe` in a trial.
 
 This only changes when to give the query back to the exact solver. No box
-is refuted by the new rule. On the mixed regression the branching pass now
-returns open after seven boxes. The solver still finds the counterexample.
+is refuted by the new rule. On the mixed regression that version returned open after seven boxes.
+The solver still found the counterexample.
 
 ## Measurements
 
@@ -66,7 +66,7 @@ I repeated file 129 in isolation after two controllers shared its log.
 Amount500 files 5 and 19 and amount100 file 128 timed out on all three
 builds. The known softmax_9_unsafe loss from #2710 also remains.
 
-## Review and revision
+## First review and revision
 
 An integer comparison may choose a sign without affecting a float bound.
 The initial change stopped the reviewer's polynomial proof after five boxes.
@@ -94,5 +94,38 @@ attributed to #2710 and recovered the five fast cases and amount500 file 51.
 File 41 hit 60 CPU seconds under load with the same 2,391 branching boxes
 and 40,767 induction boxes as before. A separate run proved it in 50.7 CPU
 seconds.
+
+## Independent numerical progress
+
+The second review showed that two different integer inputs or a bit test
+can choose the same sign as a direct comparison. Partitioning at comparison
+boundaries lost these proofs. I removed the partitioning code.
+
+The pass now follows the candidate floating input through the unresolved
+values of the parent box. It stops at Boolean decisions. If the input
+feeds every open numerical comparison without feeding the open integer
+operands, the split can use the ordinary per-child progress rule. The
+input range shrinks on both sides, and the existing measure must decrease
+in each surviving child. Otherwise the aggregate rule still applies when
+integer decisions remain. Neither rule can discard a child on its own.
+The dependency test uses the parent traversal, which child evaluation
+leaves intact. No extra interval evaluations are needed.
+
+Using only a floating midpoint in a trial lost float_req_bl_0970a and
+the wrapper cases. Probing both child midpoints separately needed extra
+evaluations. Neither trial is used. The dependency test remains conservative
+when independent numerical predicates need different axes.
+
+I measured the ten review variants with incremental BMC and k-induction
+at both widths. All 20 proved in 0.15 to 0.19 CPU seconds including the
+front end, with a median of 0.17 seconds on both this change and 04fe7b738.
+Eight further signed, unsigned, equality and compound guard cases passed at
+both widths. The mixed counterexample now reaches an endpoint proposal in
+179 boxes and the exact solver confirms FAILED.
+
+All 195 selected tests passed. All 14 gains and the seven recoveries held.
+Amount500 files 51 and 41 proved in 24.8 and 45.5 CPU seconds. Both wrapper
+file-72 tasks proved in under six CPU seconds with 395 branching boxes each.
+The 16 rek controls retained the same 14 FALSE, one TRUE and one timeout.
 
 Follow-up issues: none

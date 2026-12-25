@@ -1,9 +1,10 @@
 // RUN: -m32 --property unreach-call --incremental-bmc
 // RUN: -m64 --property unreach-call --incremental-bmc
-// EXPECT: Branching float boxes: open
+// EXPECT: Branching float boxes: reached
 // EXPECT: ^VERIFICATION FAILED$
 // Splitting the floats does not decide whether the two low bits agree.
-// The exact query can choose both a suitable word and opposite endpoints.
+// Independent float refinement can still propose opposite endpoints.
+// The exact query confirms the proposal including the integer constraint.
 extern void reach_error(void);
 extern float __VERIFIER_nondet_float(void);
 extern unsigned __VERIFIER_nondet_uint(void);

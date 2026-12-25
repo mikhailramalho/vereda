@@ -544,25 +544,15 @@ struct Formula {
     }
     case BITWUZLA_KIND_BV_ZERO_EXTEND: return n.x ? Value::range(r(0).zeroExtend(n.width)) : Value::range(r(0));
     case BITWUZLA_KIND_BV_SIGN_EXTEND: return n.x ? Value::range(r(0).signExtend(n.width)) : Value::range(r(0));
-    default:
-      if (auto pred = predicate(n.kind))
-        return compare(r(0), r(1), *pred);
-      return top(n);
-    }
-  }
-
-  static std::optional<CmpInst::Predicate> predicate(BitwuzlaKind kind) {
-    switch (kind) {
-    case BITWUZLA_KIND_EQUAL: return CmpInst::ICMP_EQ;
-    case BITWUZLA_KIND_BV_ULT: return CmpInst::ICMP_ULT;
-    case BITWUZLA_KIND_BV_ULE: return CmpInst::ICMP_ULE;
-    case BITWUZLA_KIND_BV_UGT: return CmpInst::ICMP_UGT;
-    case BITWUZLA_KIND_BV_UGE: return CmpInst::ICMP_UGE;
-    case BITWUZLA_KIND_BV_SLT: return CmpInst::ICMP_SLT;
-    case BITWUZLA_KIND_BV_SLE: return CmpInst::ICMP_SLE;
-    case BITWUZLA_KIND_BV_SGT: return CmpInst::ICMP_SGT;
-    case BITWUZLA_KIND_BV_SGE: return CmpInst::ICMP_SGE;
-    default: return std::nullopt;
+    case BITWUZLA_KIND_BV_ULT: return compare(r(0), r(1), CmpInst::ICMP_ULT);
+    case BITWUZLA_KIND_BV_ULE: return compare(r(0), r(1), CmpInst::ICMP_ULE);
+    case BITWUZLA_KIND_BV_UGT: return compare(r(0), r(1), CmpInst::ICMP_UGT);
+    case BITWUZLA_KIND_BV_UGE: return compare(r(0), r(1), CmpInst::ICMP_UGE);
+    case BITWUZLA_KIND_BV_SLT: return compare(r(0), r(1), CmpInst::ICMP_SLT);
+    case BITWUZLA_KIND_BV_SLE: return compare(r(0), r(1), CmpInst::ICMP_SLE);
+    case BITWUZLA_KIND_BV_SGT: return compare(r(0), r(1), CmpInst::ICMP_SGT);
+    case BITWUZLA_KIND_BV_SGE: return compare(r(0), r(1), CmpInst::ICMP_SGE);
+    default: return top(n);
     }
   }
 
@@ -846,7 +836,7 @@ struct Formula {
 
   // The inputs that can still change an open root in the box just evaluated,
   // widest first. The arm not taken cannot.
-  SmallVector<size_t> openInputs(ArrayRef<Value> box, SmallVectorImpl<unsigned> &decisions) {
+  SmallVector<size_t> openInputs(ArrayRef<Value> box, SmallVectorImpl<unsigned> &integer) {
     matters.resize(nodes.size());
     for (const auto *part : {&live, &inputs})
       for (unsigned i : *part) matters[i] = false;
@@ -855,12 +845,12 @@ struct Formula {
     for (unsigned i : reverse(live)) {
       if (!matters[i]) continue;
       const auto &kids = nodes[i].kids;
-      // The exponent measure also covers direct views of a float's bits.
-      // Track decisions over independent integer ranges separately.
-      if (values[i].kind == Value::Bool && llvm::any_of(kids, [&](unsigned k) {
-            return nodes[k].width && !nodes[k].bitsOf && !values[k].single();
-          }))
-        decisions.push_back(i);
+      // Exponents measure the range of a float, including direct views of
+      // its bits. Record the uncertain operands outside that measure.
+      if (values[i].kind == Value::Bool)
+        for (unsigned k : kids)
+          if (nodes[k].width && !nodes[k].bitsOf && !values[k].single())
+            integer.push_back(k);
       if (nodes[i].kind == BITWUZLA_KIND_ITE && values[kids[0]].single())
         mark(kids[values[kids[0]].canTrue ? 1 : 2]);
       else
@@ -871,41 +861,6 @@ struct Formula {
       if (matters[inputs[i]]) found.push_back(i);
     llvm::stable_sort(found, [&](size_t a, size_t b) { return size(box[a]) > size(box[b]); });
     return found;
-  }
-
-  // A set of comparisons of one integer with fixed bounds partitions its
-  // domain into intervals. Each cut settles a comparison on both sides,
-  // and the other boundaries can subdivide only the intervals they cross.
-  // Do not form a Cartesian product of independent integer partitions.
-  struct Cut {
-    unsigned input;
-    Value low, high;
-  };
-  std::optional<Cut> partition(ArrayRef<unsigned> decisions) const {
-    std::optional<Cut> cut;
-    for (unsigned i : decisions) {
-      const auto &n = nodes[i];
-      auto pred = predicate(n.kind);
-      if (!pred || n.kids.size() != 2) return std::nullopt;
-      unsigned x = n.kids[0], y = n.kids[1];
-      if (values[x].single()) {
-        std::swap(x, y);
-        pred = CmpInst::getSwappedPredicate(*pred);
-      }
-      if (!nodes[x].input || !values[x].bits || !values[y].bits) return std::nullopt;
-      const auto *bound = values[y].bits->getSingleElement();
-      if (!bound || (cut && x != cut->input)) return std::nullopt;
-      if (cut) continue;
-      auto region = ConstantRange::makeExactICmpRegion(*pred, *bound);
-      const auto &domain = *values[x].bits;
-      auto a = domain.intersectWith(region), b = domain.difference(region);
-      // A wrapped intersection can need widening. Only use exact partitions.
-      if (a.isEmptySet() || b.isEmptySet() || !region.contains(a) ||
-          !region.inverse().contains(b) || !domain.contains(a) || !domain.contains(b))
-        return std::nullopt;
-      cut = Cut{x, Value::range(a), Value::range(b)};
-    }
-    return cut;
   }
 
   // Says that each input has the value it had at the point just evaluated.
@@ -1067,9 +1022,8 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     open.pop_back();
     bool certain;
     f.possible(here.box, certain);
-    SmallVector<unsigned> decisions;
-    auto order = f.openInputs(here.box, decisions);
-    auto cut = branch ? f.partition(decisions) : std::nullopt;
+    SmallVector<unsigned> integer;
+    auto order = f.openInputs(here.box, integer);
     auto point = here.box;
     for (auto &v : point)
       v = middle(v);
@@ -1078,11 +1032,33 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
       return holds && certain ? BoxResult::Reached : BoxResult::Open;
     if (branch && f.touches(point))
       return BoxResult::Open;
+    // Splitting an independent floating input shrinks both halves of
+    // its range. Check whether that range contributes to every remaining
+    // numerical decision, without going through an integer predicate.
+    auto independent = [&](size_t at) {
+      if (integer.empty()) return true;
+      if (here.box[at].kind != Value::FP) return false;
+      SmallVector<char> depends(f.nodes.size(), false);
+      depends[f.inputs[at]] = true;
+      bool numerical = false;
+      for (unsigned i : f.live) {
+        if (!f.matters[i]) continue;
+        const auto &n = f.nodes[i];
+        bool affected = llvm::any_of(n.kids, [&](unsigned k) { return depends[k]; });
+        if (bitwuzla_term_is_bool(n.term)) {
+          if (llvm::any_of(n.kids, [&](unsigned k) { return f.nodes[k].sem && f.matters[k]; })) {
+            numerical = true;
+            if (!affected) return false;
+          }
+        } else
+          depends[i] = affected;
+      }
+      return numerical && llvm::none_of(integer, [&](unsigned k) { return depends[k]; });
+    };
     enum { None, Exponents, Conditions } best = None;
     SmallVector<Open> next;
     for (size_t at : order) {
-      bool partitioned = cut && cut->input == f.inputs[at];
-      auto [low, high] = partitioned ? std::pair{cut->low, cut->high} : halves(here.box[at]);
+      auto [low, high] = halves(here.box[at]);
       SmallVector<Open> left;
       size_t total = 0;
       auto gain = Conditions;
@@ -1098,7 +1074,7 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
       }
       if (left.size() < 2)
         gain = Conditions;
-      else if (!branch || (!decisions.empty() && !partitioned))
+      else if (!branch || (gain > best && !independent(at)))
         gain = total < here.unsettled.first + here.unsettled.second ? Conditions : None;
       if (gain > best) {
         best = gain;
