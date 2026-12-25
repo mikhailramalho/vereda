@@ -1,4 +1,4 @@
-// The candidate producers (intervals.h, recurrences.h, differences.h) on
+// The candidate producers (intervals.h, recurrences.h, affine.h) on
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
@@ -7,9 +7,7 @@
 #include "analysis/integer_rows.h"
 #include "analysis/octagons.h"
 #include "analysis/recurrences.h"
-#include "analysis/differences.h"
 #include "analysis/source_invariant.h"
-#include "analysis/path_equalities.h"
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/DIBuilder.h>
@@ -923,9 +921,6 @@ head:
     auto m = parse(ir);
     auto cs = affineCandidates(*m->getFunction("main"));
     assert(cs.size() == 2);
-    // Both producers must retain the saturated basis through the small
-    // coefficient and proposal-count filters on path equalities.
-    assert(described(pathEqualityCandidates(*m->getFunction("main"))) == described(cs));
     // Since a advances by one, a saturated relation basis has determinant
     // +/-1 in the c,b coordinates. A merely primitive rational basis has
     // determinant 2 here, losing equalities after reduction modulo 2^w.
@@ -1266,39 +1261,6 @@ int main() {
   descriptionText();
   conditionalCounterBounds();
   unsignedCountBounds();
-  // Joint path equalities are optional refinements, not eager obligations.
-  auto conditional = parse(R"(
-define i32 @main() {
-entry:
-  br label %head
-head:
-  %a = phi i32 [ 0, %entry ], [ %anext, %body ]
-  %b = phi i32 [ 0, %entry ], [ %bnext, %body ]
-  %i = phi i32 [ 0, %entry ], [ %inext, %body ]
-  %choice = call i32 @__VERIFIER_nondet_uint()
-  %more = icmp ne i32 %choice, 0
-  br i1 %more, label %body, label %exit
-body:
-  %take = call i32 @__VERIFIER_nondet_uint()
-  %which = icmp ne i32 %take, 0
-  %aplus = add i32 %a, 1
-  %bplus = add i32 %b, 1
-  %anext = select i1 %which, i32 %aplus, i32 %a
-  %bnext = select i1 %which, i32 %b, i32 %bplus
-  %inext = add i32 %i, 1
-  br label %head
-exit:
-  ret i32 0
-}
-)");
-  auto &conditionalFunction = *conditional->getFunction("main");
-  auto paths = pathEqualityCandidates(conditionalFunction);
-  assert(paths.size() == 1);
-  auto eager = described(reachableCandidates(conditionalFunction));
-  auto retry = described(reachableCandidates(conditionalFunction, true));
-  assert(llvm::none_of(eager, [&](const auto &c) { return c == paths.front().describe(); }));
-  assert(llvm::is_contained(retry, paths.front().describe()));
-
   // A flag set only where it is already set stays 0 (const.c).
   auto flag = parse(R"(
 define i32 @main() {
@@ -1567,7 +1529,7 @@ exit:
   assert(cs.front().header->getParent() == reachable->getFunction("count"));
 
   // Conditional increments merge on the same edges; entry differences may
-  // have two independent symbolic starts. A mismatched increment is rejected.
+  // have two independent symbolic starts. A mismatched increment changes the slope.
   auto differences = parse(R"(
 define i32 @main(i32 %a, i32 %b, i1 %choose, i1 %more) {
 entry:
@@ -1588,34 +1550,39 @@ exit:
   ret i32 %xn
 }
 )");
-  assert(described(differenceCandidates(*differences->getFunction("main"))) ==
+  assert(described(affineCandidates(*differences->getFunction("main"))) ==
          (Strings{"%x + -1*%y + -1*%a + %b in [0,1)"}));
   auto *bumpBlock = &*std::next(differences->getFunction("main")->begin(), 2);
   auto *yi = cast<BinaryOperator>(&*std::next(bumpBlock->begin()));
   yi->setOperand(1, ConstantInt::get(yi->getType(), 2));
-  assert(differenceCandidates(*differences->getFunction("main")).empty());
+  assert(described(affineCandidates(*differences->getFunction("main"))) ==
+         (Strings{"2*%x + -1*%y + -2*%a + %b in [0,1)"}));
 
-  auto selects = parse(R"(
-define i32 @main(i32 %a, i32 %b, i1 %choose, i1 %more) {
+  // Each counter converts the condition itself. The two conversions are one
+  // value, also through further operations on it.
+  auto shared = parse(R"(
+define i32 @main(i32 %a, i32 %b, i32 %k, i1 %choose, i1 %more) {
 entry:
   br label %head
 head:
   %x = phi i32 [ %a, %entry ], [ %xn, %head ]
   %y = phi i32 [ %b, %entry ], [ %yn, %head ]
-  %xi = add i32 %x, 1
-  %yi = add i32 %y, 1
-  %xn = select i1 %choose, i32 %xi, i32 %x
-  %yn = select i1 %choose, i32 %yi, i32 %y
+  %xc = zext i1 %choose to i32
+  %xm = mul i32 %xc, %k
+  %xn = add i32 %x, %xm
+  %yc = zext i1 %choose to i32
+  %ym = mul i32 %k, %yc
+  %yn = add i32 %y, %ym
   br i1 %more, label %head, label %exit
 exit:
   ret i32 %xn
 }
 )");
-  assert(differenceCandidates(*selects->getFunction("main")).size() == 1);
-  auto *head = &*std::next(selects->getFunction("main")->begin());
-  auto *selectIncrement = cast<BinaryOperator>(&*std::next(head->begin(), 3));
-  selectIncrement->setOperand(1, ConstantInt::get(selectIncrement->getType(), 2));
-  assert(differenceCandidates(*selects->getFunction("main")).empty());
+  assert(affineCandidates(*shared->getFunction("main")).size() == 1);
+  auto *head = &*std::next(shared->getFunction("main")->begin());
+  auto *conversion = cast<ZExtInst>(&*std::next(head->begin(), 5));
+  conversion->setOperand(0, shared->getFunction("main")->getArg(4));
+  assert(affineCandidates(*shared->getFunction("main")).empty());
 
   // The second call grows the shared return range. Revisiting the first
   // changes its SSA value even though neither call modifies the globals.
