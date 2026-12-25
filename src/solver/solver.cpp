@@ -583,36 +583,38 @@ bool DecisionDriver::solveAssuming(std::vector<Group> &groups) {
 
   // Always keep the same individual assumptions and order as sequential
   // BMC. A joint OR alone can block even the first counterexample by
-  // bit-blasting unrelated cones (#1415). Search it in a snapshot only
-  // for opposite branches, and only while the primary solve is pending.
+  // bit-blasting unrelated cones (#1415), and an individual claim the
+  // solver cannot finish blocks a violated claim asked after it (#2662).
+  // Search the OR in a snapshot, only while the primary solve is pending,
+  // and only over the leading claims of one property: a model of a later
+  // claim must not change the property the individual order would report.
   auto solveGroups = [&](std::vector<Group> pendingGroups) -> bool {
     if (!all) {
-      if (parallelWitness && incrementalBMC && !unwinding() && pendingGroups.size() > 1) {
-        SmallVector<encode::Term, 16> guards;
-        for (const Group &g : pendingGroups)
-          guards.push_back(checks[g.indices.front()].violated);
-        if (t.oppositeBranches(guards) && joint.start()) {
-          try {
-            // The parent may pass a check that holds only under the chain
-            // order while this search runs; a model in the exact order
-            // reports a failure sequential exact solving could report.
-            t.releaseChainOrder();
-            if (s.checkSatAssuming({disjunction(s, expressions(pendingGroups))}) ==
-                camada::CheckResult::SAT) {
-              for (const Group &g : pendingGroups) {
-                if (auto value = s.getBool(g.expr); value && value.value()) {
-                  joint.offer();
-                  reportFirst(g.indices.front());
-                  outs().flush();
-                  joint.finish(v.check - checks.data());
-                }
+      ArrayRef<Group> leading(pendingGroups);
+      while (!sameProperty(leading))
+        leading = leading.drop_back();
+      if (parallelWitness && incrementalBMC && !unwinding() && leading.size() > 1 &&
+          joint.start()) {
+        try {
+          // The parent may pass a check that holds only under the chain
+          // order while this search runs; a model in the exact order
+          // reports a failure sequential exact solving could report.
+          t.releaseChainOrder();
+          if (s.checkSatAssuming({disjunction(s, expressions(leading))}) ==
+              camada::CheckResult::SAT) {
+            for (const Group &g : leading) {
+              if (auto value = s.getBool(g.expr); value && value.value()) {
+                joint.offer();
+                reportFirst(g.indices.front());
+                outs().flush();
+                joint.finish(v.check - checks.data());
               }
             }
-          } catch (...) {
-            // No result from the optional search is a proof.
           }
-          std::_Exit(0);
+        } catch (...) {
+          // No result from the optional search is a proof.
         }
+        std::_Exit(0);
       }
       return checkIndividually(pendingGroups);
     }
