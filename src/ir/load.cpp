@@ -7442,7 +7442,10 @@ static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef en
   std::function<bool(Constant *)> refers = [&](Constant *c) {
     return is_contained(weak, c) ||
            (!isa<GlobalValue>(c) &&
-            any_of(c->operands(), [&](Value *v) { return refers(cast<Constant>(v)); }));
+            any_of(c->operands(), [&](Value *v) {
+              auto *op = dyn_cast<Constant>(v); // a blockaddress holds a block
+              return op && refers(op);
+            }));
   };
   Function *start = m.getFunction(entry);
   for (GlobalVariable &g : m.globals()) {
