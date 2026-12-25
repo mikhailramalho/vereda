@@ -18246,7 +18246,12 @@ private:
       for (const Instruction &i : instructions(f)) {
         for (DbgVariableRecord &d : filterDbgVars(i.getDbgRecordRange()))
           if (auto r = ir::debugRootRecord(d)) {
-            values.dropped |= d.isKillLocation();
+            // A dropped integer narrower than an address held no block.
+            values.dropped |= d.isKillLocation() &&
+                (d.getNumVariableLocationOps() == 0 || any_of(d.location_ops(), [&](Value *v) {
+                  return !v->getType()->isIntegerTy() ||
+                         v->getType()->getIntegerBitWidth() >= mem.pointerBits();
+                }));
             if (opts.induction && info(*const_cast<Function *>(&f)).li.getLoopFor(i.getParent()))
               values.loopAssigned.insert(r->variable);
             for (Value *v : d.location_ops())
@@ -18273,6 +18278,16 @@ private:
             if (auto *def = dyn_cast_or_null<Instruction>(r->value))
               precise &= def != &i && dt.dominates(def, &i);
           }
+      // A record of one part says nothing exact about another it overlaps.
+      DenseMap<ir::DebugRootVariable, SmallVector<ir::DebugRootVariable, 2>> parts;
+      for (const auto &[part, precise] : it->second)
+        parts[{part.getVariable(), std::nullopt, part.getInlinedAt()}].push_back(part);
+      for (const auto &[whole, split] : parts)
+        for (const auto &a : split)
+          for (const auto &b : split)
+            if (!(a == b) && DIExpression::fragmentsOverlap(a.getFragmentOrDefault(),
+                                                            b.getFragmentOrDefault()))
+              it->second[a] = false;
     }
     return it->second;
   }
