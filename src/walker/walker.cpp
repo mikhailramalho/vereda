@@ -759,6 +759,10 @@ public:
         opaquePublicAddress = true;
       return g->isDeclaration() || exposed(g);
     }, [this](const GlobalValue *g) { return observed(g); });
+    if (!opts.induction && !addressReadAsNumber(m))
+      for (const GlobalVariable &g : m.globals())
+        if (neverLeaves(g))
+          mem.keepInside(mem.global(&g));
     trace.pointerBits = mem.pointerBits();
     for (GlobalVariable &g : m.globals())
       if (const NamedObject *var = namedObject(&g))
@@ -5166,6 +5170,42 @@ private:
       it->second = tracker.run();
     }
     return it->second;
+  }
+
+  // Whether the address of g stays in the program: PointsTo follows what is
+  // passed to code without a body, stored where such code can read it or
+  // made an integer, and what can be reached from there, on every path. It
+  // does not look into the library models, so their globals do not count.
+  bool neverLeaves(const GlobalVariable &g) {
+    if (g.isDeclaration() || !g.hasLocalLinkage() || g.isConstant() || g.isThreadLocal() ||
+        g.getMetadata("vereda.linked.model") || !exposed(&g) || observed(&g))
+      return false;
+    const auto *pt = getPointsTo();
+    return pt && !pt->escaped(&g);
+  }
+
+  // Whether a call may give an address it is passed back as a number, or an
+  // asm may name a global in its text. PointsTo follows neither: it takes a
+  // call that only reads memory and returns no pointer to keep nothing.
+  static bool addressReadAsNumber(const Module &m) {
+    TargetLibraryInfoImpl impl(m.getTargetTriple());
+    TargetLibraryInfo tli(impl);
+    for (const Function &f : m)
+      for (const Instruction &i : instructions(f)) {
+        auto *c = dyn_cast<CallBase>(&i);
+        if (!c || isa<IntrinsicInst>(c))
+          continue;
+        if (c->isInlineAsm() && !ir::asmMutableGlobals(*c).empty())
+          return true;
+        const Function *callee = ir::calledFunction(*c);
+        LibFunc lib;
+        if (c->getType()->isVoidTy() || c->getType()->isPointerTy() || !c->onlyReadsMemory() ||
+            (callee && (!callee->isDeclaration() || tli.getLibFunc(*callee, lib))))
+          continue;
+        if (any_of(c->args(), [](const Use &a) { return a->getType()->isPointerTy(); }))
+          return true;
+      }
+    return !m.getModuleInlineAsm().empty();
   }
 
   // Address bytes can outlive a call without capturing pointer provenance.
@@ -15130,6 +15170,8 @@ private:
     if (name == "__VERIFIER_nondet_memory" || name == "__vereda_input_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
       bool input = name == "__vereda_input_memory";
+      if (!input)
+        mem.keepNothingInside();
       if (input) {
         Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
         const Instruction &at = c.getDebugLoc() || !site ? c : *site;
@@ -15880,6 +15922,8 @@ private:
                   name.starts_with("__vereda_unknown_target"))
                      ? mem.headerPointer()
                      : enc.fresh(c.getType(), tag(), true);
+      if (c.getType()->isPointerTy())
+        mem.cameFromOutside(mem.address(ret), t.boolean(true));
       // C17 7.21.8.2: fwrite returns at most nmemb, and 0 when size or
       // nmemb is 0.
       if (name == "fwrite" && c.arg_size() == 4 &&

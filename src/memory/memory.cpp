@@ -1320,6 +1320,16 @@ Term Memory::outsideAddress(Term a) {
   return r;
 }
 
+void Memory::cameFromOutside(Term a, Term when) {
+  if (t.isFalse(when))
+    return;
+  for (uint64_t id : kept) {
+    ensureLayout(id);
+    const Object &o = objects[id];
+    t.addLayout(t.implies(when, t.lor(t.ult(a, o.base), t.ult(t.add(o.base, o.size), a))));
+  }
+}
+
 Term Memory::fromCodeAddress(Term a) {
   if (llvm::is_contained(codeAddresses, a))
     return fromAddress(a);
@@ -5368,6 +5378,7 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term noObject = trackGarbage ? is(NoObjectProvenance) : t.boolean(false);
       Term isInt = t.lor(t.lor(t.lor(intProv, env), noObject),
                          t.lor(is(RuntimeProvenance), tame));
+      cameFromOutside(a, env);
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = conv;
       if (!t.isTrue(isInt)) {
