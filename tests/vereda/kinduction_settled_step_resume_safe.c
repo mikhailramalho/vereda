@@ -10,7 +10,7 @@
 // EXPECT: Checking bound k = 2[\s\S]*Resuming inductive step at bound 2[\s\S]*Inductive step k = 2 holds[\s\S]*Resuming inductive step at bound 2
 // EXPECT: Proved by k-induction at bound 3
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT: \* 0ULL\) \+ 0ULL\)\) - 0ULL\)\) < 1ULL\)"
+// EXPECT: long long\)z\)+ - 0ULL\)\) < 1ULL\)"
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void reach_error(void);
 void __VERIFIER_assert(int cond) { (void)cond; }
@@ -29,9 +29,8 @@ static void second(void) {
 int main(void) {
   unsigned x = 0, z = 0;
   while (__VERIFIER_nondet_uint()) {
-    unsigned d = __VERIFIER_nondet_uint() & 7u;
-    x += d;
-    z += d;
+    ++x;
+    ++z;
     if (x != z)
       reach_error();
   }

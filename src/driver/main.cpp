@@ -4274,8 +4274,6 @@ static int run(int argc, char **argv) {
                << " in " << affineStats.hulls << " hulls, " << affine.size()
                << " equalities\n";
         for (auto &c : affine) {
-          if (!relevantHeader(c))
-            continue;
           auto equivalent = [&](const auto &known) {
             return vereda::analysis::sameAffineEquality(known, c);
           };

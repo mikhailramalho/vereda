@@ -8,6 +8,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/bit.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
@@ -24,6 +25,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 using namespace llvm;
 namespace vereda::analysis {
@@ -317,7 +319,42 @@ struct RegionHints {
   }
 };
 
+// The domain gives a value it does not model a coordinate of its own. Two
+// computations of one pure expression have to share it: x += c * d; y += c * d
+// keeps x - y. Map each to the dominating one over the same operands, which
+// still holds the value there, as in common subexpression elimination.
+using Leaders = DenseMap<const Value *, const Value *>;
+const Value *leader(const Leaders &leaders, const Value *v) {
+  auto it = leaders.find(v);
+  return it == leaders.end() ? v : it->second;
+}
+Leaders sharedExpressions(const DominatorTree &dt) {
+  using Key = std::tuple<unsigned, unsigned, Type *, SmallVector<const Value *, 3>>;
+  std::map<Key, SmallVector<const Instruction *, 1>> computed;
+  Leaders leaders;
+  for (auto *node : depth_first(dt.getRootNode()))
+    for (auto &i : *node->getBlock()) {
+      if (!isa<BinaryOperator, CastInst, CmpInst, SelectInst>(i))
+        continue;
+      SmallVector<const Value *, 3> operands;
+      for (const Value *v : i.operands())
+        operands.push_back(leader(leaders, v));
+      if (i.isCommutative())
+        llvm::sort(operands);
+      auto *cmp = dyn_cast<CmpInst>(&i);
+      auto &earlier = computed[{i.getOpcode(), cmp ? cmp->getPredicate() : 0,
+                                i.getType(), std::move(operands)}];
+      auto same = llvm::find_if(earlier, [&](auto *e) { return dt.dominates(e, &i); });
+      if (same != earlier.end())
+        leaders[&i] = *same;
+      else
+        earlier.push_back(&i);
+    }
+  return leaders;
+}
+
 struct Hull {
+  const Leaders &leaders;
   const RegionHints *region;
   DenseSet<const PHINode *> widened;
   Loop &loop;
@@ -353,6 +390,7 @@ struct Hull {
     auto *b = dyn_cast<BinaryOperator>(v);
     return b && loop.contains(b) && affineOperation(*b) &&
            llvm::all_of(b->operands(), [&](const Value *operand) {
+             operand = leader(leaders, operand);
              // An unmodeled constant makes the old transfer opaque. Keep
              // its result coordinate so repeated uses still share it.
              return operand->getType()->isIntegerTy(width) &&
@@ -361,6 +399,7 @@ struct Hull {
            });
   }
   void add(const Value *v) {
+    v = leader(leaders, v);
     if (!v->getType()->isIntegerTy(width) || isa<Constant>(v) ||
         !needed.contains(v) || inlineArithmetic(v) || index.count(v))
       return;
@@ -369,8 +408,8 @@ struct Hull {
   }
   Hull(Loop &l, unsigned w, const DenseSet<const Value *> *selection,
        ArrayRef<const LoadInst *> descriptors, const Writers &writers,
-       bool entry, const RegionHints *region = nullptr)
-      : region(region), loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
+       bool entry, const Leaders &leaders, const RegionHints *region = nullptr)
+      : leaders(leaders), region(region), loop(l), width(w), dl(l.getHeader()->getModule()->getDataLayout()),
         writers(writers), entryFunction(entry) {
     // Only coordinates read by a retained transfer can affect the header
     // projection. Unsupported instructions introduce independent directions;
@@ -405,7 +444,10 @@ struct Hull {
     while (!todo.empty()) {
       const Value *v = todo.pop_back_val();
       if (!v->getType()->isIntegerTy(w) || isa<Constant>(v) ||
-          (selection && !selection->contains(v)) || !needed.insert(v).second)
+          (selection && !selection->contains(v)))
+        continue;
+      v = leader(leaders, v);
+      if (!needed.insert(v).second)
         continue;
       auto *i = dyn_cast<Instruction>(v);
       if (!i || !l.contains(i))
@@ -446,9 +488,11 @@ struct Hull {
     // unless literally identical. No assumption about their ranges is needed.
     for (auto *b : l.blocks())
       for (auto &i : *b)
-        for (auto &v : i.operands())
+        for (const Value *v : i.operands()) {
+          v = leader(leaders, v);
           if (auto *inst = dyn_cast<Instruction>(v); !inst || !l.contains(inst))
             add(v);
+        }
     externalEnd = values.size();
     for (auto *b : l.blocks())
       for (auto &i : *b)
@@ -470,6 +514,7 @@ struct Hull {
     }
   }
   std::optional<SparseRow> expression(const Value *v) const {
+    v = leader(leaders, v);
     SparseRow r;
     if (auto *c = dyn_cast<ConstantInt>(v)) {
       if (c->getBitWidth() != width)
@@ -820,6 +865,9 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
              const DenseSet<const Value *> *needed, AffineStats *stats) {
   DominatorTree dt(f);
   LoopInfo li(dt);
+  if (li.empty())
+    return;
+  Leaders leaders = sharedExpressions(dt);
   for (Loop *loop : li.getLoopsInPreorder()) {
     std::vector<unsigned> widths;
     for (auto &p : loop->getHeader()->phis())
@@ -833,14 +881,14 @@ void analyze(Function &f, bool entry, std::vector<Candidate> &out,
         widths.push_back(w);
     RegionHints region(*loop, li, dt);
     for (unsigned w : widths) {
-      Hull hull(*loop, w, needed, descriptors[w], writers, entry);
+      Hull hull(*loop, w, needed, descriptors[w], writers, entry, leaders);
       if (stats) {
         ++stats->hulls;
         stats->coordinates += hull.values.size();
       }
       auto cs = hull.run();
       if (!region.constants.empty()) {
-        Hull specialized(*loop, w, needed, descriptors[w], writers, entry, &region);
+        Hull specialized(*loop, w, needed, descriptors[w], writers, entry, leaders, &region);
         if (stats) {
           ++stats->hulls;
           stats->coordinates += specialized.values.size();

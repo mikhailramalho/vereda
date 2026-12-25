@@ -5,9 +5,7 @@
 #include "analysis/writes.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
-#include "analysis/differences.h"
 #include "analysis/intervals.h"
-#include "analysis/path_equalities.h"
 #include "analysis/recurrences.h"
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -2448,8 +2446,6 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
           storedObjects(*loop, dt, graph, stores, out);
       if (quotientProducts)
         quotientProductCandidates(*f, out);
-      for (auto &c : differenceCandidates(*f))
-        out.push_back(std::move(c));
     } else {
       // A property inside the nest may fail in the abstract step before it
       // reaches an inner cut. Propose the enclosing counter comparisons at
@@ -2473,8 +2469,6 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         stackCells(*loop, dt, out);
         writtenPrefix(*loop, goals, out);
       }
-      for (auto &c : pathEqualityCandidates(*f))
-        out.push_back(std::move(c));
     }
     for (auto &c : recurrenceCandidates(*f, additionalRecurrences, &graph))
       out.push_back(std::move(c));
@@ -2488,11 +2482,10 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
           work.push_back(callee);
   }
   // Producers can propose the same claim; the step would check it twice. They
-  // can also write it in two forms: the differences keep constant starts as
-  // terms where the recurrences fold them into the allowed values. So compare
-  // candidates with constant terms of the sum's width folded into the allowed
-  // values (exact under wrapping, but not under a remainder) and the terms
-  // sorted. The first form proposed stays.
+  // can also write it in two forms, with a constant start kept as a term or
+  // folded into the allowed values. So compare candidates with constant terms of
+  // the sum's width folded into the allowed values (exact under wrapping, but
+  // not under a remainder) and the terms sorted. The first form proposed stays.
   ModuleSlotTracker slots(entry.getParent(), false);
   auto normal = [&](Candidate c) {
     unsigned w = c.allowed.empty() ? 1 : c.allowed.front().getBitWidth();
