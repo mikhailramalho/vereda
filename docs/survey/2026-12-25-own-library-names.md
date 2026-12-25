@@ -44,6 +44,9 @@ strdup, strlen, memcpy, strchr, strtol and others) gave the same verdict
 before and after, with no wrong one: 15 decided, one UNKNOWN and eight timeouts
 at 60 s.
 
+Five imported ESBMC tests of programs that define fma, fabs, remainder or
+nearbyint now give the answer they expect and run as CORE.
+
 The search for a repeated state still declines a function with a library name,
 so a loop that never ends because of one can be UNKNOWN.
 

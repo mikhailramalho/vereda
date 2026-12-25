@@ -26,6 +26,3 @@ int main(void)
 }
 // Imported from ESBMC regression/esbmc/irep2_only_ieee_shadowed_fail
 // EXPECT: ^VERIFICATION FAILED$
-// Vereda: unmet EXPECT: ^VERIFICATION FAILED$
-// MODE: FUTURE
-// Vereda: verdict SUCCESSFUL
