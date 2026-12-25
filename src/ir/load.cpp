@@ -6753,6 +6753,57 @@ static void releaseExpiredLocals(Module &m, ArrayRef<WeakVH> held) {
     check->eraseFromParent();
 }
 
+// Where only comparisons use a local's address, InstCombine takes the local
+// to lie elsewhere and folds an equality with any other address to false. In
+// C the local may lie there (#2622). A call that captures the address holds
+// back that fold and leaves the known bits, so an alignment test still folds,
+// as does a comparison with null. releaseComparedLocals removes the calls.
+static SmallVector<WeakVH, 4> holdComparedLocals(Module &m) {
+  auto foreign = [](AllocaInst *a) {
+    SmallPtrSet<Value *, 8> reached{a};
+    SmallVector<Value *, 8> work{a};
+    SmallVector<ICmpInst *, 4> compares;
+    while (!work.empty())
+      for (User *u : work.pop_back_val()->users()) {
+        auto *op = dyn_cast<BinaryOperator>(u);
+        if (auto *cmp = dyn_cast<ICmpInst>(u)) {
+          if (cmp->isEquality())
+            compares.push_back(cmp);
+        } else if ((isa<GEPOperator, CastInst, PHINode, SelectInst, FreezeInst>(u) ||
+                    (op && is_contained({Instruction::Add, Instruction::Sub, Instruction::Xor},
+                                        op->getOpcode()))) &&
+                   reached.insert(u).second) {
+          work.push_back(u);
+        }
+      }
+    return any_of(compares, [&](ICmpInst *cmp) {
+      Value *x = cmp->getOperand(0), *y = cmp->getOperand(1);
+      return !isa<ConstantPointerNull>(x) && !isa<ConstantPointerNull>(y) &&
+             reached.contains(x) != reached.contains(y);
+    });
+  };
+  SmallVector<WeakVH, 4> held;
+  for (Function &f : m)
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (auto *a = dyn_cast<AllocaInst>(&i); a && foreign(a)) {
+        FunctionCallee hold = m.getOrInsertFunction(
+            "__vereda_hold_address", Type::getVoidTy(m.getContext()), a->getType());
+        auto *fn = cast<Function>(hold.getCallee());
+        fn->setDoesNotThrow();
+        fn->setOnlyAccessesInaccessibleMemory();
+        held.push_back(CallInst::Create(hold, {a}, "", std::next(a->getIterator())));
+      }
+  return held;
+}
+
+static void releaseComparedLocals(Module &m, ArrayRef<WeakVH> held) {
+  for (const WeakVH &h : held)
+    if (auto *c = cast_or_null<CallInst>(h))
+      c->eraseFromParent();
+  if (Function *hold = m.getFunction("__vereda_hold_address"))
+    hold->eraseFromParent();
+}
+
 static Error runLatePromotion(Module &m, StringRef pipeline) {
   auto held = holdExpiredLocals(m);
   Error e = runPipeline(m, pipeline);
@@ -9159,8 +9210,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // after beforeCombine has observed the unanchored IR, before the first
   // InstCombine.
   auto witnessAnchors = bits ? keepWitnessState(*module) : SmallVector<WeakTrackingVH, 4>();
+  auto compared = holdComparedLocals(*module);
   if (Error e = runPipeline(*module, "function(instcombine<no-verify-fixpoint>)", &library))
     return std::move(e);
+  releaseComparedLocals(*module, compared);
   restoreMissingArguments(missingArguments);
   // Each combining pass can infer poison-generating flags again. Do not let
   // the next pass use them to discard behaviour the walker must check.
@@ -9415,7 +9468,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   // The primary graph keeps the ordinary settling for every property.
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
+    auto compared = holdComparedLocals(*module);
     settleOverflowChecks(*module, library);
+    releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA
     // phis. Arrivals save phi operands, not every register from a loop:
