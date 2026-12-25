@@ -330,6 +330,48 @@ static ValueToSCEVMapTy recurrences(ScalarEvolution &se, const Loop *l) {
   return found;
 }
 
+// A tuple of affine integer recurrences repeats after 2^w visits, where
+// w is the widest component. No earlier visit may stop the execution
+// silently. With only one error site, even an earlier hit on the path
+// to a chosen visit reaches the very same witness target.
+static std::optional<Summary> periodic(const Loop *l, ScalarEvolution &se) {
+  if (!l->isInnermost())
+    return std::nullopt;
+  unsigned width = 0;
+  for (PHINode &phi : l->getHeader()->phis()) {
+    if (!phi.getType()->isIntegerTy())
+      return std::nullopt;
+    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(&phi));
+    if (!ar || ar->getLoop() != l || !ar->isAffine())
+      return std::nullopt;
+    width = std::max(width, phi.getType()->getIntegerBitWidth());
+  }
+  bool target = false;
+  for (BasicBlock *bb : l->blocks()) {
+    if (l->isLoopExiting(bb))
+      return std::nullopt;
+    for (Instruction &i : *bb) {
+      if (auto *call = dyn_cast<CallInst>(&i)) {
+        auto *f = call->getCalledFunction();
+        if (target || !f || f->getName() != "reach_error" || !call->arg_empty() ||
+            !call->getType()->isVoidTy())
+          return std::nullopt;
+        target = true;
+        continue;
+      }
+      if (!ir::integerSSAOperands(i) || i.hasPoisonGeneratingFlags() ||
+          (!isa<ICmpInst>(i) && !ir::recurrentOpcode(i)))
+        return std::nullopt;
+    }
+  }
+  if (!width || !target)
+    return std::nullopt;
+  Summary sum;
+  sum.trips = se.getConstant(APInt::getOneBitSet(width + 1, width));
+  sum.exit = nullptr;
+  return sum;
+}
+
 std::optional<Summary> Loops::match(const Loop *l) {
   BasicBlock *header = l->getHeader();
   if (threads || !l->getLoopPreheader() || !l->getLoopLatch())
@@ -337,6 +379,8 @@ std::optional<Summary> Loops::match(const Loop *l) {
   // Every completed iteration reaches this test. An exit away from the
   // header also executes part of the next iteration, even for zero trips.
   BasicBlock *test = l->isLoopExiting(header) ? header : l->getExitingBlock();
+  if (!test && counted.reachError)
+    return periodic(l, se);
   if (!test || !dt.dominates(test, l->getLoopLatch()))
     return std::nullopt;
   auto *br = dyn_cast<CondBrInst>(test->getTerminator());

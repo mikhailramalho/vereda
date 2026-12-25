@@ -33,8 +33,8 @@ struct Counted {
 struct Summary {
   // The walker unrolls small scalar loops at constant indices.
   static constexpr uint64_t UnrolledChecks = 256;
-  const llvm::SCEV *trips; // complete iterations before the exit visit
-  llvm::BasicBlock *exit;  // destination of the normal exit edge
+  const llvm::SCEV *trips; // complete iterations or one full period
+  llvm::BasicBlock *exit;  // null for an exitless periodic loop
   bool finalVisit = false; // the exit test runs after the header
   // SCEV treats a signed quotient evaluated in the header as unknown.
   llvm::BinaryOperator *quotient = nullptr;

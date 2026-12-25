@@ -10756,6 +10756,9 @@ private:
     if (!found)
       return false;
     const analysis::Summary &sum = *found;
+    if (!sum.exit && (begin || opts.induction || (opts.pragmaBounds && opts.unwind) ||
+                      !opts.loopBounds.empty() || opts.property != Property::UnreachCall))
+      return false;
     if (sum.filtered && (!opts.boundedReduction || begin))
       return false;
     if (sum.reduction && (begin || opts.induction || opts.property != Property::UnreachCall ||
@@ -10787,7 +10790,7 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (!sum.element && !fold)
+    if (sum.exit && !sum.element && !fold)
       if (auto *c = dyn_cast<SCEVConstant>(sum.trips); c && c->getAPInt().ule(UnrolledChecks))
         return false;
     // With no store, no load or call (they have checks) and no exit but
@@ -10880,7 +10883,7 @@ private:
     // A loop that only checks or counts, a few times, unrolls into reads at
     // constant indices that fold, where a summary leaves the solver a read
     // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); !sum.element && !fold && n && n->ule(UnrolledChecks))
+    if (const APInt *n = t.constant(trips); sum.exit && !sum.element && !fold && n && n->ule(UnrolledChecks))
       return false;
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
@@ -10959,9 +10962,10 @@ private:
     for (PHINode &phi : header->phis()) {
       if (walk)
         first.push_back(at(&phi, k));
-      last.push_back({&phi, at(&phi, trips)});
+      if (sum.exit)
+        last.push_back({&phi, at(&phi, trips)});
     }
-    if (!sum.finalVisit)
+    if (sum.exit && !sum.finalVisit)
       for (PHINode &phi : sum.exit->phis())
         if (auto *v = dyn_cast<Instruction>(phi.getIncomingValueForBlock(header)); v && l->contains(v))
           last.push_back({v, at(v, trips)});
@@ -11119,7 +11123,7 @@ private:
     frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
     // an entry iteration. A scalar model state is not a concrete prefix replay.
-    if (!opts.induction && !sum.element && !sum.nondet) {
+    if (sum.exit && !opts.induction && !sum.element && !sum.nondet) {
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
         trace.add(Step::ScalarSummary, entered,
@@ -11127,8 +11131,11 @@ private:
     }
     if (!t.isFalse(body)) {
       // Keep exits from the prefix separate from this iteration's exit.
-      SmallVector<Arrival, 2> prefixExits = std::move(frame.arrivals[sum.exit]);
-      frame.arrivals.erase(sum.exit);
+      SmallVector<Arrival, 2> prefixExits;
+      if (sum.exit) {
+        prefixExits = std::move(frame.arrivals[sum.exit]);
+        frame.arrivals.erase(sum.exit);
+      }
       frame.arrivals[header].push_back({body, first, representative ? *representative : st, inside});
       size_t traceBegin = trace.size();
       if (sum.filtered)
@@ -11145,6 +11152,7 @@ private:
             t.symbol("summary_offset#" + std::to_string(summaryCount),
                      s.mkBVSort(mem.pointerBits()));
       summary->filtered = sum.filtered;
+      summary->periodic = !sum.exit;
       size_t baseDepth = callStack.size();
       region(frame, fi, l);
       drive(frame, l, baseDepth);
@@ -11197,7 +11205,8 @@ private:
       }
       // Drop the back edge and the iteration's own exit.
       frame.arrivals.erase(header);
-      frame.arrivals[sum.exit] = std::move(prefixExits);
+      if (sum.exit)
+        frame.arrivals[sum.exit] = std::move(prefixExits);
       if (sum.filtered) {
         // All outputs must preserve the same nondeterministic inputs on
         // completed iterations. A rejected input cannot reach the suffix.
@@ -11307,7 +11316,7 @@ private:
       drive(frame, l, depth);
       // SCEV's exact exit count excludes a further back edge.
       frame.arrivals.erase(header);
-    } else {
+    } else if (sum.exit) {
       for (auto &[v, term] : last)
         enc.bind(v, term);
       arrive(frame, header, sum.exit, exitBound ? t.land(guard, exitBound) : guard, st);
@@ -14091,7 +14100,9 @@ private:
           }
         }
       }
-      if (!opts.induction && opts.witness && !t.constant(c))
+      // A periodic summary has no inputs in the body. Preserve the concrete
+      // prefix and target without claiming this visit took the first branch.
+      if (!opts.induction && opts.witness && !t.constant(c) && !(summary && summary->periodic))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
@@ -20175,6 +20186,7 @@ private:
     Term target{}, value{}, written{}, touched{};
     SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
+    bool periodic = false;
     bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
