@@ -14,32 +14,42 @@ After `b[n] = 0` with a symbolic n none does. It now asks the solver whether
 some byte left in the object is always zero, as it did for an object of
 symbolic size.
 
-Second, with an integer field it declined more than 32 symbolic bytes, for the
-cost of the digits' arithmetic. Past that bound an integer field now stores any
-value, as the fallback does, and only the arithmetic is left out: which fields
-match, where each starts and ends, and the result stay exact.
+Second, with an integer field it declined more than 32 symbolic bytes, because
+it did one step of 64-bit arithmetic for each byte. That count is gone. Zeros
+in front of a number add nothing, and after them the type's largest value says
+how many digits can matter (20 decimal ones for 64 bits); any digit after those
+overflows. So the arithmetic depends on the type and the field width, not on
+the length of the string. The cursor has the bits the string's length needs
+instead of a pointer's, and each step has the bits its digits need.
 
-An integer field past the bound can thus still store a value its digits do not
-give. In a thread, such an input is declined as before, and so is one with
-a conversion the reader lacks (`%f`, `%ls`).
+An argument of main is the exception. Its block has 4,096 bytes because the
+walk chose so, and nothing in the program says where the spaces and digits of a
+number stop. Unless the program put a zero in it earlier, an integer field
+there keeps the fallback. Reading all those bytes was the cost of a first
+version of this change: scanf_unknown_source_false took 8 s of CPU time instead
+of 0.3 s.
+
+Comparing with native runs showed two errors that the reader had for short
+strings too: `%%` did not skip spaces (C17 7.21.6.2p8), and C23's `%i`, which
+glibc calls `__isoc23_sscanf`, did not read a 0b prefix. Both are fixed.
+
+An input with `%f` or `%ls`, or with no zero on some path, keeps the fallback.
 
 ## Measurements
 
-The program above, by the size of b. Before, each was FAILED in under 0.1 s.
+CPU seconds for `sscanf(b, "%d", &v)` on N symbolic bytes. "Safe" asserts that
+v is unchanged without a match and 7 for "7x"; "false" asserts v is not 1234.
 
-| Bytes | Verdict | Total seconds |
-| --- | --- | ---: |
-| 40 | SUCCESSFUL | 0.6 |
-| 128 | SUCCESSFUL | 4.3 |
-| 512 | SUCCESSFUL | 60 |
-| 1500 | SUCCESSFUL | 227 |
+| N | Safe, before | Safe, after | False, before | False, after |
+| --- | --- | --- | --- | --- |
+| 40 | FAILED (wrong), 0.2 | SUCCESSFUL, 0.3 | FAILED, 0.2 | FAILED, 0.4 |
+| 128 | FAILED (wrong), 0.2 | SUCCESSFUL, 0.5 | FAILED, 0.2 | FAILED, 0.9 |
+| 512 | FAILED (wrong), 0.2 | SUCCESSFUL, 2.0 | FAILED, 0.2 | FAILED, 11.8 |
 
-Compiled with ASan and UBSan, the program ran clean on 20,000 random inputs for
-each n below 40, and the twin with one byte less overflowed.
-
-Of 60 sv-benchmarks tasks with an integer sscanf field (30 of them Juliet's),
-41 gave the same verdict before and after, 11 timed out at 60 s in both
-and 8 do not compile. One of the 41 is wrong in both, a memory-tracking
-violation reported in a Juliet task expected to be safe. None got more than 3 s slower.
+Vereda was compared with native runs under ASan and UBSan on 37 formats (all
+integer conversions and lengths, widths, `%n`, `%[`, `%s`, `%c`, `%%`,
+suppression, failures in the middle), 25 random strings of up to 47 characters
+each, at 32 and 64 bits, in C17 and C23. The string was symbolic. Every stored
+value and result agreed, and one changed expected value was refuted each time.
 
 Follow-up issues: none

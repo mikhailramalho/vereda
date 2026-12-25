@@ -4905,6 +4905,7 @@ private:
   // unchecked. envp, POSIX's third argument, is not null either.
   static constexpr unsigned MaxArgs = 8;
   static constexpr uint64_t MaxArgBytes = 4096;
+  std::vector<Term> argumentBlocks; // the objects of main's arguments
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
@@ -5016,6 +5017,7 @@ private:
       mem.observing = observedUnattributed();
       Term arg = mem.allocate(t.bv(MaxArgBytes, bits), 1, t.boolean(true), exposed(f.getArg(1)),
                               memory::Memory::Kind::Static);
+      argumentBlocks.push_back(mem.object(arg));
       mem.store(st, mem.advance(arg, t.bv(MaxArgBytes - 1, bits)), t.bv(0, 8),
                 Type::getInt8Ty(ctx));
       // argv[0] is always an argument: argc is at least 1, so argv[1] is
@@ -17058,29 +17060,28 @@ private:
     }
     if (!input->terminated)
       return std::nullopt;
-    // A fixed cursor avoids quadratic selection, but each possible
-    // integer digit still adds arithmetic to the solver. Charge the
-    // existing symbolic read limit only for bytes whose values can vary.
-    // Past it an integer conversion stores any value: which conversions
-    // match, and how many characters each takes, stay exact.
+    // The end of an argument's block is the walk's choice (MaxArgBytes), not
+    // the program's: unless a zero comes earlier, nothing the program has
+    // says where the spaces and digits of a number may stop.
     bool integers = any_of(items, [](const Conversion &cv) {
       return StringRef("diuoxX").contains(cv.conv);
     });
-    unsigned symbolic = 0;
-    for (Term &b : input->bytes) {
-      b = enc.assuming(t.given(b, guard, true));
-      symbolic += integers && !t.constant(b);
-    }
-    bool anyInteger = symbolic > MaxSymbolicStringRead;
-    if (anyInteger && threads)
+    if (integers && input->bytes.size() == input->room &&
+        is_contained(argumentBlocks, mem.object(source)))
       return std::nullopt;
+    for (Term &b : input->bytes)
+      b = enc.assuming(t.given(b, guard, true));
+    // A cursor counts at most twice the bytes, so it needs few bits: each
+    // position compared costs the solver one comparison of that width.
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
-    Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
+    unsigned cursor = Log2_64(input->bytes.size()) + 2;
+    Term pos = t.bv(0, cursor), active = t.boolean(true), assigned = t.bv(0, 32);
     Term eof = t.boolean(false);
-    auto number = [&](uint64_t n) { return t.bv(n, w); };
-    auto byte = [&](Term at) {
+    auto number = [&](uint64_t n) { return t.bv(n, cursor); };
+    // The byte k past at. Every k shares the comparisons with at.
+    auto byte = [&](Term at, uint64_t k = 0) {
       Term ch = t.bv(0, 8);
-      for (auto [i, b] : enumerate(input->bytes))
+      for (auto [i, b] : enumerate(drop_begin(input->bytes, k)))
         ch = t.ite(t.eq(at, number(i)), b, ch);
       return ch;
     };
@@ -17091,23 +17092,27 @@ private:
       return t.lor(is(ch, ' '),
                    t.land(t.uge(ch, t.bv(9, 8)), t.ule(ch, t.bv(13, 8))));
     };
-    auto skipSpace = [&] {
+    // Whether a field of this width that began at begin reaches position at.
+    auto within = [&](Term at, Term begin, uint64_t width) {
+      return width && width < input->bytes.size()
+                 ? t.ult(t.sub(at, begin), number(width))
+                 : t.boolean(true);
+    };
+    // The position after the characters from start on that match. Each source
+    // position is looked at once: a run begins only at start, so a mismatch
+    // never restarts it farther along. A sign and a base prefix before start
+    // count against the field's width.
+    auto run = [&](Term start, Term begin, uint64_t width,
+                   function_ref<Term(Term)> matches) {
+      Term end = start, reading = t.boolean(false);
       for (auto [j, ch] : enumerate(input->bytes)) {
-        Term here = t.land(active, t.eq(pos, number(j)));
-        pos = t.ite(t.land(here, space(ch)), number(j + 1), pos);
+        Term match = t.land(matches(ch), within(number(j), begin, width));
+        reading = t.land(t.lor(reading, t.eq(start, number(j))), match);
+        end = t.ite(reading, number(j + 1), end);
       }
+      return end;
     };
-    // Each field scans fixed source positions once. The match can start
-    // only at start, so a mismatch never restarts it farther along. Count
-    // an optional sign and base prefix against the original field width.
-    auto consume = [&](Term start, Term begin, uint64_t width, uint64_t j,
-                       Term match, Term &reading) {
-      if (width && width < input->bytes.size())
-        match = t.land(match, t.ult(t.sub(number(j), begin), number(width)));
-      Term here = t.land(active, t.eq(start, number(j)));
-      reading = t.land(t.lor(reading, here), match);
-      pos = t.ite(reading, number(j + 1), pos);
-    };
+    auto skipSpace = [&] { pos = run(pos, pos, 0, space); };
     auto stop = [&](Term ok, Term empty) {
       eof = t.lor(eof, t.land(active, t.land(t.lnot(ok), empty)));
       active = t.land(active, ok);
@@ -17119,8 +17124,10 @@ private:
       }
       if (f[i] != '%' || (i + 1 < f.size() && f[i + 1] == '%')) {
         char literal = f[i];
-        if (literal == '%')
+        if (literal == '%') {
           ++i;
+          skipSpace(); // %% is a conversion (C17 7.21.6.2p8)
+        }
         Term ch = byte(pos);
         stop(is(ch, literal), is(ch, 0));
         pos = t.ite(active, t.add(pos, number(1)), pos);
@@ -17167,11 +17174,9 @@ private:
         Term p = a && a->getType()->isPointerTy() ? enc.value(a) : Term{};
         if (cv == 's')
           skipSpace();
-        // Test each source byte at its fixed offset. Start at the shared
-        // cursor and stop permanently at the first mismatch or field limit.
-        Term start = pos, empty = is(byte(pos), 0), reading = t.boolean(false);
+        Term start = pos, empty = is(byte(pos), 0);
         uint64_t field = cv == 'c' && !width ? 1 : width;
-        for (auto [j, ch] : enumerate(input->bytes)) {
+        pos = run(start, start, field, [&](Term ch) {
           Term match = t.lnot(is(ch, 0));
           if (cv == 's')
             match = t.land(match, t.lnot(space(ch)));
@@ -17189,19 +17194,19 @@ private:
             }
             match = t.land(match, inverted ? t.lnot(member) : member);
           }
-          consume(start, start, field, j, match, reading);
-        }
-        Term count = t.sub(pos, start);
-        stop(t.lnot(t.eq(count, number(0))), empty);
+          return match;
+        });
+        Term count = enc.resize(t.sub(pos, start), w, false);
+        stop(t.lnot(t.eq(count, t.bv(0, w))), empty);
         if (p && !t.isFalse(active)) {
           Term touched = t.land(guard, active);
-          Term bytes = cv == 'c' ? count : t.add(count, number(1));
+          Term bytes = cv == 'c' ? count : t.add(count, t.bv(1, w));
           storeChecks(c, touched, p, 1, st);
           lengthCheck(c, touched, bytes, {p},
                       "dereference failure: array bounds violated by scanf length",
                       checks::Property::ArrayBounds);
           memory::State written = st;
-          Term from = mem.advance(source, start);
+          Term from = mem.advance(source, enc.resize(start, w, false));
           if (auto *n = t.constant(count))
             mem.copy(written, p, from, n->getZExtValue());
           else
@@ -17227,55 +17232,97 @@ private:
         pos = t.ite(t.land(active, sign), t.add(pos, number(1)), pos);
         ch = byte(pos);
         Term leadingZero = is(ch, '0');
-        Term prefix = t.boolean(false);
+        Term prefix = t.boolean(false), binary = prefix;
+        // C23's %i reads 0b too; glibc gives that function its own name.
+        bool c23 = cv == 'i' && c.getCalledOperand()->getName().contains("isoc23");
         if (cv == 'i' || cv == 'x' || cv == 'X') {
-          Term next = byte(t.add(pos, number(1)));
-          prefix = t.land(leadingZero, t.lor(is(next, 'x'), is(next, 'X')));
-          if (width && width < input->bytes.size())
-            prefix = t.land(prefix, t.ult(t.add(t.sub(pos, begin), number(1)),
-                                          number(width)));
+          Term next = byte(pos, 1);
+          if (c23)
+            binary = t.lor(is(next, 'b'), is(next, 'B'));
+          prefix = t.land(leadingZero,
+                          t.lor(binary, t.lor(is(next, 'x'), is(next, 'X'))));
+          prefix = t.land(prefix, within(t.add(pos, number(1)), begin, width));
         }
         // Match glibc's conversion through long or long long before
         // narrowing to the destination. A result outside the destination
         // type is undefined in C17 (7.21.6.2p10).
         unsigned precision = std::max(w, bits);
-        auto radix = [&](unsigned n) { return t.bv(n, precision); };
-        Term base = cv == 'i' ? t.ite(prefix, radix(16),
-                                      t.ite(leadingZero, radix(8), radix(10)))
-                              : radix(cv == 'o' ? 8 : cv == 'x' || cv == 'X' ? 16 : 10);
+        const bool letters = cv == 'i' || cv == 'x' || cv == 'X';
+        const unsigned least = c23 ? 2 : cv == 'i' || cv == 'o' ? 8 : letters ? 16 : 10;
+        const unsigned largest = letters ? 16 : least;
+        // What f gives for the base the field turns out to have.
+        auto byBase = [&](function_ref<Term(unsigned)> f) {
+          return cv == 'i' ? t.ite(prefix, t.ite(binary, f(2), f(16)),
+                                   t.ite(leadingZero, f(8), f(10)))
+                           : f(least);
+        };
+        Term base = byBase([&](unsigned n) { return t.bv(n, 8); });
         pos = t.ite(t.land(active, prefix), t.add(pos, number(2)), pos);
-        Term start = pos, reading = t.boolean(false), magnitude = radix(0);
-        Term overflow = t.boolean(false);
-        for (auto [j, ch] : enumerate(input->bytes)) {
-          Term decimal =
-              t.land(t.uge(ch, t.bv('0', 8)), t.ule(ch, t.bv('9', 8)));
-          Term low = t.land(t.uge(ch, t.bv('a', 8)), t.ule(ch, t.bv('f', 8)));
-          Term high = t.land(t.uge(ch, t.bv('A', 8)), t.ule(ch, t.bv('F', 8)));
-          Term digit = enc.resize(
-              t.ite(decimal, t.sub(ch, t.bv('0', 8)),
-                    t.ite(low, t.add(t.sub(ch, t.bv('a', 8)), t.bv(10, 8)),
-                          t.add(t.sub(ch, t.bv('A', 8)), t.bv(10, 8)))),
-              precision, false);
-          Term match = t.land(t.lor(decimal, t.lor(low, high)), t.ult(digit, base));
-          consume(start, begin, width, j, match, reading);
-          if (suppressed || anyInteger || t.isFalse(reading))
-            continue;
-          Term product = t.mul(magnitude, base);
-          Term wraps = t.lor(t.umulo(magnitude, base), t.uaddo(product, digit));
-          overflow = t.lor(overflow, t.land(reading, wraps));
-          magnitude = t.ite(reading, t.add(product, digit), magnitude);
+        // The digit ch stands for, and whether it is one of the base.
+        auto digit = [&](Term ch) -> std::pair<Term, Term> {
+          Term value = t.sub(ch, t.bv('0', 8)), valid = t.ule(value, t.bv(9, 8));
+          if (letters) {
+            Term letter = t.sub(t.bvor(ch, t.bv(0x20, 8)), t.bv('a', 8));
+            value = t.ite(valid, value, t.add(letter, t.bv(10, 8)));
+            valid = t.lor(valid, t.ule(letter, t.bv(5, 8)));
+          }
+          return {value, t.land(valid, t.ult(value, base))};
+        };
+        Term start = pos;
+        Term some = t.land(digit(byte(start)).second, within(start, begin, width));
+        pos = run(start, begin, width, [&](Term ch) { return digit(ch).second; });
+        stop(some, empty);
+        if (suppressed)
+          continue;
+        // Zeros in front add nothing. After them the type's largest value
+        // bounds the digits that count: low and high are the least number
+        // the digits read so far can spell, and the least they cannot.
+        Term first = run(start, begin, width, [&](Term ch) { return is(ch, '0'); });
+        Term magnitude = t.bv(0, precision), overflow = t.boolean(false);
+        Term reading = t.boolean(true);
+        const APInt max = APInt::getMaxValue(precision), wide = max.zext(2 * precision);
+        APInt low(2 * precision, 1), high = low;
+        bool wraps = false;
+        for (uint64_t k = 0; !width || k < width; ++k) {
+          auto [value, match] = digit(byte(first, k));
+          reading = t.land(
+              reading, t.land(match, within(t.add(first, number(k)), begin, width)));
+          if (t.isFalse(reading))
+            break;
+          if (k)
+            low *= least;
+          if (low.ugt(wide)) {
+            overflow = t.lor(overflow, reading);
+            break;
+          }
+          if (!wraps)
+            high *= largest;
+          wraps = (high - 1).ugt(wide);
+          // Until the digits can wrap, count in the bits they need.
+          unsigned need = wraps ? precision : (high - 1).getActiveBits();
+          magnitude = enc.resize(magnitude, need, false);
+          value = enc.resize(value, need, false);
+          if (wraps) {
+            // magnitude * base + value > max, without a wider product.
+            Term most = byBase([&](unsigned n) { return t.bv(max.udiv(n)); });
+            Term rest = byBase([&](unsigned n) { return t.bv(max.urem(n), precision); });
+            overflow = t.lor(
+                overflow, t.land(reading, t.lor(t.ugt(magnitude, most),
+                                                t.land(t.eq(magnitude, most),
+                                                       t.ugt(value, rest)))));
+          }
+          Term next = t.add(t.mul(magnitude, enc.resize(base, need, false)), value);
+          magnitude = t.ite(reading, next, magnitude);
         }
-        stop(t.lnot(t.eq(pos, start)), empty);
-        Term result = t.ite(negative, t.sub(radix(0), magnitude), magnitude);
+        magnitude = enc.resize(magnitude, precision, false);
+        Term result = t.ite(negative, t.sub(t.bv(0, precision), magnitude), magnitude);
         Term limit = t.bv(APInt::getMaxValue(precision));
         if (cv == 'd' || cv == 'i') {
           limit = t.ite(negative, t.bv(APInt::getSignedMinValue(precision)),
                         t.bv(APInt::getSignedMaxValue(precision)));
           overflow = t.lor(overflow, t.ugt(magnitude, limit));
         }
-        value = anyInteger
-                    ? enc.fresh(IntegerType::get(c.getContext(), bits), "sscanf_integer")
-                    : enc.resize(t.ite(overflow, limit, result), bits, false);
+        value = enc.resize(t.ite(overflow, limit, result), bits, false);
       }
       if (suppressed)
         continue;
