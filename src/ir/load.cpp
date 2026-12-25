@@ -7995,8 +7995,45 @@ static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef en
              is_contained<StringRef>({"reach_error", "__assert_fail"}, name)));
   });
 
+  if (weak.empty())
+    return;
+
+  // Assembly names an object without an IR use.
+  std::string assembly;
+  for (Function &f : m)
+    for (Instruction &i : instructions(f))
+      if (auto *call = dyn_cast<CallBase>(&i); call && call->isInlineAsm())
+        assembly += asmText(*call) + "\n";
+  // Whether nothing that runs can read g: every chain of its users ends in
+  // private globals or in the compiler's retention list. A function, an alias,
+  // a global another module or the loader sees, and assembly can all read it.
+  auto unread = [&](const GlobalVariable &g) {
+    if (!m.getModuleInlineAsm().empty())
+      return false;
+    SmallSetVector<const Constant *, 8> holders;
+    holders.insert(&g);
+    for (unsigned i = 0; i < holders.size(); ++i) {
+      if (auto *held = dyn_cast<GlobalValue>(holders[i])) {
+        auto *var = dyn_cast<GlobalVariable>(held);
+        if (var && compilerRetentionList(*var))
+          continue;
+        if (!var || !var->hasLocalLinkage() || runsAtLoad(*var) ||
+            StringRef(assembly).contains(GlobalValue::dropLLVMManglingEscape(var->getName())))
+          return false;
+      }
+      for (const User *user : holders[i]->users()) {
+        auto *holder = dyn_cast<Constant>(user);
+        if (!holder)
+          return false;
+        holders.insert(holder);
+      }
+    }
+    return true;
+  };
+
   // An initializer cannot choose, so the entry function stores the parts that
-  // hold such an address before anything else runs.
+  // hold such an address before anything else runs. A global nothing reads
+  // keeps its initializer.
   std::function<bool(Constant *)> refers = [&](Constant *c) {
     return is_contained(weak, c) ||
            (!isa<GlobalValue>(c) &&
@@ -8007,7 +8044,8 @@ static void resolveWeakDeclarations(Module &m, StringRef modelsDir, StringRef en
   };
   Function *start = m.getFunction(entry);
   for (GlobalVariable &g : m.globals()) {
-    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()))
+    if (!g.hasInitializer() || g.getName().starts_with("llvm.") || !refers(g.getInitializer()) ||
+        unread(g))
       continue;
     if (!start || start->isDeclaration())
       continue; // nothing runs
