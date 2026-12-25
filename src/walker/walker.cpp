@@ -4885,6 +4885,7 @@ private:
   static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
   // Tells apart the historical allocation claims of one instruction.
   static constexpr char historyCheck = 0;
+  static constexpr char differenceCheck = 0;
   static bool decimalScan(const CallBase &c) {
     auto *fn = c.getCalledFunction();
     StringRef format;
@@ -5358,13 +5359,28 @@ private:
   }
   // A C pointer subtraction, as clang emits it: the difference of two
   // pointers into different objects is undefined (C17 6.5.6p9), so it is
-  // taken as one within an object and observes no layout. Vereda does not
-  // check that the two pointers share an object (#2275). An integer
-  // difference of two converted addresses is defined and still counts.
+  // taken as one within an object and observes no layout; differenceInObject
+  // refuses an answer where it is not. An integer difference of two
+  // converted addresses is defined and still counts.
   static bool pointerDifference(const User *u) {
     auto *sub = dyn_cast<BinaryOperator>(u);
     return sub && sub->getOpcode() == Instruction::Sub && sub->getName().starts_with("sub.ptr.sub") &&
            ir::addressOperand(sub->getOperand(0)) && ir::addressOperand(sub->getOperand(1));
+  }
+  // Claims that the pointers sub subtracts share an object, as
+  // pointerDifference took them to. Where they do not, the difference depends
+  // on a layout the walk may have fixed: no property fails, but without
+  // another failure the answer is UNKNOWN. Older generations of one site
+  // share a tag in an induction step, but their offsets are unconstrained, so
+  // the difference already takes every value there.
+  void differenceInObject(const Instruction &sub, Term guard) {
+    Term p = enc.value(ir::addressOperand(sub.getOperand(0)));
+    Term q = enc.value(ir::addressOperand(sub.getOperand(1)));
+    Term apart = t.land(guard, t.lnot(enc.assuming(t.eq(mem.object(p), mem.object(q)))));
+    if (!t.isFalse(apart))
+      claim(checks::Property::Unwinding, ir::location(sub),
+            "subtraction of pointers that may be into different objects", "", 0, apart,
+            {&sub, &differenceCheck});
   }
   bool unobservedAddress(const User *cast, bool *usesLastPage = nullptr) {
     SmallPtrSet<const Value *, 8> seen;
@@ -13152,6 +13168,8 @@ private:
       }
       else {
         if (!memoryAccess(frame, inst, guard, st)) {
+          if (pointerDifference(&inst))
+            differenceInObject(inst, guard);
           enc.encode(inst);
           // A historical site names several generations, including dangling
           // ones. Equality of their tags and offsets is not object equality.
