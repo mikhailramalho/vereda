@@ -27,20 +27,36 @@ ProofRound::ProofRound(bool enabled) : previous(activeRound) {
 
 ProofRound::~ProofRound() { activeRound = previous; }
 
-bool ProofRound::lookup(const std::string &key) {
-  if (!proved.contains(key))
+uint64_t ProofRound::internPrefix(const std::string &prefix) {
+  try {
+    auto [it, inserted] = prefixes.emplace(prefix, nextPrefix);
+    if (inserted)
+      ++nextPrefix;
+    return it->second;
+  } catch (const std::bad_alloc &) {
+    discard();
+    return 0;
+  }
+}
+
+bool ProofRound::lookup(uint64_t prefixId, const std::string &suffix) {
+  auto it = proved.find(prefixId);
+  if (it == proved.end() || !it->second.contains(suffix))
     return false;
   ++reused;
   return true;
 }
 
 void ProofRound::discard() {
+  decltype(prefixes){}.swap(prefixes);
   decltype(proved){}.swap(proved);
+  nextPrefix = 1;
+  ++gen;
 }
 
-void ProofRound::remember(std::string key) {
+void ProofRound::remember(uint64_t prefixId, std::string suffix) {
   try {
-    proved.insert(std::move(key));
+    proved[prefixId].insert(std::move(suffix));
   } catch (const std::bad_alloc &) {
     discard();
   }
@@ -149,6 +165,22 @@ struct Bitwuzla : camada::BitwuzlaSolver {
   // assertions using earlier substitutions. Steps can resume across bounds.
   Assumptions roots;
   std::vector<size_t> levels;
+  size_t cachedRootsSize = 0;
+  bool prefixInvalid = false;
+  std::string prefixBody;
+  DenseMap<uint64_t, uint64_t> prefixIds;
+  uint64_t prefixEpoch = 0;
+  ProofRound *cachedRound = nullptr;
+  uint64_t cachedRoundGen = 0;
+  uint64_t cachedPrefixEpoch = 0;
+  uint64_t cachedPrefixId = 0;
+  void clearPrefixCache() {
+    cachedRootsSize = 0;
+    prefixInvalid = false;
+    prefixBody.clear();
+    prefixIds.clear();
+    ++prefixEpoch;
+  }
   void addConstraintImpl(const camada::SMTExprRef &x) override {
     BitwuzlaSolver::addConstraintImpl(x);
     if (inductionStep)
@@ -162,20 +194,26 @@ struct Bitwuzla : camada::BitwuzlaSolver {
   void renewImpl() override {
     levels.clear();
     roots.clear();
+    clearPrefixCache();
     BitwuzlaSolver::renewImpl();
   }
   void resetImpl() override {
     levels.clear();
     roots.clear();
+    clearPrefixCache();
     BitwuzlaSolver::resetImpl();
   }
-  // Serialize the entire asserted and assumed DAG in preorder. First
-  // visits introduce numbered symbols. Later references preserve aliasing
-  // across both lists, so only bijective renaming is ignored. Use the full
-  // byte string for equality. Integers use unsigned LEB128.
-  std::string canonical(const Assumptions &query) {
-    if (TimeoutMs)
-      return {};
+  static void encodeVarint(std::string &out, uint64_t v) {
+    while (v >= 128) {
+      out.push_back(char(128 | (v & 127)));
+      v >>= 7;
+    }
+    out.push_back(char(v));
+  }
+  static bool serializeTerms(ArrayRef<camada::SMTExprRef> terms, std::string &out,
+                             const DenseMap<uint64_t, uint64_t> *baseIds,
+                             DenseMap<uint64_t, uint64_t> &localIds,
+                             uint64_t &nextId) {
     // get_children exports references in a borrowed buffer. Keep the
     // handles alive until traversal ends and release even on unsupported sorts.
     SmallVector<BitwuzlaTerm> owned;
@@ -183,96 +221,145 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       for (auto t : owned)
         bitwuzla_term_release(t);
     });
-    std::string key;
-    DenseMap<uint64_t, uint64_t> ids;
     SmallVector<BitwuzlaTerm> todo;
-    auto put = [&](uint64_t v) {
-      while (v >= 128) {
-        key.push_back(char(128 | (v & 127)));
-        v >>= 7;
-      }
-      key.push_back(char(v));
-    };
-    auto append = [&](const Assumptions &terms) {
-      put(terms.size());
-      for (auto &x : terms) {
-        todo.push_back(static_cast<const camada::BitwExpr &>(*x).Expr);
-        while (!todo.empty()) {
-          auto a = todo.pop_back_val();
-          auto [it, fresh] = ids.try_emplace(bitwuzla_term_get_id(a), ids.size());
-          put(fresh);
-          put(it->second);
-          if (!fresh)
-            continue;
-          if (bitwuzla_term_is_var(a))
+    auto put = [&](uint64_t v) { encodeVarint(out, v); };
+    for (const auto &x : terms) {
+      todo.push_back(static_cast<const camada::BitwExpr &>(*x).Expr);
+      while (!todo.empty()) {
+        auto a = todo.pop_back_val();
+        uint64_t termId = bitwuzla_term_get_id(a);
+        uint64_t mapped = 0;
+        bool fresh = false;
+        if (baseIds) {
+          if (auto bit = baseIds->find(termId); bit != baseIds->end())
+            mapped = bit->second;
+          else {
+            auto [it, ins] = localIds.try_emplace(termId, nextId);
+            if (ins)
+              ++nextId;
+            mapped = it->second;
+            fresh = ins;
+          }
+        } else {
+          auto [it, ins] = localIds.try_emplace(termId, nextId);
+          if (ins)
+            ++nextId;
+          mapped = it->second;
+          fresh = ins;
+        }
+        put(fresh);
+        put(mapped);
+        if (!fresh)
+          continue;
+        if (bitwuzla_term_is_var(a))
+          return false;
+        put(bitwuzla_term_get_kind(a));
+        auto sort = [&](BitwuzlaSort s) {
+          auto drop = scope_exit([&] { bitwuzla_sort_release(s); });
+          if (bitwuzla_sort_is_bool(s))
+            put(0);
+          else if (bitwuzla_sort_is_bv(s))
+            put(bitwuzla_sort_bv_get_size(s));
+          else
             return false;
-          put(bitwuzla_term_get_kind(a));
-          auto sort = [&](BitwuzlaSort s) {
-            auto drop = scope_exit([&] { bitwuzla_sort_release(s); });
-            if (bitwuzla_sort_is_bool(s))
-              put(0);
-            else if (bitwuzla_sort_is_bv(s))
-              put(bitwuzla_sort_bv_get_size(s));
-            else
-              return false;
-            return true;
-          };
-          if (bitwuzla_term_is_fun(a)) {
-            put(2);
-            size_t arity;
-            auto f = bitwuzla_term_get_sort(a);
-            auto drop = scope_exit([&] { bitwuzla_sort_release(f); });
-            auto ds = bitwuzla_sort_fun_get_domain_sorts(f, &arity);
-            put(arity);
-            bool valid = true;
-            for (size_t i = 0; i < arity; ++i)
-              valid &= sort(ds[i]);
-            if (!valid)
-              return false;
-            if (!sort(bitwuzla_sort_fun_get_codomain(f)))
-              return false;
-          } else if (bitwuzla_term_is_array(a)) {
-            put(1);
-            if (!sort(bitwuzla_term_array_get_index_sort(a)) ||
-                !sort(bitwuzla_term_array_get_element_sort(a)))
-              return false;
-          } else {
-            put(0);
-            if (!sort(bitwuzla_term_get_sort(a)))
-              return false;
-          }
-          if (bitwuzla_term_is_value(a)) {
-            StringRef v(bitwuzla_term_value_get_str(a));
-            put(v.size());
-            key += v;
-          } else
-            put(0);
-          size_t n = 0;
-          if (bitwuzla_term_is_indexed(a)) {
-            auto params = bitwuzla_term_get_indices(a, &n);
-            put(n);
-            for (size_t i = 0; i < n; ++i)
-              put(params[i]);
-          } else
-            put(0);
-          auto args = bitwuzla_term_get_children(a, &n);
+          return true;
+        };
+        if (bitwuzla_term_is_fun(a)) {
+          put(2);
+          size_t arity;
+          auto f = bitwuzla_term_get_sort(a);
+          auto drop = scope_exit([&] { bitwuzla_sort_release(f); });
+          auto ds = bitwuzla_sort_fun_get_domain_sorts(f, &arity);
+          put(arity);
+          bool valid = true;
+          for (size_t i = 0; i < arity; ++i)
+            valid &= sort(ds[i]);
+          if (!valid)
+            return false;
+          if (!sort(bitwuzla_sort_fun_get_codomain(f)))
+            return false;
+        } else if (bitwuzla_term_is_array(a)) {
+          put(1);
+          if (!sort(bitwuzla_term_array_get_index_sort(a)) ||
+              !sort(bitwuzla_term_array_get_element_sort(a)))
+            return false;
+        } else {
+          put(0);
+          if (!sort(bitwuzla_term_get_sort(a)))
+            return false;
+        }
+        if (bitwuzla_term_is_value(a)) {
+          StringRef v(bitwuzla_term_value_get_str(a));
+          put(v.size());
+          out += v;
+        } else
+          put(0);
+        size_t n = 0;
+        if (bitwuzla_term_is_indexed(a)) {
+          auto params = bitwuzla_term_get_indices(a, &n);
           put(n);
-          for (size_t i = n; i; --i) {
-            todo.push_back(args[i - 1]);
-            owned.push_back(args[i - 1]);
-          }
+          for (size_t i = 0; i < n; ++i)
+            put(params[i]);
+        } else
+          put(0);
+        auto args = bitwuzla_term_get_children(a, &n);
+        put(n);
+        for (size_t i = n; i; --i) {
+          todo.push_back(args[i - 1]);
+          owned.push_back(args[i - 1]);
         }
       }
-      return true;
-    };
-    if (!append(roots) || !append(query))
-      return {};
-    return key;
+    }
+    return true;
+  }
+  // Serialize the entire asserted and assumed DAG in preorder, caching the
+  // asserted roots prefix across sibling queries in the same scope.
+  std::pair<uint64_t, std::string> canonical(ProofRound &round, const Assumptions &query) {
+    if (TimeoutMs)
+      return {0, {}};
+    if (prefixInvalid)
+      return {0, {}};
+    if (cachedRootsSize < roots.size()) {
+      uint64_t nextId = prefixIds.size();
+      auto tail = ArrayRef<camada::SMTExprRef>(roots).drop_front(cachedRootsSize);
+      if (!serializeTerms(tail, prefixBody, nullptr, prefixIds, nextId)) {
+        prefixInvalid = true;
+        return {0, {}};
+      }
+      cachedRootsSize = roots.size();
+      ++prefixEpoch;
+    }
+    uint64_t prefixId = 0;
+    if (cachedRound == &round && cachedRoundGen == round.generation() &&
+        cachedPrefixEpoch == prefixEpoch && cachedPrefixId != 0) {
+      prefixId = cachedPrefixId;
+    } else {
+      std::string fullPrefix;
+      fullPrefix.reserve(prefixBody.size() + 10);
+      encodeVarint(fullPrefix, roots.size());
+      fullPrefix += prefixBody;
+      prefixId = round.internPrefix(fullPrefix);
+      if (!prefixId)
+        return {0, {}};
+      cachedRound = &round;
+      cachedRoundGen = round.generation();
+      cachedPrefixEpoch = prefixEpoch;
+      cachedPrefixId = prefixId;
+    }
+    std::string suffix;
+    encodeVarint(suffix, query.size());
+    DenseMap<uint64_t, uint64_t> queryIds;
+    uint64_t nextId = prefixIds.size();
+    if (!serializeTerms(query, suffix, &prefixIds, queryIds, nextId))
+      return {0, {}};
+    return {prefixId, std::move(suffix)};
   }
   void popImpl(unsigned n) override {
     if (inductionStep && n) {
       roots.resize(levels[levels.size() - n]);
       levels.resize(levels.size() - n);
+      if (roots.size() < cachedRootsSize || prefixInvalid)
+        clearPrefixCache();
     }
     BitwuzlaSolver::popImpl(n);
     encode::Terms::poppedLayoutScope(*this);
@@ -458,22 +545,23 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
 #if CAMADA_HAVE_BITWUZLA
     // Return only to the claim checker. A hit has no backend model or
     // assumption core, and must still obey the driver's chain-order retry.
-    std::string key;
+    uint64_t prefixId = 0;
+    std::string suffix;
     if (activeRound && !JointQuery::active)
       if (auto *step = steps.lookup(&s)) {
         try {
-          key = step->canonical(query);
+          std::tie(prefixId, suffix) = step->canonical(*activeRound, query);
         } catch (const std::bad_alloc &) {
           activeRound->discard();
         }
-        if (!key.empty() && activeRound->lookup(key))
+        if (prefixId && activeRound->lookup(prefixId, suffix))
           return camada::CheckResult::UNSAT;
       }
 #endif
     auto r = s.checkSatAssuming(query);
 #if CAMADA_HAVE_BITWUZLA
-    if (r == camada::CheckResult::UNSAT && !key.empty())
-      activeRound->remember(std::move(key));
+    if (r == camada::CheckResult::UNSAT && prefixId)
+      activeRound->remember(prefixId, std::move(suffix));
 #endif
     // An offer interrupts this exact assumption, possibly just one path
     // of a split claim. A child that dies before delivering its index

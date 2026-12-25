@@ -7,6 +7,7 @@
 #include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/Support/Error.h>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace vereda::solver {
@@ -15,7 +16,10 @@ namespace vereda::solver {
 // handles or model data escape a step, even when the steps use different solvers.
 class ProofRound {
   ProofRound *previous;
-  std::unordered_set<std::string> proved;
+  std::unordered_map<std::string, uint64_t> prefixes;
+  std::unordered_map<uint64_t, std::unordered_set<std::string>> proved;
+  uint64_t nextPrefix = 1;
+  uint64_t gen = 1;
   size_t reused = 0;
 public:
   explicit ProofRound(bool enabled);
@@ -23,8 +27,10 @@ public:
   ProofRound(const ProofRound &) = delete;
   ProofRound &operator=(const ProofRound &) = delete;
   size_t hits() const { return reused; }
-  bool lookup(const std::string &key);
-  void remember(std::string key);
+  uint64_t generation() const { return gen; }
+  uint64_t internPrefix(const std::string &prefix);
+  bool lookup(uint64_t prefixId, const std::string &suffix);
+  void remember(uint64_t prefixId, std::string suffix);
   void discard();
 };
 
