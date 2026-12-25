@@ -2,6 +2,7 @@
 // bodies into the program before it looks for threads (mapC11Threads), so
 // every later stage sees the pthread calls alone.
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <threads.h>
 #include <time.h>
@@ -102,36 +103,43 @@ void cnd_destroy(cnd_t *cond) { pthread_cond_destroy((pthread_cond_t *)cond); }
 void call_once(once_flag *flag, void (*init)(void)) { pthread_once((pthread_once_t *)flag, init); }
 
 // The walker's key state belongs to the threaded walk. With one thread, main,
-// whose return runs no destructor, the values are ordinary memory. The first
-// key's number is not fixed.
-static void *values[1024];
-static tss_t first_key, keys;
+// whose return runs no destructor, the values are ordinary memory. As in the
+// walk, a new key is any number that no live key has, so a deleted key's
+// number can come back.
+static void *values[PTHREAD_KEYS_MAX];
+static _Bool live[PTHREAD_KEYS_MAX];
+static unsigned keys;
 int tss_create(tss_t *key, tss_dtor_t destructor) {
   if (__vereda_threaded())
     return result(pthread_key_create(key, destructor));
-  if (keys == 1024)
+  if (keys == PTHREAD_KEYS_MAX)
     return thrd_error;
-  if (keys == 0) {
-    first_key = __VERIFIER_nondet_uint();
-    __VERIFIER_assume(first_key < 1024);
-  }
-  *key = first_key + keys++;
+  tss_t id = __VERIFIER_nondet_uint();
+  __VERIFIER_assume(id < PTHREAD_KEYS_MAX && !live[id]);
+  live[id] = 1;
+  values[id] = 0;
+  keys++;
+  *key = id;
   return thrd_success;
 }
 void *tss_get(tss_t key) {
   if (__vereda_threaded())
     return pthread_getspecific(key);
-  return key - first_key < keys ? values[key - first_key] : 0;
+  return key < PTHREAD_KEYS_MAX && live[key] ? values[key] : 0;
 }
 int tss_set(tss_t key, void *value) {
   if (__vereda_threaded())
     return result(pthread_setspecific(key, value));
-  if (key - first_key >= keys)
+  if (key >= PTHREAD_KEYS_MAX || !live[key])
     return thrd_error;
-  values[key - first_key] = value;
+  values[key] = value;
   return thrd_success;
 }
 void tss_delete(tss_t key) {
   if (__vereda_threaded())
     pthread_key_delete(key);
+  else if (key < PTHREAD_KEYS_MAX && live[key]) {
+    live[key] = 0;
+    keys--;
+  }
 }
