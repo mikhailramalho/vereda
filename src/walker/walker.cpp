@@ -4882,7 +4882,7 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck[2] = {}, leakCheck = 0, formatCheck = 0;
   // Tells apart the historical allocation claims of one instruction.
   static constexpr char historyCheck = 0;
   static bool decimalScan(const CallBase &c) {
@@ -14823,7 +14823,10 @@ private:
         // saved before allocating the array; an alloca made since goes with
         // it, as natively. One made on another path was never allocated on
         // this one, so ending it too changes nothing.
-        auto saved = frame.stackSaves.find(enc.value(c.getArgOperand(0)).id());
+        Term pointer = enc.value(c.getArgOperand(0));
+        auto saved = frame.stackSaves.find(pointer.id());
+        if (saved == frame.stackSaves.end()) // a choice the path has decided
+          saved = frame.stackSaves.find(enc.assuming(pointer).id());
         if (saved == frame.stackSaves.end())
           throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
         for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
@@ -14980,17 +14983,22 @@ private:
     if (operation == StringOperation::Compare && c.arg_size() == 3 &&
         c.getArgOperand(0)->getType()->isPointerTy() &&
         c.getArgOperand(1)->getType()->isPointerTy() &&
-        c.getArgOperand(2)->getType()->isIntegerTy())
-      lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
-                  {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
-                  "dereference failure: memcmp length exceeds object bounds",
+        c.getArgOperand(2)->getType()->isIntegerTy()) {
+      Term a = enc.value(c.getArgOperand(0)), b = enc.value(c.getArgOperand(1));
+      Term n = enc.value(c.getArgOperand(2));
+      lifeChecks(c, guard, n, {a, b}, st);
+      lengthCheck(c, guard, n, {a, b}, "dereference failure: memcmp length exceeds object bounds",
                   checks::Property::MemcmpBounds);
+    }
     // memcmp, bcmp and memchr from the models or bodyless: the walker reads
     // the range whole, which costs no unwinding (#67), and the model's loop
     // runs only when it cannot. A program's own memcmp is walked as written.
     if ((operation == StringOperation::Compare || operation == StringOperation::Find) &&
-        stringFunction(c, operation == StringOperation::Find, guard, st))
+        stringFunction(c, operation == StringOperation::Find, guard, st)) {
+      if (operation == StringOperation::Find)
+        lifeChecks(c, guard, enc.value(c.getArgOperand(2)), {enc.value(c.getArgOperand(0))}, st);
       return guard;
+    }
     if (operation == StringOperation::Length && strlenFunction(c, guard, st))
       return guard;
     // The strings a library call reads where nothing the walker enters reads
@@ -15372,15 +15380,27 @@ private:
       }
       return guard;
     }
-    // A load whose value was unused (ir's checkUnusedLoads): its checks,
-    // for the number of bytes the second argument says.
+    // A load, memcpy, memmove or memset that nothing may need the result of
+    // (ir's checkUnusedLoads): its checks, for the number of bytes the
+    // second argument says.
     if (name == "__vereda_check_access") {
-      uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       Term p = enc.value(c.getArgOperand(0));
+      auto *length = dyn_cast<ConstantInt>(c.getArgOperand(1));
+      if (!length) {
+        if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+          throw Unsupported("unused copy of a symbolic length in a threaded program");
+        Term n = enc.value(c.getArgOperand(1));
+        lifeChecks(c, guard, n, {p}, st);
+        lengthCheck(c, guard, n, {p},
+                    "dereference failure: memory access length exceeds object bounds",
+                    checks::Property::MemcpyBounds);
+        return guard;
+      }
+      uint64_t bytes = length->getZExtValue();
       if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
         threadAccessCheck(c, p, bytes, false, guard);
       else
-        accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
+        accessChecks(c, guard, p, ArrayType::get(Type::getInt8Ty(c.getContext()), bytes), st);
       return guard;
     }
     // A load or store through c's pointer argument follows (ir's
@@ -17545,10 +17565,26 @@ private:
     return opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety);
   }
 
+  // The check of an access at p where guard holds that p does not point into
+  // a local whose life ended (Memory::expired), named when it can be only
+  // one. An instruction with two such pointers tells them apart by which.
+  void lifeCheck(const Instruction &at, Term guard, Term p, const memory::State &st,
+                 unsigned which = 0) {
+    std::vector<uint64_t> locals;
+    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
+    if (t.isFalse(expired))
+      return;
+    std::string comment = "dereference failure: accessed expired variable pointer";
+    if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
+      comment += " `" + name->name + "'";
+    assertion(at, expired, std::move(comment), "", &expiredCheck[which],
+              checks::Property::ExpiredPointer);
+  }
+
   // ESBMC's checks of an access of a ty at p where guard holds, which prune
   // nothing: p must not point into a local whose life ended
-  // (Memory::expired), named when it can be only one, and the bytes must
-  // fit in p's object (Memory::outOfBounds), named by the object's kind.
+  // (lifeCheck), and the bytes must fit in p's object (Memory::outOfBounds),
+  // named by the object's kind.
   // Return the guarded bounds violation for callers that must stop there.
   Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
@@ -17556,15 +17592,7 @@ private:
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
       return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    std::vector<uint64_t> locals;
-    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
-    if (!t.isFalse(expired)) {
-      std::string comment = "dereference failure: accessed expired variable pointer";
-      if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
-        comment += " `" + name->name + "'";
-      assertion(at, expired, std::move(comment), "", &expiredCheck,
-                checks::Property::ExpiredPointer);
-    }
+    lifeCheck(at, guard, p, st);
     bool heap, scalar;
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     // What the path's facts settle, as for a branch: an index the path
@@ -18707,6 +18735,18 @@ private:
     enc.bind(&rmw, old);
   }
 
+  // The lifeCheck of each of ptrs, through which a memory function accesses
+  // len bytes.
+  void lifeChecks(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                  const memory::State &st) {
+    if (!accessChecked())
+      return;
+    Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
+    for (auto [i, p] : enumerate(ptrs))
+      if (!threads || opts.property != Property::ValidMemSafety || privateAddress(p))
+        lifeCheck(c.getDebugLoc() || !site ? c : *site, touched, p, st, i);
+  }
+
   // ESBMC's length checks of memory functions: the n bytes from each of
   // ptrs stay within its object. Object 0, null or memory outside the
   // program, has checks of its own.
@@ -18756,6 +18796,7 @@ private:
         }
         observeGrowth(len);
       }
+      lifeChecks(c, guard, len, copy ? ArrayRef<Term>{dst, v} : ArrayRef<Term>{dst}, st);
       bool checkLength = false;
       if (copy)
         checkLength = lengthCheck(c, guard, len, {dst, v},
