@@ -6645,7 +6645,9 @@ private:
       bool ok = true;
       for (Loop *sub : l->getSubLoops()) {
         auto [subBe, subWork] = boundedLoop.lookup({sub, maxTrips});
-        if (!subBe || trips * (subBe + 1) > maxTrips) {
+        // maxTrips bounds each loop. The instruction estimate below
+        // already multiplies the full child cost by the parent trips.
+        if (!subBe) {
           ok = false;
           break;
         }
@@ -11715,6 +11717,13 @@ private:
   // validates disjointness from the complete union before any havoc.
   SmallVector<Term, 2> headerState(FunctionInfo &fi, Loop *l, memory::State &st,
                                    const HeaderRefinements *facts = nullptr) {
+    // Keep the concrete prefix in the base encoding. Abstracting its
+    // floating-point operations only to restore their equations adds a
+    // second expression for each result to the interval proof.
+    if (opts.arbitraryHeader) {
+      *opts.arbitraryHeader = true;
+      t.abstractFloatingPoint();
+    }
     // Self-copies preserve memory only when no other thread can intervene.
     if (threads)
       throw Unsupported("an arbitrary loop header with threads");
