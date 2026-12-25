@@ -73,6 +73,12 @@ static void testPersistentArrayRandomized() {
         checkArray(joined, jref);
         if (jref == ref)
           assert(joined.same(cur));
+
+        uint32_t from = rng() % (n + 1), to = rng() % (n + 1);
+        std::vector<int> spliced = ref;
+        for (uint32_t i = from; i < to; ++i)
+          spliced[i] = sref[i];
+        checkArray(PersistentArray<int>::splice(cur, snap, from, to), spliced);
         if (jref == sref)
           assert(joined == snap);
       }

@@ -1,7 +1,7 @@
-// The first assertion holds and the second fails. Looking for an earlier
-// failing assertion proves the first can never fail, so it counts as passed,
-// as it does under --incremental-solver, not as not checked.
-// EXPECT: ^Properties: 2 checked, 1 passed, 1 failed, 0 not checked$
+// The first assertion holds and the second fails. The model of the second
+// is the verdict; no further query proves the first, so it is not checked
+// (#2662). Under --incremental-solver it is asked first and counts as passed.
+// EXPECT: ^Properties: 1 checked, 0 passed, 1 failed, 1 not checked$
 // EXPECT: ^VERIFICATION FAILED$
 extern unsigned __VERIFIER_nondet_uint(void);
 extern void __VERIFIER_assert(int);

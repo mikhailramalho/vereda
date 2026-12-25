@@ -2355,11 +2355,18 @@ Ref Terms::pointwisePolynomial(Ref value) {
   return done.lookup(value.id());
 }
 
-Terms::Width Terms::effectiveWidth(Ref x, bool signedOnly) {
+Terms::Width Terms::effectiveWidth(Ref x) {
+  unsigned bits = unsignedBits(x);
+  if (bits < x.width())
+    return {bits, false};
+  if (auto r = srange(x, {})) {
+    bool sign = r->first < 0;
+    int64_t magnitude = std::max(sign ? ~r->first : r->first, r->second);
+    return {unsigned(std::bit_width(uint64_t(magnitude))) + sign, sign};
+  }
   if (const Node *n = node(x); n && n->op == Op::SExt)
-    return {n->a.width(), true};
-  unsigned bits = signedOnly ? x.width() : unsignedBits(x);
-  return {bits, bits == x.width()};
+    bits = n->a.width();
+  return {bits, true};
 }
 
 Ref Terms::mul(const Ref &a0, const Ref &b0) {
@@ -2536,7 +2543,11 @@ Ref Terms::udiv(const Ref &a0, const Ref &b0) {
 // if the divisor is symbolic. Signed remainder always fits. Division by
 // zero returns either -1 or 1, so retain at least two bits.
 Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
-  unsigned bits = effectiveWidth(a, /*signedOnly=*/true).bits;
+  auto signedBits = [this](Ref x) {
+    Width width = effectiveWidth(x);
+    return width.bits + !width.hasSign;
+  };
+  unsigned bits = signedBits(a);
   if (bits >= a.width())
     return {};
   if (const APInt *c = constant(b)) {
@@ -2544,7 +2555,7 @@ Ref Terms::narrowSignedDivision(Ref a, Ref b, bool remainder) {
       return {};
     bits = std::max(bits, c->getSignificantBits());
   } else {
-    bits = std::max(bits + !remainder, effectiveWidth(b, /*signedOnly=*/true).bits);
+    bits = std::max(bits + !remainder, signedBits(b));
   }
   bits = std::max(bits, 2u);
   if (bits >= a.width())
@@ -2570,18 +2581,19 @@ Ref Terms::sdiv(const Ref &a0, const Ref &b0) {
       return ite(eq(b, a), bv(APInt::getAllOnes(a.width())), a);
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return udiv(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, false))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SDiv ? constant(n->b) : nullptr;
-    if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive())
-      return make({Op::SDiv, a, b});
-    bool overflows = false;
-    APInt product = c1->smul_ov(*cb, overflows);
-    if (overflows)
-      return make({Op::SDiv, a, b});
-    b = bv(product);
-    a = n->a;
+    if (cb && cb->isStrictlyPositive() && c1 && c1->isStrictlyPositive()) {
+      bool overflows = false;
+      APInt product = c1->smul_ov(*cb, overflows);
+      if (!overflows) {
+        b = bv(product);
+        a = n->a;
+        continue;
+      }
+    }
+    Ref narrow = narrowSignedDivision(a, b, false);
+    return narrow ? narrow : make({Op::SDiv, a, b});
   }
 }
 // x % 1 is 0, and (x % c1) % c2 is x % c2 where c2 divides c1 (#708),
@@ -2639,13 +2651,13 @@ Ref Terms::srem(const Ref &a0, const Ref &b0) {
     if (ca && ca->isZero()) return a;
     if (unsignedBits(a) < a.width() && unsignedBits(b) < b.width())
       return urem(a, b);
-    if (Ref narrow = narrowSignedDivision(a, b, true))
-      return narrow;
     const Node *n = node(a);
     const APInt *c1 = n && n->op == Op::SRem ? constant(n->b) : nullptr;
     if (!cb || !cb->isStrictlyPositive() || !c1 || !c1->isStrictlyPositive() ||
-        !c1->urem(*cb).isZero())
-      return make({Op::SRem, a, b});
+        !c1->urem(*cb).isZero()) {
+      Ref narrow = narrowSignedDivision(a, b, true);
+      return narrow ? narrow : make({Op::SRem, a, b});
+    }
     a = n->a;
   }
 }
@@ -4227,6 +4239,9 @@ Ref Terms::addCarry(const Ref &a, const Ref &b) {
 }
 
 bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
+  if (rangesFit(op, a, b, {}))
+    return true;
+  // Ranges can miss known zero high bits, and stop at 64 bits.
   unsigned w = a.width();
   if (op == Op::UAddO)
     return unsignedBits(a) < w && unsignedBits(b) < w;
@@ -4247,19 +4262,21 @@ bool Terms::fitsArithmetic(Op op, Ref a, Ref b) {
 Ref Terms::uaddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->uadd_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::UAddO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()) - *c));
   }
-  if (fitsArithmetic(Op::UAddO, a, b))
-    return boolean(false);
   return makeComm(Op::UAddO, a, b);
 }
 Ref Terms::saddo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->sadd_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SAddO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
@@ -4269,8 +4286,6 @@ Ref Terms::saddo(const Ref &a, const Ref &b) {
       return sgt(x, bv(APInt::getSignedMaxValue(w) - *c));
     return slt(x, bv(APInt::getSignedMinValue(w) - *c));
   }
-  if (fitsArithmetic(Op::SAddO, a, b))
-    return boolean(false);
   return makeComm(Op::SAddO, a, b);
 }
 Ref Terms::usubo(const Ref &a, const Ref &b) {
@@ -4279,6 +4294,8 @@ Ref Terms::usubo(const Ref &a, const Ref &b) {
 Ref Terms::ssubo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->ssub_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SSubO, a, b))
+    return boolean(false);
   if (a == b)
     return boolean(false);
   unsigned w = a.width();
@@ -4294,26 +4311,26 @@ Ref Terms::ssubo(const Ref &a, const Ref &b) {
       return slt(b, bv(*ca - APInt::getSignedMaxValue(w)));
     return sgt(b, bv(*ca - APInt::getSignedMinValue(w)));
   }
-  if (fitsArithmetic(Op::SSubO, a, b))
-    return boolean(false);
   return make({Op::SSubO, a, b});
 }
 Ref Terms::umulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->umul_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::UMulO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->ule(1))
       return boolean(false);
     const Ref &x = ca ? b : a;
     return ugt(x, bv(APInt::getMaxValue(x.width()).udiv(*c)));
   }
-  if (fitsArithmetic(Op::UMulO, a, b))
-    return boolean(false);
   return makeComm(Op::UMulO, a, b);
 }
 Ref Terms::smulo(const Ref &a, const Ref &b) {
   bool o;
   FOLD2(((void)ca->smul_ov(*cb, o), boolean(o)))
+  if (fitsArithmetic(Op::SMulO, a, b))
+    return boolean(false);
   if (const APInt *c = ca ? ca : cb) {
     if (c->isZero())
       return boolean(false);
@@ -4330,8 +4347,6 @@ Ref Terms::smulo(const Ref &a, const Ref &b) {
       return lor(slt(x, bv(smin.sdiv(*c))), sgt(x, bv(smax.sdiv(*c))));
     return lor(slt(x, bv(smax.sdiv(*c))), sgt(x, bv(smin.sdiv(*c))));
   }
-  if (fitsArithmetic(Op::SMulO, a, b))
-    return boolean(false);
   return makeComm(Op::SMulO, a, b);
 }
 #undef FOLD2
@@ -5531,6 +5546,17 @@ Terms::srange(const Ref &e, Known known, const std::optional<Bounds> *fact) {
   return cache.lookup(e.id());
 }
 
+bool Terms::rangesFit(Op op, const Ref &a, const Ref &b, Known known) {
+  if (op == Op::UAddO || op == Op::UMulO) {
+    using U = unsigned __int128;
+    std::optional<Range> x = rangeOf(a, known), y = x ? rangeOf(b, known) : std::nullopt;
+    return x && y && (op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi) <= umax(a.width());
+  }
+  auto x = srange(a, known), y = x ? srange(b, known) : std::nullopt;
+  char sign = op == Op::SAddO ? '+' : op == Op::SSubO ? '-' : '*';
+  return x && y && signedOp(sign, *x, *y, a.width());
+}
+
 int Terms::order(const Ref &a, const Ref &b, bool orEqual, bool sign, Known known) {
 #ifndef NDEBUG
   FoldGuard query(rangeQueryDepth);
@@ -5915,12 +5941,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     if (n->op == Op::UAddO)
       if (int d = relation(UGreater); d >= 0)
         return d;
-    using U = unsigned __int128;
-    std::optional<Range> x = rangeOf(n->a, known), y = x ? rangeOf(n->b, known) : std::nullopt;
-    if (!x || !y)
-      return -1;
-    U hi = n->op == Op::UAddO ? U(x->hi) + y->hi : U(x->hi) * y->hi;
-    return hi <= umax(n->a.width()) ? 0 : -1;
+    return rangesFit(n->op, n->a, n->b, known) ? 0 : -1;
   }
   case Op::SAddO:
   case Op::SSubO:
@@ -5931,9 +5952,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
       return 0;
     if (n->op == Op::SAddO && !(possibleOrders() & SameSign))
       return 0;
-    auto x = srange(n->a, known), y = x ? srange(n->b, known) : std::nullopt;
-    char op = n->op == Op::SAddO ? '+' : n->op == Op::SSubO ? '-' : '*';
-    return x && y && signedOp(op, *x, *y, n->a.width()) ? 0 : -1;
+    return rangesFit(n->op, n->a, n->b, known) ? 0 : -1;
   }
   default:
     return -1;
@@ -6321,9 +6340,28 @@ Terms::BoundsUse Terms::boundsUse(Op op) {
     return BoundsUse::Arithmetic;
   case Op::Select:
     return BoundsUse::Select;
-  default:
+  case Op::Add:
+  case Op::Sub:
+  case Op::Mul:
+  case Op::Shl:
+  case Op::LShr:
+  case Op::BVAnd:
+  case Op::BVOr:
+  case Op::BVXor:
+  case Op::BVNot:
+  case Op::Concat:
+  case Op::Extract:
+  case Op::ZExt:
+  case Op::SExt:
+  case Op::And:
+  case Op::Or:
+  case Op::Xor:
+  case Op::Not:
+  case Op::Ite:
+  case Op::Store:
     return BoundsUse::None;
   }
+  llvm_unreachable("unknown op");
 }
 
 Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth) {

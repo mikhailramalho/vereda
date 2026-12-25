@@ -1,5 +1,6 @@
 // Stage analysis: exclude error calls by finite closure of integer loop states.
 #pragma once
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -13,6 +14,8 @@ class Instruction;
 
 namespace vereda::analysis {
 struct Candidate;
+// Space for explicit states or symbolic predecessors.
+inline constexpr size_t MaxSavedFacts = 500000;
 // A possible error path. Only a fresh walk from entry can confirm it.
 struct ClosurePath {
   unsigned visits = 0;

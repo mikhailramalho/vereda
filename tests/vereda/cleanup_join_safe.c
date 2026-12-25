@@ -3,7 +3,7 @@
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // EXPECT: Replaying cleanup input
 // EXPECT: ^TRUE$
-// Every list is consumed. Clean private executions leave the symbolic proof necessary.
+// Every list is consumed. The full input domain must be covered.
 #include <stdlib.h>
 extern unsigned __VERIFIER_nondet_uint(void);
 

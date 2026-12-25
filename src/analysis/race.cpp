@@ -3,6 +3,7 @@
 #include "analysis/race.h"
 #include "analysis/andersen.h"
 #include "analysis/index_range.h"
+#include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
 
@@ -158,7 +159,7 @@ bool confined(const Function &entry, const Value *root, PointerFlow flow,
           push(c);
         }
       } else if (flow == PointerFlow::Number) {
-        if (!isa<PtrToIntInst>(user))
+        if (!ir::addressOperand(user))
           return false;
       } else if (!isa<LoadInst>(user) &&
                  !(isa<StoreInst>(user) && u.getOperandNo() == StoreInst::getPointerOperandIndex()) &&
@@ -566,9 +567,9 @@ class Proof {
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
         !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
-                      name.starts_with("pthread_cond_") || name == "malloc" || name == "calloc" ||
-                      name == "aligned_alloc" || name == "valloc" || name == "free" ||
-                      name == "sleep" || name == "usleep" || name == "sched_yield")))
+                      name.starts_with("pthread_cond_") || ir::returnsFreshBlock(name) ||
+                      name == "free" || name == "sleep" || name == "usleep" ||
+                      name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
     if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
       return false;
@@ -698,7 +699,7 @@ class Proof {
     }
     if (name == "pthread_exit")
       return !state.depth;
-    if (name == "malloc" || name == "calloc" || name == "aligned_alloc" || name == "valloc") {
+    if (ir::returnsFreshBlock(name)) {
       allocators[&c].insert(spawn);
       return c.getType()->isPointerTy();
     }
@@ -716,8 +717,8 @@ class Proof {
     // An arbitrary pointer has no complete targets, so its use still refuses.
     return (name.starts_with("__VERIFIER_nondet_") && c.arg_empty() &&
             (!c.getType()->isPointerTy() || name.starts_with("__VERIFIER_nondet_uninitialised"))) ||
-           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "abort",
-                                    "__assert_fail", "exit", "_exit", "sleep", "usleep",
+           ir::endsProcess(name) || isAssertFail(name, c.arg_size()) ||
+           is_contained<StringRef>({"__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
                                     "sched_yield"},
                                    name);
   }
@@ -774,6 +775,7 @@ class Proof {
           if (!collectNumericPointers(entry, cast, numericPointers))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
+          // A ptrtoaddr exposes no provenance, and an inttoptr is audited above.
           if (!collectNumericPointers(entry, cast->getPointerOperand(), numericPointers))
             return std::nullopt;
         } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
