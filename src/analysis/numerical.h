@@ -51,6 +51,13 @@ RefinedPair refineICmp(llvm::ICmpInst::Predicate pred,
 // Joins, explicit widening policies, and narrowing.
 llvm::ConstantRange joinRange(const llvm::ConstantRange &a,
                               const llvm::ConstantRange &b);
+// The join of both, with each end that grew moved on to the next threshold, or
+// the full range where the ends meet. thresholds are sorted as unsigned numbers
+// and hold 0 and the largest one. A chain of these joins ends, as the ends can
+// only stop at thresholds.
+llvm::ConstantRange widenToThresholds(const llvm::ConstantRange &oldRange,
+                                      const llvm::ConstantRange &nowRange,
+                                      llvm::ArrayRef<llvm::APInt> thresholds);
 llvm::ConstantRange widenUnsignedExtrema(const llvm::ConstantRange &oldRange,
                                          const llvm::ConstantRange &nowRange);
 llvm::ConstantRange widenSignedThresholds(
