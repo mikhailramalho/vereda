@@ -5,6 +5,7 @@
 #include "ir/threads.h"
 #include "ir/callee.h"
 #include "util/assert.h"
+#include "util/addresses.h"
 
 #include "analysis/andersen.h"
 #include "analysis/pointer_bytes.h"
@@ -17366,7 +17367,7 @@ private:
         memory::State written = st;
         size_t first = mem.objectCount();
         mem.observing = observedUnattributed();
-        Term buffer = mem.allocate(size, 16, touched, true, memory::Memory::Kind::Heap, &written);
+        Term buffer = mem.allocate(size, HeapAlign, touched, true, memory::Memory::Kind::Heap, &written);
         trace.heapObjects(first, mem.objectCount());
         mem.havoc(written, buffer);
         mem.store(written, mem.advance(buffer, bytes), t.bv(0, 8), Type::getInt8Ty(c.getContext()));
@@ -19883,7 +19884,7 @@ private:
     if (threads && mem.reuseFreed)
       reused = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_heap_reused");
     mem.observing = observed(&c);
-    Term p = mem.allocate(size, 16, t.land(guard, ok), true, memory::Memory::Kind::Heap,
+    Term p = mem.allocate(size, HeapAlign, t.land(guard, ok), true, memory::Memory::Kind::Heap,
                           &st, reused, /*freshStack=*/false, t.isTrue(ok));
     trace.heapObjects(firstObject, mem.objectCount());
     if (threads || mutexOnly) {
