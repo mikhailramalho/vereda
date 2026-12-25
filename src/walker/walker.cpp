@@ -19232,6 +19232,13 @@ private:
         find ? rangeBound(n, guard, {a}) : rangeBound(n, guard, {a, other});
     if (!bytes)
       return false;
+    // rangeBound takes a constant n as it is, and only memcmp has a check of
+    // its length. The model's loop checks a memchr that may leave the object.
+    if (find && accessChecked() && t.constant(n)) {
+      const APInt *size = t.constant(mem.size(mem.object(a))), *off = t.constant(mem.offset(a));
+      if (!size || !off || off->ugt(*size) || (*size - *off).ult(*bytes))
+        return false;
+    }
     Type *i8 = Type::getInt8Ty(c.getContext());
     Term ch;
     if (find)

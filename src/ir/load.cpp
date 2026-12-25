@@ -6279,6 +6279,84 @@ static void keepModelledCalls(Module &m, const StringSet<> &models) {
   }
 }
 
+// Whether v names, on every path, constant bytes a library call may read: at
+// least size elements of the given width or, with no size, up to a zero, and
+// with something before that zero when nonempty.
+static bool readsConstant(const Value *v, unsigned width, std::optional<uint64_t> size,
+                          bool nonempty, SmallPtrSetImpl<const Value *> &seen) {
+  if (!seen.insert(v).second)
+    return true;
+  auto same = [&](const Value *in) { return readsConstant(in, width, size, nonempty, seen); };
+  if (auto *s = dyn_cast<SelectInst>(v))
+    return same(s->getTrueValue()) && same(s->getFalseValue());
+  if (auto *phi = dyn_cast<PHINode>(v))
+    return all_of(phi->incoming_values(), [&](const Use &in) { return same(in); });
+  ConstantDataArraySlice bytes;
+  if (!getConstantDataArrayInfo(v, bytes, width) || !bytes.Length)
+    return false;
+  if (size)
+    return *size <= bytes.Length;
+  if (!bytes.Array) // all zero
+    return !nonempty;
+  for (uint64_t i = 0; i < bytes.Length; ++i)
+    if (!bytes[i])
+      return i || !nonempty;
+  return false;
+}
+
+// Whether InstCombine folds this call to the C library function called name
+// without losing a read that may fail. It takes a string to end and a range
+// to be readable, so strlen(s) == 0 becomes a test of the first byte,
+// strchr(s, c) == s and memchr(s, c, n) == s too, strcmp(s, s) is 0 and
+// strcat(s, "") is s. Those folds are right where the bytes read are constant
+// and hold the end.
+static bool foldKeepsReads(const CallBase &c, StringRef name) {
+  auto known = [&](unsigned i, std::optional<uint64_t> size = {}, bool nonempty = false) {
+    SmallPtrSet<const Value *, 4> seen;
+    return readsConstant(c.getArgOperand(i), name == "wcslen" ? 32 : 8, size, nonempty, seen);
+  };
+  auto constant = [&](unsigned i) {
+    auto *n = dyn_cast<ConstantInt>(c.getArgOperand(i));
+    return n ? n->getValue().getLimitedValue() : 0;
+  };
+  if (is_contained<StringRef>({"strlen", "wcslen", "strnlen", "strchr", "strrchr", "strspn",
+                               "strcspn", "strpbrk"}, name))
+    return known(0);
+  if (name == "strstr")
+    return known(0) && known(1);
+  if (name == "strcpy" || name == "stpcpy")
+    return known(1);
+  if (name == "strcat")
+    return known(1, {}, true);
+  if (name == "strncat")
+    return constant(2) && known(1, {}, true);
+  if (name == "memchr")
+    return constant(2) && known(0, constant(2));
+  // Against one constant string no two operands are the same, and the fold
+  // to a memcmp needs the other to have the bytes. The fold of an empty string
+  // or a single byte to one load is lost with an unused result.
+  if (name == "strcmp")
+    return known(0, {}, true) || known(1, {}, true);
+  if (name == "strncmp")
+    return constant(2) > 1 && (known(0, {}, true) || known(1, {}, true));
+  if (name == "memcmp" || name == "bcmp")
+    return constant(2) > 1 && (known(0, constant(2)) || known(1, constant(2)));
+  return true;
+}
+
+// Leaves the other calls to the models, which make every read.
+static void keepLibraryReads(Module &m, const StringSet<> &models) {
+  for (Function &f : m) {
+    if (!models.contains(f.getName()))
+      continue;
+    for (User *u : f.users())
+      if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f &&
+                                           c->getFunctionType() == f.getFunctionType() &&
+                                           !foldKeepsReads(*c, f.getName()))
+        c->addFnAttr(Attribute::NoBuiltin);
+  }
+}
+
 // InstCombine's library call simplification marks the strings strcmp,
 // strcpy, strdup or puts take nonnull, and then drops a null choice passed
 // to one as undefined behaviour, before the model, linked later, can check
@@ -8799,6 +8877,8 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       library.setUnavailable(fn);
   }
   keepModelledCalls(*module, modelledNames);
+  if (derefCheck)
+    keepLibraryReads(*module, modelledNames);
   keepNullChoices(*module, modelledNames);
   keepAddressCompares(*module, true);
   Function *sanitizerCondition = multiProperty ? keepSanitizerContinuations(*module) : nullptr;
