@@ -47,8 +47,8 @@ A trial build that only switched the abstraction off ran 89 more
 floating-point tasks. It solved 67 and main 66. It gained `rekh_nxt.3.M4` and
 `rekh_nxt.1.M4-2`, and lost only `softmax_9_unsafe`, which is among the 89.
 
-On `rekh_aso.2.M1-2` the search over boxes of inputs took about 40 s and
-562,197 boxes on the abstract formula. On the exact one it stops after one box.
+On `rekh_aso.2.M1-2` the search over boxes of inputs took 38 to 53 s
+and 562,197 boxes on the abstract formula. On the exact one it stops after one box.
 
 These are single runs. Small programs with the same kinds of operations ran 1.5
 to 4 times faster than on main, but none left main without an answer while
