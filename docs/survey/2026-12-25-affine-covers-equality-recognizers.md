@@ -41,11 +41,40 @@ The low bits of a global with an even stride are still proposed by
 now use the largest power of two that divides the stride, not only the parity
 when the stride is no power of two.
 
-One case is lost. Two selects with the same condition whose arms differ, such as
+Two selects with the same condition whose arms differ, such as
 `a = c ? a + 1 : a; b = c ? b : b + 1;`, no longer give `a + b == i` when they
-reach the analysis as selects. C compiles these to branches, which work. In
-hand-written IR the earlier passes rewrite the selects, and the program was not
-proved before either.
+reach the analysis as selects, but such programs are proved with and without the
+change.
+
+## Many counters
+
+Loops with 10 to 100 counters that share a nondet or conditional step were lost
+at first, for two reasons. The equalities came only after the first step had
+failed, together with the octagon candidates: 2,532 checks for 50 counters
+against 50 before. And the reduction cancelled the constant first, which tied
+`x + 1`, `x + 2`, ... by growing multiples such as `7*x8 - 8*x7 + x0`. The
+reduction now solves for the values the loop changes and leaves parameters and
+the constant on the other side. Counters that get the same expression over the
+others are tied to each other directly.
+
+The plain differences `x - y = c` now go in before the first step and the other
+equalities at the retry, which is the split the removed producer had. Proposing
+all of them at the start was tried and not kept: `sumt5.c` was lost and the 40
+tasks below took 391 giga-instructions.
+
+User instructions in billions at 64 bits; 32 bits gives the same numbers.
+
+| Counters and update | Before | After |
+| --- | --- | --- |
+| 30, multiples of one nondet step | 2.5 | 4.4 |
+| 50, multiples of one nondet step | 12.0 | 10.6 |
+| 100, multiples of one nondet step | 76.0 | 34.9 |
+| 100, step chosen by a branch | 55.8 | 55.8 |
+| 100, conditional increment | 55.9 | 56.0 |
+
+The affine analysis therefore runs before the first bound of every sequential
+induction. It takes about 6 s on the i915 drivers, the largest tasks tried, and
+under 0.1 s on the RERS programs tried.
 
 ## Tasks
 
@@ -55,12 +84,8 @@ CPU each, compared by user instructions.
 | | Before | After |
 | --- | --- | --- |
 | Proved | 29 of 40 | 30 of 40 |
-| Giga-instructions on tasks both prove | 216.9 | 220.4 |
+| Giga-instructions on tasks both prove | 217.3 | 220.9 |
 
-The new one is `loops-crafted-1/iftelse.c`, in each of four runs. No task was
-lost. `sumt6.c` ends close to the limit and was proved in one of the four runs;
-it is not counted. Equalities of counters with a common, not constant, step now come
-with the later candidates, after a first step fails, so a program that needs one
-solves one more step.
+The new one is `loops-crafted-1/iftelse.c`. No task was lost.
 
 Follow-up issues: none

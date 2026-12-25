@@ -840,7 +840,10 @@ struct Hull {
       matrix.push_back(std::move(projected));
     }
     std::vector<Candidate> out;
-    for (const Row &e : kernel(matrix, externalEnd + 1)) {
+    // Solve for the values the loop changes. Parameters and the constant are
+    // independent of each other, so no relation is over them alone. Cancelling
+    // the constant instead ties x + 1, x + 2, ... by growing multiples.
+    for (const Row &e : kernel(matrix, externalEnd + 1, headerSize)) {
       Candidate c{header, {}, {}};
       bool hasState = false;
       for (unsigned j = 0; j < externalEnd; ++j) {
@@ -990,6 +993,15 @@ std::vector<Candidate> sampledAffineCandidates(
     claims = std::move(kept);
   }
   return {};
+}
+
+bool isDifference(const Candidate &c) {
+  SmallVector<APInt, 2> scales;
+  for (const auto &[v, k] : c.terms)
+    if (auto *phi = dyn_cast_or_null<PHINode>(v); phi && phi->getParent() == c.header)
+      scales.push_back(k);
+  return c.memoryTerms.empty() && scales.size() == 2 &&
+         (scales[0] + scales[1]).isZero() && (scales[0].isOne() || scales[1].isOne());
 }
 
 bool sameAffineEquality(const Candidate &a, const Candidate &b) {
