@@ -2651,6 +2651,29 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
+  // A pointer to a block of no bytes still refers to it.
+  auto inside = [&](Term off, uint64_t x) {
+    return t.lor(t.eq(off, t.bv(0, ptrBits)), t.ult(off, objects[x].size));
+  };
+  // Whether address a lies in x where x exists. Unless the difference
+  // folds, with the comparisons of fromAddress(), which need no subtraction
+  // and share the end of x with its layout.
+  auto covers = [&](const Term &a, uint64_t x) {
+    const Object &o = objects[x];
+    Term b = base(t.bv(x, ObjBits)), in = inside(t.sub(a, b), x);
+    const APInt *size = t.constant(o.size);
+    if (t.isTrue(in) || t.isFalse(in) || !size || size->isZero())
+      return in;
+    unsigned low = isPowerOf2_64(o.align) ? Log2_64(o.align) : 0;
+    if (low && low < ptrBits && size->ule(o.align)) {
+      Term block = t.eq(t.extract(a, ptrBits - 1, low), t.extract(b, ptrBits - 1, low));
+      return *size == o.align
+                 ? block
+                 : t.land(block, t.ult(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+    }
+    // The end of a block does not wrap, except where it may reuse another.
+    return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
+  };
   SmallVector<std::pair<uint64_t, Term>, 4> missed; // edges that may not be there
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
@@ -2667,29 +2690,6 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     // Its local memo bypasses even certificate validation for repeated bytes.
     llvm::DenseMap<const void *, Term> addresses;
     llvm::SaveAndRestore addressScope(slotAddresses, &addresses);
-    // A pointer to a block of no bytes still refers to it.
-    auto inside = [&](Term off, uint64_t x) {
-      return t.lor(t.eq(off, t.bv(0, ptrBits)), t.ult(off, objects[x].size));
-    };
-    // Whether address a lies in x where x exists. Unless the difference
-    // folds, with the comparisons of fromAddress(), which need no subtraction
-    // and share the end of x with its layout.
-    auto covers = [&](const Term &a, uint64_t x) {
-      const Object &o = objects[x];
-      Term b = base(t.bv(x, ObjBits)), in = inside(t.sub(a, b), x);
-      const APInt *size = t.constant(o.size);
-      if (t.isTrue(in) || t.isFalse(in) || !size || size->isZero())
-        return in;
-      unsigned low = isPowerOf2_64(o.align) ? Log2_64(o.align) : 0;
-      if (low && low < ptrBits && size->ule(o.align)) {
-        Term block = t.eq(t.extract(a, ptrBits - 1, low), t.extract(b, ptrBits - 1, low));
-        return *size == o.align
-                   ? block
-                   : t.land(block, t.ult(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
-      }
-      // The end of a block does not wrap, except where it may reuse another.
-      return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
-    };
     // The same for a 64-bit word where one of the top two bytes, at least,
     // comes from no address. User addresses have zeros there, but the layout
     // may put x higher: such a zero stands for the byte x has.
@@ -2710,6 +2710,27 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         same = t.land(same, written(bytes[i]) ? t.lor(is, t.eq(byte, t.bv(0, 8))) : is);
       }
       return same;
+    };
+    // Whether the address a word's bytes form lies in a block, given where
+    // some byte came from it.
+    auto holds = [&](ArrayRef<State::Cell> bytes) {
+      Term bits, one = bytes.front().prov;
+      for (const auto &byte : bytes)
+        bits = bits ? t.concat(byte.data, bits) : byte.data;
+      // One whole pointer, at an offset known without the bases of its
+      // possible targets, points into the block it was made from.
+      const APInt *within = nullptr;
+      if (!mayBe(one, AddressProvenance) &&
+          llvm::all_of(bytes, [&](const auto &byte) { return byte.prov == one; }))
+        within = t.constant(base(one) == bits || matchingBases(one, bits)
+                                ? t.bv(0, ptrBits)
+                                : t.sub(bits, base(one)));
+      bool low = !within && bytes.size() == 8 && (written(bytes[6]) || written(bytes[7]));
+      return [&, bytes, bits, within, low](uint64_t x, const Term &from) {
+        return within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
+               : low  ? coversLow(bits, x, bytes)
+                      : covers(bits, x);
+      };
     };
     for (uint64_t o = 1; o < objects.size(); ++o) {
       if (objects[o].kind == Kind::Stack && !stackActive.contains(o))
@@ -2763,13 +2784,19 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           return;
         llvm::DenseMap<const void *, Term> heapSelectors;
         llvm::SaveAndRestore selectorScope(slotHeapSelectors, &heapSelectors);
-        Term p = load(snapshot, ptr(t.bv(o, ObjBits), t.bv(off, ptrBits)),
-                      PointerType::get(obj.rootType->getContext(), 0));
+        Term slot = ptr(t.bv(o, ObjBits), t.bv(off, ptrBits));
+        Term p = load(snapshot, slot, PointerType::get(obj.rootType->getContext(), 0));
+        SmallVector<State::Cell, 8> bytes;
+        for (uint64_t i = 0; i < n; ++i)
+          bytes.push_back(readByte(snapshot, bytePtr(slot, i)));
+        auto in = holds(bytes);
         for (uint64_t x : candidates(p, true))
           // Only heap targets are consumed below; do not expand selectors
           // for static and stack targets that would immediately be discarded.
           if (x && x < objects.size() && objects[x].kind == Kind::Heap) {
             Term cond = into(p, x, true, &heapSelectors);
+            if (ends)
+              cond = t.land(cond, in(x, cond));
             auto [it, inserted] = edges.try_emplace(x, cond);
             if (!inserted)
               it->second = t.lor(it->second, cond);
@@ -2832,18 +2859,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         ArrayRef<uint64_t> possible = unknown ? ArrayRef<uint64_t>(targets) : ids.getArrayRef();
         if (possible.empty())
           return;
-        Term bits, one = bytes.front().prov;
-        for (const auto &byte : bytes)
-          bits = bits ? t.concat(byte.data, bits) : byte.data;
-        // One whole pointer, at an offset known without the bases of its
-        // possible targets, points into the block it was made from.
-        const APInt *within = nullptr;
-        if (!mayBe(one, AddressProvenance) &&
-            llvm::all_of(bytes, [&](const auto &byte) { return byte.prov == one; }))
-          within = t.constant(base(one) == bits || matchingBases(one, bits)
-                                  ? t.bv(0, ptrBits)
-                                  : t.sub(bits, base(one)));
-        bool low = !within && n == 8 && (written(bytes[6]) || written(bytes[7]));
+        auto in = holds(bytes);
         for (uint64_t x : possible) {
           Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
@@ -2853,10 +2869,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           }
           if (t.isFalse(from))
             continue;
-          Term in = within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
-                    : low  ? coversLow(bits, x, bytes)
-                           : covers(bits, x);
-          Term cond = t.land(fits, in);
+          Term cond = t.land(fits, in(x, from));
           if (t.isFalse(cond))
             continue;
           auto [it, inserted] = edges.try_emplace(x, cond);
@@ -2942,9 +2955,15 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     if (llvm::none_of(xs, heap))
       continue;
     r = captured(r);
+    // Before the end, a pointer moved out of its block can still move back.
+    auto refers = [&](uint64_t x) {
+      return !ends                    ? t.boolean(true)
+             : t.constant(offset(r)) ? inside(offset(r), x)
+                                      : covers(address(r), x);
+    };
     for (uint64_t x : candidates(r))
       if (heap(x))
-        root(x, t.eq(object(r), t.bv(x, ObjBits)));
+        root(x, t.land(t.eq(object(r), t.bv(x, ObjBits)), refers(x)));
   }
   for (const auto &[x, where] : missed) {
     Term root = rooted.lookup(x);
