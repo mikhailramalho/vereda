@@ -1,10 +1,15 @@
-// RUN: --property-file %S/properties/unreach-call.prp --unwind 9
+// RUN: --unwind 9
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // The address of a join result agrees with the pointer returned, whether it
 // names a global, a local of main, one past an array, a number or null.
 #include <pthread.h>
 #include "../concurrency_native.h"
+#ifdef VEREDA_NATIVE
 #define check(c) do { if (!(c)) reach_error(); } while (0)
+#else
+#include <assert.h>
+#define check assert
+#endif
 struct S { int a, b; } g[2];
 static int kind;
 void *worker(void *local) {
