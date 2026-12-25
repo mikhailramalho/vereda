@@ -5989,7 +5989,7 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   // walker, which refuses it when reached.
   auto lowerable = [&](Instruction &inst, bool (*is)(StringRef)) {
     Function *f = callee(inst);
-    if (!f || !is(f->getName()))
+    if (!f || !f->isDeclaration() || !is(f->getName()))
       return false;
     auto &c = cast<CallInst>(inst);
     return c.arg_size() >= 1 + (is == isLongjmp) && c.getArgOperand(0)->getType()->isPointerTy() &&
@@ -6443,7 +6443,7 @@ static bool foldKeepsReads(const CallBase &c, StringRef name) {
 // Leaves the other calls to the models, which make every read.
 static void keepLibraryReads(Module &m, const StringSet<> &models) {
   for (Function &f : m) {
-    if (!models.contains(f.getName()))
+    if (!f.isDeclaration() || !models.contains(f.getName()))
       continue;
     for (User *u : f.users())
       if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f &&
@@ -8702,6 +8702,23 @@ static void splitThreadAggregate(Instruction &i) {
   i.eraseFromParent();
 }
 
+// A function the program defines under a library name does what its body
+// does. LLVM goes by the name alone, and would fold its calls or make new
+// ones: every function gets clang's -fno-builtin-<name> attribute, also in
+// the units that only declare it.
+static void keepOwnLibraryNames(Module &m) {
+  TargetLibraryInfoImpl library(m.getTargetTriple());
+  SmallVector<std::string, 4> own;
+  LibFunc known;
+  for (Function &f : m)
+    if (!f.isDeclaration() && library.getLibFunc(f.getName(), known))
+      own.push_back(("no-builtin-" + f.getName()).str());
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (const std::string &name : own)
+        f.addFnAttr(name);
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -8718,6 +8735,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto module = std::move(*parsed);
   if (inputHasOverflowChecks)
     *inputHasOverflowChecks = hasOverflowChecks(*module);
+  keepOwnLibraryNames(*module);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
     lowerArrayGuards(*module, derefCheck);
