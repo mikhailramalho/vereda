@@ -1770,103 +1770,239 @@ static Function *keepSanitizerContinuations(Module &m) {
   return identity;
 }
 
-// The walker does not expose the address of a scalar whose only uses are
-// direct loads and stores. A call can therefore change it only by reaching
-// one of those stores. Use the reaching SSA value for overflow operands
-// across straight-line CFG edges. Other uses keep their original loads.
-static void forwardOverflowInputs(Function &f, DominatorTree &dt) {
-  // Index only accesses to queried globals and calls that may change them.
-  // Indirect calls form a shared barrier for all globals.
-  using Events = SmallVector<Instruction *, 4>;
-  DenseMap<std::pair<BasicBlock *, GlobalVariable *>, Events> byBlock;
-  SmallPtrSet<GlobalVariable *, 8> indexed;
-  auto before = [](Instruction *a, Instruction *b) { return a->comesBefore(b); };
-  auto eligible = [&](GlobalVariable *g) {
-    if (!g || !g->hasInitializer() || !g->getValueType()->isIntegerTy() ||
+// Recover the reaching SSA value of a private memory load (static alloca or
+// non-captured global, whole or constant-offset field) across arbitrary CFG
+// merges. Callers use this to expose SSA recurrences and bounds to overflow
+// checks without altering other uses of the load.
+class PrivateLoadForwarder {
+  Function &f;
+  DominatorTree &dt;
+  const DataLayout &dl;
+  bool allowGlobals;
+  SmallPtrSet<Instruction *, 8> indirectCalls;
+  bool scannedIndirect = false;
+
+  struct GlobalInfo {
+    bool eligible = false;
+    SmallPtrSet<Instruction *, 8> clobbers;
+    SmallPtrSet<Instruction *, 8> values; // matching stores & loads in f
+  };
+  DenseMap<std::tuple<GlobalVariable *, int64_t, Type *>, GlobalInfo> globals;
+
+  void ensureIndirectCalls() {
+    if (scannedIndirect)
+      return;
+    scannedIndirect = true;
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i); c && !c->getCalledFunction())
+        indirectCalls.insert(c);
+  }
+
+  static bool rangesOverlap(int64_t aOff, uint64_t aSize, int64_t bOff, uint64_t bSize) {
+    return aOff < bOff + int64_t(bSize) && bOff < aOff + int64_t(aSize);
+  }
+
+  const GlobalInfo &analyzeGlobal(GlobalVariable *g, int64_t offset, Type *loadTy) {
+    auto key = std::tuple{g, offset, loadTy};
+    auto [it, fresh] = globals.try_emplace(key);
+    if (!fresh)
+      return it->second;
+    GlobalInfo &info = it->second;
+    if (!allowGlobals || !g || !g->hasInitializer() || offset < 0 ||
         g->isThreadLocal() || g->isExternallyInitialized() || g->hasSection() ||
         g->getName().starts_with("__vereda_") ||
         !(g->hasLocalLinkage() || g->hasExternalLinkage()))
-      return false;
-    if (indexed.contains(g))
-      return true;
-    if (PointerMayBeCaptured(g, true))
-      return false;
-    SmallVector<Instruction *, 8> events;
-    SmallVector<Function *, 8> work;
-    for (User *u : g->users()) {
-      if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == &f)
-        events.push_back(i);
-      if (auto *l = dyn_cast<LoadInst>(u); l && l->isSimple() && l->getType() == g->getValueType())
-        continue;
-      auto *s = dyn_cast<StoreInst>(u);
-      if (!s || !s->isSimple() || s->getPointerOperand() != g ||
-          s->getValueOperand()->getType() != g->getValueType())
-        return false;
-      work.push_back(s->getFunction());
-    }
-    // Close the writer set over callers. An indirect use of any writer
-    // would leave its callers unknown, so give up on that global.
-    SmallPtrSet<Function *, 4> seen;
+      return info;
+    TypeSize loadSize = dl.getTypeStoreSize(loadTy);
+    if (loadSize.isScalable() || PointerMayBeCaptured(g, true))
+      return info;
+
+    SmallVector<std::pair<Value *, int64_t>, 8> work{{g, 0}};
+    SmallPtrSet<Value *, 16> seenPtrs;
+    SmallVector<Function *, 8> writerFuncs;
     while (!work.empty()) {
-      Function *callee = work.pop_back_val();
-      if (!seen.insert(callee).second)
+      auto [ptr, curOff] = work.pop_back_val();
+      if (!seenPtrs.insert(ptr).second)
+        continue;
+      for (Use &u : ptr->uses()) {
+        User *user = u.getUser();
+        if (auto *gep = dyn_cast<GEPOperator>(user)) {
+          APInt delta(dl.getIndexSizeInBits(0), 0);
+          if (!gep->accumulateConstantOffset(dl, delta))
+            return info;
+          work.push_back({gep, curOff + delta.getSExtValue()});
+          continue;
+        }
+        if (auto *l = dyn_cast<LoadInst>(user); l && l->isSimple()) {
+          if (l->getFunction() == &f && curOff == offset && l->getType() == loadTy)
+            info.values.insert(l);
+          continue;
+        }
+        auto *s = dyn_cast<StoreInst>(user);
+        if (!s || !s->isSimple() || u.getOperandNo() != StoreInst::getPointerOperandIndex())
+          return info;
+        TypeSize storeSize = dl.getTypeStoreSize(s->getValueOperand()->getType());
+        if (storeSize.isScalable())
+          return info;
+        if (!rangesOverlap(offset, loadSize.getFixedValue(), curOff, storeSize.getFixedValue()))
+          continue;
+        if (curOff == offset && s->getValueOperand()->getType() == loadTy) {
+          if (s->getFunction() == &f)
+            info.values.insert(s);
+          writerFuncs.push_back(s->getFunction());
+        } else {
+          return info;
+        }
+      }
+    }
+    SmallPtrSet<Function *, 4> seenFuncs;
+    while (!writerFuncs.empty()) {
+      Function *callee = writerFuncs.pop_back_val();
+      if (!seenFuncs.insert(callee).second)
         continue;
       for (Use &u : callee->uses()) {
         auto *c = dyn_cast<CallBase>(u.getUser());
         if (!c || !c->isCallee(&u))
-          return false;
+          return info;
         if (c->getFunction() == &f)
-          events.push_back(c);
-        work.push_back(c->getFunction());
+          info.clobbers.insert(c);
+        writerFuncs.push_back(c->getFunction());
       }
     }
-    indexed.insert(g);
-    for (Instruction *event : events)
-      byBlock[{event->getParent(), g}].push_back(event);
-    return true;
-  };
-  SmallVector<Use *, 8> inputs;
-  for (Instruction &i : instructions(f)) {
-    if (auto *c = dyn_cast<CallBase>(&i); c && !c->getCalledFunction())
-      byBlock[{i.getParent(), nullptr}].push_back(c);
-    if (auto *wo = dyn_cast<WithOverflowInst>(&i))
-      for (Use &arg : wo->args()) {
-        auto *l = dyn_cast<LoadInst>(arg.get());
-        if (l && dt.isReachableFromEntry(l->getParent()) &&
-            eligible(dyn_cast<GlobalVariable>(l->getPointerOperand())))
-          inputs.push_back(&arg);
-      }
+    ensureIndirectCalls();
+    info.eligible = true;
+    return info;
   }
-  for (auto &entry : byBlock)
-    sort(entry.second, before);
-  for (Use *arg : inputs) {
-    auto *load = cast<LoadInst>(arg->get());
-    auto *g = cast<GlobalVariable>(load->getPointerOperand());
-    // A reachable chain of single predecessors cannot contain a cycle.
-    for (BasicBlock *b = load->getParent(); b; b = b->getSinglePredecessor()) {
-      auto last = [&](GlobalVariable *key) -> Instruction * {
-        auto pos = byBlock.find({b, key});
-        if (pos == byBlock.end())
+
+  Value *walkCFG(LoadInst &load, const SmallPtrSetImpl<Instruction *> &values,
+                 const SmallPtrSetImpl<Instruction *> &clobbers, bool checkIndirect,
+                 bool requireFound) const {
+    SmallVector<BasicBlock::iterator> pending{load.getIterator()};
+    SmallPtrSet<BasicBlock *, 16> visited;
+    Instruction *source = nullptr;
+    while (!pending.empty()) {
+      auto end = pending.pop_back_val();
+      BasicBlock *block = end.getNodeParent();
+      bool stopped = false;
+      for (Instruction &i : reverse(make_range(block->begin(), end))) {
+        if (clobbers.contains(&i) || (checkIndirect && indirectCalls.contains(&i)))
           return nullptr;
-        auto &events = pos->second;
-        auto it = b == load->getParent() ? llvm::lower_bound(events, load, before)
-                                         : events.end();
-        return it == events.begin() ? nullptr : *std::prev(it);
-      };
-      Instruction *prev = last(g);
-      if (Instruction *barrier = last(nullptr); barrier && (!prev || before(prev, barrier)))
-        break;
-      if (!prev)
-        continue;
-      if (auto *s = dyn_cast<StoreInst>(prev)) {
-        if (!isa<UndefValue>(s->getValueOperand()))
-          arg->set(s->getValueOperand());
-      } else if (isa<LoadInst>(prev)) {
-        arg->set(prev);
+        if (values.contains(&i)) {
+          if (source && source != &i)
+            return nullptr;
+          source = &i;
+          stopped = true;
+          break;
+        }
       }
-      break;
+      if (stopped)
+        continue;
+      if (pred_empty(block)) {
+        if (requireFound)
+          return nullptr;
+        continue;
+      }
+      for (BasicBlock *pred : predecessors(block))
+        if (visited.insert(pred).second)
+          pending.push_back(pred->end());
     }
+    if (!source || !dt.dominates(source, &load))
+      return nullptr;
+    if (auto *s = dyn_cast<StoreInst>(source))
+      return s->getValueOperand();
+    return source;
   }
+
+public:
+  PrivateLoadForwarder(Function &f, DominatorTree &dt, bool allowGlobals)
+      : f(f), dt(dt), dl(f.getDataLayout()), allowGlobals(allowGlobals) {}
+
+  Value *forward(LoadInst &load) {
+    if (!load.isSimple() || !dt.isReachableFromEntry(load.getParent()))
+      return nullptr;
+    int64_t offset = 0;
+    Value *base = GetPointerBaseWithConstantOffset(load.getPointerOperand(), offset, dl);
+    if (auto *slot = dyn_cast<AllocaInst>(base)) {
+      if (!slot->isStaticAlloca() || slot->isArrayAllocation() || offset < 0 ||
+          PointerMayBeCaptured(slot, true))
+        return nullptr;
+      TypeSize loadSize = dl.getTypeStoreSize(load.getType());
+      if (loadSize.isScalable())
+        return nullptr;
+      SmallVector<std::pair<Value *, std::optional<int64_t>>, 8> pointers{{slot, int64_t(0)}};
+      SmallPtrSet<Value *, 16> seen;
+      SmallPtrSet<Instruction *, 8> values, clobbers;
+      while (!pointers.empty()) {
+        auto [p, curOff] = pointers.pop_back_val();
+        if (!seen.insert(p).second)
+          continue;
+        for (Use &use : p->uses()) {
+          User *user = use.getUser();
+          if (auto *gep = dyn_cast<GetElementPtrInst>(user)) {
+            APInt delta(dl.getIndexSizeInBits(0), 0);
+            std::optional<int64_t> nextOff;
+            if (curOff && gep->accumulateConstantOffset(dl, delta))
+              nextOff = *curOff + delta.getSExtValue();
+            pointers.push_back({gep, nextOff});
+            continue;
+          }
+          if (isa<PHINode, SelectInst>(user)) {
+            pointers.push_back({user, std::nullopt});
+            continue;
+          }
+          if (auto *read = dyn_cast<LoadInst>(user); read && read->isSimple())
+            continue;
+          if (auto *store = dyn_cast<StoreInst>(user);
+              store && store->isSimple() &&
+              use.getOperandNo() == StoreInst::getPointerOperandIndex()) {
+            TypeSize storeSize = dl.getTypeStoreSize(store->getValueOperand()->getType());
+            if (!storeSize.isScalable() && curOff) {
+              if (!rangesOverlap(offset, loadSize.getFixedValue(), *curOff,
+                                 storeSize.getFixedValue()))
+                continue;
+              if (*curOff == offset && store->getValueOperand()->getType() == load.getType()) {
+                values.insert(store);
+                continue;
+              }
+            }
+            clobbers.insert(store);
+            continue;
+          }
+          if (auto *ii = dyn_cast<IntrinsicInst>(user); ii && ii->isLifetimeStartOrEnd()) {
+            clobbers.insert(ii);
+            continue;
+          }
+          auto *call = dyn_cast<CallBase>(user);
+          if (!call || !call->isArgOperand(&use) || !call->doesNotCapture(use.getOperandNo()) ||
+              !call->onlyReadsMemory(use.getOperandNo()))
+            return nullptr;
+        }
+      }
+      return walkCFG(load, values, clobbers, /*checkIndirect=*/false, /*requireFound=*/false);
+    }
+    if (auto *g = dyn_cast<GlobalVariable>(base)) {
+      const GlobalInfo &info = analyzeGlobal(g, offset, load.getType());
+      if (!info.eligible)
+        return nullptr;
+      return walkCFG(load, info.values, info.clobbers, /*checkIndirect=*/true,
+                     /*requireFound=*/true);
+    }
+    return nullptr;
+  }
+};
+
+static void forwardOverflowInputs(Function &f, DominatorTree &dt) {
+  PrivateLoadForwarder forwarder(f, dt, /*allowGlobals=*/true);
+  SmallVector<Use *, 8> inputs;
+  for (Instruction &i : instructions(f))
+    if (auto *wo = dyn_cast<WithOverflowInst>(&i))
+      for (Use &arg : wo->args())
+        if (isa<LoadInst>(arg.get()))
+          inputs.push_back(&arg);
+  for (Use *arg : inputs)
+    if (Value *v = forwarder.forward(*cast<LoadInst>(arg->get()));
+        v && !isa<UndefValue>(v))
+      arg->set(v);
 }
 
 // An overflow check is settled when the ranges its operands have at the call,
@@ -8795,70 +8931,8 @@ static bool closedOverflowCall(const CallBase &call) {
          is_contained<StringRef>({"malloc", "free", "calloc", "realloc", "exit", "abort"}, n);
 }
 
-// Recover the value of a scalar spilled for address-taking reads. Reject
-// captures and writes through derived pointers, including aliases formed by
-// a pointer phi. Direct stores and lifetime markers are checked on the paths
-// to this particular load.
 static Value *privateReload(LoadInst &load, DominatorTree &dt) {
-  auto *slot = dyn_cast<AllocaInst>(load.getPointerOperand());
-  if (!slot || !slot->isStaticAlloca() || slot->isArrayAllocation() || !load.isSimple() ||
-      slot->getAllocatedType() != load.getType() || PointerMayBeCaptured(slot, true))
-    return nullptr;
-  SmallVector<Value *> pointers{slot};
-  SmallPtrSet<Value *, 16> seen;
-  SmallPtrSet<Instruction *, 8> writes;
-  while (!pointers.empty()) {
-    Value *p = pointers.pop_back_val();
-    if (!seen.insert(p).second)
-      continue;
-    for (Use &use : p->uses()) {
-      auto *user = use.getUser();
-      if (isa<GetElementPtrInst, PHINode, SelectInst>(user)) {
-        pointers.push_back(user);
-        continue;
-      }
-      if (auto *read = dyn_cast<LoadInst>(user); read && read->isSimple())
-        continue;
-      if (auto *store = dyn_cast<StoreInst>(user);
-          store && store->isSimple() && store->getPointerOperand() == slot &&
-          store->getValueOperand()->getType() == load.getType()) {
-        writes.insert(store);
-        continue;
-      }
-      if (auto *ii = dyn_cast<IntrinsicInst>(user); ii && ii->isLifetimeStartOrEnd()) {
-        writes.insert(ii);
-        continue;
-      }
-      auto *call = dyn_cast<CallBase>(user);
-      if (!call || !call->isArgOperand(&use) || !call->doesNotCapture(use.getOperandNo()) ||
-          !call->onlyReadsMemory(use.getOperandNo()))
-        return nullptr;
-    }
-  }
-
-  // Walk each predecessor once, stopping at its last definition. A cycle
-  // without a store cannot supply a new value. The unique definition must
-  // dominate the load, ruling out a path that bypasses initialization.
-  SmallVector<BasicBlock::iterator> pending{load.getIterator()};
-  SmallPtrSet<BasicBlock *, 16> visited;
-  StoreInst *source = nullptr;
-  while (!pending.empty()) {
-    auto end = pending.pop_back_val();
-    BasicBlock *block = end.getNodeParent();
-    auto before = reverse(make_range(block->begin(), end));
-    auto last = find_if(before, [&](Instruction &i) { return writes.contains(&i); });
-    if (last != before.end()) {
-      auto *store = dyn_cast<StoreInst>(&*last);
-      if (!store || (source && source != store))
-        return nullptr;
-      source = store;
-      continue;
-    }
-    for (BasicBlock *pred : predecessors(block))
-      if (visited.insert(pred).second)
-        pending.push_back(pred->end());
-  }
-  return source && dt.dominates(source, &load) ? source->getValueOperand() : nullptr;
+  return PrivateLoadForwarder(*load.getFunction(), dt, /*allowGlobals=*/false).forward(load);
 }
 
 // A trap reached only on the overflow bit of a checked operation is

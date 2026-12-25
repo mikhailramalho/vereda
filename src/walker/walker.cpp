@@ -9141,9 +9141,14 @@ private:
         return nullptr;
       wait = nullptr;
       for (Instruction &i : instructions(f)) {
-        if (isa<ReturnInst, UncondBrInst, CondBrInst, ICmpInst, PHINode, CastInst, AllocaInst,
-                GetElementPtrInst>(&i))
+        if (!i.mayReadOrWriteMemory() && !isa<CallBase>(&i) && !i.isIntDivRem() && !i.isShift())
           continue;
+        if (auto *load = dyn_cast<LoadInst>(&i)) {
+          auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(load->getPointerOperand()));
+          if (load->isAtomic() || !a || sharedSites.contains(a))
+            return nullptr;
+          continue;
+        }
         if (auto *store = dyn_cast<StoreInst>(&i)) {
           // IR preparation also marks possibly captured deadline stores
           // volatile. The SC walker still models private locals as ordinary
@@ -9170,12 +9175,12 @@ private:
       if (!wait || !info(f).li.empty())
         return nullptr;
     }
-    auto actual = [&](unsigned n) -> GlobalVariable * {
+    auto actual = [&](unsigned n) -> Value * {
       Value *arg = wait->getArgOperand(n);
       if (wait != &site)
         if (auto *formal = dyn_cast<Argument>(arg))
           arg = site.getArgOperand(formal->getArgNo());
-      return dyn_cast<GlobalVariable>(arg);
+      return waitBase(arg);
     };
     return actual(0) ? actual(1) : nullptr;
   }
@@ -9254,11 +9259,15 @@ private:
               extract->getNumIndices() != 1 || *extract->idx_begin() != 1)
             return 0;
         } else if (auto *bin = dyn_cast<BinaryOperator>(&i)) {
-          if (!bin->getType()->isIntegerTy() ||
-              !is_contained({Instruction::And, Instruction::Or, Instruction::Xor},
-                            bin->getOpcode()))
+          if (!bin->getType()->isIntegerTy() || bin->isIntDivRem())
             return false;
-        } else if (!isa<PHINode, ICmpInst, UncondBrInst, CondBrInst, CastInst, FreezeInst>(&i)) {
+          if (bin->isShift()) {
+            auto *amount = dyn_cast<ConstantInt>(bin->getOperand(1));
+            if (!amount || amount->getValue().uge(bin->getType()->getIntegerBitWidth()))
+              return false;
+          }
+        } else if (!isa<PHINode, ICmpInst, UncondBrInst, CondBrInst, SwitchInst, SelectInst,
+                        CastInst, FreezeInst>(&i)) {
           return false;
         }
       }
