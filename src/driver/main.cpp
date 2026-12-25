@@ -3267,7 +3267,6 @@ static int run(int argc, char **argv) {
   }
   if (!threaded && property == Property::Termination && totalSynchronization) {
     bool ranked = false;
-    bool orbitBounded = false;
     // Each proof stage calls a function's loop proofs together. A fresh
     // analysis set must discard metadata from any earlier stage.
     Function *rankingFunction = nullptr;
@@ -3318,18 +3317,17 @@ static int run(int argc, char **argv) {
             }
             return answer == camada::CheckResult::UNSAT;
           }, rankingAnalysis.get());
-      orbitBounded |= proven && rankingAnalysis->objectOrbit;
       ranked |= proven;
       return proven;
     };
-    auto [unbounded, unseen, callback] =
+    auto [unbounded, unseen, callback, leavesObject] =
         vereda::analysis::termination(*rankingEntry, proveLoop);
     if (!unseen.empty())
       return finish(unknown(unseen));
     callbackRefusal = callback;
     if (unbounded.empty()) {
       results();
-      if (orbitBounded)
+      if (leavesObject)
         outs() << "\nObject-offset orbits and loop bounds prove termination\n\n";
       else if (ranked)
         outs() << "\nA linear ranking bounds every continuing iteration of each remaining loop\n\n";
