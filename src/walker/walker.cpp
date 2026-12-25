@@ -8322,6 +8322,17 @@ private:
     };
   }
 
+  void recordHistory(const BasicBlock *header, ArrayRef<Arrival> back) {
+    if (header != opts.historyLoop)
+      return;
+    for (const Arrival &a : back) {
+      auto &visit = opts.lastArrivals->emplace_back(Candidates::BaseVisit{a.guard, {}});
+      for (auto [phi, term] : zip(header->phis(), a.phiValues))
+        if (phi.getType()->isIntegerTy() && term)
+          visit.values.try_emplace(&phi, term);
+    }
+  }
+
   void induct(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start, bool firstOnly = false) {
     BasicBlock *header = l->getHeader();
     auto in = frame.arrivals.find(header);
@@ -8434,6 +8445,8 @@ private:
       }
       // No outer unwinding obligation: the final back edge ends the step.
       // Cuts in calls remain ordinary checks, even in assumed iterations.
+      if (i == opts.induction)
+        recordHistory(header, back);
       if (firstOnly || i == opts.induction || back.empty())
         break;
       frame.arrivals[header] = std::move(back);
@@ -11235,6 +11248,8 @@ private:
       count(frame.arrivals[header]);
     if (!k && refine)
       candidates(l, fi, frame.arrivals[header], true, false, /*inner=*/true);
+    if (k)
+      recordHistory(header, frame.arrivals[header]);
     frame.arrivals.erase(header);
     assumedViolations = violations;
     assumingIteration = assuming;
@@ -20047,7 +20062,8 @@ InductionCalls::Path InductionCalls::firstPath(const BasicBlock &header) const {
   return path;
 }
 
-std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls *calls) {
+std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls *calls,
+                                                bool always) {
   InductionCalls local;
   if (!calls)
     calls = &local;
@@ -20080,7 +20096,7 @@ std::vector<const BasicBlock *> inductionHeaders(Function &entry, InductionCalls
     for (Function *callee : reverse(callees))
       pending.push_back(callee);
   }
-  if (headers.size() == 1 && calls->firstPath(*headers.front()).empty())
+  if (!always && headers.size() == 1 && calls->firstPath(*headers.front()).empty())
     headers.clear();
   return headers;
 }

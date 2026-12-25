@@ -280,6 +280,11 @@ struct Options {
   // An exhausted induction graph cannot justify a proof or a deeper retry.
   std::string *inductionStorageStop = nullptr;
   ModuleCache *moduleCache = nullptr;
+  // With historyLoop, the header of a loop the step takes from an arbitrary
+  // state, filled with the integer phis on the back edge that ends its walk,
+  // after induction + 1 iterations.
+  const llvm::BasicBlock *historyLoop = nullptr;
+  std::vector<Candidates::BaseVisit> *lastArrivals = nullptr;
   bool userAddresses = false; // objects lie in the lower half of the address space
   // Refuse a reached call that may call back into the program, where a loop
   // the walk does not see may run forever (analysis::mayCallBack).
@@ -315,9 +320,11 @@ struct InductionCalls {
 };
 
 // Headers of reachable outer loops, in a stable order. The induction walk audits shape
-// and calls before using them. An empty list selects the existing single-loop mode.
+// and calls before using them. An empty list selects the existing single-loop mode,
+// unless always asks for the header of a single loop as well.
 std::vector<const llvm::BasicBlock *> inductionHeaders(llvm::Function &entry,
-                                                       InductionCalls *calls = nullptr);
+                                                       InductionCalls *calls = nullptr,
+                                                       bool always = false);
 
 // Walks entry and everything it calls, binding values in the encoder and
 // appending checks and trace steps. Returns an error for IR it cannot

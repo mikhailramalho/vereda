@@ -56,6 +56,7 @@ add_library(libvereda STATIC
   src/analysis/cycle_inputs.cpp
   src/analysis/writes.cpp
   src/ir/load.cpp
+  src/ir/loop_split.cpp
   src/ir/low_bits.cpp
   src/ir/recurrent.cpp
   src/ir/source.cpp

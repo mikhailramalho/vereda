@@ -17,6 +17,7 @@
 #include "encode/encoder.h"
 #include "encode/pdr.h"
 #include "ir/load.h"
+#include "ir/loop_split.h"
 #include "ir/threads.h"
 #include "solver/float_boxes.h"
 #include "solver/solver.h"
@@ -1958,6 +1959,208 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   }
 }
 
+struct MissingPairs {
+  Instruction *branch;
+  std::set<std::pair<unsigned, unsigned>> pairs;
+};
+
+// The branches of loop with a way that never follows another one it can go. The
+// proof is a step of its own: two iterations from an arbitrary state. It
+// assumes the candidates of the loops around this one and of the loops
+// before, and checks them as any step does, without those that fail. A pair
+// is missing only if no such run ends with it and every other obligation of
+// the walk holds, so splitting the loop by it leaves the same runs. outer is
+// the outermost loop around loop; before are the loops whose candidates still
+// need their step, and done those the base case finished.
+static std::vector<MissingPairs>
+missingPairs(Function &fn, const Loop &loop, const Loop &outer, ArrayRef<const BasicBlock *> before,
+             ArrayRef<const BasicBlock *> done, ArrayRef<vereda::analysis::Candidate> candidates) {
+  using namespace vereda;
+  std::vector<MissingPairs> found;
+  ir::BranchHistories histories(loop);
+  if (histories.branches.empty())
+    return {};
+  util::Stopwatch time;
+  walker::Candidates claims;
+  copy_if(candidates, std::back_inserter(claims.list), [&](const auto &c) {
+    return c.header == loop.getHeader() || c.header == outer.getHeader() ||
+           is_contained(before, c.header) || is_contained(done, c.header);
+  });
+  walker::Options opts;
+  opts.unwind = opts.induction = 1;
+  opts.property = property;
+  opts.forceMallocSuccess = forceMallocSuccess;
+  opts.userAddresses = userAddresses;
+  opts.refuseCallbacks = refuseCallbacks;
+  opts.showIterations = false;
+  opts.summarise = !noSummarizeArrayLoops;
+  opts.pragmaBounds = false;
+  opts.maxBoundedUnroll = boundedUnrollLimit(1);
+  opts.foldedTermBudget = foldedTermBudget;
+  std::string storage;
+  opts.inductionStorageStop = &storage;
+  opts.candidates = &claims;
+  SmallVector<const BasicBlock *> steps(before);
+  steps.push_back(outer.getHeader());
+  // The steps of the claims, this loop's last. A claim that fails in one
+  // starts them all again without it, as the others may rest on it.
+  for (size_t step = 0; step < steps.size();) {
+    const BasicBlock *header = steps[step];
+    bool last = header == outer.getHeader();
+    if (!last && none_of(claims.list, [&](const auto &c) { return c.header == header; })) {
+      ++step;
+      continue;
+    }
+    opts.inductionHeader = header;
+    opts.historyLoop = last ? loop.getHeader() : nullptr;
+    opts.abstractInner.clear();
+    for (const Loop *l = &loop; last && l != &outer; l = l->getParentLoop())
+      opts.abstractInner.push_back(l->getHeader());
+    opts.candidateInner = opts.abstractInner;
+    opts.inductInner = !opts.abstractInner.empty();
+    auto created = solver::create(solverKind, true, /*inductionStep=*/true);
+    if (!created) {
+      consumeError(created.takeError());
+      return {};
+    }
+    BMCState state(std::move(*created), fn);
+    auto &t = state.terms;
+    t.abstractDivisions();
+    t.abstractProducts();
+    t.abstractFloatingPoint();
+    std::vector<walker::Candidates::BaseVisit> arrivals;
+    opts.lastArrivals = &arrivals;
+    opts.candidateTransition = &state.transition;
+    claims.checks.clear();
+    if (Error e = walker::walk(fn, opts, *state.encoder, *state.memory, state.checks,
+                               state.trace)) {
+      info() << "No branch history: " << toString(std::move(e)) << "\n";
+      return {};
+    }
+    if (!storage.empty() || state.transition.missingHistory)
+      return {};
+    auto &checks = state.checks;
+    std::vector<size_t> obligations, pairs;
+    for (size_t i = 0; i < checks.size(); ++i)
+      if (checks[i].comment != "reach_error")
+        obligations.push_back(i);
+    for (const auto &h : histories.branches)
+      for (unsigned was = 0; last && was <= h.ways; ++was)
+        for (unsigned now = 0; now <= h.ways; ++now) {
+          auto seen = t.boolean(false);
+          for (const auto &a : arrivals) {
+            auto x = a.values.find(h.previous), y = a.values.find(h.last);
+            if (x == a.values.end() || y == a.values.end())
+              return {};
+            seen = t.lor(seen, t.land(a.guard, t.land(t.eq(x->second, t.bv(was, 32)),
+                                                      t.eq(y->second, t.bv(now, 32)))));
+          }
+          pairs.push_back(checks.size());
+          checks.push_back({checks::Property::Assertion, {}, "branch history", "", 0, seen});
+        }
+    state.observeOutputs();
+    solver::Verdict verdict;
+    verdict.status.assign(checks.size(), solver::Status::NotChecked);
+    auto holds = [&](size_t i) { return verdict.status[i] == solver::Status::Holds; };
+    solver::refuteRemaining(t, checks, verdict, obligations);
+    size_t n = 0, count = claims.list.size();
+    erase_if(claims.list, [&](const auto &) {
+      size_t i = claims.checks[n++];
+      return i != SIZE_MAX && !holds(i);
+    });
+    if (claims.list.size() != count) {
+      step = 0;
+      continue;
+    }
+    ++step;
+    if (!last && !all_of(obligations, holds)) {
+      erase_if(claims.list, [&](const auto &c) { return c.header == header; });
+      step = 0;
+    }
+    if (!last)
+      continue;
+    if (!all_of(obligations, holds)) {
+      info() << "No branch history: an obligation of its step fails\n";
+      return {};
+    }
+    solver::refuteRemaining(t, checks, verdict, pairs);
+    auto pair = pairs.begin();
+    for (const auto &h : histories.branches) {
+      std::set<std::pair<unsigned, unsigned>> missing;
+      std::set<unsigned> possible;
+      for (unsigned was = 0; was <= h.ways; ++was)
+        for (unsigned now = 0; now <= h.ways; ++now)
+          if (holds(*pair++))
+            missing.insert({was, now});
+          else
+            possible.insert({was, now});
+      // A way no iteration takes says nothing about the others.
+      bool useful = any_of(missing, [&](auto p) {
+        return possible.contains(p.first) && possible.contains(p.second);
+      });
+      info() << "Branch at " << ir::location(*h.branch).str() << ": " << missing.size()
+             << " of " << (h.ways + 1) * (h.ways + 1) << " pairs missing"
+             << (useful ? "" : ", none useful") << "\n";
+      if (useful)
+        found.push_back({h.branch, std::move(missing)});
+    }
+  }
+  info() << "Branch history time: " << time.elapsed() << " (" << histories.branches.size()
+         << " branches, " << claims.list.size() << " claims)\n";
+  return found;
+}
+
+using OriginalHeaders = std::vector<std::pair<WeakVH, const BasicBlock *>>;
+
+struct SplitProgram {
+  std::unique_ptr<Module> module;
+  Function *entry;
+  OriginalHeaders headers;
+  unsigned copies; // of the split loop's header
+};
+
+// A copy of fn's program with one loop split, headers mapped to it. A step on
+// a copy of the loop can do more than one on the loop only with claims of its
+// own. None when the analyses propose nothing at a loop the split made.
+static std::optional<SplitProgram> splitProgram(Function &fn, const MissingPairs &missing,
+                                                const OriginalHeaders &headers) {
+  using namespace vereda;
+  ValueToValueMapTy map;
+  SplitProgram out;
+  out.module = CloneModule(*fn.getParent(), map);
+  out.entry = cast<Function>(map.lookup(&fn));
+  for (const auto &[header, original] : headers)
+    if (header)
+      out.headers.emplace_back(WeakVH(map.lookup(header)), original);
+  auto &branch = *cast<Instruction>(map.lookup(missing.branch));
+  Function &f = *branch.getFunction();
+  std::vector<WeakVH> before;
+  for (BasicBlock &bb : f)
+    before.emplace_back(&bb);
+  auto copies = ir::splitLoop(branch, missing.pairs);
+  if (!copies) {
+    info() << "Cannot split the loop: " << toString(copies.takeError()) << "\n";
+    return std::nullopt;
+  }
+  out.copies = *copies;
+  DominatorTree dt(f);
+  LoopInfo loops(dt);
+  SmallPtrSet<const Value *, 8> made;
+  for (Loop *l : loops.getLoopsInPreorder())
+    if (!is_contained(before, l->getHeader()))
+      made.insert(l->getHeader());
+  analysis::CandidateCallOptions calls{property == Property::UnreachCall, multiProperty};
+  auto proposes = [&](const std::vector<analysis::Candidate> &list) {
+    return any_of(list, [&](const auto &c) { return made.contains(c.header); });
+  };
+  if (proposes(analysis::reachableCandidates(*out.entry, false, false, calls)) ||
+      proposes(analysis::reachableCandidates(*out.entry, true, false, calls)) ||
+      proposes(analysis::affineCandidates(*out.entry, calls)) ||
+      proposes(analysis::octagonCandidates(*out.entry, calls)))
+    return out;
+  return std::nullopt;
+}
+
 static void reportProperties(vereda::checks::Checks &checks,
                              ArrayRef<vereda::solver::Status> status) {
   using vereda::solver::Status;
@@ -3678,11 +3881,43 @@ static int run(int argc, char **argv) {
   // never skipped.
   unsigned unwindsAt = 0, walked = 0;
   std::unique_ptr<BMCState> retained;
+  std::vector<const BasicBlock *> latestFinished;
+  std::vector<bool> latestBaseHolds;
+  bool latestFiniteBase = false;
+  bool firstWalk = true;
+  bool baseHasAdvanced = false;
+  unsigned nextExact = 8;
+  // The steps can go on with a copy of the program whose loops a split took
+  // apart (ir/loop_split.h). The base case keeps the original, its walk and
+  // its counterexamples. The two have the same runs. A step also checks the
+  // first iterations of its loop, so all that a proof still needs from the
+  // base are the runs that enter no loop of the copy with an open step.
+  // Those stay within the original's finished bounds, and pass at most
+  // straightened headers of a loop that was split.
+  // Each split copies the last program. State of the steps before may still
+  // refer to the older ones.
+  std::vector<std::unique_ptr<Module>> splitModules;
+  vereda::walker::ModuleCache splitCache;
+  Function *stepFn = fn;
+  vereda::walker::Candidates baseCandidates;
+  std::vector<const BasicBlock *> baseHeaders;
+  OriginalHeaders originalHeaders;
+  unsigned straightened = 1, splitAt = 0;
+searchProof:
+  const bool onSplit = !splitModules.empty();
+  auto &stepCache = onSplit ? splitCache : moduleCache;
   vereda::walker::InductionCalls calls;
-  auto stepHeaders = sequentialInduction ? vereda::walker::inductionHeaders(*fn, &calls)
-                                        : std::vector<const BasicBlock *>{};
+  std::vector<const BasicBlock *> stepHeaders;
+  if (sequentialInduction)
+    stepHeaders = vereda::walker::inductionHeaders(*stepFn, &calls, onSplit);
   if (stepHeaders.empty())
     stepHeaders.push_back(nullptr);
+  if (!onSplit) {
+    baseHeaders = stepHeaders;
+    for (const BasicBlock *header : stepHeaders)
+      if (header)
+        originalHeaders.emplace_back(const_cast<BasicBlock *>(header), header);
+  }
   std::vector<vereda::walker::InductionCalls::Path> firstPaths(stepHeaders.size());
   for (size_t i = 0; i < stepHeaders.size(); ++i)
     if (stepHeaders[i])
@@ -3706,7 +3941,7 @@ static int run(int argc, char **argv) {
     std::set<std::pair<const Instruction *, bool>> reached;
     std::vector<std::pair<const Instruction *, bool>> pending{{&stepHeaders[i]->front(), true}};
     bool anywhere = false;
-    for (const Function &f : **module)
+    for (const Function &f : *stepFn->getParent())
       if (!f.isDeclaration() &&
           llvm::any_of(f.users(), [](const User *user) { return !isa<Instruction>(user); }))
         pending.push_back({&f.getEntryBlock().front(), false});
@@ -3749,12 +3984,12 @@ static int run(int argc, char **argv) {
   bool stepUnavailable = false;
   vereda::encode::PDR pdr;
   bool additionalRecurrences = false;
-  ModuleSlotTracker candidateSlots(fn->getParent(), false);
+  ModuleSlotTracker candidateSlots(stepFn->getParent(), false);
   std::vector<std::unique_ptr<Module>> marked;
   vereda::walker::Candidates candidates;
   if (sequentialInduction)
     candidates.list = vereda::analysis::reachableCandidates(
-        *fn, false, property == Property::NoOverflow,
+        *stepFn, false, property == Property::NoOverflow,
         {property == Property::UnreachCall, multiProperty});
   for (auto &c : closureProposals)
     candidates.list.push_back(std::move(c));
@@ -3767,7 +4002,8 @@ static int run(int argc, char **argv) {
         info() << "Dropped witness " << origin << ": " << toString(copy.takeError()) << "\n";
         continue;
       }
-      auto reason = vereda::analysis::witnessCandidate(**module, **copy, origin, candidates.list);
+      auto reason = vereda::analysis::witnessCandidate(*stepFn->getParent(), **copy, origin,
+                                                       candidates.list);
       if (!reason.empty()) {
         info() << "Dropped witness " << origin << ": " << reason << "\n";
         continue;
@@ -3780,7 +4016,16 @@ static int run(int argc, char **argv) {
   }
   for (const auto &c : candidates.list)
     info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
+  if (!onSplit)
+    baseCandidates = candidates;
   std::vector<bool> retiredBaseHolds(candidates.list.size(), false);
+  // The base walk checks the original's candidates only.
+  auto &baseClaims = onSplit ? baseCandidates : candidates;
+  auto baseFinished = [&](ArrayRef<const BasicBlock *> finished, const BasicBlock *header) {
+    return any_of(originalHeaders, [&](const auto &entry) {
+      return entry.first == header && llvm::is_contained(finished, entry.second);
+    });
+  };
   // A proof can finish before a later call is reached by the base.
   // Keep one source property table across all copies of the candidates.
   vereda::walker::ProofProperties proofProperties;
@@ -3836,13 +4081,8 @@ static int run(int argc, char **argv) {
     return taken;
   };
   std::map<const BasicBlock *, bool> witnessReached;
-  std::vector<const BasicBlock *> latestFinished;
-  std::vector<bool> latestBaseHolds;
-  bool latestFiniteBase = false;
-  bool firstWalk = true;
+  std::set<size_t> askedHistory;
   bool inductionStorageExhausted = false;
-  bool baseHasAdvanced = false;
-  unsigned nextExact = 8;
   // Solves bound k again under the exact order if a bound deferred.
   auto exactBaseAt = [&](unsigned bound) {
     if (!deferredBound)
@@ -3905,9 +4145,9 @@ static int run(int argc, char **argv) {
     } else {
       if (int r = bmc(*fn, moduleCache, k, &*module, &unwindsAt, &retained,
                       sequentialInduction ? &finishedLoops : nullptr,
-                      sequentialInduction ? &candidates : nullptr,
+                      sequentialInduction ? &baseClaims : nullptr,
                       sequentialInduction ? &baseHolds : nullptr, addFalse, &checkedCandidate,
-                      sequentialInduction ? &finiteBase : nullptr, {}, false, nullptr, stepHeaders);
+                      sequentialInduction ? &finiteBase : nullptr, {}, false, nullptr, baseHeaders);
           r != BoundTooSmall)
         return r;
       baseHasAdvanced = baseHasAdvanced || (walked != 0 && k > walked);
@@ -3967,7 +4207,7 @@ static int run(int argc, char **argv) {
         // walked proved, and its retired predecessors leave no invocation
         // beyond that walk.
         if (!retired[j] && stepHeaders[j] &&
-            llvm::is_contained(finishedLoops, stepHeaders[j]) &&
+            baseFinished(finishedLoops, stepHeaders[j]) &&
             llvm::all_of(stepPredecessors[j], [&](size_t i) { return retired[i]; })) {
           retired[j] = true;
           finishedBounds[stepHeaders[j]] = k;
@@ -3975,8 +4215,8 @@ static int run(int argc, char **argv) {
           info() << "Loop " << j << " finished by base case at bound " << k << "\n";
           for (size_t n = 0; n < candidates.list.size(); ++n)
             if (candidates.list[n].header == stepHeaders[j]) {
-              retiredBaseHolds[n] = baseHolds[n];
-              info() << (baseHolds[n] ? "Kept" : "Dropped")
+              retiredBaseHolds[n] = !onSplit && baseHolds[n];
+              info() << (retiredBaseHolds[n] ? "Kept" : "Dropped")
                      << " finished loop invariant candidate " << candidates.list[n].describe(candidateSlots)
                      << "\n";
             }
@@ -4095,9 +4335,9 @@ static int run(int argc, char **argv) {
             // The suspended step still refers to this IR even if the base
             // finishes its walk. Keep the module until both are destroyed.
             int r = bmc(*fn, moduleCache, next, nullptr, &unwindsAt, &retained, &latestFinished,
-                        &candidates, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
+                        &baseClaims, &latestBaseHolds, addFalse, nullptr, &latestFiniteBase,
                         /*threadRefusal=*/{}, /*betweenRetries=*/reason != BaseYield::Exact,
-                        nullptr, stepHeaders);
+                        nullptr, baseHeaders);
             walked = next;
             if (r != BoundTooSmall)
               baseResult = r;
@@ -4128,7 +4368,7 @@ static int run(int argc, char **argv) {
             bool hasPacked = any_of(stepCandidates[j].list, [](const auto &c) {
               return c.zeroExtendTerms && c.allowed.size() > 1;
             });
-            return inductiveStep(*fn, moduleCache, depth, retainedSteps[j], stepUnavailable,
+            return inductiveStep(*stepFn, stepCache, depth, retainedSteps[j], stepUnavailable,
                                  stepCandidates[j], path, stepHeaders[j], j, invocation,
                                  &usedInner, linearOnly,
                                  (!baseHasAdvanced && hasPacked) ||
@@ -4285,7 +4525,7 @@ static int run(int argc, char **argv) {
       if (!additionalRecurrences && stepBlocked()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(
-            *fn, true, false, {property == Property::UnreachCall, multiProperty});
+            *stepFn, true, false, {property == Property::UnreachCall, multiProperty});
         auto relevantHeader = [&](const auto &c) {
           for (size_t j = 0; j < stepHeaders.size(); ++j)
             if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&
@@ -4299,7 +4539,7 @@ static int run(int argc, char **argv) {
         outs().flush();
         vereda::analysis::AffineStats affineStats;
         auto affine = vereda::analysis::affineCandidates(
-            *fn, {property == Property::UnreachCall, multiProperty}, &affineStats);
+            *stepFn, {property == Property::UnreachCall, multiProperty}, &affineStats);
         if (depth == 1 && retainedSteps[blockedStep] &&
             stepSettled[blockedStep] && solvedDepth[blockedStep] == depth && samples[blockedStep])
           sampleAffineImages(*retainedSteps[blockedStep], *samples[blockedStep], affine);
@@ -4331,7 +4571,7 @@ static int run(int argc, char **argv) {
         // until its entry and preservation obligations have been added.
         vereda::util::Stopwatch octagonTime;
         projections = vereda::analysis::octagonCandidates(
-            *fn, {property == Property::UnreachCall, multiProperty});
+            *stepFn, {property == Property::UnreachCall, multiProperty});
         // No additional claim on a settled suffix can strengthen
         // an earlier inconclusive step that never visits that header.
         llvm::erase_if(projections, [&](const auto &c) { return !relevantHeader(c); });
@@ -4444,6 +4684,56 @@ static int run(int argc, char **argv) {
           proposeToSteps({*c});
         }
     } while (retry);
+    // Two iterations in a row may tell apart what one arbitrary state joins:
+    // see whether a way of some branch never follows another. The loops that
+    // lead to the blocked one come next, since what its step lacks may be a
+    // fact about the state they leave. A split puts the steps back to the
+    // first bound, so the base case advances before another one.
+    if (!stepsHold && depth && sequentialInduction && !stepUnavailable && hasSafetyStep() &&
+        property == Property::UnreachCall && !multiProperty && !threadedInput &&
+        !kInductionParallel && !dumpSMTOnly && !dumpSMTToo && walked > splitAt) {
+      std::optional<SplitProgram> split;
+      auto search = [&](size_t j) {
+        if (retired[j] || !firstPaths[j].empty() || !askedHistory.insert(j).second)
+          return false;
+        SmallVector<const BasicBlock *> before, done;
+        for (size_t i : stepPredecessors[j])
+          if (firstPaths[i].empty())
+            (retired[i] ? done : before).push_back(stepHeaders[i]);
+        // Without a header, the program's only outer loop is meant.
+        for (Function &f : *stepFn->getParent()) {
+          if (f.isDeclaration() || (stepHeaders[j] && stepHeaders[j]->getParent() != &f))
+            continue;
+          DominatorTree dt(f);
+          LoopInfo loops(dt);
+          for (Loop *outer : loops)
+            if (!stepHeaders[j] || outer->getHeader() == stepHeaders[j])
+              for (Loop *loop : outer->getLoopsInPreorder())
+                for (const auto &missing : missingPairs(*stepFn, *loop, *outer, before, done,
+                                                        stepCandidates[j].list))
+                  if ((split = splitProgram(*stepFn, missing, originalHeaders)))
+                    return true;
+        }
+        return false;
+      };
+      if (search(blockedStep) || any_of(stepPredecessors[blockedStep], search)) {
+        for (auto &step : retainedSteps)
+          step.reset();
+        splitCache.clear();
+        closureProposals.clear();
+        finishedBounds.clear();
+        stepFn = split->entry;
+        originalHeaders = std::move(split->headers);
+        splitModules.push_back(std::move(split->module));
+        straightened *= split->copies;
+        splitAt = walked;
+        info() << "Split a loop by its last way\n";
+        goto searchProof;
+      }
+    }
+    // See straightened above.
+    if (stepsHold && k < straightened)
+      continue;
     if (stepsHold) {
       if (int r = exactBaseAt(k); r != BoundTooSmall)
         return r;
@@ -4452,7 +4742,8 @@ static int run(int argc, char **argv) {
       std::vector<vereda::witness::LoopInvariant> invariants;
       // Without a retained base walk (as with --k-step above 1) there is no
       // reachability evidence, and the witness stays empty.
-      if (witnessInfo && property == Property::UnreachCall && retained) {
+      // After a split, a claim at a header holds for one copy of the source loop only.
+      if (witnessInfo && property == Property::UnreachCall && retained && !onSplit) {
         std::vector<vereda::walker::Candidates> witnessReplays;
         vereda::analysis::WitnessProposals proposals;
         // A proof with candidates already supplies witness evidence. Only
@@ -4494,8 +4785,8 @@ static int run(int argc, char **argv) {
             size_t invocation = 0;
             do {
               fresh.reset();
-              auto result = inductiveStep(*fn, moduleCache, depth, fresh, unavailable, replay, path,
-                                          stepHeaders[j], j, ++invocation, nullptr, false, false,
+              auto result = inductiveStep(*stepFn, stepCache, depth, fresh, unavailable, replay,
+                                          path, stepHeaders[j], j, ++invocation, nullptr, false, false,
                                           nullptr, /*witnessReplay=*/true);
               holds = result && *result;
               if (!result)

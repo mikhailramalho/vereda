@@ -1,4 +1,5 @@
 #include "ir/load.h"
+#include "ir/loop_split.h"
 #include "ir/low_bits.h"
 #include "ir/mutex.h"
 #include "ir/address_integers.h"
@@ -6716,6 +6717,15 @@ static Error runPipeline(Module &m, StringRef pipeline,
     return e;
   mpm.run(m, analyses.modules);
   return Error::success();
+}
+
+Error settleSplit(Module &m) {
+  if (Error e = runPipeline(m, "function(correlated-propagation,sccp)"))
+    return e;
+  fixIrreducible(m);
+  Error e = runPipeline(m, "function(loop-simplify,lcssa)");
+  stripUBAssumptions(m);
+  return e;
 }
 
 // Holds the locals keepExpiredLocals marked in memory, markers included,
