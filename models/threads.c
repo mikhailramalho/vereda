@@ -71,7 +71,7 @@ int mtx_lock(mtx_t *mutex) { return result(pthread_mutex_lock((pthread_mutex_t *
 int mtx_trylock(mtx_t *mutex) { return result(pthread_mutex_trylock((pthread_mutex_t *)mutex)); }
 // Only a mutex that is not free at once can time out. A second attempt stands
 // for the moment the wait ends with the mutex, so the wait never blocks.
-int mtx_timedlock(mtx_t *restrict mutex, const struct timespec *restrict deadline) {
+int mtx_timedlock(mtx_t *mutex, const struct timespec *deadline) {
   int error = pthread_mutex_trylock((pthread_mutex_t *)mutex);
   if (error == EBUSY) {
     __vereda_sync_cond_timeout(deadline);
@@ -89,8 +89,8 @@ int cnd_init(cnd_t *cond) { return result(pthread_cond_init((pthread_cond_t *)co
 int cnd_wait(cnd_t *cond, mtx_t *mutex) {
   return result(pthread_cond_wait((pthread_cond_t *)cond, (pthread_mutex_t *)mutex));
 }
-int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex,
-                  const struct timespec *restrict deadline) {
+int cnd_timedwait(cnd_t *cond, mtx_t *mutex,
+                  const struct timespec *deadline) {
   return result(pthread_cond_timedwait((pthread_cond_t *)cond, (pthread_mutex_t *)mutex, deadline));
 }
 int cnd_signal(cnd_t *cond) { return result(pthread_cond_signal((pthread_cond_t *)cond)); }
