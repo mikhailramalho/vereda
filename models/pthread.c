@@ -2,9 +2,11 @@
 // SC ledger. The sequential once/barrier branches retain their byte models;
 // with one thread a barrier wait completes only when its count is one.
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 
 void __VERIFIER_assume(int);
+int __VERIFIER_nondet_int(void);
 int __vereda_threaded(void);
 int __vereda_sync_once_enter(pthread_once_t *);
 int __vereda_sync_once_done(pthread_once_t *);
@@ -37,7 +39,6 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
                            const struct timespec *deadline) {
   __vereda_sync_cond_timeout(deadline);
   pthread_cond_wait(cond, mutex);
-  extern int __VERIFIER_nondet_int(void);
   return __VERIFIER_nondet_int() ? ETIMEDOUT : 0;
 }
 
@@ -82,5 +83,47 @@ int pthread_barrier_wait(pthread_barrier_t *barrier) {
 int pthread_barrier_destroy(pthread_barrier_t *barrier) {
   if (__vereda_threaded())
     return __vereda_sync_barrier_destroy(barrier);
+  return 0;
+}
+
+// Keys of a program with one thread that never calls pthread_exit: ir links
+// these only then (linkModels), and the walker keeps the keys of any other.
+// Neither a return from main nor exit runs a destructor. As in glibc, the
+// lowest free number is taken, and a value for a key from 32 on may need
+// memory for the block of 32 keys around it.
+static struct {
+  _Bool used;
+  void *value;
+} keys[PTHREAD_KEYS_MAX];
+static _Bool blocks[PTHREAD_KEYS_MAX / 32];
+
+int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
+  for (unsigned i = 0; i < PTHREAD_KEYS_MAX; ++i)
+    if (!keys[i].used) {
+      keys[i].used = 1;
+      keys[i].value = 0;
+      *key = i;
+      return 0;
+    }
+  return EAGAIN;
+}
+int pthread_key_delete(pthread_key_t key) {
+  if (key >= PTHREAD_KEYS_MAX || !keys[key].used)
+    return EINVAL;
+  keys[key].used = 0;
+  return 0;
+}
+void *pthread_getspecific(pthread_key_t key) {
+  return key < PTHREAD_KEYS_MAX && keys[key].used ? keys[key].value : 0;
+}
+int pthread_setspecific(pthread_key_t key, const void *value) {
+  if (key >= PTHREAD_KEYS_MAX || !keys[key].used)
+    return EINVAL;
+  if (key >= 32 && value && !blocks[key / 32]) {
+    if (__VERIFIER_nondet_int())
+      return ENOMEM;
+    blocks[key / 32] = 1;
+  }
+  keys[key].value = (void *)value;
   return 0;
 }

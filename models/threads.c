@@ -9,8 +9,6 @@
 void __VERIFIER_assume(int);
 int __VERIFIER_nondet_int(void);
 long __VERIFIER_nondet_long(void);
-unsigned __VERIFIER_nondet_uint(void);
-int __vereda_threaded(void);
 int __vereda_sync_cond_timeout(const struct timespec *);
 // ir replaces this by a copy of the function that returns its int as a
 // pointer, as pthread_create expects.
@@ -101,37 +99,9 @@ void cnd_destroy(cnd_t *cond) { pthread_cond_destroy((pthread_cond_t *)cond); }
 
 void call_once(once_flag *flag, void (*init)(void)) { pthread_once((pthread_once_t *)flag, init); }
 
-// The walker's key state belongs to the threaded walk. With one thread, main,
-// whose return runs no destructor, the values are ordinary memory. The first
-// key's number is not fixed.
-static void *values[1024];
-static tss_t first_key, keys;
 int tss_create(tss_t *key, tss_dtor_t destructor) {
-  if (__vereda_threaded())
-    return result(pthread_key_create(key, destructor));
-  if (keys == 1024)
-    return thrd_error;
-  if (keys == 0) {
-    first_key = __VERIFIER_nondet_uint();
-    __VERIFIER_assume(first_key < 1024);
-  }
-  *key = first_key + keys++;
-  return thrd_success;
+  return result(pthread_key_create(key, destructor));
 }
-void *tss_get(tss_t key) {
-  if (__vereda_threaded())
-    return pthread_getspecific(key);
-  return key - first_key < keys ? values[key - first_key] : 0;
-}
-int tss_set(tss_t key, void *value) {
-  if (__vereda_threaded())
-    return result(pthread_setspecific(key, value));
-  if (key - first_key >= keys)
-    return thrd_error;
-  values[key - first_key] = value;
-  return thrd_success;
-}
-void tss_delete(tss_t key) {
-  if (__vereda_threaded())
-    pthread_key_delete(key);
-}
+void *tss_get(tss_t key) { return pthread_getspecific(key); }
+int tss_set(tss_t key, void *value) { return result(pthread_setspecific(key, value)); }
+void tss_delete(tss_t key) { pthread_key_delete(key); }

@@ -19,6 +19,3 @@ int main(void)
 // Imported from ESBMC regression/esbmc/github_9442
 // RUN: -m64
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// Vereda: unmet EXPECT: ^VERIFICATION SUCCESSFUL$
-// MODE: FUTURE
-// Vereda: verdict FAILED
