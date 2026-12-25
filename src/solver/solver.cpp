@@ -467,6 +467,12 @@ struct DecisionDriver {
       groups[it->second].indices.push_back(idx);
   }
 
+  bool sameProperty(ArrayRef<Group> groups) const {
+    return llvm::all_of(groups, [&](const Group &g) {
+      return checks[g.indices.front()].property == checks[groups[0].indices.front()].property;
+    });
+  }
+
   bool solveAssuming(std::vector<Group> &groups);
   bool solveAsserted(std::vector<size_t> &pending);
 
@@ -755,7 +761,15 @@ bool DecisionDriver::solveAsserted(std::vector<size_t> &pending) {
         const Group *first = firstViolated(candidates);
         if (first == candidates.end())
           return unknown(pending[0], "the solver's model violates no check");
-        // Search for the lowest failing check. Groups are
+        // A model that violates a program claim is the verdict when no
+        // claim before it has another property: naming a lower one would
+        // need a proof of the claims before it, which may never end
+        // (#2662), and could only change the line reported. firstFailure
+        // reports the earliest claim this model itself violates.
+        if (!unwinding() && sameProperty(candidates.take_front(first - candidates.begin() + 1)))
+          return firstFailure(first->indices.front());
+        // Otherwise search for the lowest failing check: it decides the
+        // property reported, and the lowest open cut the next bound. Groups are
         // in index order, so binary search over [lo, hi) for an earlier
         // failing group: each slice's disjunction implies the one asserted,
         // and popping after each step keeps the solver at push depth 1.

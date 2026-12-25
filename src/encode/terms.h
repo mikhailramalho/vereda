@@ -683,6 +683,7 @@ public:
 
 private:
   Ref disjoin(const Ref &a, const Ref &b, bool symmetricChains);
+  friend class Backward;
   struct Node;
   template <class F> bool allScalarNodes(llvm::ArrayRef<Ref> roots, F accept) const;
   // f(lit, holds) for each implied literal, expanding not, true and, false
@@ -762,6 +763,7 @@ private:
   uint32_t youngestDecision(const Ref &e);
   // One node of assuming's walk, memoised in memo, over budget nodes.
   Ref assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, const PathTruth &truth);
+  friend struct PdrCircuit;
   enum class Op : uint8_t {
     Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, BVAnd, BVOr, BVXor,
     BVNot, Concat, Extract, ZExt, SExt, Eq, Ult, Ule, Slt, Sle, And, Or, Xor,
@@ -845,13 +847,14 @@ private:
   static bool cancelAddend(const Node &x, const Node &y, Ref &lhs, Ref &rhs);
   Ref cancel(const Ref &sum, const Ref &part, unsigned &budget);
   Ref make(Node n);
-  // The bit count includes a sign bit for a signed value. Unknown
-  // signedness requires the original width including its sign bit.
+  // The bits every value of a term needs, from its shape and its ranges on
+  // every path. The count includes a sign bit for a value that can be
+  // negative. A term nothing is known of needs its whole width.
   struct Width {
     unsigned bits;
     bool hasSign;
   };
-  Width effectiveWidth(Ref x, bool signedOnly = false);
+  Width effectiveWidth(Ref x);
   Ref narrowSignedDivision(Ref a, Ref b, bool remainder);
   // Only after a miss for this exact key with no intervening insertion.
   Ref makeNew(Node n, uint32_t hash);
@@ -1157,6 +1160,8 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Bits needed for every unsigned value of e, using only global ranges
   // and structural zero extensions. Zero needs no bits.
   unsigned unsignedBits(const Ref &e);
+  // Whether the ranges of a and b under known rule out the overflow op tests.
+  bool rangesFit(Op op, const Ref &a, const Ref &b, Known known);
   bool fitsArithmetic(Op op, Ref a, Ref b);
   // zeros' results for sums and products, kept as ranges are.
   llvm::DenseMap<const void *, unsigned> zeroBits;

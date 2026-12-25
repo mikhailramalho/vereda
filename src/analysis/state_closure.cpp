@@ -50,7 +50,6 @@ struct Fact {
   auto operator<=>(const Fact &) const = default;
 };
 using Values = DenseMap<Value *, Fact>;
-constexpr size_t MaxSavedFacts = 500000;
 
 // Forks share a prefix. A null value starts a fresh invocation. Later
 // restrictions on any affine copy update that invocation only. The log is
