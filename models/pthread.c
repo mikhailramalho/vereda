@@ -90,40 +90,42 @@ int pthread_barrier_destroy(pthread_barrier_t *barrier) {
 // these only then (linkModels), and the walker keeps the keys of any other.
 // Neither a return from main nor exit runs a destructor. As in glibc, the
 // lowest free number is taken, and a value for a key from 32 on may need
-// memory for the block of 32 keys around it.
-static struct {
-  _Bool used;
-  void *value;
-} keys[PTHREAD_KEYS_MAX];
+// memory for the block of 32 keys around it. A word holds the live keys of a
+// block, so that a search passes a full block in one step.
+static unsigned used[PTHREAD_KEYS_MAX / 32];
 static _Bool blocks[PTHREAD_KEYS_MAX / 32];
+static void *values[PTHREAD_KEYS_MAX];
 
+static _Bool live(pthread_key_t key) {
+  return key < PTHREAD_KEYS_MAX && used[key / 32] >> key % 32 & 1;
+}
 int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
-  for (unsigned i = 0; i < PTHREAD_KEYS_MAX; ++i)
-    if (!keys[i].used) {
-      keys[i].used = 1;
-      keys[i].value = 0;
-      *key = i;
-      return 0;
-    }
+  for (unsigned block = 0; block < PTHREAD_KEYS_MAX / 32; ++block)
+    if (~used[block])
+      for (unsigned bit = 0; bit < 32; ++bit)
+        if (!(used[block] >> bit & 1)) {
+          used[block] |= 1u << bit;
+          *key = block * 32 + bit;
+          values[*key] = 0;
+          return 0;
+        }
   return EAGAIN;
 }
 int pthread_key_delete(pthread_key_t key) {
-  if (key >= PTHREAD_KEYS_MAX || !keys[key].used)
+  if (!live(key))
     return EINVAL;
-  keys[key].used = 0;
+  used[key / 32] &= ~(1u << key % 32);
   return 0;
 }
-void *pthread_getspecific(pthread_key_t key) {
-  return key < PTHREAD_KEYS_MAX && keys[key].used ? keys[key].value : 0;
-}
+void *pthread_getspecific(pthread_key_t key) { return live(key) ? values[key] : 0; }
 int pthread_setspecific(pthread_key_t key, const void *value) {
-  if (key >= PTHREAD_KEYS_MAX || !keys[key].used)
+  if (!live(key))
     return EINVAL;
   if (key >= 32 && value && !blocks[key / 32]) {
     if (__VERIFIER_nondet_int())
       return ENOMEM;
     blocks[key / 32] = 1;
   }
-  keys[key].value = (void *)value;
+  values[key] = (void *)value;
   return 0;
 }
