@@ -167,6 +167,12 @@ public:
       layoutBases.insert(base.id());
   }
   void addLayout(Ref constraint);
+  // Keep a compact layout obligation until an address matters. Exact dumps
+  // replay it without consuming it, just like pendingLayout.
+  void deferLayout(std::function<void()> emit) {
+    pendingEmitters.push_back(std::move(emit));
+    ++epoch;
+  }
   struct Separation {
     Ref guard, begin, end, otherBegin, otherEnd;
     bool asserted = false;
@@ -331,7 +337,7 @@ public:
            givenCache.size() + scratch.size() + sscratch.size() + zeroBits.size() + bounds.size() +
            ranges.size() + sranges.size() + freeOf.size() + freeOfEntries +
            constraints.size() + definitions.size() + layoutBases.size() + baseFree.size() +
-           pendingLayout.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
+           pendingLayout.size() + pendingEmitters.size() + pendingNaNs.size() + fpDefinitions.size() + divisions.size();
   }
   Ref symbol(const std::string &name, const camada::SMTSortRef &sort) {
     Ref r(s.mkSymbol(name, sort));
@@ -1190,6 +1196,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   // Term identities; camada keeps every term alive while layout is pending.
   llvm::DenseSet<const void *> layoutBases, baseFree;
   std::vector<Ref> pendingLayout;
+  std::vector<std::function<void()>> pendingEmitters;
   std::vector<Separation> pendingSeparations;
   std::vector<size_t> assertedSeparations;
   bool eagerSeparations = false;

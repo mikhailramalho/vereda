@@ -332,12 +332,52 @@ const llvm::BitVector &Memory::surelyDead(Term dead) {
   return surelyDeadSets[dead.id()] = std::move(set);
 }
 
+void Memory::deferHeapPairs(const Object &o, const State *life) {
+  auto ranges = delayedHeap.lock();
+  auto append = [&](const Object &object) {
+    // Only a heap pair consults the newer allocation's heap lifetime map.
+    uint64_t id = object.kind == Kind::Heap ? &object - objects.data() : 0;
+    ranges->push_back({object.base, t.add(object.base, object.size), object.exists,
+                       object.reused ? object.reused : t.boolean(false), id});
+  };
+  if (!ranges) {
+    // The first possible reuse must also avoid earlier, fresh ranges.
+    ranges = std::make_shared<std::vector<HeapRange>>();
+    delayedHeap = ranges;
+    for (size_t i = 1; i < objects.size(); ++i)
+      if (&objects[i] != &o && objects[i].laidOut)
+        append(objects[i]);
+  }
+  size_t index = ranges->size();
+  append(o);
+  Term dead = life ? life->dead : Term{};
+  uint64_t through = life ? life->deadThrough : 0;
+  // The memory may be released before the solver consumes this layout.
+  t.deferLayout([ranges, index, dead, through, &t = t] {
+    const auto &current = (*ranges)[index];
+    for (const auto &old : ArrayRef(*ranges).take_front(index)) {
+      Term guard = t.land(t.land(current.exists, old.exists), t.lor(current.reuse, old.reuse));
+      if (t.isFalse(guard)) continue;
+      if (current.id && old.id && old.id <= through)
+        guard = t.land(guard, t.lnot(t.select(dead, t.bv(old.id, ObjBits))));
+      t.addLayout(t.separationConstraint({guard, current.base, current.past, old.base, old.past}));
+    }
+  });
+}
+
 void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term b = o.base;
   Term reused = o.reused ? o.reused : t.boolean(false);
   if (!past)
     past = t.add(b, o.size);
-  if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
+  // An integer read anywhere in the program can enable heap reuse even
+  // when the walk never observes a base. As long as the allocator can fit
+  // every object without reuse, such a query needs no pair constraints.
+  // Retain the lifetime array once per placement and expand the pairs on
+  // publication or an exact dump. Stack reuse has its own lifetime rules.
+  if (reuseFreed && !reuseStack && !reusedObjects.empty() && t.delayingLayout()) {
+    deferHeapPairs(o, lifetimes);
+  } else if (reuseStack || (reuseFreed && firstHeap < objects.size())) {
     // Deferred placements can occur in either order. Check a pair when
     // its second layout is bound, including stacks placed after a reuse.
     // A fresh range needs separation only from potential reuses.
@@ -862,9 +902,8 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   bool stackReuse = reuseStack && !freshStack && kind == Kind::Stack && freed && !t.isFalse(exists);
   Term reused = scheduledReuse ? scheduledReuse : t.boolean(stackReuse);
   if (scheduledReuse || reuse) {
-    // Heap placement reads the lifetimes as they are now. Stack placement
-    // can wait for an address observation using its snapshot.
-    t.publishLayout();
+    // The threaded walker supplies its own placement constraints.
+    if (scheduledReuse) t.publishLayout();
     defer = false;
   }
   if (reuse)

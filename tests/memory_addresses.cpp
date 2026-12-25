@@ -468,6 +468,47 @@ static void exactDump(Terms &t, Term claim, bool sat) {
          (sat ? bitwuzla::Result::SAT : bitwuzla::Result::UNSAT));
 }
 
+// A check that only uses object identities need not publish the heap
+// layout. A later address comparison must still see all live neighbours
+// and any vacant part of the released block.
+static void delayedHeap(unsigned bits) {
+  using Memory = vereda::memory::Memory;
+  auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
+  assert(solver);
+  Terms t(**solver);
+  t.delayLayout();
+  llvm::DataLayout dl(bits == 32 ? "e-p:32:32" : "e-p:64:64");
+  Memory mem(t, dl);
+  mem.reuseFreed = true;
+  auto st = mem.initial();
+  auto heap = [&](unsigned size) {
+    return mem.allocate(t.bv(size, bits), 4, t.boolean(true), true, Memory::Kind::Heap, &st);
+  };
+  auto old = heap(32), live = heap(4);
+  mem.free(st, old);
+  auto next = heap(4);
+  // Releasing live now cannot license overlap at the previous allocation.
+  mem.free(st, live);
+  auto later = heap(4);
+  assert(t.delayingLayout());
+  auto check = [&](Term condition) {
+    return (*solver)->checkSatAssuming({t.queryTerm(condition)});
+  };
+  assert(check(mem.freed(st, old)) == camada::CheckResult::SAT);
+  assert(t.delayingLayout());
+  Term overlap = t.eq(mem.address(next), mem.address(live));
+  Term split = t.eq(mem.address(next), t.add(mem.address(old), t.bv(4, bits)));
+  Term after = t.eq(mem.address(later), mem.address(live));
+  exactDump(t, after, true);
+  exactDump(t, overlap, false);
+  exactDump(t, split, true);
+  assert(t.delayingLayout());
+  assert(check(overlap) == camada::CheckResult::UNSAT);
+  assert(!t.delayingLayout());
+  assert(check(split) == camada::CheckResult::SAT);
+  assert(check(after) == camada::CheckResult::SAT);
+}
+
 static void pendingLayoutDump(unsigned bits) {
   auto solver = vereda::solver::create(camada::SolverKind::Bitwuzla);
   assert(solver);
@@ -590,6 +631,7 @@ int main(int argc, char **argv) {
         hiddenChainBoundaries(bits);
         mixedOrder(bits);
         pendingLayoutDump(bits);
+        delayedHeap(bits);
       }
       else {
         assert(std::string_view(argv[2]) == "buffer");

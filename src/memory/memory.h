@@ -904,6 +904,12 @@ private:
   // The start of the last page objects may lie below.
   encode::Term lastPage();
   encode::Term belowLastPage(encode::Term base, encode::Term size);
+  struct HeapRange {
+    encode::Term base, past, exists, reuse;
+    uint64_t id;
+  };
+  std::weak_ptr<std::vector<HeapRange>> delayedHeap;
+  void deferHeapPairs(const Object &o, const State *life);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
   static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
                            const DeferredRange &r);

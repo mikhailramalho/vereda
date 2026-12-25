@@ -77,6 +77,7 @@ std::string Terms::dumpExact(Ref bad, bool inductionStep) {
   llvm::scope_exit pop([&] { s.pop(); });
   for (Ref row : pendingLayout)
     s.addConstraint(solverTerm(row));
+  for (auto &emit : pendingEmitters) emit();
   for (const auto &pair : pendingSeparations)
     if (!pair.asserted)
       s.addConstraint(solverTerm(separationConstraint(pair)));
@@ -470,6 +471,8 @@ void Terms::publishLayout() {
   for (Ref row : pendingLayout)
     addConstraint(row);
   pendingLayout.clear();
+  for (auto &emit : pendingEmitters) emit();
+  pendingEmitters.clear();
   baseFree.clear();
   layoutBases.clear();
 }
