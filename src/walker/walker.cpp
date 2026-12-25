@@ -10051,7 +10051,8 @@ private:
   // that records the checks. No particular callee denotes a failure here.
   bool proveVisits(FunctionInfo &fi, Loop *l, ArrayRef<Arrival> entries,
                    const memory::State &st, Term guard, Term k, Term trips,
-                   Term &body, function_ref<Term(Value *, Term)> at) {
+                   Term &body, function_ref<Term(Value *, Term)> at,
+                   bool periodic, bool &complete) {
     auto values = [&](Term index, SmallVectorImpl<Term> &out) {
       for (PHINode &phi : l->getHeader()->phis()) {
         Term v = at(&phi, index);
@@ -10074,8 +10075,8 @@ private:
     // Prove closure separately. The transition at k + 1 then uses the
     // ordinary recurrence, including the transition to the period endpoint.
     SmallVector<Term, 2> initial, next, end;
-    if (!values(zero, initial) || !values(trips, end) ||
-        !equalState(guard, end, initial) ||
+    if (!values(zero, initial) ||
+        (periodic && (!values(trips, end) || !equalState(guard, end, initial))) ||
         !all_of(entries, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, initial); }))
       return false;
     if (!values(t.add(k, t.bv(1, k.width())), next))
@@ -10091,7 +10092,8 @@ private:
         !all_of(now.back, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, next); }))
       return false;
     Term stopped = t.land(body, t.lnot(anyGuard(now.back)));
-    if (opts.multiProperty && unreachable(stopped))
+    complete = !periodic && unreachable(t.lor(stopped, now.failed));
+    if (complete || (opts.multiProperty && unreachable(stopped)))
       return true;
     // Assumptions, aborts and silent UB must not make a later check
     // appear reachable.
@@ -11644,7 +11646,13 @@ private:
       if (const APInt *n = t.constant(trips); n && !n->isZero() && n->getActiveBits() <= 64)
         t.bound(k, n->getZExtValue());
     }
-    if (!sum.exit && !t.isFalse(body)) {
+    // An input-free transition needs no witness waypoints between visits.
+    // A previous input range can require joint replay of both summaries.
+    bool compact = !sum.exit ||
+                   (opts.witness && !opts.induction && !sum.element && !sum.nondet &&
+                    !fold && !bounded && !sum.filtered && !begin && trace.summaryRanges().empty());
+    bool complete = !walk;
+    if (compact && !t.isFalse(body)) {
       // A declined probe must not leave solver constraints on the prefix.
       auto constraints = t.markConstraints();
       auto layout = mem.markLayout();
@@ -11655,8 +11663,12 @@ private:
         mem.rollbackObjects(objects);
         mem.rollbackLayout(std::move(layout));
       });
-      if (!proveVisits(fi, l, arrivals, st, guard, k, trips, body, at))
+      Term certified = body;
+      compact = proveVisits(fi, l, arrivals, st, guard, k, trips, certified, at, !sum.exit, complete);
+      if (!compact && !sum.exit)
         return false;
+      if (compact)
+        body = certified;
     }
     Term closed;
     bool seed = false;
@@ -11805,12 +11817,16 @@ private:
     frame.arrivals.erase(header);
     // Keep this separate from nondet ranges, whose witnesses can replay
     // an entry iteration. A scalar model state is not a concrete prefix replay.
-    if (sum.exit && !opts.induction && !sum.element && !sum.nondet) {
+    auto requireReplay = [&] {
+      if (!sum.exit || opts.induction || sum.element || sum.nondet)
+        return;
       Term entered = t.land(guard, t.ult(lower, trips));
       if (!t.isFalse(entered))
         trace.add(Step::ScalarSummary, entered,
                   ir::location(l->getStartLoc(), header->getParent()->getName()), "");
-    }
+    };
+    if (!compact)
+      requireReplay();
     if (!t.isFalse(body)) {
       // Keep exits from the prefix separate from this iteration's exit.
       SmallVector<Arrival, 2> prefixExits;
@@ -11836,10 +11852,14 @@ private:
             t.symbol("summary_offset#" + std::to_string(summaryCount),
                      s.mkBVSort(mem.pointerBits()));
       summary->filtered = sum.filtered;
-      summary->periodic = !sum.exit;
+      summary->inputFree = compact;
       size_t baseDepth = callStack.size();
       region(frame, fi, iteration);
       drive(frame, iteration, baseDepth);
+      // The proof may cover a failure in the body without establishing
+      // that the same inputs could reach a later check after this loop.
+      if (compact && !complete)
+        requireReplay();
       // Counterexamples also need to distinguish a symbolic iteration from
       // a concrete prefix, including when no witness was requested.
       if (!opts.induction && (sum.element || sum.nondet))
@@ -14817,9 +14837,9 @@ private:
           }
         }
       }
-      // A periodic summary has no inputs in the body. Preserve the concrete
+      // Certified visits have no inputs in the body. Preserve the concrete
       // prefix and target without claiming this visit took the first branch.
-      if (!opts.induction && opts.witness && !t.constant(c) && !(summary && summary->periodic))
+      if (!opts.induction && opts.witness && !t.constant(c) && !(summary && summary->inputFree))
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
@@ -20978,7 +20998,7 @@ private:
     Term target{}, value{}, written{}, touched{};
     SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
-    bool periodic = false;
+    bool inputFree = false;
     bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};
     DenseMap<const LoadInst *, Term> linearReads{};
