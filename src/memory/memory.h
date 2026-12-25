@@ -468,6 +468,10 @@ public:
   // Install only the data of a proposed summary, or compare it at an
   // arbitrary offset. Never narrow provenance or initialization flags.
   bool prefixObject(State &st, encode::Term p, unsigned bytes);
+  // The start of the array that holds the count elements of so many bytes at
+  // first, first + stride, ..., or null if summarise cannot write them there.
+  encode::Term prefixElements(State &st, encode::Term first, uint64_t stride, encode::Term count,
+                              unsigned bytes);
   encode::Term prefixData(State &st, State &expected, encode::Term p,
                           encode::Term checkOffset = {});
   // Gives the n bytes at p nondet contents (__VERIFIER_nondet_memory), or
