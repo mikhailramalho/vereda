@@ -364,12 +364,11 @@ private:
     Context *context;
     Instruction *next;
     State state;
-    unsigned joins = 0, sequence = 0;
+    unsigned sequence = 0;
   };
   struct Return {
     Ranges scalars;
     ConstantRange value;
-    unsigned joins = 0;
   };
   struct Context {
     Function *function = nullptr;
@@ -380,10 +379,6 @@ private:
     DenseMap<std::tuple<Context *, Instruction *, unsigned>, Point *> index;
     std::deque<Point> list;
   };
-  // Growing joins kept exact before a range goes to its extrema, and then to
-  // every value. Either bound ends every chain of joins.
-  static constexpr unsigned ExactJoins = 8, WideJoins = 16;
-
   // What a register is worth here: its value, or for a pointer whether it is
   // not null.
   static bool tracked(const Type *type) {
@@ -403,13 +398,71 @@ private:
     return full(v->getType());
   }
 
-  static bool join(ConstantRange &old, const ConstantRange &now, unsigned joins) {
+  // Joins now into old, what of is worth, whose ends then stop only at the
+  // constants it may meet; whether that changed it.
+  bool join(ConstantRange &old, const ConstantRange &now, const Value &of) {
     if (old.contains(now))
       return false;
-    old = joins < ExactJoins  ? numerical::joinRange(old, now)
-          : joins < WideJoins ? numerical::widenUnsignedExtrema(old, now)
-                              : ConstantRange::getFull(old.getBitWidth());
+    old = numerical::widenToThresholds(old, now, thresholds(of, old.getBitWidth()));
     return true;
+  }
+
+  // The constants that a register, a scalar or the result of a function may be
+  // given, and those that comparisons and switches of the function in hand test
+  // it against, also through arithmetic. With each go its neighbours, where a
+  // strict comparison ends, and with all the least and the largest number,
+  // signed and unsigned.
+  ArrayRef<APInt> thresholds(const Value &of, unsigned width) {
+    auto [it, fresh] = thresholdsOf.try_emplace(&of);
+    auto &out = it->second;
+    if (!fresh)
+      return out;
+    auto add = [&](const APInt &c) {
+      if (c.getActiveBits() <= width || c.getSignificantBits() <= width) {
+        APInt v = c.sextOrTrunc(width);
+        out.append({v - 1, v, v + 1});
+      }
+    };
+    add(APInt(width, 0));
+    add(APInt::getSignedMinValue(width));
+    auto constant = [&](const Value *v) {
+      if (auto *c = dyn_cast_or_null<ConstantInt>(v))
+        add(c->getValue());
+    };
+    if (auto *g = dyn_cast<GlobalVariable>(&of)) {
+      constant(g->getInitializer());
+      for (const User *user : g->users())
+        if (auto *store = dyn_cast<StoreInst>(user))
+          constant(store->getValueOperand());
+    } else if (auto *f = dyn_cast<Function>(&of)) {
+      for (const BasicBlock &block : *f)
+        if (auto *end = dyn_cast<ReturnInst>(block.getTerminator()))
+          constant(end->getReturnValue());
+    } else if (auto *arg = dyn_cast<Argument>(&of)) {
+      for (const User *user : arg->getParent()->users())
+        if (auto *call = dyn_cast<CallBase>(user); call && call->getCalledOperand() == arg->getParent())
+          constant(ir::calledArgument(*call, *arg));
+    }
+    SmallVector<const Value *> work{&of};
+    SmallPtrSet<const Value *, 16> seen;
+    while (!work.empty()) {
+      const Value *v = work.pop_back_val();
+      if (isa<PHINode, SelectInst>(v))
+        for (const Value *operand : cast<User>(v)->operands())
+          constant(operand);
+      for (const User *user : v->users())
+        if (isa<ICmpInst, SwitchInst>(user)) {
+          for (const Value *operand : user->operands())
+            constant(operand);
+        } else if ((isa<PHINode, SelectInst, BinaryOperator, CastInst, FreezeInst>(user) ||
+                    (isa<GlobalVariable>(of) && isa<LoadInst>(user)) ||
+                    (isa<Function>(of) && isa<CallBase>(user))) &&
+                   seen.insert(user).second)
+          work.push_back(user);
+    }
+    llvm::sort(out, [](const APInt &a, const APInt &b) { return a.ult(b); });
+    out.erase(llvm::unique(out), out.end());
+    return out;
   }
 
   void collect() {
@@ -496,6 +549,7 @@ private:
     SmallVector<unsigned> widths;
     auto hold = [&](Value &v) {
       slots[&v] = widths.size();
+      held[&f].push_back(&v);
       widths.push_back(width(v.getType()));
     };
     for (Argument &arg : f.args())
@@ -731,24 +785,22 @@ private:
                                  const State &state) {
     auto [it, changed] = points.index.try_emplace({&context, next, part(state.scalars)});
     if (changed) {
-      points.list.push_back({&context, next, state, 0, unsigned(points.list.size())});
+      points.list.push_back({&context, next, state, unsigned(points.list.size())});
       it->second = &points.list.back();
     } else {
       Point &point = *it->second;
-      changed |= merge(point.state.scalars, state.scalars, point.joins);
-      changed |= merge(point.state.registers, state.registers, point.joins);
-      point.joins += changed;
+      changed |= merge<GlobalVariable>(point.state.scalars, state.scalars, scalars);
+      changed |= merge<Value>(point.state.registers, state.registers, held[context.function]);
     }
     grew |= changed;
     return {it->second, changed};
   }
 
-  // Shared subtrees cannot grow. Every changed leaf sees the same widening
-  // count, which the caller advances once for the entire state.
-  static bool merge(Ranges &old, const Ranges &now, unsigned joins) {
+  // Shared subtrees cannot grow.
+  template <class T> bool merge(Ranges &old, const Ranges &now, ArrayRef<T *> of) {
     bool changed = false;
-    old = Ranges::combine(old, now, [&](unsigned, ConstantRange a, const ConstantRange &b) {
-      changed |= join(a, b, joins);
+    old = Ranges::combine(old, now, [&](unsigned i, ConstantRange a, const ConstantRange &b) {
+      changed |= join(a, b, *of[i]);
       return a;
     });
     return changed;
@@ -772,7 +824,7 @@ private:
       return it->second;
     if (!key) {
       auto it = everywhere.find(v);
-      return it == everywhere.end() ? valueOf(v) : it->second.first;
+      return it == everywhere.end() ? valueOf(v) : it->second;
     }
     if (auto it = slots.find(v); it != slots.end())
       return state.registers.get(it->second);
@@ -784,8 +836,8 @@ private:
   // the state.
   void put(Value &v, const ConstantRange &value, State &state) {
     if (!key) {
-      auto [it, fresh] = everywhere.try_emplace(&v, value, 0u);
-      if (!fresh && !join(it->second.first, value, it->second.second++))
+      auto [it, fresh] = everywhere.try_emplace(&v, value);
+      if (!fresh && !join(it->second, value, v))
         return;
       grew = true;
       for (Use &use : v.uses())
@@ -898,9 +950,8 @@ private:
         context.returns.try_emplace(part(state.scalars), Return{state.scalars, value});
     if (!changed) {
       Return &end = it->second;
-      changed |= merge(end.scalars, state.scalars, end.joins);
-      changed |= join(end.value, value, end.joins);
-      end.joins += changed;
+      changed |= merge<GlobalVariable>(end.scalars, state.scalars, scalars);
+      changed |= join(end.value, value, *context.function);
     }
     grew |= changed;
     if (changed)
@@ -1127,7 +1178,9 @@ private:
   Ranges top; // all scalars unknown, shared by projected callee inputs
   DenseMap<const Function *, BitVector> writes, uses;
   DenseMap<const Value *, unsigned> slots; // of the registers a state holds
-  DenseMap<Value *, std::pair<ConstantRange, unsigned>> everywhere;
+  DenseMap<Value *, ConstantRange> everywhere;
+  DenseMap<const Value *, SmallVector<APInt, 0>> thresholdsOf;
+  DenseMap<const Function *, SmallVector<Value *>> held; // by slot
   DenseMap<const Function *, Ranges> frames;
   const Ranges none;
   DenseMap<const BasicBlock *, std::pair<unsigned, unsigned>> stale; // slots to forget on entry
