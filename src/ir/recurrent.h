@@ -1,6 +1,6 @@
 // Stage ir: eligibility checks for recurrence and termination proofs.
 #pragma once
-#include "util/assert.h"
+#include "ir/callee.h"
 #include <cstdint>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
@@ -188,9 +188,7 @@ inline bool recurrentInitialiser(const llvm::Constant *c) {
 // A call to one of these bodyless functions ends the run, and the walker
 // ends the path there, whatever the arguments.
 inline bool recurrentEnd(const llvm::Function &f, unsigned args) {
-  llvm::StringRef name = f.getName();
-  return f.isDeclaration() && (name == "abort" || name == "exit" || name == "_Exit" ||
-                               isAssertFail(name, args));
+  return f.isDeclaration() && (endsProcess(f.getName()) || isAssertFail(f.getName(), args));
 }
 // These scalar intrinsics are total, including their overflow result. Only
 // their two integer fields may escape into the recurrent register state.
