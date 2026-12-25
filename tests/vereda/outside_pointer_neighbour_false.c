@@ -5,8 +5,9 @@ void reach_error(void);
 int opaque(int *);
 int *get(void);
 static int other = 1, secret = 256;
-static int *o = &other, *p = &secret;
+static int *ends[2] = {&other, &secret};
 int main(void) {
+  int *o = ends[0], *p = ends[1];
   if (o != &other || p != &secret)
     return 0;
   opaque(o);
