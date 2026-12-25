@@ -4848,10 +4848,6 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
         if (a == b) {
           if (join == Join::Same)
             return read(a, i, steps, Join::Same);
-          // Both arms read the same array here. Keep that array even if
-          // a deeper guard prevents a scalar fold, so later reads reuse
-          // the same select as before the unrelated writes.
-          arr = a;
           // A byte unchanged by the choices below needs no guard in its
           // value, even when those guards contain expensive arithmetic.
           unsigned sameSteps = steps;
@@ -4860,7 +4856,12 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
             return same;
           unsigned dry = steps;
           Ref c = a;
-          return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();
+          if (read(c, i, dry, Join::Check))
+            return read(a, i, steps, Join::Rebuild);
+          // Reuse an earlier read of the common array. On a miss, keep
+          // the original array so later reads still share its stores.
+          auto it = selects.find({a.id(), bv(i).id()});
+          return it == selects.end() ? Ref() : it->second;
         }
       }
       Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();

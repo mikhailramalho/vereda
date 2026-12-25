@@ -151,6 +151,14 @@ int main() {
   equal(t.fromSolver((*solver)->mkArraySelect(t.solverTerm(afterJoin), t.solverTerm(at))),
         beforeJoin);
 
+  // Without an earlier read, keep the join as the solver array. A later
+  // read of the barrier alone still has a distinct, equivalent select.
+  Term fresh = t.bv(709, 64);
+  Term first = t.select(afterJoin, fresh);
+  Term later = t.select(barrier, fresh);
+  assert(first != later);
+  equal(first, later);
+
   // Joined bytes recover the original word and its conditional assignment.
   auto byteArrays = (*solver)->mkArraySort(indexSort, (*solver)->mkBVSort(8));
   for (unsigned bits : {32u, 64u}) {
