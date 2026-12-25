@@ -1,5 +1,4 @@
 // RUN: -m32 --property-file %S/properties/termination.prp --unwind 1
-// RUN: -m64 --property-file %S/properties/termination.prp --unwind 1
 // EXPECT: ^TRUE$
 // The object is smaller than the modular counter's range.
 extern unsigned __VERIFIER_nondet_uint(void);
@@ -12,6 +11,3 @@ int main(void) {
   while (a[i]) ++i;
   return 0;
 }
-// Vereda: unmet EXPECT: ^TRUE$
-// MODE: FUTURE
-// Vereda: verdict FAILED

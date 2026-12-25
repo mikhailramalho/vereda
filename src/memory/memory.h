@@ -1059,6 +1059,8 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  encode::Term readTable(const State &st, encode::Term p, llvm::Type *ty,
+                         llvm::function_ref<encode::Term(const State::Cell &, encode::Term)> finish);
   enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
