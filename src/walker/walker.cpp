@@ -8840,12 +8840,27 @@ private:
     if (opts.inductionHeader && !start &&
         (exactNest || (!checkingInduction && !innerInvocation(l)))) {
       uint64_t work = 0;
-      if (uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work)) {
+      uint64_t limit = boundedBackedges(fi, l, SmallConstantLoop, work);
+      // The base case ran this loop and its children to their ends from
+      // the same exact prefix. It passes its bound only for a count SCEV
+      // knows, so the larger of the two serves here.
+      uint64_t finished = finishedNest;
+      if (opts.finishedBounds)
+        if (auto it = opts.finishedBounds->find(header); it != opts.finishedBounds->end())
+          finished = it->second;
+      if (!limit && finished) {
+        limit = finished;
+        if (auto *n = dyn_cast<SCEVConstant>(loopsFor(fi, *header->getParent())
+                                                 .scev().getConstantMaxBackedgeTakenCount(l)))
+          limit = std::max(limit, n->getAPInt().getLimitedValue());
+      }
+      if (limit) {
         if (selected) {
           checkingInduction = true;
           assumingIteration = false;
         }
         bool outer = std::exchange(exactNest, true);
+        uint64_t outerFinished = std::exchange(finishedNest, finished);
         size_t depth = callStack.size();
         for (uint64_t i = 0; !frame.arrivals[header].empty(); ++i) {
           checkInductionStorage(frame, l);
@@ -8857,6 +8872,7 @@ private:
           drive(frame, l, depth);
         }
         exactNest = outer;
+        finishedNest = outerFinished;
         return;
       }
     }
@@ -19651,6 +19667,7 @@ private:
   DenseSet<std::pair<const Function *, unsigned>> inductionContexts;
   bool checkingInduction = false;
   bool exactNest = false;
+  uint64_t finishedNest = 0; // the base bound of the enclosing finished loop
   SmallVector<Arrival, 2> inductionEntry;
   bool assumingIteration = false;
   Term assumedViolations;
