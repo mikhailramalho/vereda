@@ -521,7 +521,7 @@ struct BMCState {
   vereda::walker::CandidateTransition transition;
   std::set<const BasicBlock *> finishedLoops;
   vereda::analysis::WitnessRanges witnessRanges;
-  bool abstractBaseProof = false;
+  bool boxedBaseProof = false;
   std::map<const BasicBlock *, vereda::encode::Term> reachedHeaders;
   camada::SMTSolverRef solver;
   vereda::encode::Terms terms;
@@ -2117,10 +2117,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     try {
       state = std::make_unique<BMCState>(std::move(*created), fn, checkUninit || threaded);
       if (candidates) {
-        // Try the abstraction once per fresh induction base. Subsequent
-        // walks extend an exact prefix, including the terms in the trace.
-        if (!multiProperty && property == Property::UnreachCall)
-          state->terms.abstractFloatingPoint();
         state->baseCandidates.list = candidates->list;
         state->baseCandidates.properties = candidates->properties;
         state->baseCandidates.observeBaseHeaders = candidates->observeBaseHeaders;
@@ -2194,8 +2190,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.refuseCallbacks = refuseCallbacks;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
-    walkOpts.traceFloatInputs = candidates && !threaded && !sequentialThreadPrefix &&
-                                !multiProperty && property == Property::UnreachCall;
     if (!inputProbe && !threaded && !sequentialThreadPrefix && incrementalBMC &&
         !multiProperty && !dumpSMTOnly && !dumpSMTToo &&
         (property == Property::ValidMemCleanup || property == Property::ValidMemSafety))
@@ -2304,7 +2298,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         }))
       return finish(ErrorExit);
     if (dumpSMTOnly) {
-      terms.finishBaseFloatingPoint();
       // Without solving, incremental BMC goes on to the next bound until the
       // walk finishes every loop, which leaves no unwinding check open. It
       // skips only the bounds every open loop's known trip count rules out.
@@ -2350,13 +2343,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     return BoundTooSmall;
   }
   if (inputProbe) {
-    if (auto *model = std::get_if<InputProbe::Model>(&inputProbe->policy)) {
-      if (!model->bits.empty() || !llvm::any_of(checks, [&](const auto &c) {
-            return !c.isUnwinding() && terms.isTrue(c.violated);
-          }))
-        return BoundTooSmall;
-      info() << "Checking concrete failure from floating-point model replay\n";
-    }
     if (auto *proposal = std::get_if<InputProbe::Proposal>(&inputProbe->policy)) {
       SmallString<32> text;
       if (proposal->sites)
@@ -2548,7 +2534,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                     ((uint64_t(least) - bound + kStep - 1) / kStep) * kStep;
     if (bounded && least <= 2 * uint64_t(bound) &&
         (unlimitedKSteps || next <= maxKStep)) {
-      terms.finishBaseFloatingPoint();
       info() << "Deferring unwinding-only solve until bound " << least << "\n";
       *unwindsAt = least;
       if (checkedCandidate)
@@ -2567,19 +2552,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       loopBounds.empty();
   // Only release the IR when neither another bound nor a witness replay
   // can require another walk.
-  const bool releaseIR = !state->resumable() && releaseModule && !mayReplay &&
-                         state->partialSchedule.empty() &&
-                         (!incrementalBMC || !hasOpenUnwind) && !(threadProof && !incomplete.empty());
-  auto release = [&] {
-    if (releaseIR) {
+  if (!state->resumable()) {
+    trace.releaseInternTables();
+    if (releaseModule && !mayReplay && state->partialSchedule.empty() &&
+        (!incrementalBMC || !hasOpenUnwind) && !(threadProof && !incomplete.empty())) {
       cache.clear();
       releaseModule->reset();
     }
-  };
-  if (!state->resumable())
-    trace.releaseInternTables();
-  if (!terms.hasAbstractFloatingPoint())
-    release();
+  }
 
   progress("Solving with " + solver.getSolverNameAndVersion());
   vereda::util::Stopwatch solveTime;
@@ -2664,16 +2644,11 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   };
   if (renewBeforeSolve)
     terms.renew(/*force=*/freshSolver);
-  // A spurious open cut can only defer completion. A program failure, an
-  // unsupported execution or an unknown answer needs the exact query. Never
-  // send an abstract model to the witness or reuse it at a later bound.
-  bool replayed = false;
   auto decideBase = [&] {
     using vereda::solver::BoxResult;
     using vereda::solver::Verdict;
-    state->abstractBaseProof = false;
-    // Boxes first, since even the abstract query keeps exact additions.
-    // Branching can take exponentially many, so it waits until that fails.
+    state->boxedBaseProof = false;
+    // Boxes first, without branching, which can take exponentially many.
     auto byBoxes = [&](bool branch) -> std::optional<Verdict> {
       if (multiProperty || !terms.hasFloatOperations())
         return {};
@@ -2684,7 +2659,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       auto restore = scope_exit([&] { state->solver->pop(); });
       if (branch)
         terms.constrainDivisions();
-      terms.constrainFloatingPoint();
       // Program claims first, then the cuts.
       SmallVector<const vereda::checks::Check *> claims;
       for (bool cut : {false, true})
@@ -2717,7 +2691,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         result.status[i] = Status::Holds;
       }
       if (boxes.kind == BoxResult::Refuted) {
-        state->abstractBaseProof = true;
+        state->boxedBaseProof = true;
         return result;
       }
       if (failed) {
@@ -2727,68 +2701,18 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
         return result;
       }
       // A cut that seems open only asks for a larger bound, so it needs no
-      // exact replay.
+      // solver query.
       const auto *c = claims[boxes.claim];
       if (boxes.kind != BoxResult::Reached || !c->boundCut || !incrementalBMC || !incomplete.empty())
         return {};
-      state->abstractBaseProof = true;
+      state->boxedBaseProof = true;
       result.kind = Verdict::Violated;
       result.check = c;
       result.status[c - checks.data()] = Status::Fails;
       return result;
     };
-    if (auto result = byBoxes(/*branch=*/false)) {
-      // Later questions about this prefix, such as which headers it reaches,
-      // need the exact operations.
-      terms.finishBaseFloatingPoint();
+    if (auto result = byBoxes(/*branch=*/false))
       return std::move(*result);
-    }
-    std::optional<Verdict> trial;
-    if (terms.hasAbstractFloatingPoint()) {
-      SmallVector<APInt> inputs;
-      auto collect = [&](const auto &check, auto &model) {
-        if (check.isUnwinding() || threaded || sequentialThreadPrefix)
-          return;
-        for (const auto &step : trace) {
-          if (step.kind != vereda::walker::Step::Call || !step.isFloat ||
-              !model.reaches(step.guard))
-            continue;
-          auto *v = model.value(step.value);
-          if (!v) {
-            inputs.clear();
-            return;
-          }
-          inputs.push_back(*v);
-        }
-      };
-      auto attempt = [&] {
-        inputs.clear();
-        return vereda::solver::decide(terms, checks, false, incrementalBMC, collect);
-      };
-      trial = attempt();
-      if (trial->kind == Verdict::Violated && !trial->check->isUnwinding() &&
-          terms.refineFloatingPointNaNs())
-        trial = attempt();
-      // A spurious result can still supply real inputs. Re-execute the
-      // latest tuple at the same bound, with no FP abstraction. Accept
-      // only a concrete violation in this independent walk.
-      if (!inputs.empty()) {
-        replayed = tryInput(fn, cache, bound, {InputProbe::Model{inputs}}) == Trial::Confirmed;
-        if (replayed)
-          return std::move(*trial);
-      }
-      release();
-    }
-    terms.finishBaseFloatingPoint();
-    if (trial) {
-      if (trial->kind == Verdict::Safe ||
-          (trial->kind == Verdict::Violated && trial->check->boundCut)) {
-        state->abstractBaseProof = true;
-        info() << "Base FP abstraction proved safety checks\n";
-        return std::move(*trial);
-      }
-      info() << "Retrying exact base FP checks\n";
-    }
     if (auto result = byBoxes(/*branch=*/true))
       return std::move(*result);
     if (useIncremental || assumeSiblings) {
@@ -2802,8 +2726,6 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
-  if (replayed)
-    return 1;
   // A deferred verdict may only advance the bound. Where it would end the
   // run or prove a base case, discharge its pending proofs before using it.
   if (verdict.deferred && verdict.kind == vereda::solver::Verdict::Violated &&
@@ -3026,9 +2948,8 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
 static Trial tryInput(Function &fn, vereda::walker::ModuleCache &cache,
                       unsigned bound, InputProbe probe) {
   auto *proposal = std::get_if<InputProbe::Proposal>(&probe.policy);
-  // Leak and exact model trials fold finite prefixes like the base. A
-  // closure follows its proposed route. Only unlimited floating proposals
-  // may fold concrete prefixes.
+  // Leak trials fold finite prefixes like the base. A closure follows its
+  // proposed route. Only unlimited floating proposals may fold concrete prefixes.
   bool fold = proposal ? incrementalBMC && unlimitedKSteps
                        : !std::holds_alternative<InputProbe::Closure>(probe.policy);
   std::unique_ptr<BMCState> prefix;
@@ -4591,14 +4512,14 @@ static int run(int argc, char **argv) {
         // Either proof still needs a feasible base visit. A sequential
         // step can reach a header the base walk has not yet reached.
         std::vector<const vereda::analysis::Candidate *> checked;
-        // The base may have proved safety without solving exact FP equations.
+        // Boxes may have proved the base without a solver query.
         // Obtain positive evidence from a fresh, exact prefix first. It can
         // miss a later visit, so retain the full query as a fallback.
         std::optional<std::unique_ptr<BMCState>> prefix;
         auto reached = [&](const BasicBlock *header) {
           auto it = witnessReached.find(header);
           if (it == witnessReached.end()) {
-            if (retained->abstractBaseProof && !prefix)
+            if (retained->boxedBaseProof && !prefix)
               prefix = witnessPrefix(*fn);
             bool early = prefix && *prefix && (*prefix)->reachedHeader(header);
             it = witnessReached.emplace(header, early || retained->reachedHeader(header)).first;

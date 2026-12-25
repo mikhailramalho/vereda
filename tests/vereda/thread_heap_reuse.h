@@ -3,10 +3,14 @@
 #include <stdlib.h>
 
 extern void reach_error(void);
+#ifndef BLOCK
+#define BLOCK 16
+#endif
+
 static uintptr_t saved;
 
 static void *worker(void *arg) {
-  void *p = malloc(16);
+  void *p = malloc(BLOCK);
   saved = (uintptr_t)p;
   free(p);
   return 0;

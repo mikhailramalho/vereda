@@ -1,7 +1,5 @@
 // RUN: -m32 --k-induction --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
-// EXPECT-NOT: Checking concrete failure from floating-point model replay
-// EXPECT: Retrying exact base FP checks
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 // An abstract product can reach x + x even though y < 2 keeps the exact one
 // below it. Ranges do not relate the two sides, so they cannot settle this.
