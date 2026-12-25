@@ -10061,22 +10061,24 @@ private:
       }
       return true;
     };
-    auto agrees = [&](const Arrival &a, ArrayRef<Term> expected) {
-      if (a.phiValues.size() != expected.size())
+    auto equalState = [&](Term path, ArrayRef<Term> actual, ArrayRef<Term> expected) {
+      if (actual.size() != expected.size())
         return false;
       Term mismatch = t.boolean(false);
-      for (auto [x, y] : zip(a.phiValues, expected))
-        mismatch = t.lor(mismatch, t.lnot(t.eq(x, y)));
-      return unreachable(t.land(a.guard, mismatch));
+      for (auto [x, y] : zip(actual, expected))
+        if (x != y && !t.transitionEquality(path, x, y))
+          mismatch = t.lor(mismatch, t.lnot(t.eq(x, y)));
+      return unreachable(t.land(path, mismatch));
     };
     Term zero = t.bv(0, k.width());
-    SmallVector<Term, 2> initial, next;
-    if (!values(zero, initial) ||
-        !all_of(entries, [&](const Arrival &a) { return agrees(a, initial); }))
+    // Prove closure separately. The transition at k + 1 then uses the
+    // ordinary recurrence, including the transition to the period endpoint.
+    SmallVector<Term, 2> initial, next, end;
+    if (!values(zero, initial) || !values(trips, end) ||
+        !equalState(guard, end, initial) ||
+        !all_of(entries, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, initial); }))
       return false;
-    Term successor = t.add(k, t.bv(1, k.width()));
-    successor = t.ite(t.eq(successor, trips), zero, successor);
-    if (!values(successor, next))
+    if (!values(t.add(k, t.bv(1, k.width())), next))
       return false;
     auto probe = [&](Term index, Visit &visit) {
       Arrival entry{t.land(guard, t.ult(index, trips)), {}, st, common(entries)};
@@ -10086,7 +10088,7 @@ private:
     };
     Visit now;
     if (!probe(k, now) ||
-        !all_of(now.back, [&](const Arrival &a) { return agrees(a, next); }))
+        !all_of(now.back, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, next); }))
       return false;
     Term stopped = t.land(body, t.lnot(anyGuard(now.back)));
     if (opts.multiProperty && unreachable(stopped))
@@ -13312,11 +13314,22 @@ private:
               twos += countr_zero(f);
               odd *= f >> countr_zero(f);
             }
+            // Cancel exact powers of two before widening. The falling
+            // product is divisible by j!, so either representative of
+            // the signed coefficient gives the same result modulo 2^w.
+            Term coefficient = ops[j];
+            if (const APInt *c = t.constant(coefficient)) {
+              if (c->isZero())
+                continue;
+              unsigned cancel = std::min(twos, c->countr_zero());
+              coefficient = t.bv(c->ashr(cancel));
+              twos -= cancel;
+            }
             Term wide = enc.resize(n, w + twos, false), product = wide;
             for (unsigned f = 1; f < j; ++f)
               product = t.mul(product, t.sub(wide, t.bv(f, w + twos)));
             Term choose = t.extract(product, w + twos - 1, twos);
-            res = t.add(res, t.mul(ops[j], t.mul(choose, t.bv(odd.multiplicativeInverse()))));
+            res = t.add(res, t.mul(coefficient, t.mul(choose, t.bv(odd.multiplicativeInverse()))));
           }
         }
         break;
@@ -14113,6 +14126,7 @@ private:
               cmp->getOperand(0)->getType()->isIntegerTy() && !t.constant(enc.bound(&inst))) {
             Term a = enc.value(cmp->getOperand(0)), b = enc.value(cmp->getOperand(1));
             if (t.polynomialEquality(guard, a, b) ||
+                (summary && t.transitionEquality(guard, a, b)) ||
                 (summaryCount && !opts.induction && polynomialIdentity(guard, a, b)))
               enc.bind(&inst, t.boolean(cmp->getPredicate() == CmpInst::ICMP_EQ));
           }
