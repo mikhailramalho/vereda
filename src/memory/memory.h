@@ -118,13 +118,15 @@ struct State {
   // writes remove objects and path joins intersect the sets.
   using SCForwarding = llvm::BitVector;
   std::shared_ptr<SCForwarding> scForwardable;
-  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // Proof-only modular sum, over the whole elements in [0,end), of weight,
+  // a term over the symbol element.
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
     uint64_t id;
     encode::Term base, end, count, valid;
     llvm::Type *type;
     std::vector<uint64_t> stores;
+    encode::Term element, weight;
     encode::Term data, prov;
     CellMap known, separate;
     bool matches(const State &s) const {
@@ -228,7 +230,8 @@ public:
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, State *freed = nullptr,
-                              encode::Term scheduledReuse = {}, bool freshStack = false);
+                              encode::Term scheduledReuse = {}, bool freshStack = false,
+                              bool guaranteed = false);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -904,6 +907,12 @@ private:
   // The start of the last page objects may lie below.
   encode::Term lastPage();
   encode::Term belowLastPage(encode::Term base, encode::Term size);
+  struct HeapRange {
+    encode::Term base, past, exists, reuse;
+    uint64_t id;
+  };
+  std::weak_ptr<std::vector<HeapRange>> delayedHeap;
+  void deferHeapPairs(const Object &o, const State *life);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
   static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
                            const DeferredRange &r);
@@ -1059,6 +1068,8 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  encode::Term readTable(const State &st, encode::Term p, llvm::Type *ty,
+                         llvm::function_ref<encode::Term(const State::Cell &, encode::Term)> finish);
   enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays
