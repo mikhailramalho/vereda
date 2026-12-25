@@ -73,6 +73,7 @@ static void checkIndices(unsigned bits) {
       %cell = getelementptr i8, ptr %p, i32 %ring
       %following = add i32 %ring, 1
       %turn = urem i32 %following, 3
+      %after = add i32 %turn, 1
       br i1 %cond, label %loop, label %end
     end:
       ret void
@@ -108,6 +109,16 @@ static void checkIndices(unsigned bits) {
     assert(is_contained(odd, i));
   // The remainder bounds the phi whatever value the cycle feeds it.
   assert(offsets("cell").size() == 3);
+  // The answers on a cycle do not depend on which one is asked first.
+  auto pair = [&](StringRef first, StringRef second) {
+    vereda::analysis::IndexValues indices(64);
+    auto ask = [&](StringRef name) { return indices.list(vars->lookup(name)).size(); };
+    size_t a = ask(first), b = ask(second);
+    return std::make_pair(a, b);
+  };
+  using Sizes = std::pair<size_t, size_t>;
+  assert(pair("following", "turn") == Sizes(0, 3) && pair("turn", "following") == Sizes(3, 0));
+  assert(pair("after", "turn") == Sizes(3, 3) && pair("turn", "after") == Sizes(3, 3));
   for (auto name : {"partial", "bad", "cycle", "overshift", "divZero", "tooMany", "huge", "product"})
     assert(offsets(name).empty());
 

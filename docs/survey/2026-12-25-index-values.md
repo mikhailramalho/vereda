@@ -19,8 +19,15 @@ Every step maps a superset of the operands' values to a superset of the
 results. Flags, attributes and metadata are not read. An operation that LLVM
 leaves without a value for some of the operands (a shift by the width or
 more, a division by zero, a signed division that overflows) has an
-unrestricted result. A value on a cycle is first given its full range, so
-what the cycle computes covers every round.
+unrestricted result. The phis of a cycle are unrestricted while the rest of
+the cycle is evaluated, which covers every round. Each phi is then evaluated
+once from those results. A second version started a cycle at the value asked
+for first, so its answers depended on the order of the questions and one lost
+a proof.
+
+On 8000 random functions the values met in runs were all listed, a list was
+the same alone or after others in any order, and none was longer than the old
+code's.
 
 The old limit of 64 visits per index is gone. A first version kept it, and a
 long expression h then used it up before the 5 of h % 5 was read, which lost

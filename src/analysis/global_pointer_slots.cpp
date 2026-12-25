@@ -1,8 +1,10 @@
 #include "analysis/global_pointer_slots.h"
 #include "ir/callee.h"
 
+#include <deque>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -13,6 +15,21 @@
 #include <llvm/IR/Operator.h>
 
 using namespace llvm;
+
+// An integer expression and the ones it reads that have no values yet.
+struct vereda::analysis::IndexNode {
+  const Value *v;
+  SmallVector<IndexNode *, 2> inputs;
+};
+using vereda::analysis::IndexNode;
+
+template <> struct llvm::GraphTraits<IndexNode *> {
+  using NodeRef = IndexNode *;
+  using ChildIteratorType = SmallVectorImpl<IndexNode *>::iterator;
+  static NodeRef getEntryNode(NodeRef n) { return n; }
+  static ChildIteratorType child_begin(NodeRef n) { return n->inputs.begin(); }
+  static ChildIteratorType child_end(NodeRef n) { return n->inputs.end(); }
+};
 
 namespace vereda::analysis {
 namespace {
@@ -27,9 +44,12 @@ bool defined(const BinaryOperator &op, const ConstantRange &a, const ConstantRan
   unsigned width = b.getBitWidth();
   if (op.isShift())
     return b.getUnsignedMax().ult(width);
-  if (op.isIntDivRem())
-    return !b.contains(APInt::getZero(width)) &&
-           !(b.contains(APInt::getAllOnes(width)) && a.contains(APInt::getSignedMinValue(width)));
+  if (op.isIntDivRem()) {
+    bool overflows = (op.getOpcode() == Instruction::SDiv || op.getOpcode() == Instruction::SRem) &&
+                     b.contains(APInt::getAllOnes(width)) &&
+                     a.contains(APInt::getSignedMinValue(width));
+    return !b.contains(APInt::getZero(width)) && !overflows;
+  }
   return true;
 }
 
@@ -47,7 +67,7 @@ SmallVector<const Value *, 2> IndexValues::inputs(const Value *v) const {
   return {};
 }
 
-IndexValues::Possible IndexValues::evaluate(const Value *v) const {
+IndexValues::Possible IndexValues::apply(const Value *v) const {
   unsigned width = v->getType()->getIntegerBitWidth();
   Possible out{ConstantRange::getFull(width), {}};
   if (auto *c = dyn_cast<ConstantInt>(v))
@@ -98,29 +118,73 @@ IndexValues::Possible IndexValues::evaluate(const Value *v) const {
   return out;
 }
 
-ArrayRef<APInt> IndexValues::list(const Value *index) {
-  // Evaluate a value once its inputs are done, without recursion: an
-  // expression can be as long as the function.
-  SmallVector<std::pair<const Value *, bool>> work{{index, false}};
+IndexValues::Possible IndexValues::enumerate(Possible out) const {
+  if (out.values.empty() && !out.range.isEmptySet() && !out.range.isSizeLargerThan(limit)) {
+    APInt x = out.range.getLower();
+    do
+      out.values.insert(x++);
+    while (x != out.range.getUpper());
+  }
+  return out;
+}
+
+// The values of a cycle must not depend on where a query enters it. Take its
+// phis as unrestricted, evaluate everything else in the order it is computed,
+// then evaluate each phi once from those results. The rest of the cycle keeps
+// the values it had, so nothing is evaluated again.
+void IndexValues::close(ArrayRef<IndexNode *> cycle) {
+  SmallPtrSet<IndexNode *, 8> pending;
+  SmallVector<std::pair<IndexNode *, bool>> work;
+  SmallVector<const Value *> phis;
+  for (IndexNode *n : cycle)
+    if (isa<PHINode>(n->v)) {
+      phis.push_back(n->v);
+    } else {
+      pending.insert(n);
+      work.emplace_back(n, false);
+    }
   while (!work.empty()) {
-    auto [v, ready] = work.pop_back_val();
-    if (!ready) {
-      unsigned width = v->getType()->getIntegerBitWidth();
-      if (!seen.try_emplace(v, Possible{ConstantRange::getFull(width), {}}).second)
-        continue;
-      work.emplace_back(v, true);
-      for (const Value *op : inputs(v))
-        work.emplace_back(op, false);
-      continue;
+    auto [n, ready] = work.pop_back_val();
+    if (ready) {
+      seen.find(n->v)->second = evaluate(n->v);
+    } else if (pending.erase(n)) {
+      work.emplace_back(n, true);
+      for (IndexNode *input : n->inputs)
+        work.emplace_back(input, false);
     }
-    Possible out = evaluate(v);
-    if (out.values.empty() && !out.range.isEmptySet() && !out.range.isSizeLargerThan(limit)) {
-      APInt x = out.range.getLower();
-      do
-        out.values.insert(x++);
-      while (x != out.range.getUpper());
-    }
-    seen.find(v)->second = std::move(out);
+  }
+  SmallVector<Possible> results;
+  for (const Value *phi : phis)
+    results.push_back(evaluate(phi));
+  for (auto [phi, result] : zip(phis, results))
+    seen.find(phi)->second = std::move(result);
+}
+
+ArrayRef<APInt> IndexValues::list(const Value *index) {
+  if (!seen.contains(index)) {
+    // Neither step recurses: an expression can be as long as the function.
+    std::deque<IndexNode> nodes;
+    DenseMap<const Value *, IndexNode *> added;
+    auto add = [&](const Value *v) {
+      auto [it, isNew] = added.try_emplace(v, nullptr);
+      if (isNew) {
+        it->second = &nodes.emplace_back(IndexNode{v, {}});
+        seen.try_emplace(
+            v, enumerate({ConstantRange::getFull(v->getType()->getIntegerBitWidth()), {}}));
+      }
+      return it->second;
+    };
+    add(index);
+    for (size_t i = 0; i < nodes.size(); ++i)
+      for (const Value *op : inputs(nodes[i].v))
+        if (added.contains(op) || !seen.contains(op))
+          nodes[i].inputs.push_back(add(op));
+    // Inputs come before what reads them.
+    for (auto scc = scc_begin(&nodes.front()); !scc.isAtEnd(); ++scc)
+      if (scc.hasCycle())
+        close(*scc);
+      else
+        seen.find(scc->front()->v)->second = evaluate(scc->front()->v);
   }
   return seen.find(index)->second.values.getArrayRef();
 }

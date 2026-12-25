@@ -23,10 +23,12 @@ class Value;
 
 namespace vereda::analysis {
 
+struct IndexNode;
+
 // Collect every value an integer expression can take: evaluate it over the
 // values of its operands, and over their ranges when those are too many to
 // list. Leaves are unrestricted, and no control flow, nowrap flag or poison
-// is relied on. A cycle meets the full range at the value it started from.
+// is relied on. The phis of a cycle are unrestricted for the rest of it.
 // Each value is evaluated once, so share an object between queries on
 // unchanged IR. With a call site, the callee's parameters are its actuals.
 class IndexValues {
@@ -37,9 +39,13 @@ class IndexValues {
   const llvm::CallBase *site;
   llvm::DenseMap<const llvm::Value *, Possible> seen;
 
-  // The values that evaluate() reads.
+  // The values that apply() reads.
   llvm::SmallVector<const llvm::Value *, 2> inputs(const llvm::Value *v) const;
-  Possible evaluate(const llvm::Value *v) const;
+  Possible apply(const llvm::Value *v) const;
+  // Fill the values from the range when they are few enough.
+  Possible enumerate(Possible out) const;
+  Possible evaluate(const llvm::Value *v) const { return enumerate(apply(v)); }
+  void close(llvm::ArrayRef<IndexNode *> cycle);
 
 public:
   const unsigned limit;
