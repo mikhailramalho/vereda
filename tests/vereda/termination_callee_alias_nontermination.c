@@ -1,6 +1,6 @@
 // RUN: -m64 --property termination --max-k-step 3 --k-step 2
 // RUN: -m32 --property termination --max-k-step 3 --k-step 2
-// EXPECT: ^UNKNOWN$
+// EXPECT: ^FALSE_TERMINATION$
 // EXPECT-NOT: ^TRUE$
 
 extern unsigned __VERIFIER_nondet_uint(void);
