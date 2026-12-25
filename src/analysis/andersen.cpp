@@ -20,25 +20,19 @@ using Target = PointsTo::Target;
 
 namespace {
 bool isHeapAllocName(StringRef name) {
-  return is_contained<StringRef>(
-      {"malloc", "calloc", "aligned_alloc", "valloc", "strdup", "strndup"}, name);
+  return ir::returnsFreshBlock(name) || name == "strdup" || name == "strndup";
 }
 
 bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
   if (isa<DbgInfoIntrinsic, LifetimeIntrinsic, AssumeInst>(&call))
     return true;
-  if (is_contained<StringRef>(
-          {"free", "pthread_mutex_lock", "pthread_mutex_unlock",
-           "pthread_mutex_trylock", "pthread_mutex_init",
-           "pthread_mutex_destroy", "pthread_cond_wait",
-           "pthread_cond_timedwait", "pthread_cond_signal",
-           "pthread_cond_broadcast", "pthread_cond_init",
-           "pthread_cond_destroy", "pthread_barrier_init",
-           "pthread_barrier_wait", "pthread_barrier_destroy",
-           "__VERIFIER_atomic_begin", "__VERIFIER_atomic_end",
-           "__VERIFIER_assert", "__VERIFIER_assume", "abort", "__assert_fail",
-           "exit", "_exit", "sleep", "usleep", "sched_yield"},
-          name))
+  if (ir::isPthreadSyncNoPointerStore(name) || ir::endsProcess(name) ||
+      ir::reportsError(name, call.arg_size()))
+    return true;
+  if (is_contained<StringRef>({"free", "__VERIFIER_atomic_begin", "__VERIFIER_atomic_end",
+                               "__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
+                               "sched_yield"},
+                              name))
     return true;
   if (name.starts_with("__vereda_check_"))
     return true;

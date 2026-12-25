@@ -29,6 +29,10 @@ struct Cell {
   llvm::SmallVector<llvm::StoreInst *, 4> stores;
 };
 
+// Whether g is a plain program global eligible for private-cell tracking
+// (definitive initializer, default address space, non-TLS, not internal model state).
+bool isPrivateGlobalCandidate(const llvm::GlobalVariable &g);
+
 // The cells the program reads that nothing but their own stores can change, in
 // the order of the globals and then of the offsets.
 std::vector<Cell> privateCells(llvm::Module &m);
