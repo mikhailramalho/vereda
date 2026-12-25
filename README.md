@@ -100,7 +100,8 @@ configure.
 
 The C compiler defaults to `CLANG`, then the LLVM compiler recorded by CMake,
 then `clang` on PATH. Use `--clang <path>` to override it. Its major version must
-match the verifier's LLVM version; multi-file inputs use its sibling `llvm-link`.
+match the verifier's LLVM version; multi-file inputs use its sibling `llvm-link`,
+and C inputs its sibling `llvm-nm`.
 
 The version banner comes before compilation and includes the executable's
 build commit immediately after the camada version. Rebuilding refreshes the

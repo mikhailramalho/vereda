@@ -6070,7 +6070,7 @@ static void lowerLongjmp(Module &m, bool checkTargets, StringRef entry) {
   // walker, which refuses it when reached.
   auto lowerable = [&](Instruction &inst, bool (*is)(StringRef)) {
     Function *f = callee(inst);
-    if (!f || !is(f->getName()))
+    if (!f || !f->isDeclaration() || !is(f->getName()))
       return false;
     auto &c = cast<CallInst>(inst);
     return c.arg_size() >= 1 + (is == isLongjmp) && c.getArgOperand(0)->getType()->isPointerTy() &&
@@ -6538,7 +6538,7 @@ static bool foldKeepsReads(const CallBase &c, StringRef name) {
 // Leaves the other calls to the models, which make every read.
 static void keepLibraryReads(Module &m, const StringSet<> &models) {
   for (Function &f : m) {
-    if (!models.contains(f.getName()))
+    if (!f.isDeclaration() || !models.contains(f.getName()))
       continue;
     for (User *u : f.users())
       if (auto *c = dyn_cast<CallBase>(u); c && calledFunction(*c) == &f &&
@@ -9170,6 +9170,197 @@ static void splitThreadAggregate(Instruction &i) {
   i.eraseFromParent();
 }
 
+// The start routine as pthread_create takes it: a copy that returns the int as
+// a pointer. A copy, and not a call of the routine, keeps the value it returns
+// in view of the checks on a thread's result.
+static Function *pointerStart(Function &f) {
+  Type *ptr = PointerType::getUnqual(f.getContext());
+  auto *type = FunctionType::get(ptr, f.getFunctionType()->params(), false);
+  Function *copy = Function::Create(type, GlobalValue::InternalLinkage, f.getName(), f.getParent());
+  ValueToValueMapTy values;
+  for (unsigned i = 0; i < f.arg_size(); ++i)
+    values[f.getArg(i)] = copy->getArg(i);
+  SmallVector<ReturnInst *, 4> returns;
+  CloneFunctionInto(copy, &f, values, CloneFunctionChangeType::LocalChangesOnly, returns);
+  copy->setAttributes(copy->getAttributes().removeAttributesAtIndex(f.getContext(), AttributeList::ReturnIndex));
+  for (ReturnInst *ret : returns) {
+    IRBuilder<> b(ret);
+    Type *word = f.getDataLayout().getIntPtrType(f.getContext());
+    ret->setOperand(0, b.CreateIntToPtr(b.CreateSExt(ret->getReturnValue(), word), ptr));
+  }
+  return copy;
+}
+
+// Put the bodies of models/threads.c in place of the C11 thread calls. Runs
+// before anything looks for threads or locks, so that no later stage needs the
+// C11 names. A name used other than by a direct call keeps its body.
+static Error mapC11Threads(Module &m, StringRef dir) {
+  static constexpr const char *names[] = {
+      "thrd_create", "thrd_join", "thrd_exit", "thrd_detach", "thrd_current", "thrd_equal",
+      "thrd_yield", "thrd_sleep", "mtx_init", "mtx_lock", "mtx_trylock", "mtx_timedlock",
+      "mtx_unlock", "mtx_destroy", "cnd_init", "cnd_wait", "cnd_timedwait", "cnd_signal",
+      "cnd_broadcast", "cnd_destroy", "call_once", "tss_create", "tss_get", "tss_set",
+      "tss_delete"};
+  if (none_of(names, [&](StringRef name) {
+        Function *f = m.getFunction(name);
+        return f && f->isDeclaration() && !f->use_empty();
+      }))
+    return Error::success();
+  SmallString<128> path(dir);
+  sys::path::append(path, "models-" + std::to_string(m.getDataLayout().getPointerSizeInBits()) +
+                              ".bc");
+  if (dir.empty() || !sys::fs::exists(path))
+    return Error::success();
+  SMDiagnostic diag;
+  std::unique_ptr<Module> models = getLazyIRFileModule(path, diag, m.getContext());
+  if (!models)
+    return createStringError(inconvertibleErrorCode(), "cannot read " + path);
+  models->setTargetTriple(m.getTargetTriple());
+  models->setDataLayout(m.getDataLayout());
+  // Everything else a program needs of the models comes in linkModels.
+  SmallVector<StringRef, 25> mapped;
+  for (Function &f : *models) {
+    if (f.isDeclaration())
+      continue;
+    Function *used = m.getFunction(f.getName());
+    if (is_contained(names, f.getName()) && used && used->isDeclaration() &&
+        used->getFunctionType() == f.getFunctionType())
+      mapped.push_back(used->getName());
+    else
+      f.deleteBody();
+  }
+  for (GlobalVariable &g : models->globals())
+    if (!g.hasLocalLinkage() && !g.isDeclaration()) {
+      g.setInitializer(nullptr);
+      g.setLinkage(GlobalValue::ExternalLinkage);
+      g.setComdat(nullptr);
+    }
+  if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
+    return createStringError(inconvertibleErrorCode(), "cannot link " + path);
+  for (StringRef name : mapped) {
+    if (name.starts_with("mtx_") || name.starts_with("cnd_"))
+      m.getOrInsertNamedMetadata("vereda.c11.sync");
+    Function *f = m.getFunction(name);
+    f->setLinkage(GlobalValue::InternalLinkage);
+    for (User *u : make_early_inc_range(f->users()))
+      if (auto *c = dyn_cast<CallInst>(u); c && c->getCalledOperand() == f) {
+        InlineFunctionInfo info;
+        InlineFunction(*c, info, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr,
+                       /*InsertLifetime=*/false);
+      }
+    if (f->use_empty())
+      f->eraseFromParent();
+  }
+  if (Function *result = m.getFunction("__vereda_c11_result")) {
+    // thrd_success is 0, thrd_busy 1, thrd_error 2, thrd_nomem 3 and
+    // thrd_timedout 4.
+    for (User *u : make_early_inc_range(result->users())) {
+      auto *c = cast<CallInst>(u);
+      IRBuilder<> b(c);
+      Value *error = c->getArgOperand(0), *value = b.getInt32(2);
+      for (auto [from, to] : {std::pair{110, 4}, {12, 3}, {16, 1}, {0, 0}})
+        value = b.CreateSelect(b.CreateICmpEQ(error, b.getInt32(from)), b.getInt32(to), value);
+      c->replaceAllUsesWith(value);
+      c->eraseFromParent();
+    }
+    result->eraseFromParent();
+  }
+  if (Function *start = m.getFunction("__vereda_c11_start")) {
+    SmallVector<std::pair<Function *, Function *>, 4> starts;
+    for (Function &f : m)
+      if (!f.isDeclaration() && !f.isVarArg() && f.getCallingConv() == CallingConv::C &&
+          f.getReturnType()->isIntegerTy(32) && f.hasAddressTaken() &&
+          (f.arg_empty() || (f.arg_size() == 1 && f.getArg(0)->getType()->isPointerTy())))
+        starts.emplace_back(&f, nullptr);
+    // A pointer to none of them stays as it is: the walker, which starts only
+    // functions that return a pointer, then answers UNKNOWN.
+    for (User *u : make_early_inc_range(start->users())) {
+      auto *c = cast<CallInst>(u);
+      Value *given = c->getArgOperand(0), *chosen = given;
+      IRBuilder<> b(c);
+      for (auto &[f, copy] : starts) {
+        if (isa<Function>(given->stripPointerCasts()) && given->stripPointerCasts() != f)
+          continue;
+        if (!copy)
+          copy = pointerStart(*f);
+        chosen = b.CreateSelect(b.CreateICmpEQ(given, f), copy, chosen);
+      }
+      c->replaceAllUsesWith(chosen);
+      c->eraseFromParent();
+    }
+    start->eraseFromParent();
+  }
+  // The walker chooses how to encode a mutex by whether this one exists.
+  if (Function *f = m.getFunction("pthread_mutexattr_settype"); f && f->use_empty())
+    f->eraseFromParent();
+  return Error::success();
+}
+
+// A function the program defines under a library name does what its body
+// does. LLVM goes by the name alone, and would fold its calls or make new
+// ones: every function gets clang's -fno-builtin-<name> attribute, also in
+// the units that only declare it.
+static void keepOwnLibraryNames(Module &m) {
+  TargetLibraryInfoImpl library(m.getTargetTriple());
+  SmallVector<std::string, 4> own;
+  LibFunc known;
+  for (Function &f : m)
+    if (!f.isDeclaration() && library.getLibFunc(f.getName(), known))
+      own.push_back(("no-builtin-" + f.getName()).str());
+  for (Function &f : m)
+    if (!f.isDeclaration())
+      for (const std::string &name : own)
+        f.addFnAttr(name);
+}
+
+// A header promises things of the library's function: that malloc returns fresh
+// memory, that strlen writes none. The program's own definition of that name
+// inherits the promise and may not keep it, and LLVM would trust it: what a
+// body does is what it shows, and function-attrs infers that again. The IR
+// does not tell a header's attribute from the program's own (tempnam's from
+// that of a function my_alloc), so the promises go from every definition and
+// its calls. nonnull binds the caller and is checked; a body that returns
+// despite noreturn ends in an unreachable, checked too.
+static void dropBodyPromises(Module &m) {
+  AttributeMask fn, ret, param;
+  for (auto k : {Attribute::Memory, Attribute::WillReturn, Attribute::AllocSize,
+                 Attribute::AllocKind, Attribute::NoFree, Attribute::NoSync,
+                 Attribute::NoCallback, Attribute::Speculatable})
+    fn.addAttribute(k);
+  for (auto k : {Attribute::NoAlias, Attribute::Alignment})
+    ret.addAttribute(k);
+  for (auto k : {Attribute::Returned, Attribute::Captures, Attribute::ReadNone,
+                 Attribute::ReadOnly, Attribute::WriteOnly, Attribute::NoFree,
+                 Attribute::AllocAlign, Attribute::AllocatedPointer, Attribute::Initializes})
+    param.addAttribute(k);
+  // Clang writes alloc_align, when the alignment is no constant, as an assume
+  // of the call's result.
+  SmallSetVector<User *, 4> alignments;
+  auto drop = [&](auto &on, unsigned args) {
+    on.removeFnAttrs(fn);
+    on.removeRetAttrs(ret);
+    for (unsigned i = 0; i < args; ++i)
+      on.removeParamAttrs(i, param);
+  };
+  for (Function &f : m) {
+    if (f.isDeclaration())
+      continue;
+    drop(f, f.arg_size());
+    for (Instruction &i : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&i))
+        if (auto *callee = dyn_cast<Function>(c->getCalledOperand()->stripPointerCastsAndAliases());
+            callee && !callee->isDeclaration()) {
+          drop(*c, c->arg_size());
+          if (c->getType()->isPointerTy())
+            for (User *u : c->users())
+              if (isa<AssumeInst>(u))
+                alignments.insert(u);
+        }
+  }
+  for (User *u : alignments)
+    cast<Instruction>(u)->eraseFromParent();
+}
+
 Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringRef models,
                                        StringRef entry, bool divByZeroCheck, bool countZeroCheck,
                                        bool floatCastOverflowCheck, bool alignmentCheck,
@@ -9186,6 +9377,9 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   auto module = std::move(*parsed);
   if (inputHasOverflowChecks)
     *inputHasOverflowChecks = hasOverflowChecks(*module);
+  if (Error e = mapC11Threads(*module, models))
+    return std::move(e);
+  keepOwnLibraryNames(*module);
   modelSignals(*module, entry);
   sourceNonnull(*module, derefCheck);
   if (compiledByClang(*module))
@@ -9248,7 +9442,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       StructType *fallback = nullptr;
       uint64_t size = 0, align = 0;
     } mutexLayout, condLayout;
-    // A pure unsupported operation (e.g. an unused pthread_self or relaxed
+    // A pure unsupported operation (e.g. an unused pthread_getcpuclockid or relaxed
     // atomic load) can disappear in InstCombine. Retain its execution point
     // before optimization, so removing its result cannot turn UNKNOWN to TRUE.
     for (Function &f : *module) {
@@ -9325,7 +9519,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             DebugInfoFinder finder;
             finder.processModule(*module);
             for (DIType *dt : finder.types()) {
-              if (dt->getName() != expected) continue;
+              if (dt->getName() != expected && dt->getName() != c11SyncName(expected)) continue;
               while (auto *derived = dyn_cast_or_null<DIDerivedType>(dt)) dt = derived->getBaseType();
               if (!dt || !dt->getSizeInBits() || dt->getSizeInBits() % 8) continue;
               uint64_t bytes = dt->getSizeInBits() / 8;
@@ -9400,7 +9594,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
             name.starts_with("llvm.mem") ||
             (callee && hasLibrarySemantics(*callee) && name.starts_with("pthread_") &&
              !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
-                                      "pthread_attr_init", "pthread_attr_destroy",
+                                      "pthread_self", "pthread_attr_init", "pthread_attr_destroy",
                                       "pthread_attr_setdetachstate", "pthread_attr_setscope",
                                       "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
                                       "pthread_attr_setstacksize",
@@ -9450,6 +9644,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (hasMustProgress(*module))
     return createStringError(inconvertibleErrorCode(),
                              path + " carries mustprogress; compile with -fno-finite-loops");
+  dropBodyPromises(*module);
 
   for (Function &f : *module)
     f.removeFnAttr("vereda.diagnostic");
