@@ -4063,8 +4063,10 @@ public:
     SmallVector<std::pair<Term, bool>> globals;
     if (!threadMemoryAdmission.empty())
       for (const GlobalVariable &g : threadMain->getParent()->globals())
-        if (g.hasInitializer() && !g.isExternallyInitialized() && !g.isThreadLocal() &&
-            (reads || !g.isConstant()) && !mutexType(g.getValueType()))
+        // A constant without an initializer has one unknown value in a run.
+        if ((g.hasInitializer() ? !g.isExternallyInitialized()
+                                : g.isConstant() && g.getValueType()->isSized()) &&
+            !g.isThreadLocal() && (reads || !g.isConstant()) && !mutexType(g.getValueType()))
           globals.emplace_back(mem.global(&g), g.isConstant());
     auto ownerId = [&](const auto &entry) { return mem.object(entry.pointer); };
     auto globalIndex = index(globals, [&](auto entry) { return mem.object(entry.first); });
