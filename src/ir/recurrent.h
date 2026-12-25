@@ -3,6 +3,7 @@
 #include "ir/callee.h"
 #include <cstdint>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Function.h>
@@ -174,6 +175,26 @@ inline bool recurrentIntegerObject(llvm::Type *ty) {
   auto *array = llvm::dyn_cast<llvm::ArrayType>(ty);
   return array && recurrentIntegerObject(array->getElementType());
 }
+// As above, or a struct of such objects.
+inline bool recurrentRecord(llvm::Type *ty) {
+  if (auto *array = llvm::dyn_cast<llvm::ArrayType>(ty))
+    return recurrentRecord(array->getElementType());
+  auto *record = llvm::dyn_cast<llvm::StructType>(ty);
+  return record ? llvm::all_of(record->elements(), recurrentRecord) : ty->isIntegerTy();
+}
+// Whether a scalar local is only read, written and marked by name, so that
+// promotion can replace it by the values it holds.
+inline bool recurrentSlot(const llvm::AllocaInst &a) {
+  llvm::Type *type = a.getAllocatedType();
+  return (type->isIntegerTy() || type->isPointerTy()) && !a.isArrayAllocation() &&
+         llvm::all_of(a.users(), [&](const llvm::User *u) {
+           if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(u))
+             return ld->getType() == type;
+           if (auto *st = llvm::dyn_cast<llvm::StoreInst>(u))
+             return st->getPointerOperand() == &a && st->getValueOperand()->getType() == type;
+           return llvm::isa<llvm::LifetimeIntrinsic>(u);
+         });
+}
 inline bool recurrentInitialiser(const llvm::Constant *c) {
   if (llvm::isa<llvm::ConstantInt, llvm::ConstantAggregateZero,
                 llvm::ConstantDataSequential>(c))
@@ -235,8 +256,16 @@ using RecurrentMemory =
 
 // Both the original input and the prepared program must have a complete
 // access plan. Callers have already ruled out recursion and unknown effects.
+// With places, a local may also be a struct, or an integer whose address is
+// taken; its contents are judged in memory.
 bool recurrentMemory(llvm::Function &entry, const llvm::DenseMap<llvm::Function *, bool> &functions,
-                     bool prepared, RecurrentMemory &plan);
+                     bool prepared, RecurrentMemory &plan, bool places = false);
+// The values of an admitted program that can decide where a run goes: what a
+// branch or an assumption tests, where a store writes, and all they come from.
+// Every other operation is total, so nothing else can end a cycle.
+llvm::DenseSet<const llvm::Value *>
+recurrentDeciding(const llvm::DenseMap<llvm::Function *, bool> &functions,
+                  const RecurrentMemory &plan);
 // Prints the refusal once per stage ("input" or "prepared program").
 void reportRecurrentRefusal(llvm::StringRef stage);
 bool recurrentAllocation(const llvm::CallInst &c);

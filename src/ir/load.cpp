@@ -5514,6 +5514,29 @@ static bool checkedProgress(Loop &loop, DominatorTree &dt) {
   return false;
 }
 
+// Prepares the functions the audit admitted with their locals in memory. No
+// access is outside a lifetime and no read finds a value from an earlier one,
+// so a pass has no use for the markers but to take the value nondetLocals
+// gives a local for undefined. A function called from one place then becomes
+// part of its caller, which adds no code; the passes can promote more of its
+// caller's locals, and drop those that nothing depends on.
+static void joinJudgedFunctions(Module &m, const DenseMap<Function *, bool> &audited) {
+  for (auto [f, admitted] : audited)
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (isa<LifetimeIntrinsic>(i))
+        i.eraseFromParent();
+  for (Function &f : make_early_inc_range(m))
+    if (auto *call = audited.contains(&f) && f.hasOneUse() ? dyn_cast<CallInst>(*f.user_begin())
+                                                           : nullptr;
+        call && calledFunction(*call) == &f) {
+      call->setAttributes({}); // promises the audit accepts, not for the body's calls
+      InlineFunctionInfo info;
+      if (InlineFunction(*call, info, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr,
+                         /*InsertLifetime=*/false).isSuccess())
+        f.eraseFromParent(); // its own calls are now the caller's
+    }
+}
+
 static bool checkedCycleCandidate(Module &m) {
   for (Function &f : m) {
     if (!f.hasFnAttribute("vereda.recurrent.registers"))
@@ -5534,7 +5557,8 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
   if (!c.arg_size() || c.hasOperandBundles())
     return false;
   auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
-  if (!a || !a->getAllocatedType()->isArrayTy())
+  if (!a || (!a->getAllocatedType()->isArrayTy() &&
+             !(prepared && a->getAllocatedType()->isStructTy())))
     return false;
   if (c.isLifetimeStartOrEnd())
     return true;
@@ -5594,7 +5618,7 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
 // pass may delete it.
 static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
                                    const Instruction *&site, const CallInst *&nestedAllocation,
-                                   bool checkedArithmetic = false) {
+                                   bool checkedArithmetic = false, bool places = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
     return it->second || recurrentRefuse("recursion");
@@ -5664,6 +5688,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         return recurrentRefuse("runtime-sized stack array", &inst);
       if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
         break;
+      if (places && a.getParent() == &f.getEntryBlock() && !recurrentSlot(a))
+        break; // Checked in memory by recurrentMemory.
       if (a.getParent() != &f.getEntryBlock() || !count->isOne() ||
           (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
         return recurrentRefuse("local of a struct, float or other type", &inst);
@@ -5730,7 +5756,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
                   .removeAttributes(c.getContext(), plain)
                   .hasAttributes())
             return recurrentRefuse("call type or attributes", &inst);
-        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic))
+        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic,
+                                    places))
           return false;
         break;
       }
@@ -9675,12 +9702,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       RecurrentMemory plan;
       const Instruction *site = nullptr;
       const CallInst *nestedAllocation = nullptr;
-      auto admit = [&](bool checked) {
+      auto admit = [&](bool checked, bool places = false) {
+        const Instruction *first = site;
         audited.clear();
         nestedAllocation = nullptr;
-        bool registers = recurrentRegisterInput(*f, audited, site, nestedAllocation, checked);
-        if (registers && recurrentMemory(*f, audited, false, plan))
+        bool registers =
+            recurrentRegisterInput(*f, audited, site, nestedAllocation, checked, places);
+        if (registers && recurrentMemory(*f, audited, false, plan, places))
           return true;
+        if (places) {
+          site = first; // for the search on a restricted path
+          reportRecurrentRefusal("input with locals in memory");
+          return false;
+        }
         if (endOverflows || (checked && nestedAllocation)) {
           auto &os = util::info() << "Recurrent " << (registers ? "memory" : "register")
                                   << " audit refused";
@@ -9701,11 +9735,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           reportRecurrentRefusal("input");
         return false;
       };
-      if (admit(false)) {
+      // Locals judged in memory are admitted to the lasso search's own copy
+      // only, so the program every other part sees does not change.
+      bool places = false;
+      if (admit(false) || (places = endOverflows && admit(false, true))) {
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
-      } else if (!endOverflows && admit(true))
+        if (places)
+          joinJudgedFunctions(*module, audited);
+      } else if (!endOverflows && (admit(true) || admit(true, true)))
         f->addFnAttr("vereda.recurrent.checked");
       else if (!endOverflows && !runtimeMain) {
         // The same program may need the original path restriction,

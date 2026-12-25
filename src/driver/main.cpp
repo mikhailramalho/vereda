@@ -738,7 +738,8 @@ static LassoResult checkedLasso(Function &fn, unsigned bound,
   for (size_t i = 0; i < state->checks.size(); ++i) {
     const auto &c = state->checks[i];
     open |= c.isUnwinding() && !state->terms.isFalse(c.violated);
-    if (c.property == vereda::checks::Property::NonTermination) {
+    if (c.property == vereda::checks::Property::NonTermination &&
+        !state->terms.isFalse(c.violated)) {
       claims.push_back(c);
       indices.push_back(i);
     }
