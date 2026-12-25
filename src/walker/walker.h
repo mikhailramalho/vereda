@@ -147,15 +147,12 @@ struct InputProbe {
     bool consumed = false;
     enum { Unchecked, Prefix, Complete } coverage = Unchecked;
   };
-  struct Model {
-    llvm::ArrayRef<llvm::APInt> bits;
-  };
   struct Proposal {
     const llvm::APFloat &value;
     const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *sites = nullptr;
     bool used = false;
   };
-  std::variant<Closure, Leak, Model, Proposal> policy;
+  std::variant<Closure, Leak, Proposal> policy;
 
   // Return null for an unrestricted input. Reject a divergent exact replay.
   llvm::Constant *next(llvm::CallBase &call);
@@ -253,7 +250,6 @@ struct Options {
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
   InputProbe *inputProbe = nullptr;
-  bool traceFloatInputs = false; // Replay an abstract model even without a witness request.
   CleanupInputs *cleanupInputs = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.

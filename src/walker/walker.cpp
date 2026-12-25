@@ -78,15 +78,6 @@ Constant *InputProbe::next(CallBase &call) {
     return leak->input.second;
   }
   auto *type = call.getType();
-  if (auto *model = std::get_if<Model>(&policy)) {
-    auto &bits = model->bits;
-    if (bits.empty() || !type->isFloatingPointTy() ||
-        bits.front().getBitWidth() != type->getPrimitiveSizeInBits())
-      throw Unsupported("floating replay left its proposed path");
-    APFloat value(type->getFltSemantics(), bits.front());
-    bits = bits.drop_front();
-    return ConstantFP::get(call.getContext(), value);
-  }
   if (type->isIntegerTy())
     return ConstantInt::get(type, 0);
   if (!type->isFloatingPointTy())
@@ -15185,10 +15176,8 @@ private:
       // for a call whose result type differs from it. One declared without
       // a prototype, as in many SV-COMP tasks, is variadic and called
       // without the "...", but returns the same type.
-      bool floating = c.getType()->isFloatingPointTy();
-      if (!opts.induction && (opts.witness || (floating && opts.traceFloatInputs)) &&
-          c.getType() == callee->getReturnType())
-        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v, false, 0, nullptr, {}, floating);
+      if (!opts.induction && opts.witness && c.getType() == callee->getReturnType())
+        trace.add(Step::Call, guard, nondet.locId, nondet.textId, v);
       return guard;
     }
     if (name == "__VERIFIER_assume") {
@@ -18639,7 +18628,7 @@ private:
     auto [it, inserted] = nondetSites.try_emplace(&c);
     if (inserted) {
       it->second.tag = name.str() + "@" + ir::location(c).str();
-      if (opts.witness || (opts.traceFloatInputs && c.getType()->isFloatingPointTy())) {
+      if (opts.witness) {
         it->second.locId = internLoc(c);
         it->second.textId = trace.internText(name);
       }
