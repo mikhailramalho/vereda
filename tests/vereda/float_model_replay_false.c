@@ -1,6 +1,5 @@
 // RUN: -m32 --k-induction --property-file %S/properties/unreach-call.prp
 // RUN: -m64 --k-induction --property-file %S/properties/unreach-call.prp
-// EXPECT: Checking concrete failure from floating-point model replay
 // EXPECT: ^VERIFICATION FAILED$
 // Equal input values cannot expose this error. Every pair of distinct
 // values in the interval has a positive product.

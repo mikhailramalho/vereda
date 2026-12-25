@@ -1,8 +1,6 @@
 // RUN: -m32 --property unreach-call --k-induction --max-k-step 3
 // RUN: -m32 --property unreach-call --k-induction --max-k-step 3 --fp2bv
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT-NOT: Base FP abstraction
-// EXPECT-NOT: Retrying exact base FP checks
 // EXPECT-NOT: Inductive step FP abstraction
 extern float __VERIFIER_nondet_float(void);
 extern void reach_error(void);

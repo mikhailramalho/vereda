@@ -510,6 +510,8 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
   Term layout = t.land(t.lor(reused, room), fits);
   if (reuseStack && o.kind == Kind::Stack)
     layout = t.land(layout, t.ugt(b, t.bv(FirstPage, ptrBits)));
+  else if (o.reused)
+    layout = t.land(layout, t.ugt(b, t.bv(0, ptrBits)));
   if (o.align > 1)
     layout = t.land(layout, alignedAddress(t, b, o.align));
   t.addLayout(t.implies(o.exists, layout));
@@ -846,8 +848,10 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   if (kind == Kind::Heap)
     firstHeap = std::min<size_t>(firstHeap, id);
   Term obj = t.bv(id, ObjBits);
-  // Allocators may round requests up. The requested size of the old
-  // object does not bound what can be allocated at a vacant start.
+  // An allocator may split a freed block, join it with its neighbours or
+  // round requests up, so neither its start nor its size bounds what can
+  // follow. Once this path has freed a block, a new one may go anywhere that
+  // misses the live objects, which place checks pair by pair.
   bool reuse = reuseFreed && kind == Kind::Heap && !t.isFalse(exists) && !scheduledReuse;
   if (reuse && !freed)
     throw Unsupported("address-reusing allocation without a lifetime state");
@@ -858,15 +862,13 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
   bool stackReuse = reuseStack && !freshStack && kind == Kind::Stack && freed && !t.isFalse(exists);
   Term reused = scheduledReuse ? scheduledReuse : t.boolean(stackReuse);
   if (scheduledReuse || reuse) {
-    // Heap reuse updates the physical-start ledger immediately. Stack
-    // placement can wait for an address observation using its snapshot.
+    // Heap placement reads the lifetimes as they are now. Stack placement
+    // can wait for an address observation using its snapshot.
     t.publishLayout();
     defer = false;
   }
-  if (reuse) {
-    reused = t.land(t.select(freed->freedStarts, b),
-                    t.eq(t.select(freed->heapLive, b), t.bv(0, ObjBits)));
-  }
+  if (reuse)
+    reused = freed->heapFreed;
   if (!t.isFalse(reused))
     reusedObjects.push_back(id);
   if (defer && (!allBaseRows || !exposed)) {
@@ -902,11 +904,6 @@ Term Memory::allocate(Term size, uint64_t align, Term exists, bool exposed, Kind
     pinBase(id);
   if (allSizeRows)
     pinSize(id);
-  if (reuse) {
-    Term old = t.select(freed->heapLive, b);
-    freed->heapLive = t.store(freed->heapLive, b,
-        t.ite(exists, t.add(old, t.bv(1, ObjBits)), old));
-  }
   return ptr(obj, t.bv(0, ptrBits));
 }
 
@@ -1088,7 +1085,25 @@ Term Memory::integerAddress(Term p) {
   return address(p);
 }
 
+Term Memory::settlePointerAddress(Term p) {
+  auto it = pointerAddresses.find(p.id());
+  if (it == pointerAddresses.end())
+    return {};
+  Term address = it->second.address;
+  if (!address)
+    pointerAddresses.erase(it);
+  return address;
+}
+
 Term Memory::address(Term p) {
+  if (auto it = pointerAddresses.find(p.id()); it != pointerAddresses.end()) {
+    auto &named = it->second;
+    if (!named.address) {
+      named.address = t.symbol(named.name, s.mkBVSort(ptrBits));
+      addressedPointers[named.address.id()] = p;
+    }
+    return named.address;
+  }
   if (auto it = decodedAddresses.find(p.id()); it != decodedAddresses.end()) {
     // Keep row publication and lazy-layout effects of observing this base.
     base(object(p));
@@ -1696,7 +1711,13 @@ Term Memory::fromAddress(Term root, unsigned &budget,
     Term tmpA, tmpB, tmpC;
     bool mayCancelBase = t.constant(a) || t.isAdd(a, tmpA, tmpB) || t.isSub(a, tmpA, tmpB) ||
                          t.choice(a, tmpC, tmpA, tmpB);
+    // Only a heap object can start below the first page (see place()), and an
+    // object that exists does not wrap, so no other one holds such an address:
+    // a small integer kept in a pointer, say a thread's result.
+    bool low = t.isTrue(t.ult(a, t.bv(FirstPage, ptrBits)));
     for (uint64_t id : ArrayRef(exposedObjects).drop_front()) {
+      if (low && objects[id].kind != Kind::Heap)
+        continue;
       if (objects[id].observed && !t.isFalse(objects[id].exists))
         ++observedCount;
       ensureLayout(id);
@@ -1873,8 +1894,7 @@ State Memory::initial(bool environment) {
     st.init = t.constArray(index, t.boolean(true));
   st.dead = t.constArray(s.mkBVSort(ObjBits), t.boolean(false));
   st.trackedDead = st.dead;
-  st.freedStarts = t.constArray(s.mkBVSort(ptrBits), t.boolean(false));
-  st.heapLive = t.constArray(s.mkBVSort(ptrBits), t.bv(0, ObjBits));
+  st.heapFreed = t.boolean(false);
   return st;
 }
 
@@ -2651,6 +2671,29 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
   auto live = [&](uint64_t o) {
     return t.land(objects[o].exists, t.lnot(deadAt(st, o)));
   };
+  // A pointer to a block of no bytes still refers to it.
+  auto inside = [&](Term off, uint64_t x) {
+    return t.lor(t.eq(off, t.bv(0, ptrBits)), t.ult(off, objects[x].size));
+  };
+  // Whether address a lies in x where x exists. Unless the difference
+  // folds, with the comparisons of fromAddress(), which need no subtraction
+  // and share the end of x with its layout.
+  auto covers = [&](const Term &a, uint64_t x) {
+    const Object &o = objects[x];
+    Term b = base(t.bv(x, ObjBits)), in = inside(t.sub(a, b), x);
+    const APInt *size = t.constant(o.size);
+    if (t.isTrue(in) || t.isFalse(in) || !size || size->isZero())
+      return in;
+    unsigned low = isPowerOf2_64(o.align) ? Log2_64(o.align) : 0;
+    if (low && low < ptrBits && size->ule(o.align)) {
+      Term block = t.eq(t.extract(a, ptrBits - 1, low), t.extract(b, ptrBits - 1, low));
+      return *size == o.align
+                 ? block
+                 : t.land(block, t.ult(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
+    }
+    // The end of a block does not wrap, except where it may reuse another.
+    return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
+  };
   SmallVector<std::pair<uint64_t, Term>, 4> missed; // edges that may not be there
   llvm::DenseMap<uint64_t, llvm::DenseMap<uint64_t, Term>> to;
   try {
@@ -2667,29 +2710,6 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     // Its local memo bypasses even certificate validation for repeated bytes.
     llvm::DenseMap<const void *, Term> addresses;
     llvm::SaveAndRestore addressScope(slotAddresses, &addresses);
-    // A pointer to a block of no bytes still refers to it.
-    auto inside = [&](Term off, uint64_t x) {
-      return t.lor(t.eq(off, t.bv(0, ptrBits)), t.ult(off, objects[x].size));
-    };
-    // Whether address a lies in x where x exists. Unless the difference
-    // folds, with the comparisons of fromAddress(), which need no subtraction
-    // and share the end of x with its layout.
-    auto covers = [&](const Term &a, uint64_t x) {
-      const Object &o = objects[x];
-      Term b = base(t.bv(x, ObjBits)), in = inside(t.sub(a, b), x);
-      const APInt *size = t.constant(o.size);
-      if (t.isTrue(in) || t.isFalse(in) || !size || size->isZero())
-        return in;
-      unsigned low = isPowerOf2_64(o.align) ? Log2_64(o.align) : 0;
-      if (low && low < ptrBits && size->ule(o.align)) {
-        Term block = t.eq(t.extract(a, ptrBits - 1, low), t.extract(b, ptrBits - 1, low));
-        return *size == o.align
-                   ? block
-                   : t.land(block, t.ult(t.extract(a, low - 1, 0), t.bv(size->getZExtValue(), low)));
-      }
-      // The end of a block does not wrap, except where it may reuse another.
-      return reuseFreed ? in : t.land(t.ule(b, a), t.ult(a, t.add(b, o.size)));
-    };
     // The same for a 64-bit word where one of the top two bytes, at least,
     // comes from no address. User addresses have zeros there, but the layout
     // may put x higher: such a zero stands for the byte x has.
@@ -2710,6 +2730,27 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         same = t.land(same, written(bytes[i]) ? t.lor(is, t.eq(byte, t.bv(0, 8))) : is);
       }
       return same;
+    };
+    // Whether the address a word's bytes form lies in a block, given where
+    // some byte came from it.
+    auto holds = [&](ArrayRef<State::Cell> bytes) {
+      Term bits, one = bytes.front().prov;
+      for (const auto &byte : bytes)
+        bits = bits ? t.concat(byte.data, bits) : byte.data;
+      // One whole pointer, at an offset known without the bases of its
+      // possible targets, points into the block it was made from.
+      const APInt *within = nullptr;
+      if (!mayBe(one, AddressProvenance) &&
+          llvm::all_of(bytes, [&](const auto &byte) { return byte.prov == one; }))
+        within = t.constant(base(one) == bits || matchingBases(one, bits)
+                                ? t.bv(0, ptrBits)
+                                : t.sub(bits, base(one)));
+      bool low = !within && bytes.size() == 8 && (written(bytes[6]) || written(bytes[7]));
+      return [&, bytes, bits, within, low](uint64_t x, const Term &from) {
+        return within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
+               : low  ? coversLow(bits, x, bytes)
+                      : covers(bits, x);
+      };
     };
     for (uint64_t o = 1; o < objects.size(); ++o) {
       if (objects[o].kind == Kind::Stack && !stackActive.contains(o))
@@ -2763,13 +2804,19 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           return;
         llvm::DenseMap<const void *, Term> heapSelectors;
         llvm::SaveAndRestore selectorScope(slotHeapSelectors, &heapSelectors);
-        Term p = load(snapshot, ptr(t.bv(o, ObjBits), t.bv(off, ptrBits)),
-                      PointerType::get(obj.rootType->getContext(), 0));
+        Term slot = ptr(t.bv(o, ObjBits), t.bv(off, ptrBits));
+        Term p = load(snapshot, slot, PointerType::get(obj.rootType->getContext(), 0));
+        SmallVector<State::Cell, 8> bytes;
+        for (uint64_t i = 0; i < n; ++i)
+          bytes.push_back(readByte(snapshot, bytePtr(slot, i)));
+        auto in = holds(bytes);
         for (uint64_t x : candidates(p, true))
           // Only heap targets are consumed below; do not expand selectors
           // for static and stack targets that would immediately be discarded.
           if (x && x < objects.size() && objects[x].kind == Kind::Heap) {
             Term cond = into(p, x, true, &heapSelectors);
+            if (ends)
+              cond = t.land(cond, in(x, cond));
             auto [it, inserted] = edges.try_emplace(x, cond);
             if (!inserted)
               it->second = t.lor(it->second, cond);
@@ -2832,18 +2879,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
         ArrayRef<uint64_t> possible = unknown ? ArrayRef<uint64_t>(targets) : ids.getArrayRef();
         if (possible.empty())
           return;
-        Term bits, one = bytes.front().prov;
-        for (const auto &byte : bytes)
-          bits = bits ? t.concat(byte.data, bits) : byte.data;
-        // One whole pointer, at an offset known without the bases of its
-        // possible targets, points into the block it was made from.
-        const APInt *within = nullptr;
-        if (!mayBe(one, AddressProvenance) &&
-            llvm::all_of(bytes, [&](const auto &byte) { return byte.prov == one; }))
-          within = t.constant(base(one) == bits || matchingBases(one, bits)
-                                  ? t.bv(0, ptrBits)
-                                  : t.sub(bits, base(one)));
-        bool low = !within && n == 8 && (written(bytes[6]) || written(bytes[7]));
+        auto in = holds(bytes);
         for (uint64_t x : possible) {
           Term id = t.bv(x, ObjBits), from = t.boolean(false);
           for (const auto &byte : bytes) {
@@ -2853,10 +2889,7 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
           }
           if (t.isFalse(from))
             continue;
-          Term in = within ? t.land(from, inside(t.bv(within->getZExtValue(), ptrBits), x))
-                    : low  ? coversLow(bits, x, bytes)
-                           : covers(bits, x);
-          Term cond = t.land(fits, in);
+          Term cond = t.land(fits, in(x, from));
           if (t.isFalse(cond))
             continue;
           auto [it, inserted] = edges.try_emplace(x, cond);
@@ -2942,9 +2975,15 @@ bool Memory::trackLeaks(LeakGraph &graph, Term guard, const State &st,
     if (llvm::none_of(xs, heap))
       continue;
     r = captured(r);
+    // Before the end, a pointer moved out of its block can still move back.
+    auto refers = [&](uint64_t x) {
+      return !ends                    ? t.boolean(true)
+             : t.constant(offset(r)) ? inside(offset(r), x)
+                                      : covers(address(r), x);
+    };
     for (uint64_t x : candidates(r))
       if (heap(x))
-        root(x, t.eq(object(r), t.bv(x, ObjBits)));
+        root(x, t.land(t.eq(object(r), t.bv(x, ObjBits)), refers(x)));
   }
   for (const auto &[x, where] : missed) {
     Term root = rooted.lookup(x);
@@ -3137,24 +3176,13 @@ void Memory::setLive(State &st, Term p, bool live, bool stackLifetime) {
         expiredExposedStack |= objects[id].exposed;
       }
     }
-    if (!reuseFreed || objects[id].kind != Kind::Heap)
+    if (live || !reuseFreed || objects[id].kind != Kind::Heap)
       continue;
     Term chosen = t.eq(obj, t.bv(id, ObjBits));
     if (t.isFalse(chosen))
       continue;
-    ensureLayout(id);
-    Term base = objects[id].base;
-    Term count = t.select(st.heapLive, base);
-    Term transition = t.land(chosen, t.land(objects[id].exists,
-        t.eq(deadAt(st, id), t.boolean(live))));
-    Term updated = live ? t.add(count, t.bv(1, ObjBits))
-                        : t.sub(count, t.bv(1, ObjBits));
-    st.heapLive = t.store(st.heapLive, base, t.ite(transition, updated, count));
-    if (live)
-      continue;
     markPossiblyFreed(id);
-    Term old = t.select(st.freedStarts, base);
-    st.freedStarts = t.store(st.freedStarts, base, t.lor(transition, old));
+    st.heapFreed = t.lor(st.heapFreed, t.land(chosen, objects[id].exists));
   }
   st.deadThrough = through;
   bool tracked = st.trackedDead == st.dead && (live || !read);
@@ -4736,8 +4764,7 @@ State Memory::ite(Term c, const State &a0, const State &b0) {
     r.dead = t.ite(c, a.dead, b.dead);
     if (a.trackedDead == a.dead && b.trackedDead == b.dead)
       r.trackedDead = r.dead;
-    r.freedStarts = t.ite(c, a.freedStarts, b.freedStarts);
-    r.heapLive = t.ite(c, a.heapLive, b.heapLive);
+    r.heapFreed = t.ite(c, a.heapFreed, b.heapFreed);
     r.deadThrough = std::max(a.deadThrough, b.deadThrough);
     if (trim)
       trimKnown(r);
@@ -4828,7 +4855,7 @@ State Memory::merge(llvm::ArrayRef<std::pair<Term, const State *>> arms) {
     if (s.scForwardable != base.scForwardable ||
         s.data != base.data || s.prov != base.prov || s.dead != base.dead ||
         s.deadThrough != base.deadThrough ||
-        s.freedStarts != base.freedStarts || s.heapLive != base.heapLive ||
+        s.heapFreed != base.heapFreed ||
         !s.separate.same(base.separate))
       return fallbackPairwise();
   }
@@ -5344,9 +5371,14 @@ Term Memory::load(State &st, Term p, Type *ty) {
       Term conv = t.isFalse(isInt) ? Term() : convertAddress(a);
       Term r = conv;
       if (!t.isTrue(isInt)) {
-        Term b = base(obj);
-        Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
-        r = ptr(obj, off);
+        if (auto it = addressedPointers.find(bits.id());
+            it != addressedPointers.end() && object(it->second) == obj) {
+          r = it->second;
+        } else {
+          Term b = base(obj);
+          Term off = b == bits || matchingBases(obj, bits) ? t.bv(0, ptrBits) : t.sub(bits, b);
+          r = ptr(obj, off);
+        }
         if (conv) {
           Term typed = r;
           r = t.ite(isInt, conv, typed);
@@ -6241,12 +6273,8 @@ bool Memory::havocHeader(State &st, ArrayRef<Term> roots, bool unknown,
       st.dead = t.store(st.dead, t.bv(id, ObjBits), dead);
       objects[id].everDead = true;
     }
-    if (reuseFreed) {
-      st.freedStarts = t.symbol("history.freed#" + std::to_string(fresh++),
-                                s.mkArraySort(s.mkBVSort(ptrBits), s.mkBoolSort()));
-      st.heapLive = t.symbol("history.live#" + std::to_string(fresh++),
-                             s.mkArraySort(s.mkBVSort(ptrBits), s.mkBVSort(ObjBits)));
-    }
+    if (reuseFreed)
+      st.heapFreed = t.symbol("history.freed#" + std::to_string(fresh++), s.mkBoolSort());
   }
   // A full-width store of a fixed address or null updates data and
   // provenance together. Independent choices retain the entry bytes
