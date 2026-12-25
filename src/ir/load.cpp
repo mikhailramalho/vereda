@@ -7189,6 +7189,12 @@ static void normalizeRecursiveReturns(Function &f) {
       calls.push_back(c);
   bool changed = false;
   for (CallInst *call : calls) {
+    // Holding the result as a leak root would keep the call from the tail.
+    for (User *u : make_early_inc_range(call->users()))
+      if (auto *hold = dyn_cast<CallInst>(u);
+          hold && hold->getCalledFunction() &&
+          hold->getCalledFunction()->getName() == "__vereda_hold_root")
+        hold->eraseFromParent();
     auto *branch = dyn_cast_or_null<UncondBrInst>(call->getNextNode());
     if (!branch)
       continue;
@@ -7245,10 +7251,30 @@ static void normalizeRecursiveReturns(Function &f) {
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
 // their identities. Failed probes leave the original body untouched.
-// The leak check needs the variables of every waiting call, which one frame
-// for all calls loses: with memtrack, only a function whose frame holds no
-// pointer changes.
-static void eliminateTailRecursion(Module &m, bool memtrack) {
+// One frame for all calls loses the variables of the waiting ones, which the
+// leak check reads as roots, so with memtrack a function changes only where
+// no root can be missed. A tail call's frame does nothing more once the call
+// returns: what it alone held is lost then in either form. Its variables
+// matter only to a leak check that runs while it waits, where the program
+// ends or another function returns. A function that calls only itself and
+// what the walker answers without a body has none, unless another thread
+// runs. Any other function changes only if its frame holds no pointer.
+static void eliminateTailRecursion(Module &m, bool memtrack, const StringSet<> &modelled) {
+  bool threads = needsThreadModel(m);
+  auto checksWhileWaiting = [&](Function &f) {
+    return threads || any_of(instructions(f), [&](Instruction &i) {
+      auto *call = dyn_cast<CallBase>(&i);
+      if (!call)
+        return false;
+      Function *callee = calledFunction(*call);
+      if (!callee)
+        return true;
+      StringRef name = callee->getName();
+      return callee != &f && !callee->isIntrinsic() &&
+             (!callee->isDeclaration() || modelled.contains(name) ||
+              !(name.starts_with("__vereda_") || name.starts_with("__VERIFIER_nondet_")));
+    });
+  };
   auto holdsPointer = [](const Value &v) {
     return v.getType()->isPtrOrPtrVectorTy() || v.getType()->isAggregateType();
   };
@@ -7264,7 +7290,8 @@ static void eliminateTailRecursion(Module &m, bool memtrack) {
   SmallVector<Function *, 16> candidates;
   for (Function &f : m)
     if (!f.isDeclaration() && recursive(f) &&
-        !(memtrack && (any_of(f.args(), holdsPointer) || any_of(instructions(f), holdsPointer))))
+        !(memtrack && (any_of(f.args(), holdsPointer) || any_of(instructions(f), holdsPointer)) &&
+          checksWhileWaiting(f)))
       candidates.push_back(&f);
   for (Function *f : candidates) {
     ValueToValueMapTy values;
@@ -9665,7 +9692,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         ConstantFoldTerminator(&bb, true);
       removeUnreachableBlocks(f);
     }
-  eliminateTailRecursion(*module, memtrack);
+  eliminateTailRecursion(*module, memtrack, modelledNames);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   for (Function &f : *module)

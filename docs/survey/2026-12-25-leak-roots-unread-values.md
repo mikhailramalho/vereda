@@ -21,10 +21,27 @@ after the last combining pass. The calls are gone before the walk. A named
 local that SROA leaves in memory stays there, held by the same no-op call as a
 local array.
 
-Tail-call elimination now skips a function whose frame holds a pointer. Leaving
-the pass out for every function lost two proofs of 24 recursive tasks
-(LeeJonesBen-Amram-POPL2001-Ex1 and Ex6, integers only), and this rule keeps
-them.
+A waiting tail call does nothing more once the inner call returns, so what it
+alone held is lost at that point in either form. Its variables matter only to a
+leak check that runs while it waits: where the program ends, or where another
+function returns. Tail-call elimination therefore still merges the frames of a
+function that calls only itself and what the walker answers without a body
+(intrinsics, `__VERIFIER_nondet_*`, checks), unless the program starts threads.
+Any other function keeps its frames when they hold a pointer. An unknown call
+counts as one that runs a check, so the rule errs by keeping frames, which costs
+proofs, not verdicts: a kept frame is what the program has. A call result held
+as a leak root would keep the recursive call from the tail, so that hold goes
+before the pass.
+
+Keeping the frames of every function with a pointer in them lost the 64-bit
+k-induction proofs of rec_strlen-alloca-1, selectionSort_recursive and
+insertionSort_recursive, which the 24 recursive tasks compared at first did not
+include. With this rule all three are proved in main's time.
+
+A finer rule would ask whether a pointer in the frame can hold a heap block. The
+points-to analysis answers that, but it belongs to a later stage than this pass.
+Merging because the block is also passed on is not enough: the last call can
+clear its parameter while a waiting call still holds the block.
 
 With the copies kept, each part of a struct that SROA split can be tracked as
 its own variable (#930). A record without a value, or one that overlaps
@@ -47,8 +64,17 @@ programs LeakSanitizer kept a block that only the temporary of a returned
 struct still pointed to. With that temporary written out of the source it
 reports them all, as Vereda does.
 
+On 600 more programs, each with one tail-recursive function that passes, stores
+and drops pointers, main reported 31 false leaks and missed one; now none
+differs from LeakSanitizer.
+
+Of 328 memory and termination tasks with a recursive function, nine keep
+recursion that main merges: 20020406-1, six rec_malloc_ex tasks, tree_max and
+tree_max_incorrect. Seven keep main's verdict at both widths; the other two run
+out of 60 s in both builds.
+
 No verdict changed on 32 valid-memsafety and 8 valid-memcleanup tasks, 60 s
-each, nor on 24 recursive tasks. Of 20 formulas dumped at bound 4, 16 kept
-their size and the largest change was 2.8 %.
+each. Of 20 formulas dumped at bound 4, 16 kept their size and the largest
+change was 2.8 %.
 
 Follow-up issues: none
