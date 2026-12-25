@@ -8959,6 +8959,15 @@ private:
           limit = std::max(limit, n->getAPInt().getLimitedValue());
       }
       if (limit) {
+        if (!selected && !checkingInduction && !innerInvocation(l) &&
+            opts.induction && opts.summarise && !opts.uninitCheck &&
+            !opts.inputProbe && opts.cycleInputs.empty()) {
+          // A completed initializer can feed the selected header directly.
+          // The base still visits its checks and records witness inputs.
+          auto ranges = loopsFor(fi, *header->getParent()).initializers(l, fi.li);
+          if (!ranges.empty() && summarise(frame, fi, l, start, false, nullptr, ranges))
+            return;
+        }
         if (selected) {
           checkingInduction = true;
           assumingIteration = false;
@@ -10742,7 +10751,8 @@ private:
   }
 
   bool summarise(Frame &frame, FunctionInfo &fi, Loop *l, unsigned begin, bool selected,
-                 bool *deferredNondet = nullptr) {
+                 bool *deferredNondet = nullptr,
+                 ArrayRef<analysis::Loops::InitialRange> ranges = {}) {
     // A transition requested inside l must still be visited.
     // One summary at a time: a loop in a function the iteration calls is unrolled.
     if (threads || summary || (iterated && l->contains(iterated)))
@@ -10800,6 +10810,8 @@ private:
                     return isa<LoadInst>(i) || (isa<CallBase>(i) && !isa<IntrinsicInst>(i));
                   });
                 });
+    if (!ranges.empty())
+      walk = false;
     SmallVector<Loop *, 4> nested(l->getSubLoops().begin(), l->getSubLoops().end());
     for (Function *f : sum.nestedCallees)
       for (Loop *inner : info(*f).li)
@@ -10983,6 +10995,14 @@ private:
     auto &arrivals = in->second;
     Term guard = anyGuard(arrivals);
     memory::State st = merged(arrivals, guard);
+    for (const auto &range : ranges) {
+      Term p = evaluate(frame, fi, range.start, l, {});
+      if (!p || !mem.flatObject(p) || !t.constant(mem.offset(p)) ||
+          !mem.readOnly(p).empty() || !t.isTrue(mem.readable(st, p, range.bytes)) ||
+          !t.isTrue(mem.aligned(p, range.align)))
+        return false;
+      mem.havoc(st, p, range.bytes, /*environment=*/false);
+    }
     // The iteration's facts hold only in it, and the loop may not run.
     encode::Encoder::Facts facts = common(arrivals), inside = facts;
     Term body = t.boolean(false);

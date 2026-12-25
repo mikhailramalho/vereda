@@ -174,6 +174,67 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
+// A fresh, full-width integer per store can be represented by arbitrary
+// bytes. Prove that each store covers a dense interval, working outwards
+// from one element to one row and then to the entire nest. Intervals may
+// overlap because no value is observed until all stores have finished.
+SmallVector<Loops::InitialRange, 2> Loops::initializers(Loop *l, LoopInfo &li) {
+  auto *sum = summary(l);
+  if (!sum || !sum->nondet || !sum->element || sum->filtered || sum->fold ||
+      sum->bounded || sum->reduction || l->getExitingBlock() != l->getHeader())
+    return {};
+  const auto &dl = l->getHeader()->getDataLayout();
+  SmallVector<InitialRange, 2> ranges;
+  for (BasicBlock *bb : l->blocks()) {
+    for (Instruction &i : *bb) {
+      if (auto *call = dyn_cast<CallInst>(&i)) {
+        Function *f = ir::calledFunction(*call);
+        if (!f || !f->isDeclaration() || !f->getName().starts_with("__VERIFIER_nondet_") ||
+            !call->hasOneUse() || !isa<StoreInst>(*call->user_begin()))
+          return {};
+        continue;
+      }
+      auto *store = dyn_cast<StoreInst>(&i);
+      if (!store) {
+        if (i.mayHaveSideEffects() || i.mayReadFromMemory())
+          return {};
+        continue;
+      }
+      auto *source = dyn_cast<CallInst>(store->getValueOperand());
+      if (!source || li.getLoopFor(source->getParent()) != li.getLoopFor(bb))
+        return {};
+      uint64_t span = dl.getTypeStoreSize(source->getType());
+      uint64_t align = store->getAlign().value();
+      if (source->getType()->getIntegerBitWidth() != 8 * span || span % align)
+        return {};
+      const SCEV *address = se.getSCEV(store->getPointerOperand());
+      BasicBlock *site = bb;
+      for (Loop *sub = li.getLoopFor(bb);; sub = sub->getParentLoop()) {
+        if (sub->getExitingBlock() != sub->getHeader() || !sub->getLoopLatch() ||
+            site == sub->getHeader() || !dt.dominates(site, sub->getLoopLatch()))
+          return {};
+        auto *ar = dyn_cast<SCEVAddRecExpr>(address);
+        auto *count = dyn_cast<SCEVConstant>(se.getBackedgeTakenCount(sub));
+        if (!ar || ar->getLoop() != sub || !ar->isAffine() || !count || count->isZero())
+          return {};
+        auto *step = dyn_cast<SCEVConstant>(ar->getStepRecurrence(se));
+        if (!step || step->getAPInt() != span ||
+            count->getAPInt().ugt(maxIntN(dl.getPointerSizeInBits()) / span))
+          return {};
+        span *= count->getAPInt().getZExtValue();
+        address = ar->getStart();
+        site = sub->getHeader();
+        if (sub == l)
+          break;
+      }
+      if (!se.isLoopInvariant(address, l))
+        return {};
+      ranges.push_back({address, span, align});
+    }
+  }
+  return ranges;
+}
+
 // Project completed subloops out of the latch, then exponentiate the
 // simultaneous affine update x -> A*x + b by squaring. SCEV does the
 // modular arithmetic. Restrict variable coefficients to constants so

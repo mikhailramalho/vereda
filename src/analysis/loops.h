@@ -81,6 +81,14 @@ public:
   // l's summary, or null when l may not have the shape above.
   const Summary *summary(const llvm::Loop *l);
 
+  // Dense write-only intervals of independent nondeterministic integers.
+  // The walker still proves the address, alignment and extent at entry.
+  struct InitialRange {
+    const llvm::SCEV *start;
+    uint64_t bytes, align;
+  };
+  llvm::SmallVector<InitialRange, 2> initializers(llvm::Loop *l, llvm::LoopInfo &li);
+
 private:
   std::optional<Summary> match(const llvm::Loop *l);
   struct Body;
