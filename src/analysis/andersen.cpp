@@ -39,6 +39,8 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
            "exit", "_exit", "sleep", "usleep", "sched_yield"},
           name))
     return true;
+  if (name.starts_with("__vereda_check_"))
+    return true;
   if (name.starts_with("__VERIFIER_nondet_") && !call.getType()->isPointerTy())
     return true;
   if (ir::outputWithoutCountStore(call, name))
@@ -76,6 +78,7 @@ struct PointsTo::Graph {
 
   const DataLayout &dl;
   unsigned ptrBits;
+  IndexValues indices{64}; // a node keeps at most 64 precise facts
   uint64_t ptrSize;
   std::deque<Node> nodes;
   DenseMap<const Value *, unsigned> objectIds;
@@ -104,6 +107,7 @@ struct PointsTo::Graph {
   unsigned escapedCell = 0, threadResults = 0;
   bool hasIntToPtr = false;
   bool exhausted = false;
+  bool uninitialisedUnknown;
   unsigned changes = 0;
 
   bool limit() {
@@ -417,6 +421,10 @@ struct PointsTo::Graph {
   }
 
   void handleOpaqueCall(const CallBase &call) {
+    const Function *callee = ir::calledFunction(call);
+    if (!uninitialisedUnknown && callee &&
+        callee->getName().starts_with("__VERIFIER_nondet_uninitialised."))
+      return;
     if (call.getType()->isPointerTy())
       markUnknown(value(&call));
     // A pointer-returning readonly/readnone call (e.g. llvm.ptrmask, strchr)
@@ -620,7 +628,7 @@ struct PointsTo::Graph {
     if (auto *gep = dyn_cast<GEPOperator>(v)) {
       unsigned src = value(gep->getPointerOperand());
       copyObj(src, dst);
-      auto ds = pointerOffsets(*gep, dl);
+      auto ds = pointerOffsets(*gep, dl, indices);
       if (!ds.empty()) {
         for (Target t : nodes[src].facts)
           if (t.first)
@@ -898,10 +906,11 @@ struct PointsTo::Graph {
     }
   }
 
-  explicit Graph(const Function &entry)
+  Graph(const Function &entry, bool uninitialisedUnknown)
       : dl(entry.getParent()->getDataLayout()),
         ptrBits(dl.getPointerSizeInBits()),
-        ptrSize(dl.getPointerSize()) {
+        ptrSize(dl.getPointerSize()),
+        uninitialisedUnknown(uninitialisedUnknown) {
     escapedCell = make();
     markUnknown(escapedCell);
     threadResults = make();
@@ -1116,7 +1125,8 @@ struct PointsTo::Graph {
   }
 };
 
-PointsTo::PointsTo(const Function &entry) : graph(std::make_unique<Graph>(entry)) {}
+PointsTo::PointsTo(const Function &entry, bool uninitialisedUnknown)
+    : graph(std::make_unique<Graph>(entry, uninitialisedUnknown)) {}
 PointsTo::~PointsTo() = default;
 
 bool PointsTo::valid() const { return graph && !graph->exhausted; }
@@ -1141,6 +1151,18 @@ PointsTo::Result PointsTo::stored(const Value *object) const {
     return {{}, !graph->escapedObjects.contains(object)};
   const auto &n = graph->nodes[it->second];
   return {n.objects, !n.unknown};
+}
+
+std::optional<ArrayRef<PointsTo::Target>> PointsTo::exactTargets(const Value *pointer) const {
+  if (!valid() || !pointer)
+    return std::nullopt;
+  auto it = graph->values.find(pointer);
+  if (it == graph->values.end())
+    return std::nullopt;
+  const auto &n = graph->nodes[it->second];
+  if (n.unknown || n.unknownOffset || n.factsOverflow)
+    return std::nullopt;
+  return n.facts.getArrayRef();
 }
 
 std::optional<PointsTo::Target> PointsTo::singleton(const Value *pointer) const {

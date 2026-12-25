@@ -90,7 +90,7 @@ int main() {
     equiv("unequal", 16, -1, t.eq(l, r), s.mkEqual(t.solverTerm(l), t.solverTerm(r)));
   }
 
-  // A projection may follow 512 exits if each has a constant arm.
+  // Bits every arm shares are known however long the chain is.
   // Keep distinct high bytes so that the choice itself cannot disappear.
   {
     Term chain = t.bv(0x107, 32);
@@ -99,12 +99,12 @@ int main() {
       Term arm = t.bv(((i + 1) << 8) | 7, 32);
       chain = t.ite(g, arm, chain);
       if (i == 32 || i == 33)
-        assert(t.isFalse(t.eq(chain, t.bv(0x178, 32))) == (i == 32));
+        assert(t.isFalse(t.eq(chain, t.bv(0x178, 32))));
       if (i >= 512) {
         Term slice = t.extract(chain, 7, 0);
-        assert((slice == t.bv(7, 8)) == (i == 512));
+        assert(slice == t.bv(7, 8));
         Term masked = t.bvand(chain, t.bv(0xff, 32));
-        assert((masked == t.bv(7, 32)) == (i == 512));
+        assert(masked == t.bv(7, 32));
       }
     }
   }

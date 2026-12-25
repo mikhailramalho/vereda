@@ -227,6 +227,23 @@ public:
     prefixCursor = m.pos;
     --logDepth;
   }
+  // Visits the bindings made since the outermost mark, latest first: the
+  // value bound, the term it replaced (null if none), and how many of the
+  // marks were set before it.
+  void visitBindings(
+      llvm::function_ref<void(const llvm::Value *, const Term &, size_t)> visit) const {
+    size_t prefix = checkpointActive ? prefixCursor : undoLog.size();
+    size_t depth = logDepth;
+    for (size_t i = prefix + suffixLog.size(); depth && i-- > 0;) {
+      auto start = [&](const BindingPosition &m) { return m.inSuffix ? prefix + m.pos : m.pos; };
+      while (depth && start(bindingPositions[depth - 1]) > i)
+        --depth;
+      if (depth) {
+        const auto &[v, old] = i < prefix ? undoLog[i] : suffixLog[i - prefix];
+        visit(v, old, depth);
+      }
+    }
+  }
   CheckpointMark markCheckpoint() {
     assert(!checkpointActive);
     checkpointActive = true;

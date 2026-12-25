@@ -1,6 +1,6 @@
 // Stage analysis: loop-header invariant candidates, the one interface between
-// whatever proposes an invariant (intervals.h, recurrences.h, differences.h,
-// path_equalities.h, affine.h, and local global-cell affine proposals) and the
+// whatever proposes an invariant (intervals.h, recurrences.h,
+// affine.h, octagons.h, and local global-cell affine proposals) and the
 // k-induction step that uses it (walker::Options::candidates). A candidate is
 // a claim, never a fact: the step checks it where the loop is entered and one
 // iteration after its havoc, and drops one that either check refutes, so a
@@ -128,10 +128,12 @@ struct Candidate {
     bool operator==(const ReadGoal &) const = default;
   };
   std::shared_ptr<const ReadGoal> readGoal;
-  // With prefixStore, propose a scalar equal to the modular zero count of
-  // the initialized prefix indexed by predicateIndex.
+  // With prefixStore, propose a scalar equal to the modular sum, over the
+  // initialized prefix indexed by predicateIndex, of what the later loop
+  // that accumulates predicateFold adds for each element.
   const llvm::PHINode *predicateCounter = nullptr;
   const llvm::PHINode *predicateIndex = nullptr;
+  const llvm::PHINode *predicateFold = nullptr;
 
   std::shared_ptr<const WitnessExpression> witness = nullptr;
 
@@ -170,7 +172,8 @@ struct Candidate {
            (readGoal == other.readGoal ||
             (readGoal && other.readGoal && *readGoal == *other.readGoal)) &&
            prefixStore == other.prefixStore && predicateCounter == other.predicateCounter &&
-           predicateIndex == other.predicateIndex && terms == other.terms &&
+           predicateIndex == other.predicateIndex &&
+           predicateFold == other.predicateFold && terms == other.terms &&
            allowed == other.allowed && positiveProduct == other.positiveProduct &&
            modulus == other.modulus && ifSignedLE == other.ifSignedLE;
   }

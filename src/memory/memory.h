@@ -112,23 +112,21 @@ struct State {
   // lifetime stores can use the per-object summary. An arbitrary replacement
   // array falls back to the exact read.
   encode::Term trackedDead;
-  // Address -> a block has been released here, including zero-byte blocks.
-  encode::Term freedStarts;
-  // Address -> number of existing, live heap objects starting there.
-  // Only lifetime transitions change it: a repeated free cannot vacate
-  // a newer object that took an older object's start.
-  encode::Term heapLive;
+  // Whether a heap block, zero-byte ones included, has been released.
+  encode::Term heapFreed;
   // Concrete SC agreement marks. Copies share a bitmap until a write; semantic
   // writes remove objects and path joins intersect the sets.
   using SCForwarding = llvm::BitVector;
   std::shared_ptr<SCForwarding> scForwardable;
-  // Proof-only cardinality of zero-valued whole elements in [0,end).
+  // Proof-only modular sum, over the whole elements in [0,end), of weight,
+  // a term over the symbol element.
   // A fingerprint makes unregistered memory changes drop the relation.
   struct PredicateCount {
     uint64_t id;
     encode::Term base, end, count, valid;
     llvm::Type *type;
     std::vector<uint64_t> stores;
+    encode::Term element, weight;
     encode::Term data, prov;
     CellMap known, separate;
     bool matches(const State &s) const {
@@ -223,17 +221,17 @@ public:
   // A new object of size bytes (pointer-width term) that exists when exists
   // holds; its layout constraints bind only then. Returns its start. An
   // address converted to a pointer may land in it only if exposed. Under
-  // reuseFreed, a heap object may also start where a heap object freed in
-  // *freed starts, as an allocator may hand a freed block back (#753): one
-  // whose new extent misses all live objects. In that mode a
-  // heap allocation records its live start in the state, unless the
-  // threaded walker supplies a reuse predicate bound by the SC schedule.
+  // reuseFreed, a heap object may also go wherever it misses all live
+  // objects once *freed records a freed heap object, as an allocator may hand
+  // a freed block back, whole or in part (#753, #1677), unless the threaded
+  // walker supplies a reuse predicate bound by the SC schedule.
   // freshStack keeps implicit argument storage in the ordinary placement
   // chain while still retaining its state for stack overlap checks.
   encode::Term allocate(encode::Term size, uint64_t align,
                               encode::Term exists, bool exposed = true,
                               Kind kind = Kind::Stack, State *freed = nullptr,
-                              encode::Term scheduledReuse = {}, bool freshStack = false);
+                              encode::Term scheduledReuse = {}, bool freshStack = false,
+                              bool guaranteed = false);
   // Declared storage layout for memtrack roots; heap edges use the separate
   // tracked-block rule. Debug types preserve character storage after SROA.
   void setRootType(encode::Term p, llvm::Type *type,
@@ -909,6 +907,12 @@ private:
   // The start of the last page objects may lie below.
   encode::Term lastPage();
   encode::Term belowLastPage(encode::Term base, encode::Term size);
+  struct HeapRange {
+    encode::Term base, past, exists, reuse;
+    uint64_t id;
+  };
+  std::weak_ptr<std::vector<HeapRange>> delayedHeap;
+  void deferHeapPairs(const Object &o, const State *life);
   void place(const Object &o, encode::Term past = {}, const State *lifetimes = nullptr);
   static void reserveRange(encode::Terms &t, unsigned ptrBits, FreeOrderState &st,
                            const DeferredRange &r);
@@ -1064,6 +1068,8 @@ private:
   };
   llvm::DenseMap<const void *, TableBytes> tableByteCache;
   TableBytes tableBytes(encode::Term array);
+  encode::Term readTable(const State &st, encode::Term p, llvm::Type *ty,
+                         llvm::function_ref<encode::Term(const State::Cell &, encode::Term)> finish);
   enum class RangeWrite { Bytes, Havoc, Runtime };
   // The lambdas of set, copy and havoc with a symbolic len, byte d of the range
   // getting value(d, provenance too), whose pointers come from the arrays

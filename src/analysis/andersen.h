@@ -32,7 +32,9 @@ public:
     bool complete = false;
   };
 
-  explicit PointsTo(const llvm::Function &entry);
+  // The value ir gives an uninitialised pointer counts as unknown, unless
+  // the caller ignores what runs after an undefined access through one.
+  explicit PointsTo(const llvm::Function &entry, bool uninitialisedUnknown = true);
   ~PointsTo();
 
   bool valid() const;
@@ -40,6 +42,8 @@ public:
   Result stored(const llvm::Value *object) const;
   // Complete exact byte targets; unknown offsets and truncated facts refuse.
   std::optional<Target> singleton(const llvm::Value *pointer) const;
+  // Every exact byte target (a null site for null); nullopt as for singleton.
+  std::optional<llvm::ArrayRef<Target>> exactTargets(const llvm::Value *pointer) const;
   // Complete set of zero-offset function targets (plus null), or nullopt if
   // incomplete, non-function, or shifted.
   std::optional<llvm::SmallVector<const llvm::Function *, 4>>
