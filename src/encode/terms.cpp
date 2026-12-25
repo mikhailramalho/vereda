@@ -78,6 +78,7 @@ std::string Terms::dumpExact(Ref bad, bool inductionStep) {
   llvm::scope_exit pop([&] { s.pop(); });
   for (Ref row : pendingLayout)
     s.addConstraint(solverTerm(row));
+  for (auto &emit : pendingEmitters) emit();
   for (const auto &pair : pendingSeparations)
     if (!pair.asserted)
       s.addConstraint(solverTerm(separationConstraint(pair)));
@@ -464,13 +465,20 @@ void Terms::addLayout(Ref constraint) {
   }
 }
 
+void Terms::flushLayoutRows() {
+  llvm::SaveAndRestore<bool> pause(layoutDelayed, false);
+  for (Ref row : pendingLayout)
+    addConstraint(row);
+  pendingLayout.clear();
+}
+
 void Terms::publishLayout() {
   if (!layoutDelayed)
     return;
   layoutDelayed = false;
-  for (Ref row : pendingLayout)
-    addConstraint(row);
-  pendingLayout.clear();
+  flushLayoutRows();
+  for (auto &emit : pendingEmitters) emit();
+  pendingEmitters.clear();
   baseFree.clear();
   layoutBases.clear();
 }
@@ -4703,7 +4711,12 @@ Ref Terms::read(Ref &arr, const APInt &i, unsigned &steps, Join join) {
             return same;
           unsigned dry = steps;
           Ref c = a;
-          return read(c, i, dry, Join::Check) ? read(a, i, steps, Join::Rebuild) : Ref();
+          if (read(c, i, dry, Join::Check))
+            return read(a, i, steps, Join::Rebuild);
+          // Reuse an earlier read of the common array. On a miss, keep
+          // the original array so later reads still share its stores.
+          auto it = selects.find({a.id(), bv(i).id()});
+          return it == selects.end() ? Ref() : it->second;
         }
       }
       Ref x = read(a, i, steps, Join::Same), y = x ? read(b, i, steps, Join::Same) : Ref();
