@@ -97,12 +97,28 @@ the `strdup` copies of the other object kinds as well, which is why the
 walker could not search.
 
 gpac_16Found is labelled false, and the change loses it, with 900 s as with
-60. The proof itself is not what costs. On main the read stops the inductive
-step (`Inductive step unavailable`), so only the base case runs and it finds
-the violation at once. With the read proved the step goes on, and the solver
-does not finish the step for k = 5 in 900 s; the base case never gets its
-turn at the bound that fails. Any change that lets the step pass a point
-where it used to stop can do this while the step has no limit of its own.
+60. The violation needs bound 8. On main the read stops the inductive step
+(`Inductive step unavailable`), so only the base case runs and it reaches
+bound 8 in a second. With the read proved the step runs at every bound first.
+
+Part of its cost was the string read itself. The search for the zero left its
+loads and its end check in the formula: at k = 1 the solver does not finish
+that check alone in 60 s, while each check that fails takes a few seconds. At a
+term offset or size the last byte is therefore asked about before the search,
+which then does not run. Time to solve the step:
+
+| k | search first | last byte first |
+|---|---|---|
+| 2 | 51 s | 5 to 7 s |
+| 3 | not done after 60 s | 16 to 18 s |
+| 4 | | 210 s |
+| 5 | | 549 s |
+| 6 | | not done at 900 s in all |
+
+What is left is the program's own: each step unrolls a loop in a loop, so the
+formula holds about k * k copies of a body with two allocations and two copies
+of symbolic length (34 objects at k = 2, 170 at k = 6), and the step fails at
+every one of these bounds.
 
 The six tasks that now time out no longer stop at the read: they go on to
 deeper bounds (liblouis reaches k = 131 in 180 s, where it stopped at 33)

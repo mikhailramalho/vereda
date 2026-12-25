@@ -18921,10 +18921,12 @@ private:
       Term byte = mem.load(st, last, Type::getInt8Ty(c.getContext()));
       return t.land(path, t.lnot(t.eq(byte, t.bv(0, 8))));
     };
-    // Through a pointer into one of many objects, that is all that can be
-    // shown: a dead object or an offset past the end fails at the first
-    // byte, which readChecks above or the call's model reads.
-    if (!t.constant(obj) && !incomplete() && !opts.uninitCheck && !threads &&
+    // Ask that before the search, whose loads and end check at a term offset
+    // stay in the formula, where they can cost the solver more than all the
+    // rest. A dead object or an offset past the end fails at the first byte,
+    // which readChecks above or the call's model reads. Through a pointer
+    // into one of many objects, this is all that can be shown.
+    if (!exact && (t.constant(obj) || !incomplete()) && !opts.uninitCheck && !threads &&
         unreachable(mayOverrun(t.land(guard, t.ult(off, size)))))
       return;
     if (!t.constant(obj))
