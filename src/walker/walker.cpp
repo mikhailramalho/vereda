@@ -146,10 +146,10 @@ Term candidateAllowed(encode::Terms &t, const analysis::Candidate &c, Term sum) 
   return in;
 }
 
-// Whether a linear candidate (terms, allowed, modulus, ifSignedLE) holds for
-// the values input gives. The live step, which checks and then assumes the
-// claim, and the screens on recorded visits share it, so that they state the
-// same claim. Null where input has no value or one of another width.
+// Whether a linear candidate's sum (terms, allowed, modulus) holds for the
+// values input gives. The live step, which checks and then assumes the claim,
+// and the screens on recorded visits share it, so that they state the same
+// claim. Null where input has no value or one of another width.
 Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
                           function_ref<Term(const Value *)> input) {
   SmallVector<std::pair<Term, APInt>, 4> terms;
@@ -244,12 +244,6 @@ Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
     if (!constantSum.isZero() || !sum)
       sum = sum ? t.add(sum, t.bv(constantSum)) : t.bv(constantSum);
     in = candidateAllowed(t, c, sum);
-  }
-  if (c.ifSignedLE) {
-    Term low = input(c.ifSignedLE->first), high = input(c.ifSignedLE->second);
-    if (!low || !high || !low.isBV() || !high.isBV() || low.width() != w || high.width() != w)
-      return {};
-    in = t.lor(t.lnot(t.sle(low, high)), in);
   }
   return in;
 }
@@ -7779,6 +7773,8 @@ private:
     // Evaluable has checked every width and named only values input knows.
     Term in = linearCandidateHolds(t, c, input);
     assert(in && "an evaluable linear candidate");
+    if (c.ifSignedLE)
+      in = t.lor(t.lnot(t.sle(input(c.ifSignedLE->first), input(c.ifSignedLE->second))), in);
     return in;
   }
 
@@ -19749,7 +19745,7 @@ Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &t) {
-  if (c.allowed.empty())
+  if (c.allowed.empty() || c.ifSignedLE)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
