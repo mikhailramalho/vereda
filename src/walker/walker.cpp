@@ -16818,21 +16818,31 @@ private:
       }
       Term terminated = t.land(t.ult(off, size), found);
       input->terminated = unreachable(t.land(guard, t.lnot(terminated)));
+    } else if (!input->terminated) {
+      // The end may be at an index the program chose, as after b[n] = 0.
+      Term found = t.boolean(false);
+      for (Term b : input->bytes)
+        found = t.lor(found, t.eq(b, t.bv(0, 8)));
+      input->terminated = unreachable(t.land(guard, t.lnot(found)));
     }
     if (!input->terminated)
       return std::nullopt;
     // A fixed cursor avoids quadratic selection, but each possible
     // integer digit still adds arithmetic to the solver. Charge the
     // existing symbolic read limit only for bytes whose values can vary.
+    // Past it an integer conversion stores any value: which conversions
+    // match, and how many characters each takes, stay exact.
     bool integers = any_of(items, [](const Conversion &cv) {
       return StringRef("diuoxX").contains(cv.conv);
     });
     unsigned symbolic = 0;
     for (Term &b : input->bytes) {
       b = enc.assuming(t.given(b, guard, true));
-      if (integers && !t.constant(b) && ++symbolic > MaxSymbolicStringRead)
-        return std::nullopt;
+      symbolic += integers && !t.constant(b);
     }
+    bool anyInteger = symbolic > MaxSymbolicStringRead;
+    if (anyInteger && threads)
+      return std::nullopt;
     unsigned w = mem.pointerBits(), arg = c.getFunctionType()->getNumParams();
     Term pos = t.bv(0, w), active = t.boolean(true), assigned = t.bv(0, 32);
     Term eof = t.boolean(false);
@@ -17017,7 +17027,7 @@ private:
               precision, false);
           Term match = t.land(t.lor(decimal, t.lor(low, high)), t.ult(digit, base));
           consume(start, begin, width, j, match, reading);
-          if (suppressed || t.isFalse(reading))
+          if (suppressed || anyInteger || t.isFalse(reading))
             continue;
           Term product = t.mul(magnitude, base);
           Term wraps = t.lor(t.umulo(magnitude, base), t.uaddo(product, digit));
@@ -17032,7 +17042,9 @@ private:
                         t.bv(APInt::getSignedMaxValue(precision)));
           overflow = t.lor(overflow, t.ugt(magnitude, limit));
         }
-        value = enc.resize(t.ite(overflow, limit, result), bits, false);
+        value = anyInteger
+                    ? enc.fresh(IntegerType::get(c.getContext(), bits), "sscanf_integer")
+                    : enc.resize(t.ite(overflow, limit, result), bits, false);
       }
       if (suppressed)
         continue;
