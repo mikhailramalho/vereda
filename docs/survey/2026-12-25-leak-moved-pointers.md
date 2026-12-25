@@ -27,7 +27,7 @@ User-space instructions, in billions:
 | `memsafety-ext2/split_list_test05-2` | `--unwind 3` | 24.19 | 24.19 |
 | `memsafety-ext/skiplist_2lvl` | `--unwind 3` | 12.87 | 12.87 |
 
-Fourteen more leak-heavy tasks stayed within 1%. No verdict changed.
+Thirteen more leak-heavy tasks stayed within 1%. No verdict changed.
 
 LeakSanitizer counts an address from the start of a block to its last byte.
 One past the end and one below the start are leaks. Its one exception is a
