@@ -4731,7 +4731,8 @@ static void mergePredicateCounts(vereda::encode::Terms &t, Term c,
     if (!x.matches(a)) continue;
     for (const auto &y : b.predicateCounts) {
       if (x.id != y.id || !y.matches(b) || x.base != y.base ||
-          x.type != y.type || x.stores != y.stores) continue;
+          x.type != y.type || x.stores != y.stores || x.element != y.element ||
+          x.weight != y.weight) continue;
       auto g = x;
       g.end = t.ite(c, x.end, y.end);
       g.count = t.ite(c, x.count, y.count);
@@ -5046,12 +5047,9 @@ void Memory::store(State &st, Term p, Term v, Type *ty, uint64_t owner,
                 t.land(aligned, t.land(t.ule(off, g.end),
                        t.lor(t.lnot(extends), t.ugt(next, g.end))))));
     Term old = load(st, p, ty);
-    auto predicate = [&](Term x) {
-      return t.ite(t.eq(x, t.bv(0, x.width())), t.bv(1, g.count.width()),
-                   t.bv(0, g.count.width()));
-    };
+    auto weight = [&](Term x) { return t.substitute(g.weight, g.element, x); };
     g.count = t.add(t.sub(g.count, t.ite(extends, t.bv(0, g.count.width()),
-                                        predicate(old))), predicate(v));
+                                        weight(old))), weight(v));
     g.end = t.ite(extends, next, g.end);
     counts.push_back(std::move(g));
   }
