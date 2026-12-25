@@ -5455,6 +5455,29 @@ static bool checkedProgress(Loop &loop, DominatorTree &dt) {
   return false;
 }
 
+// Prepares the functions the audit admitted with their locals in memory. No
+// access is outside a lifetime and no read finds a value from an earlier one,
+// so a pass has no use for the markers but to take the value nondetLocals
+// gives a local for undefined. A function called from one place then becomes
+// part of its caller, which adds no code; the passes can promote more of its
+// caller's locals, and drop those that nothing depends on.
+static void joinJudgedFunctions(Module &m, const DenseMap<Function *, bool> &audited) {
+  for (auto [f, admitted] : audited)
+    for (Instruction &i : make_early_inc_range(instructions(f)))
+      if (isa<LifetimeIntrinsic>(i))
+        i.eraseFromParent();
+  for (Function &f : make_early_inc_range(m))
+    if (auto *call = audited.contains(&f) && f.hasOneUse() ? dyn_cast<CallInst>(*f.user_begin())
+                                                           : nullptr;
+        call && calledFunction(*call) == &f) {
+      call->setAttributes({}); // promises the audit accepts, not for the body's calls
+      InlineFunctionInfo info;
+      if (InlineFunction(*call, info, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr,
+                         /*InsertLifetime=*/false).isSuccess())
+        f.eraseFromParent(); // its own calls are now the caller's
+    }
+}
+
 static bool checkedCycleCandidate(Module &m) {
   for (Function &f : m) {
     if (!f.hasFnAttribute("vereda.recurrent.registers"))
@@ -5475,7 +5498,8 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
   if (!c.arg_size() || c.hasOperandBundles())
     return false;
   auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
-  if (!a || !a->getAllocatedType()->isArrayTy())
+  if (!a || (!a->getAllocatedType()->isArrayTy() &&
+             !(prepared && a->getAllocatedType()->isStructTy())))
     return false;
   if (c.isLifetimeStartOrEnd())
     return true;
@@ -5518,48 +5542,6 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
          recurrentIntegerObject(g->getValueType()) && recurrentInitialiser(g->getInitializer());
 }
 
-// The attributes of a result or parameter that no admitted value can break.
-static AttributeMask plainAttributes() {
-  AttributeMask plain;
-  plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
-      Attribute::ZExt);
-  return plain;
-}
-
-// Whether f, a parameter of it or a call to it promises nothing else, which a
-// pass could use.
-static bool plainFunction(const Function &f) {
-  return !f.doesNotReturn() && !f.hasFnAttribute(Attribute::WillReturn) &&
-         f.getMemoryEffects() == MemoryEffects::unknown() &&
-         !f.getAttributes()
-              .getRetAttrs()
-              .removeAttributes(f.getContext(), plainAttributes())
-              .hasAttributes();
-}
-
-static bool plainParameter(const Argument &a) {
-  return (a.getType()->isIntegerTy() || a.getType()->isPointerTy()) &&
-         !a.getParent()
-              ->getAttributes()
-              .getParamAttrs(a.getArgNo())
-              .removeAttributes(a.getContext(), plainAttributes())
-              .hasAttributes();
-}
-
-static bool plainCall(const CallInst &c, const Function &callee) {
-  if (c.getFunctionType() != callee.getFunctionType() || c.doesNotReturn() ||
-      c.hasFnAttr(Attribute::WillReturn) || c.getMemoryEffects() != MemoryEffects::unknown())
-    return false;
-  AttributeMask plain = plainAttributes();
-  AttributeList attributes = c.getAttributes();
-  if (attributes.getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
-    return false;
-  for (unsigned i = 0; i < c.arg_size(); ++i)
-    if (attributes.getParamAttrs(i).removeAttributes(c.getContext(), plain).hasAttributes())
-      return false;
-  return true;
-}
-
 // A SAT cycle needs concrete reachability, unlike the overapproximation
 // sufficient for safety. Audit before any operation or promise can be
 // weakened or erased. Only initialized, private integer slots may disappear
@@ -5577,12 +5559,15 @@ static bool plainCall(const CallInst &c, const Function &callee) {
 // pass may delete it.
 static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
                                    const Instruction *&site, const CallInst *&nestedAllocation,
-                                   bool checkedArithmetic = false) {
+                                   bool checkedArithmetic = false, bool places = false) {
   auto [it, fresh] = audited.try_emplace(&f, false);
   if (!fresh)
     return it->second || recurrentRefuse("recursion");
   site = nullptr;
   bool entry = audited.size() == 1;
+  AttributeMask plain;
+  plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
+      Attribute::ZExt);
   LibFunc lf;
   // A variadic helper that never reads its trailing arguments has
   // ordinary scalar semantics. The audit rejects va_start and va_arg.
@@ -5594,10 +5579,17 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
   if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
     return recurrentRefuse("defined function with a string operation's name",
                            &f.getEntryBlock().front());
-  if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || !plainFunction(f))
+  if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
+      f.hasFnAttribute(Attribute::WillReturn) ||
+      f.getMemoryEffects() != MemoryEffects::unknown() ||
+      f.getAttributes().getRetAttrs().removeAttributes(f.getContext(), plain).hasAttributes())
     return recurrentRefuse("function signature or attributes");
   for (Argument &a : f.args())
-    if (!plainParameter(a))
+    if ((!a.getType()->isIntegerTy() && !a.getType()->isPointerTy()) ||
+        f.getAttributes()
+            .getParamAttrs(a.getArgNo())
+            .removeAttributes(f.getContext(), plain)
+            .hasAttributes())
       return recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
   DominatorTree dt(f);
   for (Instruction &inst : instructions(f)) {
@@ -5637,6 +5629,8 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
         return recurrentRefuse("runtime-sized stack array", &inst);
       if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
         break;
+      if (places && a.getParent() == &f.getEntryBlock() && !recurrentSlot(a))
+        break; // Checked in memory by recurrentMemory.
       if (a.getParent() != &f.getEntryBlock() || !count->isOne() ||
           (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
         return recurrentRefuse("local of a struct, float or other type", &inst);
@@ -5690,11 +5684,21 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
       if (!callee || c.hasOperandBundles())
         return recurrentRefuse("indirect call", &inst);
       if (!callee->isDeclaration()) {
-        if (!plainCall(c, *callee) ||
+        if (c.getFunctionType() != callee->getFunctionType() || c.doesNotReturn() ||
             (callee->isVarArg() && any_of(drop_begin(c.args(), callee->arg_size()),
-                                         [](Value *v) { return !v->getType()->isIntegerTy(); })))
+                                         [](Value *v) { return !v->getType()->isIntegerTy(); })) ||
+            c.hasFnAttr(Attribute::WillReturn) ||
+            c.getMemoryEffects() != MemoryEffects::unknown() ||
+            c.getAttributes().getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
           return recurrentRefuse("call type or attributes", &inst);
-        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic))
+        for (unsigned i = 0; i < c.arg_size(); ++i)
+          if (c.getAttributes()
+                  .getParamAttrs(i)
+                  .removeAttributes(c.getContext(), plain)
+                  .hasAttributes())
+            return recurrentRefuse("call type or attributes", &inst);
+        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic,
+                                    places))
           return false;
         break;
       }
@@ -5724,212 +5728,6 @@ static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audi
     }
   }
   return audited[&f] = true;
-}
-
-// The functions f reaches, callees first. False if the audit would refuse one
-// whatever becomes of its locals: for recursion, a call through a pointer or
-// to outside code, or an operation that may trap or give poison. Such an
-// operation must not get as far as inlining, which folds a helper's body with
-// the constants a call passes and could drop it.
-static bool closedCalls(Function &f, DenseMap<Function *, bool> &done,
-                        SmallVectorImpl<Function *> &order) {
-  auto [it, fresh] = done.try_emplace(&f, false);
-  if (!fresh)
-    return it->second;
-  for (Instruction &i : instructions(f)) {
-    if (any_of(i.operands(), [](Value *v) { return isa<UndefValue>(v); }) ||
-        (isa<BinaryOperator, CastInst>(i) &&
-         (!recurrentOpcode(i) ||
-          (i.hasPoisonGeneratingAnnotations() && !canCheckOverflow(i)))))
-      return false;
-    if (auto *c = dyn_cast<CallBase>(&i)) {
-      Function *callee = calledFunction(*c);
-      if (!callee || !isa<CallInst>(c))
-        return false;
-      if (callee->isDeclaration()
-              ? !callee->isIntrinsic() && !recurrentEnd(*callee, c->arg_size()) &&
-                    !recurrentAllocation(cast<CallInst>(*c)) &&
-                    !recurrentBuiltin(cast<CallInst>(*c), *callee)
-              : !closedCalls(*callee, done, order))
-        return false;
-    }
-  }
-  order.push_back(&f);
-  return done[&f] = true;
-}
-
-static bool lifetimeMarked(const AllocaInst &a) {
-  return any_of(a.users(), [](const User *u) {
-    auto *ii = dyn_cast<IntrinsicInst>(u);
-    return ii && ii->isLifetimeStartOrEnd();
-  });
-}
-
-// Replaces pointer locals by the addresses they hold. Each load must find the
-// slot live and written on every path, so no undefined address appears.
-static bool promotePointerLocals(Function &f) {
-  SmallVector<AllocaInst *> slots;
-  for (Instruction &i : f.getEntryBlock()) {
-    auto *a = dyn_cast<AllocaInst>(&i);
-    if (a && a->getAllocatedType()->isPointerTy() && isAllocaPromotable(a) &&
-        all_of(a->users(),
-               [&](User *u) {
-                 auto *i = cast<Instruction>(u);
-                 if (auto *ii = dyn_cast<IntrinsicInst>(i))
-                   return ii->isLifetimeStartOrEnd();
-                 return isa<LoadInst, StoreInst>(i) && !i->hasPoisonGeneratingAnnotations() &&
-                        getLoadStoreAlignment(i) <= a->getAlign();
-               }) &&
-        liveWhenAccessed(*a, !lifetimeMarked(*a)))
-      slots.push_back(a);
-  }
-  if (slots.empty())
-    return false;
-  DominatorTree dt(f);
-  PromoteMemToReg(slots, dt);
-  return true;
-}
-
-// Replaces a struct by one local per scalar in it, each with the struct's
-// lifetime. Every use must be a load or store of a whole scalar at a constant
-// offset, always the same scalar there; any other use keeps the struct, which
-// the audit refuses. The accesses stay, for the audit to judge.
-static void splitRecord(AllocaInst &a) {
-  const DataLayout &dl = a.getDataLayout();
-  if (!isa<StructType>(a.getAllocatedType()) || !a.isStaticAlloca() || a.isArrayAllocation() ||
-      a.getAddressSpace() || a.isUsedWithInAlloca() || a.isSwiftError())
-    return;
-  uint64_t size = dl.getTypeAllocSize(a.getAllocatedType());
-  std::map<uint64_t, Type *> types;
-  SmallVector<std::pair<Instruction *, uint64_t>> addresses{{&a, 0}}, accesses;
-  SmallVector<IntrinsicInst *> markers;
-  for (unsigned n = 0; n < addresses.size(); ++n) {
-    auto [address, offset] = addresses[n];
-    for (User *u : address->users()) {
-      auto *i = cast<Instruction>(u);
-      if (auto *gep = dyn_cast<GetElementPtrInst>(i)) {
-        APInt at(dl.getIndexTypeSizeInBits(gep->getType()), offset);
-        if (!gep->accumulateConstantOffset(dl, at) || at.uge(size) ||
-            gep->hasPoisonGeneratingMetadata())
-          return;
-        // An index past an array member reaches the next one in memory only.
-        Type *outer = nullptr;
-        for (auto it = gep_type_begin(gep), end = gep_type_end(gep); it != end; ++it) {
-          auto *array = dyn_cast_or_null<ArrayType>(outer);
-          if (array &&
-              cast<ConstantInt>(it.getOperand())->getValue().uge(array->getNumElements()))
-            return;
-          outer = it.getIndexedType();
-        }
-        addresses.push_back({gep, at.getZExtValue()});
-      } else if (auto *ii = dyn_cast<IntrinsicInst>(i);
-                 ii && ii->isLifetimeStartOrEnd() && address == &a) {
-        markers.push_back(ii);
-      } else {
-        if (!isa<LoadInst, StoreInst>(i) || getLoadStorePointerOperand(i) != address ||
-            (isa<StoreInst>(i) && cast<StoreInst>(i)->getValueOperand() == address))
-          return;
-        Type *type = getLoadStoreType(i);
-        if ((!type->isIntegerTy() && !type->isPointerTy()) || !dl.typeSizeEqualsStoreSize(type) ||
-            types.try_emplace(offset, type).first->second != type)
-          return;
-        accesses.push_back({i, offset});
-      }
-    }
-  }
-  uint64_t end = 0;
-  for (auto [offset, type] : types) {
-    if (offset < end)
-      return;
-    end = offset + dl.getTypeStoreSize(type);
-  }
-  if (end > size)
-    return;
-
-  std::map<uint64_t, AllocaInst *> slots;
-  for (auto [offset, type] : types) {
-    auto *slot = new AllocaInst(type, 0, nullptr, commonAlignment(a.getAlign(), offset),
-                                a.getName() + "." + Twine(offset), a.getIterator());
-    slots[offset] = slot;
-    for (IntrinsicInst *marker : markers)
-      CallInst::Create(Intrinsic::getOrInsertDeclaration(a.getModule(), marker->getIntrinsicID(),
-                                                         {slot->getType()}),
-                       {slot}, "", marker->getIterator())
-          ->setDebugLoc(marker->getDebugLoc());
-  }
-  for (auto [i, offset] : accesses)
-    i->setOperand(isa<LoadInst>(i) ? LoadInst::getPointerOperandIndex()
-                                   : StoreInst::getPointerOperandIndex(),
-                  slots[offset]);
-  for (IntrinsicInst *marker : markers)
-    marker->eraseFromParent();
-  for (auto [address, offset] : reverse(addresses))
-    address->eraseFromParent();
-}
-
-// Rewrites locals the audit refuses for how they are spelled into scalars it
-// can judge: a helper given a local's address is inlined, which ends its own
-// locals' lifetimes where it returns, a pointer local becomes the address it
-// holds and a struct its fields. LLVM's SROA would do as much, but may take
-// an uninitialised read, or an access past the end of a lifetime, for any
-// value. Here each access is kept until the audit has seen it. False if the
-// audit would refuse the program all the same.
-static bool simplifyLassoLocals(Function &entry) {
-  DenseMap<Function *, bool> done;
-  SmallVector<Function *> order;
-  if (!closedCalls(entry, done, order))
-    return false;
-  for (Function *f : order) {
-    for (bool changed = true; changed;) {
-      changed = promotePointerLocals(*f);
-      SmallVector<CallInst *> calls;
-      for (Instruction &i : instructions(*f))
-        if (auto *c = dyn_cast<CallInst>(&i)) {
-          Function *callee = calledFunction(*c);
-          if (!callee->isDeclaration() && !callee->isVarArg() && !c->hasOperandBundles() &&
-              plainFunction(*callee) && all_of(callee->args(), plainParameter) &&
-              plainCall(*c, *callee) && any_of(c->args(), [](Value *v) {
-                auto *a = dyn_cast<AllocaInst>(getUnderlyingObject(v));
-                return a && !a->getAllocatedType()->isArrayTy();
-              }))
-            calls.push_back(c);
-        }
-      for (CallInst *c : calls) {
-        // The audit accepts what these promise; do not pass it on to
-        // the calls in the body.
-        c->setAttributes({});
-        InlineFunctionInfo info;
-        changed |= InlineFunction(*c, info).isSuccess();
-      }
-    }
-    SmallVector<AllocaInst *> locals;
-    for (Instruction &i : f->getEntryBlock())
-      if (auto *a = dyn_cast<AllocaInst>(&i))
-        locals.push_back(a);
-    for (AllocaInst *a : locals)
-      splitRecord(*a);
-  }
-  return true;
-}
-
-// Whether the lasso search, on its own copy, will be able to rewrite the
-// locals of entry into ones the audit admits.
-static bool admitsSimplified(Function &entry) {
-  DenseMap<Function *, bool> done;
-  SmallVector<Function *> order;
-  if (!closedCalls(entry, done, order))
-    return false;
-  std::unique_ptr<Module> copy = CloneModule(*entry.getParent());
-  Function &f = *copy->getFunction(entry.getName());
-  done.clear();
-  const Instruction *site = nullptr;
-  const CallInst *nested = nullptr;
-  RecurrentMemory plan;
-  bool admitted = simplifyLassoLocals(f) && recurrentRegisterInput(f, done, site, nested, true) &&
-                  recurrentMemory(f, done, false, plan);
-  if (!admitted)
-    reportRecurrentRefusal("simplified input");
-  return admitted;
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
@@ -9616,12 +9414,19 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       RecurrentMemory plan;
       const Instruction *site = nullptr;
       const CallInst *nestedAllocation = nullptr;
-      auto admit = [&](bool checked) {
+      auto admit = [&](bool checked, bool places = false) {
+        const Instruction *first = site;
         audited.clear();
         nestedAllocation = nullptr;
-        bool registers = recurrentRegisterInput(*f, audited, site, nestedAllocation, checked);
-        if (registers && recurrentMemory(*f, audited, false, plan))
+        bool registers =
+            recurrentRegisterInput(*f, audited, site, nestedAllocation, checked, places);
+        if (registers && recurrentMemory(*f, audited, false, plan, places))
           return true;
+        if (places) {
+          site = first; // for the search on a restricted path
+          reportRecurrentRefusal("input with locals in memory");
+          return false;
+        }
         if (endOverflows || (checked && nestedAllocation)) {
           auto &os = util::info() << "Recurrent " << (registers ? "memory" : "register")
                                   << " audit refused";
@@ -9642,11 +9447,16 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
           reportRecurrentRefusal("input");
         return false;
       };
-      if (admit(false) || (endOverflows && simplifyLassoLocals(*f) && admit(false))) {
+      // Locals judged in memory are admitted to the lasso search's own copy
+      // only, so the program every other part sees does not change.
+      bool places = false;
+      if (admit(false) || (places = endOverflows && admit(false, true))) {
         for (auto [function, admitted] : audited)
           if (admitted)
             function->addFnAttr("vereda.recurrent.registers");
-      } else if (!endOverflows && (admit(true) || admitsSimplified(*f)))
+        if (places)
+          joinJudgedFunctions(*module, audited);
+      } else if (!endOverflows && (admit(true) || admit(true, true)))
         f->addFnAttr("vereda.recurrent.checked");
       else if (!endOverflows && !runtimeMain) {
         // The same program may need the original path restriction,

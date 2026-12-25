@@ -377,14 +377,14 @@ struct RecurrentCandidate {
 };
 
 struct RecurrentState {
-  std::shared_ptr<const RecurrentCandidate> candidates;
+  // The earlier visits, by which parts of their state are constants and by
+  // the values of those. Visits with the same constant parts and other
+  // values differ, so a state with a growing counter finds none to compare.
+  memory::Trie<std::shared_ptr<const RecurrentCandidate>> visits;
   unsigned lastVisit = UINT_MAX;
-  Term saved;
-  SmallVector<Term, 2> phis;
-  SmallVector<Term, 8> memory;
   // Pointer-valued reads carry provenance in addition to the raw bytes.
   SmallVector<Term, 2> slots;
-  bool incomplete = false;
+  bool planned = false, incomplete = false;
   SmallVector<Term, 8> addresses;
 };
 
@@ -6745,9 +6745,13 @@ private:
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
       recurrentAudit = recurrentFunction(*stack.front(), audited) &&
-                       ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
+                       ir::recurrentMemory(
+                           *stack.front(), audited, true, recurrentPlan,
+                           stack.front()->hasFnAttribute("vereda.recurrent.registers"));
       if (!*recurrentAudit)
         ir::reportRecurrentRefusal("prepared program");
+      else
+        recurrentDeciding = ir::recurrentDeciding(audited, recurrentPlan);
     }
     if (!*recurrentAudit && opts.checkedLassoIncomplete)
       *opts.checkedLassoIncomplete = true;
@@ -6755,6 +6759,7 @@ private:
   }
   std::optional<bool> recurrentAudit;
   ir::RecurrentMemory recurrentPlan;
+  DenseSet<const Value *> recurrentDeciding;
 
   // All reachable functions must have exact integer operations, closed
   // memory and no recursion (audited[g] is false while g is being audited).
@@ -7333,15 +7338,14 @@ private:
     if (!equalities && opts.property == Property::Termination &&
         stack.front()->hasFnAttribute("vereda.recurrent.registers"))
       recurrentSet(l, reached, phis);
-    if (state.phis.empty())
-      state.phis = phis;
     // Replay only depends on what a step can read. Simple-path pruning
     // additionally needs writes visible to a later exit, even if the loop
     // never reads them. There is one byte union for the entire call tree.
-    if (!state.saved && !state.incomplete) {
+    if (!state.planned) {
       DenseSet<std::pair<const Value *, uint64_t>> seen;
       for (const Instruction *access : analysis::headerAccesses(*l)) {
-        if (!equalities && isa<StoreInst>(access))
+        // Nor does a cycle depend on a read that decides nothing in it.
+        if (!equalities && !recurrentDeciding.contains(access))
           continue;
         auto it = recurrentPlan.find(access);
         if (it == recurrentPlan.end()) {
@@ -7378,7 +7382,7 @@ private:
         if (state.incomplete)
           break;
       }
-      state.saved = t.boolean(false);
+      state.planned = true;
     }
     if (state.incomplete) {
       if (opts.checkedLassoIncomplete)
@@ -7395,44 +7399,68 @@ private:
       if (opts.uninitCheck)
         bytes.push_back(mem.initBytes(snapshot, address, 1)[0]);
     }
-    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
-      for (auto old = state.candidates; old; old = old->previous) {
-        Term repeats = t.boolean(true);
-        for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
-        for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
-          repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
-        if (!t.isFalse(repeats)) {
-          repeats = t.land(repeats, t.land(reached, old->reached));
+    uint64_t fixed = 0, values = 0;
+    bool constant = true;
+    auto part = [&](Term x) {
+      const APInt *c = t.constant(x);
+      constant &= c != nullptr;
+      fixed = hash_combine(fixed, c != nullptr);
+      if (c)
+        values = hash_combine(values, *c);
+    };
+    for_each(phis, part);
+    for_each(bytes, part);
+    auto *found = state.visits.find({fixed, values});
+    std::shared_ptr<const RecurrentCandidate> old = found ? *found : nullptr;
+    // Calls f with the condition on which each earlier visit has this state.
+    auto compare = [&](function_ref<void(Term)> f) {
+      auto visit = [&](const RecurrentCandidate *old) {
+        for (; old; old = old->previous.get()) {
+          Term repeats = t.land(reached, old->reached);
+          for (unsigned i = 0; i < phis.size() && !t.isFalse(repeats); ++i)
+            repeats = t.land(repeats, t.eq(phis[i], old->phis[i]));
+          for (unsigned i = 0; i < bytes.size() && !t.isFalse(repeats); ++i)
+            repeats = t.land(repeats, t.eq(bytes[i], old->memory[i]));
           if (!t.isFalse(repeats))
-            (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
+            f(repeats);
         }
-      }
-      state.candidates = std::make_shared<RecurrentCandidate>(
-          RecurrentCandidate{reached, phis, bytes, state.candidates});
+      };
+      state.visits.forObjects([&](uint64_t other) {
+        if (other != fixed)
+          state.visits.forObject(other, [&](auto, const auto &old) { visit(old.get()); });
+      });
+      visit(old.get());
+    };
+    if (equalities || !stack.front()->hasFnAttribute("vereda.recurrent.registers")) {
+      compare([&](Term repeats) {
+        (equalities ? equalities : opts.checkedLassoCandidates)->push_back(repeats);
+      });
+      state.visits.set({fixed, values}, std::make_shared<RecurrentCandidate>(
+          RecurrentCandidate{reached, phis, bytes, old}));
       return;
     }
-    if (state.memory.empty())
-      state.memory = bytes;
-    assert(state.memory.size() == bytes.size());
-    Term repeats = t.land(reached, state.saved);
-    for (unsigned i = 0; i < phis.size(); ++i)
-      repeats = t.land(repeats, t.eq(phis[i], state.phis[i]));
-    for (unsigned i = 0; i < bytes.size(); ++i)
-      repeats = t.land(repeats, t.eq(bytes[i], state.memory[i]));
+    Term repeats = t.boolean(false);
+    compare([&](Term one) { repeats = t.lor(repeats, one); });
     // The saved state belongs to a strictly earlier visit. Independent
     // nondet calls are existential choices: repeat the finite sequence of
     // choices on this cycle forever. No fairness restriction is assumed.
     static const char recurrentClaim = 0;
     claim(checks::Property::NonTermination, loopLocation(l),
           "repeated loop-header state", "", 0, repeats, {l, &recurrentClaim});
-    Term save = t.land(t.land(reached, t.lnot(state.saved)),
-                       enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
+    // One saved visit for each group. Which one is a choice, unless all of
+    // the group's visits have the same constant state.
+    auto next = std::make_shared<RecurrentCandidate>(RecurrentCandidate{
+        old ? old->reached : t.boolean(false), old ? old->phis : phis,
+        old ? old->memory : bytes, nullptr});
+    Term save = t.land(reached, t.lnot(next->reached));
+    if (!constant)
+      save = t.land(save, enc.fresh(Type::getInt1Ty(l->getHeader()->getContext()), "lasso.save"));
     for (unsigned i = 0; i < phis.size(); ++i)
-      state.phis[i] = t.ite(save, phis[i], state.phis[i]);
+      next->phis[i] = t.ite(save, phis[i], next->phis[i]);
     for (unsigned i = 0; i < bytes.size(); ++i)
-      state.memory[i] = t.ite(save, bytes[i], state.memory[i]);
-    state.saved = t.lor(state.saved, save);
+      next->memory[i] = t.ite(save, bytes[i], next->memory[i]);
+    next->reached = t.lor(next->reached, save);
+    state.visits.set({fixed, values}, next);
   }
 
   // Collect every descendant, including those in direct callees. Checked

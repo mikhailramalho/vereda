@@ -4,6 +4,7 @@
 #include "util/log.h"
 
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/AttributeMask.h>
 #include <llvm/IR/InstIterator.h>
@@ -112,15 +113,27 @@ bool allocation(CallInst &c, Object &object, bool prepared) {
 
 // Nonnegative indices bound every intermediate address, even before
 // preparation strips inbounds. A variable stride must preserve alignment.
+// past tells whether an index passes the end of an array it names.
 bool offset(const GEPOperator *gep, const DataLayout &dl, uint64_t align,
-            uint64_t &first, uint64_t &last) {
+            uint64_t &first, uint64_t &last, bool &past) {
   unsigned bits = dl.getIndexTypeSizeInBits(gep->getType());
   if (!gep->getType()->isPointerTy() || !bits || bits > 64 || gep->getInRange() ||
-      !recurrentIntegerObject(gep->getSourceElementType()))
+      !recurrentRecord(gep->getSourceElementType()))
     return false;
   uint64_t max = (uint64_t(1) << (bits - 1)) - 1;
+  Type *outer = nullptr; // what the index selects from; the first one steps
   for (auto it = gep_type_begin(gep), end = gep_type_end(gep);
        it != end; ++it) {
+    llvm::scope_exit descend([&] { outer = it.getIndexedType(); });
+    if (StructType *record = it.getStructTypeOrNull()) {
+      uint64_t field = dl.getStructLayout(record)->getElementOffset(
+          cast<ConstantInt>(it.getOperand())->getZExtValue());
+      if (last > max || field > max - last)
+        return false;
+      first += field;
+      last += field;
+      continue;
+    }
     uint64_t stride = dl.getTypeAllocSize(it.getIndexedType());
     Value *index = it.getOperand();
     uint64_t n;
@@ -144,6 +157,7 @@ bool offset(const GEPOperator *gep, const DataLayout &dl, uint64_t align,
         return false;
       n = mask->getZExtValue();
     }
+    past |= outer && n >= cast<ArrayType>(outer)->getNumElements();
     if (last > max || (stride && n > (max - last) / stride))
       return false;
     if (c)
@@ -226,6 +240,72 @@ bool validAccesses(const Instruction *root, const Object &object, const Dominato
   return true;
 }
 
+// Whether each access finds the local live, and each read finds its bytes
+// written since the latest start of the local's lifetime, on every path. With
+// arbitrary, a read may also find a local never written since the function was
+// entered, whose one arbitrary value nondetLocals stores; never a value from
+// a lifetime that has ended. As liveWhenAccessed judges a promoted local.
+bool validPlace(const AllocaInst &a, const Object &object, bool arbitrary) {
+  enum : uint8_t { Dead = 1, Never = 2, Written = 4, Stale = 8 };
+  DenseMap<const BasicBlock *, SmallVector<std::pair<const Instruction *, const Access *>, 4>> uses;
+  bool marked = false;
+  for (const User *u : a.users())
+    if (auto *marker = dyn_cast<LifetimeIntrinsic>(u)) {
+      marked = true;
+      uses[marker->getParent()].push_back({marker, nullptr});
+    }
+  // Each range that is read, and none at all for the lifetime alone.
+  DenseSet<std::pair<uint64_t, uint64_t>> ranges{{0, 0}};
+  for (const Access &access : object.accesses) {
+    uses[access.site->getParent()].push_back({access.site, &access});
+    if (access.read)
+      ranges.insert({access.begin, access.end});
+  }
+  for (auto &[bb, sites] : uses)
+    stable_sort(sites, [](auto &x, auto &y) {
+      return x.first != y.first && x.first->comesBefore(y.first);
+    });
+  const BasicBlock *entry = &a.getFunction()->getEntryBlock();
+  return all_of(ranges, [&](auto range) {
+    auto [begin, end] = range;
+    DenseMap<const BasicBlock *, uint8_t> in{{entry, marked ? Dead | Never : Never}};
+    SmallVector<const BasicBlock *, 16> work{entry};
+    while (!work.empty()) {
+      const BasicBlock *bb = work.pop_back_val();
+      uint8_t s = in.lookup(bb);
+      if (auto found = uses.find(bb); found != uses.end())
+        for (auto [site, access] : found->second) {
+          if (!access) {
+            if (cast<IntrinsicInst>(site)->getIntrinsicID() == Intrinsic::lifetime_start)
+              s = (s & Never) | (s & (Written | Stale) ? Stale : 0);
+            else
+              s |= Dead;
+            continue;
+          }
+          if (s & Dead)
+            return false;
+          if (access->read && access->begin < end && begin < access->end &&
+              ((s & Stale) || (!arbitrary && s != Written)))
+            return false;
+          if (!access->read && access->begin <= begin && access->end >= end && begin < end)
+            s = Written;
+        }
+      for (const BasicBlock *succ : successors(bb))
+        if (uint8_t &old = in[succ]; (old | s) != old) {
+          old |= s;
+          work.push_back(succ);
+        }
+    }
+    return true;
+  });
+}
+
+// Whether nondetLocals gives every byte that can be read a value.
+bool arbitraryValue(Type *type) {
+  auto *record = dyn_cast<StructType>(type);
+  return record ? all_of(record->elements(), arbitraryValue) : type->isIntegerTy();
+}
+
 // A pointer slot may only be read and written as a whole pointer. Its
 // initializer and ALL stores (also in callees) contribute alternatives.
 // The address computation itself may read another slot. Such loads are
@@ -243,8 +323,17 @@ struct Audit {
     const Value *root;
     const Instruction *site;
     uint64_t first, last;
+    bool past = false;
   };
   using Targets = SmallVector<Target, 2>;
+
+  bool wholeBytes(Type *type) const {
+    while (auto *array = dyn_cast<ArrayType>(type))
+      type = array->getElementType();
+    if (auto *record = dyn_cast<StructType>(type))
+      return all_of(record->elements(), [&](Type *field) { return wholeBytes(field); });
+    return dl.getTypeAllocSizeInBits(type) == type->getIntegerBitWidth();
+  }
 
   bool place(const Value *p, const Instruction *use, uint64_t align, Targets &targets) {
     unsigned budget = 512;
@@ -255,16 +344,16 @@ struct Audit {
                unsigned &budget, unsigned depth) {
     if (depth > 32)
       return false;
-    SmallVector<Target, 4> todo{{p, use, 0, 0}};
+    SmallVector<Target, 4> todo{{p, use, 0, 0, false}};
     // A cycle or too many alternatives refuses the entire proof. Never
     // retain a proper subset, even for an apparently unreachable arm.
     while (!todo.empty()) {
-      auto [v, site, first, last] = todo.pop_back_val();
+      auto [v, site, first, last, past] = todo.pop_back_val();
       if (!budget-- || !v || !v->getType()->isPointerTy() || v->getType()->getPointerAddressSpace())
         return false;
-      auto push = [&](const Value *value) { todo.push_back({value, site, first, last}); };
+      auto push = [&](const Value *value) { todo.push_back({value, site, first, last, past}); };
       if (auto *gep = dyn_cast<GEPOperator>(v)) {
-        if (!offset(gep, dl, align, first, last))
+        if (!offset(gep, dl, align, first, last, past))
           return false;
         push(gep->getPointerOperand());
       } else if (auto *sel = dyn_cast<SelectInst>(v)) {
@@ -280,7 +369,7 @@ struct Audit {
         if (it == callers.end())
           return false;
         for (auto *c : it->second)
-          todo.push_back({c->getArgOperand(arg->getArgNo()), c, first, last});
+          todo.push_back({c->getArgOperand(arg->getArgNo()), c, first, last, past});
       } else if (auto *ld = dyn_cast<LoadInst>(v)) {
         Targets slots;
         if (!resolve(ld->getPointerOperand(), site, 1, slots, budget, depth + 1))
@@ -302,7 +391,7 @@ struct Audit {
             return false;
         }
       } else if (isa<GlobalVariable>(v) || (isa<Instruction>(v) && objects.count(cast<Instruction>(v))))
-        targets.push_back({v, site, first, last});
+        targets.push_back({v, site, first, last, past});
       else
         return false;
     }
@@ -318,7 +407,7 @@ struct Audit {
     Targets targets;
     if (!place(p, &inst, align, targets))
       return false;
-    for (auto [root, site, first, last] : targets) {
+    for (auto [root, site, first, last, past] : targets) {
       uint64_t size, alignment;
       Type *type = nullptr;
       if (auto *g = dyn_cast<GlobalVariable>(root)) {
@@ -340,6 +429,9 @@ struct Audit {
         alignment = object.alignment;
         if (auto *a = dyn_cast<AllocaInst>(root))
           type = a->getAllocatedType();
+        // An index past an array member reaches the next one in memory only.
+        if (past && type && !recurrentIntegerObject(type))
+          return false;
         // A callee may not execute its store. It cannot justify the
         // caller's initialization, even when the call dominates a load.
         if (!ty)
@@ -365,9 +457,7 @@ struct Audit {
       if (ty && !slot && !flag && ty->getIntegerBitWidth() % 8)
         return false;
       if (type && !slot && !flag) {
-        while (auto *array = dyn_cast<ArrayType>(type))
-          type = array->getElementType();
-        if (dl.getTypeAllocSizeInBits(type) != type->getIntegerBitWidth())
+        if (!wholeBytes(type))
           return false;
       }
       if (ty)
@@ -410,7 +500,7 @@ struct Audit {
 } // namespace
 
 bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &functions,
-                     bool prepared, RecurrentMemory &plan) {
+                     bool prepared, RecurrentMemory &plan, bool places) {
   plan.clear();
   const DataLayout &dl = entry.getDataLayout();
   Audit audit{dl, plan};
@@ -427,7 +517,8 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
         Type *type = a->getAllocatedType();
         if (!a->isStaticAlloca() || a->getAddressSpace() ||
             a->isUsedWithInAlloca() || a->isSwiftError() ||
-            (!type->isPointerTy() && !recurrentIntegerObject(type)))
+            (!type->isPointerTy() &&
+             !(places ? recurrentRecord(type) : recurrentIntegerObject(type))))
           return recurrentRefuse("local of a struct, float or other type", &i);
         auto &object = audit.objects[a];
         // Clang spells alloca(sizeof(T)) as multiple bytes. Require the
@@ -496,12 +587,59 @@ bool recurrentMemory(Function &entry, const DenseMap<Function *, bool> &function
       // Scalar spills are promoted only after writtenBeforeRead and
       // liveWhenAccessed have checked all paths, including disjoint arms.
       auto *a = dyn_cast<AllocaInst>(&i);
-      if (!prepared && a && !a->isArrayAllocation() && !a->getAllocatedType()->isArrayTy())
+      bool array = !a || a->isArrayAllocation() || a->getAllocatedType()->isArrayTy();
+      if (!prepared && !array && (!places || recurrentSlot(*a)))
         continue;
-      if (!validAccesses(&i, it->second, dt))
+      if (array || !places
+              ? !validAccesses(&i, it->second, dt)
+              : !validPlace(*a, it->second, !prepared && arbitraryValue(a->getAllocatedType())))
         return recurrentRefuse("object read before it is written, or after its lifetime", &i);
     }
   }
   return true;
+}
+
+DenseSet<const Value *> recurrentDeciding(const DenseMap<Function *, bool> &functions,
+                                          const RecurrentMemory &plan) {
+  DenseMap<const Function *, SmallVector<const CallInst *, 2>> callers;
+  DenseMap<const Value *, SmallVector<std::pair<const StoreInst *, RecurrentRange>, 4>> stores;
+  SmallVector<const Value *, 32> work;
+  for (auto [f, admitted] : functions)
+    for (const Instruction &i : instructions(f)) {
+      if (auto *st = dyn_cast<StoreInst>(&i)) {
+        work.push_back(st->getPointerOperand());
+        if (auto it = plan.find(st); it != plan.end())
+          for (const RecurrentRange &range : it->second)
+            stores[range.root].push_back({st, range});
+      } else if (auto *c = dyn_cast<CallInst>(&i); c && functions.contains(calledFunction(*c)))
+        callers[calledFunction(*c)].push_back(c);
+      else if (isa<CallInst>(i) || (i.isTerminator() && !isa<ReturnInst>(i)))
+        append_range(work, i.operands());
+    }
+  DenseSet<const Value *> deciding;
+  while (!work.empty()) {
+    const Value *v = work.pop_back_val();
+    if (!isa<Instruction, Argument>(v) || !deciding.insert(v).second)
+      continue;
+    if (auto *arg = dyn_cast<Argument>(v)) {
+      for (const CallInst *c : callers.lookup(arg->getParent()))
+        work.push_back(c->getArgOperand(arg->getArgNo()));
+      continue;
+    }
+    auto *i = cast<Instruction>(v);
+    if (auto *c = dyn_cast<CallInst>(i); c && functions.contains(calledFunction(*c))) {
+      for (const BasicBlock &bb : *calledFunction(*c))
+        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+          append_range(work, ret->operands());
+      continue;
+    }
+    append_range(work, i->operands());
+    if (auto it = plan.find(i); isa<LoadInst>(i) && it != plan.end())
+      for (const RecurrentRange &read : it->second)
+        for (auto &[st, written] : stores.lookup(read.root))
+          if (written.begin < read.end && read.begin < written.end)
+            work.push_back(st->getValueOperand());
+  }
+  return deciding;
 }
 } // namespace vereda::ir
