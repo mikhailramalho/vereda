@@ -1117,7 +1117,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                                     bool witnessReplay = false,
                                     function_ref<bool(BaseYield)> advanceBase = {},
                                     std::vector<InnerRefinement> *hints = nullptr,
-                                    unsigned yieldAt = 0) {
+                                    unsigned yieldAt = 0, bool coveredEntry = false) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -1272,6 +1272,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
       if (k != 1 || abstractInner.empty() || sample)
         opts.candidateTransition = &state.transition;
       opts.inductionHeader = header;
+      opts.coveredEntry = coveredEntry;
       opts.arbitraryHeader = &state.arbitraryHeader;
       opts.inductionPath = path;
       opts.finishedBounds = &finishedBounds;
@@ -4051,6 +4052,7 @@ static int run(int argc, char **argv) {
     // no lazy inner producer ran, so solving it again could only repeat its
     // answer. Lazy producers visit each header once; other changes drop a
     // candidate. Rejection history survives these restarts.
+    vereda::solver::ProofRound proofs(stepHeaders.size() > 1 && depth != 0);
     bool stepsHold, retry;
     do {
       retry = false;
@@ -4147,7 +4149,10 @@ static int run(int argc, char **argv) {
                                      (additionalHypotheses && stepHeaders.size() > 1),
                                  !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
-                                 std::exchange(yieldAt, 0));
+                                 std::exchange(yieldAt, 0),
+                                 !resume && path.empty() && !workers.step() && !deferredBound &&
+                                     incomplete.empty() && stepHeaders[j] && retained &&
+                                     retained->walk && retained->walk->coversEntry(stepHeaders[j], depth));
           };
           ++invocation;
           std::optional<vereda::walker::Candidates> saved;

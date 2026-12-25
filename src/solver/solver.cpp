@@ -19,6 +19,33 @@ using namespace llvm;
 
 namespace vereda::solver {
 
+static thread_local ProofRound *activeRound = nullptr;
+
+ProofRound::ProofRound(bool enabled) : previous(activeRound) {
+  activeRound = enabled ? this : nullptr;
+}
+
+ProofRound::~ProofRound() { activeRound = previous; }
+
+bool ProofRound::lookup(const std::string &key) {
+  if (!proved.contains(key))
+    return false;
+  ++reused;
+  return true;
+}
+
+void ProofRound::discard() {
+  decltype(proved){}.swap(proved);
+}
+
+void ProofRound::remember(std::string key) {
+  try {
+    proved.insert(std::move(key));
+  } catch (const std::bad_alloc &) {
+    discard();
+  }
+}
+
 #if CAMADA_HAVE_BITWUZLA
 namespace {
 using Assumptions = std::vector<camada::SMTExprRef>;
@@ -93,6 +120,10 @@ bool refineStackLayout(encode::Terms &t, Assumptions *order) {
 // asserts the assumption takes the level. Keeping them cannot change an
 // answer: each defines a fresh variable from its inputs. Measured in
 // docs/survey/2026-11-23-what-the-decrement-test-s-solve-depends-on.md.
+// Only our induction adapters expose their assertion stacks.
+struct Bitwuzla;
+static thread_local DenseMap<camada::SMTSolver *, Bitwuzla *> steps;
+
 struct Bitwuzla : camada::BitwuzlaSolver {
   bool incremental;
   bool inductionStep;
@@ -104,13 +135,145 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       : incremental(incremental), inductionStep(inductionStep) {
     reset(); // configureOptions applies only from here on
     throwOnAbort();
+    if (inductionStep)
+      steps[this] = this;
     if (!inductionStep)
-      encode::Terms::setLayoutValidator(*this, [this](encode::Terms &t) {
-        return refineStackLayout(t, suggestedOrder);
-      });
+      encode::Terms::setLayoutValidator(
+          *this, [this](encode::Terms &t) { return refineStackLayout(t, suggestedOrder); });
   }
-  ~Bitwuzla() override { encode::Terms::setLayoutValidator(*this, {}); }
+  ~Bitwuzla() override {
+    steps.erase(this);
+    encode::Terms::setLayoutValidator(*this, {});
+  }
+  // Track original inputs. Backend preprocessing may rewrite the current
+  // assertions using earlier substitutions. Steps can resume across bounds.
+  Assumptions roots;
+  std::vector<size_t> levels;
+  void addConstraintImpl(const camada::SMTExprRef &x) override {
+    BitwuzlaSolver::addConstraintImpl(x);
+    if (inductionStep)
+      roots.push_back(x);
+  }
+  void pushImpl(unsigned n) override {
+    BitwuzlaSolver::pushImpl(n);
+    if (inductionStep)
+      levels.insert(levels.end(), n, roots.size());
+  }
+  void renewImpl() override {
+    levels.clear();
+    roots.clear();
+    BitwuzlaSolver::renewImpl();
+  }
+  void resetImpl() override {
+    levels.clear();
+    roots.clear();
+    BitwuzlaSolver::resetImpl();
+  }
+  // Serialize the entire asserted and assumed DAG in preorder. First
+  // visits introduce numbered symbols. Later references preserve aliasing
+  // across both lists, so only bijective renaming is ignored. Use the full
+  // byte string for equality. Integers use unsigned LEB128.
+  std::string canonical(const Assumptions &query) {
+    if (TimeoutMs)
+      return {};
+    // get_children exports references in a borrowed buffer. Keep the
+    // handles alive until traversal ends and release even on unsupported sorts.
+    SmallVector<BitwuzlaTerm> owned;
+    auto cleanup = scope_exit([&] {
+      for (auto t : owned)
+        bitwuzla_term_release(t);
+    });
+    std::string key;
+    DenseMap<uint64_t, uint64_t> ids;
+    SmallVector<BitwuzlaTerm> todo;
+    auto put = [&](uint64_t v) {
+      while (v >= 128) {
+        key.push_back(char(128 | (v & 127)));
+        v >>= 7;
+      }
+      key.push_back(char(v));
+    };
+    auto append = [&](const Assumptions &terms) {
+      put(terms.size());
+      for (auto &x : terms) {
+        todo.push_back(static_cast<const camada::BitwExpr &>(*x).Expr);
+        while (!todo.empty()) {
+          auto a = todo.pop_back_val();
+          auto [it, fresh] = ids.try_emplace(bitwuzla_term_get_id(a), ids.size());
+          put(fresh);
+          put(it->second);
+          if (!fresh)
+            continue;
+          if (bitwuzla_term_is_var(a))
+            return false;
+          put(bitwuzla_term_get_kind(a));
+          auto sort = [&](BitwuzlaSort s) {
+            auto drop = scope_exit([&] { bitwuzla_sort_release(s); });
+            if (bitwuzla_sort_is_bool(s))
+              put(0);
+            else if (bitwuzla_sort_is_bv(s))
+              put(bitwuzla_sort_bv_get_size(s));
+            else
+              return false;
+            return true;
+          };
+          if (bitwuzla_term_is_fun(a)) {
+            put(2);
+            size_t arity;
+            auto f = bitwuzla_term_get_sort(a);
+            auto drop = scope_exit([&] { bitwuzla_sort_release(f); });
+            auto ds = bitwuzla_sort_fun_get_domain_sorts(f, &arity);
+            put(arity);
+            bool valid = true;
+            for (size_t i = 0; i < arity; ++i)
+              valid &= sort(ds[i]);
+            if (!valid)
+              return false;
+            if (!sort(bitwuzla_sort_fun_get_codomain(f)))
+              return false;
+          } else if (bitwuzla_term_is_array(a)) {
+            put(1);
+            if (!sort(bitwuzla_term_array_get_index_sort(a)) ||
+                !sort(bitwuzla_term_array_get_element_sort(a)))
+              return false;
+          } else {
+            put(0);
+            if (!sort(bitwuzla_term_get_sort(a)))
+              return false;
+          }
+          if (bitwuzla_term_is_value(a)) {
+            StringRef v(bitwuzla_term_value_get_str(a));
+            put(v.size());
+            key += v;
+          } else
+            put(0);
+          size_t n = 0;
+          if (bitwuzla_term_is_indexed(a)) {
+            auto params = bitwuzla_term_get_indices(a, &n);
+            put(n);
+            for (size_t i = 0; i < n; ++i)
+              put(params[i]);
+          } else
+            put(0);
+          auto args = bitwuzla_term_get_children(a, &n);
+          put(n);
+          for (size_t i = n; i; --i) {
+            todo.push_back(args[i - 1]);
+            owned.push_back(args[i - 1]);
+          }
+        }
+      }
+      return true;
+    };
+    if (!append(roots) || !append(query))
+      return {};
+    return key;
+  }
   void popImpl(unsigned n) override {
+    if (inductionStep && n) {
+      roots.resize(levels[levels.size() - n]);
+      levels.resize(levels.size() - n);
+    }
     BitwuzlaSolver::popImpl(n);
     encode::Terms::poppedLayoutScope(*this);
   }
@@ -291,7 +454,27 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
                                        JointQuery &joint, size_t &winner) {
   auto &s = t.solver();
   auto ask = [&](const camada::SMTExprRef &assumption) {
-    auto r = s.checkSatAssuming(t.withChainOrder({assumption}));
+    auto query = t.withChainOrder({assumption});
+#if CAMADA_HAVE_BITWUZLA
+    // Return only to the claim checker. A hit has no backend model or
+    // assumption core, and must still obey the driver's chain-order retry.
+    std::string key;
+    if (activeRound && !JointQuery::active)
+      if (auto *step = steps.lookup(&s)) {
+        try {
+          key = step->canonical(query);
+        } catch (const std::bad_alloc &) {
+          activeRound->discard();
+        }
+        if (!key.empty() && activeRound->lookup(key))
+          return camada::CheckResult::UNSAT;
+      }
+#endif
+    auto r = s.checkSatAssuming(query);
+#if CAMADA_HAVE_BITWUZLA
+    if (r == camada::CheckResult::UNSAT && !key.empty())
+      activeRound->remember(std::move(key));
+#endif
     // An offer interrupts this exact assumption, possibly just one path
     // of a split claim. A child that dies before delivering its index
     // leaves no answer. Resume sequential solving at the interrupted path.
