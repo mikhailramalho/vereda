@@ -84,8 +84,9 @@ static void checkIndices(unsigned bits) {
   assert(!verifyModule(*module, &errs()));
   auto *vars = module->getFunction("test")->getValueSymbolTable();
   auto offsets = [&](StringRef name) {
+    vereda::analysis::IndexValues indices(64);
     return vereda::analysis::pointerOffsets(*cast<GEPOperator>(vars->lookup(name)),
-                                            module->getDataLayout());
+                                            module->getDataLayout(), indices);
   };
   auto negative = offsets("negative");
   assert(negative.size() == 2 && is_contained(negative, APInt(bits, -128, true).getZExtValue()) &&
@@ -113,8 +114,9 @@ static void checkIndices(unsigned bits) {
   auto *call = cast<CallBase>(vars->lookup("call"));
   auto *addr = call->getCalledFunction()->getValueSymbolTable()->lookup("addr");
   auto &gep = *cast<GEPOperator>(addr);
-  assert(vereda::analysis::pointerOffsets(gep, module->getDataLayout()).empty());
-  auto actual = vereda::analysis::pointerOffsets(gep, module->getDataLayout(), call);
+  vereda::analysis::IndexValues anyCall(64), oneCall(64, call);
+  assert(vereda::analysis::pointerOffsets(gep, module->getDataLayout(), anyCall).empty());
+  auto actual = vereda::analysis::pointerOffsets(gep, module->getDataLayout(), oneCall);
   assert(actual.size() == 1 && actual.front() == 5);
 }
 

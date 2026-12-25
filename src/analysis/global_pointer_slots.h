@@ -2,8 +2,12 @@
 #pragma once
 #include <cstdint>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/ConstantRange.h>
+#include <map>
 #include <utility>
 
 namespace llvm {
@@ -19,19 +23,49 @@ class Value;
 
 namespace vereda::analysis {
 
+// Collect every value an integer expression can take: evaluate it over the
+// values of its operands, and over their ranges when those are too many to
+// list. Leaves are unrestricted, and no control flow, nowrap flag or poison
+// is relied on. A cycle meets the full range at the value it started from.
+// Each value is evaluated once, so share an object between queries on
+// unchanged IR. With a call site, the callee's parameters are its actuals.
+class IndexValues {
+  struct Possible {
+    llvm::ConstantRange range;
+    llvm::SmallSetVector<llvm::APInt, 4> values; // empty: too many to list
+  };
+  const llvm::CallBase *site;
+  llvm::DenseMap<const llvm::Value *, Possible> seen;
+
+  // The values that evaluate() reads.
+  llvm::SmallVector<const llvm::Value *, 2> inputs(const llvm::Value *v) const;
+  Possible evaluate(const llvm::Value *v) const;
+
+public:
+  const unsigned limit;
+  explicit IndexValues(unsigned limit, const llvm::CallBase *site = nullptr)
+      : site(site), limit(limit) {}
+
+  // An empty result means the values could not be listed. The next call
+  // may invalidate it.
+  llvm::ArrayRef<llvm::APInt> list(const llvm::Value *index);
+};
+
 // Enumerate possible GEP byte offsets in pointer-width arithmetic.
 // An empty result means the range could not be enumerated.
 llvm::SmallVector<uint64_t, 4> pointerOffsets(const llvm::GEPOperator &gep,
                                               const llvm::DataLayout &dl,
-                                              const llvm::CallBase *site = nullptr);
+                                              IndexValues &indices);
 
-// Share only CFG facts across loads in one scan of unchanged IR.
+// Share CFG facts and index values across loads in one scan of unchanged IR.
 class SlotMerges {
   llvm::SmallPtrSet<const llvm::Function *, 2> checked;
   llvm::SmallPtrSet<const llvm::BasicBlock *, 8> blocks;
+  std::map<const llvm::CallBase *, IndexValues> values;
 
 public:
   bool contains(const llvm::PHINode &phi);
+  IndexValues &indices(const llvm::CallBase *site);
 };
 
 // Each pair names a global and a byte offset. An empty result means

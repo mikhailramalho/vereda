@@ -20,8 +20,13 @@ results. Flags, attributes and metadata are not read. An operation that LLVM
 leaves without a value for some of the operands (a shift by the width or
 more, a division by zero, a signed division that overflows) has an
 unrestricted result. A value on a cycle is first given its full range, so
-what the cycle computes covers every round. The visit budget of 64 stays; it
-now counts values, not paths, and a value met without budget is unrestricted.
+what the cycle computes covers every round.
+
+The old limit of 64 visits per index is gone. A first version kept it, and a
+long expression h then used it up before the 5 of h % 5 was read, which lost
+proofs the old code had. Each value is evaluated once per scan, however many
+addresses use it, and a worklist replaces recursion, so the work ends without
+a limit. The limits on the length of a list are unchanged.
 
 ## Measured
 
@@ -41,10 +46,22 @@ k-induction with 60 s of CPU time.
 
 Of 2710 sv-benchmarks tasks run for 5 s each, 91 list a varying index. In 55
 of them the new code lists one the old code could not, most often a phi of
-two constants; it never lists fewer or looser values. On 40 of the 91, with
+two constants. This scan and the next comparison ran the first version, with
+the visit limit. No task in the scan listed fewer values, but the scan holds
+no index as long as the ones that limit lost. On 40 of the 91, with
 60 s of CPU time each, no verdict changes: three FALSE, two UNKNOWN and 35
 without an answer on both sides. The five that end take 18.5 s before and
 18.6 s after in total.
+
+Run times on long expressions, without the visit limit (user CPU time, all
+proved on both sides):
+
+| program | before | after |
+|---|---|---|
+| 4000 operations, one address | 0.26 s | 0.27 s |
+| 100000 operations, one address | 5.1 s | 5.6 s |
+| 4000 operations, 1000 addresses along them | 0.50 s | 0.51 s |
+| 6000 operations on bytes, one address | 2.9 s | 2.9 s |
 
 ## Not adopted
 

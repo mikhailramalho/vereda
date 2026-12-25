@@ -22,84 +22,97 @@ using Target = std::pair<const Value *, uint64_t>;
 constexpr unsigned MaxWork = 256;
 using Offsets = SmallVector<uint64_t, 4>;
 
-// Collect every value an integer expression can take: evaluate it over the
-// values of its operands, and over their ranges when those are too many to
-// list. Leaves are unrestricted, and no control flow, nowrap flag or poison
-// is relied on. Each value is visited once. A cycle meets the full range at
-// the value it started from.
-class IndexValues {
-  struct Possible {
-    ConstantRange range;
-    SmallSetVector<APInt, 4> values; // empty: too many to list
-  };
-  const CallBase *site;
-  const unsigned limit;
-  unsigned budget = 64;
-  DenseMap<const Value *, Possible> seen;
+// Whether LLVM gives the operation a value for all of these operands.
+bool defined(const BinaryOperator &op, const ConstantRange &a, const ConstantRange &b) {
+  unsigned width = b.getBitWidth();
+  if (op.isShift())
+    return b.getUnsignedMax().ult(width);
+  if (op.isIntDivRem())
+    return !b.contains(APInt::getZero(width)) &&
+           !(b.contains(APInt::getAllOnes(width)) && a.contains(APInt::getSignedMinValue(width)));
+  return true;
+}
 
-  // Whether LLVM gives the operation a value for all of these operands.
-  static bool defined(const BinaryOperator &op, const ConstantRange &a, const ConstantRange &b) {
-    unsigned width = b.getBitWidth();
-    if (op.isShift())
-      return b.getUnsignedMax().ult(width);
-    if (op.isIntDivRem())
-      return !b.contains(APInt::getZero(width)) &&
-             !(b.contains(APInt::getAllOnes(width)) && a.contains(APInt::getSignedMinValue(width)));
-    return true;
+} // namespace
+
+SmallVector<const Value *, 2> IndexValues::inputs(const Value *v) const {
+  if (auto *arg = dyn_cast<Argument>(v)) {
+    if (site && arg->getParent() == site->getCalledFunction())
+      if (auto *actual = ir::calledArgument(*site, *arg))
+        return {actual};
+  } else if (isa<SelectInst, PHINode, BinaryOperator, TruncInst, ZExtInst, SExtInst>(v)) {
+    auto operands = drop_begin(cast<Instruction>(v)->operands(), isa<SelectInst>(v));
+    return {operands.begin(), operands.end()};
   }
+  return {};
+}
 
-  Possible evaluate(const Value *v) {
-    unsigned width = v->getType()->getIntegerBitWidth();
-    Possible out{ConstantRange::getFull(width), {}};
-    if (auto *c = dyn_cast<ConstantInt>(v))
-      return {c->getValue(), {}};
-    if (auto *arg = dyn_cast<Argument>(v)) {
-      auto *actual = site && arg->getParent() == site->getCalledFunction()
-                         ? ir::calledArgument(*site, *arg) : nullptr;
-      return actual ? of(actual) : out;
-    }
-    auto add = [&](const ConstantRange &result) {
-      if (out.values.size() <= limit)
-        out.values.insert(*result.getSingleElement());
-    };
-    if (isa<SelectInst, PHINode>(v)) {
-      out.range = ConstantRange::getEmpty(width);
-      bool listed = true;
-      for (const Value *op : drop_begin(cast<Instruction>(v)->operands(), isa<SelectInst>(v))) {
-        Possible a = of(op);
-        out.range = out.range.unionWith(a.range);
-        listed &= !a.values.empty();
-        for (const APInt &x : a.values)
-          add(x);
-      }
-      if (!listed)
-        out.values.clear();
-    } else if (isa<TruncInst, ZExtInst, SExtInst>(v)) {
-      auto *cast = llvm::cast<CastInst>(v);
-      Possible a = of(cast->getOperand(0));
-      out.range = a.range.castOp(cast->getOpcode(), width);
-      for (const APInt &x : a.values)
-        add(ConstantRange(x).castOp(cast->getOpcode(), width));
-    } else if (auto *op = dyn_cast<BinaryOperator>(v)) {
-      Possible a = of(op->getOperand(0)), b = of(op->getOperand(1));
-      if (!defined(*op, a.range, b.range))
-        return out;
-      out.range = a.range.binaryOp(op->getOpcode(), b.range);
-      for (const APInt &x : a.values)
-        for (const APInt &y : b.values)
-          add(ConstantRange(x).binaryOp(op->getOpcode(), y));
-    }
-    if (out.values.size() > limit)
-      out.values.clear();
+IndexValues::Possible IndexValues::evaluate(const Value *v) const {
+  unsigned width = v->getType()->getIntegerBitWidth();
+  Possible out{ConstantRange::getFull(width), {}};
+  if (auto *c = dyn_cast<ConstantInt>(v))
+    return {c->getValue(), {}};
+  auto operands = inputs(v);
+  if (operands.empty())
     return out;
+  auto of = [&](const Value *op) -> const Possible & { return seen.find(op)->second; };
+  if (isa<Argument>(v))
+    return of(operands[0]);
+  auto add = [&](const ConstantRange &result) {
+    if (out.values.size() <= limit)
+      out.values.insert(*result.getSingleElement());
+  };
+  if (isa<SelectInst, PHINode>(v)) {
+    out.range = ConstantRange::getEmpty(width);
+    bool listed = true;
+    for (const Value *op : operands) {
+      const Possible &a = of(op);
+      out.range = out.range.unionWith(a.range);
+      listed &= !a.values.empty();
+      for (const APInt &x : a.values)
+        add(x);
+    }
+    if (!listed)
+      out.values.clear();
+  } else if (auto *cast = dyn_cast<CastInst>(v)) {
+    const Possible &a = of(operands[0]);
+    out.range = a.range.castOp(cast->getOpcode(), width);
+    for (const APInt &x : a.values)
+      add(ConstantRange(x).castOp(cast->getOpcode(), width));
+  } else {
+    auto *op = llvm::cast<BinaryOperator>(v);
+    const Possible &a = of(operands[0]), &b = of(operands[1]);
+    if (!defined(*op, a.range, b.range))
+      return out;
+    out.range = a.range.binaryOp(op->getOpcode(), b.range);
+    // The remaining pairs add nothing once the whole range is listed.
+    for (const APInt &x : a.values)
+      for (const APInt &y : b.values) {
+        if (out.values.size() > limit || !out.range.isSizeLargerThan(out.values.size()))
+          break;
+        add(ConstantRange(x).binaryOp(op->getOpcode(), y));
+      }
   }
+  if (out.values.size() > limit)
+    out.values.clear();
+  return out;
+}
 
-  Possible of(const Value *v) {
-    auto [it, inserted] =
-        seen.try_emplace(v, Possible{ConstantRange::getFull(v->getType()->getIntegerBitWidth()), {}});
-    if (!inserted || !budget)
-      return it->second;
-    --budget;
+ArrayRef<APInt> IndexValues::list(const Value *index) {
+  // Evaluate a value once its inputs are done, without recursion: an
+  // expression can be as long as the function.
+  SmallVector<std::pair<const Value *, bool>> work{{index, false}};
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (!ready) {
+      unsigned width = v->getType()->getIntegerBitWidth();
+      if (!seen.try_emplace(v, Possible{ConstantRange::getFull(width), {}}).second)
+        continue;
+      work.emplace_back(v, true);
+      for (const Value *op : inputs(v))
+        work.emplace_back(op, false);
+      continue;
+    }
     Possible out = evaluate(v);
     if (out.values.empty() && !out.range.isEmptySet() && !out.range.isSizeLargerThan(limit)) {
       APInt x = out.range.getLower();
@@ -107,22 +120,14 @@ class IndexValues {
         out.values.insert(x++);
       while (x != out.range.getUpper());
     }
-    return seen.find(v)->second = out;
+    seen.find(v)->second = std::move(out);
   }
-
-public:
-  IndexValues(const CallBase *site, unsigned limit) : site(site), limit(limit) {}
-
-  // An empty result means the values could not be listed.
-  ArrayRef<APInt> list(const Value *v) {
-    of(v);
-    return seen.find(v)->second.values.getArrayRef();
-  }
-};
+  return seen.find(index)->second.values.getArrayRef();
+}
 
 // Mirror Encoder::gep, including sign extension of narrow indices. No
 // inbounds flag, dereferenceability attribute or branch fact is assumed.
-Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site, unsigned limit) {
+Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, IndexValues &indices) {
   unsigned bits = dl.getPointerSizeInBits();
   APInt start(bits, 0);
   SmallMapVector<Value *, APInt, 4> vars;
@@ -131,9 +136,8 @@ Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *si
     return {};
   Offsets result{start.getZExtValue()};
   for (auto &[index, scale] : vars) {
-    IndexValues possible(site, limit);
-    ArrayRef<APInt> values = possible.list(index);
-    if (values.empty() || values.size() > limit / result.size())
+    ArrayRef<APInt> values = indices.list(index);
+    if (values.empty() || values.size() > indices.limit / result.size())
       return {};
     Offsets next;
     for (uint64_t off : result)
@@ -144,11 +148,8 @@ Offsets offsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *si
   return result;
 }
 
-} // namespace
-
-Offsets pointerOffsets(const GEPOperator &gep, const DataLayout &dl, const CallBase *site) {
-  // Andersen retains at most 64 precise facts at a node.
-  return offsets(gep, dl, site, 64);
+IndexValues &SlotMerges::indices(const CallBase *site) {
+  return values.try_emplace(site, MaxWork, site).first->second;
 }
 
 // Induction can enter any loop header with arbitrary PHI values. In a
@@ -214,7 +215,7 @@ bool slotsAt(const LoadInst &load, const CallBase *site, SlotMerges &merges, Tar
       if (!add(actual, off))
         return false;
     } else if (auto *gep = dyn_cast<GEPOperator>(v)) {
-      auto deltas = offsets(*gep, dl, site, MaxWork);
+      auto deltas = pointerOffsets(*gep, dl, merges.indices(site));
       if (deltas.empty())
         return false;
       for (uint64_t delta : deltas)
