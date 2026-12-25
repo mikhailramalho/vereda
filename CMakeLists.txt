@@ -37,6 +37,7 @@ add_library(libvereda STATIC
   src/analysis/differences.cpp
   src/analysis/source_invariant.cpp
   src/analysis/andersen.cpp
+  src/analysis/pointer_bytes.cpp
   src/analysis/global_pointer_slots.cpp
   src/analysis/candidates.cpp
   src/analysis/intervals.cpp

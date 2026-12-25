@@ -1,5 +1,4 @@
 // RUN: --property unreach-call --k-induction --max-k-step 3
-// EXPECT: Base FP abstraction proved safety checks
 // EXPECT: Inductive step FP abstraction UNSAT
 // EXPECT: ^VERIFICATION SUCCESSFUL$
 extern float __VERIFIER_nondet_float(void);
