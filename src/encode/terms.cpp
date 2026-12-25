@@ -6372,6 +6372,10 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
     // reaches the formula twice, folded and not.
     b = go(b);
     Ref arr = a, i, v, at;
+    // A read the path says nothing about stays the term it is, even past
+    // stores its index never equals: another prefix would be a second read
+    // of the same value, without the facts kept for the first.
+    bool learned = b != n->b;
     while (budget && stored(arr, at, i, v)) {
       --budget;
       Ref same = eq(b, i);
@@ -6387,9 +6391,10 @@ Ref Terms::assumed(const Ref &x, Known known, Assumed &memo, unsigned &budget, c
       }
       if (d < 0)
         break;
+      learned |= !isFalse(same);
       arr = at;
     }
-    if (r == x && (arr != a || b != n->b))
+    if (r == x && learned)
       r = select(arr, b);
     break;
   }
