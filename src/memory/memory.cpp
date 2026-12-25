@@ -5315,7 +5315,9 @@ Term Memory::readTable(const State &st, Term p, Type *ty,
   };
   if (rest.data && !uniform)
     add(t.boolean(true), rest); // the first arm needs no test
-  for (uint64_t i = 0, end = dense ? count + 1 : sparse.size(); i < end; ++i) {
+  // The last entry comes first, so the choice tests ascending offsets and ends
+  // in the last entry: the same term as a chain of tests of the entries in order.
+  for (uint64_t i = dense ? count + 1 : sparse.size(); i-- > 0;) {
     uint64_t pos = dense ? range->lo + i * stride : sparse[i];
     State::Cell e = entry(pos);
     if (!e.data || (uniform && rest.data && rest.data != e.data))
