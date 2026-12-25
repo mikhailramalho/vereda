@@ -3859,11 +3859,12 @@ static int run(int argc, char **argv) {
   };
   for (unsigned k = 1; unlimitedKSteps || k <= maxKStep; k += kStep) {
     if (!inductionStorageStop.empty()) {
-      if (workers.step())
-        return finish(unknown(inductionStorageStop));
       info() << "Abandoning induction after retained storage exhaustion; continuing base checks\n";
+      outs().flush();
       for (auto &step : retainedSteps)
         step.reset();
+      if (workers.step())
+        retained.reset(); // Only the base process still needs its prefix.
       inductionStorageExhausted = true;
       inductionStorageStop.clear();
     }
@@ -3887,7 +3888,12 @@ static int run(int argc, char **argv) {
     const size_t flags = sizeof(k) + 2;
     const size_t width = flags + 2 * stepHeaders.size() + candidates.list.size();
     if (workers.step()) {
+      // The step is the parent. Claiming UNKNOWN here would kill a live
+      // base. Drain its bounds until the ordinary handshake forwards its
+      // verdict (including UNKNOWN), or the worker disconnects.
       auto data = workers.next();
+      while (inductionStorageExhausted && !data.empty())
+        data = workers.next();
       if (data.empty())
         return finish(unknown("base worker lost after completed bounds"));
       std::memcpy(&k, data.data(), sizeof(k));
