@@ -6380,6 +6380,14 @@ static bool readsConstant(const Value *v, unsigned width, std::optional<uint64_t
   return false;
 }
 
+// Whether v decides anything but values nothing uses.
+static bool matters(const Value *v, SmallPtrSetImpl<const Value *> &seen) {
+  return seen.insert(v).second && any_of(v->users(), [&](const User *u) {
+    auto *i = cast<Instruction>(u);
+    return i->isTerminator() || i->mayHaveSideEffects() || matters(i, seen);
+  });
+}
+
 // Whether InstCombine folds this call to the C library function called name
 // without losing a read that may fail. It takes a string to end and a range
 // to be readable, so strlen(s) == 0 becomes a test of the first byte,
@@ -6409,14 +6417,17 @@ static bool foldKeepsReads(const CallBase &c, StringRef name) {
   if (name == "memchr")
     return constant(2) && known(0, constant(2));
   // Against one constant string no two operands are the same, and the fold
-  // to a memcmp needs the other to have the bytes. The fold of an empty string
-  // or a single byte to one load is lost with an unused result.
+  // to a memcmp needs the other to have the bytes. The loads that makes, or
+  // the one of an empty string, go when nothing uses the result.
+  SmallPtrSet<const Value *, 8> seen;
+  if (is_contained<StringRef>({"strcmp", "strncmp", "memcmp", "bcmp"}, name) && !matters(&c, seen))
+    return false;
   if (name == "strcmp")
-    return known(0, {}, true) || known(1, {}, true);
+    return known(0) || known(1);
   if (name == "strncmp")
-    return constant(2) > 1 && (known(0, {}, true) || known(1, {}, true));
+    return constant(2) && (known(0) || known(1));
   if (name == "memcmp" || name == "bcmp")
-    return constant(2) > 1 && (known(0, constant(2)) || known(1, constant(2)));
+    return constant(2) && (known(0, constant(2)) || known(1, constant(2)));
   return true;
 }
 

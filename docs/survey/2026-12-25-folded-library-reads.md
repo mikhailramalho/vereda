@@ -21,7 +21,9 @@ rule looks at the operands, before the first InstCombine. A call to a modelled
 function keeps the fold when the bytes it reads are constant and hold the
 zero, or the whole size, at a constant offset; the comparisons keep it when
 that is true of one operand, since the two then differ and the other side is
-read by a `memcmp` LLVM makes only when it has the bytes. Every other call is
+read by a `memcmp` LLVM makes only when it has the bytes. That `memcmp` may
+become loads, which go when nothing needs the result, so an unused comparison
+does not keep the fold. Every other call is
 marked `nobuiltin` and goes to its model, which makes each read. Constant
 strings fold as before.
 
@@ -32,6 +34,10 @@ With the fold gone, `memchr(s, c, 5)` on four bytes still passed: the walker
 reads a range of constant size whole, and only `memcmp` had a check of its
 length. A `memchr` whose constant size may leave the object now runs the
 model's loop, as one whose size is not constant already did.
+
+A call with an unused result now reaches the walk too, so a `memchr`, `strlen`,
+`strcmp`, `strchr` or `memcmp` through a pointer to an expired local or a freed
+block is reported. For expired locals this needs the lifetime checks of #2700.
 
 The mark is set only when the property counts memory accesses, so
 unreach-call runs do not change.
