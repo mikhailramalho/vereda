@@ -3374,7 +3374,7 @@ public:
       }
       Term offset = mem.offset(access.pointer);
       bool aligned = std::has_single_bit(access.bytes) &&
-                     (access.bytes == 1 || t.zeros(offset) >= unsigned(std::countr_zero(access.bytes)));
+                     (access.bytes == 1 || t.knownBits(offset).countMinTrailingZeros() >= unsigned(std::countr_zero(access.bytes)));
       info.push_back({mem.object(access.pointer), offset, start, aligned});
       widest = std::max(widest, access.bytes);
     }
