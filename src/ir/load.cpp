@@ -948,13 +948,17 @@ static void holdLeakRoots(Module &m, bool promoted) {
       if (auto *a = dyn_cast<AllocaInst>(&i); promoted && a && a->hasMetadata(DeclaredVariable))
         locals.push_back(a);
     }
+    auto held = [](Value *v, Value *by) {
+      return any_of(v->users(), [&](User *u) {
+        auto *c = dyn_cast<CallInst>(u);
+        return c && c->getCalledOperand() == by;
+      });
+    };
     for (AllocaInst *a : locals)
-      CallInst::Create(keep, {a}, "", std::next(a->getIterator()));
+      if (!held(a, keep.getCallee()))
+        CallInst::Create(keep, {a}, "", std::next(a->getIterator()));
     for (Instruction *v : values)
-      if (!isa<AllocaInst>(v) && none_of(v->users(), [&](User *u) {
-            auto *c = dyn_cast<CallInst>(u);
-            return c && c->getCalledFunction() == hold;
-          }))
+      if (!isa<AllocaInst>(v) && !held(v, hold))
         if (auto at = v->getInsertionPointAfterDef())
           CallInst::Create(hold, {v}, "", *at);
   }
@@ -7153,7 +7157,13 @@ static void normalizeRecursiveReturns(Function &f) {
 // mix loop and recursion bounds. Reapply only a complete elimination to the
 // original so its surviving instructions, debug records and weak handles keep
 // their identities. Failed probes leave the original body untouched.
-static void eliminateTailRecursion(Module &m) {
+// The leak check needs the variables of every waiting call, which one frame
+// for all calls loses: with memtrack, only a function whose frame holds no
+// pointer changes.
+static void eliminateTailRecursion(Module &m, bool memtrack) {
+  auto holdsPointer = [](const Value &v) {
+    return v.getType()->isPtrOrPtrVectorTy() || v.getType()->isAggregateType();
+  };
   auto recursive = [](Function &f) {
     return any_of(instructions(f), [&](Instruction &i) {
       auto *call = dyn_cast<CallBase>(&i);
@@ -7165,7 +7175,8 @@ static void eliminateTailRecursion(Module &m) {
   passes.addPass(TailCallElimPass());
   SmallVector<Function *, 16> candidates;
   for (Function &f : m)
-    if (!f.isDeclaration() && recursive(f))
+    if (!f.isDeclaration() && recursive(f) &&
+        !(memtrack && (any_of(f.args(), holdsPointer) || any_of(instructions(f), holdsPointer))))
       candidates.push_back(&f);
   for (Function *f : candidates) {
     ValueToValueMapTy values;
@@ -9214,10 +9225,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   keepOverrunLocals(*module);
   if (bool queried = queriesPointers(*module); derefCheck || queried)
     keepExpiredLocals(*module, queried);
-  if (derefCheck)
-    checkUnusedLoads(*module, false);
   if (memtrack)
     holdLeakRoots(*module, /*promoted=*/false);
+  if (derefCheck)
+    checkUnusedLoads(*module, false);
   if (Error e = runPipeline(*module, "function(sroa)"))
     return std::move(e);
   if (memtrack)
@@ -9284,7 +9295,6 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
     witnessBits(*module, *bits);
   if (Error e = runPipeline(*module, "function(bdce)"))
     return std::move(e);
-  dropLeakRootHolds(*module);
   stripUBAssumptions(*module);
   if (Error e = runPipeline(*module,
                             "function(scalarizer<load-store;variable-insert-extract>)"))
@@ -9333,9 +9343,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         ConstantFoldTerminator(&bb, true);
       removeUnreachableBlocks(f);
     }
-  // The leak check needs the variables of every waiting call.
-  if (!memtrack)
-    eliminateTailRecursion(*module);
+  eliminateTailRecursion(*module, memtrack);
   threadBoolPhis(*module);
   fixIrreducible(*module);
   for (Function &f : *module)
@@ -9520,6 +9528,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       for (User *u : f.users())
         if (auto *c = dyn_cast<CallBase>(u))
           c->addParamAttr(0, noCap);
+  dropLeakRootHolds(*module);
   // Infer captures(none) on defined functions and linked models (e.g. strcmp)
   // so globals passed only to non-capturing calls are not marked exposed.
   if (Error e = runPipeline(*module, "cgscc(function-attrs)"))
@@ -9534,7 +9543,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
   if (!multiProperty && !endOverflows) {
     auto held = holdExpiredLocals(*module);
     auto compared = holdComparedLocals(*module);
+    if (memtrack)
+      holdLeakRoots(*module, /*promoted=*/true);
     settleOverflowChecks(*module, library);
+    dropLeakRootHolds(*module);
     releaseComparedLocals(*module, compared);
     releaseExpiredLocals(*module, held);
     // InstCombine can remove dedicated exits and LCSSA

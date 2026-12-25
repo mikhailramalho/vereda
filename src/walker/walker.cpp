@@ -18080,6 +18080,16 @@ private:
             if (auto *def = dyn_cast_or_null<Instruction>(r->value))
               precise &= def != &i && dt.dominates(def, &i);
           }
+      // A record of one part says nothing exact about another it overlaps.
+      DenseMap<ir::DebugRootVariable, SmallVector<ir::DebugRootVariable, 2>> parts;
+      for (const auto &[part, precise] : it->second)
+        parts[{part.getVariable(), std::nullopt, part.getInlinedAt()}].push_back(part);
+      for (const auto &[whole, split] : parts)
+        for (const auto &a : split)
+          for (const auto &b : split)
+            if (!(a == b) && DIExpression::fragmentsOverlap(a.getFragmentOrDefault(),
+                                                            b.getFragmentOrDefault()))
+              it->second[a] = false;
     }
     return it->second;
   }
