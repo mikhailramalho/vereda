@@ -14794,7 +14794,10 @@ private:
         // saved before allocating the array; an alloca made since goes with
         // it, as natively. One made on another path was never allocated on
         // this one, so ending it too changes nothing.
-        auto saved = frame.stackSaves.find(enc.assuming(enc.value(c.getArgOperand(0))).id());
+        Term pointer = enc.value(c.getArgOperand(0));
+        auto saved = frame.stackSaves.find(pointer.id());
+        if (saved == frame.stackSaves.end()) // a choice the path has decided
+          saved = frame.stackSaves.find(enc.assuming(pointer).id());
         if (saved == frame.stackSaves.end())
           throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
         for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
