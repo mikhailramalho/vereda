@@ -4903,7 +4903,7 @@ private:
   // Tell apart the null and use-after-free checks of one call, per kind of
   // operand (ir's checkDereferences).
   static constexpr char callInvalidCheck = 0, callOffsetCheck = 0, divisorCheck = 0;
-  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck = 0, leakCheck = 0, formatCheck = 0;
+  static constexpr char nullCheck[5] = {}, freedCheck[5] = {}, invalidCheck[5] = {}, boundsCheck = 0, expiredCheck[2] = {}, leakCheck = 0, formatCheck = 0;
   // Tells apart the historical allocation claims of one instruction.
   static constexpr char historyCheck = 0;
   static bool decimalScan(const CallBase &c) {
@@ -8657,11 +8657,30 @@ private:
     return l->getHeader()->phis().empty() && registerNest(l);
   }
 
+  // Recomputing a constant displacement from the same frame argument or
+  // storage object after waking preserves the address. A reloaded pointer
+  // or a changing subscript would require a separate invariant.
+  static Value *waitBase(Value *p) {
+    while (auto *gep = dyn_cast<GEPOperator>(p)) {
+      if (!gep->hasAllConstantIndices()) return nullptr;
+      p = gep->getPointerOperand();
+    }
+    if (isa<GlobalVariable, Argument>(p)) return p;
+    auto *local = dyn_cast<AllocaInst>(p);
+    return local && local->isStaticAlloca() ? local : nullptr;
+  }
+
   // A wrapper may construct a private deadline and check the return
   // value. Its calls must have no observable effect except the wait and
   // checks, and every return must follow the wait. One invocation then
   // covers every choice of timeout or spurious return, including errors.
-  GlobalVariable *transparentWaitMutex(Loop *l, CallBase &site) {
+  Value *transparentWaitMutex(Loop *l, CallBase &site) {
+    // The direct wait has no deadline or wrapper assertions. Both
+    // addresses still undergo ordinary synchronization admission.
+    Function &callee = *site.getCalledFunction();
+    if (threads && callee.getMetadata("vereda.linked.model") &&
+        callee.getName() == "pthread_cond_wait" && site.arg_size() == 2)
+      return waitBase(site.getArgOperand(0)) ? waitBase(site.getArgOperand(1)) : nullptr;
     // An argument derived from a fresh predicate read could change a
     // helper's assertion on a later failed test.
     for (Value *arg : site.args())
@@ -8722,15 +8741,16 @@ private:
   // tests. Inspect the whole module independently of thread walk order.
   // Only direct probes on distinct global objects are disjoint. An
   // address-taken probe or an unresolved mutex may observe this lock.
-  static bool hasMutexProbe(const GlobalVariable &mutex) {
+  static bool hasMutexProbe(Module &module, Value *base) {
+    auto *mutex = dyn_cast<GlobalVariable>(base);
     for (StringRef name : {"pthread_mutex_trylock", "pthread_mutex_timedlock"})
-      if (auto *probe = mutex.getParent()->getNamedValue(name))
+      if (auto *probe = module.getNamedValue(name))
         for (const Use &use : probe->uses()) {
           auto *call = dyn_cast<CallBase>(use.getUser());
           if (!call || !call->isCallee(&use) || call->arg_empty())
             return true;
           auto *other = dyn_cast<GlobalVariable>(call->getArgOperand(0));
-          if (!other || other == &mutex || other->isDeclaration() || mutex.isDeclaration())
+          if (!mutex || !other || other == mutex || other->isDeclaration() || mutex->isDeclaration())
             return true;
         }
     return false;
@@ -8749,7 +8769,7 @@ private:
           return false;
     bool reads = false;
     BasicBlock *latch = l->getLoopLatch();
-    bool readsInLatch = false, onlySCLoads = true;
+    bool readsInLatch = false, onlySCLoads = true, fields = false;
     SmallVector<CallBase *, 2> sync;
     AtomicCmpXchgInst *cas = nullptr;
     for (BasicBlock *bb : l->blocks())
@@ -8763,8 +8783,14 @@ private:
           if (!global || !global->hasInitializer() ||
               !global->getValueType()->isIntegerTy() ||
               load->getType() != global->getValueType() ||
-              !isa<ConstantInt>(global->getInitializer()))
-            return false;
+              !isa<ConstantInt>(global->getInitializer())) {
+            if (!load->getType()->isIntegerTy() || !waitBase(load->getPointerOperand()))
+              return false;
+            fields = true;
+          }
+        } else if (auto *gep = dyn_cast<GetElementPtrInst>(&i)) {
+          if (!waitBase(gep)) return 0;
+          fields = true;
         } else if (auto *call = dyn_cast<CallBase>(&i)) {
           if (!call->use_empty() || !call->getCalledFunction() ||
               bb == l->getHeader() || bb != latch ||
@@ -8793,6 +8819,9 @@ private:
           return false;
         }
       }
+    // Only a condition wait retains the complete predicate recheck.
+    if (fields && (!threads || sync.size() != 1))
+      return 0;
     // For a read-only SC poll, the first traversal keeps every
     // short-circuit exit and the schedule between its loads. A failed
     // traversal changes no state, so other threads can take the same
@@ -8813,7 +8842,7 @@ private:
       // error-checking unlock can fail. Walk these loops normally.
       if (cas || readsInLatch || sync.front()->getModule()->getFunction("pthread_mutexattr_settype")) return 0;
       auto name = [](CallBase *c) { return c->getCalledFunction()->getName(); };
-      GlobalVariable *mutex = nullptr;
+      Value *mutex = nullptr;
       if (sync.size() == 1)
         mutex = transparentWaitMutex(l, *sync[0]);
       else if (sync.size() == 2 && name(sync[0]) == "pthread_mutex_unlock" &&
@@ -8822,7 +8851,7 @@ private:
         mutex = dyn_cast<GlobalVariable>(sync[0]->getArgOperand(0));
       if (!mutex || !reads)
         return 0;
-      observableAwait = hasMutexProbe(*mutex);
+      observableAwait = hasMutexProbe(*sync[0]->getModule(), mutex);
       return 2;
     }
     return reads ? 1 : 0;
@@ -14823,7 +14852,10 @@ private:
         // saved before allocating the array; an alloca made since goes with
         // it, as natively. One made on another path was never allocated on
         // this one, so ending it too changes nothing.
-        auto saved = frame.stackSaves.find(enc.value(c.getArgOperand(0)).id());
+        Term pointer = enc.value(c.getArgOperand(0));
+        auto saved = frame.stackSaves.find(pointer.id());
+        if (saved == frame.stackSaves.end()) // a choice the path has decided
+          saved = frame.stackSaves.find(enc.assuming(pointer).id());
         if (saved == frame.stackSaves.end())
           throw Unsupported("llvm.stackrestore of no single llvm.stacksave of its call");
         for (Term p : ArrayRef(frame.dynamicLocals).drop_front(saved->second)) {
@@ -14980,17 +15012,22 @@ private:
     if (operation == StringOperation::Compare && c.arg_size() == 3 &&
         c.getArgOperand(0)->getType()->isPointerTy() &&
         c.getArgOperand(1)->getType()->isPointerTy() &&
-        c.getArgOperand(2)->getType()->isIntegerTy())
-      lengthCheck(c, guard, enc.value(c.getArgOperand(2)),
-                  {enc.value(c.getArgOperand(0)), enc.value(c.getArgOperand(1))},
-                  "dereference failure: memcmp length exceeds object bounds",
+        c.getArgOperand(2)->getType()->isIntegerTy()) {
+      Term a = enc.value(c.getArgOperand(0)), b = enc.value(c.getArgOperand(1));
+      Term n = enc.value(c.getArgOperand(2));
+      lifeChecks(c, guard, n, {a, b}, st);
+      lengthCheck(c, guard, n, {a, b}, "dereference failure: memcmp length exceeds object bounds",
                   checks::Property::MemcmpBounds);
+    }
     // memcmp, bcmp and memchr from the models or bodyless: the walker reads
     // the range whole, which costs no unwinding (#67), and the model's loop
     // runs only when it cannot. A program's own memcmp is walked as written.
     if ((operation == StringOperation::Compare || operation == StringOperation::Find) &&
-        stringFunction(c, operation == StringOperation::Find, guard, st))
+        stringFunction(c, operation == StringOperation::Find, guard, st)) {
+      if (operation == StringOperation::Find)
+        lifeChecks(c, guard, enc.value(c.getArgOperand(2)), {enc.value(c.getArgOperand(0))}, st);
       return guard;
+    }
     if (operation == StringOperation::Length && strlenFunction(c, guard, st))
       return guard;
     // The strings a library call reads where nothing the walker enters reads
@@ -15372,15 +15409,27 @@ private:
       }
       return guard;
     }
-    // A load whose value was unused (ir's checkUnusedLoads): its checks,
-    // for the number of bytes the second argument says.
+    // A load, memcpy, memmove or memset that nothing may need the result of
+    // (ir's checkUnusedLoads): its checks, for the number of bytes the
+    // second argument says.
     if (name == "__vereda_check_access") {
-      uint64_t bytes = cast<ConstantInt>(c.getArgOperand(1))->getZExtValue();
       Term p = enc.value(c.getArgOperand(0));
+      auto *length = dyn_cast<ConstantInt>(c.getArgOperand(1));
+      if (!length) {
+        if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
+          throw Unsupported("unused copy of a symbolic length in a threaded program");
+        Term n = enc.value(c.getArgOperand(1));
+        lifeChecks(c, guard, n, {p}, st);
+        lengthCheck(c, guard, n, {p},
+                    "dereference failure: memory access length exceeds object bounds",
+                    checks::Property::MemcpyBounds);
+        return guard;
+      }
+      uint64_t bytes = length->getZExtValue();
       if (threads && opts.property == Property::ValidMemSafety && !privateAddress(p))
         threadAccessCheck(c, p, bytes, false, guard);
       else
-        accessChecks(c, guard, p, Type::getIntNTy(c.getContext(), 8 * bytes), st);
+        accessChecks(c, guard, p, ArrayType::get(Type::getInt8Ty(c.getContext()), bytes), st);
       return guard;
     }
     // A load or store through c's pointer argument follows (ir's
@@ -16456,6 +16505,23 @@ private:
     Term active = guard;
     auto maximum = [&](Term a, Term b) { return t.ite(t.ult(a, b), b, a); };
     auto minimum = [&](Term a, Term b) { return t.ite(t.ult(a, b), a, b); };
+    // An item of the format, a literal byte or a whole conversion with its
+    // padding, starts at least `first` bytes into the text and ends at most
+    // `most` bytes into it on this path, so it can only store between them.
+    // After an item of unknown length the text's length may wrap, so every
+    // byte up to `limit` stays reachable.
+    auto known = [&](const Term &v) { return enc.known(enc.facts, v); };
+    uint64_t first = 0, least = 0, most = 0, limit = room;
+    if (auto r = t.range(enc.assuming(n), known))
+      limit = std::min(limit, r->hi);
+    auto item = [&](Term size) {
+      auto r = t.range(enc.assuming(size), known);
+      first = least;
+      least = SaturatingAdd(least, r ? r->lo : 0);
+      most = SaturatingAdd(most, r ? r->hi : UINT64_MAX);
+      if (most == UINT64_MAX)
+        first = least = 0;
+    };
     auto append = [&](Term count, auto character) {
       Term end = t.add(len, count);
       Term writesBytes =
@@ -16468,7 +16534,7 @@ private:
       Term last = t.sub(minimum(cap, end), one);
       storeChecks(c, writesBytes,
                   mem.advance(dest, enc.resize(last, w, false)), 1, st);
-      for (uint64_t k = 0; k < room; ++k) {
+      for (uint64_t k = first; k < std::min(most, limit); ++k) {
         Term index = t.bv(k, 64);
         Term touched = t.land(
             active, t.land(t.ult(index, cap),
@@ -16500,6 +16566,7 @@ private:
     };
     for (size_t i = 0; i < f.size(); ++i) {
       if (f[i] != '%' || f[++i] == '%') {
+        item(one);
         repeat(one, f[i]);
         continue;
       }
@@ -16593,18 +16660,20 @@ private:
                         ? t.ite(nonzero, t.bv(2, 64), zero)
                         : zero;
       Term text = t.add(t.add(digits, sign), prefix);
-      Term fill = t.sub(maximum(width, text), text);
+      Term total = maximum(width, text), fill = t.sub(total, text);
       Term padZeros =
           t.land(t.boolean(zeroFill), t.land(t.lnot(left), t.lnot(specified)));
       if (cv == 'c') {
         if (!l.empty())
           throw Unsupported("wide buffered character conversion");
-        Term fill = t.sub(maximum(width, one), one);
+        Term total = maximum(width, one), fill = t.sub(total, one);
+        item(total);
         repeat(t.ite(left, zero, fill), ' ');
         append(one, [&](Term) { return enc.resize(enc.value(a), 8, false); });
         repeat(t.ite(left, fill, zero), ' ');
         continue;
       }
+      item(total);
       repeat(t.ite(t.lor(left, padZeros), zero, fill), ' ');
       append(sign, [&](Term) {
         return t.ite(negative, t.bv('-', 8), t.bv(plus ? '+' : ' ', 8));
@@ -17525,10 +17594,26 @@ private:
     return opts.pointerCheck && (counts(false) || opts.property == Property::ValidMemSafety);
   }
 
+  // The check of an access at p where guard holds that p does not point into
+  // a local whose life ended (Memory::expired), named when it can be only
+  // one. An instruction with two such pointers tells them apart by which.
+  void lifeCheck(const Instruction &at, Term guard, Term p, const memory::State &st,
+                 unsigned which = 0) {
+    std::vector<uint64_t> locals;
+    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
+    if (t.isFalse(expired))
+      return;
+    std::string comment = "dereference failure: accessed expired variable pointer";
+    if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
+      comment += " `" + name->name + "'";
+    assertion(at, expired, std::move(comment), "", &expiredCheck[which],
+              checks::Property::ExpiredPointer);
+  }
+
   // ESBMC's checks of an access of a ty at p where guard holds, which prune
   // nothing: p must not point into a local whose life ended
-  // (Memory::expired), named when it can be only one, and the bytes must
-  // fit in p's object (Memory::outOfBounds), named by the object's kind.
+  // (lifeCheck), and the bytes must fit in p's object (Memory::outOfBounds),
+  // named by the object's kind.
   // Return the guarded bounds violation for callers that must stop there.
   Term accessChecks(const Instruction &inst, Term guard, Term p, Type *ty,
                     const memory::State &st) {
@@ -17536,15 +17621,7 @@ private:
         (threads && opts.property == Property::ValidMemSafety && !privateAddress(p)))
       return t.boolean(false);
     const Instruction &at = inst.getDebugLoc() || !site ? inst : *site;
-    std::vector<uint64_t> locals;
-    Term expired = t.land(guard, enc.assuming(mem.expired(st, p, locals)));
-    if (!t.isFalse(expired)) {
-      std::string comment = "dereference failure: accessed expired variable pointer";
-      if (const walker::ObjectName *name = locals.size() == 1 ? trace.objectName(locals[0]) : nullptr)
-        comment += " `" + name->name + "'";
-      assertion(at, expired, std::move(comment), "", &expiredCheck,
-                checks::Property::ExpiredPointer);
-    }
+    lifeCheck(at, guard, p, st);
     bool heap, scalar;
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
     // What the path's facts settle, as for a branch: an index the path
@@ -18687,6 +18764,18 @@ private:
     enc.bind(&rmw, old);
   }
 
+  // The lifeCheck of each of ptrs, through which a memory function accesses
+  // len bytes.
+  void lifeChecks(const CallBase &c, Term guard, Term len, ArrayRef<Term> ptrs,
+                  const memory::State &st) {
+    if (!accessChecked())
+      return;
+    Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
+    for (auto [i, p] : enumerate(ptrs))
+      if (!threads || opts.property != Property::ValidMemSafety || privateAddress(p))
+        lifeCheck(c.getDebugLoc() || !site ? c : *site, touched, p, st, i);
+  }
+
   // ESBMC's length checks of memory functions: the n bytes from each of
   // ptrs stay within its object. Object 0, null or memory outside the
   // program, has checks of its own.
@@ -18736,6 +18825,7 @@ private:
         }
         observeGrowth(len);
       }
+      lifeChecks(c, guard, len, copy ? ArrayRef<Term>{dst, v} : ArrayRef<Term>{dst}, st);
       bool checkLength = false;
       if (copy)
         checkLength = lengthCheck(c, guard, len, {dst, v},
