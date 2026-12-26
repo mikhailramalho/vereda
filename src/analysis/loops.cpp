@@ -641,4 +641,33 @@ std::optional<Summary> Loops::match(const Loop *l) {
   return sum;
 }
 
+namespace {
+class ExtendedRecurrences : public SCEVRewriteVisitor<ExtendedRecurrences> {
+public:
+  using SCEVRewriteVisitor::SCEVRewriteVisitor;
+  const SCEV *visitZeroExtendExpr(const SCEVZeroExtendExpr *e) {
+    auto extend = [&](const SCEV *x) { return SE.getZeroExtendExpr(x, e->getType()); };
+    const SCEV *op = visit(e->getOperand());
+    auto *r = dyn_cast<SCEVAddRecExpr>(op);
+    if (!r || !r->isAffine() || !r->hasNoUnsignedWrap())
+      return extend(op);
+    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
+                            SCEV::FlagNUW);
+  }
+  const SCEV *visitSignExtendExpr(const SCEVSignExtendExpr *e) {
+    auto extend = [&](const SCEV *x) { return SE.getSignExtendExpr(x, e->getType()); };
+    const SCEV *op = visit(e->getOperand());
+    auto *r = dyn_cast<SCEVAddRecExpr>(op);
+    if (!r || !r->isAffine() || !r->hasNoSignedWrap())
+      return extend(op);
+    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
+                            SCEV::FlagNSW);
+  }
+};
+} // namespace
+
+const SCEV *addressOf(ScalarEvolution &se, const Value *pointer) {
+  return ExtendedRecurrences(se).visit(se.getSCEV(const_cast<Value *>(pointer)));
+}
+
 } // namespace vereda::analysis

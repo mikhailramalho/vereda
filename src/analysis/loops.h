@@ -97,4 +97,9 @@ private:
   llvm::DenseMap<const llvm::Loop *, std::optional<Summary>> cache;
 };
 
+// The address as SCEV gives it, with each extension of a recurrence that does
+// not wrap moved into the recurrence. SCEV keeps an extension it built before
+// it knew that.
+const llvm::SCEV *addressOf(llvm::ScalarEvolution &se, const llvm::Value *pointer);
+
 } // namespace vereda::analysis
