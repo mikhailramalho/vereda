@@ -10332,10 +10332,33 @@ private:
     if (unreachable(interference))
       return true;
 
-    // A model proposes where to look for an earlier stop, never which
-    // inputs to keep. Re-evaluate the stop on the very same input, both
-    // at an absolute visit and at a distance from k. Check all remaining
-    // pairs universally, falling back if a blocker is missing.
+    // An equality on the visit number can give the stopping visit as
+    // a function of the input. Take proposals from the current visit
+    // only, so the universally checked earlier index stays independent.
+    // A proposal never selects an input. Re-run the whole transition to
+    // check its guards, and exclude only visits after an actual stop.
+    auto excludeAfter = [&](Term index) {
+      Visit candidate;
+      if (!probe(index, candidate))
+        return false;
+      Term blocked = t.land(earlier(index), blocks(candidate));
+      body = t.land(body, t.lnot(blocked));
+      return true;
+    };
+    for (auto [key, hit] : prior.hits) {
+      Term current = now.hits.lookup(key);
+      if (!current)
+        continue;
+      Term index;
+      t.equalities(current, true, [&](Term x, Term y) {
+        if (x == k || y == k)
+          index = x == k ? y : x;
+      });
+      if (index && !excludeAfter(index))
+        return false;
+    }
+    // For remaining pairs, a model can suggest an absolute visit or
+    // a distance from k. Check all pairs universally before accepting.
     for (auto [key, hit] : prior.hits) {
       Term pair = t.land(body, t.land(interference, hit));
       auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(pair)}));
@@ -10347,13 +10370,8 @@ private:
       auto *before = model.value(j), *after = model.value(k);
       if (!before || !after || !before->ult(*after))
         return false;
-      for (Term index : {t.bv(*before), t.sub(k, t.bv(*after - *before))}) {
-        Visit candidate;
-        if (!probe(index, candidate))
-          return false;
-        Term blocked = t.land(earlier(index), blocks(candidate));
-        body = t.land(body, t.lnot(blocked));
-      }
+      if (!excludeAfter(t.bv(*before)) || !excludeAfter(t.sub(k, t.bv(*after - *before))))
+        return false;
     }
     return unreachable(t.land(body, interference));
   }
