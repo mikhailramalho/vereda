@@ -1785,21 +1785,11 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   if (intPhis < 2)
     return;
   constexpr unsigned maxRoutes = 4, maxDepth = 6;
-  // Resolve a non-header PHI arm by matching predecessor BasicBlock rather
-  // than positional operand index, which need not agree across distinct PHIs.
-  auto pickByPred = [&](Value *v, BasicBlock *joinBlock, BasicBlock *pred) -> Value * {
-    if (!pred)
-      return v;
-    if (auto *p = dyn_cast<PHINode>(v); p && p->getParent() == joinBlock) {
-      int idx = p->getBasicBlockIndex(pred);
-      return idx >= 0 ? p->getIncomingValue(idx) : nullptr;
-    }
-    return v;
-  };
   auto pick = [&](Value *v, unsigned route) {
-    for (unsigned depth = 0; depth != 3; ++depth) {
-      auto *p = dyn_cast<PHINode>(v);
-      if (!p || p->getParent() == header || route >= p->getNumIncomingValues())
+    SmallPtrSet<PHINode *, 8> seen;
+    while (auto *p = dyn_cast<PHINode>(v)) {
+      if (p->getParent() == header || !seen.insert(p).second ||
+          route >= p->getNumIncomingValues())
         break;
       v = p->getIncomingValue(route);
     }
@@ -1887,11 +1877,42 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
         if (join && join->getParent() == header) join = nullptr;
         unsigned routes = join ? std::min(maxRoutes, join->getNumIncomingValues()) : 1;
         for (unsigned route = 0; route < routes; ++route) {
-        BasicBlock *pred = join ? join->getIncomingBlock(route) : nullptr;
-        BasicBlock *joinBlock = join ? join->getParent() : nullptr;
+        // Record the exact (joinBlock, pred) path while unwrapping non-header
+        // PHIs (cycle-safe via seen) so sibling PHIs match by predecessor
+        // BasicBlock rather than positional operand index.
+        SmallVector<std::pair<BasicBlock *, BasicBlock *>, 4> path;
+        SmallPtrSet<PHINode *, 8> seen;
+        Value *leftBase = narrow.getIncomingValue(edge);
+        while (auto *p = dyn_cast<PHINode>(leftBase)) {
+          if (p->getParent() == header || !seen.insert(p).second ||
+              route >= p->getNumIncomingValues())
+            break;
+          path.emplace_back(p->getParent(), p->getIncomingBlock(route));
+          leftBase = p->getIncomingValue(route);
+        }
+        auto pickPath = [&](Value *v) -> Value * {
+          SmallPtrSet<PHINode *, 8> seenOther;
+          size_t step = 0;
+          while (auto *p = dyn_cast<PHINode>(v)) {
+            if (p->getParent() == header || !seenOther.insert(p).second)
+              break;
+            if (step < path.size() && p->getParent() == path[step].first) {
+              int idx = p->getBasicBlockIndex(path[step].second);
+              if (idx < 0)
+                return nullptr;
+              v = p->getIncomingValue(idx);
+            } else if (route < p->getNumIncomingValues()) {
+              v = p->getIncomingValue(route);
+            } else {
+              break;
+            }
+            ++step;
+          }
+          return v;
+        };
         for (unsigned arm = 0; arm != 2; ++arm) {
-          Value *left = join ? join->getIncomingValue(route) : narrow.getIncomingValue(edge);
-          Value *right = pickByPred(wide.getIncomingValue(other), joinBlock, pred);
+          Value *left = leftBase;
+          Value *right = pickPath(wide.getIncomingValue(other));
           if (!left || !right || left == &narrow || right == &wide || isa<Constant>(right))
             continue;
           WitnessExpression expr;
@@ -1910,7 +1931,7 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
               for (auto &flag : header->phis()) {
                 int at = flag.getBasicBlockIndex(block);
                 if (at < 0) continue;
-                Value *update = pickByPred(flag.getIncomingValue(at), joinBlock, pred);
+                Value *update = pickPath(flag.getIncomingValue(at));
                 if (!update) continue;
                 if (auto *ext = dyn_cast<ZExtInst>(update))
                   update = ext->getOperand(0);
