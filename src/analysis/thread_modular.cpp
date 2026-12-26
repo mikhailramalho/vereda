@@ -65,8 +65,8 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
           if (!c->getType()->isIntegerTy()) return false;
           if (op != ir::SyncOp::Join) {
             if (c->arg_size() != 1) return false;
-            auto *g = dyn_cast<GlobalVariable>(edge.mutex->stripPointerCasts());
-            if (!g || !ir::defaultMutex(*g)) return false;
+            auto *g = ir::defaultMutexGlobal(edge.mutex);
+            if (!g) return false;
             mutexes.insert(g);
           }
           synchronization.push_back(c);

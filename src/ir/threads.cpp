@@ -165,8 +165,8 @@ bool eraseTotalSynchronization(Function &f) {
           c->getFunctionType() != callee->getFunctionType() || c->hasOperandBundles() ||
           c->getCallingConv() != CallingConv::C || callee->getCallingConv() != CallingConv::C)
         return false;
-      auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
-      if (!g || g->isConstant() || !defaultMutex(*g)) return false;
+      auto *g = defaultMutexGlobal(c->getArgOperand(0));
+      if (!g) return false;
       if (!is_contained(mutexes, g)) mutexes.push_back(g);
       calls.push_back(c);
     } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&

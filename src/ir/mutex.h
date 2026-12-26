@@ -1,6 +1,7 @@
 // Stage ir: recognize POSIX synchronization storage.
 #pragma once
 
+#include <optional>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -116,9 +117,68 @@ inline bool globalMutex(const llvm::GlobalVariable &g,
       g.getValueType()), /*allowWrapper=*/true, allowC11);
 }
 
+inline bool stableSyncStorage(const llvm::GlobalVariable &g) {
+  return g.hasInitializer() && !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized();
+}
+
+// Resolve only the start of a named object. Padding, interior pointers,
+// packed containers and array indices outside the storage are not identities.
+inline llvm::Type *syncSubobject(const llvm::DataLayout &dl, llvm::Type *ty,
+                                 uint64_t offset, llvm::StringRef family) {
+  using namespace llvm;
+  while (ty->isSized()) {
+    TypeSize bytes = dl.getTypeAllocSize(ty);
+    if (bytes.isScalable() || offset >= bytes.getFixedValue()) break;
+    if (namedSyncType(ty, family)) return offset ? nullptr : ty;
+    if (auto *array = dyn_cast<ArrayType>(ty)) {
+      ty = array->getElementType();
+      // A nonempty array fitting offset has a nonzero element stride.
+      offset %= dl.getTypeAllocSize(ty).getFixedValue();
+    } else if (auto *record = dyn_cast<StructType>(ty); record && !record->isPacked()) {
+      const auto *fields = dl.getStructLayout(record);
+      unsigned i = fields->getElementContainingOffset(offset);
+      offset -= fields->getElementOffset(i);
+      ty = record->getElementType(i);
+    } else break;
+  }
+  return nullptr;
+}
+
+struct GlobalMutex {
+  uint64_t bytes, alignment;
+  bool whole, c11, zero;
+
+  bool isDefault() const { return whole && !c11 && zero; }
+};
+
+// The caller establishes a unique address. Layout identifies the storage,
+// never whether a dynamic initialization precedes a particular use.
+inline std::optional<GlobalMutex> resolveGlobalMutex(const llvm::GlobalVariable &g,
+                                                     uint64_t offset = 0) {
+  if (!stableSyncStorage(g) || !g.getValueType()->isSized()) return std::nullopt;
+  const auto &dl = g.getParent()->getDataLayout();
+  auto *type = g.getValueType();
+  // Preserve anonymous static initializers and sole-field POSIX wrappers.
+  bool whole = globalMutex(g);
+  if (whole && offset) return std::nullopt;
+  if (!whole) type = syncSubobject(dl, type, offset, "pthread_mutex_t");
+  if (!type) return std::nullopt;
+  auto size = dl.getTypeAllocSize(type);
+  if (size.isScalable() || !size.getFixedValue()) return std::nullopt;
+  return GlobalMutex{size.getFixedValue(), dl.getABITypeAlign(type).value(),
+                     whole || type == g.getValueType(), c11SyncType(type),
+                     g.getInitializer()->isNullValue()};
+}
+
 inline bool defaultMutex(const llvm::GlobalVariable &g) {
-  return g.hasInitializer() && g.getInitializer()->isNullValue() &&
-         !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() && globalMutex(g);
+  auto mutex = resolveGlobalMutex(g);
+  return mutex && mutex->isDefault();
+}
+
+// Passes erasing synchronization require the entire static POSIX object.
+inline llvm::GlobalVariable *defaultMutexGlobal(llvm::Value *address) {
+  auto *g = llvm::dyn_cast<llvm::GlobalVariable>(address->stripPointerCasts());
+  return g && defaultMutex(*g) ? g : nullptr;
 }
 
 } // namespace vereda::ir
