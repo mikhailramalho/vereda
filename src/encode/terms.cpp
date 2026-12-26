@@ -2904,6 +2904,14 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
       return bv(APInt::getAllOnes(a.width()));
     if (regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
       continue;
+    if (const APInt *mask = ca ? ca : cb) {
+      const Ref &x = ca ? b : a;
+      KnownBits k = knownBits(x);
+      if (KnownBits r = k | KnownBits::makeConstant(*mask); r.isConstant())
+        return bv(r.getConstant());
+      if (mask->isSubsetOf(k.One))
+        return x;
+    }
     if (Ref r = joinBits(Op::BVOr, a, b))
       return r;
     return makeComm(Op::BVOr, a, b);
@@ -3244,12 +3252,8 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   if (Ref r = lift(a, [&](const Ref &x) { return sext(x, n); }))
     return r;
   if (unsignedBits(a) < a.width()) return zext(a, n);
-  if (const Node *z = node(a)) {
-    if (z->op == Op::SExt)
-      return sext(z->a, z->x + n);
-    if (z->op == Op::ZExt && z->x >= 1)
-      return zext(z->a, z->x + n);
-  }
+  if (const Node *z = node(a); z && z->op == Op::SExt)
+    return sext(z->a, z->x + n);
   return make({Op::SExt, a, {}, {}, n});
 }
 
@@ -3642,9 +3646,10 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
   if (na && nb && na->op == Op::Ite && nb->op == Op::Ite)
     if (Ref r = compareChoices(op, *na, *nb))
       return r;
-  // A zero extension is nonnegative. Handle negative constants here,
-  // then let the unsigned comparison check fit and narrow the constant.
-  if (sign && ((na && na->op == Op::ZExt && cb) || (nb && nb->op == Op::ZExt && ca))) {
+  // A provably nonnegative operand can use unsigned comparison against
+  // a nonnegative constant, and immediately decides against a negative one.
+  if (sign && ((!ca && cb && unsignedBits(a) < a.width()) ||
+               (ca && !cb && unsignedBits(b) < b.width()))) {
     if ((ca ? ca : cb)->isNegative())
       return boolean(ca != nullptr);
     return inclusive ? ule(a, b) : ult(a, b);
@@ -3671,9 +3676,9 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     unsigned w = nb->a.width();
     if (!fits(*ca, w)) return boolean(sign && ca->isNegative());
     return compare<op>(bv(ca->trunc(w)), nb->a);
-  } else if (sign && na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
-             na->x >= 1 && nb->x >= 1) {
-    // Both sign bits are zero. The narrow operands are unsigned.
+  } else if (sign && !ca && !cb && unsignedBits(a) < a.width() &&
+             unsignedBits(b) < b.width()) {
+    // Both sign bits are zero. Signed and unsigned order coincide.
     return inclusive ? ule(a, b) : ult(a, b);
   }
   if (int o = order(a, b, inclusive, sign); o >= 0) return boolean(o);
@@ -6530,34 +6535,51 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   if (inAssuming || constant(e) || !(e.isBV() || e.isBool()) || noBounds.contains(key))
     return e;
   assert(!rangeQueryDepth && "given would disturb an open range query");
+  uint64_t stamp = givenEpoch | holds;
+  if (!preserveProductWidth && !deferBooleanJoins && !givenCache.empty()) {
+    size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
+    const auto &cached = givenCache[slot];
+    if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
+      clearScratch();
+      return cached.result;
+    }
+  }
   uint32_t young = youngestDecision(e);
   if (!young)
     return e;
   auto it = givenBounds.find(key);
   if (it == givenBounds.end()) {
-    GuardBounds got;
+    GuardSummary summary;
     inAssuming = true; // narrow's range queries, too
     narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) {
-      got[x.id()] = &*boundValues.insert(b).first;
+      summary.bounds[x.id()] = &*boundValues.insert(b).first;
     });
     inAssuming = false;
-    if (got.empty()) {
+    if (summary.bounds.empty()) {
       noBounds.insert(key);
       return e;
     }
-    it = givenBounds.try_emplace(key, std::move(got)).first;
+    uint32_t oldest = ~uint32_t(0);
+    for (const auto &kv : summary.bounds) {
+      if (auto n = nodes.find(kv.first); n != nodes.end())
+        oldest = std::min(oldest, n->second.idx);
+      else if (auto x = symbols.find(kv.first); x != symbols.end())
+        oldest = std::min(oldest, x->second.birth);
+      else {
+        oldest = 0;
+        break;
+      }
+    }
+    summary.oldest = oldest;
+    it = givenBounds.try_emplace(key, std::move(summary)).first;
   }
-  const auto &got = it->second;
+  const auto &summary = it->second;
   // Every operation that consults bounds in assumed is younger than
   // its operands. If every bounded term was made after all of those
   // operations, no bound applies and the walk would give e back.
-  if (llvm::all_of(got, [&](const auto &kv) {
-        if (auto n = nodes.find(kv.first); n != nodes.end())
-          return young <= n->second.idx;
-        auto x = symbols.find(kv.first);
-        return x != symbols.end() && young <= x->second.birth;
-      }))
+  if (young <= summary.oldest)
     return e;
+  const auto &got = summary.bounds;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(*it->second);
@@ -6572,7 +6594,6 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     givenCache.resize(std::bit_ceil(std::min(maxSlots, entries.size())));
   size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
   auto &cached = givenCache[slot];
-  uint64_t stamp = givenEpoch | holds;
   if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
     clearScratch();
     return cached.result;
