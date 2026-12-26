@@ -659,7 +659,10 @@ struct Proof {
     if ((op == ir::SyncOp::MutexInit || op == ir::SyncOp::MutexDestroy) &&
         call->arg_size() == 1u + (op == ir::SyncOp::MutexInit)) {
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(0));
-      // Only a free mutex may be (re)initialized or destroyed.
+      // A free mutex in this interleaving can still be in use by a
+      // concurrent child. Like cond_init, require initialization before
+      // publication. Leave later lifecycle ordering to the SC ledger.
+      if (race && c.children.size()) return false;
       if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
           !m->getInitializer()->isNullValue() || !m->getValueType()->isAggregateType() ||
           c.owners.lookup(m) ||
@@ -713,12 +716,15 @@ struct Proof {
 
 static bool invariantProof(Function &entry, bool race) {
   Proof proof(race);
+  // Both properties seed the proof from the IR initializers. Neither
+  // models hidden module actions or distinct TLS instances.
+  Module &m = *entry.getParent();
+  if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
+      m.getNamedGlobal("llvm.global_dtors")) return false;
+  for (auto &g : m.globals())
+    if (g.isThreadLocal() || g.isExternallyInitialized()) return false;
   if (race) {
-    Module &m = *entry.getParent();
-    if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
-        m.getNamedGlobal("llvm.global_dtors")) return false;
     for (auto &g : m.globals()) {
-      if (g.isThreadLocal() || g.isExternallyInitialized()) return false;
       auto *init = dyn_cast_or_null<ConstantInt>(g.hasInitializer() ? g.getInitializer() : nullptr);
       if (init && init->getBitWidth() <= 64)
         proof.domains[&g].insert(init->getZExtValue());

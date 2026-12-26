@@ -186,7 +186,7 @@ struct AsmMemory {
 // and unrecognized constraints to the caller's unsupported path.
 inline std::optional<AsmMemory> asmMemory(const llvm::CallBase &call) {
   auto *ia = llvm::dyn_cast<llvm::InlineAsm>(call.getCalledOperand());
-  if (!ia || !llvm::isa<llvm::CallInst>(call))
+  if (!ia || !llvm::isa<llvm::CallInst>(call) || call.getMetadata("vereda.asm.undeclared.write"))
     return std::nullopt;
   auto constraints = ia->ParseConstraints();
   if (constraints.empty() && !ia->getConstraintString().empty())
@@ -288,6 +288,60 @@ inline llvm::StringRef libraryName(const llvm::Function &f) {
   return diagnostic.isValid() ? diagnostic.getValueAsString() : f.getName();
 }
 
+// The historical heap summary requires both a model and its expected ABI.
+inline bool historicalStringModel(const llvm::CallBase &c, const llvm::Function &callee) {
+  if (!ir::hasLibrarySemantics(callee) || c.hasOperandBundles())
+    return false;
+  for (unsigned i = 0; i < c.arg_size(); ++i)
+    if (c.isByValArgument(i))
+      return false;
+  llvm::StringRef lib = libraryName(callee);
+  unsigned ptrBits = c.getModule()->getDataLayout().getPointerSizeInBits();
+  if ((lib == "strchr" || lib == "strrchr") && c.arg_size() == 2 &&
+      c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isIntegerTy())
+    return true;
+  if (lib == "strstr" && c.arg_size() == 2 &&
+      c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isPointerTy())
+    return true;
+  if (lib == "memchr" && c.arg_size() == 3 &&
+      c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isIntegerTy() &&
+      c.getArgOperand(2)->getType()->isIntegerTy())
+    return true;
+  if (lib == "strlen" && c.arg_size() == 1 &&
+      c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy())
+    return true;
+  if (lib == "strnlen" && c.arg_size() == 2 &&
+      c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isIntegerTy())
+    return true;
+  if (lib == "strcmp" && c.arg_size() == 2 &&
+      c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isPointerTy())
+    return true;
+  if ((lib == "strncmp" || lib == "memcmp" || lib == "bcmp") && c.arg_size() == 3 &&
+      c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
+      c.getArgOperand(1)->getType()->isPointerTy() &&
+      c.getArgOperand(2)->getType()->isIntegerTy())
+    return true;
+  return false;
+}
+
+// The walker can check ranges, format arguments or historical pointers
+// at the call boundary even when a linked implementation exists.
+inline bool interceptedModel(const llvm::CallBase &call, const llvm::Function &callee) {
+  if (callee.getMetadata("vereda.closed.formatter"))
+    return true;
+  if (!callee.getMetadata("vereda.linked.model"))
+    return false;
+  return historicalStringModel(call, callee) ||
+         llvm::is_contained<llvm::StringRef>({"memcpy", "memmove", "memset", "memcmp", "bcmp",
+                                             "memchr", "strlen", "puts", "fputs", "perror"},
+                                            libraryName(callee));
+}
+
 // Whether the function called name prints its last named argument as a
 // printf format: the printf family, syslog, err, errx, warn and warnx.
 inline bool printsFormat(llvm::StringRef name) {
@@ -376,18 +430,31 @@ inline void asmNames(llvm::StringRef text, llvm::SmallVectorImpl<llvm::StringRef
   llvm::SplitString(text, names, " \t\n\r;,()*$%+-:{}@=");
 }
 
-// A memory clobber may modify mutable globals named in the literal
-// assembly text in addition to the objects reached through operands.
+// Resolve assembly names while the expanded text still owns their storage.
+inline void forAsmSymbol(const llvm::Module &m, llvm::StringRef text,
+                         llvm::function_ref<void(llvm::GlobalValue *)> visit) {
+  llvm::SmallVector<llvm::StringRef, 8> names;
+  asmNames(text, names);
+  for (llvm::StringRef name : names)
+    if (auto *symbol = asmSymbol(m, name))
+      visit(symbol);
+}
+
+inline void forModuleAsmSymbol(const llvm::Module &m,
+                               llvm::function_ref<void(llvm::GlobalValue *)> visit) {
+  for (const auto &fragment : m.getModuleInlineAsm())
+    forAsmSymbol(m, fragment.Asm, visit);
+}
+
+// A memory clobber may modify named globals in addition to the objects
+// reached through operands. A name can include an immediate operand.
 inline llvm::SmallVector<llvm::GlobalVariable *, 4>
 asmMutableGlobals(const llvm::CallBase &call) {
-  auto *ia = llvm::cast<llvm::InlineAsm>(call.getCalledOperand());
-  llvm::SmallVector<llvm::StringRef, 8> names;
-  asmNames(ia->getAsmString(), names);
   llvm::SmallVector<llvm::GlobalVariable *, 4> globals;
-  for (llvm::StringRef name : names)
-    if (auto *g = llvm::dyn_cast_or_null<llvm::GlobalVariable>(asmSymbol(*call.getModule(), name));
-        g && !g->isConstant())
+  forAsmSymbol(*call.getModule(), asmText(call), [&](llvm::GlobalValue *symbol) {
+    if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(symbol); g && !g->isConstant())
       globals.push_back(g);
+  });
   return globals;
 }
 

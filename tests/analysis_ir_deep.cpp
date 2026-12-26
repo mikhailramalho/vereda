@@ -2,6 +2,9 @@
 // divrem conditions do not overflow the stack or loop in analysis and ir.
 #undef NDEBUG
 #include "analysis/termination.h"
+#include "analysis/thread_modular.h"
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Support/SourceMgr.h>
 #include "analysis/writes.h"
 #include "ir/callee.h"
 #include "ir/debug.h"
@@ -219,7 +222,68 @@ cont:
     assert(expand(span + "call ${1:P} ; mov $$0, $0" + span) ==
            span + "call target ; mov $$0, 42" + span);
     assert(expand("$0$1 $$$0 ${0:c} $2 ${oops} $") == "42target $$42 42 $2 ${oops} $");
+    auto *call = b.CreateCall(llvm::InlineAsm::get(fn->getFunctionType(), "", "", true));
+    assert(vereda::ir::registerOnlyAsm(*call));
+    call->setMetadata("vereda.asm.undeclared.write", llvm::MDNode::get(ctx, {}));
+    assert(!vereda::ir::asmMemory(*call));
+    assert(!vereda::ir::registerOnlyAsm(*call));
     b.CreateRetVoid();
+  }
+
+  // The same potentially expandable loop must retain its call boundary
+  // only when the walker can intercept the model.
+  for (auto name : {"memmove", "strnlen", "formatter", "ordinary"}) {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic error;
+    auto mod = llvm::parseAssemblyString(R"(
+      target datalayout = "e-p:64:64"
+      define i64 @loop(ptr %p, i64 %n) {
+        br label %body
+      body:
+        %i = phi i64 [0, %0], [%next, %body]
+        %next = add i64 %i, 1
+        %done = icmp eq i64 %next, %n
+        br i1 %done, label %exit, label %body
+      exit:
+        ret i64 %next
+      }
+      define i64 @main(i64 %n) {
+        %a = alloca i8
+        %r = call i64 @loop(ptr %a, i64 %n)
+        ret i64 %r
+      }
+    )", error, ctx);
+    assert(mod);
+    auto *model = mod->getFunction("loop");
+    model->setName(name);
+    model->setMetadata(llvm::StringRef(name) == "formatter" ? "vereda.closed.formatter"
+                                                            : "vereda.linked.model",
+                       llvm::MDNode::get(ctx, {}));
+    llvm::cantFail(vereda::ir::separateInductionCalls(*mod->getFunction("main"), false));
+    assert(model->use_empty() == (llvm::StringRef(name) == "ordinary"));
+  }
+
+  {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic error;
+    auto mod = llvm::parseAssemblyString(R"(
+      declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+      declare void @__ubsan_handle_invalid_builtin_abort(ptr)
+      define ptr @worker(ptr %arg) {
+        call void @__ubsan_handle_invalid_builtin_abort(ptr %arg)
+        unreachable
+      }
+      define i32 @main() {
+        %id = alloca i64
+        %r = call i32 @pthread_create(ptr %id, ptr null, ptr @worker, ptr null)
+        ret i32 0
+      }
+    )", error, ctx);
+    assert(mod);
+    auto &entry = *mod->getFunction("main");
+    assert(vereda::analysis::maySequentializeThreads(entry, false));
+    mod->getFunction("__ubsan_handle_invalid_builtin_abort")->setName("unknown");
+    assert(!vereda::analysis::maySequentializeThreads(entry, false));
   }
 
   return 0;

@@ -3,6 +3,7 @@
 #include "analysis/andersen.h"
 #include "analysis/thread_graph.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "ir/mutex.h"
 #include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -89,7 +90,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
         else if (!name.starts_with("__VERIFIER_nondet_") &&
                  !name.starts_with("__vereda_check_") &&
                  name != "__vereda_uninitialised" && name != "__vereda_error_label" &&
-                 name != "__ubsan_handle_nonnull_arg" &&
+                 !ir::isSanitizerReport(name) &&
                  name != "__VERIFIER_assert" && name != "__VERIFIER_assume" &&
                  !ir::endsProcess(name) && !ir::reportsError(name, c->arg_size())) return false;
       } else if (isa<InvokeInst, CallBrInst>(i)) return false;
