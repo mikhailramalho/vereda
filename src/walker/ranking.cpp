@@ -1526,10 +1526,14 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   // before synthesising over the independent symbolic indices.
   if (synthesise(t, tr.next, pre, post, unsatisfiable, byteBase != nullptr))
     return true;
+  if (synthesiseMultiphase(t, tr.next, pre, post, unsatisfiable))
+    return true;
   size_t initial = pre.size();
   if (!prefix && !byteBase)
     addIndexedCells(*loop, tr, enc, mem, pre, post, unsatisfiable);
   addComparisonRanks(*loop, enc, pre, post);
-  return pre.size() != initial && synthesise(t, tr.next, pre, post, unsatisfiable, true);
+  if (pre.size() == initial)
+    return false;
+  return synthesise(t, tr.next, pre, post, unsatisfiable, true);
 }
 } // namespace vereda::walker
