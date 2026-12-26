@@ -10273,9 +10273,11 @@ private:
       if (actual.size() != expected.size())
         return false;
       Term mismatch = t.boolean(false);
-      for (auto [x, y] : zip(actual, expected))
-        if (x != y && !t.transitionEquality(path, x, y))
-          mismatch = t.lor(mismatch, t.lnot(t.eq(x, y)));
+      for (auto [x, y] : zip(actual, expected)) {
+        Term residual;
+        if (x != y && !t.transitionEquality(path, x, y, &residual))
+          mismatch = t.lor(mismatch, t.lnot(residual ? residual : t.eq(x, y)));
+      }
       return unreachable(t.land(path, mismatch));
     };
     // A resumed walk already recorded the concrete prefix. Start the

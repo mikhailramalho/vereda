@@ -67,6 +67,24 @@ int main() {
     assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mixed), raw))}) ==
            camada::CheckResult::UNSAT);
   }
+  // A common symbolic product can cancel without proving the entire step.
+  // The residual must still enforce the selected stride, including on wrap.
+  {
+    Term n = t.symbol("stride", s.mkBVSort(8)), i = t.symbol("visit", s.mkBVSort(8));
+    Term flag = t.symbol("choose", s.mkBoolSort()), one = t.bv(1, 8);
+    Term stride = t.ite(flag, n, one);
+    Term actual = t.add(t.mul(i, stride), n), expected = t.mul(t.add(i, one), stride);
+    Term residual;
+    assert(!t.transitionEquality(t.boolean(true), actual, expected, &residual));
+    assert(residual);
+    auto full = s.mkEqual(t.solverTerm(actual), t.solverTerm(expected));
+    auto differs = s.mkNot(s.mkEqual(t.solverTerm(residual), full));
+    assert(s.checkSatAssuming({differs}) == camada::CheckResult::UNSAT);
+    assert(s.checkSatAssuming({s.mkNot(t.solverTerm(residual))}) == camada::CheckResult::SAT);
+    assert(s.checkSatAssuming({t.solverTerm(residual)}) == camada::CheckResult::SAT);
+    assert(!t.transitionEquality(t.boolean(true), actual, n, &residual));
+    assert(!residual);
+  }
   // Both the chosen frame and the absence of truncation matter.
   {
     Term i = t.symbol("index", s.mkBVSort(8));
