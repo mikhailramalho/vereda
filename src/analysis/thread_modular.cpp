@@ -3,6 +3,7 @@
 #include "analysis/andersen.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
+#include "ir/sanitizer.h"
 #include <llvm/IR/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IRBuilder.h>
@@ -26,7 +27,20 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   SmallVector<CallInst *> creates, synchronization;
   SmallVector<LoadInst *> loads;
   SmallVector<StoreInst *> stores;
-  std::set<const Value *> mutexes;
+  // Replacing a synchronization operation is safe for this proof only
+  // when its implicit accesses are to valid, whole, opaque objects.
+  std::set<const Value *> opaque;
+  auto storage = [&](Value *ptr, bool condition) {
+    if (!ptr->getType()->isPointerTy()) return false;
+    auto *g = dyn_cast<GlobalVariable>(ptr->stripPointerCasts());
+    if (!g || !g->hasInitializer() || !g->getInitializer()->isNullValue() ||
+        g->isConstant() || g->isThreadLocal() || g->isExternallyInitialized() ||
+        g->getAddressSpace() || ir::usesC11Sync(m) ||
+        !ir::globalMutex(*g, condition ? "pthread_cond_t" : "pthread_mutex_t"))
+      return false;
+    opaque.insert(g);
+    return true;
+  };
   SmallVector<AtomicRMWInst *> rmws;
   for (unsigned n = 0; n < functions.size(); ++n) {
     Function *f = functions[n];
@@ -39,7 +53,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
       else if (isa<AtomicCmpXchgInst, FenceInst>(i)) return false;
       else if (auto *c = dyn_cast<CallInst>(&i)) {
         Function *callee = ir::calledFunction(*c);
-        if (!callee || callee == &entry) return false;
+        if (!callee || callee == &entry || c->hasOperandBundles()) return false;
         for (unsigned a = 0; a < c->arg_size(); ++a)
           if (c->isByValArgument(a)) return false;
         StringRef name = callee->getName();
@@ -55,19 +69,35 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
               !worker->getArg(0)->getType()->isPointerTy()) return false;
           creates.push_back(c);
           functions.push_back(worker);
-        } else if (name == "pthread_join" || name == "pthread_mutex_lock" ||
-                   name == "pthread_mutex_unlock") {
-          // Ignoring waiting over-approximates progress. Restrict joins to
-          // the form that does not write a thread's return value.
-          if (name == "pthread_join" && (c->arg_size() != 2 ||
-              !isa<ConstantPointerNull>(c->getArgOperand(1)))) return false;
-          if (!c->getType()->isIntegerTy()) return false;
-          if (name != "pthread_join") {
-            if (c->arg_size() != 1) return false;
-            auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
-            if (!g || !ir::defaultMutex(*g)) return false;
-            mutexes.insert(g);
-          }
+        } else if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
+          // The abstraction already admits interference between every
+          // pair of reads, including inside an atomic section.
+          if (!callee->isDeclaration() || !c->arg_empty() || !c->getType()->isVoidTy())
+            return false;
+          synchronization.push_back(c);
+        } else if (name == "pthread_join") {
+          if (c->arg_size() != 2 || !isa<ConstantPointerNull>(c->getArgOperand(1)) ||
+              !c->getType()->isIntegerTy(32))
+            return false;
+          synchronization.push_back(c);
+        } else if (name.starts_with("pthread_mutex_") || name.starts_with("pthread_cond_")) {
+          bool cond = name.starts_with("pthread_cond_");
+          bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
+          bool wait = name == "pthread_cond_wait" || name == "pthread_cond_timedwait";
+          bool timed = name == "pthread_cond_timedwait";
+          if (!init && !wait && !is_contained<StringRef>(
+                  {"pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_trylock",
+                   "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy"}, name))
+            return false;
+          // The deadline is a separate memory access. A safety proof
+          // must retain that access and its checks in the full encoding.
+          if ((timed && memorySafety) || !c->getType()->isIntegerTy(32) ||
+              c->arg_size() != 1u + (init || wait) + timed ||
+              (timed && !c->getArgOperand(2)->getType()->isPointerTy()) ||
+              !storage(c->getArgOperand(0), cond) ||
+              (wait && !storage(c->getArgOperand(1), false)) ||
+              (init && !isa<ConstantPointerNull>(c->getArgOperand(1))))
+            return false;
           synchronization.push_back(c);
         } else if (isa<MemIntrinsic>(c)) return false;
         else if (callee->isIntrinsic()) {
@@ -88,7 +118,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
         else if (!name.starts_with("__VERIFIER_nondet_") &&
                  !name.starts_with("__vereda_check_") &&
                  name != "__vereda_uninitialised" && name != "__vereda_error_label" &&
-                 name != "__ubsan_handle_nonnull_arg" &&
+                 !ir::isSanitizerReport(name) &&
                  name != "__VERIFIER_assert" && name != "__VERIFIER_assume" &&
                  !ir::endsProcess(name) && !ir::reportsError(name, c->arg_size())) return false;
       } else if (isa<InvokeInst, CallBrInst>(i)) return false;
@@ -112,17 +142,17 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
     return true;
   };
   for (auto *l : loads) if (!privateStack(l->getPointerOperand(), l)) return false;
-  auto preservesMutexStorage = [&](Value *ptr) {
+  auto preservesOpaqueStorage = [&](Value *ptr) {
     for (auto *obj : pt.targets(ptr).objects)
-      if (mutexes.contains(obj)) return false;
+      if (opaque.contains(obj)) return false;
     return true;
   };
   for (auto *s : stores)
     if (!privateStack(s->getPointerOperand(), s) ||
-        !preservesMutexStorage(s->getPointerOperand())) return false;
+        !preservesOpaqueStorage(s->getPointerOperand())) return false;
   for (auto *r : rmws)
     if (!privateStack(r->getPointerOperand(), r) ||
-        !preservesMutexStorage(r->getPointerOperand())) return false;
+        !preservesOpaqueStorage(r->getPointerOperand())) return false;
   for (auto *f : seen) for (auto &b : *f) for (auto &i : b)
     if (auto *c = dyn_cast<CallInst>(&i)) {
       auto *callee = ir::calledFunction(*c);
@@ -175,17 +205,13 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   // their opaque storage. Include these implicit writes before erasing calls.
   for (auto *c : creates) {
     if (!privateStack(c->getArgOperand(0), c) ||
-        !preservesMutexStorage(c->getArgOperand(0))) return false;
+        !preservesOpaqueStorage(c->getArgOperand(0))) return false;
     for (auto *obj : pt.targets(c->getArgOperand(0)).objects)
       if (!isa<AllocaInst>(obj)) written.insert(obj);
   }
-  std::set<const Value *> opaqueWrites;
-  for (auto *c : synchronization)
-    if (ir::calledFunction(*c)->getName() != "pthread_join") {
-      auto *obj = c->getArgOperand(0)->stripPointerCasts();
-      written.insert(obj);
-      opaqueWrites.insert(obj);
-    }
+  // A condition wait touches both the condition and its mutex. An
+  // ordinary observation of either storage must see an arbitrary value.
+  written.insert(opaque.begin(), opaque.end());
   for (auto *s : stores) {
     if (!concurrent(s)) continue;
     auto targets = pt.targets(s->getPointerOperand());
@@ -224,7 +250,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
         return false;
     bool affected = false;
     for (auto *obj : targets.objects)
-      affected |= written.contains(obj) && (concurrent(l) || opaqueWrites.contains(obj));
+      affected |= written.contains(obj) && (concurrent(l) || opaque.contains(obj));
     if (!affected) continue;
     if (!l->getType()->isIntegerTy() && !l->getType()->isFloatingPointTy()) return false;
     havoc.push_back(l);
@@ -250,7 +276,7 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   for (auto *r : rmws) {
     bool affected = false;
     for (auto *obj : pt.targets(r->getPointerOperand()).objects)
-      affected |= written.contains(obj) && (concurrent(r) || opaqueWrites.contains(obj));
+      affected |= written.contains(obj) && (concurrent(r) || opaque.contains(obj));
     if (affected) {
       IRBuilder<> b(r->getNextNode());
       r->replaceAllUsesWith(nondet(b, r->getType()));
@@ -258,7 +284,10 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   }
   for (auto *c : synchronization) {
     IRBuilder<> b(c);
-    c->replaceAllUsesWith(nondet(b, c->getType()));
+    // Allow progress even if the actual caller blocks. Both possible
+    // outcomes of a trylock remain reachable. Only proofs are consumed.
+    if (!c->use_empty())
+      c->replaceAllUsesWith(nondet(b, c->getType()));
     c->eraseFromParent();
   }
   for (auto *c : creates) {
