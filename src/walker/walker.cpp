@@ -29,6 +29,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <tuple>
 #include <llvm/Support/SaveAndRestore.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/EquivalenceClasses.h>
@@ -1176,6 +1177,7 @@ public:
           throw Unsupported("raw synchronization storage access before first operation");
       Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
       syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes});
+      wholeSyncObjectIds.insert(mem.object(p).id());
       found = std::prev(syncObjects.end());
     }
     if (found->family != family)
@@ -1516,6 +1518,7 @@ public:
     if (found == mutexObjects.end()) {
       identity = t.symbol("sc_mutex_" + std::to_string(mutexObjects.size()), s.mkBVSort(64));
       mutexObjects.emplace_back(p, identity);
+      if (!field) wholeSyncObjectIds.insert(mem.object(p).id());
     } else identity = found->second;
     auto certificate = llvm::find_if(mutexCertificates, [&](const auto &cert) {
       return cert.thread == trace.thread && cert.identity == identity;
@@ -1648,6 +1651,7 @@ public:
         if (event.object == p)
           throw Unsupported("raw synchronization storage access before first operation");
       Term identity = t.symbol("sc_posix_" + std::to_string(syncObjects.size()), s.mkBVSort(64));
+      wholeSyncObjectIds.insert(mem.object(p).id());
       syncObjects.push_back({mem.object(p), identity, "pthread_rwlock_t", {},
           mem.layout().getTypeAllocSize(global->getValueType()).getFixedValue()});
       found = std::prev(syncObjects.end());
@@ -1789,7 +1793,7 @@ public:
     if (opts.deadlockCheck)
       throw Unsupported("deadlock checking supports mutexes and joins only");
     if (c.arg_empty() || !c.getArgOperand(0)->getType()->isPointerTy() ||
-        !c.getType()->isIntegerTy(32))
+        !c.getType()->isIntegerTy(name == "__vereda_sync_barrier_arrive" ? 64 : 32))
       throw Unsupported("invalid synchronization signature");
     if (name == "__vereda_sync_cond_timeout") {
       Term p = enc.value(c.getArgOperand(0));
@@ -1894,7 +1898,7 @@ public:
       Term value = enc.value(&c);
       result = result ? t.ite(selected, value, result) : value;
     }
-    enc.bind(&c, result ? result : t.bv(0, 32));
+    enc.bind(&c, result ? result : t.bv(0, c.getType()->getIntegerBitWidth()));
     return continued;
   }
 
@@ -1918,11 +1922,14 @@ public:
       throw Unsupported("barrier needs initialization before construction of waits");
     if (resume) {
       Term ticket = enc.value(c.getArgOperand(1));
+      if (!ticket.isBV() || ticket.width() != 64)
+        throw Unsupported("invalid barrier ticket");
       Term complete = enc.fresh(Type::getInt1Ty(c.getContext()), "sc_barrier_complete");
       Term choice = enc.fresh(Type::getInt32Ty(c.getContext()), "sc_barrier_serial");
-      barrierResumes.push_back({identity, ticket, t.land(guard, complete), trace.clock, choice, found->count});
+      barrierResumes.push_back({identity, t.extract(ticket, 63, 32), t.land(guard, complete),
+                                trace.clock, choice});
       threadRequire(t.land(guard, complete), t.ult(choice, found->count));
-      Term serial = t.eq(t.urem(ticket, found->count), choice);
+      Term serial = t.eq(t.extract(ticket, 31, 0), choice);
       enc.bind(&c, t.ite(serial, t.bv(uint32_t(-1), 32), t.bv(0, 32)));
       return t.land(guard, complete);
     }
@@ -1953,13 +1960,20 @@ public:
         // No thread may be blocked: every arrival so far completed its
         // group. Marking the state uninitialized rejects any later wait
         // or destruction; a later init conflicts with the earlier uses.
-        valid = t.land(valid, t.eq(t.urem(t.extract(old, 31, 0), found->count), t.bv(0, 32)));
+        valid = t.land(valid, t.eq(t.extract(old, 31, 0), t.bv(0, 32)));
         synchronizationInvalid.push_back(t.land(guard, t.lnot(valid)));
         e.value = t.bv(uint64_t(-1), 64);
       } else if (barrier) {
-        synchronizationInvalid.push_back(t.land(guard, t.ule(t.bv(UINT32_MAX, 64), old)));
-        e.value = t.add(old, t.bv(1, 64));
-        result = t.extract(old, 31, 0);
+        // The ticket is (generation, position). Count is positive and
+        // signed-32 representable. Each generation consumes an arrival,
+        // so finishThreads' event capacity also excludes generation wrap.
+        // Neither half can reach the all-ones uninitialized sentinel.
+        Term generation = t.extract(old, 63, 32);
+        Term next = t.add(t.extract(old, 31, 0), t.bv(1, 32));
+        Term last = t.eq(next, found->count);
+        e.value = t.ite(last, t.concat(t.add(generation, t.bv(1, 32)), t.bv(0, 32)),
+                        t.concat(generation, next));
+        result = old;
         barrierArrivals.push_back(index);
       } else if (name == "sem_post") {
         synchronizationInvalid.push_back(t.land(guard, t.eq(old, t.bv(INT32_MAX, 64))));
@@ -1992,6 +2006,8 @@ public:
     Term rooted = {};
   };
   DenseSet<const AllocaInst *> sharedSites;
+  SmallPtrSet<const GlobalVariable *, 8> onceOrSemGlobals;
+  DenseSet<const void *> wholeSyncObjectIds;
   std::vector<ThreadStack> sharedStack;
   // A concrete access can skip other concrete objects. Keep the complete
   // original order whenever either side may denote more than one object.
@@ -2037,9 +2053,14 @@ public:
               store->getValueOperand());
     for (Function &fn : m)
       for (Instruction &i : instructions(fn))
-        if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size() == 4 &&
-            ir::calledFunction(*call) == m.getFunction("pthread_create"))
-          work.push_back(call->getArgOperand(3));
+        if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size()) {
+          auto *target = ir::calledFunction(*call);
+          if (call->arg_size() == 4 && target == m.getFunction("pthread_create"))
+            work.push_back(call->getArgOperand(3));
+          if (target && (target->getName() == "pthread_once" || target->getName().starts_with("sem_")))
+            if (auto *g = dyn_cast<GlobalVariable>(getUnderlyingObject(call->getArgOperand(0))))
+              onceOrSemGlobals.insert(g);
+        }
     SmallPtrSet<const Value *, 32> seen;
     while (!work.empty()) {
       const Value *v = work.pop_back_val();
@@ -2346,22 +2367,12 @@ public:
 
   bool mutexStorage(Value *pointer, Term p) {
     Value *base = getUnderlyingObject(pointer);
-    if (auto *g = dyn_cast<GlobalVariable>(base); g && (syncStorageType(g->getValueType()) || ir::globalMutex(*g)))
+    if (auto *g = dyn_cast<GlobalVariable>(base); g &&
+        (onceOrSemGlobals.contains(g) || syncStorageType(g->getValueType()) || ir::globalMutex(*g)))
       return true;
     if (auto *a = dyn_cast<AllocaInst>(base); a && syncStorageType(a->getAllocatedType())) return true;
-    if (any_of(syncObjects, [&](const auto &o) { return !o.field && o.object == mem.object(p); })) return true;
-    if (auto *g = dyn_cast<GlobalVariable>(base))
-      for (const Function &fn : *g->getParent())
-        for (const Instruction &i : instructions(fn))
-          if (auto *call = dyn_cast<CallBase>(&i); call && call->arg_size())
-            if (auto *target = ir::calledFunction(*call); target &&
-                (target->getName() == "pthread_once" || target->getName().starts_with("sem_")) &&
-                getUnderlyingObject(call->getArgOperand(0)) == base) return true;
-    // Mutex subobjects are checked by byte range after SC resolution.
-    return any_of(mutexObjects, [&](auto pair) {
-      return mem.object(pair.first) == mem.object(p) &&
-          none_of(mutexRanges, [&](auto range) { return range.first == pair.first; });
-    });
+    // Fields still use byte-range overlap checks at schedule completion.
+    return wholeSyncObjectIds.contains(mem.object(p).id());
   }
 
   void sequentialMutexAccess(Term p, uint64_t bytes, Term guard) {
@@ -2511,19 +2522,13 @@ public:
   std::vector<std::pair<Term, Term>> specificBlocks;
   bool destroyingKeys = false, specificWritten = false;
 
-  // Creation and deletion across threads must be ordered by the schedule,
-  // even if the SC encoder otherwise permits tied instruction clocks.
   void resolveKeys() {
     SmallVector<const KeyUse *, 4> deletes;
     for (auto &use : keyUses)
       if (use.erase) deletes.push_back(&use);
-    auto ordered = [&](size_t a, size_t b) {
-      auto &x = events.events[a], &y = events.events[b];
-      if (x.thread != y.thread)
-        threadRequire(t.land(x.guard, y.guard), t.lnot(t.eq(x.clock, y.clock)));
-    };
+    // SC clocks have disjoint thread slots. A creation, deletion or
+    // use on another thread therefore cannot tie, even at the same rank.
     auto alive = [&](const SpecificKey &key, size_t event) {
-      ordered(key.creation, event);
       Term start = events.events[key.creation].clock, end = events.events[event].clock;
       Term active = t.land(key.created, t.ult(start, end));
       for (auto *del : deletes) {
@@ -2576,7 +2581,6 @@ public:
     }
     for (auto &use : keyUses) {
       const auto &at = events.events[use.event];
-      for (auto *del : deletes) ordered(use.event, del->event);
       Term live = t.boolean(false);
       // A creator walked later may have run first, for example when
       // main joins a worker that published a key.
@@ -4059,19 +4063,24 @@ public:
     }
     // Returning from main and process exit kill every outstanding thread.
     // A stopped prefix before that exit can still execute other threads.
-    for (const auto &entry : processExits)
-      for (size_t i = 0; i < events.events.size(); ++i) {
-        if (i == entry.event) continue;
-        const auto &a = events.events[i], &b = events.events[entry.event];
-        if (a.thread != b.thread)
-          t.addConstraint(t.lor(t.lnot(t.land(a.guard, b.guard)),
-                               t.ult(a.clock, b.clock)));
+    if (!processExits.empty()) {
+      // Byte events of a single operation share one clock. Keep distinct
+      // guards, including the guard of an unsuccessful acquisition.
+      DenseSet<std::tuple<unsigned, const void *, const void *>> steps;
+      for (const auto &a : events.events) {
+        if (!steps.insert({a.thread, a.clock.id(), a.guard.id()}).second) continue;
+        for (const auto &entry : processExits) {
+          const auto &b = events.events[entry.event];
+          if (a.thread != b.thread)
+            threadRequire(t.land(a.guard, b.guard), t.ult(a.clock, b.clock));
+        }
       }
+    }
     if (events.events.size() >= UINT32_MAX)
       throw Unsupported("atomic occurrence token capacity");
-    for (const auto &a : condWaits)
-      for (const auto &b : condWaits) {
-        if (&a == &b || t.isTrue(mem.equal(a.mutex, b.mutex))) continue;
+    for (auto [i, a] : enumerate(condWaits))
+      for (const auto &b : drop_begin(condWaits, i + 1)) {
+        if (t.isTrue(mem.equal(a.mutex, b.mutex))) continue;
         Term same = mem.equal(a.pointer, b.pointer);
         if (t.isFalse(same)) continue;
         Term aBeforeEndB = b.end ? t.lor(t.lnot(b.completed), t.ult(a.start, b.end)) : t.boolean(true);
@@ -4079,23 +4088,20 @@ public:
         synchronizationInvalid.push_back(t.land(t.land(a.guard, b.guard), t.land(same,
             t.land(t.lnot(mem.equal(a.mutex, b.mutex)), t.land(aBeforeEndB, bBeforeEndA)))));
       }
-    for (const auto &resume : barrierResumes) {
+    for (auto [i, resume] : enumerate(barrierResumes)) {
       Term complete = t.boolean(false);
       for (size_t index : barrierArrivals) {
         const auto &arrival = events.events[index];
         if (arrival.object != resume.identity) continue;
-        Term last = t.eq(t.urem(t.extract(arrival.readValue, 31, 0), resume.count),
-                         t.sub(resume.count, t.bv(1, 32)));
-        Term group = t.eq(t.udiv(resume.ticket, resume.count),
-                         t.udiv(t.extract(arrival.readValue, 31, 0), resume.count));
+        Term last = t.eq(t.extract(arrival.value, 31, 0), t.bv(0, 32));
+        Term group = t.eq(resume.generation, t.extract(arrival.readValue, 63, 32));
         complete = t.lor(complete, t.land(arrival.guard,
             t.land(last, t.land(group, t.ult(arrival.clock, resume.clock)))));
       }
       threadRequire(resume.guard, complete);
-      for (const auto &other : barrierResumes)
+      for (const auto &other : drop_begin(barrierResumes, i + 1))
         if (other.identity == resume.identity) {
-          Term same = t.eq(t.udiv(resume.ticket, resume.count),
-                           t.udiv(other.ticket, resume.count));
+          Term same = t.eq(resume.generation, other.generation);
           threadRequire(t.land(resume.guard, t.land(other.guard, same)),
                         t.eq(resume.choice, other.choice));
         }
@@ -4268,21 +4274,32 @@ public:
       if (prev == object && offset - start < ranges[i - 1].second)
         throw Unsupported("overlapping synchronization fields");
     }
+    ObjectIndex rangeIndex;
+    for (auto range : ranges)
+      rangeIndex.add(mem.object(range.first), true); // key() above requires constants.
+    DenseMap<const void *, SmallVector<size_t, 1>> usesByField;
+    for (auto [i, use] : enumerate(fieldUses))
+      usesByField[use.pointer.id()].push_back(i);
+    auto concreteId = [&](Term p) -> const void * {
+      Term id = mem.object(p);
+      return t.constant(id) ? id.id() : nullptr;
+    };
     for (const auto &heap : threadHeap)
-      for (auto [p, bytes] : ranges) {
+      for (size_t i : rangeIndex.candidates(concreteId(heap.pointer))) {
+        auto [p, bytes] = ranges[i];
         if (mem.object(heap.pointer) != mem.object(p)) continue;
         Term size = mem.size(mem.object(p)), n = t.bv(bytes, mem.pointerBits());
         Term fits = t.land(t.ule(n, size), t.ule(mem.offset(p), t.sub(size, n)));
-        for (const auto &use : fieldUses) {
-          if (use.pointer != p) continue;
+        for (size_t j : usesByField[p.id()]) {
+          const auto &use = fieldUses[j];
           Term live = t.land(heap.guard, t.ult(heap.clock, use.clock));
           live = t.land(live, t.lnot(released(heap.pointer, use.clock)));
           synchronizationInvalid.push_back(t.land(use.guard, t.lnot(t.land(live, fits))));
         }
       }
     for (const auto &use : fieldUses)
-      for (const auto &local : sharedStack)
-        if (mem.object(use.pointer) == mem.object(local.pointer))
+      for (size_t i : stackIndex.candidates(concreteId(use.pointer)))
+        if (const auto &local = sharedStack[i]; mem.object(use.pointer) == mem.object(local.pointer))
           synchronizationInvalid.push_back(t.land(use.guard, t.lnot(stackLive(local, use.clock))));
     // Keep unsupported storage outside the encoding. For valid-memsafety,
     // bounds and lifetime violations within that domain are property failures.
@@ -4313,6 +4330,19 @@ public:
     auto tlsIndex = index(tlsCopies, ownerId);
     auto heapIndex = index(threadHeap, ownerId);
     auto privateIndex = index(threadLocals, [](auto entry) { return entry.second; });
+    auto handleIndex = index(threadHandles, [&](Term handle) { return mem.object(handle); });
+    DenseMap<const void *, Term> activeHandles;
+    for (auto [cell, guard] : threadHandleGuards) {
+      auto &active = activeHandles[cell.id()];
+      active = active ? t.lor(active, guard) : guard;
+    }
+    SmallVector<Term> whole;
+    for (auto [mutex, identity] : mutexObjects)
+      if (wholeSyncObjectIds.contains(mem.object(mutex).id()))
+        whole.push_back(mem.object(mutex));
+    for (const auto &sync : syncObjects)
+      if (!sync.field) whole.push_back(sync.object);
+    auto wholeIndex = index(whole, [](Term id) { return id; });
     for (const auto &access : threadMemoryAdmission) {
       Term valid = t.boolean(false);
       Term object = mem.object(access.pointer);
@@ -4379,14 +4409,11 @@ public:
       }
       // Opaque pthread identities retain their existing exact-cell audit.
       // A new symbolic/partial alias must not expose invented numeric handles.
-      for (Term handle : threadHandles) {
-        Term active = t.boolean(false);
-        for (auto [cell, guard] : threadHandleGuards)
-          if (cell == handle) active = t.lor(active, guard);
-        // Copied identities without a create at this address remain audited
-        // conservatively, including private cells outside the SC ledger.
-        if (none_of(threadHandleGuards, [&](auto entry) { return entry.first == handle; }))
-          active = t.boolean(true);
+      for (size_t i : handleIndex.candidates(idKey)) {
+        Term handle = threadHandles[i];
+        // Copied identities without a create at this address remain audited.
+        Term active = activeHandles.lookup(handle.id());
+        if (!active) active = t.boolean(true);
         if ((access.pointer == handle || indirectHandles.contains(access.inst)) &&
             access.bytes == mem.pointerBits() / 8) continue;
         Term off = mem.offset(access.pointer), begin = mem.offset(handle);
@@ -4402,19 +4429,16 @@ public:
           overlap = t.land(overlap, t.lnot(mem.equal(access.pointer, handle)));
         valid = t.land(valid, t.lnot(t.land(active, overlap)));
       }
-      for (auto [mutex, identity] : mutexObjects)
-        if (none_of(mutexRanges, [&](auto range) { return range.first == mutex; }))
-          valid = t.land(valid, t.lnot(t.eq(object, mem.object(mutex))));
-      for (auto [mutex, bytes] : ranges) {
+      for (size_t i : wholeIndex.candidates(idKey))
+        valid = t.land(valid, t.lnot(t.eq(object, whole[i])));
+      for (size_t i : rangeIndex.candidates(idKey)) {
+        auto [mutex, bytes] = ranges[i];
         Term begin = mem.offset(mutex), off = mem.offset(access.pointer);
         Term overlap = t.land(t.eq(object, mem.object(mutex)),
             t.land(t.ult(off, t.add(begin, t.bv(bytes, mem.pointerBits()))),
                    t.ult(begin, t.add(off, t.bv(access.bytes, mem.pointerBits())))));
         valid = t.land(valid, t.lnot(overlap));
       }
-      for (const auto &object : syncObjects)
-        if (!object.field)
-          valid = t.land(valid, t.lnot(t.eq(mem.object(access.pointer), object.object)));
       accessInvalid.push_back(t.land(access.guard, t.lnot(valid)));
     }
     std::vector<Term> pointerInvalid;
@@ -4427,9 +4451,11 @@ public:
       for (const Function &fn : *threadMain->getParent())
         if (Term code = mem.globalIfAny(&fn))
           allowed = t.lor(allowed, mem.equal(pointer, code));
-      for (const auto &local : sharedStack)
+      for (size_t i : stackIndex.candidates(concreteId(pointer))) {
+        const auto &local = sharedStack[i];
         allowed = t.lor(allowed, t.land(
             t.eq(mem.object(pointer), mem.object(local.pointer)), stackLive(local, clock)));
+      }
       pointerInvalid.push_back(t.land(guard, t.lnot(allowed)));
     }
     for (auto [index, address] : condDestructions) {
@@ -4452,33 +4478,49 @@ public:
     // first unproved obligation, constrain it and each remaining one. Earlier
     // obligations already hold for every schedule in the unrestricted ledger.
     const char *failure = nullptr;
-    auto admit = [&](Term invalid, const char *reason) {
-      if (t.isFalse(invalid)) return;
+    DenseSet<const void *> checked;
+    auto admit = [&](const auto &conditions, const char *reason) {
+      SmallVector<Term> pending;
+      for (Term invalid : conditions)
+        if (!t.isFalse(invalid) && checked.insert(invalid.id()).second)
+          pending.push_back(invalid);
+      if (pending.empty()) return;
+      size_t first = 0;
       if (!failure) {
-        auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(invalid)}));
-        if (result == camada::CheckResult::UNSAT)
-          return;
-        if (!opts.partialSchedule || coverage != concurrency::ScheduleCoverage::Complete ||
-            result != camada::CheckResult::SAT)
-          throw Unsupported(reason);
+        // Keep different kinds of obligations separate. An UNSAT union
+        // proves the entire group. Otherwise locate its first failing leaf
+        // in the original order, without constraining the ledger yet.
+        size_t base = std::bit_ceil(pending.size());
+        std::vector<Term> tree(2 * base, t.boolean(false));
+        llvm::copy(pending, tree.begin() + base);
+        for (size_t i = base - 1; i; --i)
+          tree[i] = t.lor(tree[2 * i], tree[2 * i + 1]);
+        auto fails = [&](size_t i) {
+          auto result = encode::checked(s, s.checkSatAssuming({t.queryTerm(tree[i])}));
+          if (result == camada::CheckResult::UNSAT) return false;
+          if (result != camada::CheckResult::SAT || !opts.partialSchedule ||
+              coverage != concurrency::ScheduleCoverage::Complete)
+            throw Unsupported(reason);
+          return true;
+        };
+        if (!fails(1)) return;
+        size_t i = 1;
+        while (i < base)
+          i = 2 * i + !fails(2 * i);
+        first = i - base;
         failure = reason;
       }
-      t.addConstraint(t.lnot(invalid));
+      for (Term invalid : drop_begin(pending, first))
+        t.addConstraint(t.lnot(invalid));
     };
-    // Admission obligations can share symbolic addresses and event clocks.
-    // Prove their admission conditions separately in the same solver so
-    // it need not search a disjunction of unrelated accesses. Start with
-    // pointer escapes and work back through the accesses producing them.
-    for (Term condition : llvm::reverse(pointerInvalid))
-      admit(condition, "invalid shared pointer escape");
-    for (Term condition : llvm::reverse(heapInvalid))
-      admit(condition, "invalid shared heap access");
-    for (Term condition : llvm::reverse(handleInvalid))
-      admit(condition, "invalid pthread handle storage");
-    for (Term condition : llvm::reverse(synchronizationInvalid))
-      admit(condition, "invalid synchronization, shared storage or initialization");
-    for (Term condition : atomicInvalid)
-      admit(condition, "invalid atomic end or thread exit inside an atomic section");
+    admit(llvm::reverse(pointerInvalid), "invalid shared pointer escape");
+    // Each heap access can select a different allocation and release.
+    // Keeping these queries separate avoids entangling their alias choices.
+    for (Term access : llvm::reverse(heapInvalid))
+      admit(ArrayRef<Term>(access), "invalid shared heap access");
+    admit(llvm::reverse(handleInvalid), "invalid pthread handle storage");
+    admit(llvm::reverse(synchronizationInvalid), "invalid synchronization, shared storage or initialization");
+    admit(atomicInvalid, "invalid atomic end or thread exit inside an atomic section");
     if (failure)
       *opts.partialSchedule = failure;
     if (opts.allSchedules)
@@ -21070,7 +21112,7 @@ private:
   std::vector<CondWait> condWaits;
   DenseSet<const Loop *> conditionWaitLoops;
   std::vector<size_t> barrierArrivals;
-  struct BarrierResume { Term identity, ticket, guard, clock, choice, count; };
+  struct BarrierResume { Term identity, generation, guard, clock, choice; };
   std::vector<BarrierResume> barrierResumes;
   std::vector<Term> synchronizationInvalid, handleInvalid;
   std::vector<std::pair<Term, Term>> threadHandleGuards;

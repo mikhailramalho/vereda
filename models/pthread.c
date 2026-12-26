@@ -11,8 +11,8 @@ int __vereda_threaded(void);
 int __vereda_sync_once_enter(pthread_once_t *);
 int __vereda_sync_once_done(pthread_once_t *);
 int __vereda_sync_barrier_init(pthread_barrier_t *, const pthread_barrierattr_t *, unsigned);
-int __vereda_sync_barrier_arrive(pthread_barrier_t *);
-int __vereda_sync_barrier_resume(pthread_barrier_t *, int);
+unsigned long long __vereda_sync_barrier_arrive(pthread_barrier_t *);
+int __vereda_sync_barrier_resume(pthread_barrier_t *, unsigned long long);
 int __vereda_sync_barrier_destroy(pthread_barrier_t *);
 void __vereda_sync_barrier_block(void);
 int __vereda_sync_cond_check(pthread_cond_t *, pthread_mutex_t *);
@@ -69,7 +69,7 @@ int pthread_barrier_init(pthread_barrier_t *barrier,
 
 int pthread_barrier_wait(pthread_barrier_t *barrier) {
   if (__vereda_threaded()) {
-    int ticket = __vereda_sync_barrier_arrive(barrier);
+    unsigned long long ticket = __vereda_sync_barrier_arrive(barrier);
     return __vereda_sync_barrier_resume(barrier, ticket);
   }
   // No other thread can arrive. Retain the blocked execution for termination
