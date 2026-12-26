@@ -40,8 +40,10 @@ Terms::Terms(camada::SMTSolver &s)
       entailPairCache(EntailPairCacheSize) {
   auto &registry = layoutRegistry();
   std::lock_guard lock(registry.mutex);
-  if (auto it = registry.backends.find(&s); it != registry.backends.end())
+  if (auto it = registry.backends.find(&s); it != registry.backends.end()) {
     it->second.terms.push_back(this);
+    hasLayoutValidator = true;
+  }
 }
 
 Terms::~Terms() {
@@ -54,10 +56,18 @@ Terms::~Terms() {
 void Terms::setLayoutValidator(camada::SMTSolver &s, LayoutValidator validate) {
   auto &registry = layoutRegistry();
   std::lock_guard lock(registry.mutex);
-  if (!validate)
-    registry.backends.erase(&s);
-  else
-    registry.backends[&s].validate = std::move(validate);
+  if (!validate) {
+    if (auto it = registry.backends.find(&s); it != registry.backends.end()) {
+      for (Terms *t : it->second.terms)
+        t->hasLayoutValidator = false;
+      registry.backends.erase(it);
+    }
+  } else {
+    auto &backend = registry.backends[&s];
+    backend.validate = std::move(validate);
+    for (Terms *t : backend.terms)
+      t->hasLayoutValidator = true;
+  }
 }
 
 // A direct solver pop (or a scope owned by another builder) may discard
@@ -131,12 +141,7 @@ bool Terms::refineSolverLayouts(camada::SMTSolver &s) {
 
 bool Terms::deferSeparation(Ref guard, Ref begin, Ref end, Ref otherBegin, Ref otherEnd) {
   if (isFalse(guard)) return true;
-  if (eagerSeparations) return false;
-  {
-    auto &registry = layoutRegistry();
-    std::lock_guard lock(registry.mutex);
-    if (!registry.backends.contains(&s)) return false;
-  }
+  if (eagerSeparations || !hasLayoutValidator) return false;
   pendingSeparations.push_back({guard, begin, end, otherBegin, otherEnd});
   ++epoch;
   return true;
