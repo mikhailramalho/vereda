@@ -46,36 +46,93 @@ struct LocalInteger {
 // each operand at its use, so a check of a previous load or loop iteration
 // cannot constrain an unrelated value. Ignore no-wrap and poison promises.
 static ConstantRange indexRange(const Value *v, const Instruction *use,
-                                DominatorTree &dt, unsigned depth = 0) {
+                                DominatorTree &dt) {
+  struct Step {
+    const Instruction *op;
+    const ConstantInt *operand;
+    ConstantRange guard;
+  };
+  SmallVector<Step> steps;
+  SmallPtrSet<const Instruction *, 16> seen;
   auto range = ir::guardedRange(v, use->getParent(), nullptr, dt);
-  auto *i = dyn_cast<Instruction>(v);
-  if (!i || depth >= 16)
-    return range;
-  if (isa<ZExtInst, SExtInst, TruncInst>(i))
-    return range.intersectWith(indexRange(i->getOperand(0), i, dt, depth + 1)
-                                   .castOp(Instruction::CastOps(i->getOpcode()), range.getBitWidth()));
-  if (auto *op = dyn_cast<BinaryOperator>(i))
-    if (auto *k = dyn_cast<ConstantInt>(op->getOperand(1))) {
-      auto code = op->getOpcode();
-      if (code == Instruction::Mul || code == Instruction::Add || code == Instruction::Sub ||
-          code == Instruction::Shl) {
-        ConstantRange lhs = indexRange(op->getOperand(0), op, dt, depth + 1);
-        ConstantRange rhs(k->getValue());
-        if (numerical::isDefinedBinary(code, lhs, rhs))
-          return range.intersectWith(lhs.binaryOp(code, rhs));
-      }
+  while (auto *i = dyn_cast<Instruction>(v)) {
+    if (!seen.insert(i).second)
+      break;
+    if (isa<ZExtInst, SExtInst, TruncInst>(i)) {
+      steps.push_back({i, nullptr, range});
+      v = i->getOperand(0);
+    } else {
+      auto *op = dyn_cast<BinaryOperator>(i);
+      if (!op || (op->getOpcode() != Instruction::Mul && op->getOpcode() != Instruction::Add &&
+                  op->getOpcode() != Instruction::Sub && op->getOpcode() != Instruction::Shl))
+        break;
+      const Value *x = op->getOperand(0), *y = op->getOperand(1);
+      if (op->isCommutative() && isa<ConstantInt>(x))
+        std::swap(x, y);
+      auto *k = dyn_cast<ConstantInt>(y);
+      if (!k)
+        break;
+      steps.push_back({op, k, range});
+      v = x;
     }
+    range = ir::guardedRange(v, i->getParent(), nullptr, dt);
+  }
+  for (auto &step : reverse(steps)) {
+    auto code = step.op->getOpcode();
+    if (step.operand) {
+      ConstantRange rhs(step.operand->getValue());
+      auto op = Instruction::BinaryOps(code);
+      range = numerical::isDefinedBinary(op, range, rhs)
+                  ? step.guard.intersectWith(range.binaryOp(op, rhs))
+                  : step.guard;
+    } else {
+      range = step.guard.intersectWith(
+          range.castOp(Instruction::CastOps(code), step.guard.getBitWidth()));
+    }
+  }
   return range;
 }
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
-std::optional<LocalInteger> localInteger(const Value *v, std::optional<DominatorTree> &dt,
-                                         unsigned depth,
-                                         const Value *formal = nullptr,
-                                         const AllocaInst *actual = nullptr) {
+struct LocalIntegers {
+  const Value *formal = nullptr;
+  const AllocaInst *actual = nullptr;
+  std::optional<DominatorTree> dt;
+  DenseMap<const Value *, std::optional<LocalInteger>> memo;
+
+  // Reuse positive and negative answers for the entire capture walk,
+  // scoped to one function and a single formal-to-actual binding.
+  std::optional<LocalInteger> get(const Value *v) {
+    SmallVector<std::pair<const Value *, bool>> work{{v, false}};
+    while (!work.empty()) {
+      auto [x, ready] = work.pop_back_val();
+      if (ready) {
+        memo.find(x)->second = derive(x);
+        continue;
+      }
+      if (!memo.try_emplace(x, std::nullopt).second)
+        continue;
+      auto *i = dyn_cast<Instruction>(x);
+      if (!i)
+        continue;
+      work.emplace_back(x, true);
+      if (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or ||
+          i->getOpcode() == Instruction::Sub) {
+        if (i->getOpcode() != Instruction::Sub)
+          work.emplace_back(i->getOperand(1), false);
+        work.emplace_back(i->getOperand(0), false);
+      }
+    }
+    return memo.lookup(v);
+  }
+
+  std::optional<LocalInteger> derive(const Value *v);
+};
+
+std::optional<LocalInteger> LocalIntegers::derive(const Value *v) {
   auto *i = dyn_cast<Instruction>(v);
-  if (!i || depth >= 16)
+  if (!i)
     return std::nullopt;
   const DataLayout &dl = i->getModule()->getDataLayout();
   unsigned bits = dl.getPointerSizeInBits();
@@ -100,10 +157,10 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
       i->getOpcode() != Instruction::Or)
     return std::nullopt;
-  auto base = localInteger(i->getOperand(0), dt, depth + 1, formal, actual);
+  auto base = memo.lookup(i->getOperand(0));
   const Value *delta = i->getOperand(1);
   if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
-    base = localInteger(i->getOperand(1), dt, depth + 1, formal, actual);
+    base = memo.lookup(i->getOperand(1));
     delta = i->getOperand(0);
   }
   if (!base)
@@ -149,20 +206,14 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   return base;
 }
 
-std::optional<LocalInteger> localInteger(const Value *v, const Value *formal = nullptr,
-                                         const AllocaInst *actual = nullptr) {
-  // Recursive operands are SSA values in the same function.
-  std::optional<DominatorTree> dt;
-  return localInteger(v, dt, 0, formal, actual);
-}
-
 } // namespace
 
 const AllocaInst *frameLocalAddress(const Value *v) {
   auto *cast = dyn_cast<IntToPtrInst>(v);
   if (!cast || cast->getAddressSpace())
     return nullptr;
-  auto local = localInteger(cast->getOperand(0));
+  LocalIntegers values;
+  auto local = values.get(cast->getOperand(0));
   return local && local->object->getFunction() == cast->getFunction()
              ? local->object : nullptr;
 }
@@ -246,8 +297,11 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
       continue;
     SmallVector<const Value *, 8> work{base};
     SmallPtrSet<const Value *, 32> seen;
+    LocalIntegers values;
+    values.formal = base;
+    values.actual = a;
     auto local = [&](const Value *v) {
-      auto b = localInteger(v, base, a);
+      auto b = values.get(v);
       return b && b->object == a;
     };
     while (!work.empty()) {
@@ -343,6 +397,7 @@ bool framePrivateLocal(const AllocaInst *a) {
   struct Tracker : LocalCaptureTracker {
     const AllocaInst *a;
     SmallPtrSet<const Value *, 32> seen;
+    LocalIntegers values;
     explicit Tracker(const AllocaInst *a) : a(a) {}
     bool addresses(const Value *root) {
       SmallVector<const Value *, 8> work{root};
@@ -385,7 +440,7 @@ bool framePrivateLocal(const AllocaInst *a) {
           } else if (i->getOpcode() == Instruction::Add ||
                      i->getOpcode() == Instruction::Sub ||
                      i->getOpcode() == Instruction::Or) {
-            auto local = localInteger(i);
+            auto local = values.get(i);
             if (!local || local->object != a)
               return false;
             work.push_back(i);
@@ -398,7 +453,7 @@ bool framePrivateLocal(const AllocaInst *a) {
     }
     Action captured(const Use *u, UseCaptureInfo ci) override {
       if (const User *cast = u->getUser(); ir::addressOperand(cast)) {
-        auto local = localInteger(cast);
+        auto local = values.get(cast);
         escaped |= !local || local->object != a || !integers(cast);
         return escaped ? Stop : ContinueIgnoringReturn;
       }
