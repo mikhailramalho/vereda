@@ -71,6 +71,7 @@ add_library(libvereda STATIC
   src/walker/walker.cpp
   src/solver/float_boxes.cpp
   src/solver/solver.cpp
+  src/witness/replay.cpp
   src/witness/counterexample.cpp
   src/witness/witness.cpp)
 set_target_properties(libvereda PROPERTIES OUTPUT_NAME vereda)
