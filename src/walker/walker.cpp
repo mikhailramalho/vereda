@@ -9492,6 +9492,34 @@ private:
     return true;
   }
 
+  // A concrete prefix and the exact summary of its suffix are equivalent
+  // ways to execute a writer. Avoid building a large prefix only to flush
+  // its cells when the walk reaches its existing storage limit.
+  struct WriterPrefix {
+    uint64_t visits;
+    size_t growthBefore = 0;
+    unsigned firstVisit = 0;
+    uint64_t firstStorage = 0;
+
+    bool fillsStorage(unsigned i, uint64_t retained, uint64_t room) {
+      if (i >= visits)
+        return false;
+      if (!room)
+        return true;
+      // The first observation includes setup and any ordinary scheduled
+      // visits. It counts against storage but does not predict the rate.
+      if (!firstVisit) {
+        firstVisit = i;
+        firstStorage = retained;
+        return false;
+      }
+      if (retained <= firstStorage)
+        return false;
+      using Wide = unsigned __int128;
+      return Wide(retained - firstStorage) * (visits - i) >= Wide(i - firstVisit) * room;
+    }
+  };
+
   void loop(Frame &frame, FunctionInfo &fi, Loop *l, unsigned start = 0) {
     BasicBlock *header = l->getHeader();
     if (opts.reachedHeaders && !start && !summary && !iterating) {
@@ -9690,12 +9718,6 @@ private:
     // Only explicit header visits supply base candidate evidence.
     bool baseCandidates = !opts.induction && opts.candidates &&
         !headerIndices(header).empty();
-    bool deferredNondetSummary = false;
-    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction &&
-        summarise(frame, fi, l, start, /*selected=*/false, &deferredNondetSummary)) {
-      uncheckedCandidates(l);
-      return;
-    }
     auto [cached, fresh] = loopFacts.try_emplace(l);
     auto &facts = cached->second;
     if (fresh)
@@ -9724,6 +9746,26 @@ private:
     bool setup = threads && opts.nextBound && workers.empty();
     bool allowExact = (incremental || setup) && !opts.induction && !closed && !pragma &&
                       set == opts.loopBounds.end() && (foldBudget || prefixBudget);
+    // A concrete writer inside a running loop can avoid a new symbolic
+    // representative on every visit. Only defer a summary whose effect
+    // can be installed on a suffix. Frame, span and reduction proofs
+    // may require the original entry.
+    bool deferredNondetSummary = false;
+    std::optional<WriterPrefix> writerPrefix;
+    if (!pragma && opts.summarise && !opts.uninitCheck && !opts.induction) {
+      if (allowExact && !start && l->getParentLoop() && !summary && !threads && !iterating)
+        if (const auto *sum = loopsFor(fi, *header->getParent()).summary(l);
+            sum && sum->element && !sum->nondet && !sum->filtered && !sum->proveFrame &&
+            !sum->checkSpan && !sum->reduction) {
+          auto *count = dyn_cast<SCEVConstant>(sum->trips);
+          writerPrefix = WriterPrefix{count ? count->getAPInt().getLimitedValue() : 0};
+        }
+      if (!writerPrefix &&
+          summarise(frame, fi, l, start, /*selected=*/false, &deferredNondetSummary)) {
+        uncheckedCandidates(l);
+        return;
+      }
+    }
     if (!unwind || allowExact)
       if (auto *n = dyn_cast<SCEVConstant>(
               loopsFor(fi, *header->getParent()).scev().getBackedgeTakenCount(l)))
@@ -9837,18 +9879,32 @@ private:
       if (i > 0) {
         Term reached = anyGuard(it->second);
         frame.unrolled[l].extending = false;
-        bool storageAvailable = false;
+        bool storageAvailable = false, preferSummary = false;
         if (unwind && i >= unwind && foldBudget) {
           const uint64_t retained = retainedSize();
           const auto &progress = frame.unrolled[l];
-          const uint64_t storageLimit = storageAllowance(progress.maxIterationInstructions);
+          auto remaining = [&](uint64_t origin, uint64_t instructions) {
+            uint64_t used = retained > origin ? retained - origin : 0;
+            uint64_t limit = storageAllowance(instructions);
+            return limit > used ? limit - used : uint64_t(0);
+          };
           if (!storageWindow) storageWindow = retained;
           storageWindowInstructions = std::max(storageWindowInstructions,
                                                progress.maxIterationInstructions);
-          const bool windowAvailable = retained <= *storageWindow ||
-              retained - *storageWindow < storageAllowance(storageWindowInstructions);
-          storageAvailable = windowAvailable &&
-              (retained <= progress.storageAtEntry || retained - progress.storageAtEntry < storageLimit);
+          uint64_t room = std::min(remaining(*storageWindow, storageWindowInstructions),
+                                   remaining(progress.storageAtEntry, progress.maxIterationInstructions));
+          storageAvailable = room != 0;
+          if (writerPrefix) {
+            // The surrounding loop must also retain the cells when
+            // it reaches its next header. The estimate only selects
+            // between exact encodings, never whether to cut a path.
+            auto parent = frame.unrolled.find(l->getParentLoop());
+            if (parent != frame.unrolled.end()) {
+              const auto &outer = parent->second;
+              room = std::min(room, remaining(outer.storageAtEntry, outer.maxIterationInstructions));
+            }
+            preferSummary = writerPrefix->fillsStorage(i, retained, room);
+          }
         }
         if (opts.induction)
           checkInductionStorage(frame, l);
@@ -9929,6 +9985,21 @@ private:
                      foldBudget && !opaquePublicAddress && storageAvailable;
         folded |= prefixFold;
         exact |= prefixExact;
+        // The concrete prefix already owns its memory, claims and trace.
+        // Switch at this header on the first symbolic work or when the
+        // ordinary extension would stop. A declined summary leaves the
+        // current arrivals in place for normal unrolling or checkpointing.
+        bool cut = unwind && i >= unwind && !folded && !exact && !guarded;
+        if (writerPrefix &&
+            (preferSummary || cut || pendingGrowth != writerPrefix->growthBefore ||
+             t.symbolCount() != progress.symbolsAtEntry || progress.symbolicExit ||
+             openClaims != progress.claimsBefore)) {
+          writerPrefix.reset();
+          if (summarise(frame, fi, l, i, /*selected=*/false)) {
+            uncheckedCandidates(l);
+            return;
+          }
+        }
         if (unwind && i >= unwind && (folded || exact) && !guarded) {
           if (onFold)
             onFold(i);
@@ -9961,8 +10032,7 @@ private:
                 enc.chargeGrowth(value, growthTerms, foldBudget);
           }
         }
-        if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
-            (!unwind && conditionWaitLoops.contains(l)))) {
+        if (!awaitReads && (cut || (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
             return;
@@ -10056,6 +10126,12 @@ private:
             shown = i;
           }
         }
+      }
+      if (writerPrefix) {
+        // Observe stores even on the first scheduled visit, before
+        // the ordinary extension begins charging their symbolic cost.
+        writerPrefix->growthBefore = pendingGrowth;
+        frame.metered = frame.unrolled[l].extending = true;
       }
       frame.iteration[l] = i;
       frame.unrolled[l].claimsBefore = openClaims;
@@ -11599,15 +11675,9 @@ private:
     Term trips = evaluate(frame, fi, sum.trips, l, {});
     if (!trips)
       return false;
-    // A short loop of checks or a deterministic inner writer can
-    // fold at concrete indices. Repeatedly summarising the inner loop
-    // introduces a fresh symbolic index at every outer visit, even
-    // when the entire computation would otherwise be constant.
-    if (const APInt *n = t.constant(trips); sum.exit && !fold && n && n->ule(UnrolledChecks)) {
-      if (!sum.element || (l->getParentLoop() && !sum.nondet && !opts.induction &&
-                           !begin && opts.foldedTermBudget && n->ult(opts.maxBoundedUnroll)))
-        return false;
-    }
+    if (const APInt *n = t.constant(trips);
+        sum.exit && !sum.element && !fold && n && n->ule(UnrolledChecks))
+      return false;
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
