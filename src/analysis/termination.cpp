@@ -101,22 +101,20 @@ static bool callbackAddressTaken(const Function &f) {
 // Some defined function's address is taken in the IR, or in an inline asm's
 // text (mov f@GOTPCREL(%rip), %rdi), which ir keeps the named function for.
 static bool addressTaken(Module &m) {
-  return any_of(m, [&m](Function &f) {
-    if (!f.isDeclaration() && callbackAddressTaken(f))
+  bool callback = false;
+  auto inspect = [&](GlobalValue *symbol) {
+    if (auto *f = dyn_cast<Function>(symbol); f && !f->isDeclaration())
+      callback = true;
+  };
+  ir::forModuleAsmSymbol(m, inspect);
+  for (Function &f : m) {
+    if (callback || (!f.isDeclaration() && callbackAddressTaken(f)))
       return true;
-    return any_of(instructions(f), [&m](Instruction &inst) {
-      auto *c = dyn_cast<CallBase>(&inst);
-      auto *ia = c ? dyn_cast<InlineAsm>(c->getCalledOperand()) : nullptr;
-      if (!ia)
-        return false;
-      SmallVector<StringRef, 8> names;
-      SplitString(ia->getAsmString(), names, " \t\n\r;,()*$%+-:{}@");
-      return any_of(names, [&m](StringRef name) {
-        const Function *named = m.getFunction(name);
-        return named && !named->isDeclaration();
-      });
-    });
-  });
+    for (Instruction &inst : instructions(f))
+      if (auto *c = dyn_cast<CallBase>(&inst); c && c->isInlineAsm())
+        ir::forAsmSymbol(m, ir::asmText(*c), inspect);
+  }
+  return callback;
 }
 
 // Only this verifier builtin has blocking, rather than C undefined, failure.
@@ -582,11 +580,10 @@ static std::string refusedAsm(const CallBase &c, bool callbacks) {
       // The assembler ends a statement at a carriage return too.
       any_of(ia->getAsmString(), [](char ch) { return !isPrint(ch) && ch != '\t' && ch != '\n'; }))
     return refused;
-  // As the walker has it (ir::registerOnlyAsm); an asm goto is refused above.
-  bool writesMemory = any_of(ia->ParseConstraints(), [](const InlineAsm::ConstraintInfo &ci) {
-    return (ci.Type == InlineAsm::isOutput && ci.isIndirect) ||
-           (ci.Type == InlineAsm::isClobber && ci.Codes[0] == "{memory}");
-  });
+  auto memory = ir::asmMemory(c);
+  if (!memory)
+    return refused;
+  bool writesMemory = memory->mayWrite();
   bool repeat = false; // a repeat prefix waits for its string instruction
   SmallVector<StringRef, 8> statements;
   SplitString(ia->getAsmString(), statements, "\n;");

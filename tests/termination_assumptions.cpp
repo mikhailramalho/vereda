@@ -30,6 +30,33 @@ static void check(llvm::StringRef ir, bool proven, bool unseen = false) {
 }
 
 int main() {
+  // The callback has no LLVM uses. Its assembler name is constructed
+  // from an immediate and need not be the spelling of the IR symbol.
+  for (bool moduleAsm : {false, true}) {
+    llvm::LLVMContext ctx;
+    llvm::SMDiagnostic error;
+    std::string text = moduleAsm ? "module asm \".quad cb42\"\n" : "";
+    text += R"(
+      declare void @opaque()
+      define void @"\01cb42"() { ret void }
+      define void @main() {
+        call void @opaque()
+        ret void
+      }
+    )";
+    if (!moduleAsm)
+      text += R"(
+        define void @publish() {
+          call void asm sideeffect "mov cb${0:c}@GOTPCREL(%rip), %rdi", "i"(i32 42)
+          ret void
+        }
+      )";
+    auto module = llvm::parseAssemblyString(text, error, ctx);
+    assert(module);
+    auto result = vereda::analysis::termination(*module->getFunction("main"));
+    assert(!result.callback.empty());
+  }
+
   // Disjointness must hold for every index, including pointer-index wrap.
   // Stride 12 with residue 4 can wrap to zero; stride 16 with residue 8
   // cannot. Reads need the same audit as writes: an unpromoted read must
