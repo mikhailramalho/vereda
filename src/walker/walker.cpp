@@ -10168,7 +10168,7 @@ private:
   // The probe sees the same property, callees and memory as the walk
   // that records the checks. No particular callee denotes a failure here.
   bool proveVisits(FunctionInfo &fi, Loop *l, ArrayRef<Arrival> entries,
-                   const memory::State &st, Term guard, Term k, Term trips,
+                   const memory::State &st, Term guard, Term k, Term lower, Term trips,
                    Term &body, function_ref<Term(Value *, Term)> at,
                    bool periodic, bool &complete) {
     auto values = [&](Term index, SmallVectorImpl<Term> &out) {
@@ -10189,18 +10189,20 @@ private:
           mismatch = t.lor(mismatch, t.lnot(t.eq(x, y)));
       return unreachable(t.land(path, mismatch));
     };
-    Term zero = t.bv(0, k.width());
+    // A resumed walk already recorded the concrete prefix. Start the
+    // proof at its checkpoint, using the absolute iteration throughout.
     // Prove closure separately. The transition at k + 1 then uses the
     // ordinary recurrence, including the transition to the period endpoint.
     SmallVector<Term, 2> initial, next, end;
-    if (!values(zero, initial) ||
+    if (!values(lower, initial) ||
         (periodic && (!values(trips, end) || !equalState(guard, end, initial))) ||
         !all_of(entries, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, initial); }))
       return false;
     if (!values(t.add(k, t.bv(1, k.width())), next))
       return false;
     auto probe = [&](Term index, Visit &visit) {
-      Arrival entry{t.land(guard, t.ult(index, trips)), {}, st, common(entries)};
+      Term inside = t.land(t.ule(lower, index), t.ult(index, trips));
+      Arrival entry{t.land(guard, inside), {}, st, common(entries)};
       SmallVector<Access, 8> effects;
       return values(index, entry.phiValues) &&
              probeIteration(fi, l, entry, index, effects, nullptr, nullptr, nullptr, false, &visit);
@@ -10236,7 +10238,8 @@ private:
     auto blocks = [&](const Visit &visit) {
       return opts.multiProperty ? t.lnot(anyGuard(visit.back)) : visit.failed;
     };
-    Term interference = t.land(t.land(t.ult(j, k), blocks(prior)), conflict);
+    auto earlier = [&](Term index) { return t.land(t.ule(lower, index), t.ult(index, k)); };
+    Term interference = t.land(t.land(earlier(j), blocks(prior)), conflict);
     if (unreachable(interference))
       return true;
 
@@ -10259,7 +10262,7 @@ private:
         Visit candidate;
         if (!probe(index, candidate))
           return false;
-        Term blocked = t.land(t.ult(index, k), blocks(candidate));
+        Term blocked = t.land(earlier(index), blocks(candidate));
         body = t.land(body, t.lnot(blocked));
       }
     }
@@ -11765,7 +11768,7 @@ private:
     // A previous input range can require joint replay of both summaries.
     bool compact = !sum.exit ||
                    (opts.witness && !opts.induction && !sum.element && !sum.nondet &&
-                    !fold && !bounded && !sum.filtered && !begin && trace.summaryRanges().empty());
+                    !fold && !bounded && !sum.filtered && trace.summaryRanges().empty());
     bool complete = !walk;
     if (compact && !t.isFalse(body)) {
       // A declined probe must not leave solver constraints on the prefix.
@@ -11779,7 +11782,8 @@ private:
         mem.rollbackLayout(std::move(layout));
       });
       Term certified = body;
-      compact = proveVisits(fi, l, arrivals, st, guard, k, trips, certified, at, !sum.exit, complete);
+      compact = proveVisits(fi, l, arrivals, st, guard, k, lower, trips, certified, at,
+                            !sum.exit, complete);
       if (!compact && !sum.exit)
         return false;
       if (compact)
@@ -11943,6 +11947,9 @@ private:
     };
     if (!compact)
       requireReplay();
+    // A branch from either the symbolic body or the final partial
+    // visit would otherwise describe the next visit after the prefix.
+    SaveAndRestore omitBranches(omitSummaryBranches, omitSummaryBranches || compact);
     if (!t.isFalse(body)) {
       // Keep exits from the prefix separate from this iteration's exit.
       SmallVector<Arrival, 2> prefixExits;
@@ -11968,7 +11975,6 @@ private:
             t.symbol("summary_offset#" + std::to_string(summaryCount),
                      s.mkBVSort(mem.pointerBits()));
       summary->filtered = sum.filtered;
-      summary->inputFree = compact;
       size_t baseDepth = callStack.size();
       region(frame, fi, iteration);
       drive(frame, iteration, baseDepth);
@@ -14953,9 +14959,7 @@ private:
           }
         }
       }
-      // Certified visits have no inputs in the body. Preserve the concrete
-      // prefix and target without claiming this visit took the first branch.
-      if (!opts.induction && opts.witness && !t.constant(c) && !(summary && summary->inputFree))
+      if (!opts.induction && opts.witness && !t.constant(c) && !omitSummaryBranches)
         if (const CachedBranchSite *site = cachedBranchSite(*br))
           for (unsigned i = 0; i < 2; ++i)
             if (site->takenTextId[i] && !t.isFalse(taken[i]))
@@ -21129,12 +21133,12 @@ private:
     Term target{}, value{}, written{}, touched{};
     SmallPtrSet<const Instruction *, 4> copies{};
     bool filtered = false;
-    bool inputFree = false;
     bool address = false; // a store may write an address (mayBeAddress)
     SmallVector<Term, 2> inputs{};
     DenseMap<const LoadInst *, Term> linearReads{};
     unsigned nondets = 0; // nondet calls walked, which names their arrays
   };
+  bool omitSummaryBranches = false;
   std::optional<Summarising> summary;
   // The terms of the values the loop being summarised takes from outside
   // it, by their SCEVs.
