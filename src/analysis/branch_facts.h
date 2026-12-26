@@ -2,13 +2,12 @@
 //
 // A condition of the function that can be computed from the header's integer
 // phis and values fixed before the loop splits the header's visits in two.
-// Each side, and the header as a whole, keeps its own facts: linear equations
-// modulo powers of two over the phis and the values they start from (which
-// include remainders such as x % 2 == 0), the orders between the two operands
-// of the function's comparisons, and the linear claims other producers made. A
-// side starts with every fact, and each state seen on it drops or weakens
-// those the state breaks. With c conditions, n phis and p comparisons that
-// leaves at most (2c + 1)(2n + O(p)) facts.
+// The header and each side track modular equations over its phis (including
+// remainders such as x % 2 == 0), orders between comparison operands, and
+// other producers' linear proposals. A side starts with every fact. Each
+// observed state drops or weakens the facts it breaks. With c conditions,
+// n phis and p comparisons or imported claims this leaves at most
+// (2c + 1)(n + O(p)) facts.
 //
 // Only a fact that excludes a state the caller asks about becomes a claim.
 // The caller searches for states that break a claim, on entry or an iteration
@@ -53,8 +52,6 @@ public:
   // Make the facts, and with them the claims, true of a state. False if they
   // already were, or if a condition has no value there.
   bool admit(const CandidateValues &state);
-  // Every fact still standing, a side's own only.
-  std::vector<Claim> standing();
   std::vector<Candidate> candidates() const;
 
 private:
@@ -83,7 +80,6 @@ private:
   State evaluate(const CandidateValues &state) const;
   bool refuted(const Fact &fact, const State &at) const;
   bool weaken(Side &side, const State &at);
-  void reduce(std::vector<Row> &rows);
   // How many low bits all coefficients of a row that is not zero lack.
   unsigned commonShift(const Row &row) const;
   bool kept(const Claim &claim) const;
