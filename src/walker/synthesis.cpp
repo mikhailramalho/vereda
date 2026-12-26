@@ -347,4 +347,49 @@ bool synthesise(encode::Terms &t, encode::Term next, ArrayRef<encode::Term> pre,
   }
   return true;
 }
+
+bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
+                          ArrayRef<encode::Term> pre, ArrayRef<encode::Term> post,
+                          RankQuery query) {
+  assert(pre.size() == post.size());
+  if (pre.size() < 2)
+    return false;
+  std::vector<APInt> unused;
+  // A simultaneous stutter rules out every multiphase ranking as well.
+  auto stutter = next;
+  for (size_t i = 0; i < pre.size(); ++i)
+    stutter = t.land(stutter, t.eq(pre[i], post[i]));
+  if (!query(stutter, {}, unused))
+    return false;
+  // Try natural sign/zero phase predicates on each changing bit-vector column.
+  // If P is closed under next (next && P(pre) => P(post)) and both the P phase
+  // and the !P-staying phase have lexicographic rankings, next terminates.
+  for (size_t i = 0; i < pre.size(); ++i) {
+    if (!pre[i].isBV() || pre[i] == post[i])
+      continue;
+    unsigned w = pre[i].width();
+    auto zero = t.bv(0, w);
+    SmallVector<std::pair<encode::Term, encode::Term>, 5> phases;
+    phases.emplace_back(t.eq(pre[i], zero), t.eq(post[i], zero));
+    if (w > 1) {
+      phases.emplace_back(t.slt(pre[i], zero), t.slt(post[i], zero));
+      phases.emplace_back(t.sle(pre[i], zero), t.sle(post[i], zero));
+      phases.emplace_back(t.slt(zero, pre[i]), t.slt(zero, post[i]));
+      phases.emplace_back(t.sle(zero, pre[i]), t.sle(zero, post[i]));
+    }
+    for (const auto &[pPre, pPost] : phases) {
+      if (!query(t.land(next, t.land(pPre, t.lnot(pPost))), {}, unused))
+        continue;
+      if (query(t.land(next, pPre), {}, unused) ||
+          query(t.land(next, t.lnot(pPre)), {}, unused))
+        continue;
+      auto phase2 = t.land(next, pPre);
+      auto phase1 = t.land(next, t.land(t.lnot(pPre), t.lnot(pPost)));
+      if (synthesise(t, phase2, pre, post, query, /*checkStutterFirst=*/true) &&
+          synthesise(t, phase1, pre, post, query, /*checkStutterFirst=*/true))
+        return true;
+    }
+  }
+  return false;
+}
 } // namespace vereda::walker
