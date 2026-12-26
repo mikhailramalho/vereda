@@ -35,6 +35,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
@@ -64,13 +65,17 @@ using vereda::Unsupported;
 namespace vereda::walker {
 
 Constant *InputProbe::next(CallBase &call) {
-  if (auto *path = std::get_if<Closure>(&policy)) {
-    if (path->inputs.empty() || path->inputs.front().first != &call)
+  auto consume = [&](ArrayRef<Input> &inputs) {
+    if (inputs.empty() || inputs.front().first != &call)
       throw Unsupported("input replay left its proposed path");
-    auto *value = path->inputs.front().second;
-    path->inputs = path->inputs.drop_front();
+    auto *value = inputs.front().second;
+    inputs = inputs.drop_front();
     return value;
-  }
+  };
+  if (auto *path = std::get_if<Closure>(&policy))
+    return consume(path->inputs);
+  if (auto *cut = std::get_if<Continuation>(&policy))
+    return cut->inputs ? consume(*cut->inputs) : nullptr;
   if (auto *leak = std::get_if<Leak>(&policy)) {
     // Fix only the first occurrence of this site, leaving other calls
     // (including stand-ins for uninitialised memory) symbolic.
@@ -421,6 +426,7 @@ struct Frame {
     size_t claimsBefore;
     uint64_t cutsAtEntry;
     size_t symbolsAtEntry;
+    bool alternatives = false;
     bool symbolicExit = false, symbolicControl = false;
     bool extending = false, growthSeeded = false;
     Term cycleGuard;
@@ -4708,6 +4714,8 @@ public:
 
   void advance(Function &f, unsigned bound, function_ref<void(unsigned)> callback,
                function_ref<void(const Instruction *)> history) {
+    // The first base invocation owns the scratch list of potential inputs.
+    auto clearContinuation = llvm::scope_exit([&] { opts.continuation = nullptr; });
     // An intervening induction step may have edited either candidate list.
     candidateHeaders.clear();
     innerHeaders.clear();
@@ -9506,12 +9514,48 @@ private:
   };
   DenseMap<const Loop *, LoopFacts> loopFacts;
 
+  // Only paths that can reach another cycle compete for deeper bounds.
+  // Exclude the current continuation, including shared cleanup blocks,
+  // then look for a back edge through pending blocks and direct calls.
+  static bool pendingAlternative(const Frame &frame, BasicBlock *from) {
+    SmallVector<std::pair<const BasicBlock *, bool>, 8> pending;
+    for (const auto &[block, arrivals] : frame.arrivals)
+      if (block != from && !arrivals.empty())
+        pending.emplace_back(block, false);
+    if (pending.empty())
+      return false;
+    DenseMap<const BasicBlock *, bool> active;
+    for (auto *block : depth_first(from))
+      active[block] = false;
+    while (!pending.empty()) {
+      auto [block, leaving] = pending.pop_back_val();
+      if (leaving) {
+        active[block] = false;
+        continue;
+      }
+      auto [it, fresh] = active.try_emplace(block, true);
+      if (!fresh) {
+        if (it->second)
+          return true;
+        continue;
+      }
+      pending.emplace_back(block, true);
+      for (const Instruction &i : *block)
+        if (auto *call = dyn_cast<CallBase>(&i))
+          if (auto *f = ir::calledFunction(*call); f && !f->isDeclaration())
+            pending.emplace_back(&f->getEntryBlock(), false);
+      for (auto *succ : successors(block))
+        pending.emplace_back(succ, false);
+    }
+    return false;
+  }
+
   bool staticallyClosed(Loop *l) {
     // If every CFG exit is statically untaken, this loop cannot finish,
     // regardless of changing registers, memory, or call results. Extra
-    // folding cannot complete it; keep the ordinary bound schedule, which
-    // still visits its checks and effects. Unlike endless(), this does not
-    // discard the path and therefore needs no audit of the body.
+    // visits can still expose violations before a competing path stalls.
+    // Unlike endless(), this does not discard the path and therefore
+    // needs no audit of the body.
     for (BasicBlock *bb : l->blocks()) {
       for (BasicBlock *succ : successors(bb)) {
         if (l->contains(succ))
@@ -9833,6 +9877,12 @@ private:
       if (i == 0) {
         uint64_t ownInstructions = frame.unrolled[l].instructions;
         frame.unrolled[l] = {entryGuard, openClaims, cutsAtEntry, t.symbolCount()};
+        // Record independent work before this loop adds its own exits.
+        if (opts.continuation)
+          frame.unrolled[l].alternatives = cutsAtEntry || pendingAlternative(frame, header) ||
+              llvm::any_of(callStack, [&](const Caller &c) {
+                return pendingAlternative(c.frame, c.state.call->getParent());
+              });
         frame.unrolled[l].instructions = ownInstructions;
         frame.unrolled[l].storageAtEntry = retainedSize();
         frame.unrolled[l].instructionsAtHeader = frame.unrolled[l].instructions;
@@ -9925,60 +9975,59 @@ private:
           it->second.clear();
           return;
         }
-        // Folded iterations remain exact beyond the scheduled bound. Charge
-        // new nonconstant expressions and symbols, rather than iterations:
-        // constant computation can finish without enlarging the formula.
-        // Explicit per-loop bounds remain hard caps.
+        // A finite tail within the next scheduled window uses no
+        // extension budget. Never assume the exit or skip its checks.
+        const bool guarded = finiteBackedges && finiteWindow &&
+                             finiteBackedges->getAPInt().uge(i) &&
+                             finiteBackedges->getAPInt().ult(finiteWindow);
         auto &progress = frame.unrolled.find(l)->second;
-        bool prefixFold = incremental && !closed && set == opts.loopBounds.end() &&
-                          prefixBudget && i < opts.maxBoundedUnroll &&
-                          reached == progress.entered && !deferredNondetSummary &&
-                          (!threads || !progress.symbolicControl) &&
-                          openClaims == progress.claimsBefore;
-        if (opts.induction)
-          prefixFold &= inner && i <= maxBackedges;
-        bool prefixExact = allowExact && prefixBudget && pathCuts == cutsAtEntry &&
-            (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
-            i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
-            knownBackedges - i < prefixBudget;
-        const bool prefix = prefixFold || prefixExact;
-        bool folded = incremental && !closed && set == opts.loopBounds.end() &&
-                      foldBudget && !opaquePublicAddress && storageAvailable &&
-                      !deferredNondetSummary && !progress.cycles &&
-                      (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty()) &&
-                      !progress.symbolicExit && !progress.symbolicControl &&
-                      openClaims == progress.claimsBefore;
-        // A folded inner visit keeps the exact entry state and all effects.
-        // Never extend the induction hypothesis or assume a loop finishes.
-        // A symbolic exit retains the ordinary schedule even when path facts
-        // settle it on later visits. Open claims also stop the extension.
-        if (opts.induction)
-          folded &= inner && i <= maxBackedges;
-        // Keep every check and path guard, even when an assertion aborts.
-        // Rounds inside the finite window do not use the folding allowance.
-        // Include the final header test. This uses the driver's existing
-        // next bound, not a separate loop-size or shared-work allowance.
-        bool guarded = finiteBackedges && finiteWindow &&
-                       finiteBackedges->getAPInt().uge(i) &&
-                       finiteBackedges->getAPInt().ult(finiteWindow);
-        // A small exact count permits extension despite symbolic checks or
-        // a changed guard, subject to both resource allowances. Keep each round,
-        // including its checks, and cut normally if nested work exhausts it.
-        // A nested cut can become a suffix summary on resume at a larger
-        // bound. Keep its checkpoint. With fresh symbolic inputs each round
-        // the search space can grow with the count, so keep the normal
-        // bound schedule and give induction a chance to run.
-        // Before publication a small setup loop can force every worker
-        // loop to start at a deep bound. Keep all SC events and checks
-        // even when they introduce symbols. Stop extending as soon as a
-        // worker is created, including by a nested call.
-        bool exact = allowExact && pathCuts == cutsAtEntry &&
-                     (setup ? workers.empty() : t.symbolCount() == progress.symbolsAtEntry) &&
-                     i <= knownBackedges && knownBackedges < opts.maxBoundedUnroll &&
-                     foldBudget && !opaquePublicAddress && storageAvailable;
-        folded |= prefixFold;
-        exact |= prefixExact;
-        if (unwind && i >= unwind && (folded || exact) && !guarded) {
+        const bool bounded = prefixBudget && i < opts.maxBoundedUnroll;
+        const bool growth = foldBudget && storageAvailable && !opaquePublicAddress;
+        const bool sameInputs = t.symbolCount() == progress.symbolsAtEntry;
+        // An exact count can finish within the prefix or use metered
+        // growth. Preserve nested cuts and stop extending setup on spawn.
+        const bool exact = allowExact && i <= knownBackedges &&
+                           knownBackedges < opts.maxBoundedUnroll &&
+                           pathCuts == cutsAtEntry && (setup ? workers.empty() : sameInputs);
+        const bool canFold = incremental && !pragma && set == opts.loopBounds.end() &&
+                             !deferredNondetSummary &&
+                             (!opts.induction || (inner && i <= maxBackedges));
+        // Stable continuation toward a possible exit uses the ordinary
+        // prefix even if the growth allowance is spent. Otherwise, with
+        // competing paths, make progress on the current inputs before a
+        // sibling can stall the next query. Charge both allowances for
+        // such rounds and keep every claim, even in a loop with no exit.
+        const bool steady = !closed && openClaims == progress.claimsBefore;
+        const bool metered = canFold && growth && !progress.cycles &&
+                             (!opts.checkedLassoCandidates || opts.checkedLassoCandidates->empty());
+        // A cut in this same enclosing loop can hide its exit. Advancing
+        // another path in the cycle can expose post-loop checks before
+        // the solver is asked to prove all intermediate assertions.
+        auto competing = [&] {
+          // Keep independent loops on the ordinary schedule. Only a
+          // private replay can extend them after the base query.
+          if (opts.inputProbe) {
+            auto *cut = opts.inputProbe->continuation();
+            return cut && cut->header == header;
+          }
+          if (!cutsAtEntry || threads || opts.induction || closed ||
+              opts.property != Property::UnreachCall)
+            return false;
+          for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop()) {
+            auto prior = frame.unrolled.find(outer);
+            if (prior != frame.unrolled.end() && prior->second.cutsAtEntry < cutsAtEntry)
+              return true;
+          }
+          return false;
+        };
+        const bool prefix = bounded && (
+            (exact && knownBackedges - i < prefixBudget) ||
+            (canFold && steady && reached == progress.entered &&
+             (!threads || !progress.symbolicControl)) ||
+            (metered && sameInputs && pathCuts == cutsAtEntry && competing()));
+        const bool extend = prefix || (growth && exact) ||
+                            (metered && steady && !progress.symbolicExit && !progress.symbolicControl);
+        if (unwind && i >= unwind && extend && !guarded) {
           if (onFold)
             onFold(i);
           // Main's prefix remains available even after growth is exhausted,
@@ -10010,7 +10059,7 @@ private:
                 enc.chargeGrowth(value, growthTerms, foldBudget);
           }
         }
-        if (!awaitReads && ((unwind && i >= unwind && !folded && !exact && !guarded) ||
+        if (!awaitReads && ((unwind && i >= unwind && !extend && !guarded) ||
             (!unwind && conditionWaitLoops.contains(l)))) {
           if (!threads && iterateRest(frame, fi, l, i)) {
             uncheckedCandidates(l);
@@ -10049,6 +10098,10 @@ private:
           }
           if (t.isFalse(reached) && pathCuts == cutsAtEntry && opts.finishedLoops)
             opts.finishedLoops->insert(header);
+          if (opts.continuation && canFold && progress.alternatives && sameInputs &&
+              pathCuts == cutsAtEntry && bounded &&
+              !progress.cycles && i >= unwind && !opts.continuation->inputs.empty())
+            opts.continuation->cuts.try_emplace(header, opts.continuation->inputs.size());
           uint64_t cutsBefore = pathCuts;
           unwound(Unwound::Loop, number, loopLocation(l), reached, l);
           // Even when the loop has symbolic early exits, a constant SCEV max
@@ -16362,6 +16415,9 @@ private:
       if (summary && summary->filtered && c.getType()->isIntegerTy() &&
           !c.getType()->isIntegerTy(1) && c.getType()->getIntegerBitWidth() <= 64)
         summary->inputs.push_back(v);
+      if (opts.continuation && c.getType()->isIntegerTy())
+        if (auto *call = dyn_cast<CallInst>(&c))
+          opts.continuation->inputs.push_back({call, guard, v});
       // Outside loops the entry activation visits a site at most once.
       if (opts.cleanupInputs && stack.size() == 1 && c.getType()->isIntegerTy() &&
           !c.getMetadata("vereda.uninitialised") &&

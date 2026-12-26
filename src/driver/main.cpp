@@ -2077,6 +2077,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     baseHolds->assign(candidates->list.size(), false);
   std::unique_ptr<BMCState> local;
   auto &state = retained ? *retained : local;
+  const bool firstBase = retained && !state;
   bool checkUninit = ubUninitCheck && property == Property::All;
   if (!state || !state->resumable()) {
     Expected<camada::SMTSolverRef> created =
@@ -2112,6 +2113,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   auto &terms = state->terms;
   auto &checks = state->checks;
   auto &trace = state->trace;
+  vereda::walker::Options::Continuation continuation;
   unsigned symbols = 0;
   size_t objects = 0, historicalObjects = 0;
   // Peak memory after the walk covers the walker and the terms it built;
@@ -2161,6 +2163,10 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     walkOpts.refuseCallbacks = refuseCallbacks;
     walkOpts.foldedTermBudget = foldedTermBudget;
     walkOpts.inputProbe = inputProbe;
+    if (!inputProbe && !threaded && !sequentialThreadPrefix && incrementalBMC &&
+        !multiProperty && !dumpSMTOnly && !dumpSMTToo && !kInductionParallel &&
+        property == Property::UnreachCall && loopBounds.empty() && firstBase)
+      walkOpts.continuation = &continuation;
     if (!inputProbe && !threaded && !sequentialThreadPrefix && incrementalBMC &&
         !multiProperty && !dumpSMTOnly && !dumpSMTToo &&
         (property == Property::ValidMemCleanup || property == Property::ValidMemSafety))
@@ -2547,12 +2553,29 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
     info() << msg << "\n";
     outs().flush();
   };
+  // Reuse the solver's ordinary unwinding model. A fresh walk checks
+  // any resulting violation and produces its own trace and witness.
+  SmallVector<InputProbe::Input> continuationInputs;
   auto onViolated = [&](const vereda::checks::Check &c, vereda::solver::Model &model) {
     size_t idx = &c - checks.data();
     // Under --incremental-bmc an unwound loop asks for a larger bound;
     // it is not a bug to show.
-    if ((incrementalBMC || threaded) && c.isUnwinding())
+    if ((incrementalBMC || threaded) && c.isUnwinding()) {
+      auto it = continuation.cuts.find(static_cast<const BasicBlock *>(c.loopHeader));
+      if (it != continuation.cuts.end()) {
+        for (auto &input : ArrayRef(continuation.inputs).take_front(it->second)) {
+          if (!model.reaches(input.guard))
+            continue;
+          auto *bits = model.value(input.value);
+          if (!bits) {
+            continuationInputs.clear();
+            break;
+          }
+          continuationInputs.emplace_back(input.site, ConstantInt::get(fn.getContext(), *bits));
+        }
+      }
       return;
+    }
     workers.claim();
     solvingTime();
     traced = true;
@@ -2712,6 +2735,19 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
                                                 onViolated, solverUsed, selectViolation);
   };
   auto verdict = decideBase();
+  if (!continuationInputs.empty() && verdict.kind == vereda::solver::Verdict::Violated &&
+      verdict.check->isUnwinding()) {
+    auto *header = static_cast<const BasicBlock *>(verdict.check->loopHeader);
+    info() << "Replaying inputs at a competing loop cut\n";
+    InputProbe::Continuation path{header, continuationInputs};
+    if (tryInput(fn, cache, bound, {path}) == Trial::Confirmed)
+      return 1;
+    // One model reaches the cut but can miss a later failure. Keep
+    // the same selected loop and let the solver vary its input values.
+    path.inputs.reset();
+    if (tryInput(fn, cache, bound, {path}) == Trial::Confirmed)
+      return 1;
+  }
   // A deferred verdict may only advance the bound. Where it would end the
   // run or prove a base case, discharge its pending proofs before using it.
   if (verdict.deferred && verdict.kind == vereda::solver::Verdict::Violated &&

@@ -139,6 +139,10 @@ struct InputProbe {
     llvm::ArrayRef<std::pair<llvm::Instruction *, llvm::BasicBlock *>> edges;
     size_t nextEdge = 0;
   };
+  struct Continuation {
+    const llvm::BasicBlock *header;
+    std::optional<llvm::ArrayRef<Input>> inputs;
+  };
   struct Leak {
     Input input;
     // For the residual walk exclude [input.second, last] instead of
@@ -152,10 +156,13 @@ struct InputProbe {
     const llvm::DenseMap<const llvm::CallBase *, const llvm::ConstantFP *> *sites = nullptr;
     bool used = false;
   };
-  std::variant<Closure, Leak, Proposal> policy;
+  std::variant<Closure, Leak, Proposal, Continuation> policy;
 
   // Return null for an unrestricted input. Reject a divergent exact replay.
   llvm::Constant *next(llvm::CallBase &call);
+  const Continuation *continuation() const {
+    return std::get_if<Continuation>(&policy);
+  }
   Closure *route() {
     auto *path = std::get_if<Closure>(&policy);
     return path && !path->edges.empty() ? path : nullptr;
@@ -254,6 +261,17 @@ struct Options {
   // Only consumed by a private non-termination replay.
   llvm::ArrayRef<uint64_t> cycleInputs;
   InputProbe *inputProbe = nullptr;
+  // Inputs available at a competing cut. Only a model of that cut can
+  // propose a continuation. It never changes the retained symbolic walk.
+  struct Continuation {
+    struct Input {
+      llvm::CallInst *site;
+      encode::Term guard, value;
+    };
+    std::vector<Input> inputs;
+    std::map<const llvm::BasicBlock *, size_t> cuts;
+  };
+  Continuation *continuation = nullptr;
   CleanupInputs *cleanupInputs = nullptr;
 
   // Range observations for witness proposals and entry guards for provenance.
