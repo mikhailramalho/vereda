@@ -3156,14 +3156,15 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
-  // A closed NORMAL-mutex ownership certificate permits an exact scalar
-  // proof copy. This preserves the sequential simplifications available
-  // before mutex modeling, without assuming that a lock can always return.
-  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
+  // A closed ownership and lifetime proof permits an exact sequential
+  // projection. Keep mutex admission unchanged for memory properties.
+  bool conditionsOnly = property == Property::ValidMemSafety;
+  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All ||
+                         conditionsOnly) &&
       !vereda::ir::needsThreadModel(**module) && vereda::ir::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
-        f && vereda::ir::eraseTotalSynchronization(*f))
+        f && vereda::ir::eraseTotalSynchronization(*f, conditionsOnly))
       *module = std::move(proof);
   }
   const bool threadedInput = vereda::ir::needsThreadModel(**module);

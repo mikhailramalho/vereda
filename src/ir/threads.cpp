@@ -11,6 +11,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 
 using namespace llvm;
@@ -146,12 +147,36 @@ bool usesSynchronization(const llvm::Module &module) {
 }
 
 
-// A finite dataflow proof of free/held ownership on every CFG edge. Refuse
-// aliases, callbacks and any raw access to the opaque objects. This is used
-// only on a certified scalar proof copy; other walks retain the full model.
-bool eraseTotalSynchronization(Function &f) {
-  SmallVector<GlobalVariable *, 4> mutexes;
-  SmallVector<CallBase *, 16> calls;
+// Prove ownership and object lifetimes on every CFG edge before removing
+// calls. No waiter can observe a notification on this closed single thread.
+bool eraseTotalSynchronization(Function &f, bool conditionsOnly) {
+  enum Status : unsigned { Free = 1, Held = 2, Fresh = 4, Live = 8, Dead = 16, Expired = 32 };
+  using State = SmallVector<unsigned, 4>;
+  State initial;
+  DenseMap<Value *, unsigned> slots;
+  SmallPtrSet<CallBase *, 16> calls;
+  auto add = [&](Value *root, Status state) {
+    if (slots.try_emplace(root, initial.size()).second)
+      initial.push_back(state);
+  };
+  // A global POSIX condition can start with the static initializer.
+  // Automatic storage and attributes always need explicit initialization.
+  auto storage = [&](Value *v, StringRef family) {
+    if (auto *a = dyn_cast<AllocaInst>(v)) {
+      if (!a->isStaticAlloca() || a->isArrayAllocation() ||
+          !namedSyncType(a->getAllocatedType(), family) || c11SyncType(a->getAllocatedType()))
+        return false;
+      add(a, Dead);
+      return true;
+    }
+    auto *g = dyn_cast<GlobalVariable>(v);
+    if (!g || g->isConstant() || !g->hasInitializer() || !g->getInitializer()->isNullValue() ||
+        g->isThreadLocal() || g->isExternallyInitialized() ||
+        !namedSyncType(g->getValueType(), family) || c11SyncType(g->getValueType()))
+      return false;
+    add(g, family == "pthread_cond_t" ? Fresh : Dead);
+    return true;
+  };
   for (Instruction &i : instructions(f)) {
     auto *c = dyn_cast<CallBase>(&i);
     if (!c) continue;
@@ -159,26 +184,51 @@ bool eraseTotalSynchronization(Function &f) {
     if (!callee || !isa<CallInst>(c)) return false;
     StringRef n = callee->getName();
     SyncOp op = syncOp(n);
-    if (op == SyncOp::MutexLock || op == SyncOp::MutexUnlock || op == SyncOp::MutexTrylock) {
-      if (!callee->isDeclaration() || callee->isVarArg() || callee->arg_size() != 1 ||
-          c->arg_size() != 1 || !c->getType()->isIntegerTy(32) ||
+    bool attr = n == "pthread_condattr_init" || n == "pthread_condattr_destroy";
+    bool mutex = op == SyncOp::MutexLock || op == SyncOp::MutexUnlock || op == SyncOp::MutexTrylock;
+    if (mutex || condLifecycle(op) || attr) {
+      unsigned arity = op == SyncOp::CondInit ? 2 : 1;
+      if (!callee->isDeclaration() || callee->isVarArg() || callee->arg_size() != arity ||
+          c->arg_size() != arity || !c->getType()->isIntegerTy(32) ||
           c->getFunctionType() != callee->getFunctionType() || c->hasOperandBundles() ||
           c->getCallingConv() != CallingConv::C || callee->getCallingConv() != CallingConv::C)
         return false;
-      auto *g = dyn_cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
-      if (!g || g->isConstant() || !defaultMutex(*g)) return false;
-      if (!is_contained(mutexes, g)) mutexes.push_back(g);
-      calls.push_back(c);
+      Value *v = c->getArgOperand(0);
+      if (mutex) {
+        auto *g = dyn_cast<GlobalVariable>(v->stripPointerCasts());
+        if (conditionsOnly || !g || !defaultMutex(*g)) return false;
+        add(g, Free);
+      } else if (attr) {
+        // Only default attributes with no observed implementation status.
+        if (!c->use_empty() || !storage(v, "pthread_condattr_t")) return false;
+      } else {
+        if (!storage(v, "pthread_cond_t")) return false;
+        if (op == SyncOp::CondInit && !isa<ConstantPointerNull>(c->getArgOperand(1)) &&
+            !storage(c->getArgOperand(1), "pthread_condattr_t"))
+          return false;
+      }
+      calls.insert(c);
     } else if (!((n.starts_with("__VERIFIER_nondet_") && callee->isDeclaration() &&
                   c->arg_empty() && c->getType()->isIntegerTy()) ||
+                 (n == "__vereda_uninitialised" && callee->isDeclaration()) ||
                  n == "__VERIFIER_assume" || endsProcess(n) || reportsError(n, c->arg_size()) ||
                  (callee->isIntrinsic() && !n.starts_with("llvm.mem") &&
                   !n.starts_with("llvm.sideeffect")))) {
       return false;
     }
   }
-  // A pointer reconstructed from arbitrary input could alias an opaque
-  // mutex without an SSA use of its global. Require closed memory roots.
+  // nondetLocals seeds small automatic records before their first use.
+  // This store stays in the program and cannot touch a live protocol.
+  auto seed = [&](User *u) {
+    auto *store = dyn_cast<StoreInst>(u);
+    if (!store || !store->isSimple() || store->getParent() != &f.getEntryBlock() ||
+        !isa<AllocaInst>(getUnderlyingObject(store->getPointerOperand())))
+      return false;
+    auto *v = dyn_cast<Instruction>(store->getValueOperand());
+    return v && v->getMetadata("vereda.uninitialised");
+  };
+  // A reconstructed pointer could alias an opaque object without an SSA
+  // use of the object. Require closed memory roots as well as direct uses.
   for (Instruction &i : instructions(f)) {
     Value *pointer = nullptr;
     if (auto *v = dyn_cast<LoadInst>(&i)) pointer = v->getPointerOperand();
@@ -187,36 +237,70 @@ bool eraseTotalSynchronization(Function &f) {
     if (auto *v = dyn_cast<AtomicCmpXchgInst>(&i)) pointer = v->getPointerOperand();
     if (pointer) {
       auto *root = getUnderlyingObject(pointer);
-      if (!isa<GlobalVariable, AllocaInst>(root)) return false;
-      if (auto *g = dyn_cast<GlobalVariable>(root); g && is_contained(mutexes, g))
+      if (!isa<GlobalVariable, AllocaInst>(root) || (slots.contains(root) && !seed(&i)))
         return false;
     }
   }
-  for (auto *g : mutexes)
-    for (User *u : g->users()) {
+  for (auto [root, slot] : slots)
+    for (User *u : root->users()) {
+      if (seed(u)) continue;
+      if (auto *gep = dyn_cast<GetElementPtrInst>(u); gep && all_of(gep->users(), seed))
+        continue;
       auto *c = dyn_cast<CallBase>(u);
-      if (!c || c->getFunction() != &f || !is_contained(calls, c)) return false;
+      if (!c || c->getFunction() != &f) return false;
+      if (calls.contains(c)) continue;
+      if (!isa<AllocaInst>(root)) return false;
+      if (c->getIntrinsicID() == Intrinsic::lifetime_start)
+        initial[slot] = Expired;
+      else if (c->getIntrinsicID() != Intrinsic::lifetime_end &&
+               calledFunction(*c)->getName() != "__vereda_uninitialised")
+        return false;
     }
-  using State = SmallVector<unsigned, 4>;
   DenseMap<BasicBlock *, State> inputs;
-  inputs[&f.getEntryBlock()] = State(mutexes.size(), 1); // free
+  inputs[&f.getEntryBlock()] = initial;
   SmallVector<BasicBlock *, 16> work{&f.getEntryBlock()};
   DenseMap<CallBase *, unsigned> results;
   while (!work.empty()) {
     auto *b = work.pop_back_val();
     State state = inputs[b];
     for (Instruction &i : *b) {
+      if (auto *store = dyn_cast<StoreInst>(&i); store && seed(store))
+        if (auto it = slots.find(getUnderlyingObject(store->getPointerOperand())); it != slots.end() &&
+            (state[it->second] & Live))
+          return false;
       auto *c = dyn_cast<CallBase>(&i);
-      if (!c || !is_contained(calls, c)) continue;
-      auto *g = cast<GlobalVariable>(c->getArgOperand(0)->stripPointerCasts());
-      unsigned slot = find(mutexes, g) - mutexes.begin();
-      unsigned old = state[slot];
-      SyncOp op = syncOp(calledFunction(*c)->getName());
-      if (op == SyncOp::MutexLock && old != 1) return false;
-      if (op == SyncOp::MutexUnlock && old != 2) return false;
-      if (old != 1 && old != 2) return false;
-      results[c] = op == SyncOp::MutexTrylock && old == 2 ? 16 : 0;
-      state[slot] = op == SyncOp::MutexUnlock ? 1 : 2;
+      if (!c) continue;
+      if (!calls.contains(c)) {
+        if (isa<LifetimeIntrinsic>(c))
+          if (auto it = slots.find(c->getArgOperand(0)); it != slots.end())
+            state[it->second] = c->getIntrinsicID() == Intrinsic::lifetime_start ? Dead : Expired;
+        continue;
+      }
+      unsigned &status = state[slots.lookup(c->getArgOperand(0)->stripPointerCasts())];
+      StringRef name = calledFunction(*c)->getName();
+      SyncOp op = syncOp(name);
+      results[c] = 0;
+      if (op == SyncOp::CondInit) {
+        // A zero-initialized POSIX global may see its first explicit init
+        // or a first use as a static condition. Either commits its role.
+        if (status & ~(Fresh | Dead)) return false;
+        Value *attr = c->getArgOperand(1);
+        if (!isa<ConstantPointerNull>(attr) && state[slots.lookup(attr)] != Live) return false;
+        status = Live;
+      } else if (condLifecycle(op)) {
+        if (status & ~(Fresh | Live)) return false;
+        status = op == SyncOp::CondDestroy ? Dead : Live;
+      } else if (name.starts_with("pthread_condattr_")) {
+        bool init = name == "pthread_condattr_init";
+        if (status != (init ? Dead : Live)) return false;
+        status = init ? Live : Dead;
+      } else {
+        if (op == SyncOp::MutexLock && status != Free) return false;
+        if (op == SyncOp::MutexUnlock && status != Held) return false;
+        if (status != Free && status != Held) return false;
+        results[c] = op == SyncOp::MutexTrylock && status == Held ? 16 : 0;
+        status = op == SyncOp::MutexUnlock ? Free : Held;
+      }
     }
     // A certified result can make one ownership edge infeasible, such as
     // the failure arm of a trylock on a free mutex.
