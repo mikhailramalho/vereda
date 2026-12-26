@@ -17,6 +17,47 @@
 
 namespace vereda::ir {
 
+// Strip glibc's __isoc99_ or __isoc23_ redirect prefix from a C library name.
+inline llvm::StringRef stripIsocPrefix(llvm::StringRef name) {
+  if (!name.consume_front("__isoc99_"))
+    name.consume_front("__isoc23_");
+  return name;
+}
+
+// setjmp / longjmp family entry points recognized by the loader, walker, and analyses.
+inline bool isSetjmp(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp"},
+                                             name);
+}
+
+inline bool isLongjmp(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>({"longjmp", "_longjmp", "siglongjmp", "__longjmp_chk"},
+                                             name);
+}
+
+inline bool isSetjmpOrLongjmp(llvm::StringRef name) {
+  return isSetjmp(name) || isLongjmp(name);
+}
+
+// Signal handler installers that can register a program function as a callback.
+inline bool isSignalInstaller(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>(
+      {"signal", "bsd_signal", "ssignal", "sysv_signal", "__sysv_signal", "sigset", "sigaction"},
+      name);
+}
+
+// POSIX synchronization operations that only touch opaque synchronization state
+// and never store a program pointer into observable memory.
+inline bool isPthreadSyncNoPointerStore(llvm::StringRef name) {
+  return llvm::is_contained<llvm::StringRef>(
+      {"pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_trylock",
+       "pthread_mutex_init", "pthread_mutex_destroy", "pthread_cond_wait",
+       "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast",
+       "pthread_cond_init", "pthread_cond_destroy", "pthread_barrier_init",
+       "pthread_barrier_wait", "pthread_barrier_destroy"},
+      name);
+}
+
 // The calls that report an error: the property's own, __VERIFIER_error and a
 // failed assert. The walker ends the path there, except under
 // --multi-property and, for reach_error, under termination.
@@ -276,8 +317,7 @@ inline llvm::SmallVector<unsigned, 2> stringOperands(const llvm::CallBase &c) {
   const llvm::Function *f = calledFunction(c);
   if (!f)
     return {};
-  llvm::StringRef name = libraryName(*f);
-  name.consume_front("__isoc99_") || name.consume_front("__isoc23_");
+  llvm::StringRef name = stripIsocPrefix(libraryName(*f));
   unsigned bits = llvm::StringSwitch<unsigned>(name)
       .Cases({"puts", "fputs", "perror", "printf", "vprintf", "scanf", "warn", "warnx", "vwarn",
               "vwarnx", "remove", "system", "getenv", "unsetenv", "putenv", "open", "open64",

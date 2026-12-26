@@ -1,6 +1,7 @@
 #include "analysis/writes.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
+#include "analysis/numerical.h"
 #include "ir/address_integers.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
@@ -55,11 +56,14 @@ static ConstantRange indexRange(const Value *v, const Instruction *use,
                                    .castOp(Instruction::CastOps(i->getOpcode()), range.getBitWidth()));
   if (auto *op = dyn_cast<BinaryOperator>(i))
     if (auto *k = dyn_cast<ConstantInt>(op->getOperand(1))) {
-      unsigned code = op->getOpcode();
+      auto code = op->getOpcode();
       if (code == Instruction::Mul || code == Instruction::Add || code == Instruction::Sub ||
-          (code == Instruction::Shl && k->getValue().ult(range.getBitWidth())))
-        return range.intersectWith(indexRange(op->getOperand(0), op, dt, depth + 1)
-                                       .binaryOp(op->getOpcode(), ConstantRange(k->getValue())));
+          code == Instruction::Shl) {
+        ConstantRange lhs = indexRange(op->getOperand(0), op, dt, depth + 1);
+        ConstantRange rhs(k->getValue());
+        if (numerical::isDefinedBinary(code, lhs, rhs))
+          return range.intersectWith(lhs.binaryOp(code, rhs));
+      }
     }
   return range;
 }
@@ -607,8 +611,7 @@ bool scalarSources(const CallBase &call, const Function &f,
   // printed can propagate a width or precision, so follow the variadic
   // operands. A string source then keeps the conservative memory case.
   if (call.getMetadata("vereda.write.roots")) {
-    if (!name.consume_front("__isoc99_"))
-      name.consume_front("__isoc23_");
+    name = ir::stripIsocPrefix(name);
     if (is_contained<StringRef>({"scanf", "fscanf", "sscanf"}, name))
       return true;
     if (is_contained<StringRef>({"printf", "fprintf", "dprintf"}, name)) {

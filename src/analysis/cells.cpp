@@ -112,6 +112,12 @@ static void addCells(GlobalVariable &g, std::vector<Cell> &out) {
   }
 }
 
+bool isPrivateGlobalCandidate(const GlobalVariable &g) {
+  // Model state has implicit uses that need not be operands.
+  return g.hasDefinitiveInitializer() && !g.getAddressSpace() && !g.isThreadLocal() &&
+         !g.getName().starts_with("__vereda_");
+}
+
 std::vector<Cell> privateCells(Module &m) {
   // Assembly may write what it names.
   SmallPtrSet<const GlobalVariable *, 8> named;
@@ -128,9 +134,7 @@ std::vector<Cell> privateCells(Module &m) {
   }
   std::vector<Cell> cells;
   for (GlobalVariable &g : m.globals())
-    // Model state has implicit uses that need not be operands.
-    if (g.hasDefinitiveInitializer() && !g.getAddressSpace() && !g.isThreadLocal() &&
-        !g.getName().starts_with("__vereda_") && !named.contains(&g))
+    if (isPrivateGlobalCandidate(g) && !named.contains(&g))
       addCells(g, cells);
   return cells;
 }

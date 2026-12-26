@@ -29,6 +29,10 @@ struct RefinedPair {
 // Wrapped arithmetic and instruction transfer on fixed-width ConstantRanges.
 llvm::ConstantRange zeroRange(unsigned width);
 llvm::ConstantRange negateRange(const llvm::ConstantRange &a);
+// Whether LLVM gives op a non-poison value for every pair in a x b.
+bool isDefinedBinary(llvm::Instruction::BinaryOps op,
+                     const llvm::ConstantRange &a,
+                     const llvm::ConstantRange &b);
 llvm::ConstantRange evalBinary(llvm::Instruction::BinaryOps op,
                                const llvm::ConstantRange &a,
                                const llvm::ConstantRange &b);

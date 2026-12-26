@@ -939,11 +939,11 @@ private:
                  f.getIntrinsicID());
     return !name.starts_with("__vereda_") && !name.starts_with("pthread_") &&
            !name.starts_with("register_printf_") && !name.contains("setjmp") &&
-           !name.contains("longjmp") &&
-           !is_contained<StringRef>({"signal", "thrd_create", "sigaction", "sigset", "bsd_signal",
-                                     "fork", "vfork", "clone", "makecontext", "swapcontext",
-                                     "setcontext"},
-                                    name) &&
+           !name.contains("longjmp") && !ir::isSignalInstaller(name) &&
+           !is_contained<StringRef>(
+               {"thrd_create", "fork", "vfork", "clone", "makecontext", "swapcontext",
+                "setcontext"},
+               name) &&
            none_of(call.args(), [](const Use &arg) {
              return arg->getType()->isPointerTy() && isa<Function>(getUnderlyingObject(arg));
            });

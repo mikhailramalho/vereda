@@ -84,9 +84,8 @@ bool mayCallBack(const CallBase &c) {
 // builtin and coroutine intrinsics.
 static bool jumps(StringRef name) {
   return name.starts_with("llvm.eh.") || name.starts_with("llvm.coro.") ||
-         is_contained<StringRef>({"setjmp", "_setjmp", "__sigsetjmp", "sigsetjmp", "longjmp",
-                                  "_longjmp", "siglongjmp", "__longjmp_chk",
-                                  "__vereda_longjmp_unsupported", "getcontext", "setcontext",
+         ir::isSetjmpOrLongjmp(name) ||
+         is_contained<StringRef>({"__vereda_longjmp_unsupported", "getcontext", "setcontext",
                                   "swapcontext"},
                                  name);
 }
