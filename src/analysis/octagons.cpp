@@ -1199,7 +1199,8 @@ bool octagonGlobal(const GlobalVariable &g) {
 // constant into an unsigned remainder would not commute with wrap.
 bool coversOctagon(const Candidate &prior, const Candidate &proposal) {
   if (prior.header != proposal.header || prior.ifSignedLE ||
-      proposal.ifSignedLE || proposal.allowed.size() != 1)
+      prior.condition || proposal.condition || proposal.ifSignedLE ||
+      proposal.allowed.size() != 1)
     return false;
   unsigned w = proposal.allowed.front().getBitWidth();
   auto linear = [&](const Candidate &c) {
@@ -1292,7 +1293,7 @@ bool preferExistingBasis(const Candidate &c, ArrayRef<Candidate> original,
     return false;
   auto w = c.allowed[0].getBitWidth();
   auto scalar = [&](const Candidate &p) {
-    return p.header == c.header && !p.ifSignedLE && !p.witness &&
+    return p.header == c.header && !p.ifSignedLE && !p.condition && !p.witness &&
            !p.positiveProduct && !p.prefixStore && !p.modulus &&
            p.allowed.size() == 1 && p.allowed[0].getBitWidth() == w;
   };

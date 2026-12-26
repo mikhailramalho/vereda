@@ -1013,7 +1013,7 @@ bool sameAffineEquality(const Candidate &a, const Candidate &b) {
   if (b.allowed[0].getBitWidth() != w) return false;
   using Equation = std::pair<std::map<const Value *, APInt>, APInt>;
   auto normalize = [&](const Candidate &c) -> std::optional<Equation> {
-    if (c.modulus || c.ifSignedLE || c.positiveProduct || c.prefixStore ||
+    if (c.modulus || c.ifSignedLE || c.condition || c.positiveProduct || c.prefixStore ||
         c.witness || c.pointer || c.terms.empty()) return std::nullopt;
     Equation eq{{}, c.allowed[0].getLower()};
     for (const auto &[v, k] : c.terms) {

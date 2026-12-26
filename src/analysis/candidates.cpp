@@ -314,7 +314,7 @@ Candidate unsignedLE(const BasicBlock *header, const Value *left, const Value *r
 }
 
 bool refutedByValues(const Candidate &c, const CandidateValues &values) {
-  if (c.allowed.empty() || c.ifSignedLE)
+  if (c.allowed.empty() || c.ifSignedLE || c.condition)
     return false;
   unsigned width = c.allowed.front().getBitWidth();
   APInt sum(width, 0);
