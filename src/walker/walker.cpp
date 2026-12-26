@@ -454,10 +454,66 @@ static std::optional<unsigned> formatPosition(StringRef f, size_t &i) {
 struct Conversion {
   char conv;
   StringRef length;
+  StringRef set;
   uint64_t width = 0;
   std::optional<unsigned> position;
-  bool suppressed = false, alloc = false;
+  bool suppressed = false, alloc = false, inverted = false;
 };
+
+// Byte width of a scanf/sscanf integer conversion for length modifier l.
+static unsigned scanIntBytes(StringRef l, unsigned ptrBytes) {
+  return l == "hh" ? 1
+       : l == "h" ? 2
+       : l == "ll" || l == "L" || l == "q" || l == "j" ? 8
+       : l.empty() ? 4
+       : ptrBytes; // l, z and t: the pointer width on Linux
+}
+
+// Parse one conversion starting at f[i] (just after '%'), advancing i to its
+// final character (or f.size() if truncated).
+static std::optional<Conversion> parseConversion(StringRef f, size_t &i, bool allowAlloc,
+                                                 bool *complete = nullptr) {
+  Conversion cv;
+  cv.position = formatPosition(f, i);
+  cv.suppressed = i < f.size() && f[i] == '*';
+  i += cv.suppressed;
+  for (; i < f.size() && isDigit(f[i]); ++i)
+    cv.width = cv.width > (UINT64_MAX - 9) / 10 ? UINT64_MAX
+                                                : cv.width * 10 + (f[i] - '0');
+  size_t from = i;
+  StringRef mods = allowAlloc ? "hljztLqm" : "hljztLq";
+  for (; i < f.size() && mods.contains(f[i]); ++i)
+    cv.alloc |= f[i] == 'm';
+  if (i == f.size()) {
+    if (complete)
+      *complete = false;
+    return std::nullopt;
+  }
+  cv.length = f.slice(from, i);
+  cv.conv = f[i];
+  if (allowAlloc && (cv.conv == 'S' || cv.conv == 'C')) {
+    cv.conv = toLower(cv.conv);
+    cv.length = "l";
+  }
+  if (cv.conv == '[') { // the set may start with ] or ^]
+    size_t first = i + 1;
+    cv.inverted = first < f.size() && f[first] == '^';
+    first += cv.inverted;
+    size_t scan = first;
+    if (scan < f.size() && f[scan] == ']')
+      ++scan;
+    size_t end = f.find(']', scan);
+    if (end == StringRef::npos) {
+      if (complete)
+        *complete = false;
+      i = f.size();
+    } else {
+      cv.set = f.slice(first, end);
+      i = end;
+    }
+  }
+  return cv;
+}
 
 // The conversions of format f in order. A printf format's flags and
 // precision read as unknown conversions, which still finds each %n.
@@ -475,38 +531,10 @@ static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = null
     }
     if (f[i] == '%')
       continue;
-    Conversion cv;
-    cv.position = formatPosition(f, i);
-    cv.suppressed = i < f.size() && f[i] == '*';
-    i += cv.suppressed;
-    for (; i < f.size() && isDigit(f[i]); ++i)
-      cv.width = cv.width * 10 + (f[i] - '0');
-    size_t from = i;
-    for (; i < f.size() && StringRef("hljztLqm").contains(f[i]); ++i)
-      cv.alloc |= f[i] == 'm';
-    if (i == f.size()) {
-      if (complete)
-        *complete = false;
+    if (auto cv = parseConversion(f, i, /*allowAlloc=*/true, complete))
+      out.push_back(*cv);
+    else
       break;
-    }
-    cv.length = f.slice(from, i);
-    cv.conv = f[i];
-    if (cv.conv == 'S' || cv.conv == 'C') {
-      cv.conv = toLower(cv.conv);
-      cv.length = "l";
-    }
-    if (cv.conv == '[') { // the set may start with ] or ^]
-      size_t first = i + 1;
-      if (first < f.size() && f[first] == '^')
-        ++first;
-      if (first < f.size() && f[first] == ']')
-        ++first;
-      size_t end = f.find(']', first);
-      if (end == StringRef::npos && complete)
-        *complete = false;
-      i = std::min(end, f.size());
-    }
-    out.push_back(cv);
   }
   return out;
 }
@@ -17540,39 +17568,17 @@ private:
         continue;
       }
       ++i;
-      auto position = formatPosition(f, i);
-      if (position)
-        arg = c.getFunctionType()->getNumParams() + *position - 1;
-      bool suppressed = i < f.size() && f[i] == '*';
-      i += suppressed;
-      uint64_t width = 0;
-      for (; i < f.size() && isDigit(f[i]); ++i)
-        width = width > (UINT64_MAX - 9) / 10 ? UINT64_MAX
-                                              : width * 10 + f[i] - '0';
-      size_t from = i;
-      while (i < f.size() && StringRef("hljztLq").contains(f[i]))
-        ++i;
-      assert(i < f.size() && "conversion checked before effects");
-      StringRef l = f.slice(from, i);
-      char cv = f[i];
-      unsigned bits = l == "hh"                                       ? 8
-                      : l == "h"                                      ? 16
-                      : l == "ll" || l == "L" || l == "q" || l == "j" ? 64
-                      : l.empty()                                     ? 32
-                                                                      : w;
-      StringRef set;
-      bool inverted = false;
-      if (cv == '[') {
-        size_t first = ++i;
-        inverted = i < f.size() && f[i] == '^';
-        i += inverted;
-        if (i < f.size() && f[i] == ']')
-          ++i;
-        while (i < f.size() && f[i] != ']')
-          ++i;
-        assert(i < f.size() && "scanset checked before effects");
-        set = f.slice(first + inverted, i);
-      }
+      auto parsed = parseConversion(f, i, /*allowAlloc=*/false);
+      assert(parsed && i < f.size() && "conversion checked before effects");
+      if (parsed->position)
+        arg = c.getFunctionType()->getNumParams() + *parsed->position - 1;
+      bool suppressed = parsed->suppressed;
+      uint64_t width = parsed->width;
+      StringRef l = parsed->length;
+      char cv = parsed->conv;
+      unsigned bits = 8 * scanIntBytes(l, w / 8);
+      StringRef set = parsed->set;
+      bool inverted = parsed->inverted;
       if (StringRef("cs[").contains(cv)) {
         if (!suppressed && arg >= c.arg_size())
           break;
@@ -17795,8 +17801,7 @@ private:
       if (cv.alloc)
         n = ptr;
       else if (StringRef("diouxXn").contains(cv.conv))
-        n = l == "hh" ? 1 : l == "h" ? 2 : big || l == "j" ? 8
-          : l.empty() ? 4 : ptr; // l, z and t: the pointer width on Linux
+        n = scanIntBytes(l, ptr);
       else if (StringRef("aAeEfFgG").contains(cv.conv))
         n = big ? dl.getTypeAllocSize(Type::getX86_FP80Ty(c.getContext())) : l == "l" ? 8 : 4;
       else if (cv.conv == 'p')
