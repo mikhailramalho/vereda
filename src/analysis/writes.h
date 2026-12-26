@@ -5,6 +5,7 @@
 #include <llvm/Analysis/LoopInfo.h>
 
 namespace vereda::analysis {
+class ModuleAnalyses;
 
 class PointsTo;
 
@@ -85,7 +86,8 @@ struct HeaderWrites {
 };
 
 HeaderWrites headerWrites(const llvm::Loop &loop);
-HeaderWrites headerWritesWithPointsTo(const llvm::Loop &loop, const PointsTo *pt);
+HeaderWrites headerWritesWithPointsTo(const llvm::Loop &loop, const PointsTo *pt,
+                                      ModuleAnalyses *shared = nullptr);
 
 // Explicit accesses of the step, including those in direct callees. For
 // an exact replay the caller first excludes implicit and unknown effects.
@@ -135,7 +137,7 @@ bool localAddressCaptured(const llvm::AllocaInst *a);
 // Capture proof allowing bounded integer round trips and stores into frame
 // locals whose bytes and addresses cannot be observed, following exact
 // arguments into direct callees.
-bool framePrivateLocal(const llvm::AllocaInst *a);
+bool framePrivateLocal(const llvm::AllocaInst *a, ModuleAnalyses *shared = nullptr);
 
 // Recognize calls using the generic bodyless-call summary. Argument roots
 // still require the arbitrary header state's structural validation. Allocation

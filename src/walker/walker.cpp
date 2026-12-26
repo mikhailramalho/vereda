@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "walker/walker.h"
 #include "walker/ranking.h"
 #include "ir/load.h"
@@ -244,8 +245,8 @@ Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
 
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
-  explicit FunctionInfo(Function &f)
-      : ownedDT(f), ownedLI(ownedDT), dt(ownedDT), li(ownedLI) { build(f); }
+  FunctionInfo(Function &f, analysis::ModuleAnalyses &a)
+      : dt(a.get(f).dt), li(a.get(f).loops) { build(f); }
   FunctionInfo(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
       : dt(dt), li(li), loops(&loops) { build(f); }
 
@@ -288,8 +289,6 @@ struct FunctionInfo {
     }
   }
 
-  DominatorTree ownedDT;
-  LoopInfo ownedLI;
   DominatorTree &dt;
   LoopInfo &li;
   std::unique_ptr<analysis::Loops> ownedLoops;
@@ -312,7 +311,8 @@ struct ObservationFacts {
 } // namespace
 
 struct ModuleCache::Facts {
-  explicit Facts(const Module &m) : module(m), tlii(m.getTargetTriple()) {}
+  Facts(const Module &m, analysis::ModuleAnalyses &a)
+      : module(m), tlii(m.getTargetTriple()), analyses(a) {}
   const Module &module;
   // Loops keeps a TargetLibraryInfo referring to this implementation.
   TargetLibraryInfoImpl tlii;
@@ -323,7 +323,7 @@ struct ModuleCache::Facts {
   DenseMap<const AllocaInst *, bool> mortals;
   DenseMap<const Value *, bool> exposes;
   DenseMap<const Value *, bool> capturedProvenance;
-  std::unique_ptr<analysis::PointsTo> pointsTo;
+  analysis::ModuleAnalyses &analyses;
   // Integers that may hold a heap address: as found where the walk loaded
   // them, and for every load that could read one.
   std::optional<ir::AddressIntegers> addresses, anyAddresses;
@@ -331,7 +331,16 @@ struct ModuleCache::Facts {
 
 ModuleCache::ModuleCache() = default;
 ModuleCache::~ModuleCache() = default;
-void ModuleCache::clear() { entries.clear(); }
+void ModuleCache::clear() {
+  entries.clear();
+  shared.reset();
+}
+
+analysis::ModuleAnalyses &ModuleCache::analyses() {
+  if (!shared)
+    shared = std::make_unique<analysis::ModuleAnalyses>();
+  return *shared;
+}
 
 ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, const Options &opts,
                                      bool threads) {
@@ -341,7 +350,7 @@ ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, con
   auto &facts = entries[{entry, opts.property, opts.assertions, threads, opts.uninitCheck,
                          opts.pointerCheck, opts.multiProperty}];
   if (!facts)
-    facts = std::make_unique<Facts>(m);
+    facts = std::make_unique<Facts>(m, analyses());
   return *facts;
 }
 
@@ -769,7 +778,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
-    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || analysis::observesPointerBytes(f);
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || statics.analyses.observesPointerBytes(f);
     // A counted relation check that prunes failures needs no order freedom:
     // surviving comparisons stay within one object.
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
@@ -5320,7 +5329,7 @@ private:
   bool capturedStackLocal(const AllocaInst &a) {
     auto [it, first] = statics.stackCaptures.try_emplace(&a, true);
     if (first)
-      it->second = !analysis::framePrivateLocal(&a);
+      it->second = !analysis::framePrivateLocal(&a, &statics.analyses);
     return it->second;
   }
 
@@ -6523,7 +6532,7 @@ private:
       return *proofInfo;
     std::unique_ptr<FunctionInfo> &fi = statics.infos[&f];
     if (!fi)
-      fi = std::make_unique<FunctionInfo>(f);
+      fi = std::make_unique<FunctionInfo>(f, statics.analyses);
     return *fi;
   }
 
@@ -6562,7 +6571,7 @@ private:
         llvm_unreachable("unknown check disposition");
       };
       fi.ownedLoops = std::make_unique<analysis::Loops>(
-          f, fi.dt, fi.li, statics.tlii,
+          fi.dt, statics.analyses.scev(f, true),
           analysis::Counted{assertions, counts(true), counts(false), effect, accessChecked()},
           threads);
       fi.loops = fi.ownedLoops.get();
@@ -6926,7 +6935,7 @@ private:
     }
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+      recurrentAudit = auditPrepared(audited) &&
                        ir::recurrentMemory(
                            *stack.front(), audited, true, recurrentPlan,
                            stack.front()->hasFnAttribute("vereda.recurrent.registers"));
@@ -6939,142 +6948,16 @@ private:
       *opts.checkedLassoIncomplete = true;
     return *recurrentAudit;
   }
+  bool auditPrepared(DenseMap<Function *, bool> &audited) {
+    ir::RecurrentAudit audit{.induction = opts.induction != 0,
+                             .unreachCall = opts.property == Property::UnreachCall,
+                             .multiProperty = opts.multiProperty};
+    return ir::auditRecurrentProgram(*stack.front(), audited, true, audit);
+  }
+
   std::optional<bool> recurrentAudit;
   ir::RecurrentMemory recurrentPlan;
   DenseSet<const Value *> recurrentDeciding;
-
-  // All reachable functions must have exact integer operations, closed
-  // memory and no recursion (audited[g] is false while g is being audited).
-  // Other loops may occur in the prefix or in calls: only paths returning to
-  // the candidate header participate in its repeated-state claim.
-  bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
-    auto [it, fresh] = audited.try_emplace(&f, false);
-    if (!fresh)
-      return it->second || ir::recurrentRefuse("recursion");
-    for (Argument &a : f.args())
-      if (!a.getType()->isIntegerTy() && !a.getType()->isPointerTy())
-        return ir::recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
-    // Preparation can leave blocks containing bare unreachable or poison
-    // that are disconnected, or behind a branch on a constant: the input
-    // audit admitted only total operations, so a pass folds a condition to a
-    // constant only when it has that value in every run. Such blocks cannot
-    // occur in a header-to-header execution. Audit the entry-reachable CFG
-    // that the walk uses, with both successors of every other conditional
-    // branch; do not infer reachability from UB.
-    SmallPtrSet<BasicBlock *, 32> reachable;
-    SmallVector<BasicBlock *, 32> todo{&f.getEntryBlock()};
-    while (!todo.empty()) {
-      BasicBlock *bb = todo.pop_back_val();
-      if (!reachable.insert(bb).second)
-        continue;
-      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-      if (auto *taken = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr)
-        todo.push_back(br->getSuccessor(taken->isZero()));
-      else
-        append_range(todo, successors(bb));
-    }
-    // Folding a proven-safe operation can rebuild its result pair with
-    // insertvalue. Only the overwritten field may be poison or undef.
-    auto rebuiltPair = [](Value *v) {
-      auto *insert = dyn_cast<InsertValueInst>(v);
-      if (!insert || insert->getNumIndices() != 1)
-        return false;
-      auto *ty = dyn_cast<StructType>(insert->getType());
-      auto *base = dyn_cast<Constant>(insert->getAggregateOperand());
-      Value *field = insert->getInsertedValueOperand();
-      if (!ty || ty->getNumElements() != 2 || !base || !field->getType()->isIntegerTy() ||
-          (isa<Constant>(field) && !isa<ConstantInt>(field)))
-        return false;
-      unsigned other = 1 - *insert->idx_begin();
-      return isa_and_nonnull<ConstantInt>(base->getAggregateElement(other));
-    };
-    auto pair = [&](Value *v) { return ir::recurrentOverflow(v) || rebuiltPair(v); };
-    auto overflowResult = [&](Value *v) {
-      auto *phi = dyn_cast<PHINode>(v);
-      return pair(v) || (phi && all_of(phi->incoming_values(), pair));
-    };
-    for (Instruction &inst : instructions(f)) {
-      if (!reachable.contains(inst.getParent()))
-        continue;
-      // Induction starts with arbitrary storage. The reachable prefix's
-      // pointer assignments do not bound what a havoced slot can contain.
-      if (opts.induction && inst.getType()->isPointerTy() &&
-          !isa<AllocaInst, GetElementPtrInst>(inst))
-        return ir::recurrentRefuse("pointer value under induction", &inst);
-      auto ends = [&](Instruction *i) {
-        auto *c = dyn_cast_or_null<CallInst>(i);
-        Function *callee = c ? ir::calledFunction(*c) : nullptr;
-        return callee && !c->hasOperandBundles() &&
-               (ir::recurrentEnd(*callee, c->arg_size()) ||
-                (opts.property == Property::UnreachCall && callee->isDeclaration() &&
-                 callee->getName() == "reach_error")) &&
-               !(opts.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
-      };
-      if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
-        continue;
-      if (rebuiltPair(&inst))
-        continue;
-      // A pass that moves a phi (FixIrreducible) gives it poison on the edges
-      // that do not lead to its uses. An integer phi may take any value
-      // there, and the walk gives it a fresh one each time: every run walked
-      // is a run of the program. No other operation may read poison.
-      auto *phi = dyn_cast<PHINode>(&inst);
-      for (Use &u : inst.operands())
-        if (Value *v = u.get();
-            phi && (!reachable.contains(phi->getIncomingBlock(u)) ||
-                    (isa<UndefValue>(v) && phi->getType()->isIntegerTy())))
-          continue;
-        else if (isa<UndefValue, PoisonValue>(v) ||
-            (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-             !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
-          return ir::recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
-                                                        : "constant that is no integer or address",
-                                     &inst);
-      if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !inst.getType()->isPointerTy() && !overflowResult(&inst))
-        return ir::recurrentRefuse("value that is no integer or pointer", &inst);
-      switch (inst.getOpcode()) {
-      case Instruction::Alloca:
-      case Instruction::Load:
-      case Instruction::Store:
-      case Instruction::GetElementPtr:
-      case Instruction::ICmp:
-        break; // Checked together by recurrentMemory.
-      case Instruction::ExtractValue:
-        if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
-          return ir::recurrentRefuse("aggregate value", &inst);
-        break;
-      case Instruction::Call: {
-        auto &c = cast<CallInst>(inst);
-        if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
-            ir::recurrentArrayCall(c, true))
-          break;
-        Function *callee = ir::calledFunction(c);
-        if (!callee || c.hasOperandBundles())
-          return ir::recurrentRefuse("indirect call", &inst);
-        StringRef name = callee->getName();
-        if (!callee->isDeclaration()) {
-          // call() must walk the body as written, not answer for it by name.
-          if (c.getFunctionType() != callee->getFunctionType() ||
-              name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
-              name.starts_with("__ubsan_") ||
-              ir::stringOperation(name) != ir::StringOperation::None)
-            return ir::recurrentRefuse("call answered by name or with another type", &inst);
-          if (!recurrentFunction(*callee, audited))
-            return false;
-          break;
-        }
-        if (!ir::recurrentBuiltin(c, *callee))
-          return ir::recurrentRefuse("external call", &inst);
-        break;
-      }
-      default:
-        if (!ir::recurrentOpcode(inst))
-          return ir::recurrentRefuse("operation", &inst);
-      }
-    }
-    return audited[&f] = true;
-  }
 
   // This deliberately small domain admits only a single scalar path. Every
   // operation is total at its original bit width; no overflow premise is
@@ -7698,7 +7581,7 @@ private:
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
-               analysis::framePrivateLocal(a);
+               analysis::framePrivateLocal(a, &statics.analyses);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i)) {
         auto &a = cast<AllocaInst>(i);
@@ -9022,7 +8905,7 @@ private:
                   stack.size() == 1 && !opts.multiProperty;
     if (simple && !recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+      recurrentAudit = auditPrepared(audited) &&
                        ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
     }
     // Also disables optimisations that assume an iteration starts at entry.
@@ -12570,10 +12453,7 @@ private:
   const analysis::PointsTo *getPointsTo() {
     if (!entryFn)
       return nullptr;
-    auto &pointsTo = statics.pointsTo;
-    if (!pointsTo)
-      pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
-    return pointsTo.get();
+    return &statics.analyses.pointsTo(*entryFn);
   }
 
   // A resumed cut can reuse a row number for another allocation site.
@@ -12675,7 +12555,7 @@ private:
     auto &cached = fi.headerEffects[l];
     if (!cached)
       cached = std::make_unique<analysis::HeaderWrites>(
-          analysis::headerWritesWithPointsTo(*l, getPointsTo()));
+          analysis::headerWritesWithPointsTo(*l, getPointsTo(), &statics.analyses));
     return *cached;
   }
 
@@ -13199,7 +13079,7 @@ private:
               if (c->getFunction() != header->getParent() && !objects.empty() &&
                   llvm::all_of(objects, [&](const Value *o) {
                     auto *a = dyn_cast<AllocaInst>(o);
-                    return a && analysis::framePrivateLocal(a);
+                    return a && analysis::framePrivateLocal(a, &statics.analyses);
                   }))
                 continue;
               if (c->getFunction() != header->getParent() || objects.empty() ||

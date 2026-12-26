@@ -3,6 +3,7 @@
 #include "ir/debug.h"
 #include "util/log.h"
 
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/Dominators.h>
@@ -26,6 +27,233 @@ void reportRecurrentRefusal(StringRef stage) {
   if (line != last)
     util::info() << line << "\n";
   last = line;
+}
+
+// A SAT cycle needs concrete reachability, unlike the overapproximation
+// sufficient for safety. Audit before any operation or promise can be
+// weakened or erased. Only initialized, private integer slots may disappear
+// during promotion; the walker separately audits the resulting registers.
+// A callee with a body is audited as the entry is, and so are its callees;
+// audited[g] is false while g is being audited, so recursion is refused. Its
+// integer parameters and result may only carry noundef and the extension
+// attributes, which no admitted value can break. abort, exit and the libc
+// assertion failure end the run where they are called. A function with a C
+// library name and that function's type is refused, since InstCombine
+// answers a call to it by that name (toascii as x & 127) whatever its body
+// does; with another type (a program's own void read(void)) LLVM does not
+// take it for the library's, nor emit calls to it. A call that promises
+// more than its callee (willreturn, memory effects) is refused too, as a
+// pass may delete it.
+bool auditRecurrentProgram(Function &f, DenseMap<Function *, bool> &audited, bool prepared,
+                           RecurrentAudit &audit) {
+  auto [it, fresh] = audited.try_emplace(&f, false);
+  if (!fresh)
+    return it->second || recurrentRefuse("recursion");
+  audit.site = nullptr;
+  bool entry = audited.size() == 1;
+  AttributeMask plain;
+  plain.addAttribute(Attribute::NoUndef)
+      .addAttribute(Attribute::SExt)
+      .addAttribute(Attribute::ZExt);
+  auto extra = [&](AttributeSet attrs) {
+    return attrs.removeAttributes(f.getContext(), plain).hasAttributes();
+  };
+  if (!prepared) {
+    LibFunc lf;
+    // A variadic helper that never reads its trailing arguments has
+    // ordinary scalar semantics. The audit rejects va_start and va_arg.
+    if (!f.isDeclaration() &&
+        TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f, lf))
+      return recurrentRefuse("defined function with a C library name", &f.getEntryBlock().front());
+    // The prepared audit refuses a call the walk would answer by name.
+    // Refuse it here too, so the search that avoids the call still runs.
+    if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
+      return recurrentRefuse("defined function with a string operation's name",
+                             &f.getEntryBlock().front());
+    if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
+        f.hasFnAttribute(Attribute::WillReturn) ||
+        f.getMemoryEffects() != MemoryEffects::unknown() || extra(f.getAttributes().getRetAttrs()))
+      return recurrentRefuse("function signature or attributes");
+  }
+  for (Argument &a : f.args())
+    if ((!a.getType()->isIntegerTy() && !a.getType()->isPointerTy()) ||
+        (!prepared && extra(f.getAttributes().getParamAttrs(a.getArgNo()))))
+      return recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
+  SmallPtrSet<BasicBlock *, 32> reachable;
+  DominatorTree dt;
+  if (prepared) {
+    // Preparation can leave blocks containing bare unreachable or poison
+    // that are disconnected, or behind a branch on a constant: the input
+    // audit admitted only total operations, so a pass folds a condition to a
+    // constant only when it has that value in every run. Such blocks cannot
+    // occur in a header-to-header execution. Audit the entry-reachable CFG
+    // that the walk uses, with both successors of every other conditional
+    // branch; do not infer reachability from UB.
+    SmallVector<BasicBlock *, 32> todo{&f.getEntryBlock()};
+    while (!todo.empty()) {
+      BasicBlock *bb = todo.pop_back_val();
+      if (!reachable.insert(bb).second)
+        continue;
+      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
+      if (auto *taken = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr)
+        todo.push_back(br->getSuccessor(taken->isZero()));
+      else
+        append_range(todo, successors(bb));
+    }
+  } else {
+    dt.recalculate(f);
+  }
+  // Folding a proven-safe operation can rebuild its result pair with
+  // insertvalue. Only the overwritten field may be poison or undef.
+  auto rebuiltPair = [](Value *v) {
+    auto *insert = dyn_cast<InsertValueInst>(v);
+    if (!insert || insert->getNumIndices() != 1)
+      return false;
+    auto *ty = dyn_cast<StructType>(insert->getType());
+    auto *base = dyn_cast<Constant>(insert->getAggregateOperand());
+    Value *field = insert->getInsertedValueOperand();
+    if (!ty || ty->getNumElements() != 2 || !base || !field->getType()->isIntegerTy() ||
+        (isa<Constant>(field) && !isa<ConstantInt>(field)))
+      return false;
+    unsigned other = 1 - *insert->idx_begin();
+    return isa_and_nonnull<ConstantInt>(base->getAggregateElement(other));
+  };
+  auto pair = [&](Value *v) { return recurrentOverflow(v) || rebuiltPair(v); };
+  auto overflowResult = [&](Value *v) {
+    auto *phi = dyn_cast<PHINode>(v);
+    return prepared ? pair(v) || (phi && all_of(phi->incoming_values(), pair))
+                    : recurrentOverflow(v);
+  };
+
+  for (Instruction &inst : instructions(f)) {
+    if (prepared && !reachable.contains(inst.getParent()))
+      continue;
+    // Induction starts with arbitrary storage. The reachable prefix's
+    // pointer assignments do not bound what a havoced slot can contain.
+    if (prepared && audit.induction && inst.getType()->isPointerTy() &&
+        !isa<AllocaInst, GetElementPtrInst>(inst))
+      return recurrentRefuse("pointer value under induction", &inst);
+    audit.site = &inst;
+    if (!prepared && inst.hasPoisonGeneratingAnnotations() && !recurrentBooleanLoad(inst) &&
+        !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
+        !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
+        !(audit.checkedArithmetic && canCheckOverflow(inst)))
+      return recurrentRefuse(isa<LoadInst>(inst)   ? "load with range or other poison metadata"
+                             : isa<CallInst>(inst) ? "call with a poison-generating attribute"
+                                                   : "arithmetic that may overflow to poison",
+                             &inst);
+    auto ends = [&](Instruction *i) {
+      auto *c = dyn_cast_or_null<CallInst>(i);
+      Function *callee = c ? calledFunction(*c) : nullptr;
+      return callee && !c->hasOperandBundles() &&
+             (recurrentEnd(*callee, c->arg_size()) ||
+              (prepared && audit.unreachCall && callee->isDeclaration() &&
+               callee->getName() == "reach_error")) &&
+             !(prepared && audit.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
+    };
+    // unreachable is only what follows a call that ends the run.
+    if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
+      continue;
+    if (prepared && rebuiltPair(&inst))
+      continue;
+    // A pass that moves a phi (FixIrreducible) gives it poison on the edges
+    // that do not lead to its uses. An integer phi may take any value
+    // there, and the walk gives it a fresh one each time: every run walked
+    // is a run of the program. No other operation may read poison.
+    auto *phi = dyn_cast<PHINode>(&inst);
+    for (Use &u : inst.operands()) {
+      Value *v = u.get();
+      if (prepared && phi &&
+          (!reachable.contains(phi->getIncomingBlock(u)) ||
+           (isa<UndefValue>(v) && phi->getType()->isIntegerTy())))
+        continue;
+      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
+          !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v))
+        return recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
+                                                  : "constant that is no integer or address",
+                               &inst);
+    }
+    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
+        !inst.getType()->isPointerTy() && !overflowResult(&inst))
+      return recurrentRefuse("value that is no integer or pointer", &inst);
+    switch (inst.getOpcode()) {
+    case Instruction::Alloca:
+      if (!prepared && !recurrentLocal(cast<AllocaInst>(inst), dt, audit.places))
+        return false;
+      break;
+    case Instruction::Load:
+    case Instruction::Store:
+    case Instruction::GetElementPtr:
+    case Instruction::ICmp:
+      break; // Checked together by recurrentMemory.
+    case Instruction::ExtractValue:
+      if (!(prepared ? overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand())
+                     : recurrentOverflowField(inst)))
+        return recurrentRefuse("aggregate value", &inst);
+      break;
+    case Instruction::Call: {
+      auto &c = cast<CallInst>(inst);
+      if (!prepared && !entry && !audit.nestedAllocation && recurrentAllocation(c))
+        audit.nestedAllocation = &c;
+      if (recurrentOverflow(&c) || recurrentAllocation(c) || recurrentArrayCall(c, prepared))
+        break;
+      Function *callee = calledFunction(c);
+      if (!callee || c.hasOperandBundles())
+        return recurrentRefuse("indirect call", &inst);
+      if (!callee->isDeclaration()) {
+        bool wrongType = c.getFunctionType() != callee->getFunctionType();
+        if (prepared) {
+          StringRef name = callee->getName();
+          // call() must walk the body as written, not answer for it by name.
+          if (wrongType || name.starts_with("_R") || name.starts_with("_ZN") ||
+              name.starts_with("__vereda_") || name.starts_with("__ubsan_") ||
+              stringOperation(name) != StringOperation::None)
+            return recurrentRefuse("call answered by name or with another type", &inst);
+        } else {
+          if (wrongType || c.doesNotReturn() ||
+              (callee->isVarArg() &&
+               any_of(drop_begin(c.args(), callee->arg_size()),
+                      [](Value *v) { return !v->getType()->isIntegerTy(); })) ||
+              c.hasFnAttr(Attribute::WillReturn) ||
+              c.getMemoryEffects() != MemoryEffects::unknown() ||
+              extra(c.getAttributes().getRetAttrs()))
+            return recurrentRefuse("call type or attributes", &inst);
+          for (unsigned i = 0; i < c.arg_size(); ++i)
+            if (extra(c.getAttributes().getParamAttrs(i)))
+              return recurrentRefuse("call type or attributes", &inst);
+        }
+        if (!auditRecurrentProgram(*callee, audited, prepared, audit))
+          return false;
+        break;
+      }
+      if (!prepared) {
+        if (c.isLifetimeStartOrEnd()) {
+          if (!isa<AllocaInst>(c.getArgOperand(0)))
+            return recurrentRefuse("lifetime marker", &inst);
+          break;
+        }
+        // A matching ABI extension of a narrow nondeterministic return
+        // leaves every value of its IR width available. Reject other promises.
+        AttributeSet returns = callee->getAttributes().getRetAttrs();
+        AttributeMask extensions;
+        extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
+        if (returns != c.getAttributes().getRetAttrs() ||
+            returns.removeAttributes(c.getContext(), extensions).hasAttributes())
+          return recurrentRefuse("external call", &inst);
+        for (unsigned i = 0; i < callee->arg_size(); ++i)
+          if (callee->getAttributes().getParamAttrs(i).hasAttributes())
+            return recurrentRefuse("external call", &inst);
+      }
+      if (!recurrentBuiltin(c, *callee))
+        return recurrentRefuse("external call", &inst);
+      break;
+    }
+    default:
+      if (!recurrentOpcode(inst))
+        return recurrentRefuse("operation", &inst);
+    }
+  }
+  return audited[&f] = true;
 }
 
 bool recurrentAllocation(const CallInst &c) {

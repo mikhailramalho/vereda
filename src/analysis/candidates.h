@@ -29,6 +29,7 @@
 namespace llvm { class GlobalVariable; class Loop; }
 
 namespace vereda::analysis {
+class ModuleAnalyses;
 
 // A load used as a fixed cell descriptor reads the arrival snapshot,
 // never the SSA result of executing that instruction.
@@ -367,7 +368,8 @@ struct CandidateCallOptions {
 std::vector<Candidate> reachableCandidates(llvm::Function &entry,
                                            bool additionalRecurrences = false,
                                            bool quotientProducts = false,
-                                           CandidateCallOptions calls = {});
+                                           CandidateCallOptions calls = {},
+                                           ModuleAnalyses *shared = nullptr);
 
 // Comparison ranges at a selected inner header, including counters whose
 // conditional updates are not affine recurrences. Every proposal is checked.

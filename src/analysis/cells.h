@@ -3,11 +3,16 @@
 #pragma once
 
 #include <cstdint>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <vector>
 
 namespace llvm {
 class Constant;
+class DominatorTree;
+class Function;
+class Instruction;
+class Value;
 class GlobalVariable;
 class IntegerType;
 class LoadInst;
@@ -17,6 +22,25 @@ class Type;
 }
 
 namespace vereda::analysis {
+
+// Whole-cell domains only track direct integer accesses. Stack slots must
+// also be static, single-element allocations. Lifetime markers are allowed.
+bool privateScalarCell(const llvm::Value &root);
+
+struct ScalarCell {
+  llvm::Value *root;
+  int64_t offset;
+  llvm::Type *type;
+  llvm::SmallVector<llvm::StoreInst *> stores;
+  llvm::SmallVector<llvm::LoadInst *> loads;
+};
+
+// The field-sensitive proof additionally requires a module-wide store
+// audit, no inline assembly and no accesses from other functions. Clients
+// still check initial values and whether loads can precede initialization.
+void privateScalarCells(llvm::Function &f, llvm::DominatorTree &dt,
+                        llvm::function_ref<bool(llvm::Instruction &)> total,
+                        llvm::function_ref<void(ScalarCell)> visit);
 
 // A whole integer global, a field of a structure or an array element. Its
 // loads and stores are all those that read or write exactly this integer.
