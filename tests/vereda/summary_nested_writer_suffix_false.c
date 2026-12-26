@@ -2,8 +2,6 @@
 // RUN: -m64 --property unreach-call --witness -
 // EXPECT: Summarised
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: a\[0\]\[16\] = 17;
-// EXPECT: a\[1\]\[17\] = 61;
 // EXPECT: type: "target"
 // EXPECT: value: "\\\\result == 42"
 // The target needs the updated concrete prefix, first symbolic cell

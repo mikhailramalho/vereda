@@ -1,8 +1,8 @@
 // RUN: -m32 --property unreach-call
 // RUN: -m64 --property unreach-call
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-// EXPECT-NOT: Summarised
-// Adjacent trip counts should both fold while the stores stay concrete.
+// EXPECT: Summarised
+// Adjacent trip counts both admit row transfers independently.
 extern void reach_error(void);
 unsigned a[2][256], b[2][257];
 int main(void) {

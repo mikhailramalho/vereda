@@ -232,6 +232,52 @@ const Value *Loops::base(const Value *p, const Loop *l) {
   return a && !l->contains(a) ? a : nullptr;
 }
 
+namespace {
+class ExtendedRecurrences : public SCEVRewriteVisitor<ExtendedRecurrences> {
+  const IterationDomain::Coordinates *domain;
+
+  // A local visit bound may justify widening the address recurrence
+  // even when SCEV cannot infer the trip count from the CFG. Never add
+  // global no-wrap flags from a proof confined to this domain.
+  bool fits(const SCEVAddRecExpr *r) {
+    if (!domain)
+      return false;
+    auto *base = dyn_cast<SCEVConstant>(r->getStart());
+    auto *step = dyn_cast<SCEVConstant>(r->getStepRecurrence(SE));
+    if (!base || !step)
+      return false;
+    for (auto [axis, count] : domain->axes)
+      if (axis == r->getLoop()) {
+        const APInt &start = base->getAPInt();
+        return step->isZero() || (~start).udiv(step->getAPInt()).uge(count - 1);
+      }
+    return false;
+  }
+
+public:
+  explicit ExtendedRecurrences(ScalarEvolution &se, const IterationDomain::Coordinates *domain = nullptr)
+      : SCEVRewriteVisitor(se), domain(domain) {}
+  const SCEV *visitZeroExtendExpr(const SCEVZeroExtendExpr *e) {
+    auto extend = [&](const SCEV *x) { return SE.getZeroExtendExpr(x, e->getType()); };
+    const SCEV *op = visit(e->getOperand());
+    auto *r = dyn_cast<SCEVAddRecExpr>(op);
+    if (!r || !r->isAffine() || (!r->hasNoUnsignedWrap() && !fits(r)))
+      return extend(op);
+    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
+                            r->hasNoUnsignedWrap() ? SCEV::FlagNUW : SCEV::FlagAnyWrap);
+  }
+  const SCEV *visitSignExtendExpr(const SCEVSignExtendExpr *e) {
+    auto extend = [&](const SCEV *x) { return SE.getSignExtendExpr(x, e->getType()); };
+    const SCEV *op = visit(e->getOperand());
+    auto *r = dyn_cast<SCEVAddRecExpr>(op);
+    if (!r || !r->isAffine() || !r->hasNoSignedWrap())
+      return extend(op);
+    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
+                            SCEV::FlagNSW);
+  }
+};
+} // namespace
+
 // Visit the unmodified innermost body at an arbitrary tuple. Every
 // enclosing loop must execute the next one exactly once per iteration.
 // Its control and scalar recurrences may contribute to the body, but no
@@ -239,32 +285,54 @@ const Value *Loops::base(const Value *p, const Loop *l) {
 std::optional<Summary> Loops::writerDomain(Loop *l) {
   IterationDomain::Coordinates d;
   auto *leaf = l;
+  while (!leaf->isInnermost()) {
+    if (leaf->getSubLoops().size() != 1)
+      return std::nullopt;
+    leaf = leaf->getSubLoops().front();
+  }
+  auto sum = match(l, leaf);
+  if (!sum || !sum->element || sum->reduction || sum->fold || sum->bounded)
+    return std::nullopt;
+  leaf = l;
   uint64_t limit = maxIntN(l->getHeader()->getDataLayout().getPointerSizeInBits());
   for (;;) {
-    if (!leaf->getLoopLatch() || !leaf->getExitBlock() ||
-        leaf->getExitingBlock() != leaf->getHeader())
+    BasicBlock *test = leaf->getExitingBlock();
+    if (!leaf->getLoopLatch() || (leaf != l && !leaf->getExitBlock()) || !test ||
+        !dt.dominates(test, leaf->getLoopLatch()))
       return std::nullopt;
-    auto *n = dyn_cast<SCEVConstant>(se.getExitCount(leaf, leaf->getHeader()));
-    if (!n || n->isZero() || n->getAPInt().ugt(limit / d.size))
+    auto *n = dyn_cast<SCEVConstant>(leaf == l ? sum->trips : se.getExitCount(leaf, test));
+    // The outer loop's final partial visit is walked separately. In
+    // each inner loop, include its exiting visit if it reaches the
+    // next axis. The innermost visit retains its actual store guards.
+    bool tail = leaf != l && test != leaf->getHeader();
+    if (tail && !leaf->isInnermost()) {
+      auto *child = leaf->getSubLoops().front()->getHeader();
+      if (!dt.dominates(child, test)) {
+        if (!dt.dominates(test, child))
+          return std::nullopt;
+        tail = false;
+      }
+    }
+    if (!n || n->getAPInt().ugt(limit / d.size - tail))
       return std::nullopt;
-    d.axes.push_back({leaf, n->getAPInt().getZExtValue()});
+    uint64_t visits = n->getAPInt().getZExtValue() + tail;
+    if (!visits)
+      return std::nullopt;
+    d.axes.push_back({leaf, visits});
     d.size *= d.axes.back().count;
     if (leaf->isInnermost())
       break;
-    if (leaf->getSubLoops().size() != 1)
-      return std::nullopt;
     Loop *next = leaf->getSubLoops().front();
     if (!dt.dominates(next->getHeader(), leaf->getLoopLatch()))
       return std::nullopt;
     leaf = next;
   }
-  auto sum = match(l, leaf);
-  if (!sum || !sum->element || sum->reduction || sum->fold || sum->bounded)
-    return std::nullopt;
   const auto &dl = l->getHeader()->getDataLayout();
-  if (!sum->nestedCallees.empty())
+  if (!sum->nestedCallees.empty() || (sum->filtered && leaf->getExitingBlock() != leaf->getHeader()))
     return std::nullopt;
+  ExtendedRecurrences widen(se, &d);
   for (auto [inst, address] : sum->accesses) {
+    address = widen.visit(address);
     auto *store = dyn_cast<StoreInst>(inst);
     auto *load = dyn_cast<LoadInst>(inst);
     Type *ty = store ? store->getValueOperand()->getType() : load->getType();
@@ -493,7 +561,8 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     body.domain = &sum;
   for (BasicBlock *bb : l->blocks())
     for (Instruction &inst : *bb) {
-      if (leaf && (!leaf->contains(bb) || bb == leaf->getHeader()) &&
+      if (leaf && (!leaf->contains(bb) ||
+                   (bb == leaf->getHeader() && leaf->isLoopExiting(bb))) &&
           (isa<CallBase>(inst) || inst.mayReadOrWriteMemory()))
         return std::nullopt;
       if (!collect(inst, 0, body))
@@ -517,12 +586,47 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     return sum;
   }
   auto *br = dyn_cast<CondBrInst>(test->getTerminator());
-  if (!br ||
-      l->contains(br->getSuccessor(0)) == l->contains(br->getSuccessor(1)))
-    return std::nullopt;
-  sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
+  bool exhaustive = false;
   sum.finalVisit = test != header;
-  sum.trips = se.getExitCount(l, test);
+  if (br && l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
+    sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
+    sum.trips = se.getExitCount(l, test);
+  } else if (leaf && sum.finalVisit && test == l->getExitingBlock()) {
+    // A switch can dispatch a branch outcome carried through a join.
+    // Recover the original condition only if both arms have a single
+    // disposition on all incoming edges. Keep the dispatch itself for
+    // the final visit, including all exit PHIs.
+    auto *sw = dyn_cast<SwitchInst>(test->getTerminator());
+    auto *phi = sw ? dyn_cast<PHINode>(sw->getCondition()) : nullptr;
+    if (!phi || phi->getParent() != test)
+      return std::nullopt;
+    auto *split = dt.getNode(test)->getIDom()->getBlock();
+    auto *branch = dyn_cast<CondBrInst>(split->getTerminator());
+    if (!branch || !l->contains(split) ||
+        any_of(l->getSubLoops(), [&](Loop *child) { return child->contains(split); }))
+      return std::nullopt;
+    BasicBlock *dest[2] = {};
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      auto *key = dyn_cast<ConstantInt>(phi->getIncomingValue(i));
+      auto *pred = phi->getIncomingBlock(i);
+      if (!key)
+        return std::nullopt;
+      auto *target = sw->findCaseValue(key)->getCaseSuccessor();
+      bool left = dt.dominates(BasicBlockEdge(split, branch->getSuccessor(0)), pred);
+      bool right = dt.dominates(BasicBlockEdge(split, branch->getSuccessor(1)), pred);
+      if (left == right || (dest[right] && dest[right] != target))
+        return std::nullopt;
+      dest[right] = target;
+    }
+    if (!dest[0] || !dest[1] || l->contains(dest[0]) == l->contains(dest[1]))
+      return std::nullopt;
+    sum.exit = dest[l->contains(dest[0])];
+    exhaustive = true;
+    sum.trips = se.computeExitLimitFromCond(l, branch->getCondition(), sum.exit == dest[0],
+                                           /*ControlsOnlyExit=*/false).ExactNotTaken;
+  } else {
+    return std::nullopt;
+  }
   if (sum.finalVisit && isa<SCEVCouldNotCompute>(sum.trips))
     return std::nullopt;
   // For a signed inclusive upper bound, a unit induction can wrap if
@@ -663,7 +767,7 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   SmallVector<BasicBlock *, 4> exits;
   l->getExitBlocks(exits);
   for (BasicBlock *bb : exits) {
-    if (bb == sum.exit)
+    if (bb == sum.exit || exhaustive)
       continue;
     if (!isa<UnreachableInst>(bb->getTerminator()))
       return std::nullopt;
@@ -823,31 +927,6 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     return std::nullopt;
   return sum;
 }
-
-namespace {
-class ExtendedRecurrences : public SCEVRewriteVisitor<ExtendedRecurrences> {
-public:
-  using SCEVRewriteVisitor::SCEVRewriteVisitor;
-  const SCEV *visitZeroExtendExpr(const SCEVZeroExtendExpr *e) {
-    auto extend = [&](const SCEV *x) { return SE.getZeroExtendExpr(x, e->getType()); };
-    const SCEV *op = visit(e->getOperand());
-    auto *r = dyn_cast<SCEVAddRecExpr>(op);
-    if (!r || !r->isAffine() || !r->hasNoUnsignedWrap())
-      return extend(op);
-    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
-                            SCEV::FlagNUW);
-  }
-  const SCEV *visitSignExtendExpr(const SCEVSignExtendExpr *e) {
-    auto extend = [&](const SCEV *x) { return SE.getSignExtendExpr(x, e->getType()); };
-    const SCEV *op = visit(e->getOperand());
-    auto *r = dyn_cast<SCEVAddRecExpr>(op);
-    if (!r || !r->isAffine() || !r->hasNoSignedWrap())
-      return extend(op);
-    return SE.getAddRecExpr(extend(r->getStart()), extend(r->getStepRecurrence(SE)), r->getLoop(),
-                            SCEV::FlagNSW);
-  }
-};
-} // namespace
 
 const SCEV *addressOf(ScalarEvolution &se, const Value *pointer) {
   return ExtendedRecurrences(se).visit(se.getSCEV(const_cast<Value *>(pointer)));
