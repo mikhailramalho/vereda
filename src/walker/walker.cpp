@@ -15575,7 +15575,7 @@ private:
       if (mutexOnly)
         throw Unsupported("inline assembly with synchronization ledger");
       auto memory = ir::asmMemory(c);
-      if (!memory || c.getMetadata("vereda.asm.undeclared.write"))
+      if (!memory)
         throw Unsupported("inline asm that may write memory at " + ir::location(c).display());
       SmallVector<Term, 8> written;
       for (Value *output : memory->outputs)
@@ -20618,49 +20618,8 @@ private:
     }
   }
 
-  // A first-zero reduction over the remaining bytes of a finite object.
-  // Reading terms is not executing reads. Interior reads are proved valid
-  // by the constant object extent and lifetime; the remaining read check
-  // is guarded by exactly the prefix for which the C loop reaches it.
-  // A missing terminator reaches the same one-past-object read check.
   bool isHistoricalStringSummaryCall(const CallBase &c, const Function &callee) {
-    if (accessChecked() || !ir::hasLibrarySemantics(callee) || c.hasOperandBundles())
-      return false;
-    for (unsigned i = 0; i < c.arg_size(); ++i)
-      if (c.isByValArgument(i))
-        return false;
-    StringRef lib = ir::libraryName(callee);
-    unsigned ptrBits = mem.pointerBits();
-    if ((lib == "strchr" || lib == "strrchr") && c.arg_size() == 2 &&
-        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isIntegerTy())
-      return true;
-    if (lib == "strstr" && c.arg_size() == 2 &&
-        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isPointerTy())
-      return true;
-    if (lib == "memchr" && c.arg_size() == 3 &&
-        c.getType()->isPointerTy() && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isIntegerTy() &&
-        c.getArgOperand(2)->getType()->isIntegerTy())
-      return true;
-    if (lib == "strlen" && c.arg_size() == 1 &&
-        c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy())
-      return true;
-    if (lib == "strnlen" && c.arg_size() == 2 &&
-        c.getType()->isIntegerTy(ptrBits) && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isIntegerTy())
-      return true;
-    if (lib == "strcmp" && c.arg_size() == 2 &&
-        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isPointerTy())
-      return true;
-    if ((lib == "strncmp" || lib == "memcmp" || lib == "bcmp") && c.arg_size() == 3 &&
-        c.getType()->isIntegerTy(32) && c.getArgOperand(0)->getType()->isPointerTy() &&
-        c.getArgOperand(1)->getType()->isPointerTy() &&
-        c.getArgOperand(2)->getType()->isIntegerTy())
-      return true;
-    return false;
+    return !accessChecked() && ir::historicalStringModel(c, callee);
   }
 
   // One-step sound summary for read-only library string search/length/compare
@@ -20718,6 +20677,11 @@ private:
     return guard;
   }
 
+  // A first-zero reduction over the remaining bytes of a finite object.
+  // Reading terms is not executing reads. Interior reads are proved valid
+  // by the constant object extent and lifetime; the remaining read check
+  // is guarded by exactly the prefix for which the C loop reaches it.
+  // A missing terminator reaches the same one-past-object read check.
   // Under properties that do not count that check, require a terminator
   // proof instead: an uncounted invalid read must not restrict later paths.
   bool strlenFunction(CallBase &c, Term guard, memory::State &st) {
