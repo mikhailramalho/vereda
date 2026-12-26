@@ -987,8 +987,6 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
     BranchFacts &facts;
     Step step;
     Visits entries, outputs;
-    // Claims no state breaks, given the claims so far.
-    std::vector<BranchFacts::Claim> held;
   };
   std::vector<std::unique_ptr<Loop>> loops;
   std::set<const BasicBlock *> refused;
@@ -1003,7 +1001,7 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
       auto &facts = cache.branchFacts(*header);
       auto loop = std::make_unique<Loop>(Loop{header, facts, stepFor(*state),
                                               collect(*state, state->transition.entries, header),
-                                              collect(*state, state->transition.goals, header), {}});
+                                              collect(*state, state->transition.goals, header)});
       if (!loop->entries.empty() && !loop->outputs.empty()) {
         facts.add(known);
         return loops.emplace_back(std::move(loop)).get();
@@ -1033,18 +1031,20 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
       enc.encode(*i);
       visit.terms.push_back(enc.value(i));
     }
-    for (const auto &c : claims) {
-      Term bad;
+    auto onSide = t.boolean(false);
+    for (auto [n, c] : llvm::enumerate(claims)) {
+      Term bad = t.boolean(false);
       if (c.fact.linear) {
-        auto broken = walker::candidateViolationAt(*c.fact.linear, visit.at, t);
-        if (!broken)
-          continue;
-        bad = *broken;
+        if (auto broken = walker::candidateViolationAt(*c.fact.linear, visit.at, t))
+          bad = *broken;
       } else
         bad = t.lnot(enc.value(c.fact.test));
+      onSide = t.lor(onSide, bad);
+      if (n + 1 < claims.size() && claims[n + 1].guard == c.guard && claims[n + 1].truth == c.truth)
+        continue;
       if (c.guard)
-        bad = t.land(bad, c.truth ? enc.value(c.guard) : t.lnot(enc.value(c.guard)));
-      any = t.lor(any, bad);
+        onSide = t.land(onSide, c.truth ? enc.value(c.guard) : t.lnot(enc.value(c.guard)));
+      any = t.lor(any, std::exchange(onSide, t.boolean(false)));
     }
     enc.restoreBindings(mark);
     enc.outsideInputs = outside;
@@ -1109,79 +1109,77 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
                });
       }))
     return {};
-  // Whether every claim holds, once those that do not are weakened.
-  auto settle = [&] {
-    auto unsettled = [](const auto &loop) {
-      return loop->held.size() < loop->facts.claims().size();
-    };
-    while (llvm::any_of(loops, unsettled)) {
-      bool again = false;
-      for (size_t n = 0; n < loops.size() && !again; ++n) {
-        Loop &loop = *loops[n];
-        auto &t = loop.step.state->terms;
-        for (size_t m = 0; m < loop.facts.claims().size() && !again; ++m) {
-          auto claim = loop.facts.claims()[m];
-          auto same = [&](const auto &c) {
-            return c.guard == claim.guard && c.truth == claim.truth &&
-                   c.fact.test == claim.fact.test && c.fact.linear == claim.fact.linear;
-          };
-          if (llvm::any_of(loop.held, same))
-            continue;
-          auto broken = [&](Visits &visits, const BasicBlock *unreached) {
-            for (Visit &visit : visits) {
-              CandidateValues state;
-              auto query = t.land(visit.guard, violated(*loop.step.state, visit, claim));
-              auto answer = search(loop.step, query, &visit, unreached, state);
-              if (answer == Answer::None)
-                continue;
-              if (answer == Answer::Unknown || !loop.facts.admit(state))
-                return Answer::Unknown;
-              // Follow the run from there while its states teach something:
-              // the next state of a given one is easy to find.
-              do {
-                auto from = t.boolean(true);
-                for (Visit &input : loop.step.inputs)
-                  if (input.header == loop.header)
-                    for (const auto &[v, value] : state) {
-                      auto x = input.at.values.at(v);
-                      from = t.land(from, x.isBool() ? (value.isOne() ? x : t.lnot(x))
-                                                     : t.eq(x, t.bv(value)));
-                    }
-                answer = Answer::None;
-                for (Visit &output : loop.outputs)
-                  if (answer == Answer::None)
-                    answer = search(loop.step, t.land(from, output.guard), &output, nullptr, state,
-                                    /*follow=*/true);
-              } while (answer == Answer::Found && loop.facts.admit(state));
-              return Answer::Found;
-            }
-            return Answer::None;
-          };
-          auto answer = broken(loop.entries, loop.header);
-          if (answer == Answer::None)
-            answer = broken(loop.outputs, nullptr);
-          if (answer == Answer::Unknown)
-            return false;
-          if (answer == Answer::None) {
-            loop.held.push_back(claim);
-            continue;
-          }
-          // Weaker claims support less.
-          for (auto &other : loops)
-            other->held.clear();
-          again = true;
-        }
-      }
-    }
-    return true;
-  };
-  // Claims exclude the states that break the property, until no more help.
   auto count = [&] {
     size_t n = 0;
     for (auto &loop : loops)
       n += loop->facts.claims().size();
     return n;
   };
+  // Look for a state that breaks a claim of the loop, on entry or after an
+  // iteration, and weaken its facts to admit it. Unknown if the solver cannot
+  // tell or no fact changes.
+  auto refute = [&](Loop &loop) {
+    auto &t = loop.step.state->terms;
+    CandidateValues state;
+    auto find = [&](Visits &visits, const BasicBlock *unreached) {
+      for (Visit &visit : visits)
+        if (auto answer = search(loop.step,
+                                 t.land(visit.guard, violated(*loop.step.state, visit,
+                                                              loop.facts.claims())),
+                                 &visit, unreached, state);
+            answer != Answer::None)
+          return answer;
+      return Answer::None;
+    };
+    auto answer = find(loop.entries, loop.header);
+    if (answer == Answer::None)
+      answer = find(loop.outputs, nullptr);
+    if (answer != Answer::Found)
+      return answer;
+    if (!loop.facts.admit(state))
+      return Answer::Unknown;
+    // Any few states satisfy some equation. So the facts must also hold after
+    // an iteration from each state seen, which is easy to decide.
+    std::vector<CandidateValues> seen{state};
+    while (!seen.empty()) {
+      auto from = t.boolean(true);
+      for (Visit &input : loop.step.inputs)
+        if (input.header == loop.header)
+          for (const auto &[v, value] : seen.back()) {
+            auto x = input.at.values.at(v);
+            from = t.land(from, x.isBool() ? (value.isOne() ? x : t.lnot(x)) : t.eq(x, t.bv(value)));
+          }
+      answer = Answer::None;
+      auto facts = loop.facts.standing();
+      for (Visit &output : loop.outputs)
+        if (answer == Answer::None)
+          answer = search(loop.step,
+                          t.land(from, t.land(output.guard,
+                                              violated(*loop.step.state, output, facts))),
+                          &output, nullptr, state, /*follow=*/true);
+      if (answer == Answer::None)
+        seen.pop_back();
+      else if (answer == Answer::Found && loop.facts.admit(state))
+        seen.push_back(state);
+      else
+        return Answer::Unknown;
+    }
+    return Answer::Found;
+  };
+  // Whether every claim holds, once those that do not are weakened. A search
+  // can add claims to any loop, and weaker claims support less.
+  auto settle = [&] {
+    for (bool changed = true; std::exchange(changed, false);)
+      for (size_t n = 0; n < loops.size(); ++n) {
+        size_t before = count();
+        auto answer = refute(*loops[n]);
+        if (answer == Answer::Unknown)
+          return false;
+        changed |= answer == Answer::Found || count() != before;
+      }
+    return true;
+  };
+  // Claims exclude the states that break the property, until no more help.
   for (size_t before = 0; before != count();) {
     if (!settle())
       return {};
@@ -1393,7 +1391,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
                                     bool witnessReplay = false,
                                     function_ref<bool(BaseYield)> advanceBase = {},
                                     std::vector<InnerRefinement> *hints = nullptr,
-                                    unsigned yieldAt = 0, bool coveredEntry = false) {
+                                    unsigned yieldAt = 0, bool coveredEntry = false,
+                                    bool walkOnly = false) {
   auto stepInfo = [&]() -> raw_ostream & {
     if (witnessReplay)
       return info() << "Witness replay: ";
@@ -1669,6 +1668,8 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
           return false;
         }
       }
+      if (walkOnly)
+        return false;
       // Solving the same formula again cannot change the answer. Only a first
       // round counts: a retry follows a refinement made within this call.
       std::optional<BMCState::StepQuery> query;
@@ -4085,9 +4086,6 @@ static int run(int argc, char **argv) {
   // redundant and then fail its own check, so nothing here is given up.
   std::vector<vereda::analysis::Candidate> projections;
   std::optional<StepInputs> projectionSample;
-  // What the other producers proposed, for the branch facts to keep on a side.
-  std::vector<vereda::analysis::Candidate> proposed;
-  bool learnedBranches = false;
   // Take the projections that the blocked step's current claims and the
   // queued ones neither imply nor make useless on the sampled step model.
   auto takeProjections = [&](std::vector<vereda::analysis::Candidate> queued) {
@@ -4430,7 +4428,7 @@ static int run(int argc, char **argv) {
                                  &usedInner, linearOnly,
                                  (!baseHasAdvanced && hasPacked) ||
                                      (additionalHypotheses && stepHeaders.size() > 1),
-                                 !learnedBranches && depth == 1 ? &samples[j] : nullptr,
+                                 !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
                                  std::exchange(yieldAt, 0),
                                  !resume && path.empty() && !workers.step() && !deferredBound &&
@@ -4626,7 +4624,8 @@ static int run(int argc, char **argv) {
         extra.insert(extra.end(), taken.begin(), taken.end());
         info() << "Octagon analysis time: " << octagonTime.elapsed() << "\n";
         llvm::erase_if(extra, atRetired);
-        proposed = extra;
+        // What the other producers propose, for the branch facts to keep on a side.
+        auto proposed = extra;
         // A proposal already false at a concrete base visit cannot be an
         // invariant. Retire it before adding any step hypotheses or checks.
         // This is a counterexample, not a scalar-range assumption. The lazy
@@ -4706,6 +4705,51 @@ static int run(int argc, char **argv) {
           if (extra.size() != count)
             info() << "Loop invariant candidate " << extra.back().describe(candidateSlots) << "\n";
         }
+        if (depth == 1 && stepSettled[blockedStep] &&
+            solvedDepth[blockedStep] == depth && samples[blockedStep] &&
+            retainedSteps[blockedStep]) {
+          llvm::append_range(proposed, stepCandidates[blockedStep].list);
+          info() << "Learning branch facts\n";
+          vereda::util::Stopwatch branchTime;
+          std::vector<std::unique_ptr<BMCState>> others;
+          auto stepOf = [&](const BasicBlock *header) -> BMCState * {
+            auto &blocked = retainedSteps[blockedStep];
+            if (blocked->transition.goals.contains(header))
+              return blocked.get();
+            // A loop before the blocked one, whose own step may not have run
+            // yet. Only its transition is of use here.
+            for (size_t j = 0; j < stepHeaders.size(); ++j)
+              if (stepHeaders[j] == header && calls.firstPath(*header).empty()) {
+                auto assumed = stepCandidates[j];
+                assumed.checks.clear();
+                std::optional<StepInputs> unused;
+                bool unavailable = false;
+                if (auto held = inductiveStep(*fn, moduleCache, depth, others.emplace_back(),
+                                              unavailable, assumed, {}, header, j, 0, nullptr, false,
+                                              false, &unused, /*witnessReplay=*/false, {}, nullptr, 0,
+                                              /*coveredEntry=*/false, /*walkOnly=*/true);
+                    !held)
+                  consumeError(held.takeError());
+                return others.back().get();
+              }
+            return nullptr;
+          };
+          auto branches = learnBranchFacts(moduleCache, *samples[blockedStep],
+                                           *retainedSteps[blockedStep], proposed, stepOf);
+          llvm::erase_if(branches, atRetired);
+          info() << "Branch fact learning time: " << branchTime.elapsed() << " ("
+                 << branches.size() << " proposed)\n";
+          for (auto &c : branches) {
+            auto same = [&](const auto &known) {
+              return known == c || vereda::analysis::sameAffineEquality(known, c);
+            };
+            if (llvm::any_of(extra, same) || llvm::any_of(stepCandidates[blockedStep].list, same))
+              continue;
+            info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
+            extra.push_back(std::move(c));
+          }
+        }
+        samples.clear();
         proposeToSteps(extra);
       }
       // The claims that hid a projection may have failed since.
@@ -4715,52 +4759,6 @@ static int run(int argc, char **argv) {
         for (const auto &c : released)
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         proposeToSteps(released);
-      }
-      if (!retry && !learnedBranches && depth == 1 && stepBlocked() && stepSettled[blockedStep] &&
-          solvedDepth[blockedStep] == depth && samples[blockedStep] &&
-          retainedSteps[blockedStep]) {
-        learnedBranches = true;
-        std::vector<vereda::analysis::Candidate> added;
-        llvm::append_range(proposed, stepCandidates[blockedStep].list);
-        info() << "Learning branch facts\n";
-        vereda::util::Stopwatch branchTime;
-        std::vector<std::unique_ptr<BMCState>> others;
-        auto stepOf = [&](const BasicBlock *header) -> BMCState * {
-          auto &blocked = retainedSteps[blockedStep];
-          if (blocked->transition.goals.contains(header))
-            return blocked.get();
-          // A loop before the blocked one, whose own step may not have run
-          // yet. Only its transition is of use here.
-          for (size_t j = 0; j < stepHeaders.size(); ++j)
-            if (stepHeaders[j] == header && calls.firstPath(*header).empty()) {
-              auto assumed = stepCandidates[j];
-              assumed.checks.clear();
-              std::optional<StepInputs> unused;
-              bool unavailable = false;
-              if (auto held = inductiveStep(*fn, moduleCache, depth, others.emplace_back(),
-                                            unavailable, assumed, {}, header, j, 0, nullptr, false,
-                                            false, &unused);
-                  !held)
-                consumeError(held.takeError());
-              return others.back().get();
-            }
-          return nullptr;
-        };
-        auto branches = learnBranchFacts(moduleCache, *samples[blockedStep],
-                                         *retainedSteps[blockedStep], proposed, stepOf);
-        llvm::erase_if(branches, atRetired);
-        info() << "Branch fact learning time: " << branchTime.elapsed() << " ("
-               << branches.size() << " proposed)\n";
-        for (auto &c : branches) {
-          auto same = [&](const auto &known) {
-            return known == c || vereda::analysis::sameAffineEquality(known, c);
-          };
-          if (llvm::any_of(stepCandidates[blockedStep].list, same))
-            continue;
-          info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
-          added.push_back(std::move(c));
-        }
-        proposeToSteps(added);
       }
     } while (retry);
     if (stepsHold) {
