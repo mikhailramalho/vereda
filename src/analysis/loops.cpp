@@ -1,5 +1,6 @@
 #include "analysis/loops.h"
 #include "ir/callee.h"
+#include "ir/guarded_range.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 
@@ -629,34 +630,56 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   }
   if (sum.finalVisit && isa<SCEVCouldNotCompute>(sum.trips))
     return std::nullopt;
-  // For a signed inclusive upper bound, a unit induction can wrap if
-  // the last value is INT_MAX. A quotient by a constant greater than one
-  // excludes this endpoint. max(start, limit+1) - start then fits in an
-  // unsigned count of the original width, even for negative starts.
+  // For an inclusive upper bound, a unit induction can wrap if the last value
+  // reaches INT_MAX (signed) or UINT_MAX (unsigned). Fall back when a
+  // dominating guard or SCEV range excludes that endpoint, or when the bound
+  // is a signed quotient by a constant > 1 evaluated in the header.
   if (isa<SCEVCouldNotCompute>(sum.trips)) {
     auto *cmp = dyn_cast<ICmpInst>(br->getCondition());
     if (!cmp)
       return std::nullopt;
     auto pred = sum.exit == br->getSuccessor(0) ? cmp->getInversePredicate()
                                                : cmp->getPredicate();
-    if (pred != ICmpInst::ICMP_SLE && pred != ICmpInst::ICMP_SLT)
+    bool signedPred = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_SLT;
+    bool unsignedPred = pred == ICmpInst::ICMP_ULE || pred == ICmpInst::ICMP_ULT;
+    if (!signedPred && !unsignedPred)
       return std::nullopt;
-    auto *div = dyn_cast<BinaryOperator>(cmp->getOperand(1));
-    if (!div || div->getOpcode() != Instruction::SDiv ||
-        !l->isLoopInvariant(div->getOperand(0)) ||
-        isa<UndefValue>(div->getOperand(0)))
-      return std::nullopt;
-    auto *factor = dyn_cast<ConstantInt>(div->getOperand(1));
+    bool inclusive = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_ULE;
     auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(cmp->getOperand(0)));
-    if (!factor || !factor->getValue().sgt(1) || !ar || ar->getLoop() != l ||
-        !ar->getStepRecurrence(se)->isOne())
+    if (!ar || ar->getLoop() != l || !ar->getStepRecurrence(se)->isOne())
       return std::nullopt;
-    sum.quotient = div;
-    const SCEV *stop = se.getSCEV(div);
-    if (pred == ICmpInst::ICMP_SLE)
-      stop = se.getAddExpr(stop, se.getOne(div->getType()));
-    sum.trips =
-        se.getMinusSCEV(se.getSMaxExpr(ar->getStart(), stop), ar->getStart());
+    Value *limit = cmp->getOperand(1);
+    const SCEV *stop = nullptr;
+    if (auto *div = dyn_cast<BinaryOperator>(limit);
+        signedPred && div && div->getOpcode() == Instruction::SDiv &&
+        l->isLoopInvariant(div->getOperand(0)) && !isa<UndefValue>(div->getOperand(0))) {
+      auto *factor = dyn_cast<ConstantInt>(div->getOperand(1));
+      if (factor && factor->getValue().sgt(1)) {
+        sum.quotient = div;
+        stop = se.getSCEV(div);
+      }
+    }
+    if (!stop && l->isLoopInvariant(limit) && !isa<UndefValue>(limit)) {
+      const SCEV *limitSCEV = se.getSCEV(limit);
+      unsigned w = limit->getType()->getIntegerBitWidth();
+      bool safe = !inclusive;
+      if (!safe) {
+        ConstantRange r = ir::guardedRange(limit, header, nullptr, dt);
+        r = r.intersectWith(signedPred ? se.getSignedRange(limitSCEV)
+                                       : se.getUnsignedRange(limitSCEV));
+        APInt maxVal = signedPred ? APInt::getSignedMaxValue(w) : APInt::getMaxValue(w);
+        safe = !r.contains(maxVal);
+      }
+      if (safe)
+        stop = limitSCEV;
+    }
+    if (!stop)
+      return std::nullopt;
+    if (inclusive)
+      stop = se.getAddExpr(stop, se.getOne(limit->getType()));
+    const SCEV *bound = signedPred ? se.getSMaxExpr(ar->getStart(), stop)
+                                   : se.getUMaxExpr(ar->getStart(), stop);
+    sum.trips = se.getMinusSCEV(bound, ar->getStart());
   }
   if (isa<SCEVCouldNotCompute>(sum.trips) || se.getTypeSizeInBits(sum.trips->getType()) > 128)
     return std::nullopt;

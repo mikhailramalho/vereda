@@ -939,11 +939,11 @@ private:
                  f.getIntrinsicID());
     return !name.starts_with("__vereda_") && !name.starts_with("pthread_") &&
            !name.starts_with("register_printf_") && !name.contains("setjmp") &&
-           !name.contains("longjmp") &&
-           !is_contained<StringRef>({"signal", "thrd_create", "sigaction", "sigset", "bsd_signal",
-                                     "fork", "vfork", "clone", "makecontext", "swapcontext",
-                                     "setcontext"},
-                                    name) &&
+           !name.contains("longjmp") && !ir::isSignalInstaller(name) &&
+           !is_contained<StringRef>(
+               {"thrd_create", "fork", "vfork", "clone", "makecontext", "swapcontext",
+                "setcontext"},
+               name) &&
            none_of(call.args(), [](const Use &arg) {
              return arg->getType()->isPointerTy() && isa<Function>(getUnderlyingObject(arg));
            });
@@ -1018,9 +1018,14 @@ private:
           unknown();
           continue;
         }
-        if (f->getMetadata("vereda.closed.formatter") && simpleFormat(*call, *f)) {
-          unknown();
-          continue;
+        if (f->getMetadata("vereda.closed.formatter")) {
+          auto [it, fresh] = simpleFormatCache.try_emplace(call);
+          if (fresh)
+            it->second = simpleFormat(*call, *f);
+          if (it->second) {
+            unknown();
+            continue;
+          }
         }
         State inside{overlay(top, state.scalars, uses[f]), registers(*f)};
         for (Argument &formal : f->args())
@@ -1153,6 +1158,7 @@ private:
   // joins are complete before the point is visited.
   DenseMap<const BasicBlock *, unsigned> order;
   SmallPtrSet<const Instruction *, 4> warned;
+  DenseMap<const CallBase *, bool> simpleFormatCache;
   // The calls where a walk stops: every error call, and calls that lead to one.
   // Open: no walk has excluded it yet. Wanted: this walk may, by its guard.
   SmallSetVector<CallBase *, 4> goals, open, wanted, reached;

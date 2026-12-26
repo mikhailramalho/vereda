@@ -351,16 +351,23 @@ void Memory::deferHeapPairs(const Object &o, const State *life) {
   }
   size_t index = ranges->size();
   append(o);
+  bool hasLifetimes = life != nullptr;
   Term dead = life ? life->dead : Term{};
   uint64_t through = life ? life->deadThrough : 0;
   // The memory may be released before the solver consumes this layout.
-  t.deferLayout([ranges, index, dead, through, &t = t] {
+  t.deferLayout([ranges, index, hasLifetimes, dead, through, &t = t] {
     const auto &current = (*ranges)[index];
     for (const auto &old : ArrayRef(*ranges).take_front(index)) {
+      if (current.id && old.id && !hasLifetimes) continue;
       Term guard = t.land(t.land(current.exists, old.exists), t.lor(current.reuse, old.reuse));
       if (t.isFalse(guard)) continue;
-      if (current.id && old.id && old.id <= through)
+      if (current.id && old.id && old.id <= through) {
         guard = t.land(guard, t.lnot(t.select(dead, t.bv(old.id, ObjBits))));
+        if (t.isFalse(guard)) continue;
+      }
+      if (!t.dumpingLayout() &&
+          t.deferSeparation(guard, current.base, current.past, old.base, old.past))
+        continue;
       t.addLayout(t.separationConstraint({guard, current.base, current.past, old.base, old.past}));
     }
   });
@@ -416,10 +423,9 @@ void Memory::place(const Object &o, Term past, const State *lifetimes) {
       if (t.isFalse(both)) continue;
       Term either = other.reused ? t.lor(reused, other.reused) : reused;
       Term guard = t.land(both, either), otherPast = t.add(other.base, other.size);
-      if (reuseStack && t.deferSeparation(guard, b, past, other.base, otherPast))
+      if (t.deferSeparation(guard, b, past, other.base, otherPast))
         continue;
-      Term separate = t.lor(t.ult(past, other.base), t.ult(otherPast, b));
-      t.addLayout(t.implies(guard, separate));
+      t.addLayout(t.separationConstraint({guard, b, past, other.base, otherPast}));
     }
   }
   // Until an observed object is placed, every layout is main's chain.
@@ -5360,16 +5366,17 @@ Term Memory::readTable(const State &st, Term p, Type *ty,
   // Pointers are rebuilt before the join: joining their addresses first leaves
   // a symbolic base subtraction in every load. Integers in pointer slots have
   // no base, and share one decoding per provenance.
+  using RawArms = SmallVector<std::pair<std::optional<uint64_t>, Term>, 4>;
   using Arms = SmallVector<std::pair<Term, Term>, 4>;
-  llvm::MapVector<std::pair<const void *, const void *>, std::pair<Term, Arms>> groups;
-  auto add = [&](Term guard, const State::Cell &e) {
+  llvm::MapVector<std::pair<const void *, const void *>, std::pair<Term, RawArms>> groups;
+  auto add = [&](std::optional<uint64_t> pos, const State::Cell &e) {
     bool whole = pointer && !provenanceTag(t.constant(e.prov)->getZExtValue());
     auto &group = groups[{e.prov.id(), whole ? e.data.id() : nullptr}];
     group.first = e.prov;
-    group.second.emplace_back(guard, e.data);
+    group.second.emplace_back(pos, e.data);
   };
   if (rest.data && !uniform)
-    add(t.boolean(true), rest); // the first arm needs no test
+    add(std::nullopt, rest); // the first arm needs no test
   // The last entry comes first, so the choice tests ascending offsets and ends
   // in the last entry: the same term as a chain of tests of the entries in order.
   for (uint64_t i = dense ? count + 1 : sparse.size(); i-- > 0;) {
@@ -5380,12 +5387,21 @@ Term Memory::readTable(const State &st, Term p, Type *ty,
     if (uniform)
       rest.data = e.data;
     else
-      add(t.eq(off, t.bv(pos, ptrBits)), e);
+      add(pos, e);
   }
   if (uniform)
     return finish({}, rest.data);
-  auto value = [&](std::pair<Term, Arms> &group) {
-    Term bits = dense ? tableValue(t, group.second) : t.choose(group.second);
+  auto condFor = [&](std::optional<uint64_t> pos) {
+    return pos ? t.eq(off, t.bv(*pos, ptrBits)) : t.boolean(true);
+  };
+  auto value = [&](const std::pair<Term, RawArms> &group) {
+    if (group.second.size() == 1)
+      return finish({{}, group.first}, group.second.front().second);
+    Arms built;
+    built.reserve(group.second.size());
+    for (const auto &[pos, data] : group.second)
+      built.emplace_back(condFor(pos), data);
+    Term bits = dense ? tableValue(t, built) : t.choose(built);
     return finish({{}, group.first}, bits);
   };
   if (groups.size() == 1)
@@ -5396,9 +5412,12 @@ Term Memory::readTable(const State &st, Term p, Type *ty,
     })->second);
   Arms arms;
   for (auto &[key, group] : groups) {
-    Term guard = t.boolean(false);
-    for (const auto &arm : group.second)
-      guard = t.lor(guard, arm.first);
+    Term guard = t.boolean(true);
+    if (!arms.empty()) {
+      guard = t.boolean(false);
+      for (const auto &[pos, _] : group.second)
+        guard = t.lor(guard, condFor(pos));
+    }
     arms.emplace_back(guard, value(group));
   }
   return t.choose(arms);

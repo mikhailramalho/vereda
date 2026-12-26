@@ -1203,6 +1203,7 @@ bool negates(const Ref &c, const Ref &x, const Node *nx) const;
   std::vector<std::function<void()>> pendingEmitters;
   std::vector<Separation> pendingSeparations;
   std::vector<size_t> assertedSeparations;
+  bool hasLayoutValidator = false;
   bool eagerSeparations = false;
   bool walkDone = false;
   bool keepQueries = false;

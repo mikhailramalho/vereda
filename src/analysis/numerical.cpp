@@ -12,6 +12,28 @@ ConstantRange negateRange(const ConstantRange &a) {
   return zeroRange(a.getBitWidth()).sub(a);
 }
 
+bool isDefinedBinary(Instruction::BinaryOps op, const ConstantRange &a,
+                     const ConstantRange &b) {
+  if (a.isEmptySet() || b.isEmptySet())
+    return true;
+  unsigned w = a.getBitWidth();
+  switch (op) {
+  case Instruction::UDiv:
+  case Instruction::URem:
+    return !b.contains(APInt(w, 0));
+  case Instruction::SDiv:
+  case Instruction::SRem:
+    return !b.contains(APInt(w, 0)) &&
+           !(a.contains(APInt::getSignedMinValue(w)) && b.contains(APInt::getAllOnes(w)));
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    return b.getUnsignedMax().ult(w);
+  default:
+    return true;
+  }
+}
+
 ConstantRange evalBinary(Instruction::BinaryOps op, const ConstantRange &a,
                          const ConstantRange &b) {
   unsigned w = a.getBitWidth();
@@ -21,27 +43,8 @@ ConstantRange evalBinary(Instruction::BinaryOps op, const ConstantRange &a,
   // signed INT_MIN / -1, and shifts by >= bit width). Over-approximate those
   // cases with the full range so abstract transfer covers every value the
   // walker can produce.
-  switch (op) {
-  case Instruction::UDiv:
-  case Instruction::URem:
-    if (b.contains(APInt(w, 0)))
-      return ConstantRange::getFull(w);
-    break;
-  case Instruction::SDiv:
-  case Instruction::SRem:
-    if (b.contains(APInt(w, 0)) ||
-        (a.contains(APInt::getSignedMinValue(w)) && b.contains(APInt::getAllOnes(w))))
-      return ConstantRange::getFull(w);
-    break;
-  case Instruction::Shl:
-  case Instruction::LShr:
-  case Instruction::AShr:
-    if (b.getUnsignedMax().uge(w))
-      return ConstantRange::getFull(w);
-    break;
-  default:
-    break;
-  }
+  if (!isDefinedBinary(op, a, b))
+    return ConstantRange::getFull(w);
   return a.binaryOp(op, b);
 }
 

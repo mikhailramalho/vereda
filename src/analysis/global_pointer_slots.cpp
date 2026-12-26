@@ -1,4 +1,5 @@
 #include "analysis/global_pointer_slots.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 
 #include <deque>
@@ -38,20 +39,6 @@ using Target = std::pair<const Value *, uint64_t>;
 // GEP. A global ends the traversal and adds no worklist entry.
 constexpr unsigned MaxWork = 256;
 using Offsets = SmallVector<uint64_t, 4>;
-
-// Whether LLVM gives the operation a value for all of these operands.
-bool defined(const BinaryOperator &op, const ConstantRange &a, const ConstantRange &b) {
-  unsigned width = b.getBitWidth();
-  if (op.isShift())
-    return b.getUnsignedMax().ult(width);
-  if (op.isIntDivRem()) {
-    bool overflows = (op.getOpcode() == Instruction::SDiv || op.getOpcode() == Instruction::SRem) &&
-                     b.contains(APInt::getAllOnes(width)) &&
-                     a.contains(APInt::getSignedMinValue(width));
-    return !b.contains(APInt::getZero(width)) && !overflows;
-  }
-  return true;
-}
 
 } // namespace
 
@@ -102,7 +89,7 @@ IndexValues::Possible IndexValues::apply(const Value *v) const {
   } else {
     auto *op = llvm::cast<BinaryOperator>(v);
     const Possible &a = of(operands[0]), &b = of(operands[1]);
-    if (!defined(*op, a.range, b.range))
+    if (!numerical::isDefinedBinary(op->getOpcode(), a.range, b.range))
       return out;
     out.range = a.range.binaryOp(op->getOpcode(), b.range);
     // The remaining pairs add nothing once the whole range is listed.

@@ -196,14 +196,35 @@ Fact widen(const Fact &old, const Fact &now, const Thresholds &marks) {
     l = cut;
   if (up && hi.ult(cut))
     h = cut - 1;
-  if (auto it = marks.find(w); it != marks.end())
-    for (APInt t : it->second) {
-      t = key(t);
-      if (down && t.ule(lo) && t.ugt(l))
-        l = t;
-      if (up && t.uge(hi) && t.ult(h))
-        h = t;
+  if (auto it = marks.find(w); it != marks.end()) {
+    const auto &m = it->second;
+    auto ult = [](const APInt &a, const APInt &b) { return a.ult(b); };
+    auto begin = m.begin(), end = m.end();
+    auto split = sign ? std::lower_bound(begin, end, cut, ult) : end;
+    auto slice = [&](const APInt &bound) {
+      if (!sign)
+        return std::pair{begin, end};
+      return bound.uge(cut) ? std::pair{begin, split} : std::pair{split, end};
+    };
+    if (down) {
+      auto [b, e] = slice(lo);
+      auto pos = std::upper_bound(b, e, key(lo), ult);
+      if (pos != b) {
+        APInt t = key(*(pos - 1));
+        if (t.ugt(l))
+          l = t;
+      }
     }
+    if (up) {
+      auto [b, e] = slice(hi);
+      auto pos = std::lower_bound(b, e, key(hi), ult);
+      if (pos != e) {
+        APInt t = key(*pos);
+        if (t.ult(h))
+          h = t;
+      }
+    }
+  }
   return Fact(ConstantRange::getNonEmpty(key(l), key(h) + 1), both.stride,
               both.residue);
 }
@@ -1124,14 +1145,40 @@ public:
         out.push_back(std::move(c));
       }
     };
+    DenseMap<V, size_t> index;
+    index.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+      index.try_emplace(keys[i], i);
+    struct Entry {
+      size_t i, j;
+      bool plus;
+    };
+    SmallVector<Entry, 16> active;
+    for (const auto &[k, row] : s.pairs) {
+      auto itA = index.find(std::get<0>(k));
+      auto itB = index.find(std::get<1>(k));
+      if (itA == index.end() || itB == index.end())
+        continue;
+      size_t i = std::max(itA->second, itB->second);
+      size_t j = std::min(itA->second, itB->second);
+      if (i == j)
+        continue;
+      V x = keys[i], y = keys[j];
+      if (bits(x) == bits(y) && (carried(x) || carried(y)))
+        active.push_back({i, j, bool(std::get<2>(k))});
+    }
+    llvm::sort(active, [](const Entry &a, const Entry &b) {
+      return std::tie(a.i, a.j, a.plus) < std::tie(b.i, b.j, b.plus);
+    });
+    size_t cursor = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
       V x = keys[i];
       if (carried(x))
         propose(s.get(x), x, nullptr, false);
-      for (V y : ArrayRef(keys).take_front(i))
-        if (bits(x) == bits(y) && (carried(x) || carried(y)))
-          for (bool plus : {false, true})
-            propose(s.pair(x, y, plus), x, y, plus);
+      while (cursor < active.size() && active[cursor].i == i) {
+        const Entry &e = active[cursor++];
+        propose(s.pair(x, keys[e.j], e.plus), x, keys[e.j], e.plus);
+      }
     }
   }
 };

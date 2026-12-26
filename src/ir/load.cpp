@@ -2233,8 +2233,7 @@ static int streamArgument(StringRef name) {
 // snprintf, asprintf, their v-forms and strftime are not here: their models
 // read the format, which checks it at the call already.
 static int formatArgument(StringRef name) {
-  if (!name.consume_front("__isoc99_"))
-    name.consume_front("__isoc23_");
+  name = ir::stripIsocPrefix(name);
   return StringSwitch<int>(name)
       .Cases({"printf", "vprintf", "scanf", "vscanf", "wprintf", "vwprintf", "wscanf",
               "vwscanf"},
@@ -6042,13 +6041,6 @@ static void dropUnusedNondetLocals(ArrayRef<WeakVH> generated) {
   }
 }
 
-static bool isSetjmp(StringRef n) {
-  return n == "setjmp" || n == "_setjmp" || n == "__sigsetjmp" || n == "sigsetjmp";
-}
-static bool isLongjmp(StringRef n) {
-  return n == "longjmp" || n == "_longjmp" || n == "siglongjmp" || n == "__longjmp_chk";
-}
-
 // The models of models/signal.c that may run a handler.
 static bool sendsSignal(StringRef n) {
   return is_contained<StringRef>({"__vereda_raise", "__vereda_kill", "__vereda_kill_forked",
@@ -7878,7 +7870,7 @@ static void modelSignals(Module &m, StringRef entry) {
   // The signals that may have a handler of the program, by number less one. A
   // handler read from memory is a function of the program only if one's address
   // is kept somewhere, not just called or given to a library function.
-  auto isInstaller = [&](const Function &f) { return is_contained(installers, f.getName()); };
+  auto isInstaller = [](const Function &f) { return ir::isSignalInstaller(f.getName()); };
   bool kept = any_of(m, [&](Function &f) {
     return !f.isDeclaration() && any_of(f.uses(), [&](Use &u) {
       auto *c = dyn_cast<CallBase>(u.getUser());
@@ -10024,9 +10016,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       // Formatted input stores values, never destination addresses. A
       // printf %n also keeps its destination private, even though it writes.
       SmallPtrSet<Value *, 8> activeFormats;
-      StringRef plain = name;
-      if (!plain.consume_front("__isoc99_"))
-        plain.consume_front("__isoc23_");
+      StringRef plain = ir::stripIsocPrefix(name);
       bool scanArgs =
           is_contained<StringRef>({"scanf", "fscanf", "sscanf"}, plain);
       bool printArgs =
