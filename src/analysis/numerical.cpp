@@ -74,6 +74,21 @@ ConstantRange evalSelect(const ConstantRange &cond, const ConstantRange &t,
   return joinRange(t, f);
 }
 
+std::optional<ConstantRange>
+evalInteger(const Instruction &i, function_ref<ConstantRange(const Value *)> get) {
+  unsigned w = i.getType()->getIntegerBitWidth();
+  auto integer = [](const Value *v) { return v->getType()->isIntegerTy(); };
+  if (auto *bo = dyn_cast<BinaryOperator>(&i))
+    return evalBinary(bo->getOpcode(), get(bo->getOperand(0)), get(bo->getOperand(1)));
+  if (auto *c = dyn_cast<CastInst>(&i); c && integer(c->getOperand(0)))
+    return evalCast(c->getOpcode(), get(c->getOperand(0)), w);
+  if (auto *cmp = dyn_cast<ICmpInst>(&i); cmp && integer(cmp->getOperand(0)))
+    return evalICmp(cmp->getPredicate(), get(cmp->getOperand(0)), get(cmp->getOperand(1)));
+  if (auto *s = dyn_cast<SelectInst>(&i); s && integer(s->getCondition()))
+    return evalSelect(get(s->getCondition()), get(s->getTrueValue()), get(s->getFalseValue()));
+  return std::nullopt;
+}
+
 std::optional<Instruction::BinaryOps> atomicRMWBinaryOp(AtomicRMWInst::BinOp op) {
   switch (op) {
   case AtomicRMWInst::Add: return Instruction::Add;

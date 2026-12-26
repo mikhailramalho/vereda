@@ -265,6 +265,11 @@ public:
   Ref polynomialCondition(Ref left, Ref right);
   // True only when a modular identity or a known factor proves left == right.
   bool polynomialEquality(Ref guard, Ref left, Ref right);
+  // Prove a transition identity modulo the result width, looking through
+  // arithmetic definitions of PHIs marked opaque for array reconstruction.
+  // On failure optionally return an equivalent condition under guard when
+  // all products of symbolic factors have cancelled.
+  bool transitionEquality(Ref guard, Ref left, Ref right, Ref *residual = nullptr);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }

@@ -12,9 +12,8 @@ int main()
   }
 }
 // Imported from ESBMC regression/esbmc/multi_property_kinduction_exhausted_k_undecided
-// RUN: --k-induction --multi-property --max-k-step 5
-// MODE: FUTURE
-// EXPECT: ^Unable to prove or falsify the program, giving up\.$
-// EXPECT: ^VERIFICATION UNKNOWN$
-// EXPECT: \A(?![\s\S]*VERIFICATION SUCCESSFUL)[\s\S]*\Z
-// Vereda: verdict UNKNOWN
+// Exercise bound exhaustion without the exact periodic summary.
+// RUN: --k-induction --multi-property --max-k-step 5 --no-summarize-array-loops
+// EXPECT: ^VERIFICATION UNKNOWN: no verdict up to bound 5$
+// EXPECT-NOT: VERIFICATION FAILED
+// EXPECT-NOT: VERIFICATION SUCCESSFUL

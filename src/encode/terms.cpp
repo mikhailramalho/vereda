@@ -1919,6 +1919,9 @@ struct Terms::Polynomials {
   // The pointwise array rewrite reconstructs a univariate expression.
   // Guarded comparison proofs may use any number of distinct atoms.
   Ref guard, variable;
+  bool transition = false;
+  llvm::DenseMap<uintptr_t, Ref> *atoms = nullptr;
+  bool symbolic = false;
   llvm::DenseMap<const void *, Polynomial> done;
 
   Polynomials(Terms &t, unsigned w, Ref guard = {}) : t(t), w(w), guard(guard) {}
@@ -2028,7 +2031,7 @@ struct Terms::Polynomials {
       const Node *n = t.node(x);
       std::optional<Node> scale;
       Ref left, right;
-      if (n && (kind == Walk::Product || kind == Walk::Frame ||
+      if (n && (transition || kind == Walk::Product || kind == Walk::Frame ||
                 !t.polynomialVariables.count(x.id()))) {
         if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
           left = n->a;
@@ -2056,7 +2059,16 @@ struct Terms::Polynomials {
               n = &scale.emplace(Op::Mul, left, right);
             }
           }
-        } else if (kind == Walk::Collect && guard && n->op == Op::SExt)
+        } else if (transition && n->op == Op::Extract && !n->y) {
+          // Reduction to the result ring commutes with arithmetic, including
+          // wrapping operations evaluated in a wider ring. Never drop high
+          // slices or cross a wrap below the width being compared.
+          left = n->a;
+        } else if (transition && (n->op == Op::ZExt || n->op == Op::SExt) && n->a.width() >= w)
+          left = n->a;
+        else if (transition && n->op == Op::Concat && n->b.width() >= w)
+          left = n->b;
+        else if (kind == Walk::Collect && guard && n->op == Op::SExt && x.width() == w)
           left = lifted(x);
       }
       if (left && !seen(left)) {
@@ -2101,15 +2113,19 @@ struct Terms::Polynomials {
 
   std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
     auto emit = [&](Ref x, const Node *n, Ref left, Ref right) {
-      if (!x.isBV() || x.width() != w)
+      if (!x.isBV() || (transition ? x.width() < w : x.width() != w))
         return false;
       if (const APInt *c = t.constant(x)) {
-        accumulate(done[x.id()], {}, *c);
+        accumulate(done[x.id()], {}, c->trunc(w));
       } else if (right) {
         const auto &p = done.find(left.id())->second;
         const auto &q = done.find(right.id())->second;
         auto r = combine(p, q, n->op == Op::Ite ? Op::Sub : n->op);
+        if (atoms && n->op == Op::Mul && !t.constant(left) && !t.constant(right))
+          symbolic = true;
         if (r && n->op == Op::Ite) {
+          if (atoms)
+            atoms->try_emplace(uintptr_t(n->a.id()), n->a);
           // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
           indicators.insert(uintptr_t(n->a.id()));
           Polynomial c{{{uintptr_t(n->a.id())}, APInt(w, 1)}};
@@ -2127,6 +2143,8 @@ struct Terms::Polynomials {
         if (!guard && variable && variable != x)
           return false;
         variable = x;
+        if (atoms)
+          atoms->try_emplace(uintptr_t(x.id()), x);
         done[x.id()].emplace(Monomial{uintptr_t(x.id())}, APInt(w, 1));
       }
       return true;
@@ -2213,6 +2231,50 @@ struct Terms::Polynomials {
     return same || opposite;
   }
 };
+
+bool Terms::transitionEquality(Ref guard, Ref left, Ref right, Ref *residual) {
+  if (residual)
+    *residual = {};
+  if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return false;
+  if (left == right)
+    return true;
+  auto eq = Polynomials::equation(*this, left, right);
+  Polynomials polys(*this, eq.bits, guard);
+  polys.transition = true;
+  llvm::DenseMap<uintptr_t, Ref> atoms;
+  if (residual)
+    polys.atoms = &atoms;
+  auto goal = polys.collect(eq.left, eq.right, Op::Sub);
+  if (!goal || goal->empty())
+    return bool(goal);
+  if (!residual || !polys.symbolic)
+    return false;
+
+  // The step may add a stride spelled differently from the coefficient
+  // in the closed form. Keep the residual equality, without making the
+  // solver rediscover cancellation of the common visit-index products.
+  // A Boolean indicator selects a term or zero, never a second BV factor.
+  Ref zero = bv(0, eq.bits), sum = zero;
+  for (const auto &[m, coefficient] : *goal) {
+    Ref factor, condition = boolean(true);
+    for (uintptr_t id : m) {
+      Ref x = atoms.lookup(id);
+      if (polys.indicators.contains(id))
+        condition = land(condition, x);
+      else if (factor)
+        return false;
+      else
+        factor = x;
+    }
+    Ref term = bv(coefficient);
+    if (factor)
+      term = mul(term, extract(factor, eq.bits - 1, 0));
+    sum = add(sum, ite(condition, term, zero));
+  }
+  *residual = this->eq(sum, zero);
+  return false;
+}
 
 bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
   if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())

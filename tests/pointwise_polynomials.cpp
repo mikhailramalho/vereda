@@ -20,6 +20,21 @@ int main() {
     Term shifted = t.sub(x, k(1));
     assert(t.mul(shifted, shifted) != expanded);
     assert(t.pointwisePolynomial(t.mul(shifted, shifted)) == expanded);
+    // A PHI is opaque for pointwise reconstruction but its definition
+    // remains an exact identity when proving a loop transition.
+    t.polynomialVariable(shifted);
+    auto agrees = [&](Term a, Term b) { return t.transitionEquality(t.boolean(true), a, b); };
+    assert(agrees(t.mul(shifted, shifted), expanded));
+    assert(agrees(t.add(shifted, shifted), t.sub(t.add(x, x), k(2))));
+    assert(!agrees(t.add(shifted, shifted), t.sub(t.add(x, x), k(1))));
+    // Extracting low bits commutes with multiplication regardless of wrap.
+    Term wide = t.zext(x, 1);
+    Term previous = t.sub(wide, t.bv(1, w + 1));
+    Term product = t.mul(previous, previous);
+    assert(agrees(t.extract(product, w - 1, 0), expanded));
+    assert(!agrees(t.extract(product, w, 1), expanded));
+    // At x == 0 the subtraction below wraps before the zero extension.
+    assert(!agrees(t.zext(shifted, 1), previous));
     // Full-width inputs include negative values and wrapping coefficients.
     for (uint64_t a : {0ull, 1ull, 2ull, 7ull, ~0ull}) {
       Term left = t.add(x, k(a)), right = t.sub(x, k(a));
@@ -51,6 +66,24 @@ int main() {
     auto raw = s.mkBVMul(s.mkBVAdd(t.solverTerm(x), t.solverTerm(k(1))), t.solverTerm(y));
     assert(s.checkSatAssuming({s.mkNot(s.mkEqual(t.solverTerm(mixed), raw))}) ==
            camada::CheckResult::UNSAT);
+  }
+  // A common symbolic product can cancel without proving the entire step.
+  // The residual must still enforce the selected stride, including on wrap.
+  {
+    Term n = t.symbol("stride", s.mkBVSort(8)), i = t.symbol("visit", s.mkBVSort(8));
+    Term flag = t.symbol("choose", s.mkBoolSort()), one = t.bv(1, 8);
+    Term stride = t.ite(flag, n, one);
+    Term actual = t.add(t.mul(i, stride), n), expected = t.mul(t.add(i, one), stride);
+    Term residual;
+    assert(!t.transitionEquality(t.boolean(true), actual, expected, &residual));
+    assert(residual);
+    auto full = s.mkEqual(t.solverTerm(actual), t.solverTerm(expected));
+    auto differs = s.mkNot(s.mkEqual(t.solverTerm(residual), full));
+    assert(s.checkSatAssuming({differs}) == camada::CheckResult::UNSAT);
+    assert(s.checkSatAssuming({s.mkNot(t.solverTerm(residual))}) == camada::CheckResult::SAT);
+    assert(s.checkSatAssuming({t.solverTerm(residual)}) == camada::CheckResult::SAT);
+    assert(!t.transitionEquality(t.boolean(true), actual, n, &residual));
+    assert(!residual);
   }
   // Both the chosen frame and the absence of truncation matter.
   {
