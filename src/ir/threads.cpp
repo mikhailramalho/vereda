@@ -195,8 +195,8 @@ bool eraseTotalSynchronization(Function &f, bool conditionsOnly) {
         return false;
       Value *v = c->getArgOperand(0);
       if (mutex) {
-        auto *g = dyn_cast<GlobalVariable>(v->stripPointerCasts());
-        if (conditionsOnly || !g || !defaultMutex(*g)) return false;
+        auto *g = defaultMutexGlobal(v);
+        if (conditionsOnly || !g) return false;
         add(g, Free);
       } else if (attr) {
         // Only default attributes with no observed implementation status.

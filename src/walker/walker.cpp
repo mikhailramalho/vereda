@@ -1154,10 +1154,10 @@ public:
       uint64_t bytes = heapSyncExtent(c, p);
       for (const auto &g : c.getModule()->globals()) {
         Term base = mem.globalIfAny(&g);
-        if (base && mem.object(base) == mem.object(p) && g.hasInitializer() &&
-            !g.isConstant() && !g.isThreadLocal() && !g.isExternallyInitialized() &&
+        if (base && mem.object(base) == mem.object(p) && ir::stableSyncStorage(g) &&
             (!ir::namedSyncType(g.getValueType(), family) || ir::c11SyncType(g.getValueType())))
-          bytes = syncExtent(g.getValueType(), offset->getZExtValue(), family);
+          if (auto *ty = ir::syncSubobject(mem.layout(), g.getValueType(), offset->getZExtValue(), family))
+            bytes = mem.layout().getTypeAllocSize(ty).getFixedValue();
       }
       for (auto [address, size] : stackConditions)
         if (address == p) bytes = size;
@@ -1329,26 +1329,6 @@ public:
   }
 
 
-  // Resolve just the selected subobject, even for a large array. A byte
-  // offset into padding or the middle of a mutex cannot name a lock.
-  uint64_t syncExtent(Type *ty, uint64_t offset, StringRef family) {
-    const auto &layout = mem.layout();
-    while (offset < layout.getTypeAllocSize(ty).getFixedValue()) {
-      if (ir::namedSyncType(ty, family))
-        return offset ? 0 : layout.getTypeAllocSize(ty).getFixedValue();
-      if (auto *array = dyn_cast<ArrayType>(ty)) {
-        ty = array->getElementType();
-        offset %= layout.getTypeAllocSize(ty).getFixedValue();
-      } else if (auto *record = dyn_cast<StructType>(ty); record && !record->isPacked()) {
-        const auto *fields = layout.getStructLayout(record);
-        unsigned i = fields->getElementContainingOffset(offset);
-        offset -= fields->getElementOffset(i);
-        ty = record->getElementType(i);
-      } else break;
-    }
-    return 0;
-  }
-
   // A checked allocation may still be an ite between null and the
   // allocation. Require proof of the exact address now or in the SC audit.
   Term heapSyncPointer(Term p, Term guard, bool published) {
@@ -1489,12 +1469,12 @@ public:
     for (const GlobalVariable &g : c.getModule()->globals()) {
       Term base = mem.globalIfAny(&g);
       if (!base || mem.object(base) != mem.object(p)) continue;
-      if (base == p && ir::defaultMutex(g)) {
-        global = &g;
-      } else if (!field && g.hasInitializer() && !g.isConstant() &&
-                 !g.isThreadLocal() && !g.isExternallyInitialized() && !ir::globalMutex(g)) {
-        if (uint64_t bytes = syncExtent(g.getValueType(), offset->getZExtValue(), "pthread_mutex_t")) {
-          mutexRanges.emplace_back(p, bytes);
+      if (auto mutex = ir::resolveGlobalMutex(g, offset->getZExtValue())) {
+        if (base == p && mutex->isDefault()) {
+          global = &g;
+        } else if (!field && (!mutex->whole || mutex->c11)) {
+          // C11 objects, like fields, need explicit initialization.
+          mutexRanges.emplace_back(p, mutex->bytes);
           field = true;
         }
       }

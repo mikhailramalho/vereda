@@ -240,9 +240,7 @@ class Proof {
   // Mutexes that some thread may unlock without owning exclude nobody.
   std::set<Lock> distrusted;
   std::set<Lock> mutexes;
-  std::set<Lock> c11Locks;
-  std::map<Lock, uint64_t> lockWidths;
-  std::map<Lock, uint64_t> lockAlignments;
+  std::map<Lock, ir::GlobalMutex> lockStorage;
   using ThreadKey = std::tuple<const Thread *, CallInst *, Instruction *>;
   std::map<ThreadKey, std::unique_ptr<Thread>> threads;
   // Workers' own creations need the position of each worker access.
@@ -561,47 +559,14 @@ class Proof {
     if (!target)
       return std::nullopt;
     auto *g = dyn_cast<GlobalVariable>(target->first);
-    if (!g || !g->hasInitializer() || !g->getInitializer()->isNullValue() ||
-        g->isConstant() || g->isThreadLocal() || g->isExternallyInitialized())
-      return std::nullopt;
-    auto found = [&](Type *type) -> std::optional<Lock> {
-      Lock lock{g, target->second};
-      lockWidths[lock] = dl.getTypeAllocSize(type).getFixedValue();
-      lockAlignments[lock] = dl.getABITypeAlign(type).value();
-      return lock;
-    };
-    if (!target->second && ir::defaultMutex(*g))
-      return found(g->getValueType());
-    Type *ty = g->getValueType();
-    uint64_t off = target->second;
-    while (true) {
-      if (auto *st = dyn_cast<StructType>(ty)) {
-        if (ir::namedSyncType(st, "pthread_mutex_t")) {
-          if (off)
-            return std::nullopt;
-          auto lock = found(st);
-          if (ir::c11SyncType(st))
-            c11Locks.insert(*lock);
-          return lock;
-        }
-        if (st->isOpaque() || st->isPacked())
-          return std::nullopt;
-        auto *layout = dl.getStructLayout(st);
-        if (off >= layout->getSizeInBytes())
-          return std::nullopt;
-        unsigned i = layout->getElementContainingOffset(off);
-        off -= layout->getElementOffset(i);
-        ty = st->getElementType(i);
-      } else if (auto *arr = dyn_cast<ArrayType>(ty)) {
-        uint64_t size = dl.getTypeAllocSize(arr->getElementType()).getFixedValue();
-        if (!size || off / size >= arr->getNumElements())
-          return std::nullopt;
-        off %= size;
-        ty = arr->getElementType();
-      } else {
-        return std::nullopt;
-      }
+    if (!g) return std::nullopt;
+    Lock lock{g, target->second};
+    if (!lockStorage.contains(lock)) {
+      auto storage = ir::resolveGlobalMutex(*g, target->second);
+      if (!storage || !storage->zero) return std::nullopt;
+      lockStorage.emplace(lock, *storage);
     }
+    return lock;
   }
 
   bool call(Function &f, const Thread *spawn, Instruction *outer, Protection &state) {
@@ -715,8 +680,8 @@ class Proof {
       if (op == ir::SyncOp::ModelMutexInit) {
         auto *size = dyn_cast<ConstantInt>(c.getArgOperand(2));
         auto *align = dyn_cast<ConstantInt>(c.getArgOperand(3));
-        if (!size || !align || size->getValue() != lockWidths.at(*g) ||
-            align->getValue() != lockAlignments.at(*g))
+        if (!size || !align || size->getValue() != lockStorage.at(*g).bytes ||
+            align->getValue() != lockStorage.at(*g).alignment)
           return false;
       }
       if (recording)
@@ -1053,7 +1018,7 @@ public:
     // Zero bytes are no C11 mutex: main must have initialised it by a call of
     // its own on every way to the first spawn.
     for (Lock m : mutexes)
-      if (c11Locks.contains(m))
+      if (lockStorage.at(m).c11)
         for (auto &[key, thread] : threads)
           if (!thread->parent && none_of(mutexInits, [&](const auto &init) {
                 return init.first == m && isMutexInit(*init.second) &&
@@ -1091,7 +1056,7 @@ public:
       if (auto *g = dyn_cast<GlobalVariable>(obj))
         for (auto m = mutexes.lower_bound({g, 0}); m != mutexes.end() && m->first == g; ++m)
           for (const Access &a : list)
-            if (!disjoint(m->second, m->second + lockWidths.at(*m), 0, a))
+            if (!disjoint(m->second, m->second + lockStorage.at(*m).bytes, 0, a))
               return false;
       for (auto m = unknownMutexes.lower_bound({obj, 0, 0, 0});
            m != unknownMutexes.end() && m->object == obj; ++m)
