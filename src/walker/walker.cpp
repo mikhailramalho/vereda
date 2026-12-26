@@ -10231,11 +10231,11 @@ private:
   // that records the checks. No particular callee denotes a failure here.
   bool proveVisits(FunctionInfo &fi, Loop *l, ArrayRef<Arrival> entries,
                    const memory::State &st, Term guard, Term k, Term lower, Term trips,
-                   Term &body, function_ref<Term(Value *, Term)> at,
+                   Term &body, function_ref<Term(Value *, Term, Term)> at,
                    bool periodic, bool &complete) {
-    auto values = [&](Term index, SmallVectorImpl<Term> &out) {
+    auto values = [&](Term index, SmallVectorImpl<Term> &out, Term previous = {}) {
       for (PHINode &phi : l->getHeader()->phis()) {
-        Term v = at(&phi, index);
+        Term v = at(&phi, index, previous);
         if (!v)
           return false;
         out.push_back(v);
@@ -10262,7 +10262,9 @@ private:
         (periodic && (!values(trips, end) || !equalState(guard, end, initial))) ||
         !all_of(entries, [&](const Arrival &a) { return equalState(a.guard, a.phiValues, initial); }))
       return false;
-    if (!values(t.add(k, t.bv(1, k.width())), next))
+    // The probe below requires k < trips. In particular the successor
+    // cannot wrap in the visit index, even when a PHI wraps.
+    if (!values(t.add(k, t.bv(1, k.width())), next, k))
       return false;
     auto probe = [&](Term index, Visit &visit) {
       Term inside = t.land(t.ule(lower, index), t.ult(index, trips));
@@ -11735,13 +11737,13 @@ private:
       partial = enc.fresh(sum.bounded->getType(), "bounded.partial");
       folded = enc.fresh(sum.bounded->getType(), "bounded.exit");
     }
-    auto at = [&](Value *v, const Term &n) {
+    auto at = [&](Value *v, const Term &n, Term previous = {}) {
       if (const SCEV *final = sum.finalValues.lookup(v))
         return evaluate(frame, fi, final, l, {});
       if ((fold && v == sum.fold) || (bounded && v == sum.bounded))
         return n == trips ? folded : partial ? partial : t.bv(0, folded.width());
       const SCEV *e = loops.evolution(l, v);
-      return e ? evaluate(frame, fi, e, l, n) : Term();
+      return e ? evaluate(frame, fi, e, l, n, nullptr, previous) : Term();
     };
     for (PHINode &phi : header->phis()) {
       if (walk && !domain)
@@ -13419,7 +13421,8 @@ private:
   // reached, or null for a form not handled here, a value of another loop
   // that is not one of l's inputs, or an AddRec of l when k is null.
   Term evaluate(const Frame &frame, FunctionInfo &fi, const SCEV *root, const Loop *l,
-                const Term &k, const DenseMap<const Loop *, Term> *indices = nullptr) {
+                const Term &k, const DenseMap<const Loop *, Term> *indices = nullptr,
+                Term previous = {}) {
     ScalarEvolution &se = fi.loops->scev();
     unsigned ptrBits = mem.pointerBits();
     DenseMap<const SCEV *, Term> memo;
@@ -13526,12 +13529,20 @@ private:
         if (pointer)
           res = mem.advance(start, t.mul(enc.resize(step, ptrBits, true), enc.resize(n, ptrBits, false)));
         else {
-          res = t.add(start, t.mul(step, enc.resize(n, w, false)));
+          // For a certified successor evaluate in the same binomial basis
+          // as the preceding visit. Pascal's identity C(n+1,j) = C(n,j) +
+          // C(n,j-1) lets shared products cancel before bit-blasting.
+          bool successor = previous && ar->getLoop() == l;
+          if (successor)
+            n = previous;
+          Term index = enc.resize(n, w, false);
           // Operand j weighs C(n,j), as in ScalarEvolution's
           // BinomialCoefficient: the product n(n-1)...(n-j+1) needs one more
           // bit of n than its result for each factor 2 of j!; shift those
           // out, then multiply by the inverse of j!'s odd part mod 2^w.
-          for (unsigned j = 2; j < ops.size(); ++j) {
+          auto weighted = [&](unsigned j, Term coefficient) {
+            if (!j) return coefficient;
+            if (j == 1) return t.mul(coefficient, index);
             APInt odd(w, 1);
             unsigned twos = 0;
             for (unsigned f = 2; f <= j; ++f) {
@@ -13541,10 +13552,9 @@ private:
             // Cancel exact powers of two before widening. The falling
             // product is divisible by j!, so either representative of
             // the signed coefficient gives the same result modulo 2^w.
-            Term coefficient = ops[j];
             if (const APInt *c = t.constant(coefficient)) {
               if (c->isZero())
-                continue;
+                return coefficient;
               unsigned cancel = std::min(twos, c->countr_zero());
               coefficient = t.bv(c->ashr(cancel));
               twos -= cancel;
@@ -13553,7 +13563,13 @@ private:
             for (unsigned f = 1; f < j; ++f)
               product = t.mul(product, t.sub(wide, t.bv(f, w + twos)));
             Term choose = t.extract(product, w + twos - 1, twos);
-            res = t.add(res, t.mul(coefficient, t.mul(choose, t.bv(odd.multiplicativeInverse()))));
+            return t.mul(coefficient, t.mul(choose, t.bv(odd.multiplicativeInverse())));
+          };
+          res = start;
+          for (unsigned j = 1; j < ops.size(); ++j) {
+            res = t.add(res, weighted(j, ops[j]));
+            if (successor)
+              res = t.add(res, weighted(j - 1, ops[j]));
           }
         }
         break;
