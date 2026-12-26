@@ -4,6 +4,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <camada/camadafeatures.h>
@@ -20,8 +21,10 @@ using namespace llvm;
 namespace vereda::solver {
 
 static thread_local ProofRound *activeRound = nullptr;
+static std::atomic<uint64_t> nextProofRoundGen{1};
 
-ProofRound::ProofRound(bool enabled) : previous(activeRound) {
+ProofRound::ProofRound(bool enabled)
+    : previous(activeRound), gen(nextProofRoundGen.fetch_add(1, std::memory_order_relaxed)) {
   activeRound = enabled ? this : nullptr;
 }
 
@@ -51,7 +54,7 @@ void ProofRound::discard() {
   decltype(prefixes){}.swap(prefixes);
   decltype(proved){}.swap(proved);
   nextPrefix = 1;
-  ++gen;
+  gen = nextProofRoundGen.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ProofRound::remember(uint64_t prefixId, std::string suffix) {
@@ -323,6 +326,7 @@ struct Bitwuzla : camada::BitwuzlaSolver {
       uint64_t nextId = prefixIds.size();
       auto tail = ArrayRef<camada::SMTExprRef>(roots).drop_front(cachedRootsSize);
       if (!serializeTerms(tail, prefixBody, nullptr, prefixIds, nextId)) {
+        clearPrefixCache();
         prefixInvalid = true;
         return {0, {}};
       }
@@ -552,6 +556,7 @@ static camada::CheckResult checkJoined(encode::Terms &t, const encode::Term &cla
         try {
           std::tie(prefixId, suffix) = step->canonical(*activeRound, query);
         } catch (const std::bad_alloc &) {
+          step->clearPrefixCache();
           activeRound->discard();
         }
         if (prefixId && activeRound->lookup(prefixId, suffix))

@@ -19,7 +19,7 @@ class ProofRound {
   std::unordered_map<std::string, uint64_t> prefixes;
   std::unordered_map<uint64_t, std::unordered_set<std::string>> proved;
   uint64_t nextPrefix = 1;
-  uint64_t gen = 1;
+  uint64_t gen = 0;
   size_t reused = 0;
 public:
   explicit ProofRound(bool enabled);
