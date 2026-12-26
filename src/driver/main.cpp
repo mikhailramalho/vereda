@@ -4085,6 +4085,9 @@ static int run(int argc, char **argv) {
   // redundant and then fail its own check, so nothing here is given up.
   std::vector<vereda::analysis::Candidate> projections;
   std::optional<StepInputs> projectionSample;
+  // What the other producers proposed, for the branch facts to keep on a side.
+  std::vector<vereda::analysis::Candidate> proposed;
+  bool learnedBranches = false;
   // Take the projections that the blocked step's current claims and the
   // queued ones neither imply nor make useless on the sampled step model.
   auto takeProjections = [&](std::vector<vereda::analysis::Candidate> queued) {
@@ -4427,7 +4430,7 @@ static int run(int argc, char **argv) {
                                  &usedInner, linearOnly,
                                  (!baseHasAdvanced && hasPacked) ||
                                      (additionalHypotheses && stepHeaders.size() > 1),
-                                 !additionalRecurrences && depth == 1 ? &samples[j] : nullptr,
+                                 !learnedBranches && depth == 1 ? &samples[j] : nullptr,
                                  /*witnessReplay=*/false, advanceBase, hints,
                                  std::exchange(yieldAt, 0),
                                  !resume && path.empty() && !workers.step() && !deferredBound &&
@@ -4623,8 +4626,7 @@ static int run(int argc, char **argv) {
         extra.insert(extra.end(), taken.begin(), taken.end());
         info() << "Octagon analysis time: " << octagonTime.elapsed() << "\n";
         llvm::erase_if(extra, atRetired);
-        // What the other producers propose, for the branch facts to keep on a side.
-        auto proposed = extra;
+        proposed = extra;
         // A proposal already false at a concrete base visit cannot be an
         // invariant. Retire it before adding any step hypotheses or checks.
         // This is a counterexample, not a scalar-range assumption. The lazy
@@ -4704,50 +4706,6 @@ static int run(int argc, char **argv) {
           if (extra.size() != count)
             info() << "Loop invariant candidate " << extra.back().describe(candidateSlots) << "\n";
         }
-        if (depth == 1 && stepSettled[blockedStep] &&
-            solvedDepth[blockedStep] == depth && samples[blockedStep] &&
-            retainedSteps[blockedStep]) {
-          llvm::append_range(proposed, stepCandidates[blockedStep].list);
-          info() << "Learning branch facts\n";
-          vereda::util::Stopwatch branchTime;
-          std::vector<std::unique_ptr<BMCState>> others;
-          auto stepOf = [&](const BasicBlock *header) -> BMCState * {
-            auto &blocked = retainedSteps[blockedStep];
-            if (blocked->transition.goals.contains(header))
-              return blocked.get();
-            // A loop before the blocked one, whose own step may not have run
-            // yet. Only its transition is of use here.
-            for (size_t j = 0; j < stepHeaders.size(); ++j)
-              if (stepHeaders[j] == header && calls.firstPath(*header).empty()) {
-                auto assumed = stepCandidates[j];
-                assumed.checks.clear();
-                std::optional<StepInputs> unused;
-                bool unavailable = false;
-                if (auto held = inductiveStep(*fn, moduleCache, depth, others.emplace_back(),
-                                              unavailable, assumed, {}, header, j, 0, nullptr, false,
-                                              false, &unused);
-                    !held)
-                  consumeError(held.takeError());
-                return others.back().get();
-              }
-            return nullptr;
-          };
-          auto branches = learnBranchFacts(moduleCache, *samples[blockedStep],
-                                           *retainedSteps[blockedStep], proposed, stepOf);
-          llvm::erase_if(branches, atRetired);
-          info() << "Branch fact learning time: " << branchTime.elapsed() << " ("
-                 << branches.size() << " proposed)\n";
-          for (auto &c : branches) {
-            auto same = [&](const auto &known) {
-              return known == c || vereda::analysis::sameAffineEquality(known, c);
-            };
-            if (llvm::any_of(extra, same) || llvm::any_of(stepCandidates[blockedStep].list, same))
-              continue;
-            info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
-            extra.push_back(std::move(c));
-          }
-        }
-        samples.clear();
         proposeToSteps(extra);
       }
       // The claims that hid a projection may have failed since.
@@ -4757,6 +4715,52 @@ static int run(int argc, char **argv) {
         for (const auto &c : released)
           info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
         proposeToSteps(released);
+      }
+      if (!retry && !learnedBranches && depth == 1 && stepBlocked() && stepSettled[blockedStep] &&
+          solvedDepth[blockedStep] == depth && samples[blockedStep] &&
+          retainedSteps[blockedStep]) {
+        learnedBranches = true;
+        std::vector<vereda::analysis::Candidate> added;
+        llvm::append_range(proposed, stepCandidates[blockedStep].list);
+        info() << "Learning branch facts\n";
+        vereda::util::Stopwatch branchTime;
+        std::vector<std::unique_ptr<BMCState>> others;
+        auto stepOf = [&](const BasicBlock *header) -> BMCState * {
+          auto &blocked = retainedSteps[blockedStep];
+          if (blocked->transition.goals.contains(header))
+            return blocked.get();
+          // A loop before the blocked one, whose own step may not have run
+          // yet. Only its transition is of use here.
+          for (size_t j = 0; j < stepHeaders.size(); ++j)
+            if (stepHeaders[j] == header && calls.firstPath(*header).empty()) {
+              auto assumed = stepCandidates[j];
+              assumed.checks.clear();
+              std::optional<StepInputs> unused;
+              bool unavailable = false;
+              if (auto held = inductiveStep(*fn, moduleCache, depth, others.emplace_back(),
+                                            unavailable, assumed, {}, header, j, 0, nullptr, false,
+                                            false, &unused);
+                  !held)
+                consumeError(held.takeError());
+              return others.back().get();
+            }
+          return nullptr;
+        };
+        auto branches = learnBranchFacts(moduleCache, *samples[blockedStep],
+                                         *retainedSteps[blockedStep], proposed, stepOf);
+        llvm::erase_if(branches, atRetired);
+        info() << "Branch fact learning time: " << branchTime.elapsed() << " ("
+               << branches.size() << " proposed)\n";
+        for (auto &c : branches) {
+          auto same = [&](const auto &known) {
+            return known == c || vereda::analysis::sameAffineEquality(known, c);
+          };
+          if (llvm::any_of(stepCandidates[blockedStep].list, same))
+            continue;
+          info() << "Loop invariant candidate " << c.describe(candidateSlots) << "\n";
+          added.push_back(std::move(c));
+        }
+        proposeToSteps(added);
       }
     } while (retry);
     if (stepsHold) {

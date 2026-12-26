@@ -5,7 +5,6 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Operator.h>
-#include <llvm/IR/PatternMatch.h>
 
 using namespace llvm;
 
@@ -48,26 +47,14 @@ BranchFacts::BranchFacts(const BasicBlock &header) : header(&header) {
     Value *a = copy(cmp->getOperand(0)), *b = copy(cmp->getOperand(1));
     if (!a || !b)
       continue;
-    auto order = [&](Value *a, Value *b) {
-      for (bool sign : {false, true}) {
-        if (!cmp->isEquality() && cmp->isSigned() != sign)
-          continue;
-        for (auto p : {ICmpInst::ICMP_ULT, ICmpInst::ICMP_UGT, ICmpInst::ICMP_ULE, ICmpInst::ICMP_UGE})
-          add(sign ? ICmpInst::getSignedPredicate(p) : p, a, b);
-      }
-    };
     add(ICmpInst::ICMP_EQ, a, b);
     add(ICmpInst::ICMP_NE, a, b);
-    order(a, b);
-    // The updated value tested in the body, x + 1 > y, also suggests an
-    // order between the values the header has.
-    auto base = [](Value *v) {
-      using namespace PatternMatch;
-      while (match(v, m_Add(m_Value(v), m_ConstantInt())))
-        ;
-      return v;
-    };
-    order(base(a), base(b));
+    for (bool sign : {false, true}) {
+      if (!cmp->isEquality() && cmp->isSigned() != sign)
+        continue;
+      for (auto p : {ICmpInst::ICMP_ULT, ICmpInst::ICMP_UGT, ICmpInst::ICMP_ULE, ICmpInst::ICMP_UGE})
+        add(sign ? ICmpInst::getSignedPredicate(p) : p, a, b);
+    }
   }
   for (Value *test : tests)
     facts.push_back({test});
