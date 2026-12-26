@@ -17,23 +17,35 @@ inline bool stripRecordPrefix(llvm::StringRef &name) {
   return name.consume_front("union.") || name.consume_front("struct.");
 }
 
-// An LLVM struct named for a C library type, as clang names a struct or union.
-inline bool namedSyncType(const llvm::Type *ty, llvm::StringRef name) {
+// llvm-link disambiguates colliding record names with a decimal suffix.
+// Strip only complete suffixes. An unrelated record sharing the base
+// spelling is not a library synchronization object.
+inline llvm::StringRef syncRecordName(const llvm::Type *ty) {
   auto *type = llvm::dyn_cast_if_present<llvm::StructType>(ty);
   if (!type || !type->hasName())
-    return false;
-  llvm::StringRef own = type->getName(), c11 = c11SyncName(name);
-  return stripRecordPrefix(own) && (own == name || (!c11.empty() && own == c11));
+    return {};
+  auto own = type->getName();
+  if (!stripRecordPrefix(own))
+    return {};
+  while (own.contains('.')) {
+    auto [base, suffix] = own.rsplit('.');
+    if (suffix.empty() || suffix.find_first_not_of("0123456789") != llvm::StringRef::npos)
+      return {};
+    own = base;
+  }
+  return own;
+}
+
+inline bool namedSyncType(const llvm::Type *ty, llvm::StringRef name) {
+  auto own = syncRecordName(ty);
+  return !own.empty() && (own == name || own == c11SyncName(name));
 }
 
 // C11 has no static initializer for these: zero bytes are no valid object, and
 // a use needs mtx_init or cnd_init first.
 inline bool c11SyncType(const llvm::Type *ty) {
-  auto *type = llvm::dyn_cast_if_present<llvm::StructType>(ty);
-  if (!type || !type->hasName())
-    return false;
-  llvm::StringRef own = type->getName();
-  return stripRecordPrefix(own) && (own == "mtx_t" || own == "cnd_t");
+  auto own = syncRecordName(ty);
+  return own == "mtx_t" || own == "cnd_t";
 }
 
 // Whether the program called mtx_* or cnd_*, whose objects may be anywhere.

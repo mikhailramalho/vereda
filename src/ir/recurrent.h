@@ -12,6 +12,10 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/IntrinsicInst.h>
 
+namespace llvm {
+class DominatorTree;
+}
+
 namespace vereda::ir {
 // Why and where the last recurrent-state audit refused, for its diagnostic.
 struct RecurrentRefusal {
@@ -253,6 +257,24 @@ struct RecurrentRange {
 };
 using RecurrentMemory =
     llvm::DenseMap<const llvm::Instruction *, llvm::SmallVector<RecurrentRange, 2>>;
+
+// Input-only checks shared with IR preparation.
+bool recurrentLocal(llvm::AllocaInst &a, const llvm::DominatorTree &dt, bool places);
+bool canCheckOverflow(const llvm::Instruction &i);
+
+struct RecurrentAudit {
+  bool checkedArithmetic = false;
+  bool places = false;
+  bool induction = false;
+  bool unreachCall = false;
+  bool multiProperty = false;
+  // The input search can restrict a path at the first refusal.
+  const llvm::Instruction *site = nullptr;
+  const llvm::CallInst *nestedAllocation = nullptr;
+};
+
+bool auditRecurrentProgram(llvm::Function &f, llvm::DenseMap<llvm::Function *, bool> &audited,
+                           bool prepared, RecurrentAudit &audit);
 
 // Both the original input and the prepared program must have a complete
 // access plan. Callers have already ruled out recursion and unknown effects.

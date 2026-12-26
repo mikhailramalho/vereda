@@ -583,9 +583,9 @@
   },
   {
     "name": "recurrent-pointer",
-    "file": "src/walker/walker.cpp",
-    "anchor": "if (opts.induction && inst.getType()->isPointerTy() &&",
-    "replacement": "if (false && inst.getType()->isPointerTy() &&",
+    "file": "src/ir/recurrent.cpp",
+    "anchor": "if (prepared && audit.induction && inst.getType()->isPointerTy() &&",
+    "replacement": "if (prepared && false && inst.getType()->isPointerTy() &&",
     "test": "tests/vereda/kinduction_guard_simple_pointer_false.c"
   },
   {

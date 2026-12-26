@@ -251,7 +251,8 @@ struct Proof {
   explicit Proof(bool r = false) : race(r) {}
 
   static bool wholeMutex(const GlobalVariable &g) {
-    return ir::defaultMutex(g) || ir::c11SyncType(g.getValueType());
+    return ir::defaultMutex(g) ||
+           (ir::usesC11Sync(*g.getParent()) && ir::c11SyncType(g.getValueType()));
   }
   std::map<Control, Assertion> invariant;
   std::deque<decltype(invariant)::iterator> pending;

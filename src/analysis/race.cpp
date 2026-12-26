@@ -10,6 +10,7 @@
 #include "ir/mutex.h"
 
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/SmallBitVector.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
@@ -34,9 +35,38 @@ constexpr uint64_t WholeObjectEnd = std::numeric_limits<uint64_t>::max();
 using Lock = std::pair<const GlobalVariable *, uint64_t>;
 
 struct Protection {
-  std::set<Lock> locks;
+  SmallBitVector locks;
   unsigned depth = 0;
-  auto operator<=>(const Protection &) const = default;
+  bool holds(unsigned id) const { return id < locks.size() && locks.test(id); }
+  bool acquire(unsigned id) {
+    if (holds(id))
+      return false;
+    if (id >= locks.size())
+      locks.resize(id + 1);
+    locks.set(id);
+    return true;
+  }
+  void trim() { locks.resize(locks.find_last() + 1); }
+  bool release(unsigned id) {
+    if (!holds(id))
+      return false;
+    locks.reset(id);
+    trim();
+    return true;
+  }
+
+  bool operator==(const Protection &) const = default;
+  auto operator<=>(const Protection &b) const {
+    if (auto order = depth <=> b.depth; order != 0)
+      return order;
+    if (auto order = locks.size() <=> b.locks.size(); order != 0)
+      return order;
+    for (int i = locks.find_first(), j = b.locks.find_first(); i != -1 || j != -1;
+         i = locks.find_next(i), j = b.locks.find_next(j))
+      if (i != j)
+        return i <=> j;
+    return std::strong_ordering::equal;
+  }
 };
 
 // A created thread. Its creation occupies site in the root function of its
@@ -82,7 +112,7 @@ const Function *workerAt(const CallInst &c) {
 }
 
 bool confined(const Function &entry, const Value *root, PointerFlow flow,
-              SmallPtrSetImpl<const Value *> &proved) {
+              SmallPtrSetImpl<const Value *> &proved, bool ignoredResults = false) {
   SmallPtrSet<const Value *, 16> seen;
   SmallVector<const Value *, 16> work;
   auto push = [&](const Value *v) {
@@ -156,6 +186,12 @@ bool confined(const Function &entry, const Value *root, PointerFlow flow,
           return false;
         for (const Use &caller : f->uses()) {
           auto *c = dyn_cast<CallInst>(caller.getUser());
+          // pointerStart represents a C11 int as a pointer. In this proof
+          // every accepted join discards the result. The walker also uses
+          // this traversal and must continue to check observable results.
+          if (ignoredResults && flow == PointerFlow::Number && c && workerAt(*c) == f &&
+              &caller == &c->getArgOperandUse(2))
+            continue;
           if (!c || !c->isCallee(&caller))
             return false;
           push(c);
@@ -184,7 +220,23 @@ class Proof {
   SmallPtrSet<Function *, 8> active;
   std::map<const Value *, std::vector<Access>> accesses;
   using Context = std::tuple<Function *, const Thread *, Instruction *, Protection>;
-  std::map<Context, Protection> completed;
+  struct Flow {
+    std::map<BasicBlock *, Protection> incoming;
+    Protection end;
+    bool recorded = false;
+  };
+  std::map<Context, Flow> completed;
+  bool recording = false;
+
+  // Give every exact (object, byte offset) a stable bit for this proof.
+  std::map<Lock, unsigned> lockIds;
+  std::vector<Lock> byId;
+  unsigned lockId(Lock lock) {
+    auto [it, fresh] = lockIds.try_emplace(lock, byId.size());
+    if (fresh)
+      byId.push_back(lock);
+    return it->second;
+  }
   // Mutexes that some thread may unlock without owning exclude nobody.
   std::set<Lock> distrusted;
   std::set<Lock> mutexes;
@@ -355,7 +407,10 @@ class Proof {
         unknownMutexes.insert({obj, 0, WholeObjectEnd, 0});
       if (releases) {
         distrustedObjects.insert(obj);
-        erase_if(state.locks, [&](Lock m) { return m.first == obj; });
+        for (unsigned id : state.locks.set_bits())
+          if (byId[id].first == obj)
+            state.locks.reset(id);
+        state.trim();
       }
     }
     return true;
@@ -368,6 +423,8 @@ class Proof {
   // range; otherwise cover the whole object conservatively.
   bool record(const Thread *spawn, Instruction *site, const Protection &state, Value *ptr,
               std::optional<uint64_t> width, bool write, bool atomic) {
+    if (!recording)
+      return true;
     // Worker ordering depends on the spawn, while the main thread
     // needs the original site for dominance and reachability.
     if (spawn && !nested)
@@ -396,7 +453,7 @@ class Proof {
       if (width && constBase != obj && known && !isa<CallBase>(obj)) {
         std::vector<Place> here;
         copy_if(*known, std::back_inserter(here), [&](const Place &p) { return p.object == obj; });
-        if (!here.empty() && all_of(here, [&](const Place &p) { return p.stride >= *width; })) {
+        if (!here.empty() && all_of(here, [&](const Place &p) { return p.stride >= *width && p.offset <= WholeObjectEnd - *width; })) {
           if (auto *g = dyn_cast<GlobalVariable>(obj);
               g && (!g->hasInitializer() || g->isExternallyInitialized()))
             return false;
@@ -567,6 +624,24 @@ class Proof {
         return isa<AllocaInst>(getUnderlyingObject(c.getArgOperand(0)));
       return true;
     }
+    // The linked byte routines have exactly the effects of the intrinsics.
+    // Cover whole objects for symbolic lengths. Never substitute semantics
+    // for a program-defined function with a library name.
+    if (fn->getMetadata("vereda.linked.model") &&
+        is_contained<StringRef>({"memcpy", "memmove", "memset"}, fn->getName())) {
+      if (c.arg_size() != 3 || !c.getArgOperand(2)->getType()->isIntegerTy(dl.getPointerSizeInBits()))
+        return false;
+      std::optional<uint64_t> bytes;
+      if (auto *n = dyn_cast<ConstantInt>(c.getArgOperand(2))) {
+        bytes = n->getZExtValue();
+        if (!*bytes)
+          return true;
+      }
+      Instruction *site = outer ? outer : &c;
+      return (fn->getName() == "memset" ||
+              record(spawn, site, state, c.getArgOperand(1), bytes, false, false)) &&
+             record(spawn, site, state, c.getArgOperand(0), bytes, true, false);
+    }
     if (auto *mc = dyn_cast<MemTransferInst>(&c)) {
       return record(spawn, outer ? outer : &c, state, mc->getRawSource(), std::nullopt, false,
                     false) &&
@@ -627,13 +702,14 @@ class Proof {
       // than keep the accesses after it protected.
       if (!g) {
         auto objects = pt.targets(c.getArgOperand(0)).objects;
-        if (any_of(state.locks, [&](Lock m) { return is_contained(objects, m.first); }) ||
+        if (any_of(state.locks.set_bits(), [&](unsigned id) { return is_contained(objects, byId[id].first); }) ||
             !noteUnknownMutex(c, false, state))
           return false;
-        unknownInits.push_back(outer ? outer : &c);
+        if (recording)
+          unknownInits.push_back(outer ? outer : &c);
         return true;
       }
-      if (state.locks.count(*g))
+      if (state.holds(lockId(*g)))
         return false;
       mutexes.insert(*g);
       if (op == ir::SyncOp::ModelMutexInit) {
@@ -643,7 +719,8 @@ class Proof {
             align->getValue() != lockAlignments.at(*g))
           return false;
       }
-      mutexInits.emplace_back(*g, outer ? outer : &c);
+      if (recording)
+        mutexInits.emplace_back(*g, outer ? outer : &c);
       return true;
     }
     if (op == ir::SyncOp::MutexLock || op == ir::SyncOp::MutexUnlock) {
@@ -654,8 +731,8 @@ class Proof {
         return noteUnknownMutex(c, op == ir::SyncOp::MutexUnlock, state);
       mutexes.insert(*g);
       if (op == ir::SyncOp::MutexLock)
-        return state.locks.insert(*g).second;
-      if (!state.locks.erase(*g))
+        return state.acquire(lockId(*g));
+      if (!state.release(lockId(*g)))
         distrusted.insert(*g);
       return true;
     }
@@ -665,7 +742,7 @@ class Proof {
       if (!g || state.depth)
         return false;
       mutexes.insert(*g);
-      if (!state.locks.count(*g))
+      if (!state.holds(lockId(*g)))
         distrusted.insert(*g);
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
                     true) &&
@@ -696,7 +773,7 @@ class Proof {
         if (i != cmp && !isa<DbgInfoIntrinsic>(i))
           return false;
       mutexes.insert(*g);
-      return !state.locks.count(*g);
+      return !state.holds(lockId(*g));
     }
     if (ir::atomicMarker(op) &&
         (!c.arg_empty() || !c.getType()->isVoidTy()))
@@ -746,24 +823,44 @@ class Proof {
     if (active.contains(&f))
       return std::nullopt;
     Context context{&f, spawn, spawn && !nested ? nullptr : outer, initial};
-    if (auto it = completed.find(context); it != completed.end())
-      return it->second;
+    auto cached = completed.find(context);
+    if (cached != completed.end() && (!recording || cached->second.recorded))
+      return cached->second.end;
     if (any_of(f.args(), [](Argument &a) { return a.hasByValAttr(); }))
       return std::nullopt;
     active.insert(&f);
     std::optional<Protection> end;
     // Keep only the locks held on both paths. False if atomic depth differs.
     auto meet = [](Protection &known, const Protection &edge, bool &changed) {
-      changed = known.locks != edge.locks &&
-                erase_if(known.locks, [&](Lock m) { return !edge.locks.count(m); });
+      changed = known.locks.test(edge.locks);
+      if (changed) {
+        known.locks &= edge.locks;
+        known.trim();
+      }
       return known.depth == edge.depth;
     };
-    std::map<BasicBlock *, Protection> incoming{{&f.getEntryBlock(), initial}};
-    SmallVector<BasicBlock *> pending{&f.getEntryBlock()};
+    // Solve first, including helper transfer functions. Recording revisits
+    // only final contexts, once per reachable block, so intermediate meets
+    // cannot multiply access pairs or helper traces.
+    if (recording && cached == completed.end())
+      return std::nullopt;
+    Flow &flow = recording ? cached->second : completed[context];
+    auto &incoming = flow.incoming;
+    SmallVector<BasicBlock *> pending;
+    if (recording) {
+      for (BasicBlock &bb : f)
+        if (incoming.contains(&bb))
+          pending.push_back(&bb);
+    } else {
+      incoming.emplace(&f.getEntryBlock(), initial);
+      pending.push_back(&f.getEntryBlock());
+    }
     while (!pending.empty()) {
       auto *bb = pending.pop_back_val();
       Protection state = incoming.at(bb);
       for (Instruction &i : *bb) {
+        if (!recording && !isa<CallInst>(i))
+          continue;
         auto access = [&](Value *ptr, Type *type, bool write) {
           return recordTyped(spawn, outer ? outer : &i, state, ptr, type, write, i.isAtomic());
         };
@@ -786,16 +883,18 @@ class Proof {
           if (!call(*c, spawn, outer, state))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<IntToPtrInst>(&i)) {
-          if (!collectNumericPointers(entry, cast, numericPointers))
+          if (!confined(entry, cast, PointerFlow::Number, numericPointers, true))
             return std::nullopt;
         } else if (auto *cast = dyn_cast<PtrToIntInst>(&i)) {
           // A ptrtoaddr exposes no provenance, and an inttoptr is audited above.
-          if (!collectNumericPointers(entry, cast->getPointerOperand(), numericPointers))
+          if (!confined(entry, cast->getPointerOperand(), PointerFlow::Number, numericPointers, true))
             return std::nullopt;
         } else if (isa<CallBase>(i) || i.mayReadOrWriteMemory()) {
           return std::nullopt;
         }
       }
+      if (recording)
+        continue;
       if (isa<ReturnInst>(bb->getTerminator())) {
         bool changed;
         if (!end)
@@ -813,7 +912,7 @@ class Proof {
               unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
               auto g = resolveMutex(c->getArgOperand(0));
               if (next == br->getSuccessor(success) && g)
-                edge.locks.insert(*g);
+                edge.acquire(lockId(*g));
             }
           }
         }
@@ -831,7 +930,11 @@ class Proof {
     }
     active.erase(&f);
     // Code after a call that never returns is unreachable.
-    return completed.emplace(std::move(context), end.value_or(initial)).first->second;
+    if (recording)
+      flow.recorded = true;
+    else
+      flow.end = end.value_or(initial);
+    return flow.end;
   }
 
   // Spawns in one block share a successor closure. On a cycle even
@@ -920,10 +1023,8 @@ class Proof {
       return true;
     if (a.spawn == b.spawn && (!a.spawn || !a.spawn->many || threadPrivateLocal))
       return true;
-    for (auto lock : a.protection.locks)
-      if (b.protection.locks.count(lock) && !distrusted.count(lock) &&
-          !distrustedObjects.count(lock.first))
-        return true;
+    if (a.protection.locks.anyCommon(b.protection.locks))
+      return true;
     return precedes(a, b) || precedes(b, a);
   }
 
@@ -939,6 +1040,9 @@ public:
         auto *i = dyn_cast<Instruction>(u);
         return !i || i->getFunction() != &entry;
       });
+    if (!scan(entry, nullptr, nullptr, {}))
+      return false;
+    recording = true;
     if (!scan(entry, nullptr, nullptr, {}))
       return false;
     // Every pthread_mutex_init must strictly precede all thread spawns.
@@ -969,6 +1073,16 @@ public:
           storedLocals.insert(target);
     }
     for (auto &[obj, list] : accesses) {
+      // Untrusted releases are known only after all workers have been seen.
+      if (!distrusted.empty() || !distrustedObjects.empty())
+        for (auto &a : list) {
+          for (unsigned id : a.protection.locks.set_bits()) {
+            auto lock = byId[id];
+            if (distrusted.count(lock) || distrustedObjects.count(lock.first))
+              a.protection.locks.reset(id);
+          }
+          a.protection.trim();
+        }
       // A repeated spawn is still checked against itself below.
       llvm::sort(list);
       list.erase(std::unique(list.begin(), list.end()), list.end());
