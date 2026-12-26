@@ -418,7 +418,8 @@ std::string number(const APInt &x, bool uns) {
 std::optional<std::pair<ir::SourceLoc, std::string>> sourceInvariant(
     const Candidate &c, const WitnessDeclarations &declarations, const ir::WitnessBits *bits,
     SourceInvariantCache *cache) {
-  if (!c.memoryTerms.empty() || !c.header || c.positiveProduct || c.prefixStore || c.witness)
+  if (!c.memoryTerms.empty() || !c.header || c.positiveProduct || c.prefixStore || c.witness ||
+      c.condition)
     return std::nullopt;
   Function &f = *const_cast<Function *>(c.header->getParent());
   SourceInvariantCache local;
@@ -717,7 +718,7 @@ namespace {
 // constraint can consume this substitution but cannot supply it.
 using Sum = decltype(Candidate::terms);
 std::optional<Sum> solveFor(const Candidate &eq, const Value *x) {
-  if (eq.zeroExtendTerms || eq.modulus || eq.ifSignedLE || eq.positiveProduct ||
+  if (eq.zeroExtendTerms || eq.modulus || eq.ifSignedLE || eq.condition || eq.positiveProduct ||
       eq.prefixStore || eq.witness || eq.pointer ||
       eq.allowed.size() != 1 || !eq.allowed.front().isSingleElement())
     return std::nullopt;
@@ -766,7 +767,8 @@ bool substitute(Sum &terms, const Value *x, const Sum &replacement) {
 // of how literal constants were grouped. Keep the first edge's rendering.
 bool sameProjection(const Candidate &a, const Candidate &b) {
   if (a.header != b.header || a.allowed != b.allowed ||
-      a.modulus != b.modulus || a.ifSignedLE != b.ifSignedLE)
+      a.modulus != b.modulus || a.ifSignedLE != b.ifSignedLE ||
+      a.condition != b.condition)
     return false;
   unsigned width = a.allowed.front().getBitWidth();
   APInt constant(width, 0);
@@ -862,7 +864,8 @@ std::vector<Candidate> carriedInvariants(ArrayRef<const Candidate *> checked) {
           std::vector<Candidate> facts;
           for (const Candidate *fact : checked)
             if (fact->header == old->getParent() && !fact->positiveProduct &&
-                !fact->prefixStore && !fact->witness && !fact->pointer && !fact->zeroExtendTerms &&
+                !fact->prefixStore && !fact->witness && !fact->condition &&
+                !fact->pointer && !fact->zeroExtendTerms &&
                 !fact->allowed.empty() &&
                 fact->allowed.front().getBitWidth() == coefficient.getBitWidth() &&
                 llvm::none_of(fact->terms, [](const auto &t) {

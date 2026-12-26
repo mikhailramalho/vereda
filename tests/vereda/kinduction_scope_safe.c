@@ -18,7 +18,9 @@ int main(void) {
     // This quotient can be reused when the checked iteration is replayed.
     __VERIFIER_assert(x / 3 <= x);
     // The 0, 5, 1 cycle has gcd one; the interval over them still admits 2 to 4.
-    x = x == 0 ? 5 : x == 5 ? 1 : x == 1 ? 0 : x == 2 ? 3 : x == 3 ? 4 : 6;
+    // Digit n of the table follows n. No comparison names a predecessor, so
+    // only a deeper step can rule it out.
+    x = 0x66164305u >> 4 * (x & 7) & 7;
   }
   // The suffix needs a new layout for each symbolic size and exit guard.
   unsigned *p = malloc(sizeof(*p) + (x & 7));

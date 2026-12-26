@@ -1,6 +1,7 @@
 // Stage walker: symbolic execution over the rolled IR. Loops are unrolled on
 // the fly and calls are walked in their own frame; nothing is copied.
 #pragma once
+#include "analysis/branch_facts.h"
 #include "analysis/candidates.h"
 #include "checks/checks.h"
 #include "encode/encoder.h"
@@ -87,6 +88,9 @@ struct Candidates {
   struct BaseVisit {
     encode::Term guard;
     std::map<const llvm::Value *, encode::Term> values;
+    // Values fixed before the loop that its branch facts read. Recorded
+    // with CandidateTransition::samples only.
+    std::map<const llvm::Value *, encode::Term> fixed;
   };
   // Last base visit, consumed by the initiation check on the same base solver.
   std::map<const llvm::BasicBlock *, std::vector<BaseVisit>> baseVisits;
@@ -103,6 +107,8 @@ struct Candidates {
 struct CandidateTransition {
   using Visits = std::map<const llvm::BasicBlock *, std::vector<Candidates::BaseVisit>>;
   Visits hypotheses, goals;
+  // The states a loop is entered in, before its havoc. With samples only.
+  Visits entries;
   encode::Term violation; // Error condition at the arbitrary depth-one header.
   std::map<const llvm::BasicBlock *, analysis::CandidateValues> entryValues;
   // Extending a step cannot recover a missing transition in its first
@@ -301,10 +307,14 @@ public:
   void clear();
   Facts &get(const llvm::Module &m, const llvm::Function *entry, const Options &opts,
              bool threads);
+  analysis::BranchFacts &branchFacts(const llvm::BasicBlock &header) {
+    return branches.try_emplace(&header, header).first->second;
+  }
 
 private:
   using Key = std::tuple<const llvm::Function *, Property, bool, bool, bool, bool, bool>;
   std::map<Key, std::unique_ptr<Facts>> entries;
+  std::map<const llvm::BasicBlock *, analysis::BranchFacts> branches;
 };
 
 // Incoming calls outside loop bodies. Enumerate paths lazily so a chain of

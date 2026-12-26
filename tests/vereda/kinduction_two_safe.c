@@ -14,6 +14,8 @@ int main(void) {
   while (__VERIFIER_nondet_uint()) {
     __VERIFIER_assert(x != 3);
     // The 0, 5, 1 cycle has gcd one; the interval over them still admits 2 and 3.
-    x = x == 0 ? 5 : x == 5 ? 1 : x == 1 ? 0 : x == 2 ? 3 : 6;
+    // Digit n of the table follows n. No comparison names a predecessor, so
+    // only a deeper step can rule it out.
+    x = 0x66166305u >> 4 * (x & 7) & 7;
   }
 }

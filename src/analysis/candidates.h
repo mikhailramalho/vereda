@@ -87,6 +87,9 @@ struct Candidate {
   // When present, claim the range only if the signed comparison holds.
   // Both values must be header phis or loop-invariant integers available there.
   std::optional<std::pair<const llvm::Value *, const llvm::Value *>> ifSignedLE = std::nullopt;
+  // When present, claim anything above or below only where this expression of
+  // the header's values holds.
+  std::shared_ptr<const WitnessExpression> condition = nullptr;
   // Stable identity across candidate list edits, used to key retained claims.
   // Builders that copy and change a proposal must give the result a fresh id.
   // Copies of the same claim between step lists preserve this identity.
@@ -144,6 +147,7 @@ struct Candidate {
 
   bool operator==(const Candidate &other) const {
     return header == other.header && witness == other.witness &&
+           condition == other.condition &&
            memoryTerms == other.memoryTerms &&
            zeroExtendTerms == other.zeroExtendTerms &&
            objectsOnly == other.objectsOnly &&
@@ -169,6 +173,8 @@ struct Candidate {
     slots.incorporateFunction(*header->getParent());
     std::string out;
     llvm::raw_string_ostream os(out);
+    if (condition)
+      os << (condition->negate ? "if not (" : "if (") << condition->origin << ") then ";
     if (witness) {
       if (witness->origin.empty()) {
         if (witness->guard) {

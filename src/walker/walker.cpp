@@ -330,7 +330,10 @@ struct ModuleCache::Facts {
 
 ModuleCache::ModuleCache() = default;
 ModuleCache::~ModuleCache() = default;
-void ModuleCache::clear() { entries.clear(); }
+void ModuleCache::clear() {
+  entries.clear();
+  branches.clear();
+}
 
 ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, const Options &opts,
                                      bool threads) {
@@ -7842,6 +7845,12 @@ private:
   // (docs/survey/2026-12-11-step-candidate-facts.md).
   Term holds(const analysis::Candidate &c, Arrival &a, PhiPositions &phiPositions,
              ArrivalReads &reads) {
+    if (c.condition) {
+      analysis::Candidate condition{c.header, {}, {}}, claim = c;
+      condition.witness = std::exchange(claim.condition, nullptr);
+      return t.lor(t.lnot(holds(condition, a, phiPositions, reads)),
+                   holds(claim, a, phiPositions, reads));
+    }
     std::swap(enc.facts, a.facts);
     // A preceding prefix visit can also leave a disjoint memory context.
     Term context = mem.getContext();
@@ -7986,6 +7995,21 @@ private:
           visit.values.try_emplace(&p, term);
       }
     };
+    auto recordFixed = [&](Candidates::BaseVisit &visit) {
+      if (!opts.moduleCache)
+        return;
+      for (const auto &[v, leaf] : opts.moduleCache->branchFacts(*l->getHeader()).inputs())
+        if (auto *phi = dyn_cast<PHINode>(v); !phi || phi->getParent() != l->getHeader())
+          if (auto x = std::as_const(enc).bound(v))
+            visit.fixed.try_emplace(v, x);
+    };
+    if (step && step->samples && opts.induction == 1 && check && !assume)
+      for (const Arrival &a : arrivals) {
+        auto &visit = step->entries[l->getHeader()].emplace_back();
+        visit.guard = a.guard;
+        recordPhis(a, visit);
+        recordFixed(visit);
+      }
     if (step && step->samples && opts.induction == 1 && check && !assume &&
         !arrivals.empty()) {
       // A header may have no candidates in the base walk. Seed proposals
@@ -8003,8 +8027,9 @@ private:
     // memory cell here could introduce new symbols into the step.
     if (step && step->samples && opts.induction == 1 && assume && !check) {
       for (Arrival &a : arrivals) {
-        CandidateTransition::Sample sample{{a.guard, {}}, a.mem.known};
+        CandidateTransition::Sample sample{{a.guard, {}, {}}, a.mem.known};
         recordPhis(a, sample);
+        recordFixed(sample);
         // An enclosing induction variable can occur in a projected
         // relation even when the inner body never reads it directly.
         for (auto *outer = l->getParentLoop(); outer; outer = outer->getParentLoop())
@@ -8032,14 +8057,16 @@ private:
         auto previousContext = mem.getContext();
         mem.setContext(a.guard);
         llvm::scope_exit restoreContext([&] { mem.setContext(previousContext); });
-        Candidates::BaseVisit visit{a.guard, {}};
+        Candidates::BaseVisit visit{a.guard, {}, {}};
         analysis::CandidateValues constants;
         bool captureConstants = base && t.isTrue(a.guard) &&
                                 !opts.candidates->entryValues.contains(l->getHeader());
         // Also retain phis without range candidates for the first
         // transition's sampled affine equations.
-        if (step && step->samples && assume)
+        if (step && step->samples && assume) {
           recordPhis(a, visit);
+          recordFixed(visit);
+        }
         for (size_t n : headerIndices(l->getHeader())) {
           const auto &c = opts.candidates->list[n];
           if (!evaluable(c, l, fi))
@@ -20471,7 +20498,7 @@ Error Incremental::advance(unsigned bound, function_ref<void(unsigned)> onFold,
 std::optional<encode::Term> candidateViolationAt(const analysis::Candidate &c,
                                                const Candidates::BaseVisit &visit,
                                                encode::Terms &t) {
-  if (c.allowed.empty() || c.ifSignedLE)
+  if (c.allowed.empty() || c.ifSignedLE || c.condition)
     return std::nullopt;
   unsigned width = c.allowed.front().getBitWidth();
   if (c.modulus && (c.modulus->getBitWidth() != width || c.modulus->isZero()))
