@@ -5541,16 +5541,35 @@ private:
     SmallPtrSet<const Value *, 8> seen;
     return integerDifference(cast) || unobservedAddress(cast, seen, usesLastPage);
   }
-  // The pointer whose address integer v holds, up to constant offsets and
-  // masks clearing low bits.
+  // A constant displacement or a change confined to the page offset.
+  static const Value *addressArithmeticOperand(const Value *v, bool &offset) {
+    unsigned opcode = Operator::getOpcode(v);
+    if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And &&
+        opcode != Instruction::Or && opcode != Instruction::Xor)
+      return nullptr;
+    auto *op = cast<User>(v);
+    bool swap = opcode != Instruction::Sub && isa<ConstantInt>(op->getOperand(0));
+    auto *c = dyn_cast<ConstantInt>(op->getOperand(swap ? 0 : 1));
+    if (!c)
+      return nullptr;
+    APInt low = opcode == Instruction::And ? ~c->getValue() : c->getValue();
+    if (opcode != Instruction::Add && opcode != Instruction::Sub &&
+        low.uge(memory::Memory::FirstPage))
+      return nullptr;
+    if ((opcode == Instruction::Add || opcode == Instruction::Sub) && !c->isZero())
+      offset = true;
+    return op->getOperand(swap ? 1 : 0);
+  }
+  // Follow a single address through constant offsets and low-bit tags.
   static const Value *addressRoot(const Value *v) {
-    for (unsigned depth = 0; depth < 8; ++depth) {
+    SmallPtrSet<const Value *, 8> seen;
+    bool offset = false;
+    while (v && seen.insert(v).second) {
       if (const Value *p = ir::addressOperand(v))
         return p;
-      unsigned opcode = Operator::getOpcode(v);
-      if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And)
+      if (Operator::getOpcode(v) == Instruction::Xor)
         return nullptr;
-      v = cast<User>(v)->getOperand(0);
+      v = addressArithmeticOperand(v, offset);
     }
     return nullptr;
   }
@@ -5592,22 +5611,8 @@ private:
     if (auto *sel = dyn_cast<SelectInst>(v))
       return rebuiltAddress(sel->getTrueValue(), seen, offset) &&
              rebuiltAddress(sel->getFalseValue(), seen, offset);
-    unsigned opcode = Operator::getOpcode(v);
-    if (opcode != Instruction::Add && opcode != Instruction::Sub && opcode != Instruction::And &&
-        opcode != Instruction::Or && opcode != Instruction::Xor)
-      return false;
-    auto *op = cast<User>(v);
-    bool swap = opcode != Instruction::Sub && isa<ConstantInt>(op->getOperand(0));
-    auto *c = dyn_cast<ConstantInt>(op->getOperand(swap ? 0 : 1));
-    if (!c)
-      return false;
-    APInt low = opcode == Instruction::And ? ~c->getValue() : c->getValue();
-    if (opcode != Instruction::Add && opcode != Instruction::Sub &&
-        low.uge(memory::Memory::FirstPage))
-      return false;
-    if ((opcode == Instruction::Add || opcode == Instruction::Sub) && !c->isZero())
-      offset = true;
-    return rebuiltAddress(op->getOperand(swap ? 1 : 0), seen, offset);
+    auto *operand = addressArithmeticOperand(v, offset);
+    return operand && rebuiltAddress(operand, seen, offset);
   }
   // A constant no object's address or one-past address can equal or lie
   // beyond: one in the first page, or, at the width of a pointer, in the
@@ -6375,9 +6380,8 @@ private:
     struct Pointer {
       const Value *value;
       APInt constant;
-      unsigned depth, terms;
     };
-    SmallVector<Pointer, 8> work{{v, APInt(bits, 0), 0, 0}};
+    SmallVector<Pointer, 8> work{{v, APInt(bits, 0)}};
     SmallPtrSet<const Value *, 16> seen{v};
     FieldLayout result{stride, {}};
     bool copiedPointers = false;
@@ -6387,16 +6391,15 @@ private:
         if (auto *g = dyn_cast<GEPOperator>(u)) {
           SmallMapVector<Value *, APInt, 4> scales;
           APInt constant(bits, 0);
-          if (at.depth >= 4 || dl.getIndexTypeSizeInBits(g->getType()) != bits ||
-              !g->collectOffset(dl, bits, scales, constant) || at.terms + scales.size() > 4 ||
+          if (dl.getIndexTypeSizeInBits(g->getType()) != bits ||
+              !g->collectOffset(dl, bits, scales, constant) ||
               any_of(scales, [&](const auto &s) { return isPowerOf2_64(stride)
                   ? s.second.countr_zero() < Log2_64(stride)
                   : !s.second.urem(APInt(bits, stride)).isZero() &&
                     !s.second.srem(APInt(bits, stride)).isZero(); }))
             return std::nullopt;
           if (seen.insert(g).second)
-            work.push_back({g, at.constant + constant, at.depth + 1,
-                            at.terms + static_cast<unsigned>(scales.size())});
+            work.push_back({g, at.constant + constant});
           continue;
         }
         if (isa<ICmpInst>(u))

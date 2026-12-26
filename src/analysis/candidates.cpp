@@ -6,6 +6,7 @@
 #include "analysis/writes.h"
 #include "ir/guarded_range.h"
 #include "ir/callee.h"
+#include "ir/recurrent.h"
 #include "analysis/intervals.h"
 #include "analysis/recurrences.h"
 #include <llvm/ADT/MapVector.h>
@@ -1706,47 +1707,49 @@ static constexpr unsigned MaxProposalsPerHeader = 32;
 // Re-evaluate a small integer expression from the current arrival. Only
 // constants and this header's registers may be leaves. In particular a
 // nondeterministic input of the current iteration is never a state guard.
-static bool registerExpression(Value *v, BasicBlock *header, WitnessExpression &expr,
-                               unsigned depth = 0) {
-  if (depth > 8 || expr.headerInstructions.size() >= 16)
-    return false;
-  if (isa<ConstantInt>(v))
-    return true;
-  if (auto *phi = dyn_cast<PHINode>(v)) {
-    if (phi->getParent() != header || !phi->getType()->isIntegerTy())
+static bool projectable(const Instruction &i) {
+  return i.getType()->isIntegerTy() && !isa<PHINode>(i) &&
+         (isa<ICmpInst>(i) || ir::totalIntegerOpcode(i));
+}
+
+// PHIs are leaves. The remaining SSA graph is acyclic. Emit a shared
+// operand once, before its users, even in a deeply nested diamond.
+template <class Leaf, class Emit>
+static bool projectionOrder(Value *root, Leaf leaf, Emit emit) {
+  SmallPtrSet<Value *, 16> seen;
+  SmallVector<std::pair<Value *, bool>> work{{root, false}};
+  while (!work.empty()) {
+    auto [v, ready] = work.pop_back_val();
+    if (ready) {
+      emit(cast<Instruction>(v));
+      continue;
+    }
+    if (!seen.insert(v).second || isa<ConstantInt>(v) || leaf(v))
+      continue;
+    auto *i = dyn_cast<Instruction>(v);
+    if (!i || !projectable(*i))
       return false;
-    if (!is_contained(expr.headerInputs, phi))
-      expr.headerInputs.push_back(phi);
-    return true;
+    work.emplace_back(v, true);
+    for (Value *op : reverse(i->operands()))
+      work.emplace_back(op, false);
   }
-  auto *i = dyn_cast<Instruction>(v);
-  if (!i || !i->getType()->isIntegerTy())
-    return false;
-  if (is_contained(expr.headerInstructions, i))
-    return true;
-  switch (i->getOpcode()) {
-  case Instruction::Trunc:
-  case Instruction::ZExt:
-  case Instruction::SExt:
-  case Instruction::And:
-  case Instruction::Xor:
-  case Instruction::ICmp:
-    break;
-  case Instruction::LShr:
-  case Instruction::AShr: {
-    auto *amount = dyn_cast<ConstantInt>(i->getOperand(1));
-    if (!amount || amount->getValue().uge(i->getType()->getIntegerBitWidth()))
-      return false;
-    break;
-  }
-  default:
-    return false;
-  }
-  for (Value *op : i->operands())
-    if (!registerExpression(op, header, expr, depth + 1))
-      return false;
-  expr.headerInstructions.push_back(i);
   return true;
+}
+
+static bool registerExpression(Value *v, BasicBlock *header, WitnessExpression &expr) {
+  SmallPtrSet<const Value *, 16> known(expr.headerInstructions.begin(),
+                                       expr.headerInstructions.end());
+  known.insert(expr.headerInputs.begin(), expr.headerInputs.end());
+  auto leaf = [&](Value *x) {
+    if (known.contains(x))
+      return true;
+    auto *phi = dyn_cast<PHINode>(x);
+    if (!phi || phi->getParent() != header || !phi->getType()->isIntegerTy())
+      return false;
+    expr.headerInputs.push_back(phi);
+    return true;
+  };
+  return projectionOrder(v, leaf, [&](Instruction *i) { expr.headerInstructions.push_back(i); });
 }
 
 static void detach(WitnessExpression &claim) {
@@ -1774,8 +1777,8 @@ static void detach(WitnessExpression &claim) {
   claim.ownedInstructions = std::move(storage);
 }
 
-// Pair back-edge updates through a common expression. Only a small projection
-// DAG is copied; fresh inputs and arithmetic are never interpreted as state.
+// Pair back-edge updates through a common expression. Copy total integer
+// expressions over the other register and constants, never fresh inputs.
 // The resulting claim is still subject to initiation and preservation.
 static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
@@ -1785,27 +1788,24 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
       ++intPhis;
   if (intPhis < 2)
     return;
-  constexpr unsigned maxRoutes = 4, maxDepth = 6;
-  auto pick = [&](Value *v, unsigned route) {
-    SmallPtrSet<PHINode *, 8> seen;
-    while (auto *p = dyn_cast<PHINode>(v)) {
-      if (p->getParent() == header || !seen.insert(p).second ||
-          route >= p->getNumIncomingValues())
-        break;
-      v = p->getIncomingValue(route);
-    }
-    return v;
+  auto join = [header](Value *v) -> PHINode * {
+    auto *p = dyn_cast<PHINode>(v);
+    return p && p->getParent() != header ? p : nullptr;
   };
-  auto projectable = [](Instruction *i) {
-    switch (i->getOpcode()) {
-    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
-    case Instruction::And: case Instruction::Xor:
-      return true;
-    case Instruction::LShr: case Instruction::AShr:
-      return isa<ConstantInt>(i->getOperand(1));
-    default:
-      return false;
+  auto leaves = [&](Value *input) {
+    SmallPtrSet<Value *, 8> seen;
+    SmallVector<Value *> work{input}, result;
+    while (!work.empty()) {
+      Value *v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto *p = join(v))
+        for (Value *op : reverse(p->incoming_values()))
+          work.push_back(op);
+      else
+        result.push_back(v);
     }
+    return result;
   };
   // Every successful projection replaces some node of the left update by
   // the other register. Index those possible replacements, including the
@@ -1819,8 +1819,7 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
       if (!loop.contains(block))
         continue;
       Value *input = phi.getIncomingValue(edge);
-      for (unsigned route = 0; route < (isa<PHINode>(input) ? maxRoutes : 1); ++route) {
-        Value *v = pick(input, route);
+      for (Value *v : leaves(input)) {
         if (v == &phi || isa<Constant>(v))
           continue;
         updates[{block, v}].push_back(&phi);
@@ -1840,23 +1839,19 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
       auto *block = narrow.getIncomingBlock(edge);
       if (!loop.contains(block))
         continue;
-      auto collect = [&](auto &&self, Value *v, unsigned depth) -> void {
+      SmallPtrSet<Value *, 16> seen;
+      auto work = leaves(narrow.getIncomingValue(edge));
+      while (!work.empty()) {
+        Value *v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
         if (v != &narrow)
           if (auto it = updates.find({block, v}); it != updates.end())
             matches.insert(it->second.begin(), it->second.end());
         auto *i = dyn_cast<Instruction>(v);
-        if (i && depth < maxDepth && projectable(i))
+        if (i && projectable(*i))
           for (Value *op : i->operands())
-            self(self, op, depth + 1);
-      };
-      Value *input = narrow.getIncomingValue(edge);
-      for (unsigned route = 0; route < (isa<PHINode>(input) ? maxRoutes : 1); ++route) {
-        Value *v = pick(input, route);
-        if (auto *sel = dyn_cast<SelectInst>(v)) {
-          collect(collect, sel->getTrueValue(), 0);
-          collect(collect, sel->getFalseValue(), 0);
-        } else
-          collect(collect, v, 0);
+            work.push_back(op);
       }
     }
     auto ordered = matches.takeVector();
@@ -1874,132 +1869,115 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
           continue;
         if (++attempts > 4096 || count == 64)
           return;
-        auto *join = dyn_cast<PHINode>(narrow.getIncomingValue(edge));
-        if (join && join->getParent() == header) join = nullptr;
-        unsigned routes = join ? std::min(maxRoutes, join->getNumIncomingValues()) : 1;
-        for (unsigned route = 0; route < routes; ++route) {
-        // Record the exact (joinBlock, pred) path while unwrapping non-header
-        // PHIs (cycle-safe via seen) so sibling PHIs match by predecessor
-        // BasicBlock rather than positional operand index.
-        SmallVector<std::pair<BasicBlock *, BasicBlock *>, 4> path;
-        SmallPtrSet<PHINode *, 8> seen;
-        Value *leftBase = narrow.getIncomingValue(edge);
-        while (auto *p = dyn_cast<PHINode>(leftBase)) {
-          if (p->getParent() == header || !seen.insert(p).second ||
-              route >= p->getNumIncomingValues())
-            break;
-          path.emplace_back(p->getParent(), p->getIncomingBlock(route));
-          leftBase = p->getIncomingValue(route);
-        }
-        auto pickPath = [&](Value *v) -> Value * {
-          SmallPtrSet<PHINode *, 8> seenOther;
-          size_t step = 0;
-          while (auto *p = dyn_cast<PHINode>(v)) {
-            if (p->getParent() == header || !seenOther.insert(p).second)
-              break;
-            if (step < path.size() && p->getParent() == path[step].first) {
-              int idx = p->getBasicBlockIndex(path[step].second);
-              if (idx < 0)
-                return nullptr;
-              v = p->getIncomingValue(idx);
-            } else if (route < p->getNumIncomingValues()) {
-              v = p->getIncomingValue(route);
-            } else {
-              break;
-            }
-            ++step;
-          }
-          return v;
-        };
-        for (unsigned arm = 0; arm != 2; ++arm) {
-          Value *left = leftBase;
-          Value *right = pickPath(wide.getIncomingValue(other));
-          if (!left || !right || left == &narrow || right == &wide || isa<Constant>(right))
+        // Pair sibling PHIs by predecessor, even when operands are
+        // permuted. Merge paths reaching the same pair to avoid enumerating
+        // exponentially many paths through shared nested PHIs.
+        using Pair = std::pair<Value *, Value *>;
+        SmallVector<Pair> work{{narrow.getIncomingValue(edge), wide.getIncomingValue(other)}};
+        DenseSet<Pair> seen;
+        while (!work.empty()) {
+          auto [leftBase, rightBase] = work.pop_back_val();
+          if (!seen.insert({leftBase, rightBase}).second)
             continue;
-          WitnessExpression expr;
-          expr.origin = "register update field";
-          expr.ownedInstructions = std::make_shared<ProposalInstructions>();
-          auto own = [&](Instruction *i) {
-            expr.ownedInstructions->values.push_back(i);
-            return i;
-          };
+          auto *x = join(leftBase), *y = join(rightBase);
+          if (x || y) {
+            auto *p = x ? x : y;
+            for (unsigned n = p->getNumIncomingValues(); n--;) {
+              Value *lhs = x ? x->getIncomingValue(n) : leftBase;
+              Value *rhs = rightBase;
+              if (!x)
+                rhs = y->getIncomingValue(n);
+              else if (y && x->getParent() == y->getParent())
+                rhs = y->getIncomingValueForBlock(x->getIncomingBlock(n));
+              work.emplace_back(lhs, rhs);
+            }
+            continue;
+          }
+          for (unsigned arm = 0; arm != 2; ++arm) {
+            Value *left = leftBase;
+            Value *right = rightBase;
+            if (!left || !right || left == &narrow || right == &wide || isa<Constant>(right))
+              continue;
+            WitnessExpression expr;
+            expr.origin = "register update field";
+            expr.ownedInstructions = std::make_shared<ProposalInstructions>();
+            auto own = [&](Instruction *i) {
+              expr.ownedInstructions->values.push_back(i);
+              return i;
+            };
 
-          // Matching conditional updates supply a validity condition. Carry it
-          // through a Boolean register updated from the same condition.
-          if (auto *a = dyn_cast<SelectInst>(left))
-            if (auto *b = dyn_cast<SelectInst>(right);
-                b && a->getCondition() == b->getCondition()) {
-              for (auto &flag : header->phis()) {
-                int at = flag.getBasicBlockIndex(block);
-                if (at < 0) continue;
-                Value *update = pickPath(flag.getIncomingValue(at));
-                if (!update) continue;
-                if (auto *ext = dyn_cast<ZExtInst>(update))
-                  update = ext->getOperand(0);
-                if (flag.getType()->isIntegerTy() && update == a->getCondition()) {
-                  expr.guard = flag.getType()->isIntegerTy(1) ? static_cast<Value *>(&flag)
-                      : own(new TruncInst(&flag, Type::getInt1Ty(header->getContext())));
-                  expr.guardValue = arm == 0;
-                  left = arm == 0 ? a->getTrueValue() : a->getFalseValue();
-                  right = arm == 0 ? b->getTrueValue() : b->getFalseValue();
-                  break;
+            // Matching conditional updates supply a validity condition. Carry it
+            // through a Boolean register updated from the same condition.
+            if (auto *a = dyn_cast<SelectInst>(left))
+              if (auto *b = dyn_cast<SelectInst>(right);
+                  b && a->getCondition() == b->getCondition()) {
+                for (auto &flag : header->phis()) {
+                  int at = flag.getBasicBlockIndex(block);
+                  if (at < 0) continue;
+                  auto sameCondition = [&](Value *update) {
+                    if (auto *ext = dyn_cast<ZExtInst>(update))
+                      update = ext->getOperand(0);
+                    return update == a->getCondition();
+                  };
+                  if (flag.getType()->isIntegerTy() &&
+                      any_of(leaves(flag.getIncomingValue(at)), sameCondition)) {
+                    expr.guard = flag.getType()->isIntegerTy(1) ? static_cast<Value *>(&flag)
+                        : own(new TruncInst(&flag, Type::getInt1Ty(header->getContext())));
+                    expr.guardValue = arm == 0;
+                    left = arm == 0 ? a->getTrueValue() : a->getFalseValue();
+                    right = arm == 0 ? b->getTrueValue() : b->getFalseValue();
+                    break;
+                  }
                 }
               }
-            }
-          if (arm && !expr.guard)
-            continue;
-          auto project = [&](auto &&self, Value *v, unsigned depth) -> Value * {
-            if (v == right)
-              return &wide;
-            if (isa<ConstantInt>(v))
-              return v;
-            auto *i = dyn_cast<Instruction>(v);
-            if (!i || depth == maxDepth || !projectable(i))
-              return nullptr;
-            SmallVector<Value *, 2> operands;
-            for (Value *op : i->operands()) {
-              Value *mapped = self(self, op, depth + 1);
-              if (!mapped) return nullptr;
-              operands.push_back(mapped);
-            }
-            auto *copy = own(i->clone());
-            for (unsigned j = 0; j < operands.size(); ++j)
-              copy->setOperand(j, operands[j]);
-            return copy;
-          };
-          Value *projection = project(project, left, 0);
-          if (!projection || projection->getType() != narrow.getType())
-            continue;
-          expr.result = own(new ICmpInst(ICmpInst::ICMP_EQ, &narrow, projection));
-          if (!registerExpression(expr.result, header, expr) || expr.headerInputs.size() != 2 ||
-              (expr.guard && !registerExpression(expr.guard, header, expr)))
-            continue;
-          auto propose = [&](WitnessExpression claim) {
-            claim.origin += " " + std::to_string(count);
-            for (auto *p : claim.headerInputs)
-              claim.inputs.emplace_back(const_cast<Value *>(p), p);
-            claim.instructions = std::move(claim.headerInstructions);
-            claim.headerInputs.clear();
-            detach(claim);
-            Candidate c{header, {}, {}};
-            c.witness = std::make_shared<WitnessExpression>(std::move(claim));
-            out.push_back(std::move(c));
-            return ++count == 64;
-          };
-          if (propose(expr)) return;
-          if (!expr.guard)
-            for (auto *body : loop.blocks()) {
-              auto *br = dyn_cast<CondBrInst>(body->getTerminator());
-              if (!br) continue;
-              auto guarded = expr;
-              guarded.guard = br->getCondition();
-              if (!registerExpression(guarded.guard, header, guarded)) continue;
-              for (bool polarity : {true, false}) {
-                guarded.guardValue = polarity;
-                if (propose(guarded)) return;
+            if (arm && !expr.guard)
+              continue;
+            DenseMap<Value *, Value *> copies;
+            copies[right] = &wide;
+            auto clone = [&](Instruction *i) {
+              auto *copy = own(i->clone());
+              for (unsigned n = 0; n < i->getNumOperands(); ++n) {
+                Value *op = i->getOperand(n);
+                if (!isa<ConstantInt>(op))
+                  copy->setOperand(n, copies.lookup(op));
               }
-            }
-        }
+              copies[i] = copy;
+            };
+            if (!projectionOrder(left, [&](Value *v) { return v == right; }, clone))
+              continue;
+            Value *projection = copies.lookup(left);
+            if (!projection || projection->getType() != narrow.getType())
+              continue;
+            expr.result = own(new ICmpInst(ICmpInst::ICMP_EQ, &narrow, projection));
+            if (!registerExpression(expr.result, header, expr) || expr.headerInputs.size() != 2 ||
+                (expr.guard && !registerExpression(expr.guard, header, expr)))
+              continue;
+            auto propose = [&](WitnessExpression claim) {
+              claim.origin += " " + std::to_string(count);
+              for (auto *p : claim.headerInputs)
+                claim.inputs.emplace_back(const_cast<Value *>(p), p);
+              claim.instructions = std::move(claim.headerInstructions);
+              claim.headerInputs.clear();
+              detach(claim);
+              Candidate c{header, {}, {}};
+              c.witness = std::make_shared<WitnessExpression>(std::move(claim));
+              out.push_back(std::move(c));
+              return ++count == 64;
+            };
+            if (propose(expr)) return;
+            if (!expr.guard)
+              for (auto *body : loop.blocks()) {
+                auto *br = dyn_cast<CondBrInst>(body->getTerminator());
+                if (!br) continue;
+                auto guarded = expr;
+                guarded.guard = br->getCondition();
+                if (!registerExpression(guarded.guard, header, guarded)) continue;
+                for (bool polarity : {true, false}) {
+                  guarded.guardValue = polarity;
+                  if (propose(guarded)) return;
+                }
+              }
+          }
         }
       }
     }

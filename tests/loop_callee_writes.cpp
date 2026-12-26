@@ -276,6 +276,22 @@ int main() {
       if (isa<IntToPtrInst>(i))
         assert(vereda::analysis::frameLocalAddress(&i) == a);
   });
+  // Each intermediate address remains in the same allocation. The
+  // repeated additions put the base beyond the old recursive cutoff.
+  std::string deepLocal = integerLocal;
+  std::string chain, last = "%base";
+  for (unsigned n = 0; n < 24; ++n) {
+    auto next = "%step" + std::to_string(n);
+    chain += next + " = add i64 0, " + last + "\n";
+    last = next;
+  }
+  deepLocal.replace(deepLocal.find(", %base"), 7, ", " + last);
+  deepLocal.insert(deepLocal.find("%bounded ="), chain);
+  inspect(deepLocal, "call void @integer_local(ptr %p, i64 3)", [](auto &, auto &, auto &m) {
+    auto &f = *m.getFunction("integer_local");
+    auto *a = cast<AllocaInst>(&f.getEntryBlock().front());
+    assert(vereda::analysis::framePrivateLocal(a));
+  });
   // A bounded conversion cannot excuse the integer escaping by another use.
   std::string escaped = integerLocal;
   escaped.insert(escaped.find("    ret void"), "    store i64 %addr, ptr @g\n");

@@ -1088,38 +1088,97 @@ static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &
       return false;
   }
 
-  // A block may update the cell through a straight-line helper. Count
-  // only a load + add/sub + store with no intervening effects.
-  auto increment = [&](Instruction &i, APInt &delta) {
+  // Record v = initial cell + offset modulo the cell width. In a
+  // helper the optimizer can sink stores through a PHI, leaving each
+  // branch with just the load and the arithmetic.
+  using Offsets = DenseMap<Value *, APInt>;
+  auto increment = [&](Instruction &i, APInt &delta, Offsets &offsets, CallInst *site = nullptr) {
+    auto actual = [&](Value *v) -> Value * {
+      auto *arg = dyn_cast<Argument>(v);
+      return site && arg ? site->getArgOperand(arg->getArgNo()) : v;
+    };
     if (nondetValue(i))
       return true;
     if (isa<CallBase>(i))
       return false;
-    if (!i.mayWriteToMemory())
-      return true;
-    auto *s = dyn_cast<StoreInst>(&i);
-    if (!s || !s->isSimple() || !isCell(s->getPointerOperand()))
-      return false;
-    auto *op = dyn_cast<BinaryOperator>(s->getValueOperand());
-    if (!op || (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub) ||
-        op->getType() != test.getType())
-      return false;
-    auto *load = dyn_cast<LoadInst>(op->getOperand(0));
-    auto *step = dyn_cast<ConstantInt>(op->getOperand(1));
-    if ((!step || !load) && op->getOpcode() == Instruction::Add) {
-      load = dyn_cast<LoadInst>(op->getOperand(1));
-      step = dyn_cast<ConstantInt>(op->getOperand(0));
-    }
-    if (!step || !load || !load->isSimple() || !isCell(load->getPointerOperand()) ||
-        load->getParent() != s->getParent())
-      return false;
-    for (auto *j = load->getNextNode(); j != s; j = j->getNextNode())
-      if (isa<CallBase>(j) || j->mayWriteToMemory())
+    if (auto *s = dyn_cast<StoreInst>(&i)) {
+      auto it = offsets.find(s->getValueOperand());
+      if (!s->isSimple() || !isCell(actual(s->getPointerOperand())) || it == offsets.end())
         return false;
-    if (op->getOpcode() == Instruction::Sub)
-      delta -= step->getValue();
-    else
-      delta += step->getValue();
+      delta = it->second;
+      return true;
+    }
+    if (i.mayWriteToMemory())
+      return false;
+    if (i.getType() != test.getType())
+      return true;
+    if (auto *load = dyn_cast<LoadInst>(&i)) {
+      if (load->isSimple() && isCell(actual(load->getPointerOperand())))
+        offsets.try_emplace(load, delta);
+    } else if (i.getOpcode() == Instruction::Add || i.getOpcode() == Instruction::Sub) {
+      Value *x = i.getOperand(0), *y = actual(i.getOperand(1));
+      if (i.getOpcode() == Instruction::Add && isa<ConstantInt>(actual(x))) {
+        y = actual(x);
+        x = i.getOperand(1);
+      }
+      auto it = offsets.find(x);
+      auto *step = dyn_cast<ConstantInt>(y);
+      if (it != offsets.end() && step) {
+        APInt change = step->getValue();
+        if (i.getOpcode() == Instruction::Sub)
+          change.negate();
+        offsets.try_emplace(&i, it->second + change);
+      }
+    } else if (site && isa<PHINode>(i)) {
+      std::optional<APInt> merged;
+      for (Value *v : i.operands()) {
+        auto it = offsets.find(v);
+        if (it == offsets.end() || (merged && *merged != it->second))
+          return true;
+        merged = it->second;
+      }
+      if (merged)
+        offsets.try_emplace(&i, *merged);
+    }
+    return true;
+  };
+  // A join must have one accumulated delta. Returning different deltas
+  // could let a caller alternate between orbits that miss the exit.
+  auto helper = [&](CallInst &call, APInt &delta) {
+    auto *f = call.getCalledFunction();
+    if (!f || f->isDeclaration() || f->isVarArg() || call.hasOperandBundles() ||
+        f->getFunctionType() != call.getFunctionType() ||
+        f->getCallingConv() != call.getCallingConv())
+      return false;
+    for (Argument &arg : f->args())
+      if ((!arg.getType()->isIntegerTy() && !arg.getType()->isPointerTy()) ||
+          arg.hasPassPointeeByValueCopyAttr() || call.paramHasAttr(arg.getArgNo(), Attribute::ByVal))
+        return false;
+    Offsets offsets;
+    DenseMap<BasicBlock *, APInt> incoming;
+    incoming.try_emplace(&f->getEntryBlock(), delta);
+    SmallPtrSet<BasicBlock *, 8> seen;
+    std::optional<APInt> result;
+    for (auto *block : ReversePostOrderTraversal<Function *>(f)) {
+      seen.insert(block);
+      APInt next = incoming.find(block)->second;
+      for (auto &i : *block)
+        if (!increment(i, next, offsets, &call))
+          return false;
+      if (succ_empty(block)) {
+        if (!isa<ReturnInst>(block->getTerminator()) || (result && *result != next))
+          return false;
+        result = next;
+      }
+      for (auto *succ : successors(block)) {
+        auto [it, fresh] = incoming.try_emplace(succ, next);
+        if (seen.contains(succ) || (!fresh && it->second != next))
+          return false;
+      }
+    }
+    if (!result)
+      return false;
+    delta = *result;
     return true;
   };
   DenseMap<BasicBlock *, APInt> before;
@@ -1128,17 +1187,12 @@ static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &
   while (!work.empty()) {
     auto *bb = work.pop_back_val();
     APInt delta = before.find(bb)->second;
+    Offsets offsets;
     for (auto &i : *bb) {
       if (auto *call = dyn_cast<CallInst>(&i); call && !nondetValue(i)) {
-        auto *f = call->getCalledFunction();
-        if (!f || f->size() != 1 || call->hasOperandBundles() || !call->arg_empty() ||
-            f->getFunctionType() != call->getFunctionType() ||
-            !isa<ReturnInst>(f->front().getTerminator()))
+        if (!helper(*call, delta))
           return false;
-        for (auto &j : f->front())
-          if (!increment(j, delta))
-            return false;
-      } else if (!increment(i, delta)) {
+      } else if (!increment(i, delta, offsets)) {
         return false;
       }
       if (bb == header && !delta.isZero())

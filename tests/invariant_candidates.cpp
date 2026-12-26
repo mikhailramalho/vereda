@@ -2,6 +2,7 @@
 // small loops: what each proposes, and that a wrapping loop gets no interval.
 #undef NDEBUG
 #include "analysis/intervals.h"
+#include "analysis/index_range.h"
 #include "analysis/state_closure.h"
 #include "analysis/affine.h"
 #include "analysis/integer_rows.h"
@@ -377,6 +378,71 @@ body:
   assert(any_of(cs, [](const Candidate &c) {
     return c.witness && c.witness->origin == "register update field 0";
   }));
+}
+
+// Visit all PHI edges by predecessor, including one past the first
+// four. Each shared doubling contributes exactly one detached operation.
+static void sharedRegisterUpdates() {
+  std::string ir = R"(
+define void @main() {
+entry:
+  br label %head
+head:
+  %byte = phi i8 [0, %entry], [%low, %join]
+  %word = phi i32 [0, %entry], [%wide, %join]
+  %choice = call i32 @__VERIFIER_nondet_uint()
+  switch i32 %choice, label %a [ i32 1, label %b
+                                 i32 2, label %c
+                                 i32 3, label %d
+                                 i32 4, label %e ]
+a: br label %join
+b: br label %join
+c: br label %join
+d: br label %join
+e:
+  %v0 = call i32 @__VERIFIER_nondet_uint()
+)";
+  for (int n = 1; n <= 24; ++n) {
+    auto prev = "%v" + std::to_string(n - 1);
+    ir += "%v" + std::to_string(n) + " = add i32 " + prev + ", " + prev + "\n";
+  }
+  ir += R"(
+  %field = trunc i32 %v24 to i8
+  br label %join
+join:
+  %low = phi i8 [0, %a], [0, %b], [0, %c], [0, %d], [%field, %e]
+  %wide = phi i32 [%v0, %e], [0, %d], [0, %c], [0, %b], [0, %a]
+  br label %head
+}
+)";
+  auto module = parse(ir);
+  auto cs = reachableCandidates(*module->getFunction("main"), true);
+  assert(any_of(cs, [](const Candidate &c) {
+    return c.witness && c.witness->origin == "register update field 0" &&
+           c.witness->instructions.size() == 26;
+  }));
+}
+
+static void indexConditions() {
+  auto module = parse(R"(
+define internal void @require(i1 %ok) {
+  br i1 %ok, label %yes, label %no
+yes: ret void
+no: unreachable
+}
+define i32 @index(i32 %x, i1 %choose) {
+  %high = icmp ugt i32 %x, 9
+  %low = xor i1 %high, true
+  %eq = icmp eq i32 10, %x
+  %both = or i1 %eq, %low
+  %ok = select i1 %choose, i1 %both, i1 %eq
+  call void @require(i1 %ok)
+  ret i32 %x
+}
+)");
+  auto &f = *module->getFunction("index");
+  IndexRanges ranges;
+  assert(ranges.magnitude(f.getArg(0), f.front().getTerminator()) == 10);
 }
 
 static void nestedCellRelations() {
@@ -1258,6 +1324,8 @@ int main() {
   nestedCellRelations();
   globalCellRelations();
   sparseRegisterUpdates();
+  sharedRegisterUpdates();
+  indexConditions();
   descriptionText();
   conditionalCounterBounds();
   unsignedCountBounds();

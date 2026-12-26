@@ -914,14 +914,15 @@ static bool supportedBody(Loop &loop, Function &entry, const Value *byteBase,
   if (!prefixHelpers || !visited.empty())
     return visited.empty();
   // The prefix audit excludes memory and undefined inputs. In reverse
-  // call order mark straight-line computations whose callees are also
+  // call order mark acyclic computations whose callees are also
   // deterministic. A nondet, assumption or abort excludes every caller.
   SmallPtrSet<Function *, 8> pure;
   for (Function *f : reverse(order)) {
-    if (f->size() != 1 || !f->getReturnType()->isIntegerTy() ||
-        !isa<ReturnInst>(f->front().getTerminator()))
+    if (!f->getReturnType()->isIntegerTy() || any_of(*f, [](BasicBlock &b) {
+          return succ_empty(&b) && !isa<ReturnInst>(b.getTerminator());
+        }))
       continue;
-    if (all_of(f->front(), [&](Instruction &i) {
+    if (all_of(instructions(f), [&](Instruction &i) {
           auto *c = dyn_cast<CallInst>(&i);
           return !c || pure.contains(c->getCalledFunction());
         })) {
@@ -961,20 +962,27 @@ static bool changingStepRank(Loop &loop, const Transition &tr, encode::Terms &t,
     SmallVector<unsigned, 4> steps;
     Term d = step;
     bool reverse = false;
-    while (steps.size() < 8) {
+    DenseSet<unsigned> seen;
+    while (true) {
       auto pos = llvm::find(tr.pre, d);
       if (pos == tr.pre.end())
         break;
       unsigned j = pos - tr.pre.begin();
-      Term a, b;
-      if (!t.isAdd(tr.post[j], a, b))
+      if (!seen.insert(j).second)
         break;
-      if (t.constant(a))
+      Term a, b;
+      bool sub = t.isSub(tr.post[j], a, b);
+      if (!sub && !t.isAdd(tr.post[j], a, b))
+        break;
+      if (!sub && t.constant(a))
         std::swap(a, b);
       auto *c = t.constant(b);
       if (!c || c->isZero())
         break;
-      reverse = c->isNegative();
+      bool decreasing = sub ? (-*c).isNegative() : c->isNegative();
+      if (!steps.empty() && reverse != decreasing)
+        break;
+      reverse = decreasing;
       steps.push_back(j);
       d = a;
       if (d == step)

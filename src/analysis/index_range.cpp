@@ -30,6 +30,11 @@ static bool returnsOnlyIfSet(Argument &arg) {
     CmpPredicate pred;
     BasicBlock *set, *unset;
     // With arg zero only one successor of a test against zero is possible.
+    if (auto *br = dyn_cast<CondBrInst>(end); br && br->getCondition() == &arg) {
+      if (seen.insert(br->getSuccessor(1)).second)
+        work.push_back(br->getSuccessor(1));
+      continue;
+    }
     if (match(end, m_Br(m_ICmp(pred, m_Specific(&arg), m_Zero()), set, unset)) &&
         ICmpInst::isEquality(pred)) {
       BasicBlock *next = pred == ICmpInst::ICMP_EQ ? set : unset;
@@ -71,27 +76,60 @@ struct IndexRanges::Facts {
   // here runs between its definition and the use of cond. A phi keeps that
   // only below the block of the definition: at a loop header, it may hold a
   // test of the value index had in the round before.
-  ConstantRange whereSet(Value *cond, Value *index, unsigned depth = 0) {
+  // Compute both polarities directly. Complementing an overapproximation
+  // of the true arm would underapproximate the false arm.
+  using Conditions = DenseMap<std::pair<Value *, unsigned>, ConstantRange>;
+  ConstantRange whereSet(Value *cond, Value *index, bool set, Conditions &memo) {
     auto all = ConstantRange::getFull(index->getType()->getIntegerBitWidth());
-    if (auto *k = dyn_cast<ConstantInt>(cond); k && k->isZero())
-      return all.inverse();
-    if (depth > 6)
-      return all;
+    auto key = std::make_pair(cond, unsigned(set));
+    auto [it, fresh] = memo.try_emplace(key, all);
+    if (!fresh)
+      return it->second; // A cyclic dependency is unconstrained.
+    auto result = conditionRange(cond, index, set, memo);
+    memo.find(key)->second = result;
+    return result;
+  }
+
+  ConstantRange conditionRange(Value *cond, Value *index, bool set, Conditions &memo) {
+    auto all = ConstantRange::getFull(index->getType()->getIntegerBitWidth());
+    if (auto *k = dyn_cast<ConstantInt>(cond))
+      return k->isZero() == set ? all.inverse() : all;
     if (isa<ZExtInst, SExtInst>(cond))
-      return whereSet(cast<CastInst>(cond)->getOperand(0), index, depth + 1);
+      return whereSet(cast<CastInst>(cond)->getOperand(0), index, set, memo);
     if (auto *cmp = dyn_cast<ICmpInst>(cond)) {
-      auto *k = dyn_cast<ConstantInt>(cmp->getOperand(1));
-      if (k && cmp->getOperand(0) == index)
-        return ConstantRange::makeExactICmpRegion(cmp->getPredicate(), k->getValue());
-      if (k && k->isZero() && cmp->getPredicate() == ICmpInst::ICMP_NE)
-        return whereSet(cmp->getOperand(0), index, depth + 1);
+      auto pred = set ? cmp->getPredicate() : cmp->getInversePredicate();
+      Value *x = cmp->getOperand(0), *y = cmp->getOperand(1);
+      if (isa<ConstantInt>(x)) {
+        std::swap(x, y);
+        pred = ICmpInst::getSwappedPredicate(pred);
+      }
+      auto *k = dyn_cast<ConstantInt>(y);
+      if (k && x == index)
+        return ConstantRange::makeExactICmpRegion(pred, k->getValue());
+      if (k && k->isZero() && ICmpInst::isEquality(pred))
+        return whereSet(x, index, pred == ICmpInst::ICMP_NE, memo);
       return all;
     }
     using namespace PatternMatch;
     Value *a, *b;
-    if (match(cond, m_LogicalAnd(m_Value(a), m_Value(b))) ||
-        match(cond, m_And(m_Value(a), m_Value(b))))
-      return whereSet(a, index, depth + 1).intersectWith(whereSet(b, index, depth + 1));
+    if (cond->getType()->isIntegerTy(1) && match(cond, m_Not(m_Value(a))))
+      return whereSet(a, index, !set, memo);
+    if (auto *sel = dyn_cast<SelectInst>(cond)) {
+      auto arm = [&](bool taken) {
+        return whereSet(sel->getCondition(), index, taken, memo)
+            .intersectWith(whereSet(sel->getOperand(taken ? 1 : 2), index, set, memo));
+      };
+      return arm(true).unionWith(arm(false));
+    }
+    bool both = match(cond, m_And(m_Value(a), m_Value(b)));
+    if (both || match(cond, m_Or(m_Value(a), m_Value(b)))) {
+      // For wider integers, zero AND does not imply a zero operand.
+      if (both && !set && !cond->getType()->isIntegerTy(1))
+        return all;
+      auto lhs = whereSet(a, index, set, memo);
+      auto rhs = whereSet(b, index, set, memo);
+      return both == set ? lhs.intersectWith(rhs) : lhs.unionWith(rhs);
+    }
     auto *phi = dyn_cast<PHINode>(cond);
     if (!phi)
       return all;
@@ -100,7 +138,7 @@ struct IndexRanges::Facts {
       return all;
     auto merged = all.inverse();
     for (unsigned n = 0; n < phi->getNumIncomingValues(); ++n) {
-      auto one = whereSet(phi->getIncomingValue(n), index, depth + 1);
+      auto one = whereSet(phi->getIncomingValue(n), index, set, memo);
       if (!one.isFullSet() && !one.isEmptySet())
         one = one.intersectWith(
             values.getConstantRangeOnEdge(index, phi->getIncomingBlock(n), phi->getParent(), phi));
@@ -116,12 +154,17 @@ struct IndexRanges::Facts {
       range = range.intersectWith(other, ConstantRange::Signed);
     };
     narrow(evolution.getSignedRange(evolution.getSCEV(index)));
+    Conditions memo;
     for (auto [call, cond] : guards)
       if (dom.dominates(call, use))
-        narrow(whereSet(cond, index));
-    if (auto *op = dyn_cast<BinaryOperator>(index); op && isa<ConstantInt>(op->getOperand(1)))
-      narrow(numerical::evalBinary(op->getOpcode(), at(op->getOperand(0), use),
-                                   cast<ConstantInt>(op->getOperand(1))->getValue()));
+        narrow(whereSet(cond, index, true, memo));
+    if (auto *op = dyn_cast<BinaryOperator>(index)) {
+      Value *x = op->getOperand(0), *y = op->getOperand(1);
+      if (op->isCommutative() && isa<ConstantInt>(x))
+        std::swap(x, y);
+      if (auto *k = dyn_cast<ConstantInt>(y))
+        narrow(numerical::evalBinary(op->getOpcode(), at(x, use), k->getValue()));
+    }
     if (isa<ZExtInst, SExtInst>(index))
       narrow(numerical::evalCast(cast<CastInst>(index)->getOpcode(),
                                  at(cast<CastInst>(index)->getOperand(0), use),
