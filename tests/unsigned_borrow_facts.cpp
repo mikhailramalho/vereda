@@ -30,6 +30,20 @@ int main() {
     assert(t.isFalse(enc.assuming(overflow)));
     assert(t.retainedCount() <= count);
   }
+  // An identity-only callback has no order graph. A known equality
+  // discharges the query without visiting any other order or creating it.
+  {
+    auto sort = (*solver)->mkBVSort(32);
+    auto a = t.symbol("raw_a", sort), b = t.symbol("raw_b", sort);
+    auto eq = t.eq(a, b), lt = t.ult(a, b);
+    unsigned calls = 0;
+    auto count = t.retainedCount();
+    assert(t.decide(lt, {}, [&](const Term &x) {
+      ++calls;
+      return x == eq ? 1 : -1;
+    }) == 0);
+    assert(calls == 2 && t.retainedCount() <= count);
+  }
   for (unsigned width : {1u, 8u, 32u, 64u, 128u}) {
     auto sort = (*solver)->mkBVSort(width);
     auto u = t.symbol("u" + std::to_string(width), sort);

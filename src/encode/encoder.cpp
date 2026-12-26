@@ -1378,15 +1378,16 @@ Term Encoder::fcmp(CmpInst::Predicate p, Term left, Term right, Type *ty, unsign
     Term a = fcmp(p, onLeft ? yes : left, onLeft ? right : yes, ty, splits, true);
     Term b = fcmp(p, onLeft ? no : left, onLeft ? right : no, ty, splits, true);
     auto under = [&](Term result, Term condition) {
-      llvm::SmallVector<std::pair<Term, bool>, 8> literals;
+      if (t.constant(result)) return result;
+      llvm::SmallVector<std::pair<camada::SMTExprRef, bool>, 8> literals;
       t.truths(condition, true, [&](const Term &x, bool holds) {
-        if (literals.size() < 32) literals.emplace_back(x, holds);
+        if (literals.size() < 32) literals.emplace_back(t.solverTerm(x), holds);
       });
       auto truth = [&](const Term &x) {
-        for (auto &[lit, holds] : literals)
-          // Backend expression identity also recognizes separately wrapped FP
-          // predicates; this is structural equality, never a solver query.
-          if (*t.solverTerm(x) == *t.solverTerm(lit)) return int(holds);
+        // Backend identity also recognizes separately wrapped FP predicates.
+        auto expression = t.solverTerm(x);
+        for (const auto &[lit, holds] : literals)
+          if (*expression == *lit) return int(holds);
         return -1;
       };
       return t.assuming(result, [](const Term &) -> std::optional<Terms::Bounds> {

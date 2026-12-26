@@ -937,6 +937,7 @@ struct PointsTo::Graph {
     unsigned scannedFunctions = 0;
     bool intToPtrEscaped = false;
     struct MemCopyCursor {
+      std::optional<unsigned> hub;
       size_t seenSrc = 0, seenDst = 0;
       size_t seenDstForUnknownSrc = 0, seenSrcForUnknownDst = 0;
     };
@@ -1095,35 +1096,29 @@ struct PointsTo::Graph {
             escapeObject(nodes[src].objects[i]);
           cur.seenSrcForUnknownDst = srcSize;
         }
-        auto propagatePair = [&](const Value *sObj, const Value *dObj) {
-          collapseObject(dObj);
-          unsigned sc = cell(sObj), dc = cell(dObj);
-          // A partial or shifted transfer can assemble a representation
-          // different from either original pointer. Retain positive facts
-          // for hints, but never claim the resulting set is complete.
-          if (!nodes[dc].unknown) {
-            markUnknown(dc);
-            progress = true;
-          }
+        // Each destination receives the union of all source cells. Share
+        // that union within this transfer, including facts discovered later.
+        // Wait for a pair before escaping sources or collapsing destinations.
+        if (!srcSize || !dstSize) continue;
+        if (!cur.hub) cur.hub = make();
+        for (size_t i = cur.seenSrc; i < srcSize; ++i) {
+          unsigned sc = cell(nodes[src].objects[i]);
           escapeNode(sc);
-          if (sc != dc && !nodes[sc].copies.contains(dc)) {
-            copy(sc, dc);
-            progress = true;
-          }
-        };
-        // Stop the Cartesian product as soon as the graph is unusable.
-        for (size_t i = cur.seenSrc; i < srcSize; ++i)
-          for (size_t j = 0; j < dstSize; ++j) {
-            propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
-            if (exhausted)
-              return;
-          }
-        for (size_t i = 0; i < cur.seenSrc; ++i)
-          for (size_t j = cur.seenDst; j < dstSize; ++j) {
-            propagatePair(nodes[src].objects[i], nodes[dst].objects[j]);
-            if (exhausted)
-              return;
-          }
+          copy(sc, *cur.hub);
+          progress = true;
+          if (exhausted) return;
+        }
+        for (size_t j = cur.seenDst; j < dstSize; ++j) {
+          const Value *object = nodes[dst].objects[j];
+          collapseObject(object);
+          unsigned dc = cell(object);
+          // A partial or shifted transfer can assemble a representation
+          // different from either original pointer. Keep positive hints.
+          markUnknown(dc);
+          copy(*cur.hub, dc);
+          progress = true;
+          if (exhausted) return;
+        }
         cur.seenSrc = srcSize;
         cur.seenDst = dstSize;
       }

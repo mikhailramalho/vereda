@@ -46,6 +46,18 @@ int main() {
     return (*solver)->checkSatAssuming({(*solver)->mkNot(
                (*solver)->mkEqual(raw, t.solverTerm(folded)))}) == camada::CheckResult::UNSAT;
   };
+  // In all four positions the repeated leaf becomes the default.
+  for (bool outer : {false, true})
+    for (bool inner : {false, true}) {
+      Term x = t.bv(1, 8), y = t.bv(2, 8);
+      Term arm = t.ite(q, inner ? x : y, inner ? y : x);
+      Term folded = t.ite(p, outer ? arm : y, outer ? y : arm);
+      Term guard, yes, no;
+      assert(t.split(folded, guard, yes, no));
+      auto raw = (*solver)->mkIte(t.solverTerm(p), t.solverTerm(outer ? arm : y),
+                                  t.solverTerm(outer ? y : arm));
+      assert(equivalent(raw, folded));
+    }
   // Rebuilding the same guard must preserve both its value and order.
   // A different literal on the same spine must still see contradictions.
   {
