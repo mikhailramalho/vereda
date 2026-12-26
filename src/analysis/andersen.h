@@ -34,7 +34,11 @@ public:
 
   // The value ir gives an uninitialised pointer counts as unknown, unless
   // the caller ignores what runs after an undefined access through one.
-  explicit PointsTo(const llvm::Function &entry, bool uninitialisedUnknown = true);
+  // With outsideNames, escaped also counts what code outside the program may
+  // read by itself: globals without ir's vereda.inside mark, and what the
+  // program prints. The others ask only what the program's own calls let out.
+  explicit PointsTo(const llvm::Function &entry, bool uninitialisedUnknown = true,
+                    bool outsideNames = false);
   ~PointsTo();
 
   bool valid() const;

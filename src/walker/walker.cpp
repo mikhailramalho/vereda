@@ -322,7 +322,7 @@ struct ModuleCache::Facts {
   DenseMap<const AllocaInst *, bool> mortals;
   DenseMap<const Value *, bool> exposes;
   DenseMap<const Value *, bool> capturedProvenance;
-  std::unique_ptr<analysis::PointsTo> pointsTo;
+  std::unique_ptr<analysis::PointsTo> pointsTo, outsidePointsTo; // the second with outsideNames
   // Integers that may hold a heap address: as found where the walk loaded
   // them, and for every load that could read one.
   std::optional<ir::AddressIntegers> addresses, anyAddresses;
@@ -795,6 +795,10 @@ public:
         opaquePublicAddress = true;
       return g->isDeclaration() || exposed(g);
     }, [this](const GlobalValue *g) { return observed(g); });
+    if (!opts.induction && !addressLeavesUnseen(m))
+      for (const GlobalVariable &g : m.globals())
+        if (neverLeaves(g))
+          mem.keepInside(mem.global(&g));
     trace.pointerBits = mem.pointerBits();
     for (GlobalVariable &g : m.globals())
       if (const NamedObject *var = namedObject(&g))
@@ -5296,6 +5300,48 @@ private:
       it->second = tracker.run();
     }
     return it->second;
+  }
+
+  // Whether the address of g stays in the program: PointsTo follows what is
+  // passed to code without a body, stored where such code can read it, named
+  // by what such code can name, printed or made an integer, and what can be
+  // reached from there, on every path. Only ir's vereda.inside globals
+  // qualify, so none of the library models', which it does not look into.
+  bool neverLeaves(const GlobalVariable &g) {
+    if (!g.hasMetadata("vereda.inside") || g.isConstant() || g.isThreadLocal() || !exposed(&g) ||
+        observed(&g))
+      return false;
+    auto &pt = statics.outsidePointsTo;
+    if (!pt)
+      pt = std::make_unique<analysis::PointsTo>(*entryFn, true, /*outsideNames=*/true);
+    return !pt->escaped(&g);
+  }
+
+  // Whether an address may get out where PointsTo does not see it: a call that
+  // only reads memory may give one it is passed back as a number, an asm may
+  // name a global in its text, and ir may have made a local of a global that
+  // outside code can read.
+  static bool addressLeavesUnseen(const Module &m) {
+    if (m.getNamedMetadata("vereda.outside.stores"))
+      return true;
+    TargetLibraryInfoImpl impl(m.getTargetTriple());
+    TargetLibraryInfo tli(impl);
+    for (const Function &f : m)
+      for (const Instruction &i : instructions(f)) {
+        auto *c = dyn_cast<CallBase>(&i);
+        if (!c || isa<IntrinsicInst>(c))
+          continue;
+        if (c->isInlineAsm() && !ir::asmMutableGlobals(*c).empty())
+          return true;
+        const Function *callee = ir::calledFunction(*c);
+        LibFunc lib;
+        if (c->getType()->isVoidTy() || c->getType()->isPointerTy() || !c->onlyReadsMemory() ||
+            (callee && (!callee->isDeclaration() || tli.getLibFunc(*callee, lib))))
+          continue;
+        if (any_of(c->args(), [](const Use &a) { return a->getType()->isPointerTy(); }))
+          return true;
+      }
+    return !m.getModuleInlineAsm().empty();
   }
 
   // Address bytes can outlive a call without capturing pointer provenance.
@@ -16304,6 +16350,8 @@ private:
     if (name == "__VERIFIER_nondet_memory" || name == "__vereda_input_memory") {
       Term p = enc.value(c.getArgOperand(0)), len = enc.value(c.getArgOperand(1));
       bool input = name == "__vereda_input_memory";
+      if (!input)
+        mem.keepNothingInside();
       if (input) {
         Term touched = t.land(guard, t.lnot(t.eq(len, t.bv(0, len.width()))));
         const Instruction &at = c.getDebugLoc() || !site ? c : *site;
@@ -17052,6 +17100,8 @@ private:
                   name.starts_with("__vereda_unknown_target"))
                      ? mem.headerPointer()
                      : enc.fresh(c.getType(), tag(), true);
+      if (c.getType()->isPointerTy())
+        mem.cameFromOutside(mem.address(ret), t.boolean(true));
       // C17 7.21.8.2: fwrite returns at most nmemb, and 0 when size or
       // nmemb is 0.
       if (name == "fwrite" && c.arg_size() == 4 &&

@@ -282,6 +282,15 @@ public:
   void allocateGlobals(const llvm::Module &m,
                        const std::function<bool(const llvm::GlobalValue *)> &exposed,
                        const std::function<bool(const llvm::GlobalValue *)> &observed = {});
+  // The address of static object p never leaves the program: no pointer that
+  // comes from outside it (EnvProvenance bytes, a bodyless call's result)
+  // points into p. Only for an object that is not observed: another object's
+  // one-past address may be the start of an observed one.
+  void keepInside(encode::Term p) { kept.push_back(t.constant(object(p))->getZExtValue()); }
+  // From now on such a pointer may (__VERIFIER_nondet_memory gives any bytes).
+  void keepNothingInside() { kept.clear(); }
+  // Where when holds, address a came from outside the program.
+  void cameFromOutside(encode::Term a, encode::Term when);
   encode::Term global(const llvm::GlobalValue *g) const;
   void bindGlobal(const llvm::GlobalValue *g, encode::Term pointer) { globals[g] = pointer; }
   // g's object, or no term for a function whose address is not taken.
@@ -928,6 +937,7 @@ private:
   const llvm::DataLayout &dl;
   unsigned ptrBits;
   std::vector<Object> objects;
+  llvm::SmallVector<uint64_t, 8> kept; // keepInside
   // Sorted object IDs that are exposed (always starts with 0), maintained
   // incrementally so Memory::candidates can merge in O(|res| + |exposed|).
   std::vector<uint64_t> exposedObjects; // index = object id; 0 is null
