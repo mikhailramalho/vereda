@@ -7295,9 +7295,7 @@ Error separateInductionCalls(Function &entry, bool unreachCall) {
       StringRef name = g->getName();
       if (name == "reach_error" || name.starts_with("__ubsan_") ||
           name.starts_with("__vereda_") || name.starts_with("_R") ||
-          name.starts_with("_ZN") ||
-          (g->getMetadata("vereda.linked.model") &&
-           is_contained({"memcmp", "bcmp", "memchr", "strlen", "puts", "fputs", "perror"}, name)))
+          name.starts_with("_ZN") || interceptedModel(*c, *g))
         continue;
       // Only copied functions need origins. Retain tags inherited from
       // inner callees, which were expanded earlier in this order.
