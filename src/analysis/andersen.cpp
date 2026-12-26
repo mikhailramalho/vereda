@@ -29,8 +29,8 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
   if (ir::isPthreadSyncNoPointerStore(name) || ir::endsProcess(name) ||
       ir::reportsError(name, call.arg_size()))
     return true;
-  if (is_contained<StringRef>({"free", "__VERIFIER_atomic_begin", "__VERIFIER_atomic_end",
-                               "__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
+  if (ir::atomicMarker(ir::syncOp(name)) ||
+      is_contained<StringRef>({"free", "__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
                                "sched_yield"},
                               name))
     return true;
@@ -484,7 +484,8 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_create" && call.arg_size() >= 4) {
+    auto sync = ir::syncOp(name);
+    if (sync == ir::SyncOp::Create && call.arg_size() >= 4) {
       const Value *start = call.getArgOperand(2);
       const Value *arg = call.getArgOperand(3);
       unsigned argNode = arg->getType()->isPointerTy() ? value(arg) : make();
@@ -505,7 +506,7 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_join" && call.arg_size() >= 2) {
+    if (sync == ir::SyncOp::Join && call.arg_size() >= 2) {
       const Value *retSlot = call.getArgOperand(1);
       if (!isa<ConstantPointerNull>(retSlot))
         escapeNode(threadResults);
@@ -521,7 +522,7 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_exit") {
+    if (sync == ir::SyncOp::Exit) {
       // Its argument is the thread's result, as in startThread.
       for (const Value *arg : call.args())
         if (arg->getType()->isPointerTy())
