@@ -203,14 +203,16 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
         ++stores[g];
         if (!store->getValueOperand()->getType()->isIntegerTy())
           continue;
-        auto *add = dyn_cast<BinaryOperator>(store->getValueOperand());
-        if (!add || add->getOpcode() != Instruction::Add || store->isVolatile() || store->isAtomic())
+        auto *bin = dyn_cast<BinaryOperator>(store->getValueOperand());
+        if (!bin ||
+            (bin->getOpcode() != Instruction::Add && bin->getOpcode() != Instruction::Sub) ||
+            store->isVolatile() || store->isAtomic())
           continue;
-        auto *load = dyn_cast<LoadInst>(add->getOperand(0));
-        auto *constant = dyn_cast<ConstantInt>(add->getOperand(1));
-        if (!load || !constant) {
-          load = dyn_cast<LoadInst>(add->getOperand(1));
-          constant = dyn_cast<ConstantInt>(add->getOperand(0));
+        auto *load = dyn_cast<LoadInst>(bin->getOperand(0));
+        auto *constant = dyn_cast<ConstantInt>(bin->getOperand(1));
+        if ((!load || !constant) && bin->getOpcode() == Instruction::Add) {
+          load = dyn_cast<LoadInst>(bin->getOperand(1));
+          constant = dyn_cast<ConstantInt>(bin->getOperand(0));
         }
         if (!load || !constant || load->isVolatile() || load->isAtomic() ||
             (load->getPointerOperand() != store->getPointerOperand() &&
@@ -224,7 +226,9 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
         // Adding d to bits [lo, lo+bits) adds d*2^lo to the cell modulo
         // 2^(lo+bits). A carry out of the slice never reaches higher bytes.
         unsigned lo = dl.isLittleEndian() ? offset * 8 : w - bits - offset * 8;
-        GlobalStep effect{g, constant->getValue().zextOrTrunc(w) << lo};
+        APInt delta = bin->getOpcode() == Instruction::Sub ? -constant->getValue()
+                                                           : constant->getValue();
+        GlobalStep effect{g, delta.zextOrTrunc(w) << lo};
         effect.discard = w - bits - lo;
         effect.others = std::move(alternatives);
         effect.repeat(i, scope, li, dt, se);
@@ -253,8 +257,9 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
     }
   }
   cache.active.erase(&f);
-  // Compose fixed additive effects before returning to the caller. Use
-  // the coarsest projection when the stores touch different slices.
+  // Compose additive effects before returning to the caller. Fixed
+  // dominating stores sum directly; conditional/variable stores combine by
+  // GCD of their strides so branch updates still yield a valid congruence.
   DenseMap<GlobalVariable *, unsigned> first;
   for (unsigned i = 0; i < out.size(); ++i) {
     auto &s = out[i];
@@ -262,9 +267,21 @@ static std::vector<GlobalStep> globalSteps(Function &f, Loop *outer, Andersen &g
     if (fresh)
       continue;
     auto &base = out[it->second];
-    if (!base.variable && !s.variable && base.others == s.others) {
+    if (base.others != s.others)
+      continue;
+    if (!base.variable && !s.variable) {
       base.step += s.step;
       base.discard = std::max(base.discard, s.discard);
+      --stores[s.global];
+      s.valid = false;
+    } else {
+      if (base.step.isZero())
+        base.step = s.step;
+      else if (!s.step.isZero())
+        base.step = APIntOps::GreatestCommonDivisor(base.step.abs(), s.step.abs());
+      base.discard = std::max(base.discard, s.discard);
+      base.variable = true;
+      base.trip = nullptr;
       --stores[s.global];
       s.valid = false;
     }
@@ -381,27 +398,16 @@ struct ExitCounter {
 // Find an affine counter in the header's exit test. Its bounds,
 // and every relation proposed from it below, still need induction checks.
 static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
-  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
-  if (!branch || loop.contains(branch->getSuccessor(0)) ==
-                     loop.contains(branch->getSuccessor(1)))
+  auto guard = normalizeLoopGuard(loop, loop.getHeader());
+  if (!guard || !guard->exits)
     return std::nullopt;
-  auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
-  if (!cmp)
-    return std::nullopt;
-  auto predicate = cmp->getPredicate();
-  auto *phi = dyn_cast<PHINode>(cmp->getOperand(0));
-  Value *limit = cmp->getOperand(1);
-  if (!phi) {
-    phi = dyn_cast<PHINode>(limit);
-    limit = cmp->getOperand(0);
-    predicate = ICmpInst::getSwappedPredicate(predicate);
-  }
-  if (!loop.contains(branch->getSuccessor(0)))
-    predicate = ICmpInst::getInversePredicate(predicate);
+  auto *phi = dyn_cast<PHINode>(guard->tested);
+  Value *limit = guard->limit;
+  auto predicate = guard->pred;
   bool unsignedGuard = predicate == ICmpInst::ICMP_ULT || predicate == ICmpInst::ICMP_ULE;
   bool signedGuard = predicate == ICmpInst::ICMP_SLT || predicate == ICmpInst::ICMP_SLE;
   if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy() ||
-      !loop.isLoopInvariant(limit) || !(unsignedGuard || (signedGuard && !loop.getSubLoops().empty())))
+      !(unsignedGuard || (signedGuard && !loop.getSubLoops().empty())))
     return std::nullopt;
   auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
   if (!rec || rec->getLoop() != &loop || !rec->isAffine())
@@ -603,20 +609,12 @@ static void countBounds(std::vector<Candidate> &out, Loop &loop, ScalarEvolution
   BasicBlock *exit = loop.getExitingBlock(), *latch = loop.getLoopLatch();
   if (!entry || !latch || !exit || (exit != header && exit != latch))
     return;
-  auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
-  auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
-  if (!cmp)
+  auto guard = normalizeLoopGuard(loop, exit);
+  if (!guard || !guard->tested->getType()->isIntegerTy() ||
+      !isa<Argument, Instruction, ConstantInt>(guard->limit))
     return;
-  auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate()
-                                                     : cmp->getInversePredicate();
-  Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-  if (loop.isLoopInvariant(tested)) {
-    std::swap(tested, limit);
-    pred = ICmpInst::getSwappedPredicate(pred);
-  }
-  if (!loop.isLoopInvariant(limit) || !tested->getType()->isIntegerTy() ||
-      !isa<Argument, Instruction, ConstantInt>(limit))
-    return;
+  Value *tested = guard->tested, *limit = guard->limit;
+  auto pred = guard->pred;
   PHINode *index = nullptr;
   for (PHINode &p : header->phis())
     if (&p == tested || (exit == latch && p.getIncomingValueForBlock(latch) == tested)) {

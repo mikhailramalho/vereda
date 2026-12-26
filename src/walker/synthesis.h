@@ -13,4 +13,10 @@ using RankQuery = llvm::function_ref<bool(encode::Term, llvm::ArrayRef<encode::T
 bool synthesise(encode::Terms &t, encode::Term next,
                 llvm::ArrayRef<encode::Term> pre, llvm::ArrayRef<encode::Term> post,
                 RankQuery query, bool checkStutterFirst = false);
+
+// Synthesise a two-phase ranking by splitting next on a closed phase predicate
+// P(pre) (next && P(pre) => P(post)) and ranking both phases via synthesise.
+bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
+                          llvm::ArrayRef<encode::Term> pre,
+                          llvm::ArrayRef<encode::Term> post, RankQuery query);
 }
