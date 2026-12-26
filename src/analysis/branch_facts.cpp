@@ -23,14 +23,18 @@ BranchFacts::BranchFacts(const BasicBlock &header) : header(&header) {
       for (Value *v : phi.incoming_values())
         if (isa<Argument>(v) || (isa<Instruction>(v) && above.contains(cast<Instruction>(v)->getParent())))
           copy(v);
+      // Fit the evolving state only. Fixed inputs remain available in
+      // guards and comparisons without adding free columns to every side.
       terms.insert(&phi);
-      for (auto [v, from] : zip(phi.incoming_values(), phi.blocks()))
-        if (!dt.dominates(&header, from) && leaves.contains(v))
-          terms.insert(v);
     }
   sides.emplace_back();
   SetVector<Value *> guards, tests;
   auto add = [&](CmpInst::Predicate p, Value *a, Value *b) {
+    // A missing point is a poor separator. Fitting one disequality per
+    // unvisited constant on each side enumerates the control states. Keep
+    // the comparison as a guard, and learn convex bounds on its operands.
+    if (p == ICmpInst::ICMP_NE && (isa<Constant>(a) || isa<Constant>(b)))
+      return;
     if (carried.contains(a) || carried.contains(b))
       tests.insert(emit(new ICmpInst(p, a, b)));
   };
@@ -145,84 +149,6 @@ Value *BranchFacts::copy(Value *root) {
   return copies.lookup(root);
 }
 
-// Rewrite the equations of a side with the smallest numbers these two steps
-// reach. Neither changes the solutions. An equation can be scaled by an
-// odd number: 3x = y can come out as x = K * y with K the inverse of 3.
-// Euclid's algorithm on a coefficient and the modulus lists the multiples that
-// make it small. And a multiple of another equation can be taken off: with
-// 2^31 * x = 0, y = (2^31 + 1) * x is y = x. The constant counts too: from one
-// run that started with n = 1234 and has x = 1235, x = n + 1 is left, not the
-// value of an input.
-void BranchFacts::reduce(std::vector<Row> &rows) {
-  // A common power of two is not counted: 2^31 * x = 0 is x = 0 modulo 2.
-  auto size = [&](const Row &row) {
-    unsigned bits = width - commonShift(row);
-    APInt sum = row.constant.lshr(width - bits).trunc(bits).abs().zext(2 * width);
-    for (const APInt &k : row.coefficients)
-      sum += k.lshr(width - bits).trunc(bits).abs().zext(2 * width);
-    return sum;
-  };
-  auto replace = [&](Row &row, Row other) {
-    if (!size(other).ult(size(row)))
-      return false;
-    row = std::move(other);
-    row.claim = nullptr;
-    return true;
-  };
-  auto scaled = [&](Row &row) {
-    for (const APInt &k : row.coefficients) {
-      // Invariant: factor * k == rest modulo 2^width.
-      APInt before(width + 1, 0), rest = k.zext(width + 1);
-      before.setBit(width);
-      APInt last(width, 0), factor(width, 1);
-      while (!rest.isZero()) {
-        if (factor[0]) {
-          Row other = row;
-          for (APInt &c : other.coefficients)
-            c *= factor;
-          other.constant *= factor;
-          if (replace(row, std::move(other)))
-            return true;
-        }
-        APInt quotient = before.udiv(rest);
-        before -= quotient * rest;
-        last -= quotient.trunc(width) * factor;
-        std::swap(before, rest);
-        std::swap(last, factor);
-      }
-    }
-    return false;
-  };
-  auto combined = [&](Row &row, const Row &by) {
-    auto columns = zip(concat<const APInt>(row.coefficients, ArrayRef(row.constant)),
-                       concat<const APInt>(by.coefficients, ArrayRef(by.constant)));
-    for (auto [k, d] : columns) {
-      if (k.isZero() || d.isZero())
-        continue;
-      APInt quotient = APIntOps::RoundingSDiv(k.sext(width + 1), d.sext(width + 1),
-                                              APInt::Rounding::DOWN).trunc(width);
-      for (const APInt &q : {quotient, quotient + 1}) {
-        Row other = row;
-        for (auto [c, e] : zip(other.coefficients, by.coefficients))
-          c -= q * e;
-        other.constant -= q * by.constant;
-        if (replace(row, std::move(other)))
-          return true;
-      }
-    }
-    return false;
-  };
-  for (bool smaller = true; std::exchange(smaller, false);)
-    for (Row &row : rows) {
-      while (scaled(row))
-        smaller = true;
-      for (const Row &by : rows)
-        if (&by != &row)
-          while (combined(row, by))
-            smaller = true;
-    }
-}
-
 unsigned BranchFacts::commonShift(const Row &row) const {
   unsigned shift = width;
   for (const APInt &k : row.coefficients)
@@ -235,6 +161,14 @@ unsigned BranchFacts::commonShift(const Row &row) const {
 std::shared_ptr<const Candidate> BranchFacts::equation(const Row &row) const {
   unsigned shift = commonShift(row);
   APInt constant = row.constant.lshr(shift);
+  // Keep the entire basis while weakening. Only send equations whose
+  // coefficients lower to shifts and negations to the solver. Sparse samples
+  // otherwise fit arbitrary modular multipliers to unrelated phis.
+  for (const auto &k : row.coefficients) {
+    auto x = k.ashr(shift);
+    if (!x.isZero() && !x.isPowerOf2() && !(-x).isPowerOf2())
+      return nullptr;
+  }
   Candidate c{header, {}, {ConstantRange(constant)}};
   if (shift)
     c.modulus = APInt::getOneBitSet(width, width - shift);
@@ -337,7 +271,6 @@ bool BranchFacts::weaken(Side &side, const State &at) {
   erase_if(side.rows, [](const Row &row) {
     return all_of(row.coefficients, [](const APInt &k) { return k.isZero(); });
   });
-  reduce(side.rows);
   return true;
 }
 
@@ -405,18 +338,18 @@ bool BranchFacts::exclude(const CandidateValues &state) {
     auto *guard = side.guard ? at.values.lookup(side.guard) : nullptr;
     if (side.guard && (!guard || guard->isOneValue() != side.truth))
       continue;
-    if (!side.reached && claim(side, {ConstantInt::getFalse(header->getContext())}))
-      return true;
+    // Bootstrap the header with an entry query. An unobserved branch
+    // side may still be reachable, so wait for a sample there.
+    if (!side.reached) {
+      if (!side.guard && claim(side, {ConstantInt::getFalse(header->getContext())}))
+        return true;
+      continue;
+    }
     for (Row &row : side.rows)
-      // An equation between fixed values says nothing about the loop.
-      if (!residual(row, at).isZero() && any_of(zip(terms, row.coefficients), [&](const auto &term) {
-            return isa<PHINode>(std::get<0>(term)) &&
-                   cast<PHINode>(std::get<0>(term))->getParent() == header &&
-                   !std::get<1>(term).isZero();
-          })) {
+      if (!residual(row, at).isZero()) {
         if (!row.claim)
           row.claim = equation(row);
-        if (claim(side, {nullptr, row.claim}))
+        if (row.claim && claim(side, {nullptr, row.claim}))
           return true;
       }
     for (unsigned n : side.facts.set_bits())
@@ -454,26 +387,6 @@ bool BranchFacts::admit(const CandidateValues &state) {
   }
   erase_if(chosen, [&](const Claim &claim) { return !kept(claim); });
   return changed;
-}
-
-std::vector<BranchFacts::Claim> BranchFacts::standing() {
-  std::vector<Claim> out;
-  for (Side &side : sides) {
-    if (!side.reached) {
-      out.push_back({side.guard, side.truth, {ConstantInt::getFalse(header->getContext())}});
-      continue;
-    }
-    for (Row &row : side.rows) {
-      if (!row.claim)
-        row.claim = equation(row);
-      out.push_back({side.guard, side.truth, {nullptr, row.claim}});
-    }
-    // What holds everywhere is no news on a side.
-    for (unsigned n : side.facts.set_bits())
-      if (!side.guard || !sides.front().facts.test(n))
-        out.push_back({side.guard, side.truth, facts[n]});
-  }
-  return out;
 }
 
 std::vector<Candidate> BranchFacts::candidates() const {

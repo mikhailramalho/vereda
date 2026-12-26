@@ -1053,20 +1053,19 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
   };
   // Look for a state of the step where query holds and so do the claims at
   // its headers, but for one it has not reached. Claim whatever excludes the
-  // states found. Known is false if the solver cannot tell; the result is the
-  // target visit of a state that no fact excludes.
+  // states found. Found returns the target visit of a state that no fact
+  // excludes. Unknown means that the solver could not decide the query.
   enum class Answer { None, Found, Unknown };
   auto search = [&](Step &step, Term query, const Visit *target, const BasicBlock *unreached,
-                    CandidateValues &found, bool follow = false) {
+                    CandidateValues &found) {
     auto &t = step.state->terms;
     auto &solver = t.solver();
     while (true) {
       auto all = query;
-      if (!follow)
-        for (Visit &visit : step.inputs)
-          if (visit.header != unreached)
-            all = t.land(all, t.lnot(t.land(visit.guard, violated(*step.state, visit,
-                                     cache.branchFacts(*visit.header).claims()))));
+      for (Visit &visit : step.inputs)
+        if (visit.header != unreached)
+          all = t.land(all, t.lnot(t.land(visit.guard, violated(*step.state, visit,
+                                   cache.branchFacts(*visit.header).claims()))));
       if (t.isFalse(all))
         return Answer::None;
       t.observeLayout(all);
@@ -1088,10 +1087,9 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
         vereda::solver::Model model(solver, t);
         if (target)
           found = read(model, *target);
-        if (!follow)
-          for (Visit &visit : step.inputs)
-            if (visit.header != unreached && model.reaches(visit.guard))
-              states.emplace_back(visit.header, read(model, visit));
+        for (Visit &visit : step.inputs)
+          if (visit.header != unreached && model.reaches(visit.guard))
+            states.emplace_back(visit.header, read(model, visit));
       }
       if (llvm::none_of(states, [&](const auto &state) {
             return loopOf(state.first) && cache.branchFacts(*state.first).exclude(state.second);
@@ -1138,32 +1136,6 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
       return answer;
     if (!loop.facts.admit(state))
       return Answer::Unknown;
-    // Any few states satisfy some equation. So the facts must also hold after
-    // an iteration from each state seen, which is easy to decide.
-    std::vector<CandidateValues> seen{state};
-    while (!seen.empty()) {
-      auto from = t.boolean(true);
-      for (Visit &input : loop.step.inputs)
-        if (input.header == loop.header)
-          for (const auto &[v, value] : seen.back()) {
-            auto x = input.at.values.at(v);
-            from = t.land(from, x.isBool() ? (value.isOne() ? x : t.lnot(x)) : t.eq(x, t.bv(value)));
-          }
-      answer = Answer::None;
-      auto facts = loop.facts.standing();
-      for (Visit &output : loop.outputs)
-        if (answer == Answer::None)
-          answer = search(loop.step,
-                          t.land(from, t.land(output.guard,
-                                              violated(*loop.step.state, output, facts))),
-                          &output, nullptr, state, /*follow=*/true);
-      if (answer == Answer::None)
-        seen.pop_back();
-      else if (answer == Answer::Found && loop.facts.admit(state))
-        seen.push_back(state);
-      else
-        return Answer::Unknown;
-    }
     return Answer::Found;
   };
   // Whether every claim holds, once those that do not are weakened. A search
@@ -1179,14 +1151,17 @@ learnBranchFacts(vereda::walker::ModuleCache &cache, const StepInputs &failed, B
       }
     return true;
   };
-  // Claims exclude the states that break the property, until no more help.
+  // When a model survives every separator, unrelated facts can still
+  // hold but cannot close this step.
+  if (!blocked.transition.violation)
+    return {};
   for (size_t before = 0; before != count();) {
     if (!settle())
       return {};
     before = count();
     CandidateValues unused;
-    if (blocked.transition.violation)
-      search(last, blocked.transition.violation, nullptr, nullptr, unused);
+    if (search(last, blocked.transition.violation, nullptr, nullptr, unused) != Answer::None)
+      return {};
   }
   std::vector<analysis::Candidate> out;
   for (auto &loop : loops)
@@ -4737,6 +4712,13 @@ static int run(int argc, char **argv) {
           auto branches = learnBranchFacts(moduleCache, *samples[blockedStep],
                                            *retainedSteps[blockedStep], proposed, stepOf);
           llvm::erase_if(branches, atRetired);
+          // A retry invalidates settled steps. If an inner transition has
+          // already been proved, leave unconditional proposals to the
+          // existing producers and restart only for a branch distinction.
+          // Keep unconditional support together with its guarded claims.
+          if (!refinements.empty() &&
+              llvm::none_of(branches, [](const auto &c) { return bool(c.condition); }))
+            branches.clear();
           info() << "Branch fact learning time: " << branchTime.elapsed() << " ("
                  << branches.size() << " proposed)\n";
           for (auto &c : branches) {
