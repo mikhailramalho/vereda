@@ -22,5 +22,6 @@ struct AffineStats {
 };
 std::vector<Candidate> affineCandidates(const llvm::Function &entry,
                                         CandidateCallOptions calls = {},
-                                        AffineStats *stats = nullptr);
+                                        AffineStats *stats = nullptr,
+                                        ModuleAnalyses *shared = nullptr);
 } // namespace vereda::analysis

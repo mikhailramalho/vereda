@@ -87,6 +87,15 @@ int main() {
   assert(vereda::analysis::ForwardFixpoint<Bits>::solveRegion(loop, states, step));
   assert(visits == 2);
 
+  // A failed meet aborts the proof even when more work is pending.
+  visits = 0;
+  assert(!Flow::solveWorklist(loop, [&](BasicBlock *block, auto enqueue) {
+    ++visits;
+    enqueue(block);
+    return visits == 1;
+  }));
+  assert(visits == 2);
+
   // During closure a new context appears. It needs its own visit and
   // another complete check of every context, including the original.
   Flow::Worklist work;

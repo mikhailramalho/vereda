@@ -124,25 +124,38 @@ public:
     return true;
   }
 
-  // A finite-height region can propagate strict joins directly. Preserve
-  // FIFO order and let a self edge enqueue the block being processed.
-  // The transfer may stop early when no further join can affect the result.
-  template <class Node, class Transfer>
-  static bool solveRegion(Node entry, llvm::DenseMap<Node, Domain> &states, Transfer transfer) {
+  // A domain with a fallible meet or a distinct unseen state owns its
+  // updates and enqueues changed destinations. Permit a self edge to
+  // enqueue the current block while coalescing duplicate pending work.
+  template <class Node, class Visit>
+  static bool solveWorklist(Node entry, Visit visit) {
     std::deque<Node> pending{entry};
     llvm::SmallPtrSet<Node, 16> queued{entry};
-    auto propagate = [&](Node dest, const Domain &edge) {
-      if (states[dest].join(edge) && queued.insert(dest).second)
+    auto enqueue = [&](Node dest) {
+      if (queued.insert(dest).second)
         pending.push_back(dest);
     };
     while (!pending.empty()) {
       Node block = pending.front();
       pending.pop_front();
       queued.erase(block);
-      if (!transfer(block, Domain(states[block]), propagate))
+      if (!visit(block, enqueue))
         return false;
     }
     return true;
+  }
+
+  // A finite-height region with a bottom state can propagate strict joins
+  // directly. Snapshot the input before joining any back edge.
+  template <class Node, class Transfer>
+  static bool solveRegion(Node entry, llvm::DenseMap<Node, Domain> &states, Transfer transfer) {
+    return solveWorklist(entry, [&](Node block, auto enqueue) {
+      auto propagate = [&](Node dest, const Domain &edge) {
+        if (states[dest].join(edge))
+          enqueue(dest);
+      };
+      return transfer(block, Domain(states[block]), propagate);
+    });
   }
 
   // Context-sensitive analysis discovers points during transfer. Schedule

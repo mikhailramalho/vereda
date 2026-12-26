@@ -1,4 +1,5 @@
 #include "analysis/affine.h"
+#include "analysis/loop_cache.h"
 #include "analysis/call_slice.h"
 #include "analysis/forward_fixpoint.h"
 #include "analysis/integer_rows.h"
@@ -857,9 +858,8 @@ struct Hull {
   }
 };
 void analyze(Function &f, bool entry, std::vector<Candidate> &out,
-             const DenseSet<const Value *> *needed, AffineStats *stats) {
-  DominatorTree dt(f);
-  LoopInfo li(dt);
+             const DenseSet<const Value *> *needed, AffineStats *stats, LoopCache &cache) {
+  auto &[dt, li] = cache.get(f);
   if (li.empty())
     return;
   Leaders leaders = sharedExpressions(dt);
@@ -1025,7 +1025,9 @@ bool sameAffineEquality(const Candidate &a, const Candidate &b) {
   return left && right && *left == *right;
 }
 std::vector<Candidate> affineCandidates(const Function &entry,
-                                         CandidateCallOptions calls, AffineStats *stats) {
+                                         CandidateCallOptions calls, AffineStats *stats,
+                                         ModuleAnalyses *shared) {
+  LoopCache local;
   std::vector<Candidate> out;
   CallSlice slice;
   SmallVector<const Function *> work{&entry};
@@ -1069,7 +1071,7 @@ std::vector<Candidate> affineCandidates(const Function &entry,
   }
   for (auto *f : seen)
     analyze(*const_cast<Function *>(f), f == &entry, out,
-            slice.relevant.empty() ? nullptr : &needed, stats);
+            slice.relevant.empty() ? nullptr : &needed, stats, shared ? *shared : local);
   return out;
 }
 } // namespace vereda::analysis
