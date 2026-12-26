@@ -990,7 +990,7 @@ private:
         if (!isa<CallInst>(call) || call->hasOperandBundles())
           return false;
         if (call->isInlineAsm()) {
-          if (!ir::asmMemory(*call) || call->getMetadata("vereda.asm.undeclared.write"))
+          if (!ir::asmMemory(*call))
             return false;
           unknown();
           continue;
