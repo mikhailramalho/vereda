@@ -1,6 +1,7 @@
 #include "analysis/reachability.h"
 #include "analysis/cells.h"
 #include "analysis/numerical.h"
+#include "analysis/forward_fixpoint.h"
 #include "analysis/writes.h"
 #include "ir/address_integers.h"
 #include "ir/callee.h"
@@ -9,7 +10,6 @@
 #include <functional>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -406,7 +406,7 @@ private:
     auto add = [&](const APInt &c) {
       if (c.getActiveBits() <= width || c.getSignificantBits() <= width) {
         APInt v = c.sextOrTrunc(width);
-        out.append({v - 1, v, v + 1});
+        addThreshold(out, v);
       }
     };
     add(APInt(width, 0));
@@ -432,8 +432,7 @@ private:
                    seen.insert(user).second)
           work.push_back(user);
     }
-    llvm::sort(out, [](const APInt &a, const APInt &b) { return a.ult(b); });
-    out.erase(llvm::unique(out), out.end());
+    sortThresholds(out, /*signedOrder=*/false);
     return out;
   }
 
@@ -463,8 +462,7 @@ private:
     };
     walk(entry);
     for (Function *f : reverse(calls))
-      for (BasicBlock *block : ReversePostOrderTraversal<Function *>(f))
-        order[block] = order.size();
+      pending.append(*f);
     cells = privateCells(m);
     for (Cell &cell : cells) {
       // Only a scalar that changes needs a value at each point.
@@ -595,20 +593,7 @@ private:
       if (tracked(arg.getType()))
         put(arg, full(arg.getType()), start);
     enter(context, &entry.getEntryBlock().front(), start);
-    // The values are final once a visit of every reached point changes none.
-    do {
-      while (!pending.empty()) {
-        Point *point = std::get<2>(*pending.begin());
-        pending.erase(pending.begin());
-        if (!visit(*point))
-          return false;
-      }
-      grew = false;
-      for (unsigned n = 0, size = inputs.list.size(); n < size; ++n)
-        if (!visit(inputs.list[n]))
-          return false;
-    } while (grew);
-    return true;
+    return pending.solve(inputs.list, grew, [&](Point &point) { return visit(point); });
   }
 
   // Settles every goal, with one scalar at a time. An execution that calls
@@ -780,7 +765,7 @@ private:
   }
 
   void enqueue(Point &point) {
-    pending.insert({order.lookup(point.next->getParent()), point.sequence, &point});
+    pending.enqueue(point.next->getParent(), point.sequence, point);
   }
 
   ConstantRange get(Value *v, const State &state) {
@@ -824,9 +809,9 @@ private:
   void narrow(Value *operand, const ConstantRange &now, State &state) {
     if (auto it = current.find(operand); it != current.end())
       for (unsigned n : it->second)
-        state.scalars.set(n, state.scalars.get(n).intersectWith(now));
+        narrowCell(state.scalars, n, now);
     if (auto it = slots.find(operand); key && it != slots.end())
-      state.registers.set(it->second, state.registers.get(it->second).intersectWith(now));
+      narrowCell(state.registers, it->second, now);
   }
 
   // Narrows the state by v being nonzero, or zero; false: it cannot be. A
@@ -843,12 +828,8 @@ private:
     auto *cmp = dyn_cast<ICmpInst>(v);
     if (!cmp || !comparable(*cmp))
       return true;
-    auto refined =
-        numerical::refineICmp(nonzero ? cmp->getPredicate() : cmp->getInversePredicate(),
-                              get(cmp->getOperand(0), state), get(cmp->getOperand(1), state));
-    narrow(cmp->getOperand(0), refined.lhs, state);
-    narrow(cmp->getOperand(1), refined.rhs, state);
-    return refined.feasible;
+    return refineComparison(*cmp, nonzero, [&](Value *v) { return get(v, state); },
+                            [&](Value *v, const ConstantRange &r) { narrow(v, r, state); });
   }
 
   // Of a pointer only a test against null says something.
@@ -1154,9 +1135,6 @@ private:
   const Ranges none;
   DenseMap<const BasicBlock *, std::pair<unsigned, unsigned>> stale; // slots to forget on entry
   DenseMap<const BasicBlock *, SmallVector<BasicBlock *, 2>> decidersOf;
-  // Callers first, and in each function predecessors first, so that most
-  // joins are complete before the point is visited.
-  DenseMap<const BasicBlock *, unsigned> order;
   SmallPtrSet<const Instruction *, 4> warned;
   DenseMap<const CallBase *, bool> simpleFormatCache;
   // The calls where a walk stops: every error call, and calls that lead to one.
@@ -1174,7 +1152,7 @@ private:
   // Before: at the continuation of a call, without its effect.
   Points inputs, before;
   DenseMap<const BasicBlock *, SmallVector<Point *, 1>> points; // the first walk's
-  std::set<std::tuple<unsigned, unsigned, Point *>> pending;
+  ForwardFixpoint<Point>::Worklist pending;
   bool grew = false; // some value did since the last visit of all points
 
   // Of the visit in hand: the blocks still to follow; and of the block in hand

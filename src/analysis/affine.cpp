@@ -1,16 +1,15 @@
 #include "analysis/affine.h"
 #include "analysis/call_slice.h"
+#include "analysis/forward_fixpoint.h"
 #include "analysis/integer_rows.h"
 #include "analysis/writes.h"
 #include "ir/callee.h"
 #include <algorithm>
-#include <deque>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/bit.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/ADT/MapVector.h>
-#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ConstantFolding.h>
@@ -180,18 +179,14 @@ WriterOrder writerOrder(const CallBase &call) {
   auto *f = ir::calledFunction(call);
   if (!f || f == call.getFunction() || f->isDeclaration())
     return {};
-  WriterOrder order;
-  DenseSet<const BasicBlock *> seen;
-  for (auto *block : ReversePostOrderTraversal<const Function *>(f)) {
-    seen.insert(block);
+  ForwardFixpoint<Space> flow;
+  flow.prepare(*f, false);
+  if (!flow.headers.empty())
+    return {};
+  for (auto *block : flow.order)
     if (succ_empty(block) && !isa<ReturnInst>(block->getTerminator()))
       return {};
-    for (auto *dest : successors(block))
-      if (seen.contains(dest))
-        return {};
-    order.push_back(block);
-  }
-  return order;
+  return std::move(flow.order);
 }
 
 bool writesMemory(const Instruction &i) {
@@ -800,13 +795,9 @@ struct Hull {
     };
     if (fullHeader())
       return {};
-    std::deque<BasicBlock *> work{header};
-    // All merges are joins, so each strict change increases the dimension.
-    // In particular header projection has at most phis+cells+parameters+1 rows.
-    while (!work.empty()) {
-      auto *block = work.front();
-      work.pop_front();
-      Space state = states[block];
+    // Each strict join increases dimension. Header projection bounds
+    // its rank by the number of PHIs, cells and parameters plus one.
+    auto step = [&](BasicBlock *block, Space state, auto propagate) {
       for (auto &i : *block)
         if (!isa<PHINode>(i))
           transfer(state, i);
@@ -821,13 +812,14 @@ struct Hull {
           phis(edge, dest, block);
           if (dest == header)
             projectHeader(edge);
-          bool changed = states[dest].join(edge);
+          propagate(dest, edge);
           if (dest == header && fullHeader())
-            return {};
-          if (changed && !llvm::is_contained(work, dest))
-            work.push_back(dest);
+            return false;
         }
-    }
+      return true;
+    };
+    if (!ForwardFixpoint<Space>::solveRegion(header, states, step))
+      return {};
     // Project away all body SSA values before extracting the annihilator.
     std::vector<Row> matrix;
     for (const SparseRow &r : states[header].rows) {

@@ -1,12 +1,12 @@
 #include "analysis/intervals.h"
 #include "analysis/numerical.h"
+#include "analysis/forward_fixpoint.h"
 #include "ir/callee.h"
 #include "util/assert.h"
 #include "util/persistent_array.h"
 #include <climits>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -78,8 +78,7 @@ SmallVector<const APInt *, 4> compared(const User *u) {
 }
 
 void sortUnique(std::vector<APInt> &ts) {
-  sort(ts, [](const APInt &a, const APInt &b) { return a.slt(b); });
-  ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+  sortThresholds(ts, /*signedOrder=*/true);
 }
 
 // Follow value alternatives through SSA merges, including cycles that
@@ -139,12 +138,13 @@ Domain constantDomain(const Value &cell) {
 // One input and one last result per function. Growing inputs are joined,
 // then widened; summaries cover every call site that has reached the function.
 struct FunctionState {
-  Env input, returned;
+  ForwardFixpoint<Env> flow;
+  std::optional<Env> input;
+  Env returned;
   std::vector<Candidate> candidates;
   Thresholds thresholds;
   unsigned growths = 0;
   bool ready = false;
-  bool initialized = false;
   bool returns = false;
 };
 
@@ -180,8 +180,7 @@ public:
       for (const User *access : g.users())
         for (const User *u : access->users())
           for (const APInt *c : compared(u))
-            for (APInt t : {*c - 1, *c, *c + 1})
-              ts.push_back(t);
+            addThreshold(ts, *c);
       sortUnique(ts);
     }
     fullGlobals = GlobalMap::build(globals.size(), [&](uint32_t i) {
@@ -233,13 +232,12 @@ public:
   DenseMap<const Function *, std::unique_ptr<FunctionState>> functions;
 };
 
-Thresholds thresholds(const Function &f) {
+Thresholds thresholds(const ForwardFixpoint<Env> &flow) {
   Thresholds thresholds;
-  for (const BasicBlock *b : ReversePostOrderTraversal<const Function *>(&f))
+  for (const BasicBlock *b : flow.order)
     for (const Instruction &i : *b)
       for (const APInt *c : compared(&i))
-        for (APInt t : {*c - 1, *c, *c + 1})
-          thresholds[{inlinedAt(i), c->getBitWidth()}].push_back(t);
+        addThreshold(thresholds[{inlinedAt(i), c->getBitWidth()}], *c);
   for (auto &[w, ts] : thresholds)
     sortUnique(ts);
   return thresholds;
@@ -248,38 +246,27 @@ Thresholds thresholds(const Function &f) {
 class Intervals {
 public:
   explicit Intervals(const Function &f, Env seed, Program &program,
-                     const Thresholds &thresholds)
-      : program(program), entry(&f.getEntryBlock()), thresholds(thresholds),
+                     const FunctionState &state)
+      : program(program), entry(&f.getEntryBlock()), flow(state.flow),
+        revisit(flow.order.size(), true), thresholds(state.thresholds),
         globals(program.globals), initial(std::move(seed)) {
-    for (const BasicBlock *b : ReversePostOrderTraversal<const Function *>(&f)) {
-      position[b] = order.size();
-      order.push_back(b);
-    }
-    // A block entered by a retreating edge heads a loop; every cycle has
-    // one, so widening there ends the ascent.
-    for (const BasicBlock *b : order)
-      for (const BasicBlock *p : predecessors(b))
-        if (auto it = position.find(p); it != position.end() && it->second >= position[b])
-          headers.insert(b);
     // Strongly connected components come sinks first, so no path leads
     // from a block to one of a higher rank.
     unsigned n = 0;
     for (auto it = scc_begin(&f); !it.isAtEnd(); ++it, ++n)
       for (const BasicBlock *b : *it)
         rank[b] = n;
-    revisit.resize(order.size(), true);
-    while (pass(true))
-      ;
-    // Two descending passes recover bounds the widening lost, such as a
-    // counter's exit test.
-    pass(false);
-    pass(false);
+    // Two descending passes recover bounds lost to widening.
+    flow.solve(/*ascendAcyclic=*/true, /*descents=*/2,
+               [&](const BasicBlock *b, unsigned n, bool ascending, bool &changed) {
+                 visit(b, n, ascending, changed);
+               });
   }
 
   std::vector<Candidate> results() const {
     std::vector<Candidate> out;
-    for (const BasicBlock *b : order) {
-      if (!headers.contains(b))
+    for (const BasicBlock *b : flow.order) {
+      if (!flow.headers.contains(b))
         continue;
       auto propose = [&](const Value *v, const ConstantRange &r, const Domain &domain) {
         if (r.isEmptySet())
@@ -304,7 +291,7 @@ public:
   }
 
   bool canReturn() const {
-    return any_of(order, [&](const BasicBlock *b) {
+    return any_of(flow.order, [&](const BasicBlock *b) {
       return isa<ReturnInst>(b->getTerminator()) && out.contains(b);
     });
   }
@@ -319,7 +306,7 @@ public:
     joined.globals = program.fullGlobals;
     bool first = true;
     const Function *fn = entry->getParent();
-    for (const BasicBlock *b : order)
+    for (const BasicBlock *b : flow.order)
       if (auto *ret = dyn_cast<ReturnInst>(b->getTerminator()))
         if (auto it = out.find(b); it != out.end()) {
           if (first) {
@@ -345,10 +332,8 @@ public:
 private:
   Program &program;
   const BasicBlock *entry;
-  std::vector<const BasicBlock *> order;
-  DenseMap<const BasicBlock *, unsigned> position;
+  const ForwardFixpoint<Env> &flow;
   SmallBitVector revisit;
-  DenseSet<const BasicBlock *> headers;
   const Thresholds &thresholds;
   const SmallVector<const GlobalVariable *, 4> &globals;
   Env initial;
@@ -429,28 +414,16 @@ private:
     auto *cmp = dyn_cast<ICmpInst>(cond);
     if (!cmp || !cmp->getOperand(0)->getType()->isIntegerTy())
       return true;
-    CmpInst::Predicate pred = holds ? cmp->getPredicate() : cmp->getInversePredicate();
-    const Value *a = cmp->getOperand(0), *b = cmp->getOperand(1);
-    auto refined = numerical::refineICmp(pred, get(e, a), get(e, b));
-    if (!refined.feasible)
-      return false;
-    if (tracked(a))
-      e.locals.insert_or_assign(a, refined.lhs);
-    if (tracked(b))
-      e.locals.insert_or_assign(b, refined.rhs);
-    return true;
+    return refineComparison(*cmp, holds, [&](const Value *v) { return get(e, v); },
+                            [&](const Value *v, const ConstantRange &r) {
+                              if (tracked(v))
+                                e.locals.insert_or_assign(v, r);
+                            });
   }
 
   // The state on the edge from p to b, or false if the edge cannot be taken.
   bool edge(const BasicBlock *p, const BasicBlock *b, Env &e) {
-    auto it = out.find(p);
-    if (it == out.end())
-      return false;
-    e = it->second;
     const Instruction *term = p->getTerminator();
-    if (auto *br = dyn_cast<CondBrInst>(term); br && br->getSuccessor(0) != br->getSuccessor(1))
-      if (!assume(e, br->getCondition(), br->getSuccessor(0) == b))
-        return false;
     if (auto *sw = dyn_cast<SwitchInst>(term); sw && sw->getDefaultDest() != b) {
       const Value *v = sw->getCondition();
       ConstantRange cases = ConstantRange::getEmpty(v->getType()->getIntegerBitWidth());
@@ -477,7 +450,7 @@ private:
       }
     // Keep the original intersection order even for wrapped ranges.
     for (auto [load, idx] : reverse(loads->second))
-      e.globals.set(idx, e.globals.get(idx).intersectWith(get(e, load)));
+      narrowCell(e.globals, idx, get(e, load));
     return true;
   }
 
@@ -524,182 +497,177 @@ private:
     return true;
   }
 
-  // One pass over the blocks in reverse post order; true if anything changed.
-  bool pass(bool ascending) {
-    bool changed = false;
+  void visit(const BasicBlock *b, unsigned n, bool ascending, bool &changed) {
     // Outside a header, all predecessor edges and SSA definitions that
     // feed this block precede it in reverse postorder. Reuse its transfer
     // until an earlier result changes, then recompute the whole suffix.
     // An SSA use can change without changing its predecessor's environment.
     // Always revisit headers (backedges and narrowing) and calls whose
     // shared summary may have grown at another call site.
-    for (unsigned n = 0; n < order.size(); ++n) {
-      if (!changed && !revisit.test(n))
-        continue;
-      const BasicBlock *b = order[n];
-      bool header = headers.contains(b);
-      revisit[n] = header;
-      SmallVector<std::pair<const BasicBlock *, Env>, 2> edges;
-      SmallPtrSet<const BasicBlock *, 4> seen;
-      for (const BasicBlock *p : predecessors(b))
-        if (seen.insert(p).second)
-          if (Env e; edge(p, b, e))
-            edges.emplace_back(p, std::move(e));
-      // A block once reached keeps its last state while ascending. Schedule
-      // it even with stable predecessors so descent can drop that state.
-      auto unreachable = [&] {
-        if (!ascending)
-          changed |= out.erase(b);
-        else if (out.contains(b))
-          revisit.set(n);
-      };
-      if (edges.empty() && b != entry) {
-        unreachable();
-        continue;
-      }
-      // Keep what every edge narrowed, joined.
-      Env e = b == entry ? initial : Env{};
-      if (!edges.empty()) {
-        e.globals = edges[0].second.globals;
-        for (auto &[p, pe] : drop_begin(edges))
-          e.globals = GlobalMap::combine(
-              e.globals, pe.globals,
-              [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
-                return numerical::joinRange(a, b);
-              });
-        for (auto &[v, r] : edges[0].second.locals) {
-          ConstantRange joined = r;
-          for (auto &[p, pe] : drop_begin(edges)) {
-            auto other = pe.locals.find(v);
-            if (other == pe.locals.end()) {
-              joined = ConstantRange::getFull(r.getBitWidth());
-              break;
-            }
-            joined = numerical::joinRange(joined, other->second);
+    if (!changed && !revisit.test(n))
+      return;
+    bool header = flow.headers.contains(b);
+    revisit[n] = header;
+    SmallVector<std::pair<const BasicBlock *, Env>, 2> edges;
+    flow.incoming<true>(b, out,
+                        [&](Env &e, const Value *cond, bool taken) { return assume(e, cond, taken); },
+                        [&](const BasicBlock *p, Env e) {
+                          if (edge(p, b, e))
+                            edges.emplace_back(p, std::move(e));
+                        });
+    // A block once reached keeps its last state while ascending. Schedule
+    // it even with stable predecessors so descent can drop that state.
+    auto unreachable = [&] {
+      if (!ascending)
+        changed |= out.erase(b);
+      else if (out.contains(b))
+        revisit.set(n);
+    };
+    if (edges.empty() && b != entry) {
+      unreachable();
+      return;
+    }
+    // Keep what every edge narrowed, joined.
+    Env e = b == entry ? initial : Env{};
+    if (!edges.empty()) {
+      e.globals = edges[0].second.globals;
+      for (auto &[p, pe] : drop_begin(edges))
+        e.globals = GlobalMap::combine(
+            e.globals, pe.globals,
+            [](uint32_t, const ConstantRange &a, const ConstantRange &b) {
+              return numerical::joinRange(a, b);
+            });
+      for (auto &[v, r] : edges[0].second.locals) {
+        ConstantRange joined = r;
+        for (auto &[p, pe] : drop_begin(edges)) {
+          auto other = pe.locals.find(v);
+          if (other == pe.locals.end()) {
+            joined = ConstantRange::getFull(r.getBitWidth());
+            break;
           }
-          if (!joined.isFullSet())
-            e.locals.insert_or_assign(v, joined);
+          joined = numerical::joinRange(joined, other->second);
         }
+        if (!joined.isFullSet())
+          e.locals.insert_or_assign(v, joined);
       }
-      for (const PHINode &phi : b->phis())
-        e.locals.erase(&phi);
-      if (header)
-        if (auto old = in.find(b); old != in.end()) {
-          e.globals = GlobalMap::combine(
-              old->second.globals, e.globals,
-              [&](uint32_t i, const ConstantRange &was, const ConstantRange &now) {
-                return update(globals[i], &was, now, b, ascending);
-              });
-          for (auto &[v, r] : e.locals)
-            if (auto was = old->second.locals.find(v); was != old->second.locals.end())
-              r = update(v, &was->second, r, b, ascending);
+    }
+    for (const PHINode &phi : b->phis())
+      e.locals.erase(&phi);
+    if (header)
+      if (auto old = in.find(b); old != in.end()) {
+        e.globals = GlobalMap::combine(
+            old->second.globals, e.globals,
+            [&](uint32_t i, const ConstantRange &was, const ConstantRange &now) {
+              return update(globals[i], &was, now, b, ascending);
+            });
+        for (auto &[v, r] : e.locals)
+          if (auto was = old->second.locals.find(v); was != old->second.locals.end())
+            r = update(v, &was->second, r, b, ascending);
+      }
+    if (header)
+      in.insert_or_assign(b, e);
+    for (const PHINode &phi : b->phis()) {
+      if (!phi.getType()->isIntegerTy())
+        continue;
+      ConstantRange r = ConstantRange::getEmpty(phi.getType()->getIntegerBitWidth());
+      for (auto &[p, pe] : edges)
+        r = numerical::joinRange(r, get(pe, phi.getIncomingValueForBlock(p)));
+      auto old = values.find(&phi);
+      changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r,
+                                  header ? b : nullptr, ascending));
+    }
+    bool reached = true;
+    for (const Instruction &i : make_range(b->getFirstNonPHIIt(), b->end())) {
+      if (auto *store = dyn_cast<StoreInst>(&i))
+        if (auto idx = program.indexOf(store->getPointerOperand()))
+          e.globals.set(*idx, get(e, store->getValueOperand()));
+      bool followed = false;
+      if (auto *call = dyn_cast<CallBase>(&i)) {
+        // This activation computes a fresh result, even if an earlier
+        // iteration narrowed the same call instruction on a branch.
+        e.locals.erase(&i);
+        const Function *callee = ir::calledFunction(*call);
+        if (callee && program.stopsAt(*call, *callee)) {
+          reached = false;
+          break;
         }
-      if (header)
-        in.insert_or_assign(b, e);
-      for (const PHINode &phi : b->phis()) {
-        if (!phi.getType()->isIntegerTy())
-          continue;
-        ConstantRange r = ConstantRange::getEmpty(phi.getType()->getIntegerBitWidth());
-        for (auto &[p, pe] : edges)
-          r = numerical::joinRange(r, get(pe, phi.getIncomingValueForBlock(p)));
-        auto old = values.find(&phi);
-        changed |= set(&phi, update(&phi, old == values.end() ? nullptr : &old->second, r,
-                                    header ? b : nullptr, ascending));
-      }
-      bool reached = true;
-      for (const Instruction &i : make_range(b->getFirstNonPHIIt(), b->end())) {
-        if (auto *store = dyn_cast<StoreInst>(&i))
-          if (auto idx = program.indexOf(store->getPointerOperand()))
-            e.globals.set(*idx, get(e, store->getValueOperand()));
-        bool followed = false;
-        if (auto *call = dyn_cast<CallBase>(&i)) {
-          // This activation computes a fresh result, even if an earlier
-          // iteration narrowed the same call instruction on a branch.
-          e.locals.erase(&i);
-          const Function *callee = ir::calledFunction(*call);
-          if (callee && program.stopsAt(*call, *callee)) {
+        if (callee && !callee->isDeclaration()) {
+          revisit.set(n);
+          Env seed;
+          seed.globals = e.globals;
+          for (const Argument &arg : callee->args())
+            if (arg.getType()->isIntegerTy()) {
+              const Value *actual = ir::calledArgument(*call, arg);
+              seed.locals.insert_or_assign(
+                  &arg, actual ? get(e, actual)
+                               : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
+            }
+          const FunctionState &summary = program.analyse(*callee, std::move(seed));
+          if (!summary.returns) {
             reached = false;
             break;
           }
-          if (callee && !callee->isDeclaration()) {
-            revisit.set(n);
-            Env seed;
-            seed.globals = e.globals;
-            for (const Argument &arg : callee->args())
-              if (arg.getType()->isIntegerTy()) {
-                const Value *actual = ir::calledArgument(*call, arg);
-                seed.locals.insert_or_assign(
-                    &arg, actual ? get(e, actual)
-                                 : ConstantRange::getFull(arg.getType()->getIntegerBitWidth()));
-              }
-            const FunctionState &summary = program.analyse(*callee, std::move(seed));
-            if (!summary.returns) {
-              reached = false;
-              break;
-            }
-            const Env &returned = summary.returned;
-            e.globals = returned.globals;
-            if (i.getType()->isIntegerTy()) {
-              auto r = i.getType() == callee->getReturnType()
-                  ? returned.locals.find(callee) : returned.locals.end();
-              changed |= set(&i, r == returned.locals.end()
-                  ? ConstantRange::getFull(i.getType()->getIntegerBitWidth()) : r->second);
-            }
-            followed = true;
-          } else {
-            bool builtin = callee && callee->isDeclaration() &&
-                (callee->getName().starts_with("__VERIFIER_nondet_") ||
-                 callee->getName() == "__VERIFIER_assume" ||
-                 callee->getName() == "__VERIFIER_assert");
-            if (!builtin && !program.calls.proposePreserved &&
-                call->mayWriteToMemory() && !call->onlyAccessesArgMemory()) {
-              if (!program.forgotGlobals && !(e.globals == program.fullGlobals))
-                program.forgotGlobals = true;
-              e.globals = program.fullGlobals;
-            }
+          const Env &returned = summary.returned;
+          e.globals = returned.globals;
+          if (i.getType()->isIntegerTy()) {
+            auto r = i.getType() == callee->getReturnType()
+                ? returned.locals.find(callee) : returned.locals.end();
+            changed |= set(&i, r == returned.locals.end()
+                ? ConstantRange::getFull(i.getType()->getIntegerBitWidth()) : r->second);
+          }
+          followed = true;
+        } else {
+          bool builtin = callee && callee->isDeclaration() &&
+              (callee->getName().starts_with("__VERIFIER_nondet_") ||
+               callee->getName() == "__VERIFIER_assume" ||
+               callee->getName() == "__VERIFIER_assert");
+          if (!builtin && !program.calls.proposePreserved &&
+              call->mayWriteToMemory() && !call->onlyAccessesArgMemory()) {
+            if (!program.forgotGlobals && !(e.globals == program.fullGlobals))
+              program.forgotGlobals = true;
+            e.globals = program.fullGlobals;
           }
         }
-        // A new load must not reuse a previous iteration's path constraint.
-        if (isa<LoadInst>(i))
-          e.locals.erase(&i);
-        if (i.getType()->isIntegerTy() && !followed)
-          changed |= set(&i, transfer(e, i));
-        // Past an assume or an assert, its condition holds.
-        if (auto *call = dyn_cast<CallInst>(&i); call && call->arg_size() == 1) {
-          const Function *callee = ir::calledFunction(*call);
-          const Value *c = call->getArgOperand(0);
-          if (!callee || !(callee->getName() == "__VERIFIER_assume" ||
-                           callee->getName() == "__VERIFIER_assert"))
-            continue;
-          match(c, m_ZExt(m_Value(c)));
-          if (c->getType()->isIntegerTy(1)) {
-            reached = assume(e, c, true);
-          } else if (c->getType()->isIntegerTy()) {
-            ConstantRange nonzero = ConstantRange(APInt::getZero(c->getType()->getIntegerBitWidth()))
-                                        .inverse()
-                                        .intersectWith(get(e, c));
-            reached = !nonzero.isEmptySet();
-            if (reached && tracked(c))
-              e.locals.insert_or_assign(c, nonzero);
-          }
-          if (!reached)
-            break;
+      }
+      // A new load must not reuse a previous iteration's path constraint.
+      if (isa<LoadInst>(i))
+        e.locals.erase(&i);
+      if (i.getType()->isIntegerTy() && !followed)
+        changed |= set(&i, transfer(e, i));
+      // Past an assume or an assert, its condition holds.
+      if (auto *call = dyn_cast<CallInst>(&i); call && call->arg_size() == 1) {
+        const Function *callee = ir::calledFunction(*call);
+        const Value *c = call->getArgOperand(0);
+        if (!callee || !(callee->getName() == "__VERIFIER_assume" ||
+                         callee->getName() == "__VERIFIER_assert"))
+          continue;
+        match(c, m_ZExt(m_Value(c)));
+        if (c->getType()->isIntegerTy(1)) {
+          reached = assume(e, c, true);
+        } else if (c->getType()->isIntegerTy()) {
+          ConstantRange nonzero = ConstantRange(APInt::getZero(c->getType()->getIntegerBitWidth()))
+                                      .inverse()
+                                      .intersectWith(get(e, c));
+          reached = !nonzero.isEmptySet();
+          if (reached && tracked(c))
+            e.locals.insert_or_assign(c, nonzero);
         }
-      }
-      if (!reached) {
-        unreachable();
-        continue;
-      }
-      prune(e, b);
-      if (auto it = out.find(b); it == out.end()) {
-        out.try_emplace(b, std::move(e));
-        changed = true;
-      } else if (!(it->second == e)) {
-        it->second = std::move(e);
-        changed = true;
+        if (!reached)
+          break;
       }
     }
-    return changed;
+    if (!reached) {
+      unreachable();
+      return;
+    }
+    prune(e, b);
+    if (auto it = out.find(b); it == out.end()) {
+      out.try_emplace(b, std::move(e));
+      changed = true;
+    } else if (!(it->second == e)) {
+      it->second = std::move(e);
+      changed = true;
+    }
   }
 };
 
@@ -712,48 +680,46 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
   auto &slot = functions[&f];
   if (!slot) {
     slot = std::make_unique<FunctionState>();
-    slot->thresholds = thresholds(f);
+    slot->flow.prepare(f, /*includeUnreachable=*/false);
+    slot->thresholds = thresholds(slot->flow);
   }
   FunctionState &state = *slot;
-  bool covered = state.initialized &&
-                 state.input.globals.allOf(seed.globals,
+  bool covered = state.input &&
+                 state.input->globals.allOf(seed.globals,
                      [](const ConstantRange &old, const ConstantRange &now) {
                        return old.contains(now);
                      }) &&
                  all_of(seed.locals, [&](const auto &item) {
-                   return state.input.locals.find(item.first)->second.contains(item.second);
+                   return state.input->locals.find(item.first)->second.contains(item.second);
                  });
   if (state.ready && covered)
     return state;
-  if (!state.initialized) {
-    state.initialized = true;
-    state.input = std::move(seed);
-    changed = true;
-  } else if (!covered) {
-    // Two joins keep nearby entry constants precise. Subsequent growth uses
-    // the same finite threshold widening as headers, so inputs converge.
-    bool widening = state.growths == 2;
-    if (!widening)
-      ++state.growths;
-    GlobalMap nextGlobals = GlobalMap::combine(
-        state.input.globals, seed.globals,
-        [&](uint32_t i, const ConstantRange &old, const ConstantRange &now) {
-          ConstantRange joined = numerical::joinRange(old, now);
-          return widening ? widen(old, joined, state.thresholds, nullptr, cell(globals[i]))
-                          : joined;
-        });
-    if (!(nextGlobals == state.input.globals)) {
-      state.input.globals = std::move(nextGlobals);
-      changed = true;
-    }
-    for (const auto &[v, r] : seed.locals) {
-      auto old = state.input.locals.find(v);
-      ConstantRange joined = numerical::joinRange(old->second, r);
-      ConstantRange next =
-          widening ? widen(old->second, joined, state.thresholds, nullptr, cell(v)) : joined;
-      changed |= next != old->second;
-      old->second = next;
-    }
+  if (!covered) {
+    changed |= state.flow.updateSummary(state.input, std::move(seed), [&](Env &old, const Env &now) {
+      // Two joins keep nearby entry constants precise. Subsequent growth
+      // uses the same finite threshold widening as headers.
+      bool widening = state.growths == 2;
+      if (!widening)
+        ++state.growths;
+      auto join = [&](const Value *v, const ConstantRange &a, const ConstantRange &b) {
+        ConstantRange r = numerical::joinRange(a, b);
+        return widening ? widen(a, r, state.thresholds, nullptr, cell(v)) : r;
+      };
+      GlobalMap next = GlobalMap::combine(old.globals, now.globals,
+          [&](uint32_t i, const ConstantRange &a, const ConstantRange &b) {
+            return join(globals[i], a, b);
+          });
+      bool grew = !(next == old.globals);
+      if (grew)
+        old.globals = std::move(next);
+      for (const auto &[v, r] : now.locals) {
+        auto &previous = old.locals.find(v)->second;
+        auto joined = join(v, previous, r);
+        grew |= joined != previous;
+        previous = std::move(joined);
+      }
+      return grew;
+    });
   }
   if (active.contains(&f)) {
     recursive = true;
@@ -761,7 +727,7 @@ const FunctionState &Program::analyse(const Function &f, Env seed) {
   }
   state.ready = false;
   active.insert(&f);
-  Intervals run(f, state.input, *this, state.thresholds);
+  Intervals run(f, *state.input, *this, state);
   active.erase(&f);
   Env returned = run.returns();
   if (recursive) {
