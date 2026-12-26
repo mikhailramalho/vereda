@@ -1,5 +1,6 @@
 #include "analysis/state_closure.h"
 #include "analysis/candidates.h"
+#include "analysis/cells.h"
 #include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "llvm/ADT/BitVector.h"
@@ -443,8 +444,7 @@ void propose(const std::map<Key, Summary> &seen, Module &m, std::vector<Candidat
 }
 
 bool scalar(GlobalVariable *g, Type *t) {
-  return g && g->hasDefinitiveInitializer() && !g->getAddressSpace() && !g->isThreadLocal() &&
-         !g->getName().starts_with("__vereda_") && g->getValueType() == t && t->isIntegerTy() &&
+  return g && isPrivateGlobalCandidate(*g) && g->getValueType() == t && t->isIntegerTy() &&
          t->getIntegerBitWidth() % 8 == 0;
 }
 
@@ -957,8 +957,8 @@ bool explore(Function &entry, std::vector<Candidate> *proposals, bool &abstracte
             f->getMetadata("vereda.linked.model"))
           return false;
         if (f->isDeclaration()) {
-          if ((f->getName() == "exit" && call->arg_size() == 1) ||
-              (f->getName() == "abort" && call->arg_empty()))
+          if (ir::endsProcess(f->getName()) &&
+              call->arg_size() == (f->getName() == "abort" ? 0u : 1u))
             break;
           if (!f->getName().starts_with("__VERIFIER_nondet_") || !call->arg_empty() ||
               !call->getType()->isIntegerTy())

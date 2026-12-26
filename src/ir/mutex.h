@@ -12,22 +12,28 @@ inline llvm::StringRef c11SyncName(llvm::StringRef name) {
   return name == "pthread_mutex_t" ? "mtx_t" : name == "pthread_cond_t" ? "cnd_t" : "";
 }
 
+// Strip clang's "union." or "struct." LLVM record prefix, returning true on match.
+inline bool stripRecordPrefix(llvm::StringRef &name) {
+  return name.consume_front("union.") || name.consume_front("struct.");
+}
+
 // An LLVM struct named for a C library type, as clang names a struct or union.
 inline bool namedSyncType(const llvm::Type *ty, llvm::StringRef name) {
   auto *type = llvm::dyn_cast_if_present<llvm::StructType>(ty);
   if (!type || !type->hasName())
     return false;
   llvm::StringRef own = type->getName(), c11 = c11SyncName(name);
-  return (own.consume_front("union.") || own.consume_front("struct.")) &&
-         (own == name || (!c11.empty() && own == c11));
+  return stripRecordPrefix(own) && (own == name || (!c11.empty() && own == c11));
 }
 
 // C11 has no static initializer for these: zero bytes are no valid object, and
 // a use needs mtx_init or cnd_init first.
 inline bool c11SyncType(const llvm::Type *ty) {
   auto *type = llvm::dyn_cast_if_present<llvm::StructType>(ty);
-  return type && type->hasName() &&
-         (type->getName() == "union.mtx_t" || type->getName() == "union.cnd_t");
+  if (!type || !type->hasName())
+    return false;
+  llvm::StringRef own = type->getName();
+  return stripRecordPrefix(own) && (own == "mtx_t" || own == "cnd_t");
 }
 
 // Whether the program called mtx_* or cnd_*, whose objects may be anywhere.
@@ -35,9 +41,11 @@ inline bool usesC11Sync(const llvm::Module &m) { return m.getNamedMetadata("vere
 
 // Check the source typedef against the extent of the entire storage object.
 inline bool syncTypedef(const llvm::DIType *type, llvm::StringRef typedefName,
-                        llvm::TypeSize bits, bool allowWrapper = false) {
+                        llvm::TypeSize bits, bool allowWrapper = false,
+                        bool allowC11 = false) {
   using namespace llvm;
   bool found = false;
+  StringRef c11 = allowC11 ? c11SyncName(typedefName) : "";
   SmallPtrSet<const DIType *, 8> seen;
   while (type && seen.insert(type).second) {
     if (auto *wrapper = dyn_cast<DICompositeType>(type)) {
@@ -57,7 +65,8 @@ inline bool syncTypedef(const llvm::DIType *type, llvm::StringRef typedefName,
     if (!derived) return false;
     switch (derived->getTag()) {
     case dwarf::DW_TAG_typedef:
-      found |= derived->getName() == typedefName;
+      found |= derived->getName() == typedefName ||
+               (!c11.empty() && derived->getName() == c11);
       break;
     case dwarf::DW_TAG_const_type:
     case dwarf::DW_TAG_volatile_type:
@@ -73,13 +82,14 @@ inline bool syncTypedef(const llvm::DIType *type, llvm::StringRef typedefName,
 // A constant initializer can give a global an anonymous LLVM aggregate.
 // Follow aliases, qualifiers and wrappers occupying one whole object.
 inline bool globalMutex(const llvm::GlobalVariable &g,
-                        llvm::StringRef typedefName = "pthread_mutex_t") {
+                        llvm::StringRef typedefName = "pthread_mutex_t",
+                        bool allowC11 = false) {
   using namespace llvm;
   Type *storage = g.getValueType();
   // A sole field at offset zero occupies the same opaque object. Never
   // admit adjacent fields, whose ordinary accesses need separate ranges.
   while (auto *wrapper = dyn_cast<StructType>(storage)) {
-    if (c11SyncType(wrapper)) return false;
+    if (!allowC11 && c11SyncType(wrapper)) return false;
     if (namedSyncType(wrapper, typedefName)) return true;
     if (wrapper->isOpaque() || wrapper->isPacked() || wrapper->getNumElements() != 1)
       break;
@@ -91,7 +101,7 @@ inline bool globalMutex(const llvm::GlobalVariable &g,
   if (vars.size() != 1 || vars.front()->getExpression()->getNumElements()) return false;
   const DIType *type = vars.front()->getVariable()->getType();
   return syncTypedef(type, typedefName, g.getParent()->getDataLayout().getTypeAllocSizeInBits(
-      g.getValueType()), /*allowWrapper=*/true);
+      g.getValueType()), /*allowWrapper=*/true, allowC11);
 }
 
 inline bool defaultMutex(const llvm::GlobalVariable &g) {

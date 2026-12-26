@@ -457,10 +457,66 @@ static std::optional<unsigned> formatPosition(StringRef f, size_t &i) {
 struct Conversion {
   char conv;
   StringRef length;
+  StringRef set;
   uint64_t width = 0;
   std::optional<unsigned> position;
-  bool suppressed = false, alloc = false;
+  bool suppressed = false, alloc = false, inverted = false;
 };
+
+// Byte width of a scanf/sscanf integer conversion for length modifier l.
+static unsigned scanIntBytes(StringRef l, unsigned ptrBytes) {
+  return l == "hh" ? 1
+       : l == "h" ? 2
+       : l == "ll" || l == "L" || l == "q" || l == "j" ? 8
+       : l.empty() ? 4
+       : ptrBytes; // l, z and t: the pointer width on Linux
+}
+
+// Parse one conversion starting at f[i] (just after '%'), advancing i to its
+// final character (or f.size() if truncated).
+static std::optional<Conversion> parseConversion(StringRef f, size_t &i, bool allowAlloc,
+                                                 bool *complete = nullptr) {
+  Conversion cv;
+  cv.position = formatPosition(f, i);
+  cv.suppressed = i < f.size() && f[i] == '*';
+  i += cv.suppressed;
+  for (; i < f.size() && isDigit(f[i]); ++i)
+    cv.width = cv.width > (UINT64_MAX - 9) / 10 ? UINT64_MAX
+                                                : cv.width * 10 + (f[i] - '0');
+  size_t from = i;
+  StringRef mods = allowAlloc ? "hljztLqm" : "hljztLq";
+  for (; i < f.size() && mods.contains(f[i]); ++i)
+    cv.alloc |= f[i] == 'm';
+  if (i == f.size()) {
+    if (complete)
+      *complete = false;
+    return std::nullopt;
+  }
+  cv.length = f.slice(from, i);
+  cv.conv = f[i];
+  if (allowAlloc && (cv.conv == 'S' || cv.conv == 'C')) {
+    cv.conv = toLower(cv.conv);
+    cv.length = "l";
+  }
+  if (cv.conv == '[') { // the set may start with ] or ^]
+    size_t first = i + 1;
+    cv.inverted = first < f.size() && f[first] == '^';
+    first += cv.inverted;
+    size_t scan = first;
+    if (scan < f.size() && f[scan] == ']')
+      ++scan;
+    size_t end = f.find(']', scan);
+    if (end == StringRef::npos) {
+      if (complete)
+        *complete = false;
+      i = f.size();
+    } else {
+      cv.set = f.slice(first, end);
+      i = end;
+    }
+  }
+  return cv;
+}
 
 // The conversions of format f in order. A printf format's flags and
 // precision read as unknown conversions, which still finds each %n.
@@ -478,38 +534,10 @@ static SmallVector<Conversion, 4> conversions(StringRef f, bool *complete = null
     }
     if (f[i] == '%')
       continue;
-    Conversion cv;
-    cv.position = formatPosition(f, i);
-    cv.suppressed = i < f.size() && f[i] == '*';
-    i += cv.suppressed;
-    for (; i < f.size() && isDigit(f[i]); ++i)
-      cv.width = cv.width * 10 + (f[i] - '0');
-    size_t from = i;
-    for (; i < f.size() && StringRef("hljztLqm").contains(f[i]); ++i)
-      cv.alloc |= f[i] == 'm';
-    if (i == f.size()) {
-      if (complete)
-        *complete = false;
+    if (auto cv = parseConversion(f, i, /*allowAlloc=*/true, complete))
+      out.push_back(*cv);
+    else
       break;
-    }
-    cv.length = f.slice(from, i);
-    cv.conv = f[i];
-    if (cv.conv == 'S' || cv.conv == 'C') {
-      cv.conv = toLower(cv.conv);
-      cv.length = "l";
-    }
-    if (cv.conv == '[') { // the set may start with ] or ^]
-      size_t first = i + 1;
-      if (first < f.size() && f[first] == '^')
-        ++first;
-      if (first < f.size() && f[first] == ']')
-        ++first;
-      size_t end = f.find(']', first);
-      if (end == StringRef::npos && complete)
-        *complete = false;
-      i = std::min(end, f.size());
-    }
-    out.push_back(cv);
   }
   return out;
 }
@@ -5014,7 +5042,7 @@ private:
     auto *fn = c.getCalledFunction();
     StringRef format;
     return fn && fn->isDeclaration() &&
-           is_contained<StringRef>({"sscanf", "__isoc99_sscanf", "__isoc23_sscanf"}, fn->getName()) &&
+           ir::stripIsocPrefix(fn->getName()) == "sscanf" &&
            c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 2 &&
            c.arg_size() == 3 && all_of(c.args(), [](Value *a) { return a->getType()->isPointerTy(); }) &&
            getConstantStringInfo(c.getArgOperand(1), format) && format == "%d";
@@ -12161,9 +12189,9 @@ private:
       // Protect opaque bytes even when a raw read precedes the first call
       // in the arbitrary iteration.
       for (const GlobalVariable &g : l->getHeader()->getModule()->globals())
-        if (ir::c11SyncType(g.getValueType()) || ir::globalMutex(g, "pthread_mutex_t") ||
+        if (ir::globalMutex(g, "pthread_mutex_t", /*allowC11=*/true) ||
             ir::globalMutex(g, "pthread_mutexattr_t") ||
-            ir::globalMutex(g, "pthread_cond_t"))
+            ir::globalMutex(g, "pthread_cond_t", /*allowC11=*/true))
           abstractSyncObjects.push_back(mem.object(mem.global(&g)));
     }
     auto writes = headerEffects(fi, l);
@@ -15188,7 +15216,7 @@ private:
                        : name.contains("cond") ? "pthread_cond_t" : "pthread_mutex_t";
       if (c.arg_size() && c.getArgOperand(0)->getType()->isPointerTy())
         for (const GlobalVariable &g : c.getModule()->globals())
-          if (ir::globalMutex(g, family) && !g.isConstant() &&
+          if (ir::globalMutex(g, family, /*allowC11=*/true) && !g.isConstant() &&
               t.isTrue(mem.equal(enc.value(c.getArgOperand(0)), mem.global(&g))))
             fixed = true;
       if (!fixed || (opts.property != Property::UnreachCall && opts.property != Property::NoOverflow))
@@ -15300,7 +15328,7 @@ private:
       if (decimalScan(c) && threadDecimalScan(c, name, guard, st))
         return guard;
       if (callee->isDeclaration() &&
-          is_contained<StringRef>({"scanf", "__isoc99_scanf", "__isoc23_scanf"}, name) &&
+          ir::stripIsocPrefix(name) == "scanf" &&
           c.getType()->isIntegerTy(32) && c.getFunctionType()->getNumParams() == 1 &&
           c.arg_size() >= 2 && c.getArgOperand(0)->getType()->isPointerTy()) {
         StringRef format;
@@ -15677,9 +15705,7 @@ private:
     // A bodyless setjmp would return a nondet value and longjmp would return
     // normally, which neither under- nor over-approximates the jump (#10).
     // Only a reached call refuses, so dead code does not cost the verdict.
-    if (name == "setjmp" || name == "_setjmp" || name == "__sigsetjmp" || name == "sigsetjmp" ||
-        name == "longjmp" || name == "_longjmp" || name == "siglongjmp" ||
-        name == "__longjmp_chk")
+    if (ir::isSetjmpOrLongjmp(name))
       throw Unsupported("call to " + llvm::demangle(name.str()) + " at " +
                         ir::location(c).display());
     // Threads are not modelled yet (#49): the thread function would never
@@ -16351,9 +16377,7 @@ private:
     // undefined (C17 7.21.6.1p2, 7.21.6.2p2): the C library would read past
     // those passed, as a function with a body does (#1398).
     // Only for the C library's own: glibc's headers rename the scanf ones.
-    StringRef plain = name;
-    if (!plain.consume_front("__isoc99_"))
-      plain.consume_front("__isoc23_");
+    StringRef plain = ir::stripIsocPrefix(name);
     if (is_contained<StringRef>({"printf", "fprintf", "dprintf", "scanf", "fscanf", "sscanf"},
                                 plain) &&
         (scanf || print) && opts.pointerCheck &&
@@ -17571,39 +17595,17 @@ private:
         continue;
       }
       ++i;
-      auto position = formatPosition(f, i);
-      if (position)
-        arg = c.getFunctionType()->getNumParams() + *position - 1;
-      bool suppressed = i < f.size() && f[i] == '*';
-      i += suppressed;
-      uint64_t width = 0;
-      for (; i < f.size() && isDigit(f[i]); ++i)
-        width = width > (UINT64_MAX - 9) / 10 ? UINT64_MAX
-                                              : width * 10 + f[i] - '0';
-      size_t from = i;
-      while (i < f.size() && StringRef("hljztLq").contains(f[i]))
-        ++i;
-      assert(i < f.size() && "conversion checked before effects");
-      StringRef l = f.slice(from, i);
-      char cv = f[i];
-      unsigned bits = l == "hh"                                       ? 8
-                      : l == "h"                                      ? 16
-                      : l == "ll" || l == "L" || l == "q" || l == "j" ? 64
-                      : l.empty()                                     ? 32
-                                                                      : w;
-      StringRef set;
-      bool inverted = false;
-      if (cv == '[') {
-        size_t first = ++i;
-        inverted = i < f.size() && f[i] == '^';
-        i += inverted;
-        if (i < f.size() && f[i] == ']')
-          ++i;
-        while (i < f.size() && f[i] != ']')
-          ++i;
-        assert(i < f.size() && "scanset checked before effects");
-        set = f.slice(first + inverted, i);
-      }
+      auto parsed = parseConversion(f, i, /*allowAlloc=*/false);
+      assert(parsed && i < f.size() && "conversion checked before effects");
+      if (parsed->position)
+        arg = c.getFunctionType()->getNumParams() + *parsed->position - 1;
+      bool suppressed = parsed->suppressed;
+      uint64_t width = parsed->width;
+      StringRef l = parsed->length;
+      char cv = parsed->conv;
+      unsigned bits = 8 * scanIntBytes(l, w / 8);
+      StringRef set = parsed->set;
+      bool inverted = parsed->inverted;
       if (StringRef("cs[").contains(cv)) {
         if (!suppressed && arg >= c.arg_size())
           break;
@@ -17826,8 +17828,7 @@ private:
       if (cv.alloc)
         n = ptr;
       else if (StringRef("diouxXn").contains(cv.conv))
-        n = l == "hh" ? 1 : l == "h" ? 2 : big || l == "j" ? 8
-          : l.empty() ? 4 : ptr; // l, z and t: the pointer width on Linux
+        n = scanIntBytes(l, ptr);
       else if (StringRef("aAeEfFgG").contains(cv.conv))
         n = big ? dl.getTypeAllocSize(Type::getX86_FP80Ty(c.getContext())) : l == "l" ? 8 : 4;
       else if (cv.conv == 'p')
@@ -18099,8 +18100,11 @@ private:
 
   // The v*scanf and vswprintf, under glibc's names too.
   static bool writesThroughVaList(StringRef name) {
-    name.consume_front("__isoc99_") || name.consume_front("__isoc23_") ||
-        (name.consume_front("__") && name.consume_back("_chk"));
+    StringRef stripped = ir::stripIsocPrefix(name);
+    if (stripped.size() != name.size())
+      name = stripped;
+    else
+      name.consume_front("__") && name.consume_back("_chk");
     return is_contained<StringRef>(
         {"vscanf", "vfscanf", "vsscanf", "vswprintf", "vwscanf", "vfwscanf", "vswscanf"}, name);
   }
