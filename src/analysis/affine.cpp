@@ -52,6 +52,13 @@ const APInt &rowValue(const SparseRow &r, unsigned j) {
   auto it = column(r, j);
   return it == r.end() || it->first != j ? zero : it->second;
 }
+APInt evaluate(const SparseRow &expression, const SparseRow &r) {
+  APInt value(2, 0);
+  for (const auto &[j, coefficient] : expression)
+    if (const APInt &entry = rowValue(r, j); !entry.isZero())
+      value = sum(value, product(coefficient, entry));
+  return value;
+}
 void setRowValue(SparseRow &r, unsigned j, APInt value) {
   auto it = column(r, j);
   if (it == r.end() || it->first != j) {
@@ -541,31 +548,51 @@ struct Hull {
   }
   // Apply simultaneous assignments. An absent expression is a fresh free
   // direction, preserving all relations among the other coordinates.
-  void assign(Space &s,
-              const std::vector<std::pair<unsigned, std::optional<SparseRow>>>
-                  &updates) const {
+  using Update = std::pair<unsigned, std::optional<SparseRow>>;
+  void assign(Space &s, ArrayRef<Update> updates) const {
     if (updates.empty() || s.rows.empty())
       return;
-    // Evaluate sparse right sides against the old row before writing any
-    // coordinate. In particular, edge phis are simultaneous assignments.
-    for (SparseRow &r : s.rows) {
-      Row results = zero(updates.size());
-      for (unsigned u = 0; u < updates.size(); ++u)
-        if (const auto &rhs = updates[u].second)
-          for (const auto &[j, coefficient] : *rhs)
-            if (const APInt &value = rowValue(r, j); !value.isZero())
-              results[u] = sum(results[u], product(coefficient, value));
-      for (unsigned u = 0; u < updates.size(); ++u)
-        setRowValue(r, updates[u].first, std::move(results[u]));
-    }
-    for (const auto &[i, e] : updates)
-      if (!e) {
-        SparseRow direction{{i, APInt(2, 1)}};
-        s.rows.push_back(std::move(direction));
-      }
-    // Linear images preserve spans, but may change pivots or collapse rows.
-    // Keep the generators through transfers; reduce only at a CFG join.
+    // Linear images preserve spans but can change pivots. Reduce at a
+    // CFG join. A single defined assignment needs no parallel temporaries.
     s.reduced = false;
+    if (updates.size() == 1 && updates.front().second) {
+      const auto &[i, rhs] = updates.front();
+      for (SparseRow &r : s.rows)
+        setRowValue(r, i, evaluate(*rhs, r));
+      return;
+    }
+    // A clobber may forget every cell. Project the affected columns in
+    // one sparse pass instead of evaluating a dense vector of zeros per row.
+    SmallDenseSet<unsigned, 8> forgotten;
+    SmallVector<const Update *, 4> assignments;
+    for (const auto &update : updates)
+      if (update.second)
+        assignments.push_back(&update);
+      else
+        forgotten.insert(update.first);
+    SmallVector<APInt, 4> results;
+    for (SparseRow &r : s.rows) {
+      // Read the old row before changing any coordinates (parallel phis).
+      results.clear();
+      for (auto *update : assignments)
+        results.push_back(evaluate(*update->second, r));
+      if (!forgotten.empty())
+        llvm::erase_if(r, [&](const auto &entry) { return forgotten.contains(entry.first); });
+      for (unsigned i = 0; i < assignments.size(); ++i)
+        setRowValue(r, assignments[i]->first, std::move(results[i]));
+    }
+    // Only forgetting columns adds new directions. Before adding them,
+    // discard generators erased by projection and keep one representative
+    // of each remaining one-column direction. Their scale is immaterial.
+    if (!forgotten.empty()) {
+      SmallDenseSet<unsigned, 8> units;
+      llvm::erase_if(s.rows, [&](const SparseRow &r) {
+        return r.empty() || (r.size() == 1 && !units.insert(pivot(r)).second);
+      });
+      for (const auto &[i, e] : updates)
+        if (!e)
+          s.rows.push_back({{i, APInt(2, 1)}});
+    }
   }
 
   void selectImages(Space &s, unsigned coordinate, std::optional<SparseRow> a,
@@ -580,11 +607,7 @@ struct Hull {
     // matrix copy and elimination for each select.
     SparseRow difference = combine(*a, *b, true);
     for (const SparseRow &r : s.rows) {
-      APInt value(2, 0);
-      for (const auto &[j, coefficient] : difference)
-        if (const APInt &entry = rowValue(r, j); !entry.isZero())
-          value = sum(value, product(coefficient, entry));
-      if (!value.isZero()) {
+      if (!evaluate(difference, r).isZero()) {
         assign(s, {{coordinate, std::nullopt}});
         return;
       }
@@ -628,6 +651,7 @@ struct Hull {
     Type *ty = store ? store->getValueOperand()->getType() : nullptr;
     uint64_t bytes = ty && !dl.getTypeStoreSize(ty).isScalable()
                          ? dl.getTypeStoreSize(ty).getFixedValue() : UINT64_MAX;
+    SmallVector<Update, 4> updates;
     for (auto [cell, j] : cells) {
       if (isa_and_nonnull<GlobalVariable, AllocaInst>(dest.first)) {
         if (cell.first != dest.first)
@@ -638,10 +662,11 @@ struct Hull {
           continue;
       }
       if (store && dest == cell && store->isSimple() && ty->isIntegerTy(width))
-        assign(state, {{j, expression(store->getValueOperand())}});
+        updates.emplace_back(j, expression(store->getValueOperand()));
       else
-        assign(state, {{j, std::nullopt}});
+        updates.emplace_back(j, std::nullopt);
     }
+    assign(state, updates);
   }
 
   void transfer(Space &state, const Instruction &i, const CallBase *site = nullptr) const {
@@ -722,6 +747,7 @@ struct Hull {
   void initialize(Space &state, BasicBlock *pred) const {
     if (cells.empty())
       return;
+    SmallVector<Update, 4> updates;
     for (auto [cell, j] : cells) {
       std::optional<SparseRow> init;
       if (auto *global = dyn_cast<GlobalVariable>(cell.first);
@@ -732,8 +758,9 @@ struct Hull {
         if (constant)
           init = expression(constant);
       }
-      assign(state, {{j, std::move(init)}});
+      updates.emplace_back(j, std::move(init));
     }
+    assign(state, updates);
     for (auto &i : *pred)
       if (writesMemory(i))
         write(state, i, nullptr);
@@ -757,7 +784,7 @@ struct Hull {
   }
 
   void phis(Space &s, const BasicBlock *dest, const BasicBlock *pred) const {
-    std::vector<std::pair<unsigned, std::optional<SparseRow>>> updates;
+    SmallVector<Update, 4> updates;
     for (auto &p : dest->phis())
       if (auto it = index.find(&p); it != index.end())
         updates.push_back({it->second, incoming(p, pred)});

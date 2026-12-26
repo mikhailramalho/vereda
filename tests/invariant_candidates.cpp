@@ -1104,6 +1104,11 @@ head:
   };
   assert(proposals("") == 9);
   assert(proposals("store i8 0, ptr @a") == 8);
+  // Overlapping clobbers forget the first three cells. Repeated unknown
+  // writes must not discard equalities between the seven untouched cells.
+  assert(proposals("store i64 0, ptr @a\n"
+                   "store i64 0, ptr getelementptr (i8, ptr @a, i64 4), align 4\n"
+                   "store i64 0, ptr @a") == 6);
   assert(proposals("store i32 0, ptr %p") == 0);
   assert(proposals("call void @opaque()") == 0);
 

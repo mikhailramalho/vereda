@@ -648,7 +648,49 @@ static void checkCalleeGrowth() {
   assert(targets.complete && targets.objects.size() == 10);
 }
 
+// Every possible destination sees every possible source, even when their
+// Cartesian product alone would exhaust the graph's two million changes.
+static void checkWideCopy() {
+  LLVMContext context;
+  SMDiagnostic error;
+  std::string ir = R"(
+    @src = global ptr null
+    @dst = global ptr null
+    @x = global i8 0
+    @y = global i8 0
+    declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+  )";
+  constexpr unsigned count = 1500;
+  for (unsigned i = 0; i < count; ++i) {
+    ir += "@s" + std::to_string(i) + " = global ptr " + (i ? "@x" : "@y") + "\n";
+    ir += "@d" + std::to_string(i) + " = global ptr null\n";
+  }
+  ir += "define void @main() {\n";
+  for (unsigned i = 0; i < count; ++i) {
+    ir += "store ptr @s" + std::to_string(i) + ", ptr @src\n";
+    ir += "store ptr @d" + std::to_string(i) + ", ptr @dst\n";
+  }
+  ir += R"(
+    %from = load ptr, ptr @src
+    %to = load ptr, ptr @dst
+    call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 8, i1 false)
+    ret void
+  })";
+  auto module = parseAssemblyString(ir, error, context);
+  assert(module);
+  module->setDataLayout("e-p:64:64");
+  PointsTo pt(*module->getFunction("main"));
+  assert(pt.valid());
+  for (unsigned i = 0; i < count; ++i) {
+    auto stored = pt.stored(module->getNamedGlobal("d" + std::to_string(i)));
+    assert(!stored.complete);
+    assert(is_contained(stored.objects, module->getNamedGlobal("x")));
+    assert(is_contained(stored.objects, module->getNamedGlobal("y")));
+  }
+}
+
 int main() {
+  checkWideCopy();
   checkCalleeGrowth();
   checkGaps();
   checkWideRace();

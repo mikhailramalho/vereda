@@ -171,9 +171,10 @@ int main() {
 
   // The choice DAG shares the same budget. An uncovered leaf beyond the
   // limit must not be mistaken for a completed contradiction proof.
+  // Alternate leaves so same-arm merging cannot flatten the deep chain.
   Term deepChoice = dag;
   for (unsigned i = 0; i < 1100; ++i)
-    deepChoice = t.ite(g(2200 + i), x, deepChoice);
+    deepChoice = t.ite(g(2200 + i), i % 2 ? x : yLeaf, deepChoice);
   Term deepMissingY = t.lnot(t.eq(deepChoice, yLeaf));
   Term deepMissingZ = t.lnot(t.eq(deepChoice, zLeaf));
   Term deepIncomplete = t.land(deepMissingY, deepMissingZ);

@@ -4091,17 +4091,20 @@ Ref Terms::ite(const Ref &c0, const Ref &a0, const Ref &b0) {
     // An arm that is an ite sharing the other arm merges into one condition,
     // so that a choice of constants (a phi of malloc's result and null) stays
     // one ite that split sees.
-    if (const Node *n = node(a); n && n->op == Op::Ite && n->c == b) {
-      c = land(c, n->a);
-      a = n->b;
+    auto merge = [&](Ref inner, Ref common, bool left) {
+      const Node *n = node(inner);
+      if (!n || n->op != Op::Ite || (n->b != common && n->c != common))
+        return false;
+      // Select the distinct arm only when both its outer and inner
+      // conditions hold. The shared arm is the default in all four cases.
+      Ref outer = left ? c : lnot(c);
+      c = land(outer, n->c == common ? n->a : lnot(n->a));
+      a = n->c == common ? n->b : n->c;
+      b = common;
+      return true;
+    };
+    if (merge(a, b, true) || merge(b, a, false))
       continue;
-    }
-    if (const Node *n = node(b); n && n->op == Op::Ite && n->c == a) {
-      c = land(lnot(c), n->a);
-      b = a;
-      a = n->b;
-      continue;
-    }
     // Each arm as its side of the condition sees it: given 0 < m, the arm
     // ite(m < 0, 0, m) is m (given). Once: the arms given returns need not
     // be ones it leaves alone, and rebuilding with them again never ended on
@@ -5822,20 +5825,12 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     ULess = SameLess | NegativeSecond, UGreater = SameGreater | NegativeFirst,
     SLess = SameLess | NegativeFirst, SGreater = SameGreater | NegativeSecond
   };
-  auto possibleOrders = [&]() -> unsigned {
+  auto possibleOrders = [&](unsigned accepts) -> unsigned {
     const Ref &a = n->a, &b = n->b;
     if (!truth || !leaf(a) || !leaf(b) || !a.isBV() || !b.isBV())
       return All;
     unsigned possible = All;
     auto query = [&](Op op, Ref x, Ref y) {
-      // A general truth callback may recognize even a newly built term.
-      // The encoder instead has an identity map plus a separate order graph.
-      if (!truth.orders) {
-        Ref test = rebuild(Node{op, x, y}, x, y, {});
-        return isTrue(test) ? 1 : isFalse(test) ? 0 : truth(test);
-      }
-      if (!x || !y)
-        return -1;
       if (x == y)
         return int(op == Op::Eq || op == Op::Ule || op == Op::Sle);
       if (op != Op::Eq && !bounds.empty())
@@ -5849,11 +5844,14 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
         return truth(test);
       // A comparison absent from the term table has no explicit fact.
       // Transitive paths and signed limits can still decide it.
+      if (!truth.orders) return -1;
       Node candidate{op, x, y};
       return orderTruth(truth.orders(), &candidate, known);
     };
     auto restrict = [&](Op op, Ref x, Ref y, unsigned mask) {
-      if (!decisionBudget)
+      // Further restrictions can only remove cases. Stop as soon as
+      // all remaining cases agree on the predicate.
+      if (!(possible & accepts) || !(possible & ~accepts) || !decisionBudget || !x || !y)
         return;
       --decisionBudget;
       int d = query(op, x, y);
@@ -5871,7 +5869,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
       // A complement of a leaf cannot participate in transitive orders.
       // Without an existing complement there is no direct fact either.
       auto complement = [&](Ref x) {
-        return truth.orders ? memoFind({Op::BVNot, x.id(), nullptr, nullptr, 0, 0}) : bvnot(x);
+        return memoFind({Op::BVNot, x.id(), nullptr, nullptr, 0, 0});
       };
       unsignedOrder(a, complement(b));
       unsignedOrder(b, complement(a));
@@ -5885,7 +5883,7 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
     return possible ? possible : All;
   };
   auto relation = [&](unsigned accepts) {
-    unsigned possible = possibleOrders();
+    unsigned possible = possibleOrders(accepts);
     if (!(possible & ~accepts))
       return 1;
     return (possible & accepts) ? -1 : 0;
@@ -5989,9 +5987,9 @@ int Terms::decided(const Ref &cmp, Known known, const PathTruth &truth, unsigned
   case Op::SMulO: {
     // Subtracting within a sign half or adding across halves always
     // fits. The converse need not hold, so keep the range fallback.
-    if (n->op == Op::SSubO && !(possibleOrders() & Opposite))
+    if (n->op == Op::SSubO && !(possibleOrders(Opposite) & Opposite))
       return 0;
-    if (n->op == Op::SAddO && !(possibleOrders() & SameSign))
+    if (n->op == Op::SAddO && !(possibleOrders(SameSign) & SameSign))
       return 0;
     return rangesFit(n->op, n->a, n->b, known) ? 0 : -1;
   }
