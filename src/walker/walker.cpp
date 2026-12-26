@@ -8839,9 +8839,7 @@ private:
       enc.facts = std::move(facts);
     });
     bindInputs(fi, l, se);
-    SmallVector<Term, 2> next(pre.size());
-    SmallVector<Term, 2> projected(pre.begin(), pre.end());
-    Term k;
+    SmallVector<std::pair<unsigned, const SCEVAddRecExpr *>, 2> proposals;
     Term always = t.boolean(true);
     auto equal = [&](Term a, Term b) {
       return a && b && (a == b || t.transitionEquality(always, a, b));
@@ -8857,8 +8855,25 @@ private:
             return equal(start, a.phiValues[i]);
           }))
         continue;
-      if (!k)
-        k = enc.fresh(IntegerType::get(header->getContext(), bits), "pre.visit");
+      proposals.emplace_back(i, rec);
+    }
+    if (proposals.empty())
+      return;
+    // An odd step permutes all residues modulo the register width, for
+    // any start. A lone such register is already represented exactly by
+    // its arbitrary header value. With other registers the shared index
+    // can still express a relation, even if each range alone is full.
+    if (proposals.size() == 1) {
+      const auto *rec = proposals.front().second;
+      if (rec->isAffine())
+        if (auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+            step && step->getAPInt()[0])
+          return;
+    }
+    SmallVector<Term, 2> next(pre.size());
+    SmallVector<Term, 2> projected(pre.begin(), pre.end());
+    Term k = enc.fresh(IntegerType::get(header->getContext(), bits), "pre.visit");
+    for (auto [i, rec] : proposals) {
       Term current = evaluate(frame, fi, rec, l, k);
       Term after = evaluate(frame, fi, rec, l, t.add(k, t.bv(1, bits)));
       if (!current || !after)
@@ -8866,8 +8881,6 @@ private:
       projected[i] = current;
       next[i] = after;
     }
-    if (!k)
-      return;
 
     // Only use values encoded for this visit. In particular, an old
     // binding for a load or a nested PHI cannot justify an update.
