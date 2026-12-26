@@ -1081,6 +1081,24 @@ static bool countsBits(PHINode &phi, Loop &loop) {
   return added;
 }
 
+std::optional<LoopGuard> normalizeLoopGuard(const Loop &loop, const BasicBlock *block) {
+  auto *br = dyn_cast<CondBrInst>(block->getTerminator());
+  auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+  if (!cmp)
+    return std::nullopt;
+  bool in0 = loop.contains(br->getSuccessor(0)), in1 = loop.contains(br->getSuccessor(1));
+  bool exits = in0 != in1;
+  auto pred = exits && !in0 ? cmp->getInversePredicate() : cmp->getPredicate();
+  Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+  if (loop.isLoopInvariant(tested)) {
+    std::swap(tested, limit);
+    pred = ICmpInst::getSwappedPredicate(pred);
+  }
+  if (!loop.isLoopInvariant(limit))
+    return std::nullopt;
+  return LoopGuard{tested, limit, pred, exits};
+}
+
 // A guard on the sum itself suggests an inclusive bound at the header.
 // A counter starting ahead of the sum also suggests a minimum distance
 // between the two. All proposals require entry and preservation checks.
@@ -1091,39 +1109,30 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
   for (BasicBlock *block : loop.blocks()) {
     if (loops.getLoopFor(block) != &loop)
       continue;
-    auto *br = dyn_cast<CondBrInst>(block->getTerminator());
-    auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
-    if (!cmp || !cmp->isUnsigned())
+    auto guard = normalizeLoopGuard(loop, block);
+    if (!guard || !ICmpInst::isUnsigned(guard->pred))
       continue;
-    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-    auto pred = cmp->getPredicate();
-    if (loop.isLoopInvariant(tested)) {
-      std::swap(tested, limit);
-      pred = ICmpInst::getSwappedPredicate(pred);
-    }
-    auto *index = dyn_cast<PHINode>(tested);
-    if (!index || index->getParent() != header || !loop.isLoopInvariant(limit) ||
-        !tested->getType()->isIntegerTy() || tested->getType()->isIntegerTy(1))
+    auto *index = dyn_cast<PHINode>(guard->tested);
+    if (!index || index->getParent() != header ||
+        !guard->tested->getType()->isIntegerTy() || guard->tested->getType()->isIntegerTy(1))
       continue;
     if (block != header) {
-      if ((pred == ICmpInst::ICMP_ULT || pred == ICmpInst::ICMP_UGE) &&
+      if ((guard->pred == ICmpInst::ICMP_ULT || guard->pred == ICmpInst::ICMP_UGE) &&
           countsBits(*index, loop))
-        out.push_back(unsignedLE(header, index, limit));
+        out.push_back(unsignedLE(header, index, guard->limit));
       continue;
     }
-    if (!loop.contains(br->getSuccessor(0)))
-      pred = ICmpInst::getInversePredicate(pred);
     auto *start = dyn_cast<ConstantInt>(index->getIncomingValueForBlock(entry));
-    if (pred != ICmpInst::ICMP_ULT || (start && start->isZero()))
+    if (guard->pred != ICmpInst::ICMP_ULT || (start && start->isZero()))
       continue;
     auto step = constantStep(*index, loop);
     if (!step || !step->isOne())
       continue;
-    out.push_back(unsignedLE(header, index, limit));
+    out.push_back(unsignedLE(header, index, guard->limit));
     if (!start)
       continue;
     for (PHINode &sum : header->phis()) {
-      if (&sum == index || sum.getType() != tested->getType())
+      if (&sum == index || sum.getType() != guard->tested->getType())
         continue;
       auto *initial = dyn_cast<ConstantInt>(sum.getIncomingValueForBlock(entry));
       if (!initial || initial->getValue().ugt(start->getValue()) || !countsBits(sum, loop))
@@ -1131,7 +1140,7 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
       out.push_back(unsignedLE(header, &sum, index, start->getValue() - initial->getValue()));
       // If the loop can be skipped with index > limit, the bound on
       // the index fails on entry. The sum may still be within the limit.
-      out.push_back(unsignedLE(header, &sum, limit));
+      out.push_back(unsignedLE(header, &sum, guard->limit));
     }
   }
 }
@@ -1144,18 +1153,10 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   SmallVector<BasicBlock *> exits;
   loop.getExitingBlocks(exits);
   for (BasicBlock *exit : exits) {
-    auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
-    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
-    if (!cmp)
+    auto guard = normalizeLoopGuard(loop, exit);
+    if (!guard || (guard->pred != ICmpInst::ICMP_NE && guard->pred != ICmpInst::ICMP_SLT))
       continue;
-    auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
-    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-    if (loop.isLoopInvariant(tested)) {
-      std::swap(tested, limit);
-      pred = ICmpInst::getSwappedPredicate(pred);
-    }
-    if (!loop.isLoopInvariant(limit) || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
-      continue;
+    Value *tested = guard->tested, *limit = guard->limit;
     Value *counter = tested;
     if (auto *inc = dyn_cast<BinaryOperator>(tested); inc && inc->getOpcode() == Instruction::Add)
       if (auto *stride = dyn_cast<ConstantInt>(inc->getOperand(1)); stride && stride->isOne())
