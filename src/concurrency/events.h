@@ -21,6 +21,8 @@ struct Event {
   Term readValue; // RMW observes before, then writes at the same clock.
   // Memory events in different nonnull regions never alias; null is unknown.
   const void *region = nullptr;
+  // One call may touch several buffers or perform guarded byte reads.
+  bool startsAccess = false;
 };
 
 // Collection owns identities and guards; a consistency backend only consumes
