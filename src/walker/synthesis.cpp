@@ -352,7 +352,10 @@ bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
                           ArrayRef<encode::Term> pre, ArrayRef<encode::Term> post,
                           RankQuery query) {
   assert(pre.size() == post.size());
-  if (pre.size() < 2)
+  // Multiphase splitting is aimed at compact counter/step loops; large
+  // multi-variable state machines pay O(|pre|) closure and synthesis queries
+  // without linear ranks.
+  if (pre.size() < 2 || pre.size() > 8)
     return false;
   std::vector<APInt> unused;
   // A simultaneous stutter rules out every multiphase ranking as well.
@@ -364,7 +367,8 @@ bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
   // Try natural sign/zero phase predicates on each changing bit-vector column.
   // If P is closed under next (next && P(pre) => P(post)) and both the P phase
   // and the !P-staying phase have lexicographic rankings, next terminates.
-  for (size_t i = 0; i < pre.size(); ++i) {
+  unsigned splits = 0;
+  for (size_t i = 0; i < pre.size() && splits < 4; ++i) {
     if (!pre[i].isBV() || pre[i] == post[i])
       continue;
     unsigned w = pre[i].width();
@@ -378,11 +382,14 @@ bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
       phases.emplace_back(t.sle(zero, pre[i]), t.sle(zero, post[i]));
     }
     for (const auto &[pPre, pPost] : phases) {
+      if (splits >= 4)
+        break;
       if (!query(t.land(next, t.land(pPre, t.lnot(pPost))), {}, unused))
         continue;
       if (query(t.land(next, pPre), {}, unused) ||
           query(t.land(next, t.lnot(pPre)), {}, unused))
         continue;
+      ++splits;
       auto phase2 = t.land(next, pPre);
       auto phase1 = t.land(next, t.land(t.lnot(pPre), t.lnot(pPost)));
       if (synthesise(t, phase2, pre, post, query, /*checkStutterFirst=*/true) &&

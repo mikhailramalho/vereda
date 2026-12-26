@@ -1424,7 +1424,6 @@ bool ranking(Loop &target, const Options &options, encode::Encoder &enc,
   addComparisonRanks(*loop, enc, pre, post);
   if (pre.size() == initial)
     return false;
-  return synthesise(t, tr.next, pre, post, unsatisfiable, true) ||
-         synthesiseMultiphase(t, tr.next, pre, post, unsatisfiable);
+  return synthesise(t, tr.next, pre, post, unsatisfiable, true);
 }
 } // namespace vereda::walker
