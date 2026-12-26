@@ -265,6 +265,11 @@ public:
   Ref polynomialCondition(Ref left, Ref right);
   // True only when a modular identity or a known factor proves left == right.
   bool polynomialEquality(Ref guard, Ref left, Ref right);
+  // Prove a transition identity modulo the result width, looking through
+  // arithmetic definitions of PHIs marked opaque for array reconstruction.
+  // On failure optionally return an equivalent condition under guard when
+  // all products of symbolic factors have cancelled.
+  bool transitionEquality(Ref guard, Ref left, Ref right, Ref *residual = nullptr);
   // Each abstract function has its own operation,
   // argument sorts and result sort; rounding modes are arguments too.
   void abstractFloatingPoint() { fpAbstraction = true; }
@@ -722,7 +727,11 @@ private:
   };
   std::unordered_set<Bounds, BoundsHash> boundValues;
   using GuardBounds = llvm::SmallDenseMap<const void *, const Bounds *, 4>;
-  llvm::DenseMap<std::pair<const void *, unsigned>, GuardBounds> givenBounds;
+  struct GuardSummary {
+    GuardBounds bounds;
+    uint32_t oldest = 0;
+  };
+  llvm::DenseMap<std::pair<const void *, unsigned>, GuardSummary> givenBounds;
   // Cache the result of a fresh given walk only at its root. Reusing it
   // inside another walk would change which operands fit the node budget.
   // Collisions evict entries. The low bit of the stamp is the polarity.

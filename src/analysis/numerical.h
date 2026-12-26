@@ -2,6 +2,7 @@
 #pragma once
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Instructions.h"
@@ -45,6 +46,11 @@ llvm::ConstantRange evalICmp(llvm::ICmpInst::Predicate pred,
 llvm::ConstantRange evalSelect(const llvm::ConstantRange &cond,
                                const llvm::ConstantRange &t,
                                const llvm::ConstantRange &f);
+// Scalar transfers shared by the fixpoint and acyclic edge analyses.
+// Callers handle PHIs, memory and side effects in their own environments.
+std::optional<llvm::ConstantRange>
+evalInteger(const llvm::Instruction &i,
+            llvm::function_ref<llvm::ConstantRange(const llvm::Value *)> get);
 std::optional<llvm::Instruction::BinaryOps> atomicRMWBinaryOp(llvm::AtomicRMWInst::BinOp op);
 
 // Two-sided comparison refinement using LLVM's allowed ICmp regions.

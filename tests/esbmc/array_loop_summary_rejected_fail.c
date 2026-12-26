@@ -7,6 +7,7 @@ int main()
 {
   int n = __VERIFIER_nondet_int();
   int i = 0;
+  // The latch test gives this loop an exact count as well.
   do { a[i] = 1; i++; } while (i < 10);
   for (int k = 10; k > 0; k--) a[k - 1] = 2;
   for (float f = 0; f < 3; f++) a[0] = 3;
@@ -24,4 +25,4 @@ int main()
 }
 // Imported from ESBMC regression/esbmc/array_loop_summary_rejected_fail
 // EXPECT: ^VERIFICATION FAILED$
-// EXPECT: ^\[INFO\] Summarised 3 array loop\(s\)$
+// EXPECT: ^\[INFO\] Summarised 4 array loop\(s\)$

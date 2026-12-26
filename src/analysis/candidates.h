@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-namespace llvm { class GlobalVariable; }
+namespace llvm { class GlobalVariable; class Loop; }
 
 namespace vereda::analysis {
 
@@ -343,6 +343,18 @@ using CandidateValues = std::map<const llvm::Value *, llvm::APInt>;
 // A concrete counterexample to a candidate, not an invariant assumption.
 // Missing operands or unsupported guards leave the proposal unchecked.
 bool refutedByValues(const Candidate &candidate, const CandidateValues &values);
+
+// Normalized loop branch guard: tested <pred> limit holds while staying in
+// loop (or as the comparison's own predicate when both successors stay inside).
+struct LoopGuard {
+  llvm::Value *tested;
+  llvm::Value *limit;
+  llvm::ICmpInst::Predicate pred;
+  bool exits;
+};
+
+std::optional<LoopGuard> normalizeLoopGuard(const llvm::Loop &loop,
+                                            const llvm::BasicBlock *block);
 
 // Under unreach-call the walker checks reach_error before entering its body.
 // Multi-property execution continues past ordinary assertion failures.

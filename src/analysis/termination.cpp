@@ -1,8 +1,9 @@
 #include "analysis/termination.h"
+#include "analysis/loops.h"
+#include "analysis/recurrences.h"
 #include "ir/callee.h"
 #include "ir/pass_analyses.h"
 #include "ir/recurrent.h"
-#include "analysis/loops.h"
 #include "ir/debug.h"
 #include "ir/load.h"
 #include "util/log.h"
@@ -720,13 +721,12 @@ static bool nondetValue(Instruction &i) {
          (call->getType()->isIntegerTy() || call->getType()->isPointerTy());
 }
 
-// An odd stride visits every residue modulo 2^width, regardless of the
-// initial value. A single known exit point then gives a finite distance.
-static bool oddStride(PHINode &counter, BasicBlock *latch) {
-  auto *inc = dyn_cast<BinaryOperator>(counter.getIncomingValueForBlock(latch));
-  auto *step = inc ? dyn_cast<ConstantInt>(inc->getOperand(1)) : nullptr;
-  return step && step->getValue()[0] && inc->getOpcode() == Instruction::Add &&
-         inc->getOperand(0) == &counter;
+// An odd constant step across every path in the loop visits every residue
+// modulo 2^width, regardless of the initial value. A single known exit point
+// then gives a finite distance.
+static bool oddStride(PHINode &counter, Loop &loop) {
+  auto step = constantStep(counter, loop);
+  return step && (*step)[0];
 }
 
 // Short-circuit joins may have a syntactic path to the latch whose boolean
@@ -1022,55 +1022,74 @@ static bool affineOrbit(Loop &loop, PHINode *counter, ConstantRange exit) {
   return false;
 }
 
-// A global pointer initialized with a fresh stack address can carry a
-// ranking cell through direct helper calls. Audit all effects after
-// publication. At joins require identical cumulative increments, so a
+// A scalar global or a global pointer initialized with a fresh stack address
+// can carry a ranking cell through direct helper calls. Audit all effects
+// after publication. At joins require identical cumulative increments, so a
 // skipped update or a store that resets the counter defeats the proof.
 static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &entry) {
   auto *header = loop.getHeader();
   if (loop.getLoopPreheader() != &entry.getEntryBlock() || test.getParent() != header ||
       exit.isEmptySet() || exit.isFullSet() || !test.isSimple())
     return false;
-  auto *address = dyn_cast<LoadInst>(test.getPointerOperand());
-  auto *slot = address ? dyn_cast<GlobalVariable>(address->getPointerOperand()) : nullptr;
-  if (!slot || slot->isDeclaration() || slot->getValueType() != address->getType() ||
-      slot->getAddressSpace() || slot->isThreadLocal() || slot->isConstant())
+  auto width = exit.getBitWidth();
+  if (width % 8 != 0)
     return false;
+
+  // Either a direct scalar global cell or a stack alloca published via a global pointer.
+  GlobalVariable *directGlobal = dyn_cast<GlobalVariable>(test.getPointerOperand());
+  GlobalVariable *slot = nullptr;
   StoreInst *publish = nullptr;
+  LoadInst *address = nullptr;
+  if (directGlobal) {
+    if (directGlobal->isDeclaration() || directGlobal->getValueType() != test.getType() ||
+        directGlobal->getAddressSpace() || directGlobal->isThreadLocal() ||
+        directGlobal->isConstant())
+      return false;
+  } else {
+    address = dyn_cast<LoadInst>(test.getPointerOperand());
+    slot = address ? dyn_cast<GlobalVariable>(address->getPointerOperand()) : nullptr;
+    if (!slot || slot->isDeclaration() || slot->getValueType() != address->getType() ||
+        slot->getAddressSpace() || slot->isThreadLocal() || slot->isConstant() ||
+        address->getParent() != header)
+      return false;
+  }
   auto isCell = [&](Value *v) {
+    if (directGlobal)
+      return v == directGlobal;
     auto *p = dyn_cast<LoadInst>(v);
     return p && p->isSimple() && p->getPointerOperand() == slot &&
            p->getType() == address->getType() &&
            (p->getParent() != &entry.getEntryBlock() || (publish && publish->comesBefore(p)));
   };
-  auto width = exit.getBitWidth();
-  if (!isCell(address) || width % 8 != 0)
-    return false;
-  for (auto &i : entry.getEntryBlock()) {
-    if (nondetValue(i))
-      continue;
-    if (auto *intr = dyn_cast<IntrinsicInst>(&i);
-        intr && (intr->getIntrinsicID() == Intrinsic::stackrestore ||
-                 intr->getIntrinsicID() == Intrinsic::lifetime_end))
+  if (!directGlobal) {
+    if (!isCell(address))
       return false;
-    auto *s = dyn_cast<StoreInst>(&i);
-    if (s && s->isSimple() && s->getPointerOperand() == slot) {
-      auto *a = dyn_cast<AllocaInst>(s->getValueOperand());
-      if (!a || !a->isStaticAlloca() || a->getAddressSpace() || publish ||
-          a->getAllocationSize(entry.getDataLayout()) != TypeSize::getFixed(width / 8))
+    for (auto &i : entry.getEntryBlock()) {
+      if (nondetValue(i))
+        continue;
+      if (auto *intr = dyn_cast<IntrinsicInst>(&i);
+          intr && (intr->getIntrinsicID() == Intrinsic::stackrestore ||
+                   intr->getIntrinsicID() == Intrinsic::lifetime_end))
         return false;
-      publish = s;
-    } else if (publish && (isa<CallBase>(i) || i.mayWriteToMemory())) {
-      if (!s || !s->isSimple() || s->getValueOperand()->getType() != test.getType() ||
-          (s->getPointerOperand() != publish->getValueOperand() && !isCell(s->getPointerOperand())))
-        return false;
+      auto *s = dyn_cast<StoreInst>(&i);
+      if (s && s->isSimple() && s->getPointerOperand() == slot) {
+        auto *a = dyn_cast<AllocaInst>(s->getValueOperand());
+        if (!a || !a->isStaticAlloca() || a->getAddressSpace() || publish ||
+            a->getAllocationSize(entry.getDataLayout()) != TypeSize::getFixed(width / 8))
+          return false;
+        publish = s;
+      } else if (publish && (isa<CallBase>(i) || i.mayWriteToMemory())) {
+        if (!s || !s->isSimple() || s->getValueOperand()->getType() != test.getType() ||
+            (s->getPointerOperand() != publish->getValueOperand() && !isCell(s->getPointerOperand())))
+          return false;
+      }
     }
+    if (!publish)
+      return false;
   }
-  if (!publish || address->getParent() != header)
-    return false;
 
   // A block may update the cell through a straight-line helper. Count
-  // only a load/add/store with no intervening effects.
+  // only a load + add/sub + store with no intervening effects.
   auto increment = [&](Instruction &i, APInt &delta) {
     if (nondetValue(i))
       return true;
@@ -1082,17 +1101,25 @@ static bool cellOrbit(Loop &loop, LoadInst &test, ConstantRange exit, Function &
     if (!s || !s->isSimple() || !isCell(s->getPointerOperand()))
       return false;
     auto *op = dyn_cast<BinaryOperator>(s->getValueOperand());
-    if (!op || op->getOpcode() != Instruction::Add || op->getType() != test.getType())
+    if (!op || (op->getOpcode() != Instruction::Add && op->getOpcode() != Instruction::Sub) ||
+        op->getType() != test.getType())
       return false;
     auto *load = dyn_cast<LoadInst>(op->getOperand(0));
     auto *step = dyn_cast<ConstantInt>(op->getOperand(1));
+    if ((!step || !load) && op->getOpcode() == Instruction::Add) {
+      load = dyn_cast<LoadInst>(op->getOperand(1));
+      step = dyn_cast<ConstantInt>(op->getOperand(0));
+    }
     if (!step || !load || !load->isSimple() || !isCell(load->getPointerOperand()) ||
         load->getParent() != s->getParent())
       return false;
     for (auto *j = load->getNextNode(); j != s; j = j->getNextNode())
       if (isa<CallBase>(j) || j->mayWriteToMemory())
         return false;
-    delta += step->getValue();
+    if (op->getOpcode() == Instruction::Sub)
+      delta -= step->getValue();
+    else
+      delta += step->getValue();
     return true;
   };
   DenseMap<BasicBlock *, APInt> before;
@@ -1216,7 +1243,7 @@ static bool orbitExit(Loop &loop, ICmpInst &cmp, ICmpInst::Predicate pred) {
   if (allowed.isFullSet())
     return false;
   for (auto &phi : loop.getHeader()->phis()) {
-    if (!phi.getType()->isIntegerTy() || !oddStride(phi, latch))
+    if (!phi.getType()->isIntegerTy() || !oddStride(phi, loop))
       continue;
     // Both the current and next counter visit every residue.
     if (exitPreimage(updates, &phi, allowed, sign) ||
@@ -1255,7 +1282,7 @@ static bool orbitRank(Loop &l, DominatorTree &dt, Function &entry) {
   auto *counter = dyn_cast<PHINode>(cmp->getOperand(swapped ? 1 : 0));
   if (!counter || counter->getParent() != header || !counter->getType()->isIntegerTy())
     return false;
-  if (!oddStride(*counter, latch))
+  if (!oddStride(*counter, l))
     return false;
   unsigned width = counter->getType()->getIntegerBitWidth();
   unsigned budget = 64;

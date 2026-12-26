@@ -1081,6 +1081,24 @@ static bool countsBits(PHINode &phi, Loop &loop) {
   return added;
 }
 
+std::optional<LoopGuard> normalizeLoopGuard(const Loop &loop, const BasicBlock *block) {
+  auto *br = dyn_cast<CondBrInst>(block->getTerminator());
+  auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+  if (!cmp)
+    return std::nullopt;
+  bool in0 = loop.contains(br->getSuccessor(0)), in1 = loop.contains(br->getSuccessor(1));
+  bool exits = in0 != in1;
+  auto pred = exits && !in0 ? cmp->getInversePredicate() : cmp->getPredicate();
+  Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+  if (loop.isLoopInvariant(tested)) {
+    std::swap(tested, limit);
+    pred = ICmpInst::getSwappedPredicate(pred);
+  }
+  if (!loop.isLoopInvariant(limit))
+    return std::nullopt;
+  return LoopGuard{tested, limit, pred, exits};
+}
+
 // A guard on the sum itself suggests an inclusive bound at the header.
 // A counter starting ahead of the sum also suggests a minimum distance
 // between the two. All proposals require entry and preservation checks.
@@ -1091,39 +1109,30 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
   for (BasicBlock *block : loop.blocks()) {
     if (loops.getLoopFor(block) != &loop)
       continue;
-    auto *br = dyn_cast<CondBrInst>(block->getTerminator());
-    auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
-    if (!cmp || !cmp->isUnsigned())
+    auto guard = normalizeLoopGuard(loop, block);
+    if (!guard || !ICmpInst::isUnsigned(guard->pred))
       continue;
-    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-    auto pred = cmp->getPredicate();
-    if (loop.isLoopInvariant(tested)) {
-      std::swap(tested, limit);
-      pred = ICmpInst::getSwappedPredicate(pred);
-    }
-    auto *index = dyn_cast<PHINode>(tested);
-    if (!index || index->getParent() != header || !loop.isLoopInvariant(limit) ||
-        !tested->getType()->isIntegerTy() || tested->getType()->isIntegerTy(1))
+    auto *index = dyn_cast<PHINode>(guard->tested);
+    if (!index || index->getParent() != header ||
+        !guard->tested->getType()->isIntegerTy() || guard->tested->getType()->isIntegerTy(1))
       continue;
     if (block != header) {
-      if ((pred == ICmpInst::ICMP_ULT || pred == ICmpInst::ICMP_UGE) &&
+      if ((guard->pred == ICmpInst::ICMP_ULT || guard->pred == ICmpInst::ICMP_UGE) &&
           countsBits(*index, loop))
-        out.push_back(unsignedLE(header, index, limit));
+        out.push_back(unsignedLE(header, index, guard->limit));
       continue;
     }
-    if (!loop.contains(br->getSuccessor(0)))
-      pred = ICmpInst::getInversePredicate(pred);
     auto *start = dyn_cast<ConstantInt>(index->getIncomingValueForBlock(entry));
-    if (pred != ICmpInst::ICMP_ULT || (start && start->isZero()))
+    if (guard->pred != ICmpInst::ICMP_ULT || (start && start->isZero()))
       continue;
     auto step = constantStep(*index, loop);
     if (!step || !step->isOne())
       continue;
-    out.push_back(unsignedLE(header, index, limit));
+    out.push_back(unsignedLE(header, index, guard->limit));
     if (!start)
       continue;
     for (PHINode &sum : header->phis()) {
-      if (&sum == index || sum.getType() != tested->getType())
+      if (&sum == index || sum.getType() != guard->tested->getType())
         continue;
       auto *initial = dyn_cast<ConstantInt>(sum.getIncomingValueForBlock(entry));
       if (!initial || initial->getValue().ugt(start->getValue()) || !countsBits(sum, loop))
@@ -1131,7 +1140,7 @@ static void unsignedGuardBounds(Loop &loop, LoopInfo &loops, std::vector<Candida
       out.push_back(unsignedLE(header, &sum, index, start->getValue() - initial->getValue()));
       // If the loop can be skipped with index > limit, the bound on
       // the index fails on entry. The sum may still be within the limit.
-      out.push_back(unsignedLE(header, &sum, limit));
+      out.push_back(unsignedLE(header, &sum, guard->limit));
     }
   }
 }
@@ -1144,18 +1153,10 @@ static void sequentialRanges(Loop &loop, LoopInfo &loops, DominatorTree &dt,
   SmallVector<BasicBlock *> exits;
   loop.getExitingBlocks(exits);
   for (BasicBlock *exit : exits) {
-    auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
-    auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
-    if (!cmp)
+    auto guard = normalizeLoopGuard(loop, exit);
+    if (!guard || (guard->pred != ICmpInst::ICMP_NE && guard->pred != ICmpInst::ICMP_SLT))
       continue;
-    auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate() : cmp->getInversePredicate();
-    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-    if (loop.isLoopInvariant(tested)) {
-      std::swap(tested, limit);
-      pred = ICmpInst::getSwappedPredicate(pred);
-    }
-    if (!loop.isLoopInvariant(limit) || (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_SLT))
-      continue;
+    Value *tested = guard->tested, *limit = guard->limit;
     Value *counter = tested;
     if (auto *inc = dyn_cast<BinaryOperator>(tested); inc && inc->getOpcode() == Instruction::Add)
       if (auto *stride = dyn_cast<ConstantInt>(inc->getOperand(1)); stride && stride->isOne())
@@ -1778,20 +1779,18 @@ static void detach(WitnessExpression &claim) {
 // The resulting claim is still subject to initiation and preservation.
 static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
-  Type *firstType = nullptr;
-  if (none_of(header->phis(), [&](PHINode &phi) {
-        if (!phi.getType()->isIntegerTy())
-          return false;
-        if (!firstType)
-          firstType = phi.getType();
-        return phi.getType() != firstType;
-      }))
+  unsigned intPhis = 0;
+  for (PHINode &phi : header->phis())
+    if (phi.getType()->isIntegerTy())
+      ++intPhis;
+  if (intPhis < 2)
     return;
   constexpr unsigned maxRoutes = 4, maxDepth = 6;
   auto pick = [&](Value *v, unsigned route) {
-    for (unsigned depth = 0; depth != 3; ++depth) {
-      auto *p = dyn_cast<PHINode>(v);
-      if (!p || p->getParent() == header || route >= p->getNumIncomingValues())
+    SmallPtrSet<PHINode *, 8> seen;
+    while (auto *p = dyn_cast<PHINode>(v)) {
+      if (p->getParent() == header || !seen.insert(p).second ||
+          route >= p->getNumIncomingValues())
         break;
       v = p->getIncomingValue(route);
     }
@@ -1842,7 +1841,7 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
       if (!loop.contains(block))
         continue;
       auto collect = [&](auto &&self, Value *v, unsigned depth) -> void {
-        if (v->getType() != narrow.getType())
+        if (v != &narrow)
           if (auto it = updates.find({block, v}); it != updates.end())
             matches.insert(it->second.begin(), it->second.end());
         auto *i = dyn_cast<Instruction>(v);
@@ -1863,6 +1862,8 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
     auto ordered = matches.takeVector();
     llvm::sort(ordered, [](PHINode *a, PHINode *b) { return a->comesBefore(b); });
     for (PHINode *match : ordered) {
+      if (match == &narrow)
+        continue;
       auto &wide = *match;
       for (unsigned edge = 0; edge < narrow.getNumIncomingValues(); ++edge) {
         auto *block = narrow.getIncomingBlock(edge);
@@ -1877,10 +1878,43 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
         if (join && join->getParent() == header) join = nullptr;
         unsigned routes = join ? std::min(maxRoutes, join->getNumIncomingValues()) : 1;
         for (unsigned route = 0; route < routes; ++route) {
+        // Record the exact (joinBlock, pred) path while unwrapping non-header
+        // PHIs (cycle-safe via seen) so sibling PHIs match by predecessor
+        // BasicBlock rather than positional operand index.
+        SmallVector<std::pair<BasicBlock *, BasicBlock *>, 4> path;
+        SmallPtrSet<PHINode *, 8> seen;
+        Value *leftBase = narrow.getIncomingValue(edge);
+        while (auto *p = dyn_cast<PHINode>(leftBase)) {
+          if (p->getParent() == header || !seen.insert(p).second ||
+              route >= p->getNumIncomingValues())
+            break;
+          path.emplace_back(p->getParent(), p->getIncomingBlock(route));
+          leftBase = p->getIncomingValue(route);
+        }
+        auto pickPath = [&](Value *v) -> Value * {
+          SmallPtrSet<PHINode *, 8> seenOther;
+          size_t step = 0;
+          while (auto *p = dyn_cast<PHINode>(v)) {
+            if (p->getParent() == header || !seenOther.insert(p).second)
+              break;
+            if (step < path.size() && p->getParent() == path[step].first) {
+              int idx = p->getBasicBlockIndex(path[step].second);
+              if (idx < 0)
+                return nullptr;
+              v = p->getIncomingValue(idx);
+            } else if (route < p->getNumIncomingValues()) {
+              v = p->getIncomingValue(route);
+            } else {
+              break;
+            }
+            ++step;
+          }
+          return v;
+        };
         for (unsigned arm = 0; arm != 2; ++arm) {
-          Value *left = pick(narrow.getIncomingValue(edge), route);
-          Value *right = pick(wide.getIncomingValue(other), route);
-          if (left == &narrow || right == &wide || isa<Constant>(right))
+          Value *left = leftBase;
+          Value *right = pickPath(wide.getIncomingValue(other));
+          if (!left || !right || left == &narrow || right == &wide || isa<Constant>(right))
             continue;
           WitnessExpression expr;
           expr.origin = "register update field";
@@ -1898,7 +1932,8 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
               for (auto &flag : header->phis()) {
                 int at = flag.getBasicBlockIndex(block);
                 if (at < 0) continue;
-                Value *update = pick(flag.getIncomingValue(at), route);
+                Value *update = pickPath(flag.getIncomingValue(at));
+                if (!update) continue;
                 if (auto *ext = dyn_cast<ZExtInst>(update))
                   update = ext->getOperand(0);
                 if (flag.getType()->isIntegerTy() && update == a->getCondition()) {

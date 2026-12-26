@@ -1919,6 +1919,9 @@ struct Terms::Polynomials {
   // The pointwise array rewrite reconstructs a univariate expression.
   // Guarded comparison proofs may use any number of distinct atoms.
   Ref guard, variable;
+  bool transition = false;
+  llvm::DenseMap<uintptr_t, Ref> *atoms = nullptr;
+  bool symbolic = false;
   llvm::DenseMap<const void *, Polynomial> done;
 
   Polynomials(Terms &t, unsigned w, Ref guard = {}) : t(t), w(w), guard(guard) {}
@@ -2028,7 +2031,7 @@ struct Terms::Polynomials {
       const Node *n = t.node(x);
       std::optional<Node> scale;
       Ref left, right;
-      if (n && (kind == Walk::Product || kind == Walk::Frame ||
+      if (n && (transition || kind == Walk::Product || kind == Walk::Frame ||
                 !t.polynomialVariables.count(x.id()))) {
         if (n->op == Op::Add || n->op == Op::Sub || n->op == Op::Mul) {
           left = n->a;
@@ -2056,7 +2059,16 @@ struct Terms::Polynomials {
               n = &scale.emplace(Op::Mul, left, right);
             }
           }
-        } else if (kind == Walk::Collect && guard && n->op == Op::SExt)
+        } else if (transition && n->op == Op::Extract && !n->y) {
+          // Reduction to the result ring commutes with arithmetic, including
+          // wrapping operations evaluated in a wider ring. Never drop high
+          // slices or cross a wrap below the width being compared.
+          left = n->a;
+        } else if (transition && (n->op == Op::ZExt || n->op == Op::SExt) && n->a.width() >= w)
+          left = n->a;
+        else if (transition && n->op == Op::Concat && n->b.width() >= w)
+          left = n->b;
+        else if (kind == Walk::Collect && guard && n->op == Op::SExt && x.width() == w)
           left = lifted(x);
       }
       if (left && !seen(left)) {
@@ -2101,15 +2113,19 @@ struct Terms::Polynomials {
 
   std::optional<Polynomial> collect(Ref a, Ref b, Op op) {
     auto emit = [&](Ref x, const Node *n, Ref left, Ref right) {
-      if (!x.isBV() || x.width() != w)
+      if (!x.isBV() || (transition ? x.width() < w : x.width() != w))
         return false;
       if (const APInt *c = t.constant(x)) {
-        accumulate(done[x.id()], {}, *c);
+        accumulate(done[x.id()], {}, c->trunc(w));
       } else if (right) {
         const auto &p = done.find(left.id())->second;
         const auto &q = done.find(right.id())->second;
         auto r = combine(p, q, n->op == Op::Ite ? Op::Sub : n->op);
+        if (atoms && n->op == Op::Mul && !t.constant(left) && !t.constant(right))
+          symbolic = true;
         if (r && n->op == Op::Ite) {
+          if (atoms)
+            atoms->try_emplace(uintptr_t(n->a.id()), n->a);
           // ite(c, p, q) = q + c * (p - q), with c interpreted as 0 or 1.
           indicators.insert(uintptr_t(n->a.id()));
           Polynomial c{{{uintptr_t(n->a.id())}, APInt(w, 1)}};
@@ -2127,6 +2143,8 @@ struct Terms::Polynomials {
         if (!guard && variable && variable != x)
           return false;
         variable = x;
+        if (atoms)
+          atoms->try_emplace(uintptr_t(x.id()), x);
         done[x.id()].emplace(Monomial{uintptr_t(x.id())}, APInt(w, 1));
       }
       return true;
@@ -2213,6 +2231,50 @@ struct Terms::Polynomials {
     return same || opposite;
   }
 };
+
+bool Terms::transitionEquality(Ref guard, Ref left, Ref right, Ref *residual) {
+  if (residual)
+    *residual = {};
+  if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
+    return false;
+  if (left == right)
+    return true;
+  auto eq = Polynomials::equation(*this, left, right);
+  Polynomials polys(*this, eq.bits, guard);
+  polys.transition = true;
+  llvm::DenseMap<uintptr_t, Ref> atoms;
+  if (residual)
+    polys.atoms = &atoms;
+  auto goal = polys.collect(eq.left, eq.right, Op::Sub);
+  if (!goal || goal->empty())
+    return bool(goal);
+  if (!residual || !polys.symbolic)
+    return false;
+
+  // The step may add a stride spelled differently from the coefficient
+  // in the closed form. Keep the residual equality, without making the
+  // solver rediscover cancellation of the common visit-index products.
+  // A Boolean indicator selects a term or zero, never a second BV factor.
+  Ref zero = bv(0, eq.bits), sum = zero;
+  for (const auto &[m, coefficient] : *goal) {
+    Ref factor, condition = boolean(true);
+    for (uintptr_t id : m) {
+      Ref x = atoms.lookup(id);
+      if (polys.indicators.contains(id))
+        condition = land(condition, x);
+      else if (factor)
+        return false;
+      else
+        factor = x;
+    }
+    Ref term = bv(coefficient);
+    if (factor)
+      term = mul(term, extract(factor, eq.bits - 1, 0));
+    sum = add(sum, ite(condition, term, zero));
+  }
+  *residual = this->eq(sum, zero);
+  return false;
+}
 
 bool Terms::polynomialEquality(Ref guard, Ref left, Ref right) {
   if (!guard || !left.isBV() || !right.isBV() || left.width() != right.width())
@@ -2904,6 +2966,14 @@ Ref Terms::bvor(const Ref &a0, const Ref &b0) {
       return bv(APInt::getAllOnes(a.width()));
     if (regroup(Op::BVOr, a, b, [](const APInt &x, const APInt &y) { return x | y; }))
       continue;
+    if (const APInt *mask = ca ? ca : cb) {
+      const Ref &x = ca ? b : a;
+      KnownBits k = knownBits(x);
+      if (KnownBits r = k | KnownBits::makeConstant(*mask); r.isConstant())
+        return bv(r.getConstant());
+      if (mask->isSubsetOf(k.One))
+        return x;
+    }
     if (Ref r = joinBits(Op::BVOr, a, b))
       return r;
     return makeComm(Op::BVOr, a, b);
@@ -3244,12 +3314,8 @@ Ref Terms::sext(const Ref &a, unsigned n) {
   if (Ref r = lift(a, [&](const Ref &x) { return sext(x, n); }))
     return r;
   if (unsignedBits(a) < a.width()) return zext(a, n);
-  if (const Node *z = node(a)) {
-    if (z->op == Op::SExt)
-      return sext(z->a, z->x + n);
-    if (z->op == Op::ZExt && z->x >= 1)
-      return zext(z->a, z->x + n);
-  }
+  if (const Node *z = node(a); z && z->op == Op::SExt)
+    return sext(z->a, z->x + n);
   return make({Op::SExt, a, {}, {}, n});
 }
 
@@ -3642,9 +3708,10 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
   if (na && nb && na->op == Op::Ite && nb->op == Op::Ite)
     if (Ref r = compareChoices(op, *na, *nb))
       return r;
-  // A zero extension is nonnegative. Handle negative constants here,
-  // then let the unsigned comparison check fit and narrow the constant.
-  if (sign && ((na && na->op == Op::ZExt && cb) || (nb && nb->op == Op::ZExt && ca))) {
+  // A provably nonnegative operand can use unsigned comparison against
+  // a nonnegative constant, and immediately decides against a negative one.
+  if (sign && ((!ca && cb && unsignedBits(a) < a.width()) ||
+               (ca && !cb && unsignedBits(b) < b.width()))) {
     if ((ca ? ca : cb)->isNegative())
       return boolean(ca != nullptr);
     return inclusive ? ule(a, b) : ult(a, b);
@@ -3671,9 +3738,9 @@ Ref Terms::compare(const Ref &a, const Ref &b) {
     unsigned w = nb->a.width();
     if (!fits(*ca, w)) return boolean(sign && ca->isNegative());
     return compare<op>(bv(ca->trunc(w)), nb->a);
-  } else if (sign && na && nb && na->op == Op::ZExt && nb->op == Op::ZExt &&
-             na->x >= 1 && nb->x >= 1) {
-    // Both sign bits are zero. The narrow operands are unsigned.
+  } else if (sign && !ca && !cb && unsignedBits(a) < a.width() &&
+             unsignedBits(b) < b.width()) {
+    // Both sign bits are zero. Signed and unsigned order coincide.
     return inclusive ? ule(a, b) : ult(a, b);
   }
   if (int o = order(a, b, inclusive, sign); o >= 0) return boolean(o);
@@ -6530,34 +6597,51 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
   if (inAssuming || constant(e) || !(e.isBV() || e.isBool()) || noBounds.contains(key))
     return e;
   assert(!rangeQueryDepth && "given would disturb an open range query");
+  uint64_t stamp = givenEpoch | holds;
+  if (!preserveProductWidth && !deferBooleanJoins && !givenCache.empty()) {
+    size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
+    const auto &cached = givenCache[slot];
+    if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
+      clearScratch();
+      return cached.result;
+    }
+  }
   uint32_t young = youngestDecision(e);
   if (!young)
     return e;
   auto it = givenBounds.find(key);
   if (it == givenBounds.end()) {
-    GuardBounds got;
+    GuardSummary summary;
     inAssuming = true; // narrow's range queries, too
     narrow(cond, holds, {}, [&](const Ref &x, const Bounds &b) {
-      got[x.id()] = &*boundValues.insert(b).first;
+      summary.bounds[x.id()] = &*boundValues.insert(b).first;
     });
     inAssuming = false;
-    if (got.empty()) {
+    if (summary.bounds.empty()) {
       noBounds.insert(key);
       return e;
     }
-    it = givenBounds.try_emplace(key, std::move(got)).first;
+    uint32_t oldest = ~uint32_t(0);
+    for (const auto &kv : summary.bounds) {
+      if (auto n = nodes.find(kv.first); n != nodes.end())
+        oldest = std::min(oldest, n->second.idx);
+      else if (auto x = symbols.find(kv.first); x != symbols.end())
+        oldest = std::min(oldest, x->second.birth);
+      else {
+        oldest = 0;
+        break;
+      }
+    }
+    summary.oldest = oldest;
+    it = givenBounds.try_emplace(key, std::move(summary)).first;
   }
-  const auto &got = it->second;
+  const auto &summary = it->second;
   // Every operation that consults bounds in assumed is younger than
   // its operands. If every bounded term was made after all of those
   // operations, no bound applies and the walk would give e back.
-  if (llvm::all_of(got, [&](const auto &kv) {
-        if (auto n = nodes.find(kv.first); n != nodes.end())
-          return young <= n->second.idx;
-        auto x = symbols.find(kv.first);
-        return x != symbols.end() && young <= x->second.birth;
-      }))
+  if (young <= summary.oldest)
     return e;
+  const auto &got = summary.bounds;
   auto known = [&](const Ref &x) -> std::optional<Bounds> {
     auto it = got.find(x.id());
     return it == got.end() ? std::nullopt : std::optional<Bounds>(*it->second);
@@ -6572,7 +6656,6 @@ Ref Terms::given(const Ref &e, const Ref &cond, bool holds) {
     givenCache.resize(std::bit_ceil(std::min(maxSlots, entries.size())));
   size_t slot = llvm::hash_combine(e.id(), cond.id(), holds) & (givenCache.size() - 1);
   auto &cached = givenCache[slot];
-  uint64_t stamp = givenEpoch | holds;
   if (cached.input == e && cached.guard == cond && cached.stamp == stamp) {
     clearScratch();
     return cached.result;

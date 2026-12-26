@@ -38,8 +38,9 @@ int main() {
     llvm::DominatorTree dt(function);
     llvm::LoopInfo li(dt);
     llvm::TargetLibraryInfoImpl library(llvm::Triple("x86_64-unknown-linux-gnu"));
-    vereda::analysis::Loops loops(function, dt, li, library,
-                                  {true, true, true, true}, false);
+    vereda::analysis::Counted counted{
+        .assertions = true, .traps = true, .preconditions = true, .call = {}};
+    vereda::analysis::Loops loops(function, dt, li, library, counted, false);
     assert(!li.empty());
     auto *summary = loops.summary(*li.begin());
     assert(summary && summary->proveFrame && summary->stride == 8);

@@ -98,7 +98,7 @@ struct Node {
   uint64_t x = 0, y = 0;
   unsigned width = 0;
   const fltSemantics *sem = nullptr;
-  bool input = false, constant = false, bitsOf = false;
+  bool input = false, constant = false, bitsOf = false, isBool = false;
 };
 
 Value hull(const Value &a, const Value &b) {
@@ -279,6 +279,7 @@ struct Formula {
       open.erase(t);
       Node n;
       n.kind = kind, n.term = t;
+      n.isBool = bitwuzla_term_is_bool(t);
       if (bitwuzla_term_is_bv(t))
         n.width = bitwuzla_sort_bv_get_size(bitwuzla_term_get_sort(t));
       if (bitwuzla_term_is_fp(t))
@@ -358,7 +359,7 @@ struct Formula {
   }
 
   Value top(const Node &n) const {
-    if (bitwuzla_term_is_bool(n.term)) return Value::boolean(true, true);
+    if (n.isBool) return Value::boolean(true, true);
     if (n.width) return Value::range(ConstantRange::getFull(n.width));
     if (n.sem) return Value::anyFloat(*n.sem);
     return {};
@@ -1035,25 +1036,47 @@ static BoxResult::Kind refute(Formula &f, bool branch, BoxResult &out) {
     // Splitting an independent floating input shrinks both halves of
     // its range. Check whether that range contributes to every remaining
     // numerical decision, without going through an integer predicate.
+    bool preparedIndep = false;
+    bool hasNumerical = false;
+    SmallVector<char> reachesInt, depends;
     auto independent = [&](size_t at) {
       if (integer.empty()) return true;
       if (here.box[at].kind != Value::FP) return false;
-      SmallVector<char> depends(f.nodes.size(), false);
+      if (!preparedIndep) {
+        preparedIndep = true;
+        reachesInt.assign(f.nodes.size(), false);
+        for (unsigned k : integer)
+          reachesInt[k] = true;
+        for (unsigned i : llvm::reverse(f.live)) {
+          if (!f.matters[i]) continue;
+          const auto &n = f.nodes[i];
+          if (n.isBool) {
+            if (!hasNumerical &&
+                llvm::any_of(n.kids, [&](unsigned k) { return f.nodes[k].sem && f.matters[k]; }))
+              hasNumerical = true;
+            continue;
+          }
+          if (reachesInt[i])
+            for (unsigned k : n.kids)
+              reachesInt[k] = true;
+        }
+      }
+      if (!hasNumerical || reachesInt[f.inputs[at]])
+        return false;
+      depends.assign(f.nodes.size(), false);
       depends[f.inputs[at]] = true;
-      bool numerical = false;
       for (unsigned i : f.live) {
         if (!f.matters[i]) continue;
         const auto &n = f.nodes[i];
         bool affected = llvm::any_of(n.kids, [&](unsigned k) { return depends[k]; });
-        if (bitwuzla_term_is_bool(n.term)) {
+        if (n.isBool) {
           if (llvm::any_of(n.kids, [&](unsigned k) { return f.nodes[k].sem && f.matters[k]; })) {
-            numerical = true;
             if (!affected) return false;
           }
         } else
           depends[i] = affected;
       }
-      return numerical && llvm::none_of(integer, [&](unsigned k) { return depends[k]; });
+      return true;
     };
     enum { None, Exponents, Conditions } best = None;
     SmallVector<Open> next;
@@ -1156,15 +1179,24 @@ BoxResult refuteByBoxes(camada::SMTSolver &s, ArrayRef<camada::SMTExprRef> given
     // A fact takes part only when it brings no input of its own.
     std::vector<unsigned> others;
     for (const auto &fact : known) {
-      auto shared = [&](unsigned i) { return llvm::is_contained(f.inputs, i); };
-      if (fact.inputs.empty() || llvm::none_of(fact.inputs, shared))
+      if (fact.inputs.empty())
         continue;
-      if (llvm::all_of(fact.inputs, shared))
+      bool anyShared = false, allShared = true;
+      for (unsigned i : fact.inputs) {
+        if (std::binary_search(f.inputs.begin(), f.inputs.end(), i))
+          anyShared = true;
+        else
+          allShared = false;
+      }
+      if (!anyShared)
+        continue;
+      if (allShared)
         f.roots.push_back(fact.root);
       else
         others.push_back(fact.root);
     }
-    f.select();
+    if (f.roots.size() > 1)
+      f.select();
     out.kind = refute(f, branch, out);
     if (out.kind == BoxResult::Refuted)
       continue;
