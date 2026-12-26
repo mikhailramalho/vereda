@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/recurrences.h"
 #include "analysis/andersen.h"
 #include "ir/callee.h"
@@ -117,30 +118,28 @@ static SmallVector<GlobalVariable *, 2> targets(Andersen &graph, Value *pointer,
   return result;
 }
 
-// One immutable IR and points-to graph per recurrenceCandidates invocation.
+// Only bindings and proposed summaries are local to this invocation.
 // The map keeps references stable while a nested call adds another function.
 struct FunctionAnalysis {
-  DominatorTree dt;
-  LoopInfo li;
-  AssumptionCache ac;
-  TargetLibraryInfoImpl tlii;
-  TargetLibraryInfo tli;
-  ScalarEvolution se;
+  DominatorTree &dt;
+  LoopInfo &li;
+  ScalarEvolution &se;
   std::map<Bindings, std::vector<GlobalStep>> summaries;
   DenseMap<BasicBlock *, unsigned> order;
 
-  explicit FunctionAnalysis(Function &f)
-      : dt(f), li(dt), ac(f), tlii(f.getParent()->getTargetTriple()), tli(tlii),
-        se(f, tli, ac, dt, li) {}
+  FunctionAnalysis(Function &f, ModuleAnalyses &cache)
+      : dt(cache.get(f).dt), li(cache.get(f).loops), se(cache.scev(f, false)) {}
 };
 
 struct Analyses {
+  ModuleAnalyses &shared;
+  explicit Analyses(ModuleAnalyses &shared) : shared(shared) {}
   std::map<Function *, FunctionAnalysis> functions;
   SmallPtrSet<Function *, 8> active;
   unsigned cycles = 0;
   DenseMap<Function *, DenseMap<GlobalVariable *, Value *>> initializers;
 
-  FunctionAnalysis &get(Function &f) { return functions.try_emplace(&f, f).first->second; }
+  FunctionAnalysis &get(Function &f) { return functions.try_emplace(&f, f, shared).first->second; }
 };
 
 // Follow direct calls, rejecting recursion and unrecognized writes.
@@ -778,10 +777,14 @@ static Value *storedByCall(CallBase &call, GlobalVariable *global, Analyses &cac
 }
 
 std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
-                                             Andersen *graph) {
+                                             Andersen *graph, ModuleAnalyses *shared) {
   if (f.isDeclaration())
     return {};
-  Analyses cache;
+  std::optional<ModuleAnalyses> owned;
+  auto &analyses = shared ? *shared : owned.emplace();
+  if (analyses.get(f).loops.empty())
+    return {};
+  Analyses cache(analyses);
   auto &info = cache.get(f);
   auto &dt = info.dt;
   auto &li = info.li;
@@ -789,7 +792,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
   std::vector<Candidate> out;
   DenseMap<GlobalVariable *, SmallVector<Instruction *, 4>> accesses;
   SmallVector<CallBase *, 8> calls;
-  if (additional && !li.empty())
+  if (additional)
     for (Instruction &i : instructions(f)) {
       Value *ptr = nullptr;
       if (auto *load = dyn_cast<LoadInst>(&i))
@@ -802,7 +805,7 @@ std::vector<Candidate> recurrenceCandidates(Function &f, bool additional,
         if (auto *g = dyn_cast<GlobalVariable>(ptr->stripPointerCasts()))
           accesses[g].push_back(&i);
     }
-  Andersen local(f);
+  Andersen local(f, &cache.shared);
   for (Loop *l : li.getLoopsInPreorder()) {
     if (additional) {
       remainderCandidates(out, *l, se);
@@ -1011,14 +1014,13 @@ static void recurrenceBounds(std::vector<Candidate> &out, Loop &loop,
   }
 }
 
-std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected) {
+std::vector<Candidate> recurrenceBoundCandidates(const BasicBlock &selected,
+                                                  ModuleAnalyses *shared) {
   Function &f = *const_cast<Function *>(selected.getParent());
-  DominatorTree dt(f);
-  LoopInfo li(dt);
-  AssumptionCache ac(f);
-  TargetLibraryInfoImpl tlii(f.getParent()->getTargetTriple());
-  TargetLibraryInfo tli(tlii);
-  ScalarEvolution se(f, tli, ac, dt, li);
+  std::optional<ModuleAnalyses> local;
+  auto &cache = shared ? *shared : local.emplace();
+  auto &li = cache.get(f).loops;
+  auto &se = cache.scev(f, false);
   std::vector<Candidate> out;
   for (Loop *l : li.getLoopsInPreorder())
     if (l->getHeader() == &selected)

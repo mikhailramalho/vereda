@@ -14,6 +14,7 @@ class Value;
 } // namespace llvm
 
 namespace vereda::analysis {
+class ModuleAnalyses;
 
 // Sound whole-program inclusion-based may-points-to analysis.
 // Tracks exact (object, offset) facts where offsets are constant and aligned,
@@ -64,12 +65,13 @@ public:
   // Flow- and context-insensitive suggestions for checked invariants.
   // The module must outlive this analysis and remain unchanged. Empty
   // means no proposal. Never use hints to exclude a possible alias.
-  explicit Andersen(const llvm::Function &entry);
+  explicit Andersen(const llvm::Function &entry, ModuleAnalyses *shared = nullptr);
   ~Andersen();
   llvm::ArrayRef<Target> hints(const llvm::Value *pointer);
 
 private:
   const llvm::Function &entry;
+  ModuleAnalyses *shared;
   std::unique_ptr<PointsTo> pt;
 };
 

@@ -1150,7 +1150,7 @@ static Expected<bool> inductiveStep(Function &fn, vereda::walker::ModuleCache &c
   auto addBounds = [&](const BasicBlock *inner) {
     if (!is_contained(candidates.boundHeaders, inner)) {
       candidates.boundHeaders.push_back(inner);
-      for (auto &c : vereda::analysis::recurrenceBoundCandidates(*inner))
+      for (auto &c : vereda::analysis::recurrenceBoundCandidates(*inner, &cache.analyses()))
         candidates.innerBounds.push_back(std::move(c));
     }
   };
@@ -2811,7 +2811,7 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
   // at a step it cannot encode. The proof does not use the walk.
   if (!bug && threadProof &&
       (!incomplete.empty() || (hasOpenUnwind && verdict.check && verdict.check->loopHeader)) &&
-      vereda::analysis::threadInvariant(fn)) {
+      vereda::analysis::threadInvariant(fn, cache.analyses())) {
     workers.claim();
     info() << "Thread invariant excludes all error calls\n";
     incomplete.clear();
@@ -3259,15 +3259,16 @@ static int run(int argc, char **argv) {
   }
 
   // Sequential proofs cannot discharge the concurrent ledger's obligations.
+  vereda::walker::ModuleCache moduleCache;
   const bool threaded = deadlockCheck || vereda::ir::needsThreadModel(**module);
   if (threaded && !deadlockCheck && property == Property::NoDataRace &&
-      vereda::analysis::provesRaceFreedom(*fn)) {
+      vereda::analysis::provesRaceFreedom(*fn, &moduleCache.analyses())) {
     results();
     outs() << "\nStatic race check proved every shared access pair safe\n\n";
     return finish(successful());
   }
   if (threaded && !deadlockCheck && property == Property::NoDataRace &&
-      vereda::analysis::protocolRaceInvariant(*fn)) {
+      vereda::analysis::protocolRaceInvariant(*fn, moduleCache.analyses())) {
     results();
     outs() << "\nProtocol invariant excludes every conflicting access pair\n\n";
     return finish(successful());
@@ -3360,6 +3361,7 @@ static int run(int argc, char **argv) {
   // The certificate is a whole-function simulation, so its exact constant
   // return values are also valid for termination counterexample searches.
   if (rankingModule && totalSynchronization) {
+    moduleCache.clear();
     *module = std::move(rankingModule);
     fn = (*module)->getFunction(entry);
     if (!witnessFile.empty())
@@ -3487,7 +3489,6 @@ static int run(int argc, char **argv) {
   }
   // All base and step walks below use the prepared module. The independent
   // clones used for ranking and checked lassos have their own lifetimes.
-  vereda::walker::ModuleCache moduleCache;
   // Explicit global or per-loop bounds select plain BMC by default.
   if (!incrementalBMC.getNumOccurrences())
     incrementalBMC = !noIncrementalBMC && !unwind.getNumOccurrences() && loopBounds.empty();
@@ -3736,7 +3737,7 @@ static int run(int argc, char **argv) {
   if (sequentialInduction)
     candidates.list = vereda::analysis::reachableCandidates(
         *fn, false, property == Property::NoOverflow,
-        {property == Property::UnreachCall, multiProperty});
+        {property == Property::UnreachCall, multiProperty}, &moduleCache.analyses());
   std::vector<vereda::analysis::Candidate> affine;
   // The first step gets the plain differences between counters. The other
   // equalities can be slow to check, so they wait for the retry below. This
@@ -4299,7 +4300,8 @@ static int run(int argc, char **argv) {
       if (!additionalRecurrences && stepBlocked()) {
         additionalRecurrences = true;
         auto extra = vereda::analysis::reachableCandidates(
-            *fn, true, false, {property == Property::UnreachCall, multiProperty});
+            *fn, true, false, {property == Property::UnreachCall, multiProperty},
+            &moduleCache.analyses());
         auto relevantHeader = [&](const auto &c) {
           for (size_t j = 0; j < stepHeaders.size(); ++j)
             if (!retired[j] && (!stepHolds[j] || !stepSettled[j]) &&

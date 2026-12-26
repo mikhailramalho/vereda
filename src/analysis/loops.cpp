@@ -20,7 +20,11 @@ namespace vereda::analysis {
 
 Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
              Counted counted, bool threads)
-    : dt(dt), tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
+    : dt(dt), owned(std::make_unique<Evolution>(f, dt, li, tlii)), se(owned->se),
+      counted(counted), threads(threads) {}
+
+Loops::Loops(DominatorTree &dt, ScalarEvolution &se, Counted counted, bool threads)
+    : dt(dt), se(se), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())

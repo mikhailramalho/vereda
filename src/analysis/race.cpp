@@ -1,5 +1,6 @@
 // Stage analysis: prove race freedom from points-to targets, thread lifetimes,
 // pre-spawn publication, and lockset protection at each access.
+#include "analysis/loop_cache.h"
 #include "analysis/race.h"
 #include "analysis/andersen.h"
 #include "analysis/thread_graph.h"
@@ -212,8 +213,8 @@ class Proof {
   ThreadGraph graph;
   Function &entry;
   const DataLayout &dl;
-  PointsTo pt;
-  std::map<Function *, std::unique_ptr<DominatorTree>> doms;
+  ModuleAnalyses &analyses;
+  const PointsTo &pt;
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> cyclesKnown;
   SmallPtrSet<Function *, 8> active;
@@ -254,10 +255,7 @@ class Proof {
   IndexRanges ranges;
 
   DominatorTree &dom(Function &f) {
-    auto &tree = doms[&f];
-    if (!tree)
-      tree = std::make_unique<DominatorTree>(f);
-    return *tree;
+    return analyses.get(f).dt;
   }
 
   bool cyclic(BasicBlock *bb) {
@@ -1031,7 +1029,8 @@ class Proof {
   }
 
 public:
-  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), pt(f) {}
+  Proof(Function &f, ModuleAnalyses &a)
+      : entry(f), dl(f.getParent()->getDataLayout()), analyses(a), pt(a.pointsTo(f)) {}
 
   bool run() {
     if (!pt.valid())
@@ -1126,5 +1125,10 @@ bool collectNumericPointers(const Function &entry, const Value *root,
   return confined(entry, root, PointerFlow::Number, proved);
 }
 
-bool provesRaceFreedom(Function &entry) { return Proof(entry).run(); }
+bool provesRaceFreedom(Function &entry, ModuleAnalyses *shared) {
+  if (shared)
+    return Proof(entry, *shared).run();
+  ModuleAnalyses local;
+  return Proof(entry, local).run();
+}
 } // namespace vereda::analysis

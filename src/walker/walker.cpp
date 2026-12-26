@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "walker/walker.h"
 #include "walker/ranking.h"
 #include "ir/load.h"
@@ -244,8 +245,8 @@ Term linearCandidateHolds(encode::Terms &t, const analysis::Candidate &c,
 
 // Per-function CFG facts, computed once.
 struct FunctionInfo {
-  explicit FunctionInfo(Function &f)
-      : ownedDT(f), ownedLI(ownedDT), dt(ownedDT), li(ownedLI) { build(f); }
+  FunctionInfo(Function &f, analysis::ModuleAnalyses &a)
+      : dt(a.get(f).dt), li(a.get(f).loops) { build(f); }
   FunctionInfo(Function &f, DominatorTree &dt, LoopInfo &li, analysis::Loops &loops)
       : dt(dt), li(li), loops(&loops) { build(f); }
 
@@ -288,8 +289,6 @@ struct FunctionInfo {
     }
   }
 
-  DominatorTree ownedDT;
-  LoopInfo ownedLI;
   DominatorTree &dt;
   LoopInfo &li;
   std::unique_ptr<analysis::Loops> ownedLoops;
@@ -312,7 +311,8 @@ struct ObservationFacts {
 } // namespace
 
 struct ModuleCache::Facts {
-  explicit Facts(const Module &m) : module(m), tlii(m.getTargetTriple()) {}
+  Facts(const Module &m, analysis::ModuleAnalyses &a)
+      : module(m), tlii(m.getTargetTriple()), analyses(a) {}
   const Module &module;
   // Loops keeps a TargetLibraryInfo referring to this implementation.
   TargetLibraryInfoImpl tlii;
@@ -323,7 +323,7 @@ struct ModuleCache::Facts {
   DenseMap<const AllocaInst *, bool> mortals;
   DenseMap<const Value *, bool> exposes;
   DenseMap<const Value *, bool> capturedProvenance;
-  std::unique_ptr<analysis::PointsTo> pointsTo;
+  analysis::ModuleAnalyses &analyses;
   // Integers that may hold a heap address: as found where the walk loaded
   // them, and for every load that could read one.
   std::optional<ir::AddressIntegers> addresses, anyAddresses;
@@ -331,7 +331,16 @@ struct ModuleCache::Facts {
 
 ModuleCache::ModuleCache() = default;
 ModuleCache::~ModuleCache() = default;
-void ModuleCache::clear() { entries.clear(); }
+void ModuleCache::clear() {
+  entries.clear();
+  shared.reset();
+}
+
+analysis::ModuleAnalyses &ModuleCache::analyses() {
+  if (!shared)
+    shared = std::make_unique<analysis::ModuleAnalyses>();
+  return *shared;
+}
 
 ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, const Options &opts,
                                      bool threads) {
@@ -341,7 +350,7 @@ ModuleCache::Facts &ModuleCache::get(const Module &m, const Function *entry, con
   auto &facts = entries[{entry, opts.property, opts.assertions, threads, opts.uninitCheck,
                          opts.pointerCheck, opts.multiProperty}];
   if (!facts)
-    facts = std::make_unique<Facts>(m);
+    facts = std::make_unique<Facts>(m, analyses());
   return *facts;
 }
 
@@ -769,7 +778,7 @@ public:
     for (Argument &arg : f.args())
       enc.bind(&arg, enc.fresh(arg.getType(), "arg_" + arg.getName().str(), true));
     Module &m = *f.getParent();
-    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || analysis::observesPointerBytes(f);
+    mem.reuseFreed = m.getModuleFlag("vereda.address-compares") || statics.analyses.observesPointerBytes(f);
     // A counted relation check that prunes failures needs no order freedom:
     // surviving comparisons stay within one object.
     prunedRelations = opts.pointerCheck && counts(false) && !opts.multiProperty;
@@ -5340,7 +5349,7 @@ private:
   bool capturedStackLocal(const AllocaInst &a) {
     auto [it, first] = statics.stackCaptures.try_emplace(&a, true);
     if (first)
-      it->second = !analysis::framePrivateLocal(&a);
+      it->second = !analysis::framePrivateLocal(&a, &statics.analyses);
     return it->second;
   }
 
@@ -6543,7 +6552,7 @@ private:
       return *proofInfo;
     std::unique_ptr<FunctionInfo> &fi = statics.infos[&f];
     if (!fi)
-      fi = std::make_unique<FunctionInfo>(f);
+      fi = std::make_unique<FunctionInfo>(f, statics.analyses);
     return *fi;
   }
 
@@ -6582,7 +6591,7 @@ private:
         llvm_unreachable("unknown check disposition");
       };
       fi.ownedLoops = std::make_unique<analysis::Loops>(
-          f, fi.dt, fi.li, statics.tlii,
+          fi.dt, statics.analyses.scev(f, true),
           analysis::Counted{assertions, counts(true), counts(false), effect, accessChecked()},
           threads);
       fi.loops = fi.ownedLoops.get();
@@ -7592,7 +7601,7 @@ private:
       auto privateLocal = [&](const Value *v) {
         auto *a = dyn_cast<AllocaInst>(v);
         return a && body && a->isStaticAlloca() &&
-               analysis::framePrivateLocal(a);
+               analysis::framePrivateLocal(a, &statics.analyses);
       };
       if (inside && isa<AllocaInst>(i) && !privateLocal(&i)) {
         auto &a = cast<AllocaInst>(i);
@@ -12464,10 +12473,7 @@ private:
   const analysis::PointsTo *getPointsTo() {
     if (!entryFn)
       return nullptr;
-    auto &pointsTo = statics.pointsTo;
-    if (!pointsTo)
-      pointsTo = std::make_unique<analysis::PointsTo>(*entryFn);
-    return pointsTo.get();
+    return &statics.analyses.pointsTo(*entryFn);
   }
 
   // A resumed cut can reuse a row number for another allocation site.
@@ -12569,7 +12575,7 @@ private:
     auto &cached = fi.headerEffects[l];
     if (!cached)
       cached = std::make_unique<analysis::HeaderWrites>(
-          analysis::headerWritesWithPointsTo(*l, getPointsTo()));
+          analysis::headerWritesWithPointsTo(*l, getPointsTo(), &statics.analyses));
     return *cached;
   }
 
@@ -13093,7 +13099,7 @@ private:
               if (c->getFunction() != header->getParent() && !objects.empty() &&
                   llvm::all_of(objects, [&](const Value *o) {
                     auto *a = dyn_cast<AllocaInst>(o);
-                    return a && analysis::framePrivateLocal(a);
+                    return a && analysis::framePrivateLocal(a, &statics.analyses);
                   }))
                 continue;
               if (c->getFunction() != header->getParent() || objects.empty() ||

@@ -489,7 +489,7 @@
   {
     "name": "callee-capture",
     "file": "src/walker/walker.cpp",
-    "anchor": "return a && body && a->isStaticAlloca() &&\n               analysis::framePrivateLocal(a);",
+    "anchor": "return a && body && a->isStaticAlloca() &&\n               analysis::framePrivateLocal(a, &statics.analyses);",
     "replacement": "return a && body && a->isStaticAlloca();",
     "test": "tests/vereda/kinduction_callee_captured_varargs_unknown.c",
     "baseline": "UNKNOWN"

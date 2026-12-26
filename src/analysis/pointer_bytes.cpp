@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/pointer_bytes.h"
 #include "analysis/andersen.h"
 #include "ir/callee.h"
@@ -103,11 +104,12 @@ Uses follow(const Instruction &read) {
 
 class Search {
   const DataLayout &dl;
-  PointsTo points;
+  const PointsTo &points;
   SmallVector<Bytes, 16> pointers;
 
 public:
-  explicit Search(const Function &entry) : dl(entry.getDataLayout()), points(entry, false) {}
+  Search(const Function &entry, ModuleAnalyses &analyses)
+      : dl(entry.getDataLayout()), points(analyses.pointsTo(entry, false)) {}
 
   // The bytes an access of size at p may touch; size 0 is unknown.
   Places places(const Value *p, uint64_t size) const {
@@ -187,7 +189,7 @@ public:
 
 } // namespace
 
-bool observesPointerBytes(const Function &entry) {
+bool observesPointerBytes(const Function &entry, ModuleAnalyses &analyses) {
   const Module &m = *entry.getParent();
   const DataLayout &dl = m.getDataLayout();
   if (none_of(m, [](const Function &f) {
@@ -242,7 +244,7 @@ bool observesPointerBytes(const Function &entry) {
   if (observed.empty() || stores.empty())
     return false;
 
-  Search search(entry);
+  Search search(entry, analyses);
   for (const StoreInst *s : stores)
     if (search.mayPointToHeap(s->getValueOperand()))
       search.store(s->getPointerOperand(),

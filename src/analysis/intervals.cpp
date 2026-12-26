@@ -1,3 +1,4 @@
+#include "analysis/cells.h"
 #include "analysis/intervals.h"
 #include "analysis/numerical.h"
 #include "ir/callee.h"
@@ -154,21 +155,7 @@ public:
     // Only whole scalar cells whose addresses never escape are tracked.
     // Unsupported uses leave a cell permanently unknown.
     for (const GlobalVariable &g : module.globals()) {
-      if (!g.getValueType()->isIntegerTy())
-        continue;
-      bool scalar = true;
-      for (const User *u : g.users()) {
-        if (auto *load = dyn_cast<LoadInst>(u)) {
-          scalar &= load->getPointerOperand() == &g && load->getType() == g.getValueType() &&
-                    load->isSimple();
-        } else if (auto *store = dyn_cast<StoreInst>(u)) {
-          scalar &= store->getPointerOperand() == &g &&
-                    store->getValueOperand()->getType() == g.getValueType() && store->isSimple();
-        } else {
-          scalar = false;
-        }
-      }
-      if (!scalar)
+      if (!privateScalarCell(g))
         continue;
       globalIndex[&g] = globals.size();
       globals.push_back(&g);

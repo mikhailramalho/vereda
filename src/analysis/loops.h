@@ -112,6 +112,7 @@ class Loops {
 public:
   Loops(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
         const llvm::TargetLibraryInfoImpl &tlii, Counted counted, bool threads);
+  Loops(llvm::DominatorTree &dt, llvm::ScalarEvolution &se, Counted counted, bool threads);
   llvm::ScalarEvolution &scev() { return se; }
   // State as a function of the iteration, also available when the
   // control or memory effects prevent a complete loop summary.
@@ -129,9 +130,16 @@ private:
   const llvm::Value *base(const llvm::Value *pointer, const llvm::Loop *l);
 
   llvm::DominatorTree &dt;
-  llvm::TargetLibraryInfo tli;
-  llvm::AssumptionCache ac;
-  llvm::ScalarEvolution se;
+  struct Evolution {
+    llvm::TargetLibraryInfo tli;
+    llvm::AssumptionCache ac;
+    llvm::ScalarEvolution se;
+    Evolution(llvm::Function &f, llvm::DominatorTree &dt, llvm::LoopInfo &li,
+              const llvm::TargetLibraryInfoImpl &tlii)
+        : tli(tlii, &f), ac(f), se(f, tli, ac, dt, li) {}
+  };
+  std::unique_ptr<Evolution> owned;
+  llvm::ScalarEvolution &se;
   Counted counted;
   bool threads; // the program creates threads: no summaries
   llvm::DenseMap<const llvm::Loop *, std::optional<Summary>> cache;
