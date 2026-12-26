@@ -1189,6 +1189,11 @@ public:
       syncObjects.push_back({mem.object(p), identity, family.str(), {}, bytes});
       found = std::prev(syncObjects.end());
     }
+    // As for a mutex field, check the current lifetime at every use. Shared
+    // conditions are audited against SC clocks after all threads are walked.
+    if (found->field && (mutexOnly || privateAddress(p)) &&
+        !threadProves(guard, mem.readable(st, p, found->bytes)))
+      throw Unsupported("synchronization storage is not live");
     if (found->family != family)
       throw Unsupported("overlapping synchronization object types");
     if (found->field)
