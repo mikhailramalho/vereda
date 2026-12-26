@@ -381,27 +381,16 @@ struct ExitCounter {
 // Find an affine counter in the header's exit test. Its bounds,
 // and every relation proposed from it below, still need induction checks.
 static std::optional<ExitCounter> exitCounter(Loop &loop, ScalarEvolution &se) {
-  auto *branch = dyn_cast<CondBrInst>(loop.getHeader()->getTerminator());
-  if (!branch || loop.contains(branch->getSuccessor(0)) ==
-                     loop.contains(branch->getSuccessor(1)))
+  auto guard = normalizeLoopGuard(loop, loop.getHeader());
+  if (!guard || !guard->exits)
     return std::nullopt;
-  auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
-  if (!cmp)
-    return std::nullopt;
-  auto predicate = cmp->getPredicate();
-  auto *phi = dyn_cast<PHINode>(cmp->getOperand(0));
-  Value *limit = cmp->getOperand(1);
-  if (!phi) {
-    phi = dyn_cast<PHINode>(limit);
-    limit = cmp->getOperand(0);
-    predicate = ICmpInst::getSwappedPredicate(predicate);
-  }
-  if (!loop.contains(branch->getSuccessor(0)))
-    predicate = ICmpInst::getInversePredicate(predicate);
+  auto *phi = dyn_cast<PHINode>(guard->tested);
+  Value *limit = guard->limit;
+  auto predicate = guard->pred;
   bool unsignedGuard = predicate == ICmpInst::ICMP_ULT || predicate == ICmpInst::ICMP_ULE;
   bool signedGuard = predicate == ICmpInst::ICMP_SLT || predicate == ICmpInst::ICMP_SLE;
   if (!phi || phi->getParent() != loop.getHeader() || !phi->getType()->isIntegerTy() ||
-      !loop.isLoopInvariant(limit) || !(unsignedGuard || (signedGuard && !loop.getSubLoops().empty())))
+      !(unsignedGuard || (signedGuard && !loop.getSubLoops().empty())))
     return std::nullopt;
   auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(phi));
   if (!rec || rec->getLoop() != &loop || !rec->isAffine())
@@ -603,20 +592,12 @@ static void countBounds(std::vector<Candidate> &out, Loop &loop, ScalarEvolution
   BasicBlock *exit = loop.getExitingBlock(), *latch = loop.getLoopLatch();
   if (!entry || !latch || !exit || (exit != header && exit != latch))
     return;
-  auto *branch = dyn_cast<CondBrInst>(exit->getTerminator());
-  auto *cmp = branch ? dyn_cast<ICmpInst>(branch->getCondition()) : nullptr;
-  if (!cmp)
+  auto guard = normalizeLoopGuard(loop, exit);
+  if (!guard || !guard->tested->getType()->isIntegerTy() ||
+      !isa<Argument, Instruction, ConstantInt>(guard->limit))
     return;
-  auto pred = loop.contains(branch->getSuccessor(0)) ? cmp->getPredicate()
-                                                     : cmp->getInversePredicate();
-  Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
-  if (loop.isLoopInvariant(tested)) {
-    std::swap(tested, limit);
-    pred = ICmpInst::getSwappedPredicate(pred);
-  }
-  if (!loop.isLoopInvariant(limit) || !tested->getType()->isIntegerTy() ||
-      !isa<Argument, Instruction, ConstantInt>(limit))
-    return;
+  Value *tested = guard->tested, *limit = guard->limit;
+  auto pred = guard->pred;
   PHINode *index = nullptr;
   for (PHINode &p : header->phis())
     if (&p == tested || (exit == latch && p.getIncomingValueForBlock(latch) == tested)) {

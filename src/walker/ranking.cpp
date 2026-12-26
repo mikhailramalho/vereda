@@ -1,9 +1,11 @@
 #include "walker/ranking.h"
 #include "walker/synthesis.h"
+#include "analysis/cells.h"
+#include "analysis/loops.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "ir/recurrent.h"
 #include "util/assert.h"
-#include "analysis/loops.h"
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/ADT/SetVector.h>
@@ -257,28 +259,64 @@ static bool separatedStores(SmallVectorImpl<Value *> &work) {
 
 } // namespace
 
-// A finite dataflow proof over SSA definitions. A bit denotes a possible
-// sign of *any* dynamic instance, including later enclosing iterations.
-// Start with no instances and add signs until every incoming edge and
-// transfer is closed. Thus induction on the executed instructions covers
-// every visit, even for mutually recursive phis. Unknown producers (in
-// particular unaudited loads and calls) supply all signs. Never consult nowrap flags.
+// A finite monotone dataflow proof over SSA definitions and private
+// constant-offset memory cells using ConstantRange with sign-boundary widening.
+// Values keep exact ranges for the first two updates and widen to sign
+// boundaries {INT_MIN, -1, 0, 1, INT_MAX} thereafter, guaranteeing fast
+// convergence while preserving arithmetic precision (e.g., x >= 10 => x - 5 > 0)
+// and tracking struct-field / constant-offset cells. Unknown producers supply
+// the full range. Never consult nowrap flags.
 class EntrySigns {
-  enum : unsigned { Negative = 1, Zero = 2, Positive = 4, All = 7 };
   DominatorTree &dt;
-  DenseMap<Value *, unsigned> signs;
+  DenseMap<Value *, ConstantRange> values;
+  DenseMap<Value *, unsigned> growths;
   DenseSet<Value *> unaudited;
   struct Cell {
     Value *root;
-    Type *type;
+    int64_t offset = 0;
+    Type *type = nullptr;
     SmallVector<StoreInst *> stores;
     SmallVector<LoadInst *> loads;
-    unsigned mask = 0;
+    ConstantRange range = ConstantRange::getEmpty(1);
+    unsigned growths = 0;
     // A pre-store path disqualifies just the headers it reaches.
     SmallPtrSet<BasicBlock *, 2> unwrittenHeaders;
   };
   SmallVector<Cell> cells;
   DenseMap<LoadInst *, unsigned> loadCell;
+
+  // Coarsen a ConstantRange to the hull of its occupied sign classes so
+  // widening terminates in O(1) steps per value.
+  static ConstantRange signHull(const ConstantRange &r) {
+    unsigned w = r.getBitWidth();
+    if (r.isEmptySet() || r.isFullSet())
+      return r;
+    bool neg = r.getSignedMin().isNegative();
+    bool zero = r.contains(APInt(w, 0));
+    bool pos = r.getSignedMax().isStrictlyPositive();
+    if (neg && zero && pos)
+      return ConstantRange::getFull(w);
+    APInt z(w, 0), smin = APInt::getSignedMinValue(w);
+    ConstantRange out = ConstantRange::getEmpty(w);
+    if (neg)
+      out = out.unionWith(ConstantRange(smin, z));
+    if (zero)
+      out = out.unionWith(ConstantRange(z));
+    if (pos && w > 1)
+      out = out.unionWith(ConstantRange(APInt(w, 1), smin));
+    return out;
+  }
+
+  static ConstantRange joinWithWiden(const ConstantRange &oldRange, const ConstantRange &nowRange,
+                                     unsigned &growth) {
+    if (oldRange.contains(nowRange))
+      return oldRange;
+    ConstantRange joined = analysis::numerical::joinRange(oldRange, nowRange);
+    if (growth >= 2)
+      joined = signHull(joined);
+    ++growth;
+    return joined;
+  }
 
   // These modeled calls do not write program bytes. Lifetime starts on a
   // tracked local are admitted below only in the function entry block.
@@ -319,19 +357,15 @@ class EntrySigns {
     });
   }
 
-  // Audit the entire object, not just the target loop. Only one full-width
-  // integer cell is admitted; every derived address must have offset zero.
-  // Any escape, overlapping access, atomic operation or callee store declines
-  // the object. This is deliberately independent of alias-analysis guesses.
+  // Audit the entire object, not just the target loop. Admit non-overlapping
+  // constant-offset integer cells on globals and static allocas. Any escape,
+  // overlapping access, atomic operation or callee store declines the object.
+  // This is deliberately independent of alias-analysis guesses.
   void discover(Function &f, LoopInfo &li, function_ref<bool(Instruction &)> total) {
     const DataLayout &dl = f.getDataLayout();
     if (!f.getParent()->getModuleInlineAsm().empty())
       return;
     SmallVector<Value *> destinations;
-    // An address need not escape for a forged or otherwise opaque pointer
-    // to designate it. Account for every module write as well as every use
-    // of the candidate root. Other stores must have known provenance;
-    // callees are covered by inspecting their bodies, never by attributes.
     for (Function &fn : *f.getParent())
       for (Instruction &i : instructions(fn)) {
         if (auto *call = dyn_cast<CallBase>(&i)) {
@@ -359,110 +393,160 @@ class EntrySigns {
       if (auto *a = dyn_cast<AllocaInst>(&i); a && a->isStaticAlloca())
         roots.push_back(a);
     for (Value *root : roots) {
-      Cell cell{root, nullptr, {}, {}, 0, {}};
-      SmallVector<Value *> work{root};
+      if (root->getType()->getPointerAddressSpace())
+        continue;
+      std::optional<TypeSize> rootBytes;
+      if (auto *g = dyn_cast<GlobalVariable>(root)) {
+        if (!g->hasInitializer())
+          continue;
+        rootBytes = dl.getTypeAllocSize(g->getValueType());
+      } else {
+        rootBytes = cast<AllocaInst>(root)->getAllocationSize(dl);
+      }
+      if (!rootBytes || rootBytes->isScalable())
+        continue;
+      uint64_t totalSize = rootBytes->getFixedValue();
+
+      // Map byte offset -> (type, loads, stores) for this root object.
+      struct Slot {
+        Type *type = nullptr;
+        uint64_t bytes = 0;
+        SmallVector<LoadInst *> loads;
+        SmallVector<StoreInst *> stores;
+      };
+      std::map<int64_t, Slot> slots;
+      SmallVector<std::pair<Value *, int64_t>, 8> work{{root, 0}};
       SmallPtrSet<Value *, 8> seen;
-      bool valid = !root->getType()->getPointerAddressSpace();
+      SmallVector<CallBase *, 4> lifetimeStarts;
+      bool valid = true;
       while (valid && !work.empty()) {
-        Value *p = work.pop_back_val();
+        auto [p, off] = work.pop_back_val();
         if (!seen.insert(p).second)
           continue;
         for (User *u : p->users()) {
           if (auto *g = dyn_cast<GEPOperator>(u)) {
-            APInt offset(dl.getIndexTypeSizeInBits(g->getType()), 0);
-            if (g->accumulateConstantOffset(dl, offset) && offset.isZero()) {
-              work.push_back(cast<Value>(u));
+            APInt delta(dl.getIndexTypeSizeInBits(g->getType()), 0);
+            if (g->accumulateConstantOffset(dl, delta)) {
+              work.push_back({cast<Value>(u), off + delta.getSExtValue()});
               continue;
             }
           }
           if (auto *c = dyn_cast<CallBase>(u); c && marker(*c) &&
               isa<AllocaInst>(root) && c->getFunction() == &f &&
               (c->getCalledFunction()->getIntrinsicID() != Intrinsic::lifetime_start ||
-               c->getParent() == &f.getEntryBlock()))
+               c->getParent() == &f.getEntryBlock())) {
+            if (c->getCalledFunction()->getIntrinsicID() == Intrinsic::lifetime_start)
+              lifetimeStarts.push_back(c);
             continue;
+          }
           Type *ty = nullptr;
+          LoadInst *load = nullptr;
+          StoreInst *store = nullptr;
           if (auto *l = dyn_cast<LoadInst>(u);
               l && l->getPointerOperand() == p && l->isSimple() && l->getFunction() == &f) {
             ty = l->getType();
-            cell.loads.push_back(l);
+            load = l;
           } else if (auto *s = dyn_cast<StoreInst>(u);
                      s && s->getPointerOperand() == p && s->isSimple() && s->getFunction() == &f) {
             ty = s->getValueOperand()->getType();
-            cell.stores.push_back(s);
+            store = s;
           }
-          if (!ty || !ty->isIntegerTy() || (cell.type && cell.type != ty)) {
+          if (!ty || !ty->isIntegerTy() || off < 0) {
             valid = false;
             break;
           }
-          cell.type = ty;
+          TypeSize sz = dl.getTypeStoreSize(ty);
+          if (sz.isScalable() || uint64_t(off) + sz.getFixedValue() > totalSize) {
+            valid = false;
+            break;
+          }
+          Slot &slot = slots[off];
+          if (slot.type && slot.type != ty) {
+            valid = false;
+            break;
+          }
+          slot.type = ty;
+          slot.bytes = sz.getFixedValue();
+          if (load)
+            slot.loads.push_back(load);
+          if (store)
+            slot.stores.push_back(store);
         }
       }
-      if (!valid || cell.loads.empty())
+      if (!valid || slots.empty())
         continue;
-      if (!all_of(seen, [&](Value *p) {
-            return all_of(p->users(), [&](User *u) {
-              auto *c = dyn_cast<CallBase>(u);
-              return !c || !c->getCalledFunction() ||
-                     c->getCalledFunction()->getIntrinsicID() != Intrinsic::lifetime_start ||
-                     all_of(cell.stores, [&](StoreInst *s) { return dt.dominates(c, s); });
-            });
-          }))
-        continue;
-      auto bytes = dl.getTypeStoreSize(cell.type);
-      if (auto *g = dyn_cast<GlobalVariable>(root)) {
-        if (dl.getTypeAllocSize(g->getValueType()) != bytes || !g->hasInitializer() ||
-            g->getInitializer()->getType() != cell.type)
-          continue;
-        cell.mask = possible(g->getInitializer());
-      } else {
-        auto *a = cast<AllocaInst>(root);
-        if (a->getAllocationSize(dl) != std::optional<TypeSize>(bytes) ||
-            !initialized(cell, &f.getEntryBlock(), li))
-          continue;
+      // Reject any overlapping cells within the object.
+      uint64_t prevEnd = 0;
+      for (const auto &[off, slot] : slots) {
+        if (uint64_t(off) < prevEnd) {
+          valid = false;
+          break;
+        }
+        prevEnd = uint64_t(off) + slot.bytes;
       }
-      for (LoadInst *l : cell.loads)
-        loadCell[l] = cells.size();
-      cells.push_back(std::move(cell));
+      if (!valid)
+        continue;
+      for (auto &[off, slot] : slots) {
+        if (slot.loads.empty())
+          continue;
+        if (!all_of(lifetimeStarts, [&](CallBase *c) {
+              return all_of(slot.stores, [&](StoreInst *s) { return dt.dominates(c, s); });
+            }))
+          continue;
+        unsigned w = slot.type->getIntegerBitWidth();
+        Cell cell{root, off, slot.type, std::move(slot.stores), std::move(slot.loads),
+                  ConstantRange::getEmpty(w), 0, {}};
+        if (auto *g = dyn_cast<GlobalVariable>(root)) {
+          Constant *init = analysis::initialField(*g, uint64_t(off), slot.type);
+          if (!init)
+            continue;
+          cell.range = possible(init);
+        } else {
+          if (!initialized(cell, &f.getEntryBlock(), li))
+            continue;
+        }
+        for (LoadInst *l : cell.loads)
+          loadCell[l] = cells.size();
+        cells.push_back(std::move(cell));
+      }
     }
   }
 
-  static unsigned classify(const ConstantRange &r) {
-    if (r.isEmptySet())
-      return 0;
-    return (r.getSignedMin().isNegative() ? Negative : 0) |
-           (r.contains(APInt(r.getBitWidth(), 0)) ? Zero : 0) |
-           (r.getSignedMax().isStrictlyPositive() ? Positive : 0);
-  }
-
-  unsigned possible(Value *v) const {
+  ConstantRange possible(Value *v) const {
+    unsigned w = v->getType()->getIntegerBitWidth();
     if (auto *c = dyn_cast<ConstantInt>(v))
-      return classify(ConstantRange(c->getValue()));
-    return isa<Instruction>(v) ? signs.lookup(v) : All;
+      return ConstantRange(c->getValue());
+    if (isa<Instruction>(v)) {
+      auto it = values.find(v);
+      return it == values.end() ? ConstantRange::getEmpty(w) : it->second;
+    }
+    return ConstantRange::getFull(w);
   }
 
-  unsigned filtered(Value *v, ICmpInst *cmp, bool taken) const {
-    unsigned mask = possible(v);
-    if (!cmp || unaudited.contains(v))
-      return mask;
+  ConstantRange filtered(Value *v, ICmpInst *cmp, bool taken) const {
+    ConstantRange r = possible(v);
+    if (!cmp || unaudited.contains(v) || r.isEmptySet())
+      return r;
     bool swapped = cmp->getOperand(1) == v;
     if (cmp->getOperand(swapped ? 1 : 0) != v)
-      return mask;
+      return r;
     auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
     if (!c)
-      return mask;
+      return r;
     auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
-    return mask & classify(ConstantRange::makeExactICmpRegion(
-        taken ? pred : CmpInst::getInversePredicate(pred), c->getValue()));
+    ConstantRange guard = ConstantRange::makeExactICmpRegion(
+        taken ? pred : CmpInst::getInversePredicate(pred), c->getValue());
+    return r.intersectWith(guard);
   }
 
   // A branch testing this very SSA value constrains it on its taken
   // edge and at uses dominated by that edge. The definition dominates
   // the test, so re-executing the definition en route to such a use
   // would require passing the test again. Guard facts alone never transfer to a reload.
-  unsigned at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
-    unsigned mask = possible(v);
-    if (!isa<Instruction, Argument>(v) || unaudited.contains(v))
-      return mask;
+  ConstantRange at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
+    ConstantRange r = possible(v);
+    if (!isa<Instruction, Argument>(v) || unaudited.contains(v) || r.isEmptySet())
+      return r;
     for (User *user : v->users()) {
       auto *cmp = dyn_cast<ICmpInst>(user);
       if (!cmp)
@@ -475,75 +559,44 @@ class EntrySigns {
           auto *dest = br->getSuccessor(edge);
           if ((br->getParent() == block && dest == to) ||
               dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
-            mask &= filtered(v, cmp, edge == 0);
+            r = r.intersectWith(filtered(v, cmp, edge == 0));
         }
       }
     }
-    return mask;
+    return r;
   }
 
-  // Keep literals exact. Apply modular operations to each pair of sign
-  // classes separately, so adding a sign can only add possible outputs.
-  template <class Fn> void ranges(Value *v, Fn visit) const {
-    if (auto *c = dyn_cast<ConstantInt>(v)) {
-      visit(ConstantRange(c->getValue()));
-      return;
-    }
-    unsigned mask = possible(v), width = v->getType()->getIntegerBitWidth();
-    APInt zero(width, 0), min = APInt::getSignedMinValue(width);
-    if (mask & Negative)
-      visit(ConstantRange(min, zero));
-    if (mask & Zero)
-      visit(ConstantRange(zero));
-    if ((mask & Positive) && width > 1)
-      visit(ConstantRange(APInt(width, 1), min));
-  }
-
-  unsigned transfer(Instruction *inst) const {
-    unsigned result = 0;
+  ConstantRange transfer(Instruction *inst) const {
+    unsigned w = inst->getType()->getIntegerBitWidth();
     if (auto *load = dyn_cast<LoadInst>(inst)) {
       auto it = loadCell.find(load);
-      return it == loadCell.end() ? All : cells[it->second].mask;
+      return it == loadCell.end() ? ConstantRange::getFull(w) : cells[it->second].range;
     }
     if (auto *phi = dyn_cast<PHINode>(inst)) {
+      ConstantRange result = ConstantRange::getEmpty(w);
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
-        result |= at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent());
+        result = analysis::numerical::joinRange(
+            result, at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent()));
       return result;
     }
     if (auto *s = dyn_cast<SelectInst>(inst)) {
-      // Each operand is used only under its own condition. As with a
-      // branch, filter only the tested SSA value, never a related reload.
       auto *cmp = dyn_cast<ICmpInst>(s->getCondition());
-      return filtered(s->getTrueValue(), cmp, true) |
-             filtered(s->getFalseValue(), cmp, false);
+      return analysis::numerical::joinRange(filtered(s->getTrueValue(), cmp, true),
+                                            filtered(s->getFalseValue(), cmp, false));
     }
-    switch (inst->getOpcode()) {
-    case Instruction::Trunc: case Instruction::ZExt: case Instruction::SExt:
-      ranges(inst->getOperand(0), [&](const ConstantRange &x) {
-        result |= classify(x.castOp(cast<CastInst>(inst)->getOpcode(),
-                                    inst->getType()->getIntegerBitWidth()));
-      });
-      return result;
-    case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
-    case Instruction::And: case Instruction::Or: case Instruction::Xor:
-      ranges(inst->getOperand(0), [&](const ConstantRange &x) {
-        ranges(inst->getOperand(1), [&](const ConstantRange &y) {
-          result |= classify(x.binaryOp(cast<BinaryOperator>(inst)->getOpcode(), y));
-        });
-      });
-      return result;
-    default:
-      return All;
-    }
+    if (auto *cast = dyn_cast<CastInst>(inst);
+        cast && isa<TruncInst, ZExtInst, SExtInst>(cast))
+      return analysis::numerical::evalCast(cast->getOpcode(), possible(cast->getOperand(0)), w);
+    if (auto *bin = dyn_cast<BinaryOperator>(inst))
+      return analysis::numerical::evalBinary(bin->getOpcode(), possible(bin->getOperand(0)),
+                                             possible(bin->getOperand(1)));
+    return ConstantRange::getFull(w);
   }
 
 public:
   EntrySigns(DominatorTree &dt, LoopInfo &li, function_ref<bool(Instruction &)> total)
       : dt(dt) {
     discover(*dt.getRoot()->getParent(), li, total);
-    // Preserve the guard audit through the full dependency graph, including
-    // phi cycles. Simple loads remain audited roots; tracked cells additionally
-    // require the whole-object audit above.
     SmallVector<Instruction *> work, invalid;
     for (Instruction &i : instructions(*dt.getRoot()->getParent())) {
       if (!i.getType()->isIntegerTy())
@@ -561,16 +614,17 @@ public:
         if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
           invalid.push_back(use);
     }
-    // Memory and SSA form one finite monotone system. A changed store value
-    // wakes every read of its cell, including reads preceding it in the CFG.
-    // The dominance filters are fixed. Only the sign of the stored SSA
-    // value can change, so evaluate each store once and on its value's updates.
     DenseMap<StoreInst *, Cell *> destinations;
     auto update = [&](StoreInst *s, Cell &cell) {
       Value *value = s->getValueOperand();
-      unsigned mask = unaudited.contains(value) ? All : at(value, s->getParent());
-      if (mask & ~cell.mask) {
-        cell.mask |= mask;
+      unsigned w = value->getType()->getIntegerBitWidth();
+      ConstantRange incoming =
+          unaudited.contains(value) ? ConstantRange::getFull(w) : at(value, s->getParent());
+      if (incoming.isEmptySet())
+        return;
+      ConstantRange next = joinWithWiden(cell.range, incoming, cell.growths);
+      if (next != cell.range) {
+        cell.range = next;
         work.append(cell.loads.begin(), cell.loads.end());
       }
     };
@@ -581,10 +635,13 @@ public:
       }
     while (!work.empty()) {
       Instruction *i = work.pop_back_val();
-      unsigned added = transfer(i) & ~signs.lookup(i);
-      if (!added)
+      unsigned w = i->getType()->getIntegerBitWidth();
+      ConstantRange now = transfer(i);
+      auto [it, fresh] = values.try_emplace(i, ConstantRange::getEmpty(w));
+      ConstantRange next = joinWithWiden(it->second, now, growths[i]);
+      if (next == it->second)
         continue;
-      signs[i] |= added;
+      it->second = next;
       for (User *u : i->users()) {
         if (auto *use = dyn_cast<Instruction>(u); use && use->getType()->isIntegerTy())
           work.push_back(use);
@@ -599,15 +656,15 @@ public:
                  memory::Memory &mem, bool prefix, function_ref<bool(Instruction &)> total) const {
     auto &t = enc.terms();
     BasicBlock *header = loop.getHeader();
-    auto restrict = [&](unsigned mask, encode::Term x) {
-      if (!mask || mask == All || !x || !x.isBV() || x.width() == 1)
+    auto restrict = [&](const ConstantRange &r, encode::Term x) {
+      if (r.isEmptySet() || r.isFullSet() || !x || !x.isBV() || x.width() == 1)
         return;
       auto zero = t.bv(0, x.width());
-      if (!(mask & Negative))
+      if (!r.getSignedMin().isNegative())
         tr.next = t.land(tr.next, t.lnot(t.slt(x, zero)));
-      if (!(mask & Zero))
+      if (!r.contains(APInt(r.getBitWidth(), 0)))
         tr.next = t.land(tr.next, t.lnot(t.eq(x, zero)));
-      if (!(mask & Positive))
+      if (!r.getSignedMax().isStrictlyPositive())
         tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
     };
     // The cell invariant holds at a header only after initialization. Locals
@@ -616,16 +673,21 @@ public:
       if (auto *a = dyn_cast<AllocaInst>(cell.root))
         if (!dt.dominates(a, header) || cell.unwrittenHeaders.contains(header))
           continue;
-      auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root)) :
-                                              enc.bound(cell.root);
+      auto p = isa<GlobalVariable>(cell.root) ? mem.globalIfAny(cast<GlobalVariable>(cell.root))
+                                              : enc.bound(cell.root);
       if (p) {
+        if (cell.offset)
+          p = mem.advance(p, t.bv(uint64_t(cell.offset), mem.pointerBits()));
         auto state = tr.preMem;
-        restrict(cell.mask, mem.load(state, p, cell.type));
+        restrict(cell.range, mem.load(state, p, cell.type));
       }
     }
     unsigned index = 0;
-    for (PHINode &phi : header->phis())
-      restrict(possible(&phi), tr.pre[index++]);
+    for (PHINode &phi : header->phis()) {
+      if (phi.getType()->isIntegerTy())
+        restrict(possible(&phi), tr.pre[index]);
+      ++index;
+    }
     // Only the scalar walk keeps outside inputs as stable fresh bindings.
     if (prefix)
       return;
