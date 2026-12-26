@@ -4,6 +4,7 @@
 #include "ir/address_integers.h"
 #include "ir/callee.h"
 #include "ir/mutex.h"
+#include "ir/recurrent.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CFG.h"
@@ -58,6 +59,15 @@ template <class T> struct Bindings {
   bool operator==(const Bindings &) const = default;
 };
 
+// Shared locations use a byte offset. For a local aggregate result
+// the component is its extractvalue index (old value or success bit).
+struct Key {
+  unsigned thread;
+  Value *value;
+  uint64_t component = 0;
+  auto operator<=>(const Key &) const = default;
+};
+
 struct Control {
   std::vector<Thread> threads;
   Bindings<GlobalVariable> owners;
@@ -68,14 +78,13 @@ struct Control {
   unsigned atomic = 0, depth = 0;
   // Exact observations partition the numeric domain instead of joining away
   // correlations between protocol flags and snapshots read by each thread.
-  std::vector<std::tuple<unsigned, Value *, uint64_t>> observations;
+  std::vector<std::pair<Key, uint64_t>> observations;
   auto operator<=>(const Control &) const = default;
 };
 
 // Slot zero is shared. Each other slot belongs to one thread, even when
 // several threads run the same function. Missing facts are unconstrained.
 // A create site stands for an opaque handle, never a numeric thread id.
-using Key = std::pair<unsigned, Value *>;
 using Range = ConstantRange;
 
 // Handles retain their identity but are never treated as numeric constants.
@@ -106,14 +115,14 @@ struct Facts {
   numerical::SparseDifferences<Key, 32> differences;
 
   Fact read(Key k) const {
-    if (isa<ConstantInt>(k.second))
-      return k.second;
+    if (isa<ConstantInt>(k.value))
+      return k.value;
     auto it = values.find(k);
     return it == values.end() ? Fact{} : it->second;
   }
   Range range(Key k) const {
     auto x = read(k);
-    return x.range ? *x.range : Range::getFull(k.second->getType()->getIntegerBitWidth());
+    return x.range ? *x.range : Range::getFull(k.value->getType()->getIntegerBitWidth());
   }
   std::optional<Range> delta(Key a, Key b) const {
     if (auto found = differences.find(a, b))
@@ -129,6 +138,22 @@ struct Facts {
   void forget(Key k) {
     values.erase(k);
     differences.forget(k);
+  }
+  // No recursive frames are admitted. A caller has already captured
+  // the returned value. Shared cells and other threads remain live.
+  void forgetFrame(unsigned id, Function *frame = nullptr) {
+    auto dead = [&](Key k) {
+      if (k.thread != id) return false;
+      if (!frame) return true;
+      if (auto *i = dyn_cast<Instruction>(k.value))
+        return i->getFunction() == frame;
+      auto *a = dyn_cast<Argument>(k.value);
+      return a && a->getParent() == frame;
+    };
+    std::erase_if(values, [&](const auto &entry) { return dead(entry.first); });
+    std::erase_if(differences.pairs, [&](const auto &entry) {
+      return dead(entry.first.first) || dead(entry.first.second);
+    });
   }
   void set(Key k, Fact v) {
     forget(k);
@@ -147,7 +172,7 @@ struct Facts {
       v = Fact(v.range->add(offset));
     auto edges = differences.shiftedFrom(y, offset);
     set(x, v);
-    if (!v.handle && (!isa<Constant>(y.second) || isa<GlobalVariable>(y.second)))
+    if (!v.handle && (!isa<Constant>(y.value) || isa<GlobalVariable>(y.value)))
       relate(x, y, offset);
     for (auto &[z, d] : edges)
       relate(x, z, d);
@@ -161,7 +186,7 @@ struct Facts {
     bool feasible = refined.feasible;
     std::pair<Key, Range> sides[2] = {{lhsKey, refined.lhs}, {rhsKey, refined.rhs}};
     for (const auto &[x, side] : sides) {
-      if (!isa<Constant>(x.second) && !side.isFullSet() && !read(x).handle)
+      if (!isa<Constant>(x.value) && !side.isFullSet() && !read(x).handle)
         next.values[x] = Fact(side);
       // A shared slot can be refined only if the relation to
       // its snapshot survived all intervening stores.
@@ -255,6 +280,38 @@ struct Proof {
 
   DenseMap<Function *, SmallPtrSet<const BasicBlock *, 4>> headers;
 
+  // Only whole scalar cells and homogeneous integer array elements.
+  // Different GEP spellings for the same byte must share facts. Refuse
+  // partial, misaligned, dynamic or out-of-bounds accesses.
+  DenseMap<Instruction *, Key> cells;
+  void recordCell(Instruction &i, Value *ptr, Type *ty, Facts &initial) {
+    if (!ty->isIntegerTy() || ty->getIntegerBitWidth() % 8 ||
+        ptr->getType()->getPointerAddressSpace())
+      return;
+    const auto &dl = i.getModule()->getDataLayout();
+    int64_t offset = 0;
+    auto *g = dyn_cast<GlobalVariable>(GetPointerBaseWithConstantOffset(ptr, offset, dl));
+    if (!g || g->getAddressSpace() || offset < 0 || g->isThreadLocal() ||
+        g->isExternallyInitialized() || !g->hasInitializer())
+      return;
+    Key key{0, g, uint64_t(offset)};
+    if (g->getValueType() != ty || offset) {
+      auto *a = dyn_cast<ArrayType>(g->getValueType());
+      uint64_t stride = dl.getTypeAllocSize(ty).getFixedValue();
+      if (!a || a->getElementType() != ty || offset % stride ||
+          offset / stride >= a->getNumElements() || offset / stride > UINT_MAX)
+        return;
+      if (auto *v = dyn_cast_or_null<ConstantInt>(
+              g->getInitializer()->getAggregateElement(unsigned(offset / stride))))
+        initial.set(key, v);
+      if (race && ty->getIntegerBitWidth() <= 64) {
+        finite.insert(g);
+        if (isa<LoadInst, AtomicRMWInst>(i)) finite.insert(&i);
+      }
+    }
+    cells.try_emplace(&i, key);
+  }
+
   bool header(BasicBlock *b) {
     auto [it, fresh] = headers.try_emplace(b->getParent());
     if (fresh) {
@@ -270,8 +327,9 @@ struct Proof {
     Control partition = control;
     partition.observations.clear();
     for (const auto &[key, fact] : facts.values)
-      if (finite.contains(key.second) && fact.range && fact.range->isSingleElement())
-        partition.observations.emplace_back(key.first, key.second,
+      if ((finite.contains(key.value) || (key.thread && key.component)) &&
+          fact.range && fact.range->isSingleElement())
+        partition.observations.emplace_back(key,
             fact.range->getSingleElement()->getZExtValue());
     return partition;
   }
@@ -416,10 +474,15 @@ struct Proof {
         t.stack.pop_back();
         put(site, r->getReturnValue() ? get(r->getReturnValue()) : Fact{});
         t.pc = site->getNextNode();
+        f.forgetFrame(id, i->getFunction());
+      } else {
+        f.forgetFrame(id);
       }
       arrive(c, f);
       return true;
     }
+    if (auto *gep = dyn_cast<GetElementPtrInst>(i))
+      return gep->hasAllConstantIndices() && advance();
     if (auto *a = dyn_cast<AllocaInst>(i))
       return a->isStaticAlloca() && advance();
     if (auto *l = dyn_cast<LoadInst>(i); l || isa<StoreInst>(i)) {
@@ -432,12 +495,11 @@ struct Proof {
           ((l ? l->getOrdering() : s->getOrdering()) != AtomicOrdering::SequentiallyConsistent ||
            (l ? l->getSyncScopeID() : s->getSyncScopeID()) != SyncScope::System))
         return false;
-      auto *g = dyn_cast<GlobalVariable>(ptr);
+      auto cell = cells.find(i);
       auto *a = dyn_cast<AllocaInst>(ptr);
-      if (g ? (g->getValueType() != ty || g->isThreadLocal() || !g->hasInitializer())
-            : (!a || a->getAllocatedType() != ty))
+      if (cell == cells.end() && (!a || a->getAllocatedType() != ty))
         return false;
-      auto key = std::make_pair(g ? 0u : id, ptr);
+      Key key = cell == cells.end() ? keyOf(ptr) : cell->second;
       if (l)
         return move(key, zero(ty));
       f.assign(key, keyOf(s->getValueOperand()), zero(ty));
@@ -445,14 +507,11 @@ struct Proof {
     }
     // Under SC an atomic read-modify-write of a global is one step.
     if (auto *rmw = dyn_cast<AtomicRMWInst>(i)) {
-      auto *g = dyn_cast<GlobalVariable>(rmw->getPointerOperand());
-      Type *ty = rmw->getType();
-      if (!g || g->getValueType() != ty || !ty->isIntegerTy() || ty->getIntegerBitWidth() % 8 ||
-          g->isThreadLocal() || !g->hasInitializer() ||
-          rmw->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
+      auto cell = cells.find(i);
+      if (cell == cells.end() || rmw->getOrdering() != AtomicOrdering::SequentiallyConsistent ||
           rmw->getSyncScopeID() != SyncScope::System)
         return false;
-      auto key = std::make_pair(0u, (Value *)g);
+      Key key = cell->second;
       auto old = f.read(key);
       auto operand = get(rmw->getValOperand());
       auto op = numerical::atomicRMWBinaryOp(rmw->getOperation());
@@ -463,6 +522,39 @@ struct Proof {
         result = numerical::evalBinary(*op, *old.range, *operand.range);
       f.set(key, result);
       return advance(old);
+    }
+    if (auto *cas = dyn_cast<AtomicCmpXchgInst>(i)) {
+      auto cell = cells.find(i);
+      if (cell == cells.end() || cas->getSyncScopeID() != SyncScope::System ||
+          cas->getSuccessOrdering() != AtomicOrdering::SequentiallyConsistent ||
+          cas->getFailureOrdering() != AtomicOrdering::SequentiallyConsistent)
+        return false;
+      Key key = cell->second;
+      auto old = f.read(key), expected = get(cas->getCompareOperand());
+      auto equal = old.range && expected.range
+          ? old.range->intersectWith(*expected.range)
+          : Range::getFull(cas->getCompareOperand()->getType()->getIntegerBitWidth());
+      // One indivisible step. Even equal operands can fail a weak CAS.
+      t.pc = i->getNextNode();
+      if (!equal.isEmptySet()) {
+        auto success = f;
+        success.set(keyOf(i), Fact(equal));
+        success.set({id, i, 1}, ConstantInt::getTrue(i->getContext()));
+        success.set(key, get(cas->getNewValOperand()));
+        arrive(c, success);
+      }
+      // Only identical singleton operands rule out a strong failure.
+      if (cas->isWeak() || !equal.isSingleElement() || old.range != expected.range) {
+        put(i, old);
+        f.set({id, i, 1}, ConstantInt::getFalse(i->getContext()));
+        arrive(c, f);
+      }
+      return true;
+    }
+    if (auto *extract = dyn_cast<ExtractValueInst>(i)) {
+      auto *cas = dyn_cast<AtomicCmpXchgInst>(extract->getAggregateOperand());
+      if (!cas || extract->getNumIndices() != 1) return false;
+      return advance(f.read({id, cas, extract->getIndices().front()}));
     }
     if (isa<BinaryOperator, ICmpInst, CastInst, SelectInst>(i) && i->getType()->isIntegerTy()) {
       SmallVector<Constant *> operands;
@@ -578,6 +670,19 @@ struct Proof {
     bool library = fn->isDeclaration() || fn->getMetadata("vereda.linked.model");
     if (library && name.starts_with("__VERIFIER_nondet_") && call->arg_empty())
       return advance();
+    if (library && ir::assumeSignature(*call, *fn)) {
+      Value *v = call->getArgOperand(0);
+      if (auto *k = get(v).constant(i->getContext()))
+        return k->isZero() || advance();
+      while (isa<ZExtInst, SExtInst>(v))
+        v = cast<Instruction>(v)->getOperand(0);
+      if (auto *cmp = dyn_cast<ICmpInst>(v)) {
+        auto before = f;
+        if (!before.refine(*cmp, cmp->getPredicate(), id, f))
+          return true;
+      }
+      return advance();
+    }
     // The process ends: no thread takes another step.
     if (library && ir::endsProcess(name))
       return true;
@@ -585,6 +690,7 @@ struct Proof {
     if (library && name == "pthread_exit" && c.atomic != id) {
       t.pc = nullptr;
       t.stack.clear();
+      f.forgetFrame(id);
       arrive(c, f);
       return true;
     }
@@ -653,6 +759,8 @@ struct Proof {
     if ((name == "pthread_mutex_init" || name == "pthread_mutex_destroy") &&
         call->arg_size() == 1u + (name == "pthread_mutex_init")) {
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(0));
+      // Concurrent initialization needs lifecycle ordering from the SC ledger.
+      if (race && c.children.size()) return false;
       // Only a free mutex may be (re)initialized or destroyed.
       if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() ||
           !m->getInitializer()->isNullValue() || !m->getValueType()->isAggregateType() ||
@@ -661,7 +769,8 @@ struct Proof {
         return false;
       return advance();
     }
-    if (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock" ||
+    bool attempt = name == "pthread_mutex_trylock";
+    if (attempt || name == "pthread_mutex_lock" || name == "pthread_mutex_unlock" ||
         name == "pthread_cond_wait") {
       bool wait = name == "pthread_cond_wait";
       if (call->arg_size() != 1u + wait || (wait && !fn->getMetadata("vereda.linked.model")))
@@ -670,6 +779,16 @@ struct Proof {
       if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
           !m->getValueType()->isAggregateType())
         return false;
+      if (attempt) {
+        if (!call->getType()->isIntegerTy(32) || !ir::defaultMutex(*m))
+          return false;
+        bool busy = c.owners.lookup(m) != 0;
+        if (!busy)
+          c.owners.insert(m, id);
+        // Linux EBUSY, matching the SC ledger. A failed attempt advances
+        // the caller without acquiring or releasing the existing lock.
+        return advance(ConstantInt::get(call->getType(), busy ? 16 : 0));
+      }
       if (name == "pthread_mutex_unlock" || (wait && !t.waiting)) {
         if (c.owners.lookup(m) != id)
           return false;
@@ -707,12 +826,13 @@ struct Proof {
 
 static bool invariantProof(Function &entry, bool race) {
   Proof proof(race);
+  Module &m = *entry.getParent();
+  if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
+      m.getNamedGlobal("llvm.global_dtors")) return false;
+  for (auto &g : m.globals())
+    if (g.isThreadLocal() || g.isExternallyInitialized()) return false;
   if (race) {
-    Module &m = *entry.getParent();
-    if (!m.getModuleInlineAsm().empty() || m.getNamedGlobal("llvm.global_ctors") ||
-        m.getNamedGlobal("llvm.global_dtors")) return false;
     for (auto &g : m.globals()) {
-      if (g.isThreadLocal() || g.isExternallyInitialized()) return false;
       auto *init = dyn_cast_or_null<ConstantInt>(g.hasInitializer() ? g.getInitializer() : nullptr);
       if (init && init->getBitWidth() <= 64)
         proof.domains[&g].insert(init->getZExtValue());
@@ -788,6 +908,21 @@ static bool invariantProof(Function &entry, bool race) {
   for (auto &g : entry.getParent()->globals())
     if (g.hasInitializer() && isa<ConstantInt>(g.getInitializer()))
       initial.set({0, &g}, g.getInitializer());
+  for (auto &fn : m) for (auto &i : instructions(fn)) {
+    if (auto *l = dyn_cast<LoadInst>(&i))
+      proof.recordCell(i, l->getPointerOperand(), l->getType(), initial);
+    else if (auto *s = dyn_cast<StoreInst>(&i))
+      proof.recordCell(i, s->getPointerOperand(), s->getValueOperand()->getType(), initial);
+    else if (auto *r = dyn_cast<AtomicRMWInst>(&i))
+      proof.recordCell(i, r->getPointerOperand(), r->getType(), initial);
+    else if (auto *cas = dyn_cast<AtomicCmpXchgInst>(&i)) {
+      proof.recordCell(i, cas->getPointerOperand(), cas->getCompareOperand()->getType(), initial);
+      if (race)
+        for (auto *u : cas->users())
+          if (isa<ExtractValueInst>(u) && u->getType()->isIntegerTy(1))
+            proof.finite.insert(u);
+    }
+  }
   Control root;
   root.threads.push_back({&entry.getEntryBlock().front(), {}});
   proof.arrive(root, initial);
@@ -817,6 +952,8 @@ static bool invariantProof(Function &entry, bool race) {
           return Access{l->getPointerOperand(), false, l->isAtomic()};
         if (auto *s = dyn_cast_or_null<StoreInst>(i))
           return Access{s->getPointerOperand(), true, s->isAtomic()};
+        if (auto *cas = dyn_cast_or_null<AtomicCmpXchgInst>(i))
+          return Access{cas->getPointerOperand(), true, true};
         if (auto *r = dyn_cast_or_null<AtomicRMWInst>(i))
           return Access{r->getPointerOperand(), true, true};
         return {};
@@ -832,6 +969,12 @@ static bool invariantProof(Function &entry, bool race) {
           // Classify the owner's access as atomic without suppressing peers.
           if ((x->atomic || control.atomic == a + 1) &&
               (y->atomic || control.atomic == b + 1)) continue;
+          auto left = proof.cells.find(control.threads[a].pc);
+          auto right = proof.cells.find(control.threads[b].pc);
+          if (left != proof.cells.end() && right != proof.cells.end() &&
+              left->second.value == right->second.value &&
+              left->second.component != right->second.component)
+            continue;
           auto px = points->targets(x->pointer), py = points->targets(y->pointer);
           if (!px.complete || !py.complete) return false;
           for (auto *obj : px.objects)
