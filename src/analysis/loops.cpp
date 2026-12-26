@@ -1,9 +1,12 @@
 #include "analysis/loops.h"
+#include "analysis/candidates.h"
+#include "analysis/numerical.h"
 #include "ir/callee.h"
 #include "ir/guarded_range.h"
 #include "ir/recurrent.h"
 #include "ir/sanitizer.h"
 
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
@@ -544,6 +547,133 @@ const SCEV *Loops::evolution(const Loop *l, Value *v) {
   return it->second.empty() ? e : SCEVParameterRewriter::rewrite(e, se, it->second);
 }
 
+// Evaluate the control region under one truth value of a proposed
+// guard. Each visited block records its only successor or nullptr for
+// all successors. An absent block has no feasible incoming edge.
+static BasicBlock *exitOutcome(ArrayRef<BasicBlock *> order, Instruction &guard, bool holds) {
+  DenseMap<BasicBlock *, BasicBlock *> edges;
+  DenseMap<const Value *, ConstantRange> facts;
+  auto range = [&](const Value *v) {
+    if (auto *c = dyn_cast<ConstantInt>(v))
+      return ConstantRange(c->getValue());
+    auto it = facts.find(v);
+    return it == facts.end() ? ConstantRange::getFull(v->getType()->getIntegerBitWidth())
+                             : it->second;
+  };
+  for (auto *bb : order) {
+    auto incoming = [&](BasicBlock *p) {
+      auto it = edges.find(p);
+      return it != edges.end() && (!it->second || it->second == bb);
+    };
+    if (bb != order.front() && none_of(predecessors(bb), incoming))
+      continue;
+    for (Instruction &i : *bb) {
+      if (!i.getType()->isIntegerTy() || i.hasPoisonGeneratingFlags())
+        continue;
+      if (&i == &guard) {
+        facts.try_emplace(&i, APInt(1, holds));
+      } else if (auto *phi = dyn_cast<PHINode>(&i)) {
+        if (bb == order.front())
+          continue;
+        auto joined = ConstantRange::getEmpty(i.getType()->getIntegerBitWidth());
+        for (unsigned j = 0; j < phi->getNumIncomingValues(); ++j)
+          if (incoming(phi->getIncomingBlock(j)))
+            joined = joined.unionWith(range(phi->getIncomingValue(j)));
+        if (joined.isEmptySet())
+          return nullptr;
+        facts.try_emplace(&i, joined);
+      } else if (auto r = numerical::evalInteger(i, range)) {
+        if (r->isEmptySet())
+          return nullptr;
+        facts.try_emplace(&i, *r);
+      }
+    }
+    BasicBlock *only = nullptr;
+    auto *end = bb->getTerminator();
+    if (auto *br = dyn_cast<CondBrInst>(end)) {
+      auto r = range(br->getCondition());
+      if (auto *c = r.getSingleElement())
+        only = br->getSuccessor(c->isZero());
+    } else if (auto *sw = dyn_cast<SwitchInst>(end)) {
+      auto r = range(sw->getCondition());
+      // Many possible values can still have the same destination.
+      uint64_t covered = 0;
+      bool mixed = false;
+      for (auto c : sw->cases())
+        if (r.contains(c.getCaseValue()->getValue())) {
+          ++covered;
+          mixed |= only && only != c.getCaseSuccessor();
+          only = c.getCaseSuccessor();
+        }
+      if (r.isSizeLargerThan(covered)) {
+        mixed |= only && only != sw->getDefaultDest();
+        only = sw->getDefaultDest();
+      }
+      if (mixed)
+        only = nullptr;
+    } else if (end->getNumSuccessors() == 1)
+      only = end->getSuccessor(0);
+    edges.try_emplace(bb, only);
+  }
+  return edges.lookup(order.back());
+}
+
+// A loop decision may be computed well before the actual exiting edge.
+// Prove both directions of the equivalence using only the acyclic suffix
+// between the decision and the unique exiting block. Unknown values can
+// add edges, never remove them. Keep the original CFG for the final visit.
+static bool inferExit(const Loop *l, BasicBlock *test, DominatorTree &dt,
+                      ScalarEvolution &se, Summary &sum) {
+  for (auto *node = dt.getNode(test); node && l->contains(node->getBlock()); node = node->getIDom()) {
+    BasicBlock *start = node->getBlock();
+    if (any_of(l->getSubLoops(), [&](Loop *child) { return child->contains(start); }))
+      break;
+    SmallVector<BasicBlock *, 8> order{start};
+    for (Instruction &cond : *start) {
+      if (!cond.getType()->isIntegerTy(1) || cond.hasPoisonGeneratingFlags() || cond.use_empty())
+        continue;
+      if (start != test && order.size() == 1) {
+        SmallPtrSet<BasicBlock *, 8> seen{start}, ready{start};
+        for (auto *bb : inverse_post_order_ext(test, seen)) {
+          if (!l->contains(bb) ||
+              any_of(predecessors(bb), [&](BasicBlock *p) { return !ready.contains(p); }))
+            return false;
+          ready.insert(bb);
+          order.push_back(bb);
+        }
+      }
+      auto *yes = exitOutcome(order, cond, true);
+      auto *no = exitOutcome(order, cond, false);
+      if (!yes || !no || l->contains(yes) == l->contains(no))
+        continue;
+      // SCEV may rely on a poison-generating update to rule out
+      // wraparound. Check the proposed guard's recurrence as well as
+      // the routing logic before using its count.
+      SmallVector<Instruction *, 8> work{&cond};
+      SmallPtrSet<Instruction *, 8> visited;
+      while (!work.empty()) {
+        auto *i = work.pop_back_val();
+        if (!visited.insert(i).second)
+          continue;
+        if (canCreateUndefOrPoison(cast<Operator>(i)) ||
+            (i->isIntDivRem() && !ir::totalDivisor(*i)))
+          return false;
+        for (Value *v : i->operands())
+          if (auto *def = dyn_cast<Instruction>(v); def && l->contains(def))
+            work.push_back(def);
+      }
+      bool exitIfTrue = !l->contains(yes);
+      auto limit = se.computeExitLimitFromCond(l, &cond, exitIfTrue, /*ControlsOnlyExit=*/false);
+      if (limit.hasFullInfo() && limit.Predicates.empty()) {
+        sum.exit = exitIfTrue ? yes : no;
+        sum.trips = limit.ExactNotTaken;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   BasicBlock *header = l->getHeader();
   if (threads || !l->getLoopPreheader() || !l->getLoopLatch())
@@ -592,44 +722,13 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
   if (br && l->contains(br->getSuccessor(0)) != l->contains(br->getSuccessor(1))) {
     sum.exit = br->getSuccessor(l->contains(br->getSuccessor(0)) ? 1 : 0);
     sum.trips = se.getExitCount(l, test);
-  } else if (leaf && sum.finalVisit && test == l->getExitingBlock()) {
-    // A switch can dispatch a branch outcome carried through a join.
-    // Recover the original condition only if both arms have a single
-    // disposition on all incoming edges. Keep the dispatch itself for
-    // the final visit, including all exit PHIs.
-    auto *sw = dyn_cast<SwitchInst>(test->getTerminator());
-    auto *phi = sw ? dyn_cast<PHINode>(sw->getCondition()) : nullptr;
-    if (!phi || phi->getParent() != test)
-      return std::nullopt;
-    auto *split = dt.getNode(test)->getIDom()->getBlock();
-    auto *branch = dyn_cast<CondBrInst>(split->getTerminator());
-    if (!branch || !l->contains(split) ||
-        any_of(l->getSubLoops(), [&](Loop *child) { return child->contains(split); }))
-      return std::nullopt;
-    BasicBlock *dest[2] = {};
-    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-      auto *key = dyn_cast<ConstantInt>(phi->getIncomingValue(i));
-      auto *pred = phi->getIncomingBlock(i);
-      if (!key)
-        return std::nullopt;
-      auto *target = sw->findCaseValue(key)->getCaseSuccessor();
-      bool left = dt.dominates(BasicBlockEdge(split, branch->getSuccessor(0)), pred);
-      bool right = dt.dominates(BasicBlockEdge(split, branch->getSuccessor(1)), pred);
-      if (left == right || (dest[right] && dest[right] != target))
-        return std::nullopt;
-      dest[right] = target;
-    }
-    if (!dest[0] || !dest[1] || l->contains(dest[0]) == l->contains(dest[1]))
-      return std::nullopt;
-    sum.exit = dest[l->contains(dest[0])];
-    exhaustive = true;
-    sum.trips = se.computeExitLimitFromCond(l, branch->getCondition(), sum.exit == dest[0],
-                                           /*ControlsOnlyExit=*/false).ExactNotTaken;
-  } else {
-    return std::nullopt;
   }
-  if (sum.finalVisit && isa<SCEVCouldNotCompute>(sum.trips))
-    return std::nullopt;
+  if (!sum.trips || (sum.finalVisit && isa<SCEVCouldNotCompute>(sum.trips))) {
+    if (test != l->getExitingBlock() || body.filtered ||
+        !inferExit(l, test, dt, se, sum))
+      return std::nullopt;
+    exhaustive = true;
+  }
   // For an inclusive upper bound, a unit induction can wrap if the last value
   // reaches INT_MAX (signed) or UINT_MAX (unsigned). Fall back when a
   // dominating guard or SCEV range excludes that endpoint, or when the bound
@@ -640,15 +739,20 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
       return std::nullopt;
     auto pred = sum.exit == br->getSuccessor(0) ? cmp->getInversePredicate()
                                                : cmp->getPredicate();
+    Value *tested = cmp->getOperand(0), *limit = cmp->getOperand(1);
+    if (auto guard = normalizeLoopGuard(*l, test)) {
+      pred = guard->pred;
+      tested = guard->tested;
+      limit = guard->limit;
+    }
     bool signedPred = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_SLT;
     bool unsignedPred = pred == ICmpInst::ICMP_ULE || pred == ICmpInst::ICMP_ULT;
     if (!signedPred && !unsignedPred)
       return std::nullopt;
     bool inclusive = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_ULE;
-    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(cmp->getOperand(0)));
+    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(tested));
     if (!ar || ar->getLoop() != l || !ar->getStepRecurrence(se)->isOne())
       return std::nullopt;
-    Value *limit = cmp->getOperand(1);
     const SCEV *stop = nullptr;
     if (auto *div = dyn_cast<BinaryOperator>(limit);
         signedPred && div && div->getOpcode() == Instruction::SDiv &&

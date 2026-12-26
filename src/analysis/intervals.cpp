@@ -487,17 +487,8 @@ private:
     if (auto *load = dyn_cast<LoadInst>(&i))
       if (auto idx = program.indexOf(load->getPointerOperand()))
         return e.globals.get(*idx);
-    if (auto *bo = dyn_cast<BinaryOperator>(&i))
-      return numerical::evalBinary(bo->getOpcode(), get(e, bo->getOperand(0)),
-                                   get(e, bo->getOperand(1)));
-    if (auto *c = dyn_cast<CastInst>(&i); c && integer(c->getOperand(0)))
-      return numerical::evalCast(c->getOpcode(), get(e, c->getOperand(0)), w);
-    if (auto *cmp = dyn_cast<ICmpInst>(&i); cmp && integer(cmp->getOperand(0)))
-      return numerical::evalICmp(cmp->getPredicate(), get(e, cmp->getOperand(0)),
-                                 get(e, cmp->getOperand(1)));
-    if (auto *s = dyn_cast<SelectInst>(&i); s && integer(s->getCondition()))
-      return numerical::evalSelect(get(e, s->getCondition()), get(e, s->getTrueValue()),
-                                   get(e, s->getFalseValue()));
+    if (auto r = numerical::evalInteger(i, [&](const Value *v) { return get(e, v); }))
+      return *r;
     if (auto *fr = dyn_cast<FreezeInst>(&i); fr && !isa<UndefValue>(fr->getOperand(0)))
       return get(e, fr->getOperand(0));
     if (auto *ii = dyn_cast<IntrinsicInst>(&i);
