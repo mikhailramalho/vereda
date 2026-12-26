@@ -1,4 +1,5 @@
 // Stage analysis: replace interference with independent nondeterministic reads.
+#include "analysis/loop_cache.h"
 #include "analysis/thread_modular.h"
 #include "analysis/andersen.h"
 #include "ir/callee.h"
@@ -96,7 +97,10 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
   }
   if (creates.empty()) return false;
   if (inspectOnly) return true;
-  PointsTo pt(entry);
+  // This proof runs on a disposable clone. Finish all alias queries before
+  // replacing any operand, and never publish this graph to the driver.
+  std::optional<ModuleAnalyses> local(std::in_place);
+  const auto &pt = local->pointsTo(entry);
   if (!pt.valid()) return false;
   // PointsTo::escaped denotes escape to opaque code, not publication to
   // another thread. Only an address rooted directly in this invocation's
@@ -229,6 +233,13 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
     if (!l->getType()->isIntegerTy() && !l->getType()->isFloatingPointTy()) return false;
     havoc.push_back(l);
   }
+  SmallVector<AtomicRMWInst *> havocRMW;
+  for (auto *r : rmws)
+    if (any_of(pt.targets(r->getPointerOperand()).objects, [&](const Value *obj) {
+          return written.contains(obj) && (concurrent(r) || opaqueWrites.contains(obj));
+        }))
+      havocRMW.push_back(r);
+  local.reset();
   unsigned serial = 0;
   auto nondet = [&](IRBuilder<> &b, Type *ty) {
     // Always create a fresh declaration: user definitions with the same
@@ -247,14 +258,9 @@ static bool run(Function &entry, bool memorySafety, bool inspectOnly) {
     l->setVolatile(true);
     l->replaceAllUsesWith(value);
   }
-  for (auto *r : rmws) {
-    bool affected = false;
-    for (auto *obj : pt.targets(r->getPointerOperand()).objects)
-      affected |= written.contains(obj) && (concurrent(r) || opaqueWrites.contains(obj));
-    if (affected) {
-      IRBuilder<> b(r->getNextNode());
-      r->replaceAllUsesWith(nondet(b, r->getType()));
-    }
+  for (auto *r : havocRMW) {
+    IRBuilder<> b(r->getNextNode());
+    r->replaceAllUsesWith(nondet(b, r->getType()));
   }
   for (auto *c : synchronization) {
     IRBuilder<> b(c);

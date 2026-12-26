@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/writes.h"
 #include "analysis/andersen.h"
 #include "analysis/global_pointer_slots.h"
@@ -70,7 +71,7 @@ static ConstantRange indexRange(const Value *v, const Instruction *use,
 
 // A full-width address plus an offset that cannot leave its stack object.
 // Bound every intermediate offset too; never infer provenance from a use alone.
-std::optional<LocalInteger> localInteger(const Value *v, std::optional<DominatorTree> &dt,
+std::optional<LocalInteger> localInteger(const Value *v, LoopCache &analyses,
                                          unsigned depth,
                                          const Value *formal = nullptr,
                                          const AllocaInst *actual = nullptr) {
@@ -100,10 +101,10 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   if (i->getOpcode() != Instruction::Add && i->getOpcode() != Instruction::Sub &&
       i->getOpcode() != Instruction::Or)
     return std::nullopt;
-  auto base = localInteger(i->getOperand(0), dt, depth + 1, formal, actual);
+  auto base = localInteger(i->getOperand(0), analyses, depth + 1, formal, actual);
   const Value *delta = i->getOperand(1);
   if (!base && (i->getOpcode() == Instruction::Add || i->getOpcode() == Instruction::Or)) {
-    base = localInteger(i->getOperand(1), dt, depth + 1, formal, actual);
+    base = localInteger(i->getOperand(1), analyses, depth + 1, formal, actual);
     delta = i->getOperand(0);
   }
   if (!base)
@@ -116,9 +117,8 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   uint64_t high = known.getMaxValue().getZExtValue();
   uint64_t available = i->getOpcode() == Instruction::Sub ? base->low : base->size - base->high;
   if (high > available && i->getOpcode() != Instruction::Or) {
-    if (!dt)
-      dt.emplace(*const_cast<Function *>(i->getFunction()));
-    auto range = indexRange(delta, i, *dt);
+    auto &dt = analyses.get(*const_cast<Function *>(i->getFunction())).dt;
+    auto range = indexRange(delta, i, dt);
     if (range.isEmptySet())
       return std::nullopt;
     low = std::max(low, range.getUnsignedMin().getZExtValue());
@@ -149,37 +149,35 @@ std::optional<LocalInteger> localInteger(const Value *v, std::optional<Dominator
   return base;
 }
 
-std::optional<LocalInteger> localInteger(const Value *v, const Value *formal = nullptr,
-                                         const AllocaInst *actual = nullptr) {
-  // Recursive operands are SSA values in the same function.
-  std::optional<DominatorTree> dt;
-  return localInteger(v, dt, 0, formal, actual);
+const AllocaInst *cachedFrameLocalAddress(const Value *v, LoopCache &analyses) {
+  auto *cast = dyn_cast<IntToPtrInst>(v);
+  if (!cast || cast->getAddressSpace())
+    return nullptr;
+  auto local = localInteger(cast->getOperand(0), analyses, 0);
+  return local && local->object->getFunction() == cast->getFunction()
+             ? local->object : nullptr;
 }
 
 } // namespace
 
 const AllocaInst *frameLocalAddress(const Value *v) {
-  auto *cast = dyn_cast<IntToPtrInst>(v);
-  if (!cast || cast->getAddressSpace())
-    return nullptr;
-  auto local = localInteger(cast->getOperand(0));
-  return local && local->object->getFunction() == cast->getFunction()
-             ? local->object : nullptr;
+  LoopCache local;
+  return cachedFrameLocalAddress(v, local);
 }
 
-static bool privateArguments(const AllocaInst *a, bool unread = false);
+static bool privateArguments(const AllocaInst *a, bool unread, LoopCache &analyses);
 
 // A pointer stored here cannot be observed. Even a noncaptured container
 // could export a copy of its bytes, so audit its readers as well.
-static bool unreadLocal(const Value *slot, const Function *owner) {
+static bool unreadLocal(const Value *slot, const Function *owner, LoopCache &analyses) {
   APInt offset(owner->getDataLayout().getPointerSizeInBits(), 0);
   const Value *root = slot->stripAndAccumulateConstantOffsets(
       owner->getDataLayout(), offset, true);
   auto *a = dyn_cast<AllocaInst>(root);
   if (!a)
-    a = frameLocalAddress(root);
+    a = cachedFrameLocalAddress(root, analyses);
   return a && a->isStaticAlloca() && a->getFunction() == owner &&
-         privateArguments(a, true);
+         privateArguments(a, true, analyses);
 }
 
 // LLVM allows a volatile access to expose its address to the environment.
@@ -236,7 +234,7 @@ static bool unusedArgument(const Use &u) {
 // A direct call may use the address internally without exporting it. Follow
 // exact base arguments through their definitions. A linked object may store
 // its own address provided no reader can observe even part of that address.
-static bool privateArguments(const AllocaInst *a, bool unread) {
+static bool privateArguments(const AllocaInst *a, bool unread, LoopCache &analyses) {
   SmallVector<const Value *, 8> pending{a};
   SmallPtrSet<const Value *, 16> visited;
   bool linked = false, observed = false;
@@ -247,7 +245,7 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
     SmallVector<const Value *, 8> work{base};
     SmallPtrSet<const Value *, 32> seen;
     auto local = [&](const Value *v) {
-      auto b = localInteger(v, base, a);
+      auto b = localInteger(v, analyses, 0, base, a);
       return b && b->object == a;
     };
     while (!work.empty()) {
@@ -275,7 +273,7 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
           if (u.getOperandNo() == StoreInst::getPointerOperandIndex())
             continue;
           const Value *dst = s->getPointerOperand();
-          if (!unread && unreadLocal(dst, i->getFunction()))
+          if (!unread && unreadLocal(dst, i->getFunction(), analyses))
             continue;
           auto *cast = dyn_cast<IntToPtrInst>(dst);
           if (dst != base && !(cast && !cast->getAddressSpace() && local(cast->getOperand(0))))
@@ -335,7 +333,7 @@ static bool privateArguments(const AllocaInst *a, bool unread) {
   return (!linked && !unread) || !observed;
 }
 
-bool framePrivateLocal(const AllocaInst *a) {
+bool framePrivateLocal(const AllocaInst *a, ModuleAnalyses *shared) {
   if (!a->isStaticAlloca())
     return false;
   if (!localAddressCaptured(a))
@@ -343,7 +341,8 @@ bool framePrivateLocal(const AllocaInst *a) {
   struct Tracker : LocalCaptureTracker {
     const AllocaInst *a;
     SmallPtrSet<const Value *, 32> seen;
-    explicit Tracker(const AllocaInst *a) : a(a) {}
+    LoopCache &analyses;
+    Tracker(const AllocaInst *a, LoopCache &analyses) : a(a), analyses(analyses) {}
     bool addresses(const Value *root) {
       SmallVector<const Value *, 8> work{root};
       SmallPtrSet<const Value *, 16> pointers;
@@ -380,12 +379,12 @@ bool framePrivateLocal(const AllocaInst *a) {
           if (!i || i->getFunction() != a->getFunction())
             return false;
           if (isa<IntToPtrInst>(i)) {
-            if (frameLocalAddress(i) != a || !addresses(i))
+            if (cachedFrameLocalAddress(i, analyses) != a || !addresses(i))
               return false;
           } else if (i->getOpcode() == Instruction::Add ||
                      i->getOpcode() == Instruction::Sub ||
                      i->getOpcode() == Instruction::Or) {
-            auto local = localInteger(i);
+            auto local = localInteger(i, analyses, 0);
             if (!local || local->object != a)
               return false;
             work.push_back(i);
@@ -398,19 +397,21 @@ bool framePrivateLocal(const AllocaInst *a) {
     }
     Action captured(const Use *u, UseCaptureInfo ci) override {
       if (const User *cast = u->getUser(); ir::addressOperand(cast)) {
-        auto local = localInteger(cast);
+        auto local = localInteger(cast, analyses, 0);
         escaped |= !local || local->object != a || !integers(cast);
         return escaped ? Stop : ContinueIgnoringReturn;
       }
       if (auto *store = dyn_cast<StoreInst>(u->getUser());
           store && u == &store->getOperandUse(0) &&
-          unreadLocal(store->getPointerOperand(), a->getFunction()))
+          unreadLocal(store->getPointerOperand(), a->getFunction(), analyses))
         return ContinueIgnoringReturn;
       return LocalCaptureTracker::captured(u, ci);
     }
-  } tracker(a);
+  };
+  LoopCache local;
+  Tracker tracker(a, shared ? *shared : local);
   PointerMayBeCaptured(a, &tracker);
-  return !tracker.escaped || privateArguments(a);
+  return !tracker.escaped || privateArguments(a, false, tracker.analyses);
 }
 
 // The bodyless functions the walker models as writing no memory the loop
@@ -1364,7 +1365,8 @@ HeaderWrites headerWrites(const Loop &loop) {
   return headerWritesWithPointsTo(loop, nullptr);
 }
 
-HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
+HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt,
+                                      ModuleAnalyses *shared) {
   HeaderWrites writes;
   const Function *owner = loop.getHeader()->getParent();
   SmallVector<const Value *, 8> roots;
@@ -1373,7 +1375,7 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt) {
   SmallSetVector<const Value *, 4> arguments;
   auto scan = [&](const Instruction &i) {
     if (auto *a = dyn_cast<AllocaInst>(&i)) {
-      if (a->getFunction() != owner && !framePrivateLocal(a))
+      if (a->getFunction() != owner && !framePrivateLocal(a, shared))
         writes.stackSites.insert(a);
     } else if (auto *s = dyn_cast<StoreInst>(&i)) {
       if (selfByteCopy(*s))

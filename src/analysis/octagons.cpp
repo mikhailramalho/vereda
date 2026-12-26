@@ -1,3 +1,4 @@
+#include "analysis/cells.h"
 #include "analysis/octagons.h"
 #include "analysis/call_slice.h"
 #include "analysis/intervals.h"
@@ -554,26 +555,7 @@ class Engine {
   CandidateCallOptions calls;
 
 public:
-  static bool cell(V v) {
-    if (!supported(v))
-      return false;
-    if (auto *a = dyn_cast<AllocaInst>(v))
-      if (!a->isStaticAlloca() || a->isArrayAllocation())
-        return false;
-    for (const User *u : v->users()) {
-      if (auto *read = dyn_cast<LoadInst>(u)) {
-        if (read->getPointerOperand() != v || !read->isSimple() ||
-            !read->getType()->isIntegerTy(bits(v)))
-          return false;
-      } else if (auto *write = dyn_cast<StoreInst>(u)) {
-        if (write->getPointerOperand() != v || !write->isSimple() ||
-            !write->getValueOperand()->getType()->isIntegerTy(bits(v)))
-          return false;
-      } else if (!isa<LifetimeIntrinsic>(u) || !isa<AllocaInst>(v))
-        return false;
-    }
-    return true;
-  }
+  static bool cell(V v) { return supported(v) && privateScalarCell(*v); }
 
 private:
   bool endsPath(const CallBase &call) const {

@@ -3,6 +3,7 @@
 #include "analysis/andersen.h"
 #include "analysis/candidates.h"
 #include "analysis/race.h"
+#include "analysis/loop_cache.h"
 #include <cassert>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
@@ -70,7 +71,8 @@ static void check(unsigned bits) {
     assert(p);
     return p;
   };
-  Andersen graph(*main);
+  vereda::analysis::ModuleAnalyses analyses;
+  Andersen graph(*main, &analyses);
   using T = Andersen::Target;
   T a{module->getNamedGlobal("a"), 0}, b{module->getNamedGlobal("b"), 0};
   T nil{nullptr, 0}, heap{var("heap"), 0};
@@ -147,7 +149,14 @@ static void checkPointsTo() {
     assert(p);
     return p;
   };
-  PointsTo pt(*mainFn);
+  workerFn->addFnAttr("no-builtins");
+  vereda::analysis::ModuleAnalyses analyses;
+  const auto &pt = analyses.pointsTo(*mainFn);
+  assert(&pt == &analyses.pointsTo(*mainFn));
+  assert(&pt != &analyses.pointsTo(*mainFn, false));
+  assert(&pt != &analyses.pointsTo(*workerFn));
+  assert(&analyses.scev(*mainFn, false) == &analyses.scev(*mainFn, true));
+  assert(&analyses.scev(*workerFn, true) != &analyses.scev(*workerFn, false));
   assert(pt.valid());
   const Value *heap = var(mainFn, "h");
   const Value *arr = module->getNamedGlobal("arr");

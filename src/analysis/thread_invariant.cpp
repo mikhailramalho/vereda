@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/thread_invariant.h"
 #include "analysis/andersen.h"
 #include "analysis/numerical.h"
@@ -705,7 +706,7 @@ struct Proof {
 };
 } // namespace
 
-static bool invariantProof(Function &entry, bool race) {
+static bool invariantProof(Function &entry, ModuleAnalyses &analyses, bool race) {
   Proof proof(race);
   if (race) {
     Module &m = *entry.getParent();
@@ -795,9 +796,9 @@ static bool invariantProof(Function &entry, bool race) {
   // the control product can dwarf the bounded walk. Limit the work copied
   // for enabled steps and never certify a partially explored product.
   size_t budget = race ? 40'000'000 : 4'000'000;
-  std::optional<PointsTo> points;
+  const PointsTo *points = nullptr;
   if (race) {
-    points.emplace(entry);
+    points = &analyses.pointsTo(entry);
     if (!points->valid()) return false;
   }
   while (!proof.pending.empty()) {
@@ -853,6 +854,10 @@ static bool invariantProof(Function &entry, bool race) {
   }
   return !proof.refused;
 }
-bool threadInvariant(Function &entry) { return invariantProof(entry, false); }
-bool protocolRaceInvariant(Function &entry) { return invariantProof(entry, true); }
+bool threadInvariant(Function &entry, ModuleAnalyses &analyses) {
+  return invariantProof(entry, analyses, false);
+}
+bool protocolRaceInvariant(Function &entry, ModuleAnalyses &analyses) {
+  return invariantProof(entry, analyses, true);
+}
 } // namespace vereda::analysis

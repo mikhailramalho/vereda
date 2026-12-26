@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace llvm { class APFloat; class CallInst; class ConstantInt; class CallBase; class DominatorTree; class LoopInfo; }
-namespace vereda::analysis { class Loops; }
+namespace vereda::analysis { class Loops; class ModuleAnalyses; }
 
 namespace vereda::walker {
 
@@ -298,12 +298,14 @@ public:
   struct Facts;
   ModuleCache();
   ~ModuleCache();
+  analysis::ModuleAnalyses &analyses();
   void clear();
   Facts &get(const llvm::Module &m, const llvm::Function *entry, const Options &opts,
              bool threads);
 
 private:
   using Key = std::tuple<const llvm::Function *, Property, bool, bool, bool, bool, bool>;
+  std::unique_ptr<analysis::ModuleAnalyses> shared;
   std::map<Key, std::unique_ptr<Facts>> entries;
 };
 

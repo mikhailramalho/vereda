@@ -1,3 +1,4 @@
+#include "analysis/loop_cache.h"
 #include "analysis/andersen.h"
 #include "ir/callee.h"
 #include "util/addresses.h"
@@ -1232,10 +1233,13 @@ ArrayRef<Target> PointsTo::hints(const Value *pointer) const {
   return n.facts.getArrayRef();
 }
 
-Andersen::Andersen(const Function &entry) : entry(entry) {}
+Andersen::Andersen(const Function &entry, ModuleAnalyses *shared)
+    : entry(entry), shared(shared) {}
 Andersen::~Andersen() = default;
 
 ArrayRef<Target> Andersen::hints(const Value *pointer) {
+  if (shared)
+    return shared->pointsTo(entry).hints(pointer);
   if (!pt)
     pt = std::make_unique<PointsTo>(entry);
   return pt->hints(pointer);
