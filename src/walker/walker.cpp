@@ -11,6 +11,7 @@
 #include "analysis/pointer_bytes.h"
 #include "analysis/loops.h"
 #include "analysis/race.h"
+#include "analysis/thread_graph.h"
 #include "concurrency/events.h"
 #include "analysis/source_invariant.h"
 #include "analysis/termination.h"
@@ -731,7 +732,7 @@ public:
           return true;
         if (auto *call = dyn_cast<CallBase>(&i))
           if (Function *callee = ir::calledFunction(*call)) {
-            if (ir::hasLibrarySemantics(*callee) && callee->getName() == "pthread_create") {
+            if (ir::hasLibrarySemantics(*callee) && ir::syncOp(callee->getName()) == ir::SyncOp::Create) {
               spawned = true;
               break;
             }
@@ -993,11 +994,12 @@ public:
         auto *call = dyn_cast<CallBase>(&i);
         const Function *callee = call ? ir::calledFunction(*call) : nullptr;
         if (!callee) continue;
-        if (callee->getName() == "__VERIFIER_atomic_begin") {
+        auto op = ir::syncOp(callee->getName());
+        if (op == ir::SyncOp::AtomicBegin) {
           if (depth == UINT_MAX) return false;
           ++depth;
         }
-        if (callee->getName() == "__VERIFIER_atomic_end") {
+        if (op == ir::SyncOp::AtomicEnd) {
           if (!depth) return false;
           --depth;
         }
@@ -1816,19 +1818,19 @@ public:
       enc.bind(&c, t.bv(0, 32));
       return guard;
     }
+    auto op = ir::syncOp(name);
     bool sem = name.starts_with("sem_");
-    bool cond = name.contains("cond");
+    bool cond = ir::condLifecycle(op) || ir::condModel(op);
     bool once = name.contains("once");
     bool barrier = name.contains("barrier");
     bool init = name.ends_with("_init");
     bool resume = name == "__vereda_sync_barrier_resume";
-    bool condStart = name == "__vereda_sync_cond_check";
-    bool condResume = name == "__vereda_sync_cond_resume";
+    bool condStart = op == ir::SyncOp::CondCheck;
+    bool condResume = op == ir::SyncOp::CondResume;
     if (!sem && !cond && !once && !barrier)
       throw Unsupported("unsupported synchronization operation");
-    if (!is_contained<StringRef>({"sem_init", "sem_wait", "sem_trywait", "sem_post",
-        "pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
-        "__vereda_sync_cond_check", "__vereda_sync_cond_resume", "__vereda_sync_once_enter", "__vereda_sync_once_done",
+    if (!cond && !is_contained<StringRef>({"sem_init", "sem_wait", "sem_trywait", "sem_post",
+        "__vereda_sync_once_enter", "__vereda_sync_once_done",
         "__vereda_sync_barrier_init", "__vereda_sync_barrier_arrive",
         "__vereda_sync_barrier_resume", "__vereda_sync_barrier_destroy"}, name))
       throw Unsupported("unsupported synchronization operation " + name.str());
@@ -2175,7 +2177,7 @@ public:
         if (call && marksOnly(call)) continue;
         if (!fn || !call->isArgOperand(&use)) return false;
         unsigned index = call->getArgOperandNo(&use);
-        if (fn->isDeclaration() && fn->getName() == "pthread_create") {
+        if (fn->isDeclaration() && ir::syncOp(fn->getName()) == ir::SyncOp::Create) {
           if (index != 3 || call->getFunction() != threadMain) return false;
           creates.push_back(call);
           fn = dyn_cast<Function>(call->getArgOperand(2)->stripPointerCasts());
@@ -2822,32 +2824,32 @@ public:
   }
 
   Term threadCall(CallBase &c, StringRef name, Term guard, memory::State &st) {
-    if (is_contained<StringRef>({"pthread_key_create", "pthread_key_delete",
-                                 "pthread_getspecific", "pthread_setspecific"}, name))
+    auto edge = threadGraph.edge(c, name);
+    auto op = edge.op;
+    if (op == ir::SyncOp::KeyCreate || op == ir::SyncOp::KeyDelete ||
+        op == ir::SyncOp::Getspecific || op == ir::SyncOp::Setspecific)
       return keyCall(c, name, guard, st);
-    if (name == "pthread_exit" && destroyingKeys)
+    if (op == ir::SyncOp::Exit && destroyingKeys)
       throw Unsupported("pthread_exit during key destruction");
-    if (name == "pthread_exit")
+    if (op == ir::SyncOp::Exit)
       for (const Caller &caller : callStack)
         if (const Function *f = ir::calledFunction(*caller.state.call);
-            f && f->getName() == "pthread_once")
+            f && ir::syncOp(f->getName()) == ir::SyncOp::Once)
           throw Unsupported("pthread_exit from a once initializer requires control reset");
-    if (is_contained<StringRef>({"pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
-                                 "pthread_mutexattr_destroy"}, name))
+    if (ir::mutexAttrOp(op))
       return mutexAttribute(c, name, guard, st);
-    if (is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
-                                 "pthread_mutex_unlock", "pthread_mutex_trylock", "pthread_mutex_destroy"}, name))
+    if (ir::mutexOp(op))
       return mutexCall(c, name, guard, st);
     if (name.starts_with("pthread_rwlock_"))
       return rwlockCall(c, name, guard);
     if (name.starts_with("pthread_attr_"))
       return threadAttribute(c, name, guard, st);
-    if (name == "pthread_create") {
-      if (c.arg_size() != 4 || !c.getArgOperand(3)->getType()->isPointerTy())
+    if (op == ir::SyncOp::Create) {
+      if (!edge.start || !edge.argument->getType()->isPointerTy())
         throw Unsupported("invalid pthread_create signature");
-      if (!t.isTrue(mem.equal(enc.value(c.getArgOperand(1)), mem.null())))
+      if (!t.isTrue(mem.equal(enc.value(edge.attributes), mem.null())))
         threadAttribute(c, name, guard, st);
-      Term handle = enc.value(c.getArgOperand(0));
+      Term handle = enc.value(edge.handle);
       // Prove storage before building the schedule whenever possible.
       // A shared load can supply a private array index, so retry unresolved
       // bounds after SC has constrained the read. Shared bounds and lifetime
@@ -2889,8 +2891,7 @@ public:
             !worker.getReturnType()->isPointerTy() ||
             !(worker.arg_empty() || (worker.arg_size() == 1 &&
                                       worker.getArg(0)->getType()->isPointerTy())) ||
-            is_contained<StringRef>({"__VERIFIER_atomic_begin", "__VERIFIER_atomic_end"},
-                                    worker.getName()))
+            ir::atomicMarker(ir::syncOp(worker.getName())))
           return;
         // Validate the target even if the handle check stopped the spawn.
         known = t.lor(known, match);
@@ -2905,15 +2906,15 @@ public:
         }
         spawned = t.lor(spawned, active);
         id = t.ite(match, t.bv(workers.size() + 1, mem.pointerBits()), id);
-        workers.push_back({&worker, enc.value(c.getArgOperand(3)), active, currentEvent, trace.thread});
+        workers.push_back({&worker, enc.value(edge.argument), active, currentEvent, trace.thread});
         for (const auto &cert : mutexCertificates)
           if (cert.thread == trace.thread && !t.isFalse(cert.initialized))
             workers.back().initialized.emplace_back(cert.identity, cert.initialized);
       };
-      if (auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts()))
+      if (auto *worker = edge.worker())
         start(*worker, t.boolean(true));
       else {
-        Term target = enc.value(c.getArgOperand(2));
+        Term target = enc.value(edge.start);
         for (Function &fn : *c.getModule())
           if (Term address = mem.globalIfAny(&fn))
             start(fn, t.eq(target, address));
@@ -2935,7 +2936,7 @@ public:
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
     }
-    if (name == "pthread_self") {
+    if (op == ir::SyncOp::Self) {
       if (!c.arg_empty() || !c.getType()->isIntegerTy(mem.pointerBits()))
         throw Unsupported("invalid pthread_self signature");
       // The number its create stored. No create stores main's.
@@ -2943,7 +2944,7 @@ public:
       if (!is_contained(selfHandles, &c)) selfHandles.push_back(&c);
       return guard;
     }
-    if (name == "pthread_detach") {
+    if (op == ir::SyncOp::Detach) {
       if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isIntegerTy(mem.pointerBits()))
         throw Unsupported("invalid pthread_detach signature");
       lifecycle.push_back({enc.value(c.getArgOperand(0)), {}, guard, threadAttempt,
@@ -2951,13 +2952,13 @@ public:
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
     }
-    if (name == "pthread_join") {
-      if (c.arg_size() != 2)
+    if (op == ir::SyncOp::Join) {
+      if (!edge.handle)
         throw Unsupported("invalid pthread_join signature");
-      Term value = enc.value(c.getArgOperand(0));
-      Term address = enc.value(c.getArgOperand(1));
+      Term value = enc.value(edge.handle);
+      Term address = enc.value(edge.result);
       bool hasResult = !t.isTrue(mem.equal(address, mem.null()));
-      bool observed = hasResult && !unusedThreadResult(c.getArgOperand(1));
+      bool observed = hasResult && !unusedThreadResult(edge.result);
       Term result = t.symbol("sc_result_" + std::to_string(currentEvent), mem.pointerSort());
       // The workers are walked later, so the result can name any object yet.
       mem.deferPointerAddress(result, "sc_result_address_" + std::to_string(currentEvent));
@@ -2966,14 +2967,14 @@ public:
       if (hasResult) {
         if (!privateAddress(address))
           throw Unsupported("join result needs private scalar storage");
-        accessChecks(c, guard, address, c.getArgOperand(1)->getType(), st);
-        mem.store(st, address, enc.toBits(result, c.getArgOperand(1)->getType()),
-                  c.getArgOperand(1)->getType());
+        accessChecks(c, guard, address, edge.result->getType(), st);
+        mem.store(st, address, enc.toBits(result, edge.result->getType()),
+                  edge.result->getType());
       }
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
     }
-    if (name == "pthread_exit") {
+    if (op == ir::SyncOp::Exit) {
       if (atomicRegions && atomicBalanced) {
         uint64_t depth = atomicDepth.lookup(&c);
         for (const Caller &caller : callStack)
@@ -3000,7 +3001,8 @@ public:
     for (const User *user : value->users()) {
       if (const auto *call = dyn_cast<CallBase>(user)) {
         const Function *f = ir::calledFunction(*call);
-        if (f && (f->getName() == "pthread_join" || f->getName() == "pthread_detach") &&
+        auto op = f ? ir::syncOp(f->getName()) : ir::SyncOp::None;
+        if ((op == ir::SyncOp::Join || op == ir::SyncOp::Detach) && !call->arg_empty() &&
             call->getArgOperand(0) == value)
           continue;
         if (f && !f->isDeclaration()) {
@@ -15678,6 +15680,7 @@ private:
                         " with a mismatched signature at " + ir::location(c).display());
     // A spelling alone does not give a program-defined function library
     // semantics. Keep this gate shared by threaded dispatch and its prefix.
+    auto sync = ir::syncOp(name);
     const bool library = ir::hasLibrarySemantics(*callee);
     auto tag = [&] { return name.str() + "@" + ir::location(c).str(); };
 
@@ -15687,10 +15690,19 @@ private:
     };
     // Before spawn the ordinary sequential semantics is exact. Do not
     // invent results for unsupported pthread operations (notably TLS).
+    // An unavailable C11 adapter or a model primitive is a synchronization
+    // boundary too. An opaque return here could invent a failure.
+    if (library && (sync == ir::SyncOp::C11Mutex || sync == ir::SyncOp::C11Cond ||
+                    name.starts_with("__vereda_sync_cond_")) &&
+        opts.sequentialThreadPrefix)
+      return cutThreadPrefix("execution beyond unsupported call " + name.str());
+    if (library && callee->isDeclaration() &&
+        (sync == ir::SyncOp::C11Mutex || sync == ir::SyncOp::C11Cond))
+      throw Unsupported("missing C11 synchronization adapter " + name.str());
     if (opts.sequentialThreadPrefix && library && name.starts_with("sem_"))
       return cutThreadPrefix("execution beyond unsupported call " + name.str());
     if (opts.sequentialThreadPrefix && library && name.starts_with("pthread_")) {
-      bool init = name == "pthread_mutex_init" || name == "pthread_cond_init";
+      bool init = sync == ir::SyncOp::MutexInit || sync == ir::SyncOp::CondInit;
       if (init && c.use_empty() && c.arg_size() == 2 &&
           c.getArgOperand(0)->getType()->isPointerTy() &&
           isa<ConstantPointerNull>(c.getArgOperand(1))) {
@@ -15761,17 +15773,15 @@ private:
               g && is_contained<StringRef>({"stdout", "stderr"}, g->getName()))
             standardStreamsIntact = false;
     if (mutexOnly && abstractSynchronization && callee->isDeclaration() &&
-        is_contained<StringRef>({"__vereda_mutex_init", "pthread_mutex_init",
-            "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
-            "pthread_mutex_destroy", "pthread_mutexattr_init", "pthread_mutexattr_settype",
-            "pthread_mutexattr_gettype", "pthread_mutexattr_destroy", "pthread_cond_init",
-            "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
-            "__vereda_sync_cond_check", "__vereda_sync_cond_resume"}, name)) {
+        (ir::mutexOp(sync) || ir::mutexAttrOp(sync) || ir::condLifecycle(sync) ||
+         sync == ir::SyncOp::ModelMutexInit || sync == ir::SyncOp::CondCheck ||
+         sync == ir::SyncOp::CondResume)) {
       // This projection admits fixed, live global synchronization objects.
       // Other storage needs a lifetime/provenance invariant at the cut.
       bool fixed = false;
-      StringRef family = name.starts_with("pthread_mutexattr_") ? "pthread_mutexattr_t"
-                       : name.contains("cond") ? "pthread_cond_t" : "pthread_mutex_t";
+      StringRef family = ir::mutexAttrOp(sync) ? "pthread_mutexattr_t"
+                       : ir::condLifecycle(sync) || ir::condModel(sync) ? "pthread_cond_t"
+                       : "pthread_mutex_t";
       if (c.arg_size() && c.getArgOperand(0)->getType()->isPointerTy())
         for (const GlobalVariable &g : c.getModule()->globals())
           if (ir::globalMutex(g, family, /*allowC11=*/true) && !g.isConstant() &&
@@ -15803,14 +15813,13 @@ private:
       enc.bind(&c, self);
       return guard;
     }
-    if ((threads || mutexOnly) && library && name == "__vereda_mutex_init")
+    if ((threads || mutexOnly) && library && sync == ir::SyncOp::ModelMutexInit)
       return mutexCall(c, "pthread_mutex_init", guard, st);
     if (mutexOnly && callee->isDeclaration() &&
         (name.starts_with("pthread_mutex_") || name.starts_with("pthread_mutexattr_")))
       return threadCall(c, name, guard, st);
     if (mutexOnly && library && (name.starts_with("__vereda_sync_cond_") ||
-        is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal",
-                                "pthread_cond_broadcast", "pthread_cond_destroy"}, name)))
+                                  ir::condLifecycle(sync)))
       return otherSyncCall(c, name, guard, st);
     if (threads && library) {
       if (callee->isDeclaration() && name.starts_with("__vereda_unknown_target")) {
@@ -15925,19 +15934,16 @@ private:
           return guard;
       }
       if (name.starts_with("__vereda_sync_") || name.starts_with("sem_") ||
-          is_contained<StringRef>({"pthread_cond_init", "pthread_cond_signal", "pthread_cond_broadcast",
-                                   "pthread_cond_destroy"}, name))
+          ir::condLifecycle(sync))
         return otherSyncCall(c, name, guard, st);
-      bool syncModel = name == "pthread_mutex_init" && !callee->isDeclaration();
-      syncModel |= is_contained<StringRef>({"pthread_once", "pthread_cond_wait",
-          "pthread_cond_timedwait", "pthread_barrier_init", "pthread_barrier_wait",
-          "pthread_barrier_destroy"}, name);
+      bool syncModel = (sync == ir::SyncOp::MutexInit && !callee->isDeclaration()) ||
+                       sync == ir::SyncOp::Once || ir::condWait(sync) || ir::barrierOp(sync);
       if (name.starts_with("pthread_") && !syncModel)
         return threadCall(c, name, guard, st);
-      if (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") {
+      if (ir::atomicMarker(sync)) {
         if (c.arg_size() != 0 || !c.getType()->isVoidTy())
           throw Unsupported("invalid verifier atomic marker signature");
-        return atomicTransition(c, name == "__VERIFIER_atomic_begin", guard);
+        return atomicTransition(c, sync == ir::SyncOp::AtomicBegin, guard);
       }
       if (name == "free" && callee->isDeclaration()) {
         if (c.arg_size() != 1 || !c.getArgOperand(0)->getType()->isPointerTy() ||
@@ -18692,12 +18698,8 @@ private:
   }
 
   static bool writesOnlyLock(StringRef name) {
-    return is_contained<StringRef>({"pthread_mutex_init", "pthread_mutex_lock",
-                                    "pthread_mutex_trylock", "pthread_mutex_unlock",
-                                    "pthread_mutex_destroy", "pthread_cond_init",
-                                    "pthread_cond_wait", "pthread_cond_signal",
-                                    "pthread_cond_broadcast", "pthread_cond_destroy"},
-                                   name);
+    auto op = ir::syncOp(name);
+    return ir::mutexOp(op) || ir::condLifecycle(op) || op == ir::SyncOp::CondWait;
   }
 
   // The va_list layouts known: x86-64 SysV (true) and i386 (false).
@@ -21055,6 +21057,7 @@ private:
   uint64_t pathCuts = 0;
   // The deepest iteration printed per loop (Options::showIterations).
   DenseMap<const Loop *, unsigned> shownIterations;
+  analysis::ThreadGraph threadGraph;
   bool mutexOnly = false;
   bool abstractSynchronization = false;
   std::vector<Term> abstractSyncObjects;

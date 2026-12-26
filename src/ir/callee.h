@@ -1,6 +1,7 @@
 // Stage ir: identifies direct callees independently of the call's function
 // type, and the C library calls' string arguments.
 #pragma once
+#include "ir/sync.h"
 #include "util/assert.h"
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -49,13 +50,8 @@ inline bool isSignalInstaller(llvm::StringRef name) {
 // POSIX synchronization operations that only touch opaque synchronization state
 // and never store a program pointer into observable memory.
 inline bool isPthreadSyncNoPointerStore(llvm::StringRef name) {
-  return llvm::is_contained<llvm::StringRef>(
-      {"pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_trylock",
-       "pthread_mutex_init", "pthread_mutex_destroy", "pthread_cond_wait",
-       "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast",
-       "pthread_cond_init", "pthread_cond_destroy", "pthread_barrier_init",
-       "pthread_barrier_wait", "pthread_barrier_destroy"},
-      name);
+  SyncOp op = syncOp(name);
+  return mutexOp(op) || condLifecycle(op) || condWait(op) || barrierOp(op);
 }
 
 // The calls that report an error: the property's own, __VERIFIER_error and a

@@ -1,5 +1,6 @@
 #include "analysis/thread_invariant.h"
 #include "analysis/andersen.h"
+#include "analysis/thread_graph.h"
 #include "analysis/numerical.h"
 #include "ir/address_integers.h"
 #include "ir/callee.h"
@@ -242,6 +243,7 @@ struct Assertion {
 };
 
 struct Proof {
+  ThreadGraph graph;
   bool race = false, refused = false;
   std::map<GlobalVariable *, std::set<uint64_t>> domains;
   SmallPtrSet<Value *, 16> finite;
@@ -523,6 +525,8 @@ struct Proof {
         (race && llvm::any_of(fn->args(), [](Argument &a) { return a.hasByValAttr(); })))
       return false;
     auto name = fn->getName();
+    auto edge = graph.edge(*call, name);
+    auto op = edge.op;
     // Zero bytes are no C11 mutex or condition: each needs its init call
     // first. In a program with such calls, refuse storage that cannot be told
     // to be a whole initialised global.
@@ -534,7 +538,7 @@ struct Proof {
       };
       if (!valid(sync, name.ends_with("_init")) ||
           (name.contains("wait") &&
-           !valid(dyn_cast<GlobalVariable>(call->getArgOperand(1)), false)))
+           !valid(dyn_cast_or_null<GlobalVariable>(edge.mutex), false)))
         return false;
       if (name.ends_with("_init") && !c.initialized.lookup(sync))
         c.initialized.insert(sync, 1);
@@ -545,28 +549,28 @@ struct Proof {
     // reached only by these calls has no ordinary access to race with, once
     // its initialization precedes every creation.
     if (race && name.starts_with("pthread_cond_")) {
-      auto *cond = call->arg_empty() ? nullptr : dyn_cast<GlobalVariable>(call->getArgOperand(0));
+      auto *cond = dyn_cast_or_null<GlobalVariable>(edge.condition);
       if (!cond || cond->isThreadLocal() || !all_of(cond->users(), [&](User *u) {
             auto *user = dyn_cast<CallInst>(u);
             auto *target = user ? ir::calledFunction(*user) : nullptr;
-            return target && ir::hasLibrarySemantics(*target) && user->getArgOperand(0) == cond &&
-                   count(user->args(), cond) == 1 &&
-                   is_contained<StringRef>({"pthread_cond_init", "pthread_cond_wait",
-                                            "pthread_cond_signal", "pthread_cond_broadcast"},
-                                           target->getName());
+            if (!target || !ir::hasLibrarySemantics(*target)) return false;
+            auto use = graph.edge(*user, target->getName());
+            return use.condition == cond && count(user->args(), cond) == 1 &&
+                   (use.op == ir::SyncOp::CondInit || use.op == ir::SyncOp::CondWait ||
+                    use.op == ir::SyncOp::CondSignal || use.op == ir::SyncOp::CondBroadcast);
           }))
         return false;
-      if (name == "pthread_cond_init")
+      if (op == ir::SyncOp::CondInit)
         return call->arg_size() == 2 && isa<ConstantPointerNull>(call->getArgOperand(1)) &&
                !c.children.size() && advance();
-    } else if (race && name == "pthread_mutex_destroy")
+    } else if (race && op == ir::SyncOp::MutexDestroy)
       return false;
-    if (race && name == "pthread_exit" &&
+    if (race && op == ir::SyncOp::Exit &&
         (call->arg_size() != 1 || !call->getArgOperand(0)->getType()->isPointerTy() ||
          !call->getType()->isVoidTy())) return false;
-    if (race && name.starts_with("pthread_") && name != "pthread_exit" &&
+    if (race && name.starts_with("pthread_") && op != ir::SyncOp::Exit &&
         !call->getType()->isIntegerTy(32)) return false;
-    if (race && (name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") &&
+    if (race && ir::atomicMarker(op) &&
         (!call->arg_empty() || !call->getType()->isVoidTy())) return false;
     // A race proof does not need the assertions to hold: a failing one ends
     // the program, as its body says.
@@ -582,7 +586,7 @@ struct Proof {
     if (library && ir::endsProcess(name))
       return true;
     // The thread ends as if its start function returned.
-    if (library && name == "pthread_exit" && c.atomic != id) {
+    if (library && op == ir::SyncOp::Exit && c.atomic != id) {
       t.pc = nullptr;
       t.stack.clear();
       arrive(c, f);
@@ -599,11 +603,11 @@ struct Proof {
       return false;
     // Another thread runs only once the section ends, and a thread that
     // blocks or ends inside one abandons the proof.
-    bool blocking = name == "pthread_join" || name == "pthread_mutex_lock" ||
-                    name == "pthread_cond_wait";
+    bool blocking = op == ir::SyncOp::Join || op == ir::SyncOp::MutexLock ||
+                    op == ir::SyncOp::CondWait;
     if (c.atomic && blocking)
       return false;
-    if (library && name == "__VERIFIER_atomic_begin" && call->arg_empty()) {
+    if (library && op == ir::SyncOp::AtomicBegin && call->arg_empty()) {
       // Deeper nesting would require revisiting a begin site or calling
       // the same helper repeatedly without unwinding its atomic section.
       if (c.depth >= fn->getNumUses())
@@ -612,16 +616,16 @@ struct Proof {
       ++c.depth;
       return advance();
     }
-    if (library && name == "__VERIFIER_atomic_end" && call->arg_empty()) {
+    if (library && op == ir::SyncOp::AtomicEnd && call->arg_empty()) {
       if (c.atomic != id)
         return false;
       if (!--c.depth)
         c.atomic = 0;
       return advance();
     }
-    if (name == "pthread_create" && call->arg_size() == 4) {
-      auto *a = dyn_cast<AllocaInst>(call->getArgOperand(0));
-      auto *worker = dyn_cast<Function>(call->getArgOperand(2));
+    if (op == ir::SyncOp::Create && edge.defaultSpawn()) {
+      auto *a = dyn_cast<AllocaInst>(edge.handle);
+      auto *worker = dyn_cast<Function>(edge.start);
       if (!a ||
           !a->getAllocatedType()->isIntegerTy(
               i->getModule()->getDataLayout().getPointerSizeInBits()) ||
@@ -629,29 +633,29 @@ struct Proof {
           (race && (!call->getArgOperand(3)->getType()->isPointerTy() ||
                     worker->arg_size() != 1 || !worker->getArg(0)->getType()->isPointerTy() ||
                     !worker->getReturnType()->isPointerTy())) ||
-          !isa<ConstantPointerNull>(call->getArgOperand(1)) || c.children.lookup(call))
+          c.children.lookup(call))
         return false;
       unsigned child = c.threads.size() + 1;
       c.children.insert(call, child);
       put(a, call);
       put(i, nullptr);
       t.pc = i->getNextNode();
-      if (auto passed = get(call->getArgOperand(3));
+      if (auto passed = get(edge.argument);
           passed.range && worker->arg_size() && worker->getArg(0)->getType()->isPointerTy())
         f.set({child, worker->getArg(0)}, passed);
       c.threads.push_back({&worker->getEntryBlock().front(), {}});
       arrive(c, f);
       return true;
     }
-    if (name == "pthread_join" && call->arg_size() == 2) {
-      auto *site = get(call->getArgOperand(0)).handle;
+    if (op == ir::SyncOp::Join && edge.ignoresResult()) {
+      auto *site = get(edge.handle).handle;
       unsigned child = site ? c.children.lookup(site) : 0;
-      if (!child || !isa<ConstantPointerNull>(call->getArgOperand(1)))
+      if (!child)
         return false;
       return c.threads[child - 1].pc || advance();
     }
-    if ((name == "pthread_mutex_init" || name == "pthread_mutex_destroy") &&
-        call->arg_size() == 1u + (name == "pthread_mutex_init")) {
+    if ((op == ir::SyncOp::MutexInit || op == ir::SyncOp::MutexDestroy) &&
+        call->arg_size() == 1u + (op == ir::SyncOp::MutexInit)) {
       auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(0));
       // A free mutex in this interleaving can still be in use by a
       // concurrent child. Like cond_init, require initialization before
@@ -664,16 +668,16 @@ struct Proof {
         return false;
       return advance();
     }
-    if (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock" ||
-        name == "pthread_cond_wait") {
-      bool wait = name == "pthread_cond_wait";
+    if (op == ir::SyncOp::MutexLock || op == ir::SyncOp::MutexUnlock ||
+        op == ir::SyncOp::CondWait) {
+      bool wait = op == ir::SyncOp::CondWait;
       if (call->arg_size() != 1u + wait || (wait && !fn->getMetadata("vereda.linked.model")))
         return false;
-      auto *m = dyn_cast<GlobalVariable>(call->getArgOperand(wait));
+      auto *m = dyn_cast<GlobalVariable>(edge.mutex);
       if (!m || (race && !wholeMutex(*m)) || m->isThreadLocal() || !m->hasInitializer() || !m->getInitializer()->isNullValue() ||
           !m->getValueType()->isAggregateType())
         return false;
-      if (name == "pthread_mutex_unlock" || (wait && !t.waiting)) {
+      if (op == ir::SyncOp::MutexUnlock || (wait && !t.waiting)) {
         if (c.owners.lookup(m) != id)
           return false;
         c.owners.erase(m);
@@ -691,7 +695,7 @@ struct Proof {
       return advance();
     }
     // Spurious wakeups already allow every waiter to resume at any time.
-    if (library && (name == "pthread_cond_signal" || name == "pthread_cond_broadcast"))
+    if (library && (op == ir::SyncOp::CondSignal || op == ir::SyncOp::CondBroadcast))
       return advance();
     if (fn->isDeclaration() || fn->getMetadata("vereda.linked.model") || name.starts_with("__vereda_") ||
         name.starts_with("pthread_") || fn == i->getFunction() || fn->isVarArg() ||

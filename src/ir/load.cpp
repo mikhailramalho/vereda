@@ -9294,15 +9294,16 @@ static Function *pointerStart(Function &f) {
 // before anything looks for threads or locks, so that no later stage needs the
 // C11 names. A name used other than by a direct call keeps its body.
 static Error mapC11Threads(Module &m, StringRef dir) {
-  static constexpr const char *names[] = {
-      "thrd_create", "thrd_join", "thrd_exit", "thrd_detach", "thrd_current", "thrd_equal",
-      "thrd_yield", "thrd_sleep", "mtx_init", "mtx_lock", "mtx_trylock", "mtx_timedlock",
-      "mtx_unlock", "mtx_destroy", "cnd_init", "cnd_wait", "cnd_timedwait", "cnd_signal",
-      "cnd_broadcast", "cnd_destroy", "call_once", "tss_create", "tss_get", "tss_set",
-      "tss_delete"};
-  if (none_of(names, [&](StringRef name) {
-        Function *f = m.getFunction(name);
-        return f && f->isDeclaration() && !f->use_empty();
+  auto adapter = [](StringRef name) {
+    SyncOp op = syncOp(name);
+    return op == SyncOp::C11Mutex || op == SyncOp::C11Cond ||
+           is_contained<StringRef>({"thrd_create", "thrd_join", "thrd_exit", "thrd_detach",
+                                    "thrd_current", "thrd_equal", "thrd_yield", "thrd_sleep",
+                                    "call_once", "tss_create", "tss_get", "tss_set", "tss_delete"},
+                                   name);
+  };
+  if (none_of(m, [&](const Function &f) {
+        return f.isDeclaration() && !f.use_empty() && adapter(f.getName());
       }))
     return Error::success();
   SmallString<128> path(dir);
@@ -9322,7 +9323,7 @@ static Error mapC11Threads(Module &m, StringRef dir) {
     if (f.isDeclaration())
       continue;
     Function *used = m.getFunction(f.getName());
-    if (is_contained(names, f.getName()) && used && used->isDeclaration() &&
+    if (used && used->isDeclaration() && adapter(f.getName()) &&
         used->getFunctionType() == f.getFunctionType())
       mapped.push_back(used->getName());
     else
@@ -9337,7 +9338,8 @@ static Error mapC11Threads(Module &m, StringRef dir) {
   if (Linker::linkModules(m, std::move(models), Linker::Flags::LinkOnlyNeeded))
     return createStringError(inconvertibleErrorCode(), "cannot link " + path);
   for (StringRef name : mapped) {
-    if (name.starts_with("mtx_") || name.starts_with("cnd_"))
+    SyncOp op = syncOp(name);
+    if (op == SyncOp::C11Mutex || op == SyncOp::C11Cond)
       m.getOrInsertNamedMetadata("vereda.c11.sync");
     Function *f = m.getFunction(name);
     f->setLinkage(GlobalValue::InternalLinkage);
@@ -9708,23 +9710,7 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
         if (atomic || assembly ||
             name.starts_with("llvm.mem") ||
             (callee && hasLibrarySemantics(*callee) && name.starts_with("pthread_") &&
-             !is_contained<StringRef>({"pthread_create", "pthread_join", "pthread_detach", "pthread_exit",
-                                      "pthread_self", "pthread_attr_init", "pthread_attr_destroy",
-                                      "pthread_attr_setdetachstate", "pthread_attr_setscope",
-                                      "pthread_attr_setinheritsched", "pthread_attr_getstacksize",
-                                      "pthread_attr_setstacksize",
-                                      "pthread_key_create", "pthread_key_delete",
-                                      "pthread_getspecific", "pthread_setspecific",
-                                      "pthread_mutexattr_init", "pthread_mutexattr_settype", "pthread_mutexattr_gettype",
-                                      "pthread_mutexattr_destroy", "pthread_mutex_init", "pthread_mutex_lock",
-                                      "pthread_mutex_unlock", "pthread_mutex_trylock",
-                                      "pthread_mutex_destroy", "pthread_cond_init",
-                                      "pthread_cond_wait", "pthread_cond_timedwait",
-                                      "pthread_cond_signal", "pthread_cond_broadcast", "pthread_cond_destroy",
-                                      "pthread_barrier_init", "pthread_barrier_wait",
-                                      "pthread_barrier_destroy", "pthread_once",
-                                      "pthread_rwlock_rdlock", "pthread_rwlock_wrlock",
-                                      "pthread_rwlock_unlock"}, name)) ||
+             !pthreadOp(syncOp(name))) ||
             (callee && hasLibrarySemantics(*callee) &&
              is_contained<StringRef>({"realloc", "alloca",
                                      "__VERIFIER_nondet_memory"}, name)))
