@@ -23,6 +23,7 @@
 #include "walker/ranking.h"
 #include "walker/walker.h"
 #include "witness/counterexample.h"
+#include "witness/replay.h"
 #include "witness/witness.h"
 #include "vereda-version.h"
 
@@ -2588,20 +2589,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       }
     };
     if (scalarBarrier && !witnessWritten) {
-      // Stop at the first possible target, even inside a symbolic range.
-      for (const auto &step : trace) {
-        if (step.kind == vereda::walker::Step::Check && step.check == idx)
-          break;
-        if (step.kind != vereda::walker::Step::ScalarSummary)
-          continue;
-        // Match violationWitness, which also refuses an unknown guard.
-        if (auto *entered = model.value(step.guard); entered && entered->isZero())
-          continue;
+      auto replay = vereda::witness::replayTrace(model, trace, checks, idx,
+                                                  {vereda::witness::ReplayVisitor::ScalarBarrier});
+      if (replay.barrier) {
         // The model does not outlive this call, so keep the trace as text.
         std::string text;
         raw_string_ostream os(text);
         vereda::witness::printCounterexample(model, trace, checks, idx, os, showLibraryStates);
-        auto refuse = [text = std::move(text), at = trace.loc(step).display()] {
+        auto refuse = [text = std::move(text), at = trace.loc(*replay.barrier).display()] {
           outs() << text;
           errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
                     "scalar loop summary at " << at << "\n";
@@ -3161,14 +3156,15 @@ static int run(int argc, char **argv) {
     errs() << argv[0] << ": " << toString(module.takeError()) << "\n";
     return ErrorExit;
   }
-  // A closed NORMAL-mutex ownership certificate permits an exact scalar
-  // proof copy. This preserves the sequential simplifications available
-  // before mutex modeling, without assuming that a lock can always return.
-  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All) &&
+  // A closed ownership and lifetime proof permits an exact sequential
+  // projection. Keep mutex admission unchanged for memory properties.
+  bool conditionsOnly = property == Property::ValidMemSafety;
+  if (!deadlockCheck && (property == Property::UnreachCall || property == Property::All ||
+                         conditionsOnly) &&
       !vereda::ir::needsThreadModel(**module) && vereda::ir::needsMutexLedger(**module)) {
     auto proof = CloneModule(**module);
     if (auto *f = proof->getFunction(entry);
-        f && vereda::ir::eraseTotalSynchronization(*f))
+        f && vereda::ir::eraseTotalSynchronization(*f, conditionsOnly))
       *module = std::move(proof);
   }
   const bool threadedInput = vereda::ir::needsThreadModel(**module);

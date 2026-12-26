@@ -684,152 +684,168 @@ bool storedProvenance(const Value *root, const Function *owner, const Callers &c
   return false;
 }
 
-struct Writes {
+// The library calls that return a fresh heap object.
+static bool allocator(const Function &f) {
+  return ir::hasLibrarySemantics(f) &&
+         (ir::returnsFreshBlock(ir::libraryName(f)) ||
+          is_contained<StringRef>({"realloc", "strdup", "strndup"}, ir::libraryName(f)));
+}
+
+// The snapshot, the arbitrary header and the bounded transition must
+// visit the same code. Record every incoming edge, including calls to a
+// body already scanned. Resolve formals only once the closure is complete.
+template <class Visit>
+void scanStep(const Loop &loop, Callers &callers, Visit visit) {
+  SmallVector<const Function *, 8> pending;
+  bool inCallee = false;
+  auto scan = [&](const Instruction &i) {
+    auto *c = dyn_cast<CallBase>(&i);
+    const Function *f = c ? ir::calledFunction(*c) : nullptr;
+    if (f && !f->isDeclaration()) {
+      auto &sites = callers[f];
+      if (sites.empty())
+        pending.push_back(f);
+      sites.push_back(c);
+    }
+    visit(i, f, inCallee);
+  };
+  for (const BasicBlock *block : loop.blocks())
+    for (const Instruction &i : *block)
+      scan(i);
+  inCallee = true;
+  while (!pending.empty())
+    for (const Instruction &i : instructions(pending.pop_back_val()))
+      scan(i);
+}
+
+// Share destination discovery. A header may widen an unknown write to
+// all memory. A bounded certificate instead has to refuse it. Keep the
+// original store for range, provenance and direct-store proofs.
+template <class Effects>
+void scanWrites(const Loop &loop, Effects &effects) {
+  scanStep(loop, effects.callers, [&](const Instruction &i, const Function *f, bool inCallee) {
+    if (auto *a = dyn_cast<AllocaInst>(&i))
+      effects.local(a, inCallee);
+    else if (auto *s = dyn_cast<StoreInst>(&i))
+      effects.store(s, inCallee);
+    else if (auto *r = dyn_cast<AtomicRMWInst>(&i))
+      effects.target(r->getPointerOperand(), inCallee);
+    else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i))
+      effects.target(x->getPointerOperand(), inCallee);
+    else if (auto *c = dyn_cast<CallBase>(&i)) {
+      if (f)
+        effects.audit(*c, *f);
+      if (auto *m = dyn_cast<AnyMemIntrinsic>(c))
+        effects.target(m->getRawDest(), inCallee);
+      else
+        effects.call(*c, f, inCallee);
+    } else if (i.mayWriteToMemory())
+      effects.unknown(i);
+  });
+}
+
+struct TransitionEffects {
   SlotMerges merges;
   const Loop &l;
   LoopWrites result;
   std::string extendedError;
   SmallVector<const AllocaInst *, 4> calleeLocals;
-  DenseMap<const Function *, SmallVector<const Function *, 4>> calls;
-  SmallVector<const CallBase *, 8> callSites;
+  Callers callers;
   SmallSetVector<const Argument *, 4> formals;
   SmallSetVector<const Value *, 4> foreignRoots;
-  SmallPtrSet<const Function *, 8> walked;
-  SmallVector<const Function *, 8> pending;
 
-  explicit Writes(const Loop &loop) : l(loop) {}
+  explicit TransitionEffects(const Loop &loop) : l(loop) {}
 
   void rejectExtended(std::string error) {
     if (extendedError.empty())
       extendedError = std::move(error);
   }
 
-  void instruction(const Instruction &inst, bool inCallee = false) {
-    if (auto *a = dyn_cast<AllocaInst>(&inst)) {
-      result.directStoresOnly = false;
-      if (!inCallee || !a->isStaticAlloca())
-        rejectExtended("a loop transition with an allocation in its body");
-      else
-        calleeLocals.push_back(a);
-    }
-    SmallVector<const Value *, 2> targets;
-    if (auto *s = dyn_cast<StoreInst>(&inst)) {
-      result.directStoresOnly &= !inCallee;
-      result.stores.push_back(s);
-      targets.push_back(s->getPointerOperand());
-    }
-    else if (auto *a = dyn_cast<AtomicRMWInst>(&inst)) {
-      result.directStoresOnly = false;
-      targets.push_back(a->getPointerOperand());
-    }
-    else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&inst)) {
-      result.directStoresOnly = false;
-      targets.push_back(x->getPointerOperand());
-    }
-    else if (auto *c = dyn_cast<CallBase>(&inst))
-      call(*c, targets);
-    // LLVM calls volatile loads side effects, but the walker only reads
-    // memory for them. The puts and fputs models use one to check s.
-    else if (isa<LoadInst>(inst) && !cast<LoadInst>(inst).isAtomic())
+  void local(const AllocaInst *a, bool inCallee) {
+    result.directStoresOnly = false;
+    if (!inCallee || !a->isStaticAlloca())
+      rejectExtended("a loop transition with an allocation in its body");
+    else
+      calleeLocals.push_back(a);
+  }
+
+  void store(const StoreInst *s, bool inCallee) {
+    result.directStoresOnly &= !inCallee;
+    result.stores.push_back(s);
+    destination(s->getPointerOperand(), inCallee);
+  }
+
+  void target(const Value *p, bool inCallee) {
+    result.directStoresOnly = false;
+    destination(p, inCallee);
+  }
+
+  void unknown(const Instruction &i) {
+    // LLVM counts volatile loads as side effects. Only the atomic
+    // case can require more than an ordinary read in the transition.
+    if (auto *load = dyn_cast<LoadInst>(&i); load && !load->isAtomic())
       return;
-    else if (inst.mayWriteToMemory())
-      throw Unsupported("a loop transition over " + std::string(inst.getOpcodeName()));
-    for (const Value *p : targets) {
-      SmallVector<const Value *, 4> under;
-      getUnderlyingObjects(p, under);
-      for (const Value *o : under) {
-        auto *a = dyn_cast<AllocaInst>(o);
-        // Unlike an arbitrary inttoptr, this address provably stays in the
-        // callee's local range. The call audit separately proves no escape.
-        if (!a && inCallee)
-          a = frameLocalAddress(o);
-        if (isa<GlobalVariable>(o) || (a && a->getFunction() == l.getHeader()->getParent() &&
-                                     !l.contains(a)))
-          result.objects.insert(o);
-        else if (!a) {
-          // A pointer loaded from a global slot names the same slot in
-          // every frame. The walker reads it at the loop's start and
-          // refuses unless the havoc plan leaves the slot unwritten. Direct
-          // stores and callee stores use the same pointer-root policy.
-          if (auto *load = dyn_cast<LoadInst>(o);
-              load && isa<GlobalVariable>(load->getPointerOperand())) {
-            result.pointerRoots.insert(o);
-            continue;
-          }
-          // Enumerate the source addresses, never assume the initial
-          // targets. The walker reads the slots from this frame and
-          // checks each of them against the complete havoc plan.
-          if (auto *load = dyn_cast<LoadInst>(o);
-              load && !inCallee && l.contains(load) &&
-              isa<Instruction>(load->getPointerOperand()) &&
-              l.contains(cast<Instruction>(load->getPointerOperand()))) {
-            auto slots = globalPointerSlots(merges, *load);
-            if (!slots.empty()) {
-              for (auto [object, offset] : slots)
-                result.pointerSlots.push_back({object, offset, load});
-              continue;
-            }
-          }
-          if (inCallee) {
-            if (auto *arg = dyn_cast<Argument>(o)) {
-              result.usesMappedRoots = true;
-              formals.insert(arg);
-              continue;
-            }
-            // A pointer loaded from a global slot names the same slot in
-            // every frame. The walker reads it at the loop's start and
-            // refuses unless the havoc plan leaves the slot unwritten, as for
-            // such a load in the loop's own body.
-            if (auto *load = dyn_cast<LoadInst>(o);
-                load && isa<GlobalVariable>(load->getPointerOperand())) {
-              result.pointerRoots.insert(o);
-              continue;
-            }
-            result.usesMappedRoots = true;
-            foreignRoots.insert(o);
-            continue;
-          }
+    throw Unsupported("a loop transition over " + std::string(i.getOpcodeName()));
+  }
+
+  void destination(const Value *p, bool inCallee) {
+    SmallVector<const Value *, 4> under;
+    getUnderlyingObjects(p, under);
+    for (const Value *o : under) {
+      auto *a = dyn_cast<AllocaInst>(o);
+      // Unlike an arbitrary inttoptr, this address provably stays in the
+      // callee's local range. The call audit separately proves no escape.
+      if (!a && inCallee)
+        a = frameLocalAddress(o);
+      if (isa<GlobalVariable>(o) || (a && a->getFunction() == l.getHeader()->getParent() &&
+                                   !l.contains(a)))
+        result.objects.insert(o);
+      else if (!a) {
+        // A pointer loaded from a global slot names the same slot in
+        // every frame. The walker reads it at the loop's start and
+        // refuses unless the havoc plan leaves the slot unwritten. Direct
+        // stores and callee stores use the same pointer-root policy.
+        if (auto *load = dyn_cast<LoadInst>(o);
+            load && isa<GlobalVariable>(load->getPointerOperand())) {
           result.pointerRoots.insert(o);
+          continue;
         }
+        // Enumerate the source addresses, never assume the initial
+        // targets. The walker reads the slots from this frame and
+        // checks each of them against the complete havoc plan.
+        if (auto *load = dyn_cast<LoadInst>(o);
+            load && !inCallee && l.contains(load) &&
+            isa<Instruction>(load->getPointerOperand()) &&
+            l.contains(cast<Instruction>(load->getPointerOperand()))) {
+          auto slots = globalPointerSlots(merges, *load);
+          if (!slots.empty()) {
+            for (auto [object, offset] : slots)
+              result.pointerSlots.push_back({object, offset, load});
+            continue;
+          }
+        }
+        if (inCallee) {
+          if (auto *arg = dyn_cast<Argument>(o)) {
+            result.usesMappedRoots = true;
+            formals.insert(arg);
+            continue;
+          }
+          result.usesMappedRoots = true;
+          foreignRoots.insert(o);
+          continue;
+        }
+        result.pointerRoots.insert(o);
       }
     }
   }
 
-  void call(const CallBase &c, SmallVectorImpl<const Value *> &targets) {
-    if (c.isInlineAsm()) {
-      auto memory = ir::asmMemory(c);
-      if (!memory)
-        throw Unsupported("a loop transition over jumping inline assembly");
-      if (!memory->mayWrite())
-        return;
-      if (memory->clobber) {
-        targets.clear();
-        unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
-        for (const Value *a : c.args()) {
-          if (a->getType()->isPointerTy())
-            targets.push_back(a);
-          else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
-                   a->getType()->getIntegerBitWidth() >= width)
-            throw Unsupported("a loop transition over inline assembly with an integer address");
-        }
-        for (auto *g : ir::asmMutableGlobals(c))
-          targets.push_back(g);
-      } else {
-        targets.append(memory->outputs.begin(), memory->outputs.end());
-      }
-      result.asmEffects = true;
-      result.directStoresOnly = false;
-      return;
-    }
-    auto *f = ir::calledFunction(c);
-    if (!f)
-      throw Unsupported("a loop transition over an indirect call");
+  void audit(const CallBase &c, const Function &f) {
     if (!isa<CallInst>(c) || c.hasOperandBundles() ||
-        (c.getFunctionType() != f->getFunctionType() && !f->isDeclaration()))
+        (c.getFunctionType() != f.getFunctionType() && !f.isDeclaration()))
       rejectExtended("a loop transition over an indirect or exceptional call");
-    StringRef name = f->getName();
+    StringRef name = f.getName();
     // A marker on a callee's static local changes the life of that local
-    // only; scan() demands the capture proof of every such local.
+    // only; the transition demands the capture proof of every such local.
     if (isa<LifetimeIntrinsic>(c))
       if (auto *a = dyn_cast<AllocaInst>(c.getArgOperand(0));
           a && a->isStaticAlloca() && a->getFunction() != l.getHeader()->getParent())
@@ -842,14 +858,41 @@ struct Writes {
       if (c.paramHasAttr(i, Attribute::ByVal) || c.paramHasAttr(i, Attribute::InAlloca) ||
           c.paramHasAttr(i, Attribute::Preallocated))
         rejectExtended("a loop transition with an implicit argument allocation");
-    if (!f->isDeclaration()) {
+  }
+
+  void call(const CallBase &c, const Function *f, bool inCallee) {
+    if (c.isInlineAsm()) {
+      auto memory = ir::asmMemory(c);
+      if (!memory)
+        throw Unsupported("a loop transition over unsupported inline assembly");
+      if (!memory->mayWrite())
+        return;
+      if (memory->clobber) {
+        unsigned width = c.getModule()->getDataLayout().getPointerSizeInBits();
+        for (const Value *a : c.args()) {
+          if (a->getType()->isPointerTy())
+            destination(a, inCallee);
+          else if (a->getType()->isIntegerTy() && !isa<ConstantInt>(a) &&
+                   a->getType()->getIntegerBitWidth() >= width)
+            throw Unsupported("a loop transition over inline assembly with an integer address");
+        }
+        for (auto *g : ir::asmMutableGlobals(c))
+          destination(g, inCallee);
+      } else {
+        for (const Value *output : memory->outputs)
+          destination(output, inCallee);
+      }
+      result.asmEffects = true;
       result.directStoresOnly = false;
-      calls[c.getFunction()].push_back(f);
-      callSites.push_back(&c);
-      if (walked.insert(f).second)
-        pending.push_back(f);
       return;
     }
+    if (!f)
+      throw Unsupported("a loop transition over an indirect call");
+    if (!f->isDeclaration()) {
+      result.directStoresOnly = false;
+      return;
+    }
+    StringRef name = f->getName();
     if (writesNothing(name, c.arg_size())) {
       if (name == "malloc" || name == "calloc" || name == "free" ||
           name == "__vereda_uninitialised" || name == "__vereda_library_held" ||
@@ -871,7 +914,7 @@ struct Writes {
               isa<ConstantDataSequential>(g->getInitializer()))
             continue;
           // Even a readonly argument may contain pointers the call follows.
-          targets.push_back(arg.get());
+          destination(arg.get(), inCallee);
         }
       return;
     }
@@ -880,9 +923,9 @@ struct Writes {
         rejectExtended("a loop transition over a call to " + name.str());
       return;
     }
-    if (isa<AnyMemIntrinsic>(c) || name == "memset" || name == "memcpy" || name == "memmove" ||
+    if (name == "memset" || name == "memcpy" || name == "memmove" ||
         name == "__VERIFIER_nondet_memory") {
-      targets.push_back(c.getArgOperand(0));
+      destination(c.getArgOperand(0), inCallee);
       return;
     }
     if (!f->isIntrinsic())
@@ -890,16 +933,13 @@ struct Writes {
     rejectExtended("a loop transition over a call to " + name.str());
     for (unsigned i = 0; i < c.arg_size(); ++i)
       if (c.getArgOperand(i)->getType()->isPointerTy() && !c.onlyReadsMemory(i))
-        targets.push_back(c.getArgOperand(i));
+        destination(c.getArgOperand(i), inCallee);
   }
 
   // Lift formal destinations to the complete union of call-site actuals.
   // Only the loop's frame may supply SSA bindings to the walker. Acyclic
   // call graphs permit memoizing each formal without enumerating paths.
   void mapFormals() {
-    DenseMap<const Function *, SmallVector<const CallBase *, 4>> callers;
-    for (const CallBase *c : callSites)
-      callers[ir::calledFunction(*c)].push_back(c);
     const Function *owner = l.getHeader()->getParent();
     using Roots = SmallSetVector<const Value *, 4>;
     DenseMap<const Argument *, Roots> mapped;
@@ -1066,13 +1106,15 @@ struct Writes {
       } else if (auto *a = dyn_cast<Argument>(v)) {
         if (a->getParent() == l.getHeader()->getParent())
           refuse();
-        for (const CallBase *call : callSites)
-          if (ir::calledFunction(*call) == a->getParent()) {
-            const Value *actual = ir::calledArgument(*call, *a);
-            if (!actual)
-              refuse();
-            out.append(resolve(actual));
-          }
+        auto sites = callers.find(a->getParent());
+        if (sites == callers.end())
+          refuse();
+        for (const CallBase *call : sites->second) {
+          const Value *actual = ir::calledArgument(*call, *a);
+          if (!actual)
+            refuse();
+          out.append(resolve(actual));
+        }
         if (out.empty())
           refuse();
       } else if (auto *g = dyn_cast<GEPOperator>(v)) {
@@ -1098,7 +1140,10 @@ struct Writes {
         if (load->getFunction() == l.getHeader()->getParent() && !l.contains(load))
           refuse();
         if (load->getFunction() != l.getHeader()->getParent()) {
-          auto fields = globalPointerSlots(merges, *load, callSites);
+          auto sites = callers.find(load->getFunction());
+          if (sites == callers.end())
+            refuse();
+          auto fields = globalPointerSlots(merges, *load, sites->second);
           if (!fields.empty()) {
             for (auto [object, offset] : fields)
               slots[load].push_back({object, offset, load});
@@ -1209,43 +1254,40 @@ struct Writes {
     }
   }
 
+  // Reversing the call graph preserves its cycles. Reuse the index
+  // built for formal resolution instead of building a second graph.
   void rejectRecursion() {
     DenseMap<const Function *, unsigned> colour;
-    for (const auto &entry : calls) {
+    for (const auto &entry : callers) {
       if (colour.lookup(entry.first))
         continue;
       SmallVector<std::pair<const Function *, size_t>, 8> work{{entry.first, 0}};
       colour[entry.first] = 1;
       while (!work.empty()) {
         auto &[f, next] = work.back();
-        auto found = calls.find(f);
-        if (found == calls.end() || next == found->second.size()) {
+        auto found = callers.find(f);
+        if (found == callers.end() || next == found->second.size()) {
           colour[f] = 2;
           work.pop_back();
           continue;
         }
-        const Function *callee = found->second[next++];
-        if (colour.lookup(callee) == 1)
+        const Function *caller = found->second[next++]->getFunction();
+        if (colour.lookup(caller) == 1)
           throw Unsupported("a loop transition through recursive calls");
-        if (!colour.lookup(callee)) {
-          colour[callee] = 1;
-          work.push_back({callee, 0});
+        if (!colour.lookup(caller)) {
+          colour[caller] = 1;
+          work.push_back({caller, 0});
         }
       }
     }
   }
 };
 
-LoopWrites scan(const Loop &l) {
-  Writes w(l);
-  for (const BasicBlock *bb : l.blocks())
-    for (const Instruction &inst : *bb)
-      w.instruction(inst);
-  while (!w.pending.empty()) {
-    const Function *f = w.pending.pop_back_val();
-    for (const Instruction &inst : instructions(*f))
-      w.instruction(inst, true);
-  }
+} // namespace
+
+LoopWrites loopWrites(const Loop &l) {
+  TransitionEffects w(l);
+  scanWrites(l, w);
   if (w.result.asmEffects || w.result.externalEffects || w.result.usesMappedRoots ||
       !w.result.pointerRoots.empty() || !w.result.pointerSlots.empty()) {
     if (!w.extendedError.empty())
@@ -1265,51 +1307,10 @@ LoopWrites scan(const Loop &l) {
   return std::move(w.result);
 }
 
-} // namespace
-
-LoopWrites loopWrites(const Loop &l) {
-  return scan(l);
-}
-
-// The library calls that return a fresh heap object.
-static bool allocator(const Function &f) {
-  return ir::hasLibrarySemantics(f) &&
-         (ir::returnsFreshBlock(ir::libraryName(f)) ||
-          is_contained<StringRef>({"realloc", "strdup", "strndup"}, ir::libraryName(f)));
-}
-
-// Keep the closure of a step identical for havoc and exact snapshots.
-// Collect every call site even when a function body was already visited.
-template <class Visit>
-static void scanHeader(const Loop &loop, Callers &callers, Visit visit) {
-  SmallVector<const Function *, 8> pending;
-  auto scan = [&](const Instruction &i) {
-    if (auto *c = dyn_cast<CallBase>(&i))
-      if (auto *f = ir::calledFunction(*c); f && !f->isDeclaration()) {
-        // Visit the public allocation call as well as its model body:
-        // PointsTo names the call, not the malloc inside the model.
-        if (allocator(*f))
-          visit(i);
-        auto &sites = callers[f];
-        if (sites.empty())
-          pending.push_back(f);
-        sites.push_back(c);
-        return;
-      }
-    visit(i);
-  };
-  for (const BasicBlock *block : loop.blocks())
-    for (const Instruction &i : *block)
-      scan(i);
-  while (!pending.empty())
-    for (const Instruction &i : instructions(pending.pop_back_val()))
-      scan(i);
-}
-
 SmallVector<const Instruction *, 8> headerAccesses(const Loop &loop) {
   SmallVector<const Instruction *, 8> accesses;
   Callers callers;
-  scanHeader(loop, callers, [&](const Instruction &i) {
+  scanStep(loop, callers, [&](const Instruction &i, const Function *, bool) {
     if (isa<LoadInst, StoreInst>(i))
       accesses.push_back(&i);
   });
@@ -1365,101 +1366,126 @@ HeaderWrites headerWrites(const Loop &loop) {
   return headerWritesWithPointsTo(loop, nullptr);
 }
 
-HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt,
-                                      ModuleAnalyses *shared) {
+namespace {
+struct HeaderEffects {
+  HeaderEffects(const Loop &loop, ModuleAnalyses *shared)
+      : owner(loop.getHeader()->getParent()), shared(shared) {}
+  HeaderWrites resolve(const Loop &loop, const PointsTo *pt);
+
+  const Function *owner;
+  ModuleAnalyses *shared;
   HeaderWrites writes;
-  const Function *owner = loop.getHeader()->getParent();
   SmallVector<const Value *, 8> roots;
   Callers callers;
   SmallVector<const StoreInst *, 8> stores;
   SmallSetVector<const Value *, 4> arguments;
-  auto scan = [&](const Instruction &i) {
-    if (auto *a = dyn_cast<AllocaInst>(&i)) {
-      if (a->getFunction() != owner && !framePrivateLocal(a, shared))
-        writes.stackSites.insert(a);
-    } else if (auto *s = dyn_cast<StoreInst>(&i)) {
-      if (selfByteCopy(*s))
-        return;
-      stores.push_back(s);
-      // Scalar stores still need a provenance proof after collecting all
-      // callers. A float bitcast from pointer bits can carry an edge too.
-      Type *type = s->getValueOperand()->getType();
-      writes.addsEdges |=
-          !type->isIntegerTy() && !type->isFloatingPointTy() && !type->isPointerTy();
-    } else if (auto *r = dyn_cast<AtomicRMWInst>(&i)) {
-      roots.push_back(r->getPointerOperand());
-      writes.addsEdges = true;
-    } else if (auto *x = dyn_cast<AtomicCmpXchgInst>(&i)) {
-      roots.push_back(x->getPointerOperand());
-      writes.addsEdges = true;
-    } else if (auto *m = dyn_cast<AnyMemIntrinsic>(&i)) {
-      roots.push_back(m->getRawDest());
-      writes.addsEdges = true;
-    } else if (auto *c = dyn_cast<CallBase>(&i)) {
-      if (c->isInlineAsm()) {
-        if (!ir::registerOnlyAsm(*c))
-          writes.changesLocale = writes.external = writes.unknown = true;
-        return;
-      }
-      const Function *f = ir::calledFunction(*c);
-      if (!f)
-        throw Unsupported("an unresolved induction callee");
-      StringRef n = f->getName();
-      auto pointer = [&](unsigned a) {
-        return a < c->arg_size() && c->getArgOperand(a)->getType()->isPointerTy();
-      };
-      if (allocator(*f)) {
-        n = ir::libraryName(*f);
-        unsigned args = is_contained<StringRef>({"malloc", "strdup", "valloc"}, n) ? 1 : 2;
-        if (!c->getType()->isPointerTy() || c->arg_size() != args ||
-            (n == "realloc" && !pointer(0)))
-          throw Unsupported("malformed allocation call in induction");
-        writes.sites.insert(c);
-        // Usually the linked realloc body provides malloc, memcpy and
-        // free directly. Cover an unexpanded declaration as well.
-        if (n == "realloc" && f->isDeclaration()) {
-          writes.releaseSites.insert(c);
-          writes.unknown = true;
-        }
-      } else if (n == "free") {
-        if (c->arg_size() != 1 || !pointer(0))
-          throw Unsupported("malformed free call in induction");
-        writes.releaseSites.insert(c);
-      } else if (n == "__VERIFIER_nondet_memory" || n == "__vereda_input_memory" ||
-                 n == "__vereda_havoc" || n == "memcpy" || n == "memset" || n == "memmove") {
-        writes.addsEdges = true;
-        if (!pointer(0) || c->arg_size() < (n.starts_with("mem") ? 3u : 1u))
-          writes.unknown = true;
-        else
-          roots.push_back(c->getArgOperand(0));
-      } else if (!writesNothing(n, c->arg_size()) && n != "llvm.trap" &&
-                 !(f->isIntrinsic() && c->onlyReadsMemory())) {
-        // Bodyless model effects, such as formatted conversion stores,
-        // need not be covered by the generic readonly call handling.
-        writes.external = true;
-        writes.changesLocale |=
-            !f->isIntrinsic() && !c->hasFnAttr("vereda.preserves_locale");
-        // The fallback for a lowered indirect call uses exactly the
-        // ordinary argument, external storage and errno effects. A
-        // library model may also write through implicit arguments.
-        StringRef suffix = n;
-        bool fallback = suffix.consume_front("__vereda_unknown_target") &&
-                        (suffix.empty() || (suffix.consume_front(".") && !suffix.empty() &&
-                                            suffix.find_first_not_of("0123456789") == StringRef::npos));
-        if (auto *roots = c->getMetadata("vereda.write.roots")) {
-          for (const MDOperand &root : roots->operands())
-            arguments.insert(cast<ValueAsMetadata>(root.get())->getValue());
-        } else if (!fallback)
-          writes.implicitWrites = true;
-        for (unsigned a = 0; a < c->arg_size(); ++a)
-          if (pointer(a))
-            arguments.insert(c->getArgOperand(a));
-      }
-    } else if (!isa<LoadInst>(i) && i.mayWriteToMemory())
-      writes.unknown = true;
-  };
-  scanHeader(loop, callers, scan);
 
+  void local(const AllocaInst *a, bool) {
+    if (a->getFunction() != owner && !framePrivateLocal(a, shared))
+      writes.stackSites.insert(a);
+  }
+
+  void store(const StoreInst *s, bool) {
+    if (selfByteCopy(*s))
+      return;
+    stores.push_back(s);
+    // Scalar stores still need a provenance proof after collecting all
+    // callers. A float bitcast from pointer bits can carry an edge too.
+    Type *type = s->getValueOperand()->getType();
+    writes.addsEdges |=
+        !type->isIntegerTy() && !type->isFloatingPointTy() && !type->isPointerTy();
+  }
+
+  void target(const Value *p, bool) {
+    roots.push_back(p);
+    writes.addsEdges = true;
+  }
+
+  void unknown(const Instruction &i) {
+    if (!isa<LoadInst>(i))
+      writes.unknown = true;
+  }
+
+  void audit(const CallBase &, const Function &) {}
+
+  void call(const CallBase &call, const Function *f, bool) {
+    const CallBase *c = &call;
+    if (c->isInlineAsm()) {
+      if (!ir::registerOnlyAsm(*c))
+        writes.changesLocale = writes.external = writes.unknown = true;
+      return;
+    }
+
+    if (!f)
+      throw Unsupported("an unresolved induction callee");
+    // PointsTo names a public allocation call, not the malloc
+    // inside its linked implementation. Account for both.
+    bool allocates = allocator(*f);
+    if (!f->isDeclaration() && !allocates)
+      return;
+    StringRef n = f->getName();
+    auto pointer = [&](unsigned a) {
+      return a < c->arg_size() && c->getArgOperand(a)->getType()->isPointerTy();
+    };
+    if (allocates) {
+      n = ir::libraryName(*f);
+      unsigned args = is_contained<StringRef>({"malloc", "strdup", "valloc"}, n) ? 1 : 2;
+      if (!c->getType()->isPointerTy() || c->arg_size() != args ||
+          (n == "realloc" && !pointer(0)))
+        throw Unsupported("malformed allocation call in induction");
+      writes.sites.insert(c);
+      // Usually the linked realloc body provides malloc, memcpy and
+      // free directly. Cover an unexpanded declaration as well.
+      if (n == "realloc" && f->isDeclaration()) {
+        writes.releaseSites.insert(c);
+        writes.unknown = true;
+      }
+    } else if (n == "free") {
+      if (c->arg_size() != 1 || !pointer(0))
+        throw Unsupported("malformed free call in induction");
+      writes.releaseSites.insert(c);
+    } else if (n == "__VERIFIER_nondet_memory" || n == "__vereda_input_memory" ||
+               n == "__vereda_havoc" || n == "memcpy" || n == "memset" || n == "memmove") {
+      writes.addsEdges = true;
+      if (!pointer(0) || c->arg_size() < (n.starts_with("mem") ? 3u : 1u))
+        writes.unknown = true;
+      else
+        roots.push_back(c->getArgOperand(0));
+    } else if (!writesNothing(n, c->arg_size()) && n != "llvm.trap" &&
+               !(f->isIntrinsic() && c->onlyReadsMemory())) {
+      // Bodyless model effects, such as formatted conversion stores,
+      // need not be covered by the generic readonly call handling.
+      writes.external = true;
+      writes.changesLocale |=
+          !f->isIntrinsic() && !c->hasFnAttr("vereda.preserves_locale");
+      // The fallback for a lowered indirect call uses exactly the
+      // ordinary argument, external storage and errno effects. A
+      // library model may also write through implicit arguments.
+      StringRef suffix = n;
+      bool fallback = suffix.consume_front("__vereda_unknown_target") &&
+                      (suffix.empty() || (suffix.consume_front(".") && !suffix.empty() &&
+                                          suffix.find_first_not_of("0123456789") == StringRef::npos));
+      if (auto *roots = c->getMetadata("vereda.write.roots")) {
+        for (const MDOperand &root : roots->operands())
+          arguments.insert(cast<ValueAsMetadata>(root.get())->getValue());
+      } else if (!fallback)
+        writes.implicitWrites = true;
+      for (unsigned a = 0; a < c->arg_size(); ++a)
+        if (pointer(a))
+          arguments.insert(c->getArgOperand(a));
+    }
+  }
+};
+} // namespace
+
+HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt,
+                                      ModuleAnalyses *shared) {
+  HeaderEffects effects(loop, shared);
+  scanWrites(loop, effects);
+  return effects.resolve(loop, pt);
+}
+
+HeaderWrites HeaderEffects::resolve(const Loop &loop, const PointsTo *pt) {
   // Resolve both reads and writes through every call site. A second
   // offset for the same formal may be a recursive shift. In that case
   // fall back to whole objects instead of choosing one address.
@@ -1783,7 +1809,7 @@ HeaderWrites headerWritesWithPointsTo(const Loop &loop, const PointsTo *pt,
     else
       writes.unknown = !resolveWithPointsTo(v);
   }
-  return writes;
+  return std::move(writes);
 }
 
 } // namespace vereda::analysis

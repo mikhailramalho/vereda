@@ -2,6 +2,7 @@
 // foreign frame's SSA bindings; newly mapped known roots retain strictness.
 #undef NDEBUG
 #include "analysis/writes.h"
+#include "analysis/andersen.h"
 #include "util/unsupported.h"
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Constants.h>
@@ -68,6 +69,50 @@ define void @step(ptr captures(none) %p) {
 )";
 
 int main() {
+  // The second caller of leaf is discovered after its body. Every
+  // destination must include both actuals, even without a points-to graph.
+  inspect(R"(
+    @other = global i32 0
+    declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+    define void @leaf(ptr %slot) {
+      %old = atomicrmw add ptr %slot, i32 1 monotonic
+      %pair = cmpxchg ptr %slot, i32 1, i32 2 monotonic monotonic
+      call void @llvm.memset.p0.i64(ptr %slot, i8 0, i64 4, i1 false)
+      store volatile i32 3, ptr %slot
+      ret void
+    }
+    define void @wrapper(ptr %slot) {
+      call void @leaf(ptr %slot)
+      ret void
+    }
+  )", R"(
+    call void @wrapper(ptr @other)
+    call void @leaf(ptr @g)
+  )", [](auto &w, auto &owner, auto &m) {
+    assert(!w.directStoresOnly && w.usesMappedRoots && w.stores.size() == 1);
+    DominatorTree dt(owner);
+    LoopInfo li(dt);
+    const Loop &loop = **li.begin();
+    auto accesses = vereda::analysis::headerAccesses(loop);
+    assert(accesses.size() == 1 && accesses.front() == w.stores.front());
+    vereda::analysis::PointsTo pt(owner);
+    auto plain = headerWrites(loop);
+    auto refined = vereda::analysis::headerWritesWithPointsTo(loop, &pt);
+    assert(!plain.unknown && !refined.unknown);
+    for (auto name : {"g", "other"}) {
+      auto *global = m.getNamedGlobal(name);
+      assert(w.objects.contains(global));
+      assert(plain.roots.contains(global) && refined.roots.contains(global));
+    }
+  });
+  // A second unresolved destination cannot be dropped in favour of
+  // the first known one when no points-to information is available.
+  inspect<headerWrites>(Step + "declare ptr @opaque()", R"(
+    call void @step(ptr @g)
+    %unknown = call ptr @opaque()
+    call void @step(ptr %unknown)
+  )", [](auto &w, auto &, auto &) { assert(w.unknown); });
+
   const std::string assign = R"(
     @slots = global [2 x ptr] zeroinitializer
     define void @assign(ptr %dest) {

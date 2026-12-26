@@ -754,7 +754,11 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     if (!signedPred && !unsignedPred)
       return std::nullopt;
     bool inclusive = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_ULE;
-    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(tested));
+    // The latch can receive its unit update from a completed inner loop.
+    // Use the same recurrence as the walker uses to evaluate the exit.
+    if (!tested->getType()->isIntegerTy())
+      return std::nullopt;
+    auto *ar = dyn_cast_or_null<SCEVAddRecExpr>(evolution(l, tested));
     if (!ar || ar->getLoop() != l || !ar->getStepRecurrence(se)->isOne())
       return std::nullopt;
     const SCEV *stop = nullptr;

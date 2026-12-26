@@ -1,6 +1,7 @@
 #include "analysis/loop_cache.h"
 #include "analysis/andersen.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "util/addresses.h"
 
 #include "analysis/global_pointer_slots.h"
@@ -30,12 +31,12 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
   if (ir::isPthreadSyncNoPointerStore(name) || ir::endsProcess(name) ||
       ir::reportsError(name, call.arg_size()))
     return true;
-  if (is_contained<StringRef>({"free", "__VERIFIER_atomic_begin", "__VERIFIER_atomic_end",
-                               "__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
+  if (ir::atomicMarker(ir::syncOp(name)) ||
+      is_contained<StringRef>({"free", "__VERIFIER_assert", "__VERIFIER_assume", "sleep", "usleep",
                                "sched_yield"},
                               name))
     return true;
-  if (name.starts_with("__vereda_check_"))
+  if (name.starts_with("__vereda_check_") || ir::isSanitizerReport(name) || ir::isPointerQuery(name))
     return true;
   if (name.starts_with("__VERIFIER_nondet_") && !call.getType()->isPointerTy())
     return true;
@@ -485,7 +486,8 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_create" && call.arg_size() >= 4) {
+    auto sync = ir::syncOp(name);
+    if (sync == ir::SyncOp::Create && call.arg_size() >= 4) {
       const Value *start = call.getArgOperand(2);
       const Value *arg = call.getArgOperand(3);
       unsigned argNode = arg->getType()->isPointerTy() ? value(arg) : make();
@@ -506,7 +508,7 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_join" && call.arg_size() >= 2) {
+    if (sync == ir::SyncOp::Join && call.arg_size() >= 2) {
       const Value *retSlot = call.getArgOperand(1);
       if (!isa<ConstantPointerNull>(retSlot))
         escapeNode(threadResults);
@@ -522,7 +524,7 @@ struct PointsTo::Graph {
       }
       return;
     }
-    if (name == "pthread_exit") {
+    if (sync == ir::SyncOp::Exit) {
       // Its argument is the thread's result, as in startThread.
       for (const Value *arg : call.args())
         if (arg->getType()->isPointerTy())
@@ -868,6 +870,8 @@ struct PointsTo::Graph {
             if (call->isBundleOperand(&use) && use->getType()->isPointerTy())
               escapeNode(value(use));
         if (call->isInlineAsm()) {
+          for (auto *global : ir::asmMutableGlobals(*call))
+            escapeNode(value(global));
           handleOpaqueCall(*call);
           continue;
         }
@@ -923,6 +927,11 @@ struct PointsTo::Graph {
     escapedCell = make();
     markUnknown(escapedCell);
     threadResults = make();
+    // Assembly can access a pointer slot without any IR use of its address.
+    ir::forModuleAsmSymbol(*entry.getParent(), [&](GlobalValue *symbol) {
+      if (auto *g = dyn_cast<GlobalVariable>(symbol); g && !g->isConstant())
+        escapeNode(value(g));
+    });
     // A pthread_join that is not called by name may ask for any result.
     if (const Function *join = entry.getParent()->getFunction("pthread_join"))
       if (any_of(join->uses(), [](const Use &use) {

@@ -380,13 +380,10 @@ std::vector<Cell> privateCells(Module &m) {
     for (Instruction &i : instructions(f))
       if (auto *call = dyn_cast<CallBase>(&i); call && call->isInlineAsm())
         named.insert_range(ir::asmMutableGlobals(*call));
-  for (const auto &fragment : m.getModuleInlineAsm()) {
-    SmallVector<StringRef, 8> names;
-    ir::asmNames(fragment.Asm, names);
-    for (StringRef name : names)
-      if (auto *g = dyn_cast_or_null<GlobalVariable>(ir::asmSymbol(m, name)))
-        named.insert(g);
-  }
+  ir::forModuleAsmSymbol(m, [&](GlobalValue *symbol) {
+    if (auto *g = dyn_cast<GlobalVariable>(symbol))
+      named.insert(g);
+  });
   std::vector<Cell> cells;
   for (GlobalVariable &g : m.globals())
     if (isPrivateGlobalCandidate(g) && !named.contains(&g))

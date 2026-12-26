@@ -657,7 +657,42 @@ static void checkCalleeGrowth() {
   assert(targets.complete && targets.objects.size() == 10);
 }
 
+static void checkImplicitAccesses() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"ir(
+    module asm ".quad module_slot"
+    @target = global i32 0
+    @module_slot = global ptr @target
+    @"\01slot42" = global ptr @target
+    @private_slot = global ptr @target
+    declare i64 @__VERIFIER_pointer_offset(ptr)
+    declare void @__ubsan_handle_nonnull_arg(ptr)
+    define void @main() {
+      call void asm sideeffect "movq $$0, slot${0:c}(%rip)", "i,~{memory}"(i32 42)
+      %off = call i64 @__VERIFIER_pointer_offset(ptr @private_slot)
+      call void @__ubsan_handle_nonnull_arg(ptr @private_slot)
+      %p = load ptr, ptr @private_slot
+      %q = load ptr, ptr @"\01slot42"
+      %r = load ptr, ptr @module_slot
+      ret void
+    }
+  )ir", error, context);
+  assert(module);
+  auto *entry = module->getFunction("main");
+  PointsTo pt(*entry);
+  assert(pt.valid());
+  auto *symbols = entry->getValueSymbolTable();
+  assert(pt.escaped(module->getNamedGlobal("\1slot42")));
+  assert(pt.escaped(module->getNamedGlobal("module_slot")));
+  assert(!pt.escaped(module->getNamedGlobal("private_slot")));
+  assert(pt.targets(symbols->lookup("p")).complete);
+  assert(!pt.targets(symbols->lookup("q")).complete);
+  assert(!pt.targets(symbols->lookup("r")).complete);
+}
+
 int main() {
+  checkImplicitAccesses();
   checkCalleeGrowth();
   checkGaps();
   checkWideRace();

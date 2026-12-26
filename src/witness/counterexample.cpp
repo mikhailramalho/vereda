@@ -1,4 +1,5 @@
 #include "witness/counterexample.h"
+#include "witness/replay.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -112,24 +113,8 @@ static std::optional<std::string> pointerExpr(const walker::Trace &trace, const 
 
 size_t firstViolation(solver::Model &model, const walker::Trace &trace,
                       const checks::Checks &checks, size_t solved) {
-  bool unwinding = checks[solved].isUnwinding();
-  for (const walker::Step &step : trace) {
-    if (step.kind != walker::Step::Check)
-      continue;
-    if (step.check == solved) {
-      if (model.reaches(step.guard))
-        return solved;
-      continue;
-    }
-    // The claim's own term first: it is cached per claim, and most claims a
-    // model does not violate. A trace step's guard alone is not enough: a
-    // deferred leak's step keeps its arrival, the claim the exit's graph.
-    const checks::Check &c = checks[step.check];
-    if (c.baseCandidate == SIZE_MAX && c.isUnwinding() == unwinding &&
-        model.reaches(c.violated) && model.reaches(step.guard))
-      return step.check;
-  }
-  return solved;
+  auto result = replayTrace(model, trace, checks, solved, {ReplayVisitor::FirstViolation});
+  return result.target ? result.target->check : solved;
 }
 
 void printCounterexample(solver::Model &model, const walker::Trace &trace,
@@ -180,68 +165,27 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
   StringMap<uint64_t> lengths;
   SmallString<128> keyBuf;
   std::string textBuf;
-  bool abstractSuffix = false;
-  size_t summaryRange = 0, position = 0;
-  std::vector<const walker::Step *> ordered;
-  for (const auto &step : trace)
-    ordered.push_back(&step);
-  if (trace.clock) {
-    using Timed = std::pair<const walker::Step *, const APInt *>;
-    std::vector<Timed> timed;
-    timed.reserve(ordered.size());
-    for (auto *step : ordered)
-      timed.emplace_back(step, step->clock ? model.value(step->clock) : nullptr);
-    std::stable_sort(timed.begin(), timed.end(), [](const Timed &a, const Timed &b) {
-      const APInt *x = a.second, *y = b.second;
-      return x && y ? x->ult(*y) : !x && y;
-    });
-    for (size_t i = 0; i < timed.size(); ++i)
-      ordered[i] = timed[i].first;
-  }
-  unsigned violationThread = 0;
-  for (const auto *entry : ordered) {
-    const walker::Step &step = *entry;
-    const auto &ranges = trace.summaryRanges();
-    if (summaryRange < ranges.size() && ranges[summaryRange].begin == position) {
-      const auto &range = ranges[summaryRange++];
-      if (model.reaches(range.guard)) {
-        os << "\n[ARRAY SUMMARY]\n  ";
-        writeLoc(trace.loc(step));
-        os << "\n  Showing the model-selected iteration; intervening iterations "
-              "are represented by the array summary.\n";
-        // The next concrete state can differ even when the symbolic term
-        // is identical to an earlier state in another summarized range.
-        last.clear();
-      }
-    }
-    ++position;
+  auto beginSummary = [&](const walker::Step &step) {
+    os << "\n[ARRAY SUMMARY]\n  ";
+    writeLoc(trace.loc(step));
+    os << "\n  Showing the model-selected iteration; intervening iterations "
+          "are represented by the array summary.\n";
+    // Identical terms in different ranges can denote different values.
+    last.clear();
+  };
+  auto visit = [&](const walker::Step &step) {
     if (step.kind == walker::Step::ScalarSummary) {
-      const APInt *entered = model.value(step.guard);
-      if (!abstractSuffix && (!entered || !entered->isZero())) {
-        abstractSuffix = true;
-        os << "\n[ABSTRACT SUMMARY]\n  ";
-        writeLoc(trace.loc(step));
-        os << "\n  This scalar loop was not replayed; later variable states and "
-              "assumptions are omitted.\n";
-      }
-      continue;
+      os << "\n[ABSTRACT SUMMARY]\n  ";
+      writeLoc(trace.loc(step));
+      os << "\n  This scalar loop was not replayed; later variable states and "
+            "assumptions are omitted.\n";
+      return;
     }
-    if (step.kind == walker::Step::Call || step.kind == walker::Step::Branch ||
-        (step.kind == walker::Step::Check && step.check != violated))
-      continue;
-    if (abstractSuffix && step.kind != walker::Step::Check)
-      continue;
-    if (!model.reaches(step.guard))
-      continue;
     if (step.kind == walker::Step::Blocked) {
       os << "\nThread " << step.thread << " blocked in " << trace.text(step) << " at ";
       writeLoc(trace.loc(step));
       os << "\n";
-      continue;
-    }
-    if (step.kind == walker::Step::Check) {
-      violationThread = step.thread;
-      break;
+      return;
     }
     // A known invocation either enters a callee or resumes a saved caller.
     // Steps without an invocation (such as memory stores) leave the stack alone.
@@ -259,17 +203,17 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (!showLibraryStates && file.consume_front("/rustc/")) {
       auto [hash, rest] = file.split('/');
       if (!hash.empty() && rest.starts_with("library/"))
-        continue;
+        return;
     }
     if (step.kind == walker::Step::Assumption) {
       // Library models have no source location; do not print their constraints.
       StringRef expr = trace.text(step);
       if (loc.file.empty() || loc.file == "<unknown>" || !loc.line || expr.empty())
-        continue;
+        return;
       os << "\nAssumption ";
       writeLoc(loc);
       os << " thread " << step.thread << "\n  __VERIFIER_assume(" << expr << ");\n";
-      continue;
+      return;
     }
     StringRef text = trace.text(step);
     bool isUnsigned = step.isUnsigned;
@@ -317,7 +261,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
         path = ir::memberPath(step.type, off->getZExtValue(), bytes, isUnsigned, length,
                               &valueType);
       if (!path) // no single scalar to name (a bitfield's unit, a partial write)
-        continue;
+        return;
       textBuf.assign(text.data(), text.size());
       textBuf += *path;
       text = textBuf;
@@ -368,7 +312,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (prev.kind != LastValue::Unset && prev.termId == step.value.id() &&
         prev.isUnsigned == isUnsigned &&
         (prev.kind != LastValue::HeapPointer || prev.frame == step.frame))
-      continue;
+      return;
 
     const APInt *v = model.value(step.value);
     // A variable's value, which may be a VLA's length. A step skipped above
@@ -376,7 +320,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (!step.type && !step.isPointer && v && v->getActiveBits() <= 64)
       lengths[keyBuf] = v->getZExtValue();
     if (step.isArtificial) // ESBMC shows no state for it
-      continue;
+      return;
     LastValue::Kind kind;
     uint64_t val = 0;
     std::string wideBits;
@@ -393,7 +337,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       } else if (!expr) { // no C expression names it here
         if (prev.kind == LastValue::HeapPointer)
           prev = LastValue{};
-        continue;
+        return;
       } else {
         kind = LastValue::Pointer;
         wideBits = std::move(*expr);
@@ -428,7 +372,7 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
     if (same) {
       prev.termId = step.value.id();
       prev.isUnsigned = isUnsigned;
-      continue;
+      return;
     }
     prev.kind = kind;
     prev.termId = step.value.id();
@@ -482,7 +426,10 @@ void printCounterexample(solver::Model &model, const walker::Trace &trace,
       break;
     }
     os << "\n";
-  }
+  };
+  auto result = replayTrace(model, trace, checks, violated,
+                            {ReplayVisitor::States, visit, beginSummary});
+  unsigned violationThread = result.target ? result.target->thread : 0;
   const checks::Check &c = checks[violated];
   os << "\nViolated property:\n  ";
   writeLoc(c.loc);
