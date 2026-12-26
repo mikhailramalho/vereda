@@ -4898,7 +4898,7 @@ static bool liveWhenAccessed(AllocaInst &a, bool live,
   return true;
 }
 
-static bool canCheckOverflow(const Instruction &i) {
+bool canCheckOverflow(const Instruction &i) {
   auto *op = dyn_cast<BinaryOperator>(&i);
   return op && op->getType()->isIntegerTy() &&
          (op->getOpcode() == Instruction::Add || op->getOpcode() == Instruction::Sub ||
@@ -5736,192 +5736,47 @@ bool recurrentArrayCall(CallInst &c, bool prepared) {
          recurrentIntegerObject(g->getValueType()) && recurrentInitialiser(g->getInitializer());
 }
 
-// A SAT cycle needs concrete reachability, unlike the overapproximation
-// sufficient for safety. Audit before any operation or promise can be
-// weakened or erased. Only initialized, private integer slots may disappear
-// during promotion; the walker separately audits the resulting registers.
-// A callee with a body is audited as the entry is, and so are its callees;
-// audited[g] is false while g is being audited, so recursion is refused. Its
-// integer parameters and result may only carry noundef and the extension
-// attributes, which no admitted value can break. abort, exit and the libc
-// assertion failure end the run where they are called. A function with a C
-// library name and that function's type is refused, since InstCombine
-// answers a call to it by that name (toascii as x & 127) whatever its body
-// does; with another type (a program's own void read(void)) LLVM does not
-// take it for the library's, nor emit calls to it. A call that promises
-// more than its callee (willreturn, memory effects) is refused too, as a
-// pass may delete it.
-static bool recurrentRegisterInput(Function &f, DenseMap<Function *, bool> &audited,
-                                   const Instruction *&site, const CallInst *&nestedAllocation,
-                                   bool checkedArithmetic = false, bool places = false) {
-  auto [it, fresh] = audited.try_emplace(&f, false);
-  if (!fresh)
-    return it->second || recurrentRefuse("recursion");
-  site = nullptr;
-  bool entry = audited.size() == 1;
-  AttributeMask plain;
-  plain.addAttribute(Attribute::NoUndef).addAttribute(Attribute::SExt).addAttribute(
-      Attribute::ZExt);
-  LibFunc lf;
-  // A variadic helper that never reads its trailing arguments has
-  // ordinary scalar semantics. The audit rejects va_start and va_arg.
-  if (!f.isDeclaration() &&
-      TargetLibraryInfoImpl(f.getParent()->getTargetTriple()).getLibFunc(f, lf))
-    return recurrentRefuse("defined function with a C library name", &f.getEntryBlock().front());
-  // The prepared audit refuses a call the walk would answer by name.
-  // Refuse it here too, so the search that avoids the call still runs.
-  if (!f.isDeclaration() && stringOperation(f.getName()) != StringOperation::None)
-    return recurrentRefuse("defined function with a string operation's name",
-                           &f.getEntryBlock().front());
-  if (f.isDeclaration() || (entry && (f.isVarArg() || !f.arg_empty())) || f.doesNotReturn() ||
-      f.hasFnAttribute(Attribute::WillReturn) ||
-      f.getMemoryEffects() != MemoryEffects::unknown() ||
-      f.getAttributes().getRetAttrs().removeAttributes(f.getContext(), plain).hasAttributes())
-    return recurrentRefuse("function signature or attributes");
-  for (Argument &a : f.args())
-    if ((!a.getType()->isIntegerTy() && !a.getType()->isPointerTy()) ||
-        f.getAttributes()
-            .getParamAttrs(a.getArgNo())
-            .removeAttributes(f.getContext(), plain)
-            .hasAttributes())
-      return recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
-  DominatorTree dt(f);
-  for (Instruction &inst : instructions(f)) {
-    site = &inst;
-    if (inst.hasPoisonGeneratingAnnotations() &&
-        !recurrentBooleanLoad(inst) &&
-        !(isa<GetElementPtrInst>(inst) && !inst.hasPoisonGeneratingMetadata()) &&
-        !(isa<MemIntrinsic>(inst) && recurrentArrayCall(cast<CallInst>(inst), false)) &&
-        !(checkedArithmetic && canCheckOverflow(inst)))
-      return recurrentRefuse(isa<LoadInst>(inst)   ? "load with range or other poison metadata"
-                             : isa<CallInst>(inst) ? "call with a poison-generating attribute"
-                                                   : "arithmetic that may overflow to poison",
-                             &inst);
-    auto ends = [](Instruction *i) {
-      auto *c = dyn_cast_or_null<CallInst>(i);
-      Function *callee = c ? calledFunction(*c) : nullptr;
-      return callee && !c->hasOperandBundles() && recurrentEnd(*callee, c->arg_size());
-    };
-    // unreachable is only what follows a call that ends the run.
-    if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
-      continue;
-    for (Value *v : inst.operands())
-      if (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-          !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v))
-        return recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
-                                                  : "constant that is no integer or address",
-                               &inst);
-    if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-        !inst.getType()->isPointerTy() && !ir::recurrentOverflow(&inst))
-      return recurrentRefuse("value that is no integer or pointer", &inst);
-    switch (inst.getOpcode()) {
-    case Instruction::Alloca: {
-      auto &a = cast<AllocaInst>(inst);
-      // Keep the refusal site for a restricted search on a runtime size.
-      auto *count = dyn_cast<ConstantInt>(a.getArraySize());
-      if (!count)
-        return recurrentRefuse("runtime-sized stack array", &inst);
-      if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
-        break;
-      if (places && a.getParent() == &f.getEntryBlock() && !recurrentSlot(a))
-        break; // Checked in memory by recurrentMemory.
-      if (a.getParent() != &f.getEntryBlock() || !count->isOne() ||
-          (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
-        return recurrentRefuse("local of a struct, float or other type", &inst);
-      // An integer local read before it is written holds one arbitrary
-      // value, which nondetLocals stores before any pass can read undef.
-      // A _Bool's range promise does not hold for that value.
-      bool marked = false, arbitrary = a.getAllocatedType()->isIntegerTy() &&
-                                       !a.getAllocatedType()->isIntegerTy(1);
-      for (User *u : a.users()) {
-        if (auto *ld = dyn_cast<LoadInst>(u)) {
-          arbitrary &= !ld->hasPoisonGeneratingMetadata();
-          if (!ld->isSimple() || ld->getAlign() > a.getAlign() ||
-              ld->getType() != a.getAllocatedType())
-            return recurrentRefuse("local accessed in another type", &inst);
-        } else if (auto *st = dyn_cast<StoreInst>(u)) {
-          if (!st->isSimple() || st->getAlign() > a.getAlign() ||
-              st->getPointerOperand() != &a ||
-              st->getValueOperand()->getType() != a.getAllocatedType())
-            return recurrentRefuse("local whose address is stored or accessed in another type", &inst);
-        } else if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
-          marked = true;
-        } else {
-          return recurrentRefuse("local whose address is taken", &inst);
-        }
-      }
-      // Disjoint branches can each initialise a slot without any single
-      // store dominating the load. With markers, even a dominating store
-      // may predate the current lifetime, so always check every path.
-      if ((marked || !writtenBeforeRead(&a, dt)) &&
-          !liveWhenAccessed(a, !marked, nullptr, arbitrary))
-        return recurrentRefuse("local read before it is written", &inst);
-      break;
-    }
-    case Instruction::Load:
-    case Instruction::Store:
-    case Instruction::GetElementPtr:
-    case Instruction::ICmp:
-      break; // Checked together by recurrentMemory.
-    case Instruction::ExtractValue:
-      if (!ir::recurrentOverflowField(inst))
-        return recurrentRefuse("aggregate value", &inst);
-      break;
-    case Instruction::Call: {
-      auto &c = cast<CallInst>(inst);
-      if (!entry && !nestedAllocation && ir::recurrentAllocation(c))
-        nestedAllocation = &c;
-      if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
-          recurrentArrayCall(c, false))
-        break;
-      Function *callee = calledFunction(c);
-      if (!callee || c.hasOperandBundles())
-        return recurrentRefuse("indirect call", &inst);
-      if (!callee->isDeclaration()) {
-        if (c.getFunctionType() != callee->getFunctionType() || c.doesNotReturn() ||
-            (callee->isVarArg() && any_of(drop_begin(c.args(), callee->arg_size()),
-                                         [](Value *v) { return !v->getType()->isIntegerTy(); })) ||
-            c.hasFnAttr(Attribute::WillReturn) ||
-            c.getMemoryEffects() != MemoryEffects::unknown() ||
-            c.getAttributes().getRetAttrs().removeAttributes(c.getContext(), plain).hasAttributes())
-          return recurrentRefuse("call type or attributes", &inst);
-        for (unsigned i = 0; i < c.arg_size(); ++i)
-          if (c.getAttributes()
-                  .getParamAttrs(i)
-                  .removeAttributes(c.getContext(), plain)
-                  .hasAttributes())
-            return recurrentRefuse("call type or attributes", &inst);
-        if (!recurrentRegisterInput(*callee, audited, site, nestedAllocation, checkedArithmetic,
-                                    places))
-          return false;
-        break;
-      }
-      if (c.isLifetimeStartOrEnd()) {
-        if (!isa<AllocaInst>(c.getArgOperand(0)))
-          return recurrentRefuse("lifetime marker", &inst);
-        break;
-      }
-      // A matching ABI extension of a narrow nondeterministic return
-      // leaves every value of its IR width available. Reject other promises.
-      AttributeSet returns = callee->getAttributes().getRetAttrs();
-      AttributeMask extensions;
-      extensions.addAttribute(Attribute::ZExt).addAttribute(Attribute::SExt);
-      if (returns != c.getAttributes().getRetAttrs() ||
-          returns.removeAttributes(c.getContext(), extensions).hasAttributes())
-        return recurrentRefuse("external call", &inst);
-      for (unsigned i = 0; i < callee->arg_size(); ++i)
-        if (callee->getAttributes().getParamAttrs(i).hasAttributes())
-          return recurrentRefuse("external call", &inst);
-      if (!ir::recurrentBuiltin(c, *callee))
-        return recurrentRefuse("external call", &inst);
-      break;
-    }
-    default:
-      if (!ir::recurrentOpcode(inst))
-        return recurrentRefuse("operation", &inst);
+bool recurrentLocal(AllocaInst &a, const DominatorTree &dt, bool places) {
+  // Keep the refusal site for a restricted search on a runtime size.
+  auto *count = dyn_cast<ConstantInt>(a.getArraySize());
+  if (!count)
+    return recurrentRefuse("runtime-sized stack array", &a);
+  if (a.getAllocatedType()->isArrayTy() || a.isArrayAllocation())
+    return true;
+  if (places && a.getParent() == &a.getFunction()->getEntryBlock() && !recurrentSlot(a))
+    return true; // Checked in memory by recurrentMemory.
+  if (a.getParent() != &a.getFunction()->getEntryBlock() || !count->isOne() ||
+      (!a.getAllocatedType()->isIntegerTy() && !a.getAllocatedType()->isPointerTy()))
+    return recurrentRefuse("local of a struct, float or other type", &a);
+  // An integer local read before it is written holds one arbitrary
+  // value, which nondetLocals stores before any pass can read undef.
+  // A _Bool's range promise does not hold for that value.
+  bool marked = false, arbitrary = a.getAllocatedType()->isIntegerTy() &&
+                                   !a.getAllocatedType()->isIntegerTy(1);
+  for (User *u : a.users()) {
+    if (auto *ld = dyn_cast<LoadInst>(u)) {
+      arbitrary &= !ld->hasPoisonGeneratingMetadata();
+      if (!ld->isSimple() || ld->getAlign() > a.getAlign() ||
+          ld->getType() != a.getAllocatedType())
+        return recurrentRefuse("local accessed in another type", &a);
+    } else if (auto *st = dyn_cast<StoreInst>(u)) {
+      if (!st->isSimple() || st->getAlign() > a.getAlign() ||
+          st->getPointerOperand() != &a ||
+          st->getValueOperand()->getType() != a.getAllocatedType())
+        return recurrentRefuse("local whose address is stored or accessed in another type", &a);
+    } else if (auto *ii = dyn_cast<IntrinsicInst>(u); ii && ii->isLifetimeStartOrEnd()) {
+      marked = true;
+    } else {
+      return recurrentRefuse("local whose address is taken", &a);
     }
   }
-  return audited[&f] = true;
+  // Disjoint branches can each initialise a slot without any single
+  // store dominating the load. With markers, even a dominating store
+  // may predate the current lifetime, so always check every path.
+  if ((marked || !writtenBeforeRead(&a, dt)) &&
+      !liveWhenAccessed(a, !marked, nullptr, arbitrary))
+    return recurrentRefuse("local read before it is written", &a);
+  return true;
 }
 
 // loop-simplify turns a loop with several back edges, one of which keeps a
@@ -9778,9 +9633,10 @@ Expected<std::unique_ptr<Module>> load(StringRef path, LLVMContext &ctx, StringR
       auto admit = [&](bool checked, bool places = false) {
         const Instruction *first = site;
         audited.clear();
-        nestedAllocation = nullptr;
-        bool registers =
-            recurrentRegisterInput(*f, audited, site, nestedAllocation, checked, places);
+        RecurrentAudit audit{.checkedArithmetic = checked, .places = places};
+        bool registers = auditRecurrentProgram(*f, audited, false, audit);
+        site = audit.site;
+        nestedAllocation = audit.nestedAllocation;
         if (registers && recurrentMemory(*f, audited, false, plan, places))
           return true;
         if (places) {
