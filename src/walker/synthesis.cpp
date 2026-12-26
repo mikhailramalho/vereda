@@ -352,10 +352,7 @@ bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
                           ArrayRef<encode::Term> pre, ArrayRef<encode::Term> post,
                           RankQuery query) {
   assert(pre.size() == post.size());
-  // Multiphase splitting is aimed at compact counter/step loops; large
-  // multi-variable state machines pay O(|pre|) closure and synthesis queries
-  // without linear ranks.
-  if (pre.size() < 2 || pre.size() > 8)
+  if (pre.size() < 2)
     return false;
   std::vector<APInt> unused;
   // A simultaneous stutter rules out every multiphase ranking as well.
@@ -364,36 +361,39 @@ bool synthesiseMultiphase(encode::Terms &t, encode::Term next,
     stutter = t.land(stutter, t.eq(pre[i], post[i]));
   if (!query(stutter, {}, unused))
     return false;
-  // Try natural sign/zero phase predicates on each changing bit-vector column.
-  // If P is closed under next (next && P(pre) => P(post)) and both the P phase
-  // and the !P-staying phase have lexicographic rankings, next terminates.
-  unsigned splits = 0;
-  for (size_t i = 0; i < pre.size() && splits < 4; ++i) {
+  // Search for a column i and sign/zero phase predicate P(pre[i]) such that:
+  //   1. While staying in !P, pre[i] strictly progresses toward the boundary 0
+  //      (or !P -> !P is unreachable for P := (pre[i] == 0)), ranking phase 1.
+  //   2. P is closed under next (next && P(pre[i]) => P(post[i])).
+  //   3. The closed P phase has a lexicographic ranking via synthesise().
+  for (size_t i = 0; i < pre.size(); ++i) {
     if (!pre[i].isBV() || pre[i] == post[i])
       continue;
     unsigned w = pre[i].width();
     auto zero = t.bv(0, w);
-    SmallVector<std::pair<encode::Term, encode::Term>, 5> phases;
-    phases.emplace_back(t.eq(pre[i], zero), t.eq(post[i], zero));
+    struct Phase {
+      encode::Term pPre, pPost, phase1Bad;
+    };
+    SmallVector<Phase, 5> phases;
+    phases.push_back({t.eq(pre[i], zero), t.eq(post[i], zero), t.boolean(true)});
     if (w > 1) {
-      phases.emplace_back(t.slt(pre[i], zero), t.slt(post[i], zero));
-      phases.emplace_back(t.sle(pre[i], zero), t.sle(post[i], zero));
-      phases.emplace_back(t.slt(zero, pre[i]), t.slt(zero, post[i]));
-      phases.emplace_back(t.sle(zero, pre[i]), t.sle(zero, post[i]));
+      auto notDec = t.lnot(t.slt(post[i], pre[i]));
+      auto notInc = t.lnot(t.slt(pre[i], post[i]));
+      phases.push_back({t.slt(pre[i], zero), t.slt(post[i], zero), notDec});
+      phases.push_back({t.sle(pre[i], zero), t.sle(post[i], zero), notDec});
+      phases.push_back({t.slt(zero, pre[i]), t.slt(zero, post[i]), notInc});
+      phases.push_back({t.sle(zero, pre[i]), t.sle(zero, post[i]), notInc});
     }
-    for (const auto &[pPre, pPost] : phases) {
-      if (splits >= 4)
-        break;
-      if (!query(t.land(next, t.land(pPre, t.lnot(pPost))), {}, unused))
+    for (const auto &ph : phases) {
+      auto phase1 = t.land(next, t.land(t.lnot(ph.pPre), t.lnot(ph.pPost)));
+      if (!query(t.land(phase1, ph.phase1Bad), {}, unused))
         continue;
-      if (query(t.land(next, pPre), {}, unused) ||
-          query(t.land(next, t.lnot(pPre)), {}, unused))
+      if (!query(t.land(next, t.land(ph.pPre, t.lnot(ph.pPost))), {}, unused))
         continue;
-      ++splits;
-      auto phase2 = t.land(next, pPre);
-      auto phase1 = t.land(next, t.land(t.lnot(pPre), t.lnot(pPost)));
-      if (synthesise(t, phase2, pre, post, query, /*checkStutterFirst=*/true) &&
-          synthesise(t, phase1, pre, post, query, /*checkStutterFirst=*/true))
+      auto phase2 = t.land(next, ph.pPre);
+      if (query(phase2, {}, unused) || query(t.land(next, t.lnot(ph.pPre)), {}, unused))
+        continue;
+      if (synthesise(t, phase2, pre, post, query, /*checkStutterFirst=*/true))
         return true;
     }
   }
