@@ -260,16 +260,72 @@ static bool separatedStores(SmallVectorImpl<Value *> &work) {
 } // namespace
 
 // A finite monotone dataflow proof over SSA definitions and private
-// constant-offset memory cells using ConstantRange with sign-boundary widening.
-// Values keep exact ranges for the first two updates and widen to sign
-// boundaries {INT_MIN, -1, 0, 1, INT_MAX} thereafter, guaranteeing fast
-// convergence while preserving arithmetic precision (e.g., x >= 10 => x - 5 > 0)
-// and tracking struct-field / constant-offset cells. Unknown producers supply
-// the full range. Never consult nowrap flags.
+// constant-offset memory cells using a sign-partitioned ConstantRange domain
+// {neg in [INT_MIN, 0), zero, pos in [1, INT_MAX]}. Partitioning by sign keeps
+// non-zero invariants exact (joining +1 and -1 never invents 0), preserves
+// exact arithmetic ranges on acyclic code, and widens any non-empty sign half
+// directly to its sign boundary on growth without any magic delay threshold.
+// Unknown producers supply the full domain. Never consult nowrap flags.
 class EntrySigns {
+  struct Domain {
+    ConstantRange neg;
+    ConstantRange pos;
+    bool zero = false;
+
+    static ConstantRange negAll(unsigned w) {
+      return ConstantRange(APInt::getSignedMinValue(w), APInt(w, 0));
+    }
+    static ConstantRange posAll(unsigned w) {
+      return w > 1 ? ConstantRange(APInt(w, 1), APInt::getSignedMinValue(w))
+                   : ConstantRange::getEmpty(w);
+    }
+    static Domain empty(unsigned w) {
+      return {ConstantRange::getEmpty(w), ConstantRange::getEmpty(w), false};
+    }
+    static Domain full(unsigned w) { return {negAll(w), posAll(w), true}; }
+    static Domain fromRange(const ConstantRange &r) {
+      unsigned w = r.getBitWidth();
+      if (r.isEmptySet())
+        return empty(w);
+      return {r.intersectWith(negAll(w), ConstantRange::Signed),
+              r.intersectWith(posAll(w), ConstantRange::Signed),
+              r.contains(APInt(w, 0))};
+    }
+    bool isEmpty() const { return neg.isEmptySet() && !zero && pos.isEmptySet(); }
+    bool operator==(const Domain &o) const {
+      return zero == o.zero && neg == o.neg && pos == o.pos;
+    }
+    static ConstantRange joinHalf(const ConstantRange &a, const ConstantRange &b,
+                                  const ConstantRange &limit, bool widen) {
+      if (a.isEmptySet())
+        return b;
+      if (b.isEmptySet() || a.contains(b))
+        return a;
+      return widen ? limit : a.unionWith(b, ConstantRange::Signed);
+    }
+    static Domain join(const Domain &a, const Domain &b, bool widen) {
+      unsigned w = a.neg.getBitWidth();
+      return {joinHalf(a.neg, b.neg, negAll(w), widen),
+              joinHalf(a.pos, b.pos, posAll(w), widen), a.zero || b.zero};
+    }
+    Domain intersect(const ConstantRange &guard) const {
+      unsigned w = neg.getBitWidth();
+      return {neg.intersectWith(guard, ConstantRange::Signed),
+              pos.intersectWith(guard, ConstantRange::Signed),
+              zero && guard.contains(APInt(w, 0))};
+    }
+    template <class Fn> void forEachPiece(Fn visit) const {
+      if (!neg.isEmptySet())
+        visit(neg);
+      if (zero)
+        visit(ConstantRange(APInt(neg.getBitWidth(), 0)));
+      if (!pos.isEmptySet())
+        visit(pos);
+    }
+  };
+
   DominatorTree &dt;
-  DenseMap<Value *, ConstantRange> values;
-  DenseMap<Value *, unsigned> growths;
+  DenseMap<Value *, Domain> values;
   DenseSet<Value *> unaudited;
   struct Cell {
     Value *root;
@@ -277,46 +333,12 @@ class EntrySigns {
     Type *type = nullptr;
     SmallVector<StoreInst *> stores;
     SmallVector<LoadInst *> loads;
-    ConstantRange range = ConstantRange::getEmpty(1);
-    unsigned growths = 0;
+    Domain domain = Domain::empty(1);
     // A pre-store path disqualifies just the headers it reaches.
     SmallPtrSet<BasicBlock *, 2> unwrittenHeaders;
   };
-  SmallVector<Cell> cells;
+  std::vector<Cell> cells;
   DenseMap<LoadInst *, unsigned> loadCell;
-
-  // Coarsen a ConstantRange to the hull of its occupied sign classes so
-  // widening terminates in O(1) steps per value.
-  static ConstantRange signHull(const ConstantRange &r) {
-    unsigned w = r.getBitWidth();
-    if (r.isEmptySet() || r.isFullSet())
-      return r;
-    bool neg = r.getSignedMin().isNegative();
-    bool zero = r.contains(APInt(w, 0));
-    bool pos = r.getSignedMax().isStrictlyPositive();
-    if (neg && zero && pos)
-      return ConstantRange::getFull(w);
-    APInt z(w, 0), smin = APInt::getSignedMinValue(w);
-    ConstantRange out = ConstantRange::getEmpty(w);
-    if (neg)
-      out = out.unionWith(ConstantRange(smin, z));
-    if (zero)
-      out = out.unionWith(ConstantRange(z));
-    if (pos && w > 1)
-      out = out.unionWith(ConstantRange(APInt(w, 1), smin));
-    return out;
-  }
-
-  static ConstantRange joinWithWiden(const ConstantRange &oldRange, const ConstantRange &nowRange,
-                                     unsigned &growth) {
-    if (oldRange.contains(nowRange))
-      return oldRange;
-    ConstantRange joined = analysis::numerical::joinRange(oldRange, nowRange);
-    if (growth >= 2)
-      joined = signHull(joined);
-    ++growth;
-    return joined;
-  }
 
   // These modeled calls do not write program bytes. Lifetime starts on a
   // tracked local are admitted below only in the function entry block.
@@ -495,12 +517,12 @@ class EntrySigns {
           continue;
         unsigned w = slot.type->getIntegerBitWidth();
         Cell cell{root, off, slot.type, std::move(slot.stores), std::move(slot.loads),
-                  ConstantRange::getEmpty(w), 0, {}};
+                  Domain::empty(w), {}};
         if (auto *g = dyn_cast<GlobalVariable>(root)) {
           Constant *init = analysis::initialField(*g, uint64_t(off), slot.type);
           if (!init)
             continue;
-          cell.range = possible(init);
+          cell.domain = possible(init);
         } else {
           if (!initialized(cell, &f.getEntryBlock(), li))
             continue;
@@ -512,41 +534,48 @@ class EntrySigns {
     }
   }
 
-  ConstantRange possible(Value *v) const {
+  Domain possible(Value *v) const {
     unsigned w = v->getType()->getIntegerBitWidth();
     if (auto *c = dyn_cast<ConstantInt>(v))
-      return ConstantRange(c->getValue());
+      return Domain::fromRange(ConstantRange(c->getValue()));
     if (isa<Instruction>(v)) {
       auto it = values.find(v);
-      return it == values.end() ? ConstantRange::getEmpty(w) : it->second;
+      return it == values.end() ? Domain::empty(w) : it->second;
     }
-    return ConstantRange::getFull(w);
+    return Domain::full(w);
   }
 
-  ConstantRange filtered(Value *v, ICmpInst *cmp, bool taken) const {
-    ConstantRange r = possible(v);
-    if (!cmp || unaudited.contains(v) || r.isEmptySet())
-      return r;
+  std::optional<ConstantRange> guardRange(Value *v, ICmpInst *cmp, bool taken) const {
+    if (!cmp || unaudited.contains(v))
+      return std::nullopt;
     bool swapped = cmp->getOperand(1) == v;
     if (cmp->getOperand(swapped ? 1 : 0) != v)
-      return r;
+      return std::nullopt;
     auto *c = dyn_cast<ConstantInt>(cmp->getOperand(swapped ? 0 : 1));
     if (!c)
-      return r;
+      return std::nullopt;
     auto pred = swapped ? cmp->getSwappedPredicate() : cmp->getPredicate();
-    ConstantRange guard = ConstantRange::makeExactICmpRegion(
+    return ConstantRange::makeExactICmpRegion(
         taken ? pred : CmpInst::getInversePredicate(pred), c->getValue());
-    return r.intersectWith(guard);
+  }
+
+  Domain filtered(Value *v, ICmpInst *cmp, bool taken) const {
+    Domain d = possible(v);
+    if (d.isEmpty())
+      return d;
+    if (auto g = guardRange(v, cmp, taken))
+      return d.intersect(*g);
+    return d;
   }
 
   // A branch testing this very SSA value constrains it on its taken
   // edge and at uses dominated by that edge. The definition dominates
   // the test, so re-executing the definition en route to such a use
   // would require passing the test again. Guard facts alone never transfer to a reload.
-  ConstantRange at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
-    ConstantRange r = possible(v);
-    if (!isa<Instruction, Argument>(v) || unaudited.contains(v) || r.isEmptySet())
-      return r;
+  Domain at(Value *v, BasicBlock *block, BasicBlock *to = nullptr) const {
+    Domain d = possible(v);
+    if (!isa<Instruction, Argument>(v) || unaudited.contains(v) || d.isEmpty())
+      return d;
     for (User *user : v->users()) {
       auto *cmp = dyn_cast<ICmpInst>(user);
       if (!cmp)
@@ -559,38 +588,57 @@ class EntrySigns {
           auto *dest = br->getSuccessor(edge);
           if ((br->getParent() == block && dest == to) ||
               dt.dominates(BasicBlockEdge(br->getParent(), dest), block))
-            r = r.intersectWith(filtered(v, cmp, edge == 0));
+            if (auto g = guardRange(v, cmp, edge == 0))
+              d = d.intersect(*g);
         }
       }
     }
-    return r;
+    return d;
   }
 
-  ConstantRange transfer(Instruction *inst) const {
+  Domain transfer(Instruction *inst) const {
     unsigned w = inst->getType()->getIntegerBitWidth();
     if (auto *load = dyn_cast<LoadInst>(inst)) {
       auto it = loadCell.find(load);
-      return it == loadCell.end() ? ConstantRange::getFull(w) : cells[it->second].range;
+      return it == loadCell.end() ? Domain::full(w) : cells[it->second].domain;
     }
     if (auto *phi = dyn_cast<PHINode>(inst)) {
-      ConstantRange result = ConstantRange::getEmpty(w);
+      Domain result = Domain::empty(w);
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
-        result = analysis::numerical::joinRange(
-            result, at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent()));
+        result = Domain::join(
+            result, at(phi->getIncomingValue(i), phi->getIncomingBlock(i), phi->getParent()),
+            /*widen=*/false);
       return result;
     }
     if (auto *s = dyn_cast<SelectInst>(inst)) {
       auto *cmp = dyn_cast<ICmpInst>(s->getCondition());
-      return analysis::numerical::joinRange(filtered(s->getTrueValue(), cmp, true),
-                                            filtered(s->getFalseValue(), cmp, false));
+      return Domain::join(filtered(s->getTrueValue(), cmp, true),
+                          filtered(s->getFalseValue(), cmp, false), /*widen=*/false);
     }
     if (auto *cast = dyn_cast<CastInst>(inst);
-        cast && isa<TruncInst, ZExtInst, SExtInst>(cast))
-      return analysis::numerical::evalCast(cast->getOpcode(), possible(cast->getOperand(0)), w);
-    if (auto *bin = dyn_cast<BinaryOperator>(inst))
-      return analysis::numerical::evalBinary(bin->getOpcode(), possible(bin->getOperand(0)),
-                                             possible(bin->getOperand(1)));
-    return ConstantRange::getFull(w);
+        cast && isa<TruncInst, ZExtInst, SExtInst>(cast)) {
+      Domain result = Domain::empty(w);
+      possible(cast->getOperand(0)).forEachPiece([&](const ConstantRange &x) {
+        result = Domain::join(
+            result, Domain::fromRange(analysis::numerical::evalCast(cast->getOpcode(), x, w)),
+            /*widen=*/false);
+      });
+      return result;
+    }
+    if (auto *bin = dyn_cast<BinaryOperator>(inst)) {
+      Domain result = Domain::empty(w);
+      Domain lhs = possible(bin->getOperand(0)), rhs = possible(bin->getOperand(1));
+      lhs.forEachPiece([&](const ConstantRange &x) {
+        rhs.forEachPiece([&](const ConstantRange &y) {
+          result = Domain::join(
+              result,
+              Domain::fromRange(analysis::numerical::evalBinary(bin->getOpcode(), x, y)),
+              /*widen=*/false);
+        });
+      });
+      return result;
+    }
+    return Domain::full(w);
   }
 
 public:
@@ -618,13 +666,13 @@ public:
     auto update = [&](StoreInst *s, Cell &cell) {
       Value *value = s->getValueOperand();
       unsigned w = value->getType()->getIntegerBitWidth();
-      ConstantRange incoming =
-          unaudited.contains(value) ? ConstantRange::getFull(w) : at(value, s->getParent());
-      if (incoming.isEmptySet())
+      Domain incoming =
+          unaudited.contains(value) ? Domain::full(w) : at(value, s->getParent());
+      if (incoming.isEmpty())
         return;
-      ConstantRange next = joinWithWiden(cell.range, incoming, cell.growths);
-      if (next != cell.range) {
-        cell.range = next;
+      Domain next = Domain::join(cell.domain, incoming, /*widen=*/true);
+      if (next != cell.domain) {
+        cell.domain = next;
         work.append(cell.loads.begin(), cell.loads.end());
       }
     };
@@ -636,9 +684,9 @@ public:
     while (!work.empty()) {
       Instruction *i = work.pop_back_val();
       unsigned w = i->getType()->getIntegerBitWidth();
-      ConstantRange now = transfer(i);
-      auto [it, fresh] = values.try_emplace(i, ConstantRange::getEmpty(w));
-      ConstantRange next = joinWithWiden(it->second, now, growths[i]);
+      Domain now = transfer(i);
+      auto [it, fresh] = values.try_emplace(i, Domain::empty(w));
+      Domain next = Domain::join(it->second, now, /*widen=*/true);
       if (next == it->second)
         continue;
       it->second = next;
@@ -656,15 +704,15 @@ public:
                  memory::Memory &mem, bool prefix, function_ref<bool(Instruction &)> total) const {
     auto &t = enc.terms();
     BasicBlock *header = loop.getHeader();
-    auto restrict = [&](const ConstantRange &r, encode::Term x) {
-      if (r.isEmptySet() || r.isFullSet() || !x || !x.isBV() || x.width() == 1)
+    auto restrict = [&](const Domain &d, encode::Term x) {
+      if (d.isEmpty() || !x || !x.isBV() || x.width() == 1)
         return;
       auto zero = t.bv(0, x.width());
-      if (!r.getSignedMin().isNegative())
+      if (d.neg.isEmptySet())
         tr.next = t.land(tr.next, t.lnot(t.slt(x, zero)));
-      if (!r.contains(APInt(r.getBitWidth(), 0)))
+      if (!d.zero)
         tr.next = t.land(tr.next, t.lnot(t.eq(x, zero)));
-      if (!r.getSignedMax().isStrictlyPositive())
+      if (d.pos.isEmptySet())
         tr.next = t.land(tr.next, t.lnot(t.slt(zero, x)));
     };
     // The cell invariant holds at a header only after initialization. Locals
@@ -679,7 +727,7 @@ public:
         if (cell.offset)
           p = mem.advance(p, t.bv(uint64_t(cell.offset), mem.pointerBits()));
         auto state = tr.preMem;
-        restrict(cell.range, mem.load(state, p, cell.type));
+        restrict(cell.domain, mem.load(state, p, cell.type));
       }
     }
     unsigned index = 0;
