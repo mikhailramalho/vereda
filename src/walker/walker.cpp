@@ -6946,7 +6946,7 @@ private:
     }
     if (!recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+      recurrentAudit = auditPrepared(audited) &&
                        ir::recurrentMemory(
                            *stack.front(), audited, true, recurrentPlan,
                            stack.front()->hasFnAttribute("vereda.recurrent.registers"));
@@ -6959,142 +6959,16 @@ private:
       *opts.checkedLassoIncomplete = true;
     return *recurrentAudit;
   }
+  bool auditPrepared(DenseMap<Function *, bool> &audited) {
+    ir::RecurrentAudit audit{.induction = opts.induction != 0,
+                             .unreachCall = opts.property == Property::UnreachCall,
+                             .multiProperty = opts.multiProperty};
+    return ir::auditRecurrentProgram(*stack.front(), audited, true, audit);
+  }
+
   std::optional<bool> recurrentAudit;
   ir::RecurrentMemory recurrentPlan;
   DenseSet<const Value *> recurrentDeciding;
-
-  // All reachable functions must have exact integer operations, closed
-  // memory and no recursion (audited[g] is false while g is being audited).
-  // Other loops may occur in the prefix or in calls: only paths returning to
-  // the candidate header participate in its repeated-state claim.
-  bool recurrentFunction(Function &f, DenseMap<Function *, bool> &audited) {
-    auto [it, fresh] = audited.try_emplace(&f, false);
-    if (!fresh)
-      return it->second || ir::recurrentRefuse("recursion");
-    for (Argument &a : f.args())
-      if (!a.getType()->isIntegerTy() && !a.getType()->isPointerTy())
-        return ir::recurrentRefuse("parameter type or attribute", &f.getEntryBlock().front());
-    // Preparation can leave blocks containing bare unreachable or poison
-    // that are disconnected, or behind a branch on a constant: the input
-    // audit admitted only total operations, so a pass folds a condition to a
-    // constant only when it has that value in every run. Such blocks cannot
-    // occur in a header-to-header execution. Audit the entry-reachable CFG
-    // that the walk uses, with both successors of every other conditional
-    // branch; do not infer reachability from UB.
-    SmallPtrSet<BasicBlock *, 32> reachable;
-    SmallVector<BasicBlock *, 32> todo{&f.getEntryBlock()};
-    while (!todo.empty()) {
-      BasicBlock *bb = todo.pop_back_val();
-      if (!reachable.insert(bb).second)
-        continue;
-      auto *br = dyn_cast<CondBrInst>(bb->getTerminator());
-      if (auto *taken = br ? dyn_cast<ConstantInt>(br->getCondition()) : nullptr)
-        todo.push_back(br->getSuccessor(taken->isZero()));
-      else
-        append_range(todo, successors(bb));
-    }
-    // Folding a proven-safe operation can rebuild its result pair with
-    // insertvalue. Only the overwritten field may be poison or undef.
-    auto rebuiltPair = [](Value *v) {
-      auto *insert = dyn_cast<InsertValueInst>(v);
-      if (!insert || insert->getNumIndices() != 1)
-        return false;
-      auto *ty = dyn_cast<StructType>(insert->getType());
-      auto *base = dyn_cast<Constant>(insert->getAggregateOperand());
-      Value *field = insert->getInsertedValueOperand();
-      if (!ty || ty->getNumElements() != 2 || !base || !field->getType()->isIntegerTy() ||
-          (isa<Constant>(field) && !isa<ConstantInt>(field)))
-        return false;
-      unsigned other = 1 - *insert->idx_begin();
-      return isa_and_nonnull<ConstantInt>(base->getAggregateElement(other));
-    };
-    auto pair = [&](Value *v) { return ir::recurrentOverflow(v) || rebuiltPair(v); };
-    auto overflowResult = [&](Value *v) {
-      auto *phi = dyn_cast<PHINode>(v);
-      return pair(v) || (phi && all_of(phi->incoming_values(), pair));
-    };
-    for (Instruction &inst : instructions(f)) {
-      if (!reachable.contains(inst.getParent()))
-        continue;
-      // Induction starts with arbitrary storage. The reachable prefix's
-      // pointer assignments do not bound what a havoced slot can contain.
-      if (opts.induction && inst.getType()->isPointerTy() &&
-          !isa<AllocaInst, GetElementPtrInst>(inst))
-        return ir::recurrentRefuse("pointer value under induction", &inst);
-      auto ends = [&](Instruction *i) {
-        auto *c = dyn_cast_or_null<CallInst>(i);
-        Function *callee = c ? ir::calledFunction(*c) : nullptr;
-        return callee && !c->hasOperandBundles() &&
-               (ir::recurrentEnd(*callee, c->arg_size()) ||
-                (opts.property == Property::UnreachCall && callee->isDeclaration() &&
-                 callee->getName() == "reach_error")) &&
-               !(opts.multiProperty && isAssertFail(callee->getName(), c->arg_size()));
-      };
-      if (ends(&inst) || (isa<UnreachableInst>(inst) && ends(inst.getPrevNode())))
-        continue;
-      if (rebuiltPair(&inst))
-        continue;
-      // A pass that moves a phi (FixIrreducible) gives it poison on the edges
-      // that do not lead to its uses. An integer phi may take any value
-      // there, and the walk gives it a fresh one each time: every run walked
-      // is a run of the program. No other operation may read poison.
-      auto *phi = dyn_cast<PHINode>(&inst);
-      for (Use &u : inst.operands())
-        if (Value *v = u.get();
-            phi && (!reachable.contains(phi->getIncomingBlock(u)) ||
-                    (isa<UndefValue>(v) && phi->getType()->isIntegerTy())))
-          continue;
-        else if (isa<UndefValue, PoisonValue>(v) ||
-            (isa<Constant>(v) && !isa<ConstantInt, Function>(v) &&
-             !isa<GlobalVariable, GEPOperator, ConstantPointerNull>(v)))
-          return ir::recurrentRefuse(isa<UndefValue>(v) ? "undef or poison operand"
-                                                        : "constant that is no integer or address",
-                                     &inst);
-      if (!inst.getType()->isVoidTy() && !inst.getType()->isIntegerTy() &&
-          !inst.getType()->isPointerTy() && !overflowResult(&inst))
-        return ir::recurrentRefuse("value that is no integer or pointer", &inst);
-      switch (inst.getOpcode()) {
-      case Instruction::Alloca:
-      case Instruction::Load:
-      case Instruction::Store:
-      case Instruction::GetElementPtr:
-      case Instruction::ICmp:
-        break; // Checked together by recurrentMemory.
-      case Instruction::ExtractValue:
-        if (!overflowResult(cast<ExtractValueInst>(inst).getAggregateOperand()))
-          return ir::recurrentRefuse("aggregate value", &inst);
-        break;
-      case Instruction::Call: {
-        auto &c = cast<CallInst>(inst);
-        if (ir::recurrentOverflow(&c) || ir::recurrentAllocation(c) ||
-            ir::recurrentArrayCall(c, true))
-          break;
-        Function *callee = ir::calledFunction(c);
-        if (!callee || c.hasOperandBundles())
-          return ir::recurrentRefuse("indirect call", &inst);
-        StringRef name = callee->getName();
-        if (!callee->isDeclaration()) {
-          // call() must walk the body as written, not answer for it by name.
-          if (c.getFunctionType() != callee->getFunctionType() ||
-              name.starts_with("_R") || name.starts_with("_ZN") || name.starts_with("__vereda_") ||
-              name.starts_with("__ubsan_") ||
-              ir::stringOperation(name) != ir::StringOperation::None)
-            return ir::recurrentRefuse("call answered by name or with another type", &inst);
-          if (!recurrentFunction(*callee, audited))
-            return false;
-          break;
-        }
-        if (!ir::recurrentBuiltin(c, *callee))
-          return ir::recurrentRefuse("external call", &inst);
-        break;
-      }
-      default:
-        if (!ir::recurrentOpcode(inst))
-          return ir::recurrentRefuse("operation", &inst);
-      }
-    }
-    return audited[&f] = true;
-  }
 
   // This deliberately small domain admits only a single scalar path. Every
   // operation is total at its original bit width; no overflow premise is
@@ -9042,7 +8916,7 @@ private:
                   stack.size() == 1 && !opts.multiProperty;
     if (simple && !recurrentAudit) {
       DenseMap<Function *, bool> audited;
-      recurrentAudit = recurrentFunction(*stack.front(), audited) &&
+      recurrentAudit = auditPrepared(audited) &&
                        ir::recurrentMemory(*stack.front(), audited, true, recurrentPlan);
     }
     // Also disables optimisations that assume an iteration starts at entry.

@@ -1,6 +1,7 @@
 // Scalar closure is independent of prefix assertions, and rollback retries it.
 #undef NDEBUG
 #include "encode/encoder.h"
+#include "ir/recurrent.h"
 #include "solver/solver.h"
 #include "walker/walker.h"
 #include <llvm/AsmParser/Parser.h>
@@ -82,7 +83,30 @@ static void claimsAcrossBounds(const char *program) {
     assert(reachableSet);
   }
 }
+static void pointerUnderInduction() {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"(
+    @slot = global ptr null
+    define i32 @main() {
+    entry:
+      %p = load ptr, ptr @slot
+      %used = icmp eq ptr %p, null
+      %result = zext i1 %used to i32
+      ret i32 %result
+    }
+  )", diagnostic, context);
+  assert(module);
+  auto &entry = *module->getFunction("main");
+  for (bool induction : {false, true}) {
+    llvm::DenseMap<llvm::Function *, bool> audited;
+    ir::RecurrentAudit audit{.induction = induction, .unreachCall = true};
+    assert(ir::auditRecurrentProgram(entry, audited, /*prepared=*/true, audit) == !induction);
+  }
+}
+
 int main() {
+  pointerUnderInduction();
   isolated(32);
   isolated(64);
   // A rollback drops the second loop's claim and must recreate it.
