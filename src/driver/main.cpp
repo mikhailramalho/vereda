@@ -23,6 +23,7 @@
 #include "walker/ranking.h"
 #include "walker/walker.h"
 #include "witness/counterexample.h"
+#include "witness/replay.h"
 #include "witness/witness.h"
 #include "vereda-version.h"
 
@@ -2588,20 +2589,14 @@ static int bmc(Function &fn, vereda::walker::ModuleCache &cache, unsigned bound,
       }
     };
     if (scalarBarrier && !witnessWritten) {
-      // Stop at the first possible target, even inside a symbolic range.
-      for (const auto &step : trace) {
-        if (step.kind == vereda::walker::Step::Check && step.check == idx)
-          break;
-        if (step.kind != vereda::walker::Step::ScalarSummary)
-          continue;
-        // Match violationWitness, which also refuses an unknown guard.
-        if (auto *entered = model.value(step.guard); entered && entered->isZero())
-          continue;
+      auto replay = vereda::witness::replayTrace(model, trace, checks, idx,
+                                                  {vereda::witness::ReplayVisitor::ScalarBarrier});
+      if (replay.barrier) {
         // The model does not outlive this call, so keep the trace as text.
         std::string text;
         raw_string_ostream os(text);
         vereda::witness::printCounterexample(model, trace, checks, idx, os, showLibraryStates);
-        auto refuse = [text = std::move(text), at = trace.loc(step).display()] {
+        auto refuse = [text = std::move(text), at = trace.loc(*replay.barrier).display()] {
           outs() << text;
           errs() << "vereda: no witness: cannot write a violation witness across an unreplayed "
                     "scalar loop summary at " << at << "\n";

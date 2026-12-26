@@ -1,5 +1,6 @@
 #include "analysis/andersen.h"
 #include "ir/callee.h"
+#include "ir/sanitizer.h"
 #include "util/addresses.h"
 
 #include "analysis/global_pointer_slots.h"
@@ -34,7 +35,7 @@ bool isKnownNoPointerStore(const CallBase &call, StringRef name) {
                                "sched_yield"},
                               name))
     return true;
-  if (name.starts_with("__vereda_check_"))
+  if (name.starts_with("__vereda_check_") || ir::isSanitizerReport(name) || ir::isPointerQuery(name))
     return true;
   if (name.starts_with("__VERIFIER_nondet_") && !call.getType()->isPointerTy())
     return true;
@@ -868,6 +869,8 @@ struct PointsTo::Graph {
             if (call->isBundleOperand(&use) && use->getType()->isPointerTy())
               escapeNode(value(use));
         if (call->isInlineAsm()) {
+          for (auto *global : ir::asmMutableGlobals(*call))
+            escapeNode(value(global));
           handleOpaqueCall(*call);
           continue;
         }
@@ -923,6 +926,11 @@ struct PointsTo::Graph {
     escapedCell = make();
     markUnknown(escapedCell);
     threadResults = make();
+    // Assembly can access a pointer slot without any IR use of its address.
+    ir::forModuleAsmSymbol(*entry.getParent(), [&](GlobalValue *symbol) {
+      if (auto *g = dyn_cast<GlobalVariable>(symbol); g && !g->isConstant())
+        escapeNode(value(g));
+    });
     // A pthread_join that is not called by name may ask for any result.
     if (const Function *join = entry.getParent()->getFunction("pthread_join"))
       if (any_of(join->uses(), [](const Use &use) {

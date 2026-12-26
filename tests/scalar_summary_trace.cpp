@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "solver/solver.h"
 #include "witness/counterexample.h"
+#include "witness/replay.h"
 #include "witness/witness.h"
 #include <llvm/Support/FileSystem.h>
 #include <cassert>
@@ -74,16 +75,16 @@ int main() {
   auto check = [&](walker::Trace &trace) {
     trace.add(walker::Step::Check, t.boolean(true), target, "reach_error");
   };
-  auto text = [&](const walker::Trace &trace) {
+  auto text = [&](const walker::Trace &trace, unsigned id = 0) {
     std::string out;
     llvm::raw_string_ostream os(out);
-    witness::printCounterexample(model, trace, checks, 0, os, false);
+    witness::printCounterexample(model, trace, checks, id, os, false);
     os.flush();
     return out;
   };
-  auto witnessResult = [&](const walker::Trace &trace, bool supported) {
+  auto witnessResult = [&](const walker::Trace &trace, bool supported, unsigned id = 0) {
     std::string output;
-    auto error = witness::violationWitness(model, trace, checks, 0, info, "main",
+    auto error = witness::violationWitness(model, trace, checks, id, info, "main",
         [&](auto write) { llvm::raw_string_ostream os(output); write(os); });
     if (supported) {
       assert(!error);
@@ -186,5 +187,82 @@ int main() {
   empty.summarise(0, index, t.bv(0, 32), t.boolean(true));
   check(empty);
   assert(witnessResult(empty, true).find("result == 99") == std::string::npos);
+  // The walk recorded thread 2 first, but its clock follows thread 1.
+  // Select the same failure for the diagnostic and the witness. Equal
+  // clocks retain program order and unclocked setup precedes both.
+  checks.push_back({checks::Property::Assertion, target, "early failure", "", 2,
+                    t.boolean(true)});
+  checks.push_back({checks::Property::Unwinding, target, "cut", "", 1, t.boolean(true)});
+  checks.push_back({checks::Property::MemoryLeak, target, "live", "", 1, t.boolean(false)});
+  checks.push_back({checks::Property::Assertion, target, "candidate", "", 3, t.boolean(true)});
+  checks.back().baseCandidate = 0;
+  walker::Trace interleaved;
+  assignment(interleaved, "setup", 1);
+  interleaved.clock = t.bv(20, 64);
+  interleaved.thread = 2;
+  assignment(interleaved, "later", 2);
+  interleaved.add(walker::Step::Call, t.boolean(true), call, "__VERIFIER_nondet_int", t.bv(22, 32));
+  interleaved.add(walker::Step::ScalarSummary, t.boolean(true), summary, "");
+  check(interleaved);
+  interleaved.thread = 1;
+  interleaved.clock = t.bv(10, 64);
+  for (unsigned id : {2u, 3u, 4u})
+    interleaved.add(walker::Step::Check, t.boolean(true), target, "skip", {}, false, id);
+  interleaved.add(walker::Step::Check, t.boolean(false), target, "skip");
+  assignment(interleaved, "early", 3);
+  interleaved.add(walker::Step::Call, t.boolean(true), call, "__VERIFIER_nondet_int", t.bv(11, 32));
+  interleaved.add(walker::Step::Check, t.boolean(true), target, "reach_error", {}, false, 1);
+  check(interleaved);
+  auto selected = witness::firstViolation(model, interleaved, checks, 0);
+  assert(selected == 1);
+  auto ordered = text(interleaved, selected);
+  assert(ordered.find("setup = 1;") < ordered.find("early = 3;"));
+  assert(ordered.find("early = 3;") != std::string::npos);
+  assert(ordered.find("later =") == std::string::npos);
+  assert(ordered.find("ABSTRACT SUMMARY") == std::string::npos);
+  assert(ordered.find("thread 1\n  early failure") != std::string::npos);
+  auto sequence = witnessResult(interleaved, true, selected);
+  assert(sequence.find("result == 11") != std::string::npos);
+  assert(sequence.find("result == 22") == std::string::npos);
+
+  // The driver must request an exact rerun when a marker moves before
+  // the target, even when the target came first in the recorded trace.
+  auto barrier = [&](const walker::Trace &trace, size_t id) {
+    return witness::replayTrace(model, trace, checks, id, {witness::ReplayVisitor::ScalarBarrier})
+        .barrier;
+  };
+  assert(!barrier(interleaved, selected));
+  assert(!barrier(skipped, 0));
+  walker::Trace hidden;
+  hidden.clock = t.bv(20, 64);
+  check(hidden);
+  hidden.clock = t.bv(10, 64);
+  hidden.add(walker::Step::ScalarSummary, t.boolean(true), summary, "");
+  assert(barrier(hidden, 0));
+  witnessResult(hidden, false);
+  assert(text(hidden).find("ABSTRACT SUMMARY") != std::string::npos);
+
+  // Move a resumed summary ahead of a later use of its call site.
+  // The suffix lookup follows clock order but the template indices
+  // and the iteration lower bound still refer to the original trace.
+  walker::Trace moved;
+  moved.clock = t.bv(20, 64);
+  moved.add(walker::Step::Call, t.boolean(true), call, "__VERIFIER_nondet_int", t.bv(77, 32));
+  check(moved);
+  moved.clock = t.bv(10, 64);
+  auto from = moved.size();
+  moved.add(walker::Step::Call, t.boolean(true), call, "__VERIFIER_nondet_int",
+            t.add(index, t.bv(10, 32)));
+  assignment(moved, "selected", 9);
+  moved.summarise(from, index, t.bv(4, 32), t.boolean(true), t.bv(2, 32));
+  auto inputs = witnessResult(moved, true);
+  assert(inputs.find("result == 11") == std::string::npos);
+  assert(inputs.find("result == 12") < inputs.find("result == 13"));
+  assert(inputs.find("result == 13") < inputs.find("result == 77"));
+  assert(inputs.find("result == 77") != std::string::npos);
+  auto states = text(moved);
+  assert(states.find("ARRAY SUMMARY") < states.find("selected = 9;"));
+  assert(states.find("selected = 9;") != std::string::npos);
+
   llvm::sys::fs::remove(path);
 }

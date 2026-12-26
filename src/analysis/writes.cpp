@@ -798,7 +798,7 @@ struct Writes {
     if (c.isInlineAsm()) {
       auto memory = ir::asmMemory(c);
       if (!memory)
-        throw Unsupported("a loop transition over jumping inline assembly");
+        throw Unsupported("a loop transition over unsupported inline assembly");
       if (!memory->mayWrite())
         return;
       if (memory->clobber) {
