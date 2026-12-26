@@ -607,9 +607,7 @@ static std::vector<Candidate> relationalAtHeader(const BasicBlock &selected,
 // A[i] != 0; i++), with A's last element 0) says nothing about i, so
 // intervals lose it, yet the bound is inductive while the loop keeps the
 // element that stops it.
-static std::vector<Candidate> sizeCandidates(Function &f) {
-  DominatorTree dt(f);
-  LoopInfo li(dt);
+static std::vector<Candidate> sizeCandidates(Function &f, LoopInfo &li) {
   const DataLayout &dl = f.getDataLayout();
   std::vector<Candidate> out;
   for (Instruction &i : instructions(f)) {
@@ -659,7 +657,8 @@ std::vector<Candidate> relationalCandidates(const BasicBlock &selected) {
 // rather than constructing their quadratic pair set (notably ECA dispatchers).
 // No proposal is trusted: entry and preservation use the ordinary consumer.
 static std::vector<Candidate> globalCellCandidates(Function &entry,
-                                                    ArrayRef<Candidate> scalarCandidates) {
+                                                    ArrayRef<Candidate> scalarCandidates,
+                                                    LoopCache &cache) {
   constexpr unsigned maxCellsPerWriter = 8, maxConstantsPerCell = 8;
   struct Cell {
     GlobalVariable *global;
@@ -705,7 +704,6 @@ static std::vector<Candidate> globalCellCandidates(Function &entry,
   // This is a CFG/call-graph test, independent of task size or solve time.
   // Mark descendants too: proposing at the inner header would reintroduce
   // the same obligations into its enclosing step.
-  LoopCache cache;
   SmallPtrSet<const BasicBlock *, 32> nestedHeaders;
   for (Function *f : reachable) {
     auto &li = cache.get(*f).loops;
@@ -2574,7 +2572,9 @@ static void postLoopComparisons(Function &f, LoopInfo &loops, DominatorTree &dt,
 
 std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecurrences,
                                            bool quotientProducts,
-                                           CandidateCallOptions calls) {
+                                           CandidateCallOptions calls, ModuleAnalyses *shared) {
+  std::optional<ModuleAnalyses> local;
+  ModuleAnalyses &analyses = shared ? *shared : local.emplace();
   std::vector<Candidate> out =
       additionalRecurrences ? std::vector<Candidate>{} : intervalCandidates(entry, calls);
   // Relational templates can require several refutation queries. Existing
@@ -2583,7 +2583,7 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   if (additionalRecurrences) {
     bool forgotGlobals = false;
     auto scalar = intervalCandidates(entry, calls, &forgotGlobals);
-    for (auto &c : globalCellCandidates(entry, scalar))
+    for (auto &c : globalCellCandidates(entry, scalar, analyses))
       out.push_back(std::move(c));
     // Optimistically preserving a cell through opaque calls gives a unary
     // proposal, not evidence that it correlates with every bounded cell.
@@ -2602,16 +2602,15 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
   for (const Candidate &c : out)
     if (c.terms.size() == 1)
       bounded.insert(c.terms.front().first);
-  Andersen graph(entry);
+  Andersen graph(entry, &analyses);
   SmallPtrSet<Function *, 16> seen;
   SmallVector<Function *, 16> work{&entry};
   while (!work.empty()) {
     Function *f = work.pop_back_val();
     if (f->isDeclaration() || !seen.insert(f).second)
       continue;
+    auto &[dt, loops] = analyses.get(*f);
     if (!additionalRecurrences) {
-      DominatorTree dt(*f);
-      LoopInfo loops(dt);
       for (Loop *loop : loops) predicateCounts(loops, *loop, out);
       // A checked finite pointer set can keep the first symbolic load
       // from expanding into a read at an arbitrary byte of every object.
@@ -2647,15 +2646,10 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
       // A property inside the nest may fail in the abstract step before it
       // reaches an inner cut. Propose the enclosing counter comparisons at
       // their own header, where entry and preservation can check them.
-      DominatorTree dt(*f);
-      LoopInfo loops(dt);
       ElementGoals goals;
       Goals comparisons;
       if (calls.unreachCall)
         postLoopComparisons(*f, loops, dt, goals, comparisons, out);
-      std::optional<ComponentRecurrences> recurrences;
-      if (!comparisons.empty())
-        recurrences.emplace(*f, dt, loops);
       for (Loop *loop : loops.getLoopsInPreorder())
         if (!loop->getSubLoops().empty())
           for (auto &c : comparisonRanges(*loop, true))
@@ -2670,13 +2664,13 @@ std::vector<Candidate> reachableCandidates(Function &entry, bool additionalRecur
         stackCells(*loop, dt, out);
         writtenPrefix(*loop, goals, out);
         if (!comparisons.empty())
-          readPrefix(*loop, comparisons, dt, recurrences->se, out);
+          readPrefix(*loop, comparisons, dt, analyses.scev(*f, false), out);
       }
     }
-    for (auto &c : recurrenceCandidates(*f, additionalRecurrences, &graph))
+    for (auto &c : recurrenceCandidates(*f, additionalRecurrences, &graph, &analyses))
       out.push_back(std::move(c));
     if (!additionalRecurrences)
-      for (auto &c : sizeCandidates(*f))
+      for (auto &c : sizeCandidates(*f, loops))
         if (!bounded.contains(c.terms.front().first))
           out.push_back(std::move(c));
     for (Instruction &i : instructions(f))

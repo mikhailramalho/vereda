@@ -3,6 +3,7 @@
 #include "analysis/andersen.h"
 #include "analysis/candidates.h"
 #include "analysis/race.h"
+#include "analysis/loop_cache.h"
 #include <cassert>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/AsmParser/Parser.h>
@@ -70,7 +71,8 @@ static void check(unsigned bits) {
     assert(p);
     return p;
   };
-  Andersen graph(*main);
+  vereda::analysis::ModuleAnalyses analyses;
+  Andersen graph(*main, &analyses);
   using T = Andersen::Target;
   T a{module->getNamedGlobal("a"), 0}, b{module->getNamedGlobal("b"), 0};
   T nil{nullptr, 0}, heap{var("heap"), 0};
@@ -147,7 +149,14 @@ static void checkPointsTo() {
     assert(p);
     return p;
   };
-  PointsTo pt(*mainFn);
+  workerFn->addFnAttr("no-builtins");
+  vereda::analysis::ModuleAnalyses analyses;
+  const auto &pt = analyses.pointsTo(*mainFn);
+  assert(&pt == &analyses.pointsTo(*mainFn));
+  assert(&pt != &analyses.pointsTo(*mainFn, false));
+  assert(&pt != &analyses.pointsTo(*workerFn));
+  assert(&analyses.scev(*mainFn, false) == &analyses.scev(*mainFn, true));
+  assert(&analyses.scev(*workerFn, true) != &analyses.scev(*workerFn, false));
   assert(pt.valid());
   const Value *heap = var(mainFn, "h");
   const Value *arr = module->getNamedGlobal("arr");
@@ -648,7 +657,42 @@ static void checkCalleeGrowth() {
   assert(targets.complete && targets.objects.size() == 10);
 }
 
+static void checkImplicitAccesses() {
+  LLVMContext context;
+  SMDiagnostic error;
+  auto module = parseAssemblyString(R"ir(
+    module asm ".quad module_slot"
+    @target = global i32 0
+    @module_slot = global ptr @target
+    @"\01slot42" = global ptr @target
+    @private_slot = global ptr @target
+    declare i64 @__VERIFIER_pointer_offset(ptr)
+    declare void @__ubsan_handle_nonnull_arg(ptr)
+    define void @main() {
+      call void asm sideeffect "movq $$0, slot${0:c}(%rip)", "i,~{memory}"(i32 42)
+      %off = call i64 @__VERIFIER_pointer_offset(ptr @private_slot)
+      call void @__ubsan_handle_nonnull_arg(ptr @private_slot)
+      %p = load ptr, ptr @private_slot
+      %q = load ptr, ptr @"\01slot42"
+      %r = load ptr, ptr @module_slot
+      ret void
+    }
+  )ir", error, context);
+  assert(module);
+  auto *entry = module->getFunction("main");
+  PointsTo pt(*entry);
+  assert(pt.valid());
+  auto *symbols = entry->getValueSymbolTable();
+  assert(pt.escaped(module->getNamedGlobal("\1slot42")));
+  assert(pt.escaped(module->getNamedGlobal("module_slot")));
+  assert(!pt.escaped(module->getNamedGlobal("private_slot")));
+  assert(pt.targets(symbols->lookup("p")).complete);
+  assert(!pt.targets(symbols->lookup("q")).complete);
+  assert(!pt.targets(symbols->lookup("r")).complete);
+}
+
 int main() {
+  checkImplicitAccesses();
   checkCalleeGrowth();
   checkGaps();
   checkWideRace();

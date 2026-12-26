@@ -20,7 +20,11 @@ namespace vereda::analysis {
 
 Loops::Loops(Function &f, DominatorTree &dt, LoopInfo &li, const TargetLibraryInfoImpl &tlii,
              Counted counted, bool threads)
-    : dt(dt), tli(tlii, &f), ac(f), se(f, tli, ac, dt, li), counted(counted), threads(threads) {}
+    : dt(dt), owned(std::make_unique<Evolution>(f, dt, li, tlii)), se(owned->se),
+      counted(counted), threads(threads) {}
+
+Loops::Loops(DominatorTree &dt, ScalarEvolution &se, Counted counted, bool threads)
+    : dt(dt), se(se), counted(counted), threads(threads) {}
 
 const Summary *Loops::summary(const Loop *l) {
   if (auto it = cache.find(l); it != cache.end())
@@ -750,7 +754,11 @@ std::optional<Summary> Loops::match(const Loop *l, const Loop *leaf) {
     if (!signedPred && !unsignedPred)
       return std::nullopt;
     bool inclusive = pred == ICmpInst::ICMP_SLE || pred == ICmpInst::ICMP_ULE;
-    auto *ar = dyn_cast<SCEVAddRecExpr>(se.getSCEV(tested));
+    // The latch can receive its unit update from a completed inner loop.
+    // Use the same recurrence as the walker uses to evaluate the exit.
+    if (!tested->getType()->isIntegerTy())
+      return std::nullopt;
+    auto *ar = dyn_cast_or_null<SCEVAddRecExpr>(evolution(l, tested));
     if (!ar || ar->getLoop() != l || !ar->getStepRecurrence(se)->isOne())
       return std::nullopt;
     const SCEV *stop = nullptr;

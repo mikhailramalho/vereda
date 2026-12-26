@@ -24,7 +24,8 @@ namespace vereda::analysis {
 
 class Andersen;
 std::vector<Candidate> recurrenceCandidates(llvm::Function &f, bool additional = false,
-                                             Andersen *graph = nullptr);
+                                             Andersen *graph = nullptr,
+                                             ModuleAnalyses *shared = nullptr);
 
 // The constant c with phi's next value phi + c on every path through loop,
 // through adds and subs of constants, merges and selects; none when paths
@@ -33,6 +34,7 @@ std::optional<llvm::APInt> constantStep(llvm::PHINode &phi, llvm::Loop &loop);
 
 // Signed differences from an increasing recurrence's start and header limit.
 // Wrapping can refute these proposals; the step must check both obligations.
-std::vector<Candidate> recurrenceBoundCandidates(const llvm::BasicBlock &header);
+std::vector<Candidate> recurrenceBoundCandidates(const llvm::BasicBlock &header,
+                                                  ModuleAnalyses *shared = nullptr);
 
 } // namespace vereda::analysis

@@ -35,6 +35,7 @@ llvm_map_components_to_libnames(llvm_libs core irreader support passes linker)
 # One static library for every stage; the driver and the unit tests link it.
 add_library(libvereda STATIC
   src/analysis/source_invariant.cpp
+  src/analysis/loop_cache.cpp
   src/analysis/andersen.cpp
   src/analysis/pointer_bytes.cpp
   src/analysis/global_pointer_slots.cpp
@@ -72,6 +73,7 @@ add_library(libvereda STATIC
   src/walker/walker.cpp
   src/solver/float_boxes.cpp
   src/solver/solver.cpp
+  src/witness/replay.cpp
   src/witness/counterexample.cpp
   src/witness/witness.cpp)
 set_target_properties(libvereda PROPERTIES OUTPUT_NAME vereda)

@@ -1,7 +1,9 @@
 // Stage analysis: prove race freedom from points-to targets, thread lifetimes,
 // pre-spawn publication, and lockset protection at each access.
+#include "analysis/loop_cache.h"
 #include "analysis/race.h"
 #include "analysis/andersen.h"
+#include "analysis/thread_graph.h"
 #include "analysis/index_range.h"
 #include "ir/address_integers.h"
 #include "ir/callee.h"
@@ -74,7 +76,7 @@ enum class PointerFlow { Local, Number };
 
 const Function *workerAt(const CallInst &c) {
   const Function *f = ir::calledFunction(c);
-  if (!f || !f->isDeclaration() || f->getName() != "pthread_create" || c.arg_size() != 4)
+  if (!f || !f->isDeclaration() || ir::syncOp(f->getName()) != ir::SyncOp::Create || c.arg_size() != 4)
     return nullptr;
   return dyn_cast<Function>(c.getArgOperand(2));
 }
@@ -172,10 +174,11 @@ bool confined(const Function &entry, const Value *root, PointerFlow flow,
 }
 
 class Proof {
+  ThreadGraph graph;
   Function &entry;
   const DataLayout &dl;
-  PointsTo pt;
-  std::map<Function *, std::unique_ptr<DominatorTree>> doms;
+  ModuleAnalyses &analyses;
+  const PointsTo &pt;
   SmallPtrSet<BasicBlock *, 16> repeated;
   SmallPtrSet<Function *, 8> cyclesKnown;
   SmallPtrSet<Function *, 8> active;
@@ -200,10 +203,7 @@ class Proof {
   IndexRanges ranges;
 
   DominatorTree &dom(Function &f) {
-    auto &tree = doms[&f];
-    if (!tree)
-      tree = std::make_unique<DominatorTree>(f);
-    return *tree;
+    return analyses.get(f).dt;
   }
 
   bool cyclic(BasicBlock *bb) {
@@ -475,7 +475,7 @@ class Proof {
         continue;
       auto *c = dyn_cast<CallInst>(user);
       auto *fn = c ? ir::calledFunction(*c) : nullptr;
-      if (create || !fn || fn->getName() != "pthread_create" || !c->isArgOperand(&use) ||
+      if (create || !fn || ir::syncOp(fn->getName()) != ir::SyncOp::Create || !c->isArgOperand(&use) ||
           c->getArgOperandNo(&use) != 0 || cyclic(c->getParent()) ||
           !dom(*c->getFunction()).dominates(c, load))
         return;
@@ -495,7 +495,8 @@ class Proof {
   // a symbolic index into one global array is not a singleton lock.
   static bool isMutexInit(const Instruction &i) {
     const Function *f = ir::calledFunction(cast<CallBase>(i));
-    return f && (f->getName() == "pthread_mutex_init" || f->getName() == "__vereda_mutex_init");
+    auto op = f ? ir::syncOp(f->getName()) : ir::SyncOp::None;
+    return op == ir::SyncOp::MutexInit || op == ir::SyncOp::ModelMutexInit;
   }
 
   std::optional<Lock> resolveMutex(Value *ptr) {
@@ -575,19 +576,21 @@ class Proof {
       return record(spawn, outer ? outer : &c, state, ms->getRawDest(), std::nullopt, true, false);
     }
     StringRef name = fn->getName();
+    auto edge = graph.edge(c, name);
+    auto op = edge.op;
     bool library = ir::hasLibrarySemantics(*fn);
     if (!fn->isDeclaration() &&
-        !(library && (name == "pthread_mutex_init" || ir::outputWithoutCountStore(c, name) ||
+        !(library && (op == ir::SyncOp::MutexInit || ir::outputWithoutCountStore(c, name) ||
                       name.starts_with("pthread_cond_") || ir::returnsFreshBlock(name) ||
                       name == "free" || name == "sleep" || name == "usleep" ||
                       name == "sched_yield")))
       return !name.starts_with("pthread_") && call(*fn, spawn, outer ? outer : &c, state);
-    if (name.starts_with("pthread_") && name != "pthread_exit" && !c.getType()->isIntegerTy(32))
+    if (name.starts_with("pthread_") && op != ir::SyncOp::Exit && !c.getType()->isIntegerTy(32))
       return false;
-    if (name == "pthread_create") {
-      if (c.arg_size() != 4 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+    if (op == ir::SyncOp::Create) {
+      if (!edge.defaultSpawn())
         return false;
-      auto *worker = dyn_cast<Function>(c.getArgOperand(2)->stripPointerCasts());
+      auto *worker = edge.worker();
       if (!worker || worker->isDeclaration() || worker->isVarArg() || worker->arg_size() > 1 ||
           (worker->arg_size() && !worker->getArg(0)->getType()->isPointerTy()) ||
           !worker->getReturnType()->isPointerTy())
@@ -598,12 +601,12 @@ class Proof {
         Function *root = site->getFunction();
         thread.reset(new Thread{spawn, &c, site, (spawn && spawn->many) || !once(&c, *root)});
       }
-      return recordTyped(spawn, site, state, c.getArgOperand(0), dl.getIntPtrType(c.getContext()),
+      return recordTyped(spawn, site, state, edge.handle, dl.getIntPtrType(c.getContext()),
                          true, false) &&
              scan(*worker, thread.get(), nullptr, {});
     }
-    if (name == "pthread_join") {
-      if (c.arg_size() != 2 || !isa<ConstantPointerNull>(c.getArgOperand(1)))
+    if (op == ir::SyncOp::Join) {
+      if (!edge.ignoresResult())
         return false;
       if (!outer)
         noteJoin(c, spawn);
@@ -614,12 +617,12 @@ class Proof {
              record(spawn, outer ? outer : &c, state, c.getArgOperand(0),
                     std::nullopt, true, false);
     }
-    if (name == "pthread_mutex_init" || name == "__vereda_mutex_init") {
+    if (op == ir::SyncOp::MutexInit || op == ir::SyncOp::ModelMutexInit) {
       if (spawn || !c.getType()->isIntegerTy(32) ||
-          c.arg_size() != (name == "pthread_mutex_init" ? 2u : 4u) ||
+          c.arg_size() != (op == ir::SyncOp::MutexInit ? 2u : 4u) ||
           !isa<ConstantPointerNull>(c.getArgOperand(1)))
         return false;
-      auto g = resolveMutex(c.getArgOperand(0));
+      auto g = resolveMutex(edge.mutex);
       // Initialising a held mutex releases it in effect: refuse rather
       // than keep the accesses after it protected.
       if (!g) {
@@ -633,7 +636,7 @@ class Proof {
       if (state.locks.count(*g))
         return false;
       mutexes.insert(*g);
-      if (name == "__vereda_mutex_init") {
+      if (op == ir::SyncOp::ModelMutexInit) {
         auto *size = dyn_cast<ConstantInt>(c.getArgOperand(2));
         auto *align = dyn_cast<ConstantInt>(c.getArgOperand(3));
         if (!size || !align || size->getValue() != lockWidths.at(*g) ||
@@ -643,22 +646,22 @@ class Proof {
       mutexInits.emplace_back(*g, outer ? outer : &c);
       return true;
     }
-    if (name == "pthread_mutex_lock" || name == "pthread_mutex_unlock") {
+    if (op == ir::SyncOp::MutexLock || op == ir::SyncOp::MutexUnlock) {
       if (c.arg_size() != 1)
         return false;
-      auto g = resolveMutex(c.getArgOperand(0));
+      auto g = resolveMutex(edge.mutex);
       if (!g)
-        return noteUnknownMutex(c, name == "pthread_mutex_unlock", state);
+        return noteUnknownMutex(c, op == ir::SyncOp::MutexUnlock, state);
       mutexes.insert(*g);
-      if (name == "pthread_mutex_lock")
+      if (op == ir::SyncOp::MutexLock)
         return state.locks.insert(*g).second;
       if (!state.locks.erase(*g))
         distrusted.insert(*g);
       return true;
     }
     // Waiting releases the mutex and takes it again: no access lies between.
-    if (name == "pthread_cond_wait" || name == "pthread_cond_timedwait") {
-      auto g = c.arg_size() >= 2 ? resolveMutex(c.getArgOperand(1)) : std::nullopt;
+    if (ir::condWait(op)) {
+      auto g = c.arg_size() >= 2 ? resolveMutex(edge.mutex) : std::nullopt;
       if (!g || state.depth)
         return false;
       mutexes.insert(*g);
@@ -669,18 +672,18 @@ class Proof {
              (c.arg_size() == 2 || record(spawn, outer ? outer : &c, state, c.getArgOperand(2),
                                           std::nullopt, false, false));
     }
-    if ((name == "pthread_cond_signal" || name == "pthread_cond_broadcast") && c.arg_size() == 1)
+    if ((op == ir::SyncOp::CondSignal || op == ir::SyncOp::CondBroadcast) && c.arg_size() == 1)
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true, true);
-    if (name == "pthread_cond_init" && c.arg_size() == 2 &&
+    if (op == ir::SyncOp::CondInit && c.arg_size() == 2 &&
         isa<ConstantPointerNull>(c.getArgOperand(1)))
       return record(spawn, outer ? outer : &c, state, c.getArgOperand(0), std::nullopt, true,
                     false);
-    if (name == "pthread_mutex_trylock") {
+    if (op == ir::SyncOp::MutexTrylock) {
       if (c.arg_size() != 1 || !c.hasOneUse())
         return false;
       auto *cmp = dyn_cast<ICmpInst>(*c.user_begin());
       auto *br = dyn_cast<CondBrInst>(c.getParent()->getTerminator());
-      auto g = resolveMutex(c.getArgOperand(0));
+      auto g = resolveMutex(edge.mutex);
       if (!g || !cmp || !br || br->getCondition() != cmp ||
           br->getSuccessor(0) == br->getSuccessor(1) ||
           !cmp->hasOneUse() || !cmp->isEquality() ||
@@ -695,20 +698,20 @@ class Proof {
       mutexes.insert(*g);
       return !state.locks.count(*g);
     }
-    if ((name == "__VERIFIER_atomic_begin" || name == "__VERIFIER_atomic_end") &&
+    if (ir::atomicMarker(op) &&
         (!c.arg_empty() || !c.getType()->isVoidTy()))
       return false;
-    if (name == "__VERIFIER_atomic_begin") {
+    if (op == ir::SyncOp::AtomicBegin) {
       ++state.depth;
       return true;
     }
-    if (name == "__VERIFIER_atomic_end") {
+    if (op == ir::SyncOp::AtomicEnd) {
       if (!state.depth)
         return false;
       --state.depth;
       return true;
     }
-    if (name == "pthread_exit")
+    if (op == ir::SyncOp::Exit)
       return !state.depth;
     if (ir::returnsFreshBlock(name)) {
       allocators[&c].insert(spawn);
@@ -806,7 +809,7 @@ class Proof {
           if (auto *cmp = dyn_cast<ICmpInst>(br->getCondition())) {
             if (auto *c = dyn_cast<CallInst>(cmp->getOperand(0));
                 c && ir::calledFunction(*c) &&
-                ir::calledFunction(*c)->getName() == "pthread_mutex_trylock") {
+                ir::syncOp(ir::calledFunction(*c)->getName()) == ir::SyncOp::MutexTrylock) {
               unsigned success = cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
               auto g = resolveMutex(c->getArgOperand(0));
               if (next == br->getSuccessor(success) && g)
@@ -854,7 +857,16 @@ class Proof {
 
   // Whether t has ended whenever its parent has. A thread that calls
   // pthread_exit can end without its joins.
+  DenseMap<const Thread *, bool> parentCompletion;
   bool endsWithParent(const Thread *t) {
+    // The join map is complete before pairwise checks start.
+    auto [it, fresh] = parentCompletion.try_emplace(t, false);
+    if (fresh)
+      it->second = joinedOnReturn(t);
+    return it->second;
+  }
+
+  bool joinedOnReturn(const Thread *t) {
     auto it = joined.find({t->parent, t->create, t->site});
     Function *leave = entry.getParent()->getFunction("pthread_exit");
     if (it == joined.end() || (leave && !leave->use_empty()))
@@ -916,7 +928,8 @@ class Proof {
   }
 
 public:
-  explicit Proof(Function &f) : entry(f), dl(f.getParent()->getDataLayout()), pt(f) {}
+  Proof(Function &f, ModuleAnalyses &a)
+      : entry(f), dl(f.getParent()->getDataLayout()), analyses(a), pt(a.pointsTo(f)) {}
 
   bool run() {
     if (!pt.valid())
@@ -961,16 +974,16 @@ public:
       list.erase(std::unique(list.begin(), list.end()), list.end());
       // Ordinary accesses must not touch synchronization bytes. Distinct
       // data fields in a structure containing a mutex remain ordinary data.
-      for (Lock m : mutexes)
-        if (m.first == obj)
+      if (auto *g = dyn_cast<GlobalVariable>(obj))
+        for (auto m = mutexes.lower_bound({g, 0}); m != mutexes.end() && m->first == g; ++m)
           for (const Access &a : list)
-            if (!disjoint(m.second, m.second + lockWidths.at(m), 0, a))
+            if (!disjoint(m->second, m->second + lockWidths.at(*m), 0, a))
               return false;
-      for (const Unknown &m : unknownMutexes)
-        if (m.object == obj)
-          for (const Access &a : list)
-            if (!disjoint(m.begin, m.end, m.stride, a))
-              return false;
+      for (auto m = unknownMutexes.lower_bound({obj, 0, 0, 0});
+           m != unknownMutexes.end() && m->object == obj; ++m)
+        for (const Access &a : list)
+          if (!disjoint(m->begin, m->end, m->stride, a))
+            return false;
       bool threadPrivateLocal = false;
       // Storage a thread creates for itself. Another execution of the same
       // creation reaches it only through a pointer some object holds: a
@@ -998,5 +1011,10 @@ bool collectNumericPointers(const Function &entry, const Value *root,
   return confined(entry, root, PointerFlow::Number, proved);
 }
 
-bool provesRaceFreedom(Function &entry) { return Proof(entry).run(); }
+bool provesRaceFreedom(Function &entry, ModuleAnalyses *shared) {
+  if (shared)
+    return Proof(entry, *shared).run();
+  ModuleAnalyses local;
+  return Proof(entry, local).run();
+}
 } // namespace vereda::analysis
