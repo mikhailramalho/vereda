@@ -1,5 +1,7 @@
-// RUN: -m32 --property unreach-call --max-k-step 1
-// RUN: -m64 --property unreach-call --max-k-step 1
+// RUN: -m32 --property unreach-call --max-k-step 1 --witness -
+// RUN: -m64 --property unreach-call --witness -
+// EXPECT: value: "\\\\result == 7"
+// EXPECT: type: "target"
 // EXPECT: Summarised
 // EXPECT: ^VERIFICATION FAILED$
 #define R 50

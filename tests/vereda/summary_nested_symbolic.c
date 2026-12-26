@@ -1,9 +1,15 @@
-// RUN: -m32 --property unreach-call --max-k-step 1
-// RUN: -m64 --property unreach-call --max-k-step 1
+// RUN: -m32 --property unreach-call --max-k-step 1 -DR=1000 -DC=4
+// RUN: -m64 --property unreach-call --max-k-step 1 -DR=1000 -DC=4
+// RUN: -m64 --property unreach-call -DR=500 -DC=4
+// RUN: -m64 --property unreach-call -DR=50 -DC=64
+// RUN: -m64 --property unreach-call -DR=50 -DC=255
+// RUN: -m64 --property unreach-call -DR=50 -DC=256
+// RUN: -m64 --property unreach-call -DR=50 -DC=257
+// RUN: -m64 --property unreach-call -DR=50 -DC=600
 // EXPECT: Summarised
 // EXPECT: ^VERIFICATION SUCCESSFUL$
-#define R 1000
-#define C 4
+// The normal incremental settings exercise the extension path that used
+// to leave a symbolic read behind thousands of concrete stores.
 extern void reach_error(void);
 extern unsigned __VERIFIER_nondet_uint(void);
 static unsigned a[R][C];

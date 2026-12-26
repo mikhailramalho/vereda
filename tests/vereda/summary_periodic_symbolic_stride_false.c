@@ -1,5 +1,7 @@
-// RUN: -m32 --property unreach-call
-// RUN: -m64 --property unreach-call
+// RUN: -m32 --property unreach-call --witness -
+// RUN: -m64 --property unreach-call --witness -
+// EXPECT: type: "function_return"
+// EXPECT: type: "target"
 // EXPECT: Summarised
 // EXPECT: ^VERIFICATION FAILED$
 // The stride is selected before extension in the update and after

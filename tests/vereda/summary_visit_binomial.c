@@ -1,7 +1,9 @@
 // RUN: -m32 --property unreach-call --max-k-step 4 --witness -
 // RUN: -m64 --property unreach-call --max-k-step 4 --multi-property --witness -
+// RUN: -m64 --property unreach-call --max-k-step 4 --witness -
 // EXPECT: Summarised
 // EXPECT: ^VERIFICATION SUCCESSFUL$
+// Reduced from s10132.c. Witness generation activates the visit proof.
 // An odd second difference requires a widened falling product. The step
 // proof can use the same binomial terms as the preceding visit.
 extern void reach_error(void);
