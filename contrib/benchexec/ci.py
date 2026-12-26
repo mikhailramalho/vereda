@@ -16,7 +16,8 @@
       the property (the run definition of vereda.xml and esbmc.xml) of a
       shard's tasks
   ci.py summary NEW [OLD]
-      Markdown summary of the BenchExec results under NEW, per tool, the
+      Markdown summary of the BenchExec results under NEW, per tool and
+      SV-COMP category (Concurrency and SoftwareSystems are their own), the
       tools compared on the tasks they all answer correctly, and Vereda's
       tasks gained and lost against those under OLD; exits 1 on a wrong
       verdict of Vereda's
@@ -119,6 +120,31 @@ EXCLUDED = {
 def prop(category):
     """The property a category, or a shard of it, checks."""
     return GROUPS[category.split("-")[0]]
+
+
+# SV-COMP's categories in the order the summary lists them.
+META = ["ReachSafety", "MemSafety", "Concurrency", "NoOverflows", "Termination", "SoftwareSystems"]
+
+
+def meta(category):
+    """The SV-COMP category a set counts in: the concurrent tasks and the
+    software systems have their own, whatever the property, and memory
+    cleanup counts in MemSafety."""
+    group, name = category.split("-")[:2]
+    if name in META:
+        return name
+    return "MemSafety" if group == "MemCleanup" else group
+
+
+def grouped(sets):
+    """(label, sets it covers) for each row of a table: every SV-COMP category
+    in bold, followed by its sets, then all of them."""
+    for m in META:
+        mine = sorted(s for s in sets if meta(s) == m)
+        if mine:
+            yield f"**{m}**", mine
+            yield from ((s, [s]) for s in mine)
+    yield "**All**", sets
 
 
 def expand(categories):
@@ -257,16 +283,16 @@ def kind(run):
 def summary(new_dir, old_dir=None):
     new = load(new_dir)
     tools = sorted(new, key=lambda tool: tool != "Vereda")
-    sets = sorted({r.set for runs in new.values() for r in runs.values()}) + ["All"]
+    sets = sorted({r.set for runs in new.values() for r in runs.values()})
     print("| Set | Tool | Tasks | " + " | ".join(KINDS) + " | Score | CPU time |")
     print("|---" * (len(KINDS) + 5) + "|")
-    for category in sets:
+    for label, members in grouped(sets):
         for tool in tools:
-            runs = [r for r in new[tool].values() if category in ("All", r.set)]
+            runs = [r for r in new[tool].values() if r.set in members]
             counts = collections.Counter(kind(r) for r in runs)
             score = sum(SCORE.get(k, 0) * n for k, n in counts.items())
             cputime = sum(r.cputime for r in runs) / 60
-            print(f"| {category} | {tool} | {len(runs)} | "
+            print(f"| {label} | {tool} | {len(runs)} | "
                   + " | ".join(str(counts[k]) for k in KINDS) + f" | {score} | {cputime:.1f} min |")
     print("\nUnsupported property: Vereda does not check the category's property. Crash: a "
           "signal stopped it. Error: any other run without a verdict or a limit reached.")
@@ -361,15 +387,15 @@ def both_correct(new, a, b, sets):
     print("| Set | Tasks | CPU time | Median CPU time | Faster on "
           "| Peak memory | Median peak memory | Less memory on |")
     print("|---" * 8 + "|")
-    for category in sets:
+    for label, members in grouped(sets):
         runs = [(r, new[b][t]) for t, r in new[a].items()
-                if category in ("All", r.set) and r.category == "correct"
+                if r.set in members and r.category == "correct"
                 and t in new[b] and new[b][t].category == "correct"]
         if not runs:
             continue
         cpu = [(x.cputime, y.cputime) for x, y in runs]
         memory = [(x.memory, y.memory) for x, y in runs]
-        print(f"| {category} | {len(runs)} | {both(cpu, sum, '{:.0f} s')} "
+        print(f"| {label} | {len(runs)} | {both(cpu, sum, '{:.0f} s')} "
               f"| {both(cpu, statistics.median, '{:.2f} s')} | {wins(cpu)} "
               f"| {both(memory, lambda m: sum(m) / 1e9, '{:.1f} GB')} "
               f"| {both(memory, lambda m: statistics.median(m) / 1e6, '{:.0f} MB')} "
