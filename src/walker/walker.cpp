@@ -1295,7 +1295,7 @@ public:
         accessChecks(c, guard, output, type, st);
         mem.store(st, output, t.extract(old, 31, 0), type);
       } else
-        threadAccess(c, output, type, t.extract(old, 31, 0), true, guard, st);
+        threadAccess(c, output, type, t.extract(old, 31, 0), true, guard, st, c.getArgOperand(1));
       enc.bind(&c, t.bv(0, 32));
       return guard;
     }
@@ -2198,7 +2198,7 @@ public:
   DenseMap<const void *, size_t> publishedBytes;
 
   Term threadAccess(Instruction &i, Term p, Type *ty, Term value, bool write,
-                    Term guard, memory::State &st) {
+                    Term guard, memory::State &st, const Value *address = nullptr) {
     if (!ty->isIntegerTy() && !ty->isFloatingPointTy() && !ty->isPointerTy())
       throw Unsupported("unsupported shared memory value");
     uint64_t n = mem.layout().getTypeStoreSize(ty).getFixedValue();
@@ -2264,7 +2264,7 @@ public:
     threadMemoryEvents.clear();
     const Value *site = nullptr;
     if (!eventRegionsUnknown) {
-      const Value *address = getLoadStorePointerOperand(&i);
+      if (!address) address = getLoadStorePointerOperand(&i);
       if (auto *rmw = dyn_cast<AtomicRMWInst>(&i)) address = rmw->getPointerOperand();
       if (auto *cx = dyn_cast<AtomicCmpXchgInst>(&i)) address = cx->getPointerOperand();
       const auto *pt = address ? getPointsTo() : nullptr;
@@ -2291,6 +2291,7 @@ public:
                            trace.thread, index, guard, trace.clock,
                            mem.advance(p, t.bv(b, mem.pointerBits())), v, v.width(), trace.size()};
       e.memory = true;
+      e.startsAccess = b == 0;
       if (fixed && write && workers.empty()) publishedBytes[e.object.id()] = index;
       if (site) eventSites.emplace_back(events.events.size(), site);
       events.events.push_back(e);
@@ -2662,7 +2663,7 @@ public:
         mem.store(written, arg, id, type);
         st = mem.merge({{success, &written}, {t.lnot(success), &st}});
       } else {
-        threadAccess(c, arg, type, id, true, update, st);
+        threadAccess(c, arg, type, id, true, update, st, c.getArgOperand(0));
       }
     } else {
       Term generation = enc.fresh(type, "sc_key_generation");
@@ -2914,7 +2915,7 @@ public:
         // The handle write is an ordinary shared observation as well as a
         // spawn. It uses the create clock and guard.
         handleCreates.push_back({handle, guard, trace.clock});
-        threadAccess(c, handle, type, id, true, guard, st);
+        threadAccess(c, handle, type, id, true, guard, st, c.getArgOperand(0));
       }
       enc.bind(&c, t.bv(0, c.getType()->getIntegerBitWidth()));
       return guard;
@@ -3605,6 +3606,37 @@ public:
     }
   }
 
+  // Outer markers have already passed the balance proof. A single pair
+  // can use consecutive slots when every event in it requires its begin.
+  // Alternative starts or exits keep the general exclusion encoding.
+  void collapseAtomicSections() {
+    const auto &log = events.events;
+    std::vector<concurrency::Events::Section> sections;
+    size_t begin = log.size();
+    Term previous;
+    for (size_t i = 0; i < log.size(); ++i) {
+      const auto &e = log[i];
+      if (e.kind == concurrency::Event::AtomicBegin) {
+        if (begin != log.size()) return;
+        begin = i;
+      } else if (begin != log.size()) {
+        if (e.thread != log[begin].thread ||
+            (!t.entailsFast(e.guard, previous) && !t.entails(e.guard, log[begin].guard)))
+          return;
+        if (e.kind == concurrency::Event::AtomicEnd) {
+          // A preceding run of local instructions can share the begin clock.
+          size_t first = begin;
+          while (first && log[first - 1].clock == log[begin].clock) --first;
+          sections.push_back({first, i});
+          begin = log.size();
+        }
+      } else if (e.kind == concurrency::Event::AtomicEnd)
+        return;
+      previous = e.guard;
+    }
+    if (begin == log.size()) events.sections = std::move(sections);
+  }
+
   // Move each enabled prefix left to its successful acquisition. No
   // foreign successful acquire can intervene before release. Failed
   // blocking calls have no state transition and deadlock observes final
@@ -4106,7 +4138,24 @@ public:
     if (!eventRegionsUnknown)
       for (auto [index, site] : eventSites)
         events.events[index].region = eventRegions.getLeaderValue(site);
-    collapseMutexSections();
+    else {
+      // A symbolic offset need not hide object identity. Only switch
+      // partitions when every memory address has a concrete object.
+      // Never mix points-to leaders with object IDs.
+      for (auto &event : events.events)
+        if (event.memory) {
+          Term id = mem.object(event.object);
+          if (!t.constant(id)) {
+            for (auto &e : events.events) e.region = nullptr;
+            break;
+          }
+          event.region = id.id();
+        }
+    }
+    if (atomicRegions && atomicBalanced)
+      collapseAtomicSections();
+    else
+      collapseMutexSections();
     auto coverage = concurrency::sequentiallyConsistent(t, events);
     // Each lifetime obligation only compares uses of one identity.
     // Keep ledger order within each bucket, including conditional uses.
@@ -15399,7 +15448,7 @@ private:
     }
     for (uint64_t i = 0; i < bytes; ++i)
       threadAccess(c, mem.advance(p, t.bv(i, mem.pointerBits())),
-                   Type::getInt8Ty(c.getContext()), {}, false, guard, st);
+                   Type::getInt8Ty(c.getContext()), {}, false, guard, st, buffer);
   }
 
   // Byte i is read only if it is within the requested length and, for
@@ -15430,7 +15479,7 @@ private:
         accessChecks(c, active, at, byte, st);
         if (string) value = mem.load(st, at, byte);
       } else {
-        value = threadAccess(c, at, byte, {}, false, active, st);
+        value = threadAccess(c, at, byte, {}, false, active, st, buffer);
       }
       if (string)
         guard = t.land(active, t.lnot(t.eq(value, t.bv(0, 8))));
@@ -15484,7 +15533,7 @@ private:
     } else {
       // A shared prefix write can also update the local forwarding shadow.
       // A failed conversion must preserve both that shadow and the ledger.
-      threadAccess(c, p, ty, value, true, assigned, written);
+      threadAccess(c, p, ty, value, true, assigned, written, arg);
     }
     st = mem.ite(assigned, written, st);
   }

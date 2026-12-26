@@ -541,6 +541,89 @@ int main() {
     assert(check(t.land(t.ult(finish, put), t.land(a, b))) == camada::CheckResult::SAT);
   }
 
+  // In a certified balanced section, the first local store dominates
+  // the read. A later enabled alias can still replace it. The high bit
+  // models a tag (or initialization) and must travel with the data.
+  for (bool symbolic : {false, true}) {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto yes = t.boolean(true), x = t.bv(1, 64);
+    auto addr = t.symbol("addr", s.mkBVSort(64));
+    auto replace = t.symbol("replace", s.mkBoolSort());
+    auto close = t.symbol("close", s.mkBoolSort());
+    auto before = t.symbol("before", s.mkBoolSort());
+    auto after = t.symbol("after", s.mkBoolSort());
+    auto read = t.symbol("read", s.mkBVSort(41));
+    auto tagged = t.bv((1ULL << 40) | 7, 41), other = t.bv(7, 41);
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    auto start = clock(0), end = clock(4), first = clock(5), last = clock(6);
+    ledger.events = {
+        {Event::AtomicBegin, 1, 0, yes, start},
+        {Event::Write, 1, 1, yes, clock(1), x, tagged, 41, 0, true},
+        {Event::Write, 1, 2, replace, clock(2), symbolic ? addr : t.bv(2, 64), other, 41, 0, true},
+        {Event::Read, 1, 3, yes, clock(3), x, read, 41, 0, true, t.bv(0, 41)},
+        {Event::AtomicEnd, 1, 4, close, end},
+        {Event::Write, 0, 5, before, first, x, t.bv(9, 41), 41, 0, true},
+        {Event::Local, 0, 6, t.boolean(false), last},
+        {Event::Local, 0, 7, after, last}};
+    ledger.sections.push_back({0, 4});
+    concurrency::sequentiallyConsistent(t, ledger);
+    auto check = [&](encode::Term condition) {
+      return encode::checked(s, s.checkSatAssuming({t.queryTerm(condition)}));
+    };
+    auto replaced = symbolic ? t.land(replace, t.eq(addr, x)) : t.boolean(false);
+    assert(check(t.lnot(t.eq(read, t.ite(replaced, other, tagged)))) == camada::CheckResult::UNSAT);
+    auto later = t.land(t.lnot(close), t.ult(start, last));
+    assert(check(t.land(later, after)) == camada::CheckResult::UNSAT);
+    assert(check(t.land(later, t.land(before, t.lnot(after)))) == camada::CheckResult::SAT);
+    assert(check(t.land(t.land(t.lnot(close), before), t.ult(start, first))) ==
+           camada::CheckResult::UNSAT);
+    assert(check(t.land(close, t.land(after, t.ult(end, last)))) == camada::CheckResult::SAT);
+  }
+
+  // A single call can read disjoint buffers under different guards at
+  // the same clock. A disabled first argument must not hide the second.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto clock = t.symbol("clock", s.mkBVSort(64));
+    auto a = t.symbol("a", s.mkBVSort(8)), b = t.symbol("b", s.mkBVSort(8));
+    ledger.events = {
+        {Event::Read, 0, 0, t.boolean(false), clock, t.bv(1, 64), a, 8, 0, true, t.bv(1, 8)},
+        {Event::Read, 0, 1, t.boolean(true), clock, t.bv(8, 64), b, 8, 0, true, t.bv(2, 8)}};
+    ledger.events[1].startsAccess = true;
+    concurrency::sequentiallyConsistent(t, ledger);
+    assert(s.checkSatAssuming({t.queryTerm(t.lnot(t.eq(b, t.bv(2, 8))))}) ==
+           camada::CheckResult::UNSAT);
+    assert(s.checkSatAssuming({t.queryTerm(t.eq(a, t.bv(3, 8)))}) == camada::CheckResult::SAT);
+  }
+
+  // Slot adjacency alone cannot pair markers. Here a different path
+  // bypasses the middle end and begin, and the final end closes the first.
+  {
+    camada::BitwuzlaSolver s;
+    encode::Terms t(s);
+    Events ledger;
+    auto yes = t.boolean(true), no = t.boolean(false);
+    auto clock = [&](unsigned i) {
+      return t.symbol("clock_" + std::to_string(i), s.mkBVSort(64));
+    };
+    auto end = clock(3), foreign = clock(4);
+    ledger.events = {
+        {Event::AtomicBegin, 0, 0, yes, clock(0)},
+        {Event::AtomicEnd, 0, 1, no, clock(1)},
+        {Event::AtomicBegin, 0, 2, no, clock(2)},
+        {Event::AtomicEnd, 0, 3, yes, end},
+        {Event::Local, 1, 4, yes, foreign}};
+    ledger.sections = {{0, 1}, {2, 3}};
+    concurrency::sequentiallyConsistent(t, ledger);
+    assert(s.checkSatAssuming({t.queryTerm(t.ult(end, foreign))}) == camada::CheckResult::SAT);
+  }
+
   // Two alternative outer ends model branch-specific exits. Either one may
   // close the region, or neither may execute in a stopped prefix. Enumerate
   // all relative orders, including placement of the disabled instructions.

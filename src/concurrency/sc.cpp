@@ -29,7 +29,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     return symbolic.empty() || (!unknown && !symbolic.contains(e.region));
   };
   auto sameAccess = [](const Event &a, const Event &b) {
-    return a.memory && b.memory && a.clock == b.clock && a.region == b.region;
+    return a.memory && b.memory && !b.startsAccess && a.clock == b.clock && a.region == b.region;
   };
   for (size_t i = 0; i < events.size(); ++i) {
     const auto &e = events[i];
@@ -141,13 +141,15 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       clockOf[i] = clockOf[first];
     }
   }
+  auto earlierRank = [&](unsigned from, Term rank, size_t to) {
+    return from < events[to].thread ? t.ule(rank, rankOf[to]) : t.ult(rank, rankOf[to]);
+  };
   auto precedes = [&](size_t a, size_t b) {
     // Slot ranges break rank ties between threads. Within a collapsed
     // section the slots of a single thread can also differ.
     if (events[a].thread == events[b].thread)
       return t.ult(clockOf[a], clockOf[b]);
-    return events[a].thread < events[b].thread ? t.ule(rankOf[a], rankOf[b])
-                                               : t.ult(rankOf[a], rankOf[b]);
+    return earlierRank(events[a].thread, rankOf[a], b);
   };
   // After cutting, concrete spans are either identical or disjoint. A
   // symbolic region keeps its bytes in a single conservative alias class. Opaque
@@ -273,24 +275,41 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
       });
     }
   }
-  // A prefix is valid under the destination guard. Two successive
-  // events of one thread share it if their guards agree and no incoming
-  // lifecycle edge intervenes. A join marker alone does not prove success.
+  // A new continuation can only narrow its parent guard. Reuse the
+  // preceding prefix if it is implied and all its edges were unconditional
+  // at their destinations. A conditional join can become provable under
+  // the stronger guard, so retain the full scan in that case.
   std::vector<size_t> previous(clocks.size(), events.size());
   std::vector<size_t> parent(events.size(), events.size());
-  for (auto &edges : incoming)
+  std::vector<size_t> conditional(clocks.size(), events.size());
+  std::vector<Term> lastGuard(clocks.size());
+  for (auto &edges : incoming) {
     std::sort(edges.begin(), edges.end(), [](const auto &a, const auto &b) { return a.to < b.to; });
+    for (const auto &edge : edges)
+      if (!t.entailsFast(events[edge.to].guard, edge.guard)) {
+        conditional[events[edge.to].thread] = edge.to;
+        break;
+      }
+  }
   for (size_t i = 0; i < events.size(); ++i) {
-    auto &prev = previous[events[i].thread];
-    if (prev == events.size() || events[prev].guard != events[i].guard)
+    const auto &e = events[i];
+    auto &prev = previous[e.thread];
+    auto &limit = conditional[e.thread];
+    const auto &edges = incoming[e.thread];
+    bool prior = !edges.empty() && edges.front().to < i;
+    bool same = prev != events.size() && events[prev].guard == e.guard;
+    // Implications compose along a chain of fresh sc_continue cuts.
+    // After a branch drops an earlier guard, a later destination can
+    // establish it afresh. Only equal guards may share that prefix.
+    if (!same && !(prior && prev < limit && t.entailsFast(e.guard, lastGuard[e.thread]))) {
+      if (prior) limit = 0;
       prev = i;
-    else if (representative[i] == i) {
-      // The guard did not change. Extend the preceding prefix with
-      // only the newly arrived edges, even across a long join chain.
+    } else if (representative[i] == i) {
       parent[i] = prev;
       prev = i;
     }
     representative[i] = prev;
+    lastGuard[e.thread] = e.guard;
   }
   // Exclusive upper bounds allow event zero as a predecessor. Grow
   // only through the highest thread actually present in the prefix.
@@ -376,29 +395,56 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
     if (e.kind == Event::AtomicEnd)
       open[e.thread] = t.land(open[e.thread], t.lnot(e.guard));
   }
-  // Even uncoalesced bytes have identical exclusions when their thread,
-  // clock and guard agree. Their read-from choices remain independent.
-  using Exclusions = std::unordered_map<const void *, std::unordered_set<const void *>>;
-  std::vector<Exclusions> checked(clocks.size());
-  for (size_t i = 0; !regions.empty() && i < events.size(); ++i) {
-    const auto &e = events[i];
-    if (!checked[e.thread][e.clock.id()].insert(e.guard.id()).second) continue;
-    std::vector<Term> ended(clocks.size(), t.boolean(false));
-    for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
-      const auto &region = events[*it];
-      if (region.thread == e.thread) continue;
-      // Every use is guarded by both events. Lifecycle order therefore
-      // suffices even for conditional starts and successful joins.
-      if (ordered(i, *it)) continue;
-      auto &closed = ended[region.thread];
-      if (t.isTrue(closed)) continue;
-      bool earlier = ordered(*it, i);
-      if (region.kind == Event::AtomicEnd)
-        closed = t.lor(closed, earlier ? region.guard
-                                      : t.land(region.guard, precedes(*it, i)));
-      else
-        require(t.land(region.guard, e.guard),
-                earlier ? closed : t.lor(precedes(i, *it), closed));
+  // Paired outer regions in certified slots cannot be interleaved.
+  // A stopped prefix still holds the exclusion past its last slot. For
+  // each foreign thread it suffices to exclude its last enabled clock,
+  // including a later guarded byte sharing an instruction clock.
+  bool paired = !regions.empty() && regions.size() % 2 == 0 && !ledger.sections.empty();
+  for (size_t k = 0; paired && k < regions.size(); k += 2) {
+    size_t a = regions[k], b = regions[k + 1];
+    paired = events[a].kind == Event::AtomicBegin && events[b].kind == Event::AtomicEnd &&
+             events[a].thread == events[b].thread && rankOf[a] == rankOf[b] &&
+             events[a].clock != events[b].clock && t.entails(events[b].guard, events[a].guard);
+  }
+  if (paired) {
+    std::vector<Term> last(clocks.size(), t.bv(0, rankBits));
+    for (size_t i = 0; i < events.size(); ++i) {
+      const auto &e = events[i];
+      if (i && e.clock == events[i - 1].clock && e.guard == events[i - 1].guard) continue;
+      last[e.thread] = t.ite(e.guard, rankOf[i], last[e.thread]);
+    }
+    for (size_t k = 0; k < regions.size(); k += 2) {
+      size_t a = regions[k], b = regions[k + 1];
+      Term stopped = t.land(events[a].guard, t.lnot(events[b].guard));
+      for (size_t thread = 0; thread < clocks.size(); ++thread)
+        if (thread != events[a].thread)
+          require(stopped, earlierRank(thread, last[thread], a));
+    }
+  } else if (!regions.empty()) {
+    // Even uncoalesced bytes have identical exclusions when their thread,
+    // clock and guard agree. Their read-from choices remain independent.
+    using Exclusions = std::unordered_map<const void *, std::unordered_set<const void *>>;
+    std::vector<Exclusions> checked(clocks.size());
+    for (size_t i = 0; i < events.size(); ++i) {
+      const auto &e = events[i];
+      if (!checked[e.thread][e.clock.id()].insert(e.guard.id()).second) continue;
+      std::vector<Term> ended(clocks.size(), t.boolean(false));
+      for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
+        const auto &region = events[*it];
+        if (region.thread == e.thread) continue;
+        // Every use is guarded by both events. Lifecycle order therefore
+        // suffices even for conditional starts and successful joins.
+        if (ordered(i, *it)) continue;
+        auto &closed = ended[region.thread];
+        if (t.isTrue(closed)) continue;
+        bool earlier = ordered(*it, i);
+        if (region.kind == Event::AtomicEnd)
+          closed = t.lor(closed, earlier ? region.guard
+                                        : t.land(region.guard, precedes(*it, i)));
+        else
+          require(t.land(region.guard, e.guard),
+                  earlier ? closed : t.lor(precedes(i, *it), closed));
+      }
     }
   }
   auto alias = [&](const Event &a, const Event &b) {
@@ -433,7 +479,7 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
           later.object != w.object || later.width != w.width) continue;
       if (rankOf[j] == rankOf[k])
         hidden[j] = t.entails(w.guard, later.guard);
-      else if (k < nextEnd[w.thread] && t.entails(w.guard, inside[j]))
+      if (!hidden[j] && k < nextEnd[w.thread] && t.entails(w.guard, inside[j]))
         hidden[j] = t.entails(closes[w.thread], later.guard) ||
                     t.entails(w.guard, later.guard);
     }
@@ -670,6 +716,19 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         continue;
       (same ? local : sources).push_back(j);
     }
+    // A certified section leaves no foreign slot between a local write
+    // and this read. The last surviving local store must actually run and
+    // alias the complete span. Same-clock alternatives need the full rule.
+    if (r.memory && !local.empty() && !ledger.sections.empty()) {
+      size_t j = local.back();
+      const auto &w = events[j];
+      if (rankOf[j] == rankOf[i] && t.isTrue(aliasesRead(j)) &&
+          (local.size() == 1 || events[local[local.size() - 2]].clock != w.clock) &&
+          t.entails(r.guard, w.guard)) {
+        require(r.guard, matches(w.value));
+        continue;
+      }
+    }
     bool sequence = r.memory && all_of(sources, [&](size_t j) { return ordered(j, i); });
     sources.append(local);
     // ordered(a, b) holds under b's guard. Chaining adjacent pairs
@@ -722,24 +781,14 @@ ScheduleCoverage sequentiallyConsistent(encode::Terms &t, const Events &ledger) 
         endIdx = std::lower_bound(ends->begin(), ends->end(), i) - ends->begin();
       }
     }
-    for (size_t k = cell.writes.size(); k-- > 0;) {
-      size_t j = cell.writes[k];
-      while (ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
-        endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
+    // Local candidates form the tail, in program order. Scan it
+    // backwards so each enabled write masks all older local candidates.
+    for (size_t k = sources.size(); k-- > 0;) {
+      size_t j = sources[k];
       const auto &w = events[j];
-      if (&w == &r || t.isFalse(aliasesRead(j)))
-        continue;
-      // Program order excludes future local sources. Of the preceding local
-      // writes, only the last enabled aliasing one can source the read or supply the
-      // strongest local lower bound on its source clock.
       bool local = w.thread == r.thread;
-      if (!local && !hidden.empty() && hidden[j]) continue;
-      if (local ? (j > i || w.clock == r.clock) : ordered(i, j)) continue;
-      // laterLocal already masks older stores by this reader.
-      if (size_t end = last.limit(w.thread); !local && end && ordered(j, end - 1))
-        continue;
-      if (j < overwritten.limit(w.thread))
-        continue;
+      while (local && ends && endIdx > 0 && (*ends)[endIdx - 1] > j)
+        endedAfter = t.lor(endedAfter, events[(*ends)[--endIdx]].guard);
       Term enabled = t.land(w.guard, aliasesRead(j));
       if (local) {
         enabled = t.land(enabled, t.lnot(laterLocal));
