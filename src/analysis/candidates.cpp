@@ -1778,20 +1778,18 @@ static void detach(WitnessExpression &claim) {
 // The resulting claim is still subject to initiation and preservation.
 static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
   auto *header = loop.getHeader();
-  Type *firstType = nullptr;
-  if (none_of(header->phis(), [&](PHINode &phi) {
-        if (!phi.getType()->isIntegerTy())
-          return false;
-        if (!firstType)
-          firstType = phi.getType();
-        return phi.getType() != firstType;
-      }))
+  unsigned intPhis = 0;
+  for (PHINode &phi : header->phis())
+    if (phi.getType()->isIntegerTy())
+      ++intPhis;
+  if (intPhis < 2)
     return;
   constexpr unsigned maxRoutes = 4, maxDepth = 6;
   auto pick = [&](Value *v, unsigned route) {
-    for (unsigned depth = 0; depth != 3; ++depth) {
-      auto *p = dyn_cast<PHINode>(v);
-      if (!p || p->getParent() == header || route >= p->getNumIncomingValues())
+    SmallPtrSet<PHINode *, 8> seen;
+    while (auto *p = dyn_cast<PHINode>(v)) {
+      if (p->getParent() == header || !seen.insert(p).second ||
+          route >= p->getNumIncomingValues())
         break;
       v = p->getIncomingValue(route);
     }
@@ -1842,7 +1840,7 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
       if (!loop.contains(block))
         continue;
       auto collect = [&](auto &&self, Value *v, unsigned depth) -> void {
-        if (v->getType() != narrow.getType())
+        if (v != &narrow)
           if (auto it = updates.find({block, v}); it != updates.end())
             matches.insert(it->second.begin(), it->second.end());
         auto *i = dyn_cast<Instruction>(v);
@@ -1863,6 +1861,8 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
     auto ordered = matches.takeVector();
     llvm::sort(ordered, [](PHINode *a, PHINode *b) { return a->comesBefore(b); });
     for (PHINode *match : ordered) {
+      if (match == &narrow)
+        continue;
       auto &wide = *match;
       for (unsigned edge = 0; edge < narrow.getNumIncomingValues(); ++edge) {
         auto *block = narrow.getIncomingBlock(edge);
@@ -1877,10 +1877,43 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
         if (join && join->getParent() == header) join = nullptr;
         unsigned routes = join ? std::min(maxRoutes, join->getNumIncomingValues()) : 1;
         for (unsigned route = 0; route < routes; ++route) {
+        // Record the exact (joinBlock, pred) path while unwrapping non-header
+        // PHIs (cycle-safe via seen) so sibling PHIs match by predecessor
+        // BasicBlock rather than positional operand index.
+        SmallVector<std::pair<BasicBlock *, BasicBlock *>, 4> path;
+        SmallPtrSet<PHINode *, 8> seen;
+        Value *leftBase = narrow.getIncomingValue(edge);
+        while (auto *p = dyn_cast<PHINode>(leftBase)) {
+          if (p->getParent() == header || !seen.insert(p).second ||
+              route >= p->getNumIncomingValues())
+            break;
+          path.emplace_back(p->getParent(), p->getIncomingBlock(route));
+          leftBase = p->getIncomingValue(route);
+        }
+        auto pickPath = [&](Value *v) -> Value * {
+          SmallPtrSet<PHINode *, 8> seenOther;
+          size_t step = 0;
+          while (auto *p = dyn_cast<PHINode>(v)) {
+            if (p->getParent() == header || !seenOther.insert(p).second)
+              break;
+            if (step < path.size() && p->getParent() == path[step].first) {
+              int idx = p->getBasicBlockIndex(path[step].second);
+              if (idx < 0)
+                return nullptr;
+              v = p->getIncomingValue(idx);
+            } else if (route < p->getNumIncomingValues()) {
+              v = p->getIncomingValue(route);
+            } else {
+              break;
+            }
+            ++step;
+          }
+          return v;
+        };
         for (unsigned arm = 0; arm != 2; ++arm) {
-          Value *left = pick(narrow.getIncomingValue(edge), route);
-          Value *right = pick(wide.getIncomingValue(other), route);
-          if (left == &narrow || right == &wide || isa<Constant>(right))
+          Value *left = leftBase;
+          Value *right = pickPath(wide.getIncomingValue(other));
+          if (!left || !right || left == &narrow || right == &wide || isa<Constant>(right))
             continue;
           WitnessExpression expr;
           expr.origin = "register update field";
@@ -1898,7 +1931,8 @@ static void registerUpdateEqualities(Loop &loop, std::vector<Candidate> &out) {
               for (auto &flag : header->phis()) {
                 int at = flag.getBasicBlockIndex(block);
                 if (at < 0) continue;
-                Value *update = pick(flag.getIncomingValue(at), route);
+                Value *update = pickPath(flag.getIncomingValue(at));
+                if (!update) continue;
                 if (auto *ext = dyn_cast<ZExtInst>(update))
                   update = ext->getOperand(0);
                 if (flag.getType()->isIntegerTy() && update == a->getCondition()) {
