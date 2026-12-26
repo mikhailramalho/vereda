@@ -1,26 +1,20 @@
 # Runs Vereda on SV-COMP's C categories with BenchExec (each with its
 # property, contrib/benchexec/ci.py, which names them <property group>-<name>,
 # as ReachSafety-Loops and MemSafety-Heap), to catch verdict changes: wrong
-# answers and lost ones, and, with tools 'vereda esbmc', ESBMC on the same
-# tasks and runners, to compare the two. Started by hand:
+# answers and lost ones. Started by hand:
 #   gh workflow run benchexec.yml --ref <branch> -f sets=ReachSafety-Loops -f filter='^loops/'
 # or with -f sets=all for every category. build makes the binary once while
 # plan fetches the task files (.yml) the categories' set files name (a
 # shallow, sparse clone from GitLab of about 50 MB, so no cache) and splits
-# each category into shards of at most 4.5 hours, even if every tool ran
-# every task to its time limit (contrib/benchexec/ci.py); for each shard it
+# each category into shards of at most 4.5 hours, even if every task
+# ran to its time limit (contrib/benchexec/ci.py); for each shard it
 # lists the files its tasks need, which the shard's job fetches the same
-# way, at the commit plan used. Each shard runs in its own job, Vereda
-# and then ESBMC, two tasks at a time with 2 cores and 6 GB each, in
-# BenchExec's containers, so both tools' numbers for a task come from the
-# same runner. ESBMC is a release's prebuilt Linux binary, run through the
-# SV-COMP wrapper of the same tag with incremental BMC (esbmc.xml), and
-# doubles the time, so manual runs leave it out unless asked. report merges
-# the shards into one table (table-generator), writes to the job summary
-# each tool's counts and score per category, the time and memory of both on
-# the tasks both answer correctly, and the wrong verdicts, lists Vereda's
-# tasks gained and lost against an earlier run when given one, and fails on
-# a wrong verdict of Vereda's.
+# way, at the commit plan used. Each shard runs in its own job, two tasks at a
+# time with 2 cores and 6 GB each, in BenchExec's containers. report merges
+# the shards into one table (table-generator), writes to the job summary the
+# counts and score per SV-COMP category and set, and the wrong verdicts,
+# lists the tasks gained and lost against an earlier run when given one, and
+# fails on a wrong verdict.
 #
 # BenchExec on GitHub's ubuntu-24.04 runners (docs/survey/
 # 2026-11-24-benchexec-on-github-runners.md): its containers need
@@ -29,10 +23,8 @@
 # It also needs a cgroup of its own with the cpuset, cpu, io, memory and pids
 # controllers. Steps run in the runner service's cgroup, and the runner
 # user's systemd manager gets no cpuset without a drop-in and a restart, so
-# each tool's run step moves its shell into an empty cgroup made for it and
-# execs BenchExec, which is then alone in it, as BenchExec requires. Each
-# tool needs a cgroup of its own: BenchExec leaves its cgroup with
-# controllers enabled for children, where no process may join.
+# the run step moves its shell into an empty cgroup made for it and execs
+# BenchExec, which is then alone in it, as BenchExec requires.
 name: BenchExec
 # A run on fewer tasks than all is titled partial, so nightly.yml never
 # picks it as the baseline to compare a full run with.
@@ -70,16 +62,6 @@ on:
           - incremental
           - k-induction-parallel
         default: k-induction
-      tools:
-        description: Tools to run on each shard; ESBMC doubles the time
-        type: choice
-        options:
-          - vereda
-          - vereda esbmc
-        default: vereda
-      esbmc:
-        description: ESBMC release tag (github.com/esbmc/esbmc), when it runs
-        default: v8.8
 
 permissions:
   contents: read
@@ -152,13 +134,12 @@ jobs:
         env:
           TIMEOUT: ${{ inputs.timeout }}
           FILTER: ${{ inputs.filter }}
-          TOOLS: ${{ inputs.tools }}
           SETS: ${{ inputs.sets }}
         run: |
-          shards=$(contrib/benchexec/ci.py plan sv-benchmarks "$TIMEOUT" "$FILTER" "$TOOLS" $SETS)
+          shards=$(contrib/benchexec/ci.py plan sv-benchmarks "$TIMEOUT" "$FILTER" $SETS)
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
           cd sv-benchmarks/c
-          for tool in $TOOLS; do ls $tool.*.set; done > ../../plan.list
+          ls vereda.*.set > ../../plan.list
           ls *.sparse >> ../../plan.list
           tar -cf ../../plan.tar -T ../../plan.list
 
@@ -226,28 +207,14 @@ jobs:
           cp contrib/benchexec/vereda.?y "$(python3 -c 'import benchexec.tools as t, os; print(os.path.dirname(t.__file__))')"
           tool/vereda --version
 
-      # The release's static binary (with its debug information) and the
-      # wrapper, which runs ./esbmc and needs only Python's standard library.
-      - name: Fetch ESBMC
-        if: contains(inputs.tools, 'esbmc')
-        env:
-          ESBMC: ${{ inputs.esbmc }}
-        run: |
-          curl -sSfL -o esbmc.zip "https://github.com/esbmc/esbmc/releases/download/$ESBMC/esbmc-linux.zip"
-          unzip -q -j esbmc.zip release/bin/esbmc -d esbmc
-          rm esbmc.zip
-          curl -sSfL -o esbmc/esbmc-wrapper.py "https://raw.githubusercontent.com/esbmc/esbmc/$ESBMC/scripts/competitions/svcomp/esbmc-wrapper.py"
-          chmod +x esbmc/esbmc-wrapper.py
-          cd esbmc && ./esbmc-wrapper.py -v
-
       # User namespaces for the containers, and an empty cgroup with every
-      # controller for each tool's BenchExec (see the header).
+      # controller for BenchExec (see the header).
       - name: Set up containers and cgroups
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo "+cpuset +cpu +io +memory +pids" | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-          sudo mkdir /sys/fs/cgroup/benchexec-vereda /sys/fs/cgroup/benchexec-esbmc
-          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/benchexec-vereda /sys/fs/cgroup/benchexec-esbmc
+          sudo mkdir /sys/fs/cgroup/benchexec-vereda
+          sudo chown -R "$(id -u):$(id -g)" /sys/fs/cgroup/benchexec-vereda
 
       # The tool sees the file system read-only, which it needs no more than,
       # with a /tmp of its own and an overlay on /home, where BenchExec makes
@@ -268,25 +235,9 @@ jobs:
             -r "$(contrib/benchexec/ci.py property "$SHARD")" \
             -o results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
 
-      # As Vereda, from the tool's directory: BenchExec asks the wrapper for
-      # ESBMC's version from where it is started.
-      - name: Run ESBMC
-        if: contains(inputs.tools, 'esbmc')
-        working-directory: esbmc
-        env:
-          SHARD: ${{ matrix.shard }}
-          TIMEOUT: ${{ inputs.timeout }}
-        run: |
-          echo $$ | sudo tee /sys/fs/cgroup/benchexec-esbmc/cgroup.procs > /dev/null
-          exec benchexec ../contrib/benchexec/esbmc.xml --name "$SHARD" --tool-directory . \
-            -r "$(../contrib/benchexec/ci.py property "$SHARD")" \
-            -o ../results/ -N 2 -T "${TIMEOUT}s" --read-only-dir / --overlay-dir /home
-
       # BenchExec exits 0 even when it ran nothing.
       - name: Check for results
-        env:
-          TOOLS: ${{ inputs.tools }}
-        run: for tool in $TOOLS; do ls results/$tool.*.results.*.xml.bz2; done
+        run: ls results/vereda.*.results.*.xml.bz2
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -318,9 +269,8 @@ jobs:
           id=${COMPARE##*/runs/}
           gh run download "${id%%/*}" -R "$GITHUB_REPOSITORY" -n results -D old
 
-      # One column per tool and run, each the union of its shards; with two,
-      # the tables also come as a diff of the tasks whose results differ.
-      # The earlier run's column is Vereda's only.
+      # One column per run, each the union of its shards; with two, the
+      # tables also come as a diff of the tasks whose results differ.
       - name: Make the table
         run: |
           python3 -m pip install --user --break-system-packages "$BENCHEXEC"
@@ -328,11 +278,7 @@ jobs:
           {
             echo '<table>'
             [ -d old ] && echo '<union title="Vereda, earlier"><result filename="old/vereda.*.results.*.xml.bz2"/></union>'
-            for tool in vereda esbmc; do
-              if compgen -G "results/$tool.*.results.*.xml.bz2" > /dev/null; then
-                echo "<union title=\"$tool\"><result filename=\"results/$tool.*.results.*.xml.bz2\"/></union>"
-              fi
-            done
+            echo '<union title="Vereda"><result filename="results/vereda.*.results.*.xml.bz2"/></union>'
             echo '</table>'
           } > table.xml
           ~/.local/bin/table-generator -x table.xml -o results -n vereda
@@ -343,12 +289,11 @@ jobs:
           TIMEOUT: ${{ inputs.timeout }}
           FILTER: ${{ inputs.filter }}
           REVISION: ${{ needs.plan.outputs.revision }}
-          ESBMC: ${{ contains(inputs.tools, 'esbmc') && format(', ESBMC {0}', inputs.esbmc) || '' }}
         run: |
           {
             echo "## SV-COMP $SETS"
             echo
-            echo "Vereda $GITHUB_SHA$ESBMC, sv-benchmarks $REVISION, ${TIMEOUT} s per task${FILTER:+, tasks matching \`$FILTER\`}."
+            echo "Vereda $GITHUB_SHA, sv-benchmarks $REVISION, ${TIMEOUT} s per task${FILTER:+, tasks matching \`$FILTER\`}."
             echo "The tables are in the results artifact."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
