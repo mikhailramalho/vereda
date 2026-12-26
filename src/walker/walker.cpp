@@ -11586,11 +11586,15 @@ private:
     Term trips = evaluate(frame, fi, sum.trips, l, {});
     if (!trips)
       return false;
-    // A loop that only checks or counts, a few times, unrolls into reads at
-    // constant indices that fold, where a summary leaves the solver a read
-    // at a nondet index (survey 2026-11-23-array-loop-summaries).
-    if (const APInt *n = t.constant(trips); sum.exit && !sum.element && !fold && n && n->ule(UnrolledChecks))
-      return false;
+    // A short loop of checks or a deterministic inner writer can
+    // fold at concrete indices. Repeatedly summarising the inner loop
+    // introduces a fresh symbolic index at every outer visit, even
+    // when the entire computation would otherwise be constant.
+    if (const APInt *n = t.constant(trips); sum.exit && !fold && n && n->ule(UnrolledChecks)) {
+      if (!sum.element || (l->getParentLoop() && !sum.nondet && !opts.induction &&
+                           !begin && opts.foldedTermBudget && n->ult(opts.maxBoundedUnroll)))
+        return false;
+    }
     // A declined proof can still leave bounds on its index in Terms.
     ++summaryCount;
     Term k = walk ? t.symbol("loop_index#" + std::to_string(summaryCount),
